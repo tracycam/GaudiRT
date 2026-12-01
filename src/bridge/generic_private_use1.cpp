@@ -21,9 +21,14 @@
 #include "eager_scheduler.hpp"
 #include "paged_metadata.hpp"
 #include "paged_attention.hpp"
+#include "gdn_ops.hpp"
+#include "moe_ops.hpp"
+#include "dsv4_ops.hpp"
+#include "sdpa_ops.hpp"
 #include "paged_kv_pool.hpp"
 #include "paged_slot_allocator.hpp"
 #include "sampler_vocab.hpp"
+#include "model_state_watcher.hpp"
 #include "temporaries.hpp"
 
 #include <perf_lib_layer_params.h>
@@ -51,10 +56,11 @@
 namespace gaudirt::generic {
 using namespace runtime;
 
-std::optional<at::Tensor> prepare_strided_input(const at::Tensor& input) {
+std::optional<at::Tensor> prepare_strided_input(const at::Tensor& input, bool allow_large = false) {
   const auto active = current_device_index();
   TORCH_CHECK(input.device().type() == c10::kPrivateUse1 && input.device().index() == active &&
-              input.dim() >= 1 && input.dim() <= 5 && input.size(0) > 0 && input.size(0) <= kMaxBucketRows,
+              input.dim() >= 1 && input.dim() <= 5 && input.size(0) > 0 &&
+              (allow_large || input.size(0) <= kMaxBucketRows),
               "GaudiRT FX: invalid dynamic input");
   if (input.is_contiguous()) {
     std::vector<int64_t> strides(input.dim());
@@ -70,6 +76,8 @@ std::optional<at::Tensor> prepare_strided_input(const at::Tensor& input) {
     if (canonical) return std::nullopt;
     return input.as_strided(input.sizes(), strides, input.storage_offset());
   }
+  TORCH_CHECK(input.size(0) <= kMaxBucketRows,
+              "GaudiRT FX: non-contiguous dynamic input exceeds max bucket rows");
   const auto rows = input.size(0);
   const auto bucket = std::bit_ceil(static_cast<uint32_t>(rows));
   uint64_t width = 1;
@@ -245,33 +253,160 @@ at::Tensor bucket_linear(const at::Tensor& input, const at::Tensor& weight,
   return program.run(inputs)[0];
 }
 
-at::Tensor bucket_silu_and_mul(const at::Tensor& input) {
-  BucketProgram program({1}, {FxNode::unary(FxOp::silu_and_mul, 0)});
+at::Tensor bucket_silu_and_mul(const at::Tensor& input, double clamp_limit) {
+  if (input.dim() >= 1 && input.size(0) == 0) {
+    auto out_sizes = input.sizes().vec();
+    out_sizes.back() /= 2;
+    return at::empty(out_sizes, input.options());
+  }
+  FxNode node = clamp_limit > 0.0
+      ? FxNode::silu_and_mul(0, static_cast<float>(clamp_limit))
+      : FxNode::unary(FxOp::silu_and_mul, 0);
+  BucketProgram program({1}, {std::move(node)}, {}, kMaxBucketRows);
   return program.run({input})[0];
 }
 
 at::Tensor bucket_block_fp8(const at::Tensor& input, const at::Tensor& weight,
                             const at::Tensor& scales, const std::optional<at::Tensor>& bias) {
+  if (input.dim() == 2 && input.size(0) == 0) {
+    return at::empty({0, weight.size(0)}, input.options());
+  }
   std::vector<int64_t> roles{1, 0, 0};
   std::vector<at::Tensor> inputs{input, weight, scales};
   if (bias) {
     roles.push_back(0);
     inputs.push_back(*bias);
   }
-  BucketProgram program(std::move(roles), {FxNode::block_fp8(0, 1, 2, bias ? std::optional<int64_t>(3) : std::nullopt)});
+  BucketProgram program(
+      std::move(roles),
+      {FxNode::block_fp8(0, 1, 2, bias ? std::optional<int64_t>(3) : std::nullopt)},
+      {}, kMaxBucketRows);
   return program.run(inputs)[0];
 }
 
+ColdRecipe& fp8_linear_cold_recipe(Context& ctx, uint64_t rows, uint64_t k_in, uint64_t n_out,
+                                   bool has_bias, bool bias_bf16) {
+  std::string sig = "fp8_lin_v1:" + std::to_string(rows) + ":" + std::to_string(k_in) + ":" +
+                    std::to_string(n_out) + ":" + (has_bias ? (bias_bf16 ? "b16" : "b32") : "nb");
+  const size_t io_count = has_bias ? 5u : 4u;
+  return get_or_compile_cold_recipe_sig(ctx, "cold_fp8_lin_", sig, io_count,
+                                        [&](SynapseGraphBuilder& builder) {
+    auto x = builder.tensor(syn_type_bf16, {k_in, rows}, 0);
+    auto w = builder.tensor(syn_type_fp8_143, {k_in, n_out}, 1);
+    auto w_scale = builder.tensor(syn_type_float, {n_out}, 2);
+    synTensor b = nullptr;
+    if (has_bias) {
+      b = builder.tensor(bias_bf16 ? syn_type_bf16 : syn_type_float, {n_out}, 3);
+    }
+    auto out = builder.tensor(syn_type_bf16, {n_out, rows}, has_bias ? 4 : 3);
+
+    auto quantized = builder.tensor(syn_type_fp8_143, {k_in, rows}, -1);
+    auto act_scales = builder.tensor(syn_type_float, {64ULL, rows}, -1);
+    const float kOcpHalfMax = 224.0f;
+    builder.node(NodeSpec{"gk_fp8_row_quant_bf16_v1",
+                          {x},
+                          {quantized, act_scales},
+                          pack_node_params(kOcpHalfMax)});
+
+    auto raw_out = builder.tensor(syn_type_bf16, {n_out, rows}, -1);
+    builder.node(NodeSpec{"gemm", {quantized, w}, {raw_out}, synGEMMParams{false, true}});
+
+    if (has_bias) {
+      synTensor bias_f32 = b;
+      if (bias_bf16) {
+        bias_f32 = builder.tensor(syn_type_float, {n_out}, -1);
+        ns_CastKernel::ParamsV3 cast{};
+        cast.round_mode = CAST_ROUND_HALF_NE;
+        builder.node(NodeSpec{"cast_bf16_to_f32", {b}, {bias_f32}, cast});
+      }
+      builder.node(NodeSpec{"gk_fp8_row_col_scale_bias_bf16_v1",
+                            {raw_out, act_scales, w_scale, bias_f32},
+                            {out},
+                            std::monostate{}});
+    } else {
+      builder.node(NodeSpec{"gk_fp8_row_col_scale_bf16_v1",
+                            {raw_out, act_scales, w_scale},
+                            {out},
+                            std::monostate{}});
+    }
+  });
+}
+
 at::Tensor bucket_fp8(const at::Tensor& input, const at::Tensor& weight,
-                       const at::Tensor& scales, const std::optional<at::Tensor>& bias) {
-  std::vector<int64_t> roles{1, 0, 0};
-  std::vector<at::Tensor> inputs{input, weight, scales};
-  if (bias) {
-    roles.push_back(0);
-    inputs.push_back(*bias);
+                      const at::Tensor& scales, const std::optional<at::Tensor>& bias) {
+  TORCH_CHECK(input.device().type() == c10::kPrivateUse1 &&
+                  weight.device() == input.device() &&
+                  scales.device() == input.device(),
+              "GaudiRT fp8_linear: tensors must be on the same gaudirt device");
+  TORCH_CHECK(input.scalar_type() == at::kBFloat16 && (input.dim() == 2 || input.dim() == 3),
+              "GaudiRT fp8_linear: expected 2D or 3D BF16 input");
+  TORCH_CHECK(weight.scalar_type() == at::kFloat8_e4m3fn && weight.dim() == 2 &&
+                  scales.scalar_type() == at::kFloat && scales.dim() == 1,
+              "GaudiRT fp8_linear: expected 2D float8_e4m3fn weight and 1D float32 scales");
+  const int64_t n_out = weight.size(0);
+  const int64_t k_in = weight.size(1);
+  TORCH_CHECK(n_out > 0 && (n_out % 128) == 0 && k_in > 0 && (k_in % 128) == 0 &&
+                  scales.size(0) == n_out && input.size(-1) == k_in,
+              "GaudiRT fp8_linear: invalid dimensions (N and K must be multiples of 128)");
+  const bool has_bias = bias.has_value() && bias->defined();
+  bool bias_bf16 = false;
+  if (has_bias) {
+    TORCH_CHECK(bias->device() == input.device() && bias->dim() == 1 && bias->size(0) == n_out &&
+                    (bias->scalar_type() == at::kFloat || bias->scalar_type() == at::kBFloat16),
+                "GaudiRT fp8_linear: bias must be 1D float32/bfloat16 of size N");
+    bias_bf16 = (bias->scalar_type() == at::kBFloat16);
   }
-  BucketProgram program(std::move(roles), {FxNode::fp8(0, 1, 2, bias ? std::optional<int64_t>(3) : std::nullopt)});
-  return program.run(inputs)[0];
+  const bool is_3d = (input.dim() == 3);
+  const int64_t rows = is_3d ? (input.size(0) * input.size(1)) : input.size(0);
+  if (rows == 0) {
+    return is_3d ? at::empty({input.size(0), input.size(1), n_out}, input.options())
+                 : at::empty({0, n_out}, input.options());
+  }
+
+  auto ctx = current();
+  auto stream = ctx->stream();
+  at::Tensor x_c = ensure_contiguous_aligned(is_3d ? input.reshape({rows, k_in}) : input, *ctx);
+  at::Tensor w_c = ensure_contiguous_aligned(weight, *ctx);
+  at::Tensor s_c = ensure_contiguous_aligned(scales, *ctx);
+  at::Tensor b_c;
+  if (has_bias) b_c = ensure_contiguous_aligned(*bias, *ctx);
+
+  at::Tensor out_2d = at::empty({rows, n_out}, input.options());
+  const uint64_t w_addr = address_of(w_c, *ctx);
+  const uint64_t s_addr = address_of(s_c, *ctx);
+  const uint64_t b_addr = has_bias ? address_of(b_c, *ctx) : 0ULL;
+
+  // Keep intermediate BF16 raw_out safely below Synapse's 4 GiB tensor limit
+  // while writing directly into contiguous 256B-aligned slices of out_2d (zero dma_copy).
+  constexpr uint64_t kMaxTensorBytes = 1536ULL << 20;
+  const uint64_t row_bytes = static_cast<uint64_t>(std::max(k_in, n_out)) * 2ULL;
+  const int64_t max_rows = std::max<int64_t>(
+      256, static_cast<int64_t>((kMaxTensorBytes / std::max<uint64_t>(row_bytes, 1ULL)) & ~255ULL));
+
+  for (int64_t row0 = 0; row0 < rows; row0 += max_rows) {
+    const int64_t chunk_m = std::min(max_rows, rows - row0);
+    at::Tensor x_sub = x_c.narrow(0, row0, chunk_m);
+    at::Tensor o_sub = out_2d.narrow(0, row0, chunk_m);
+    ColdRecipe* recipe = nullptr;
+    {
+      std::lock_guard lock(ctx->cold_mutex);
+      recipe = &fp8_linear_cold_recipe(*ctx, static_cast<uint64_t>(chunk_m),
+                                       static_cast<uint64_t>(k_in),
+                                       static_cast<uint64_t>(n_out), has_bias, bias_bf16);
+    }
+    if (has_bias) {
+      launch_cold_recipe_addrs(*ctx, stream, *recipe,
+                               {address_of(x_sub, *ctx), w_addr, s_addr, b_addr,
+                                address_of(o_sub, *ctx)},
+                               "fp8_linear");
+    } else {
+      launch_cold_recipe_addrs(*ctx, stream, *recipe,
+                               {address_of(x_sub, *ctx), w_addr, s_addr,
+                                address_of(o_sub, *ctx)},
+                               "fp8_linear");
+    }
+  }
+  return is_3d ? out_2d.reshape({input.size(0), input.size(1), n_out}) : out_2d;
 }
 
 at::Tensor paged_attn(const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
@@ -451,7 +586,7 @@ TORCH_LIBRARY(gaudirt, m) {
       .def("vocabulary", &gaudirt::generic::PagedMetadata::vocabulary);
   m.def("rms_norm(Tensor input, Tensor weight, float epsilon, float weight_offset=0.0) -> Tensor");
   m.def("fused_add_rms_norm(Tensor input, Tensor residual, Tensor weight, float epsilon, float weight_offset=0.0) -> (Tensor, Tensor)");
-  m.def("silu_and_mul(Tensor input) -> Tensor");
+  m.def("silu_and_mul(Tensor input, float clamp_limit=0.0) -> Tensor");
   m.def("gelu_and_mul(Tensor input, str approximate=\"none\") -> Tensor");
   m.def("block_fp8_linear(Tensor input, Tensor weight, Tensor scales, Tensor? bias=None) -> Tensor");
   m.def("fp8_linear(Tensor input, Tensor weight, Tensor scales, Tensor? bias=None) -> Tensor");
@@ -476,6 +611,41 @@ TORCH_LIBRARY(gaudirt, m) {
   m.def("_index_select_validated(Tensor input, int axis, Tensor indices) -> Tensor");
   m.def("_index_put_validated_(Tensor(a!) input, Tensor indices, Tensor values) -> Tensor(a!)");
   m.def("_advance_decode_lengths(Tensor seq_lens, Tensor orig_seq_lens) -> (Tensor, Tensor)");
+  m.def("swiglu_oai(Tensor gate_up, float alpha=1.702, float limit=7.0, float up_bias=1.0) -> Tensor");
+  m.def("rms_norm_gated(Tensor x, Tensor gate, Tensor weight, float epsilon, int gate_mode, int norm_before_gate) -> Tensor");
+  m.def("mxfp4_linear(Tensor input, Tensor weight, Tensor weight_scale, Tensor? bias=None) -> Tensor");
+  m.def("_moe_router_topk_validated(Tensor logits, Tensor? correction_bias, int top_k, int scoring_mode, bool renormalize, float routed_scale) -> (Tensor, Tensor)");
+  m.def("_fused_moe_validated(Tensor hidden_states, Tensor w13_weight, Tensor w2_weight, Tensor topk_weights, Tensor topk_ids, Tensor? w13_scale, Tensor? w2_scale, int quant_mode, int activation_mode, int ep_rank, int ep_size, float clamp_limit=0.0, Tensor? w13_col_exp=None, Tensor? w2_col_exp=None) -> Tensor");
+  m.def("_causal_conv1d_update_validated(Tensor x, Tensor conv_state, Tensor weight_t, Tensor? bias, Tensor state_indices, bool apply_silu, int pad_slot_id) -> Tensor");
+  m.def("_causal_conv1d_fn_validated(Tensor x, Tensor conv_state, Tensor weight_t, Tensor? bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, bool apply_silu, int pad_slot_id) -> Tensor");
+  m.def("_gdn_recurrent_validated(Tensor q, Tensor k, Tensor v, Tensor a_or_g, Tensor b_or_beta, Tensor? A_log, Tensor? dt_bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor ssm_state, float q_scale, float gate_lower_bound=0.0) -> Tensor");
+  m.def("_gdn_attn_validated(Tensor mixed_qkv, Tensor conv_state, Tensor weight_t, Tensor? bias, Tensor a_or_g, Tensor b_or_beta, Tensor? A_log, Tensor? dt_bias, Tensor query_start_loc, Tensor cache_indices, Tensor has_initial_state, Tensor ssm_state, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim, bool apply_silu, int pad_slot_id, bool is_decode, float q_scale, float gate_lower_bound=0.0) -> Tensor");
+  m.def("_mamba_slot_clear_(Tensor(a!) state, Tensor slots) -> ()");
+  m.def("_mamba_slot_copy_(Tensor(a!) state, Tensor src_slots, Tensor dst_slots) -> ()");
+  m.def("_rank_sum_validated(Tensor gathered, int world_size) -> Tensor");
+  m.def("_sdpa_validated(Tensor query, Tensor key, Tensor value, Tensor? attn_mask, bool is_causal, bool has_scale, float scale, bool enable_gqa, bool is_seq_first=False) -> Tensor");
+  m.def("sdpa_with_sink(Tensor query, Tensor key, Tensor value, Tensor sinks, Tensor? attn_mask=None, bool is_causal=False, float? scale=None, bool enable_gqa=False, bool is_seq_first=False) -> Tensor");
+  m.def("_sdpa_with_sink_validated(Tensor query, Tensor key, Tensor value, Tensor sinks, Tensor? attn_mask, bool is_causal, bool has_scale, float scale, bool enable_gqa, bool is_seq_first=False) -> Tensor");
+  m.def("block_sparse_sdpa(Tensor query, Tensor key, Tensor value, Tensor block_indices, int block_size=128, float? scale=None, bool use_fp8=True) -> Tensor");
+  m.def("_block_sparse_sdpa_validated(Tensor query, Tensor key, Tensor value, Tensor block_indices, int block_size, bool has_scale, float scale, bool use_fp8, bool is_seq_first=False) -> Tensor");
+  m.def("block_topk(Tensor scores, int k) -> Tensor");
+  m.def("pooled_kv_topk(Tensor query, Tensor key, Tensor? prior_bias=None, int block_size=128, int k_sel=0, float keep_ratio=0.2, bool is_seq_first=False) -> Tensor");
+  m.def("adaln_modulate(Tensor x, Tensor mod_table, Tensor adaln_idx, Tensor? gamma, float epsilon, int shift_chunk, int scale_chunk) -> Tensor");
+  m.def("gated_residual_add(Tensor residual, Tensor sub, Tensor mod_table, Tensor adaln_idx, int gate_chunk) -> Tensor");
+  m.def("mhc_pre(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters) -> (Tensor, Tensor, Tensor)");
+  m.def("mhc_post(Tensor x, Tensor residual, Tensor h_post, Tensor h_res) -> Tensor");
+  m.def("act_qdq_fp8_g32(Tensor input) -> Tensor");
+  m.def("mhc_mix_stats(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters) -> (Tensor, Tensor, Tensor)");
+  m.def("mhc_combine(Tensor residual, Tensor pre) -> Tensor");
+  m.def("engram_gate(Tensor streams, Tensor kv, Tensor gate_product, float epsilon, float clamp_value) -> Tensor");
+  m.def("rope_tail(Tensor input, Tensor rope_table, Tensor positions, int rope_dim, bool inverse=False) -> Tensor");
+  m.def("grouped_linear(Tensor input, Tensor weight) -> Tensor");
+  m.def("dsv4_key_source_select(Tensor x_norm, Tensor q_lora, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor bucket_meta, Tensor? wkv_comp, Tensor? wgate_comp, Tensor? comp_norm, Tensor? idx_wk, Tensor? idx_k_norm, Tensor idx_wq, Tensor idx_weights_proj, Tensor? rope_table, Tensor rope_pairs, Tensor(a!)? compressed_cache, Tensor(b!) index_cache, Tensor(c!)? comp_kv_state, Tensor(d!)? comp_score_state, int ratio, int top_k, int sequences, int slot_capacity, float rms_eps) -> Tensor");
+  m.def("dsv4_sparse_attn(Tensor q, Tensor kv, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor sink, Tensor(a!) window_pool, Tensor? compressed_cache, Tensor? selection, int sequences, int window_size, float softmax_scale) -> Tensor");
+  m.def("transpose_3d_kn(Tensor input) -> Tensor");
+  m.def("mxfp4_col_exp(Tensor scales_kn) -> Tensor");
+  m.def("dequant_fp8_g32_to_bf16(Tensor weight_fp8, Tensor scales_e8m0) -> Tensor");
+  m.def("apply_rope(Tensor x, Tensor sin, Tensor cos, int mode=1) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
@@ -496,6 +666,41 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
   m.impl("_index_select_validated", TORCH_FN(gaudirt::generic::index_select_validated));
   m.impl("_index_put_validated_", TORCH_FN(gaudirt::generic::index_put_validated));
   m.impl("_advance_decode_lengths", TORCH_FN(gaudirt::generic::advance_decode_lengths));
+  m.impl("swiglu_oai", TORCH_FN(gaudirt::generic::swiglu_oai));
+  m.impl("rms_norm_gated", TORCH_FN(gaudirt::generic::rms_norm_gated));
+  m.impl("mxfp4_linear", TORCH_FN(gaudirt::generic::mxfp4_linear));
+  m.impl("_moe_router_topk_validated", TORCH_FN(gaudirt::generic::moe_router_topk_validated));
+  m.impl("_fused_moe_validated", TORCH_FN(gaudirt::generic::fused_moe_validated));
+  m.impl("_causal_conv1d_update_validated", TORCH_FN(gaudirt::generic::causal_conv1d_update_validated));
+  m.impl("_causal_conv1d_fn_validated", TORCH_FN(gaudirt::generic::causal_conv1d_fn_validated));
+  m.impl("_gdn_recurrent_validated", TORCH_FN(gaudirt::generic::gdn_recurrent_validated));
+  m.impl("_gdn_attn_validated", TORCH_FN(gaudirt::generic::gdn_attn_validated));
+  m.impl("_mamba_slot_clear_", TORCH_FN(gaudirt::generic::mamba_slot_clear_));
+  m.impl("_mamba_slot_copy_", TORCH_FN(gaudirt::generic::mamba_slot_copy_));
+  m.impl("_rank_sum_validated", TORCH_FN(gaudirt::generic::rank_sum_validated));
+  m.impl("_sdpa_validated", TORCH_FN(gaudirt::generic::sdpa_validated));
+  m.impl("sdpa_with_sink", TORCH_FN(gaudirt::generic::sdpa_with_sink_op));
+  m.impl("_sdpa_with_sink_validated", TORCH_FN(gaudirt::generic::sdpa_with_sink_validated));
+  m.impl("block_sparse_sdpa", TORCH_FN(gaudirt::generic::block_sparse_sdpa_op));
+  m.impl("_block_sparse_sdpa_validated", TORCH_FN(gaudirt::generic::block_sparse_sdpa_validated));
+  m.impl("block_topk", TORCH_FN(gaudirt::generic::block_topk_op));
+  m.impl("pooled_kv_topk", TORCH_FN(gaudirt::generic::pooled_kv_topk_op));
+  m.impl("adaln_modulate", TORCH_FN(gaudirt::generic::adaln_modulate_op));
+  m.impl("gated_residual_add", TORCH_FN(gaudirt::generic::gated_residual_add_op));
+  m.impl("mhc_pre", TORCH_FN(gaudirt::generic::mhc_pre_op));
+  m.impl("mhc_post", TORCH_FN(gaudirt::generic::mhc_post_op));
+  m.impl("act_qdq_fp8_g32", TORCH_FN(gaudirt::generic::act_qdq_fp8_g32_op));
+  m.impl("mhc_mix_stats", TORCH_FN(gaudirt::generic::mhc_mix_stats_op));
+  m.impl("mhc_combine", TORCH_FN(gaudirt::generic::mhc_combine_op));
+  m.impl("engram_gate", TORCH_FN(gaudirt::generic::engram_gate_op));
+  m.impl("rope_tail", TORCH_FN(gaudirt::generic::rope_tail_op));
+  m.impl("grouped_linear", TORCH_FN(gaudirt::generic::grouped_linear_op));
+  m.impl("dsv4_key_source_select", TORCH_FN(gaudirt::generic::dsv4_key_source_select_op));
+  m.impl("dsv4_sparse_attn", TORCH_FN(gaudirt::generic::dsv4_sparse_attn_op));
+  m.impl("transpose_3d_kn", TORCH_FN(gaudirt::generic::transpose_3d_kn_op));
+  m.impl("mxfp4_col_exp", TORCH_FN(gaudirt::generic::mxfp4_col_exp_op));
+  m.impl("dequant_fp8_g32_to_bf16", TORCH_FN(gaudirt::generic::dequant_fp8_g32_to_bf16_op));
+  m.impl("apply_rope", TORCH_FN(gaudirt::generic::apply_rope_op));
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -519,13 +724,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("physical_memory_info", &gaudirt::generic::physical_memory_info);
   m.def("shutdown", &gaudirt::generic::shutdown);
   m.def("_shutdown_at_exit", &gaudirt::generic::shutdown_at_exit, pybind11::arg("abnormal") = false);
+  m.def("_abort_process_groups", &gaudirt::generic::abort_all_process_groups,
+        pybind11::arg("reason") = "python_exception");
+  m.def("pci_bus_id_for_module", &gaudirt::generic::CommunicatorRegistry::pci_bus_id_for_module);
   m.def("synchronize", &gaudirt::generic::synchronize);
   m.def("empty_cache", &gaudirt::generic::empty_cache);
   m.def("memory_allocated", &gaudirt::generic::memory_allocated);
   m.def("max_memory_allocated", &gaudirt::generic::max_memory_allocated);
+  m.def("largest_free_block", &gaudirt::generic::largest_free_block);
   m.def("recipe_cache_stats", &gaudirt::generic::recipe_cache_stats);
   m.def("_recipe_cache_keys", &gaudirt::generic::recipe_cache_keys);
-  m.def("_prepare_strided_input", &gaudirt::generic::prepare_strided_input);
+  m.def("_prepare_strided_input", &gaudirt::generic::prepare_strided_input,
+        pybind11::arg("input"), pybind11::arg("allow_large") = false);
   m.def("_allocate_paged_kv", &gaudirt::generic::allocate_paged_kv);
   m.def("_allocate_paged_slots", &gaudirt::generic::allocate_paged_slots);
   m.def("_release_paged_slots", &gaudirt::generic::release_paged_slots);
@@ -533,8 +743,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("_feature_view", &gaudirt::generic::feature_view);
   m.def("_reshape_view", &gaudirt::generic::reshape_view);
   m.def("_transpose_feature_view", &gaudirt::generic::transpose_feature_view);
-  m.attr("_rotary_static_rows") = gaudirt::generic::kRotaryStaticRows;
+  m.def("_rotary_static_rows_for", &gaudirt::generic::rotary_static_rows_for);
+  m.def("_paged_kv_descriptor_slots_for", &gaudirt::generic::paged_kv_descriptor_slots);
+  m.attr("_max_rotary_static_rows") = gaudirt::generic::kMaxRotaryStaticRows;
+  m.attr("_max_paged_kv_slots") = gaudirt::generic::kMaxPagedKvSlots;
   m.attr("_max_bucket_rows") = gaudirt::generic::kMaxBucketRows;
+  pybind11::class_<gaudirt::generic::ModelStateWatcher>(m, "_ModelStateWatcher")
+      .def(pybind11::init<>())
+      .def_static("supported", &gaudirt::generic::ModelStateWatcher::supported)
+      .def("watch_dict", &gaudirt::generic::ModelStateWatcher::watch_dict)
+      .def("watch_type", &gaudirt::generic::ModelStateWatcher::watch_type)
+      .def("valid", &gaudirt::generic::ModelStateWatcher::valid)
+      .def("_check_guard", &gaudirt::generic::ModelStateWatcher::check_guard)
+      .def("invalidate", &gaudirt::generic::ModelStateWatcher::invalidate)
+      .def("clear", &gaudirt::generic::ModelStateWatcher::clear);
   m.def("_paged_attn_kv_tile", [](int64_t) { return static_cast<int>(gaudirt::generic::kTileKvBucket); });
   m.def("bucket_linear", &gaudirt::generic::bucket_linear,
         pybind11::arg("input"), pybind11::arg("weight"), pybind11::arg("bias") = pybind11::none());
@@ -581,7 +803,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .value("expand", FxOp::expand).value("slice_dim", FxOp::slice_dim)
       .value("sum_dim", FxOp::sum_dim).value("mean_dim", FxOp::mean_dim).value("amax_dim", FxOp::amax_dim)
       .value("softmax", FxOp::softmax).value("log_softmax", FxOp::log_softmax)
-      .value("layer_norm", FxOp::layer_norm).value("full_like", FxOp::full_like);
+      .value("layer_norm", FxOp::layer_norm).value("full_like", FxOp::full_like)
+      .value("rms_norm_gated", FxOp::rms_norm_gated).value("mxfp4_linear", FxOp::mxfp4_linear)
+      .value("moe_router_topk", FxOp::moe_router_topk).value("moe_router_ids", FxOp::moe_router_ids)
+      .value("rank_sum", FxOp::rank_sum)
+      .value("fused_moe", FxOp::fused_moe).value("gdn_attn", FxOp::gdn_attn)
+      .value("adaln_modulate", FxOp::adaln_modulate)
+      .value("gated_residual_add", FxOp::gated_residual_add)
+      .value("mhc_pre", FxOp::mhc_pre)
+      .value("mhc_pre_res", FxOp::mhc_pre_res)
+      .value("mhc_pre_post", FxOp::mhc_pre_post)
+      .value("mhc_post", FxOp::mhc_post)
+      .value("act_qdq_fp8_g32", FxOp::act_qdq_fp8_g32)
+      .value("mhc_mix_stats", FxOp::mhc_mix_stats)
+      .value("mhc_mix_post", FxOp::mhc_mix_post)
+      .value("mhc_mix_comb", FxOp::mhc_mix_comb)
+      .value("mhc_combine", FxOp::mhc_combine)
+      .value("engram_gate", FxOp::engram_gate)
+      .value("rope_tail", FxOp::rope_tail)
+      .value("grouped_linear", FxOp::grouped_linear)
+      .value("dsv4_key_source_select", FxOp::dsv4_key_source_select)
+      .value("dsv4_sparse_attn", FxOp::dsv4_sparse_attn)
+      .value("swiglu_oai", FxOp::swiglu_oai)
+      .value("apply_rope", FxOp::apply_rope);
   pybind11::class_<FxNode>(m, "FxNode")
       .def_readonly("op", &FxNode::op)
       .def_static("unary", &FxNode::unary).def_static("binary", &FxNode::binary)
@@ -607,9 +851,99 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_static("softmax", &FxNode::softmax)
       .def_static("layer_norm", &FxNode::layer_norm)
       .def_static("full_like", &FxNode::full_like)
-      .def_static("shard_embedding", &FxNode::shard_embedding);
+      .def_static("shard_embedding", &FxNode::shard_embedding)
+      .def_static("rms_norm_gated", &FxNode::rms_norm_gated)
+      .def_static("adaln_modulate", &FxNode::adaln_modulate, pybind11::arg("x"),
+                  pybind11::arg("mod_table"), pybind11::arg("adaln_idx"), pybind11::arg("gamma"),
+                  pybind11::arg("epsilon"), pybind11::arg("shift_chunk"), pybind11::arg("scale_chunk"))
+      .def_static("gated_residual_add", &FxNode::gated_residual_add, pybind11::arg("residual"),
+                  pybind11::arg("sub"), pybind11::arg("mod_table"), pybind11::arg("adaln_idx"),
+                  pybind11::arg("gate_chunk"))
+      .def_static("mhc_pre", &FxNode::mhc_pre, pybind11::arg("residual"),
+                  pybind11::arg("fn"), pybind11::arg("scale"), pybind11::arg("base"),
+                  pybind11::arg("rms_eps"), pybind11::arg("hc_pre_eps"),
+                  pybind11::arg("hc_sinkhorn_eps"), pybind11::arg("post_mult"),
+                  pybind11::arg("sinkhorn_iters"))
+      .def_static("mhc_post", &FxNode::mhc_post, pybind11::arg("x"),
+                  pybind11::arg("residual"), pybind11::arg("h_post"), pybind11::arg("h_res"))
+      .def_static("mhc_mix_stats", &FxNode::mhc_mix_stats, pybind11::arg("residual"),
+                  pybind11::arg("fn"), pybind11::arg("scale"), pybind11::arg("base"),
+                  pybind11::arg("rms_eps"), pybind11::arg("hc_pre_eps"),
+                  pybind11::arg("hc_sinkhorn_eps"), pybind11::arg("post_mult"),
+                  pybind11::arg("sinkhorn_iters"))
+      .def_static("mhc_combine", &FxNode::mhc_combine, pybind11::arg("residual"),
+                  pybind11::arg("pre"))
+      .def_static("engram_gate", &FxNode::engram_gate, pybind11::arg("streams"),
+                  pybind11::arg("kv"), pybind11::arg("gate_product"),
+                  pybind11::arg("epsilon"), pybind11::arg("clamp_value"))
+      .def_static("rope_tail", &FxNode::rope_tail, pybind11::arg("input"),
+                  pybind11::arg("rope_pairs"), pybind11::arg("positions"),
+                  pybind11::arg("rope_dim"), pybind11::arg("inverse") = false)
+      .def_static("grouped_linear", &FxNode::grouped_linear, pybind11::arg("input"),
+                  pybind11::arg("weight"))
+      .def_static("dsv4_key_source_select", &FxNode::dsv4_key_source_select,
+                  pybind11::arg("x_norm"), pybind11::arg("q_lora"),
+                  pybind11::arg("seq_slot"), pybind11::arg("positions"),
+                  pybind11::arg("first_pos"), pybind11::arg("bucket_meta"),
+                  pybind11::arg("wkv_comp"), pybind11::arg("wgate_comp"),
+                  pybind11::arg("comp_norm"), pybind11::arg("idx_wk"),
+                  pybind11::arg("idx_k_norm"), pybind11::arg("idx_wq"),
+                  pybind11::arg("idx_weights_proj"), pybind11::arg("rope_table"),
+                  pybind11::arg("rope_pairs"), pybind11::arg("compressed_cache"),
+                  pybind11::arg("index_cache"), pybind11::arg("comp_kv_state"),
+                  pybind11::arg("comp_score_state"), pybind11::arg("ratio"),
+                  pybind11::arg("top_k"), pybind11::arg("sequences"),
+                  pybind11::arg("slot_capacity"), pybind11::arg("rms_eps"))
+      .def_static("dsv4_sparse_attn", &FxNode::dsv4_sparse_attn,
+                  pybind11::arg("q"), pybind11::arg("kv"),
+                  pybind11::arg("seq_slot"), pybind11::arg("positions"),
+                  pybind11::arg("first_pos"), pybind11::arg("sink"),
+                  pybind11::arg("window_pool"), pybind11::arg("compressed_cache"),
+                  pybind11::arg("selection"), pybind11::arg("sequences"),
+                  pybind11::arg("window_size"), pybind11::arg("softmax_scale"))
+      .def_static("silu_and_mul", &FxNode::silu_and_mul, pybind11::arg("input"),
+                  pybind11::arg("clamp_limit") = 0.0f)
+      .def_static("swiglu_oai", &FxNode::swiglu_oai, pybind11::arg("input"),
+                  pybind11::arg("alpha") = 1.702f, pybind11::arg("limit") = 7.0f,
+                  pybind11::arg("up_bias") = 1.0f)
+      .def_static("apply_rope", &FxNode::apply_rope, pybind11::arg("input"),
+                  pybind11::arg("sin"), pybind11::arg("cos"), pybind11::arg("mode") = 1)
+      .def_static("mxfp4_linear", &FxNode::mxfp4_linear,
+                  pybind11::arg("input"), pybind11::arg("weight"), pybind11::arg("scale"),
+                  pybind11::arg("bias") = std::nullopt)
+      .def_static("moe_router_topk", &FxNode::moe_router_topk,
+                  pybind11::arg("logits"), pybind11::arg("bias"),
+                  pybind11::arg("top_k"), pybind11::arg("scoring_mode"),
+                  pybind11::arg("renormalize"), pybind11::arg("routed_scale"))
+      .def_static("rank_sum", &FxNode::rank_sum, pybind11::arg("input"), pybind11::arg("world_size"))
+      .def_static("fused_moe", &FxNode::fused_moe,
+                  pybind11::arg("hidden_states"), pybind11::arg("w13_weight"),
+                  pybind11::arg("w2_weight"), pybind11::arg("topk_weights"),
+                  pybind11::arg("topk_ids"), pybind11::arg("w13_scale"),
+                  pybind11::arg("w2_scale"), pybind11::arg("quant_mode"),
+                  pybind11::arg("activation_mode"), pybind11::arg("ep_rank"),
+                  pybind11::arg("ep_size"), pybind11::arg("clamp_limit") = 0.0f,
+                  pybind11::arg("w13_col_exp") = std::nullopt,
+                  pybind11::arg("w2_col_exp") = std::nullopt)
+      .def_static("gdn_attn", &FxNode::gdn_attn,
+                  pybind11::arg("mixed_qkv"), pybind11::arg("conv_state"),
+                  pybind11::arg("weight_t"), pybind11::arg("bias"),
+                  pybind11::arg("a_or_g"), pybind11::arg("b_or_beta"),
+                  pybind11::arg("a_log"), pybind11::arg("dt_bias"),
+                  pybind11::arg("query_start_loc"), pybind11::arg("cache_indices"),
+                  pybind11::arg("has_initial_state"), pybind11::arg("ssm_state"),
+                  pybind11::arg("num_k_heads"), pybind11::arg("num_v_heads"),
+                  pybind11::arg("head_k_dim"), pybind11::arg("head_v_dim"),
+                  pybind11::arg("apply_silu"), pybind11::arg("pad_slot_id"),
+                  pybind11::arg("is_decode"), pybind11::arg("q_scale"),
+                  pybind11::arg("is_kda") = false,
+                  pybind11::arg("gate_lower_bound") = 0.0f);
   pybind11::class_<gaudirt::generic::BucketProgram, std::shared_ptr<gaudirt::generic::BucketProgram>>(m, "BucketProgram")
-      .def(pybind11::init<std::vector<int64_t>, std::vector<FxNode>, std::vector<int64_t>>())
+      .def(pybind11::init<std::vector<int64_t>, std::vector<FxNode>, std::vector<int64_t>,
+                          int64_t, uint32_t>(),
+           pybind11::arg("roles"), pybind11::arg("operations"),
+           pybind11::arg("outputs") = std::vector<int64_t>{},
+           pybind11::arg("row_chunk_size") = 0, pybind11::arg("bucket_step") = 0)
       .def("run", &gaudirt::generic::BucketProgram::run,
            pybind11::call_guard<pybind11::gil_scoped_release>());
   using gaudirt::generic::SegmentViewKind;
@@ -625,13 +959,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def(pybind11::init<bool, size_t, std::vector<SegmentView>>());
   pybind11::class_<SegmentedRunner>(m, "SegmentedRunner")
       .def(pybind11::init<size_t>())
-      .def("add_program", &SegmentedRunner::add_program)
+      .def("add_program", &SegmentedRunner::add_program,
+           pybind11::arg("program"), pybind11::arg("inputs"), pybind11::arg("outputs"),
+           pybind11::arg("program_inputs") = -1)
       .def("add_attention", &SegmentedRunner::add_attention,
            pybind11::arg("inputs"), pybind11::arg("head_dim"), pybind11::arg("scale"),
            pybind11::arg("softcap") = 0.0, pybind11::arg("sliding_window") = -1)
       .def("add_collective_start", &SegmentedRunner::add_collective_start)
       .def("add_collective_wait", &SegmentedRunner::add_collective_wait)
       .def("add_gather_rows", &SegmentedRunner::add_gather_rows)
+      .def("add_causal_conv1d_update", &SegmentedRunner::add_causal_conv1d_update)
+      .def("add_causal_conv1d_fn", &SegmentedRunner::add_causal_conv1d_fn)
+      .def("add_gdn_recurrent", &SegmentedRunner::add_gdn_recurrent)
+      .def("add_gdn_attn", &SegmentedRunner::add_gdn_attn)
+      .def("add_sdpa", &SegmentedRunner::add_sdpa)
+      .def("add_sdpa_with_sink", &SegmentedRunner::add_sdpa_with_sink)
+      .def("add_block_sparse_sdpa", &SegmentedRunner::add_block_sparse_sdpa)
+      .def("add_block_topk", &SegmentedRunner::add_block_topk)
+      .def("add_pooled_kv_topk", &SegmentedRunner::add_pooled_kv_topk)
       .def("schedule_summary", &SegmentedRunner::schedule_summary)
       .def("set_outputs", &SegmentedRunner::set_outputs)
       .def("bind_static", &SegmentedRunner::bind_static)

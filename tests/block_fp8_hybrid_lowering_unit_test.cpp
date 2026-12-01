@@ -4,6 +4,7 @@
 #include "bucket_program.hpp"
 #include "context.hpp"
 #include "fx_geometry.hpp"
+#include "fx_op_lowering.hpp"
 #include "graph_builder.hpp"
 #include "layout_copy.hpp"
 
@@ -231,7 +232,7 @@ StreamEvent::StreamEvent(synDeviceId) : event_(reinterpret_cast<synEventHandle>(
 StreamEvent::~StreamEvent() = default;
 
 PinnedHostPool::PinnedHostPool(synDeviceId device, uint64_t bytes)
-    : device_(device), capacity_(bytes), events_(device) {}
+    : device_(device), capacity_(bytes) {}
 PinnedHostPool::~PinnedHostPool() = default;
 
 synRecipeHandle compile_cached(synGraphHandle, const std::string&, const std::string& key,
@@ -293,6 +294,10 @@ runtime::GraphPool& Context::ensure_graph_pool(uint64_t budget, synStreamHandle 
 }
 
 uint64_t Context::row_count_address(uint32_t) { return 0x1000; }
+uint64_t Context::mxfp4_lut_address() { return 0x2000; }
+Context::StreamWorkspace Context::acquire_stream_workspace(synStreamHandle, uint64_t bytes) {
+  return StreamWorkspace{{}, bytes ? 0x3000 : 0};
+}
 
 namespace {
 
@@ -369,6 +374,7 @@ CastType cast_type(at::ScalarType type) {
     case at::kBFloat16: return {syn_type_bf16, "bf16"};
     case at::kFloat: return {syn_type_float, "f32"};
     case at::kInt: return {syn_type_int32, "i32"};
+    case at::kByte: return {syn_type_uint8, "u8"};
     default: assert(false && "unsupported mock cast_type"); return {syn_type_na, ""};
   }
 }
@@ -700,6 +706,257 @@ void test_large_n_accum_budget_column_tiling() {
   }
 }
 
+void test_moe_router_topk_fused_lowering() {
+  // Unbiased FP32 logits: emits scalar zero constant + single router GUID.
+  {
+    BucketProgram prog({1},
+                       {FxNode::moe_router_topk(0, std::nullopt, 4, 1, true, 1.5f),
+                        FxNode{FxOp::moe_router_ids, {1}, std::monostate{}}},
+                       {1, 2});
+    g_state.clear_graph_records();
+    auto logits = make_dev_tensor({16, 128}, at::kFloat);
+    auto out = prog.run({logits});
+    assert(out.size() == 2);
+    assert(out[0].scalar_type() == at::kFloat && out[0].sizes().equals({16, 4}));
+    assert(out[1].scalar_type() == at::kInt && out[1].sizes().equals({16, 4}));
+    assert(count_guid("gk_moe_router_topk_f32_v2") == 1);
+    assert(count_guid("gk_moe_router_topk_bf16_v2") == 0);
+    assert(count_guid("cast_bf16_to_f32") == 0);
+    const auto& router_node = find_single_node("gk_moe_router_topk_f32_v2");
+    assert(router_node.inputs.size() == 2 && router_node.outputs.size() == 2);
+    const auto& dummy_bias = g_state.tensors.at(router_node.inputs[1]);
+    assert(dummy_bias.dtype == syn_type_float && (dummy_bias.sizes == std::vector<uint64_t>{1}));
+    const auto& w_out = g_state.tensors.at(router_node.outputs[0]);
+    const auto& id_out = g_state.tensors.at(router_node.outputs[1]);
+    assert(w_out.dtype == syn_type_float && (w_out.sizes == std::vector<uint64_t>{4, 16}) &&
+           w_out.section != nullptr && g_state.sections.at(w_out.section).persistent);
+    assert(id_out.dtype == syn_type_int32 && (id_out.sizes == std::vector<uint64_t>{4, 16}) &&
+           id_out.section != nullptr && g_state.sections.at(id_out.section).persistent);
+    assert(router_node.params.size() == sizeof(gaudirt::generic::RouterTopkParams));
+    gaudirt::generic::RouterTopkParams params{};
+    std::memcpy(&params, router_node.params.data(), sizeof(params));
+    assert(params.top_k == 4 && params.scoring_mode == 1 && params.renormalize == 1 &&
+           params.has_bias == 0 && params.routed_scale == 1.5f);
+  }
+
+  // Biased BF16 logits + BF16 bias: casts bias to FP32 and runs bf16 router GUID.
+  {
+    BucketProgram prog({1, 0},
+                       {FxNode::moe_router_topk(0, 1, 8, 1, false, 2.5f),
+                        FxNode{FxOp::moe_router_ids, {2}, std::monostate{}}},
+                       {2, 3});
+    g_state.clear_graph_records();
+    auto logits = make_dev_tensor({32, 256}, at::kBFloat16);
+    auto bias = make_dev_tensor({256}, at::kBFloat16);
+    auto out = prog.run({logits, bias});
+    assert(out.size() == 2);
+    assert(out[0].scalar_type() == at::kFloat && out[0].sizes().equals({32, 8}));
+    assert(out[1].scalar_type() == at::kInt && out[1].sizes().equals({32, 8}));
+    assert(count_guid("gk_moe_router_topk_bf16_v2") == 1);
+    assert(count_guid("gk_moe_router_topk_f32_v2") == 0);
+    assert(count_guid("cast_bf16_to_f32") == 1);
+    const auto& cast_node = find_single_node("cast_bf16_to_f32");
+    const auto& router_node = find_single_node("gk_moe_router_topk_bf16_v2");
+    assert(router_node.inputs.size() == 2 && router_node.outputs.size() == 2);
+    assert(router_node.inputs[1] == cast_node.outputs[0]);
+    const auto& bias_f32 = g_state.tensors.at(router_node.inputs[1]);
+    assert(bias_f32.dtype == syn_type_float && (bias_f32.sizes == std::vector<uint64_t>{256}));
+    assert(router_node.params.size() == sizeof(gaudirt::generic::RouterTopkParams));
+    gaudirt::generic::RouterTopkParams params{};
+    std::memcpy(&params, router_node.params.data(), sizeof(params));
+    assert(params.top_k == 8 && params.scoring_mode == 1 && params.renormalize == 0 &&
+           params.has_bias == 1 && params.routed_scale == 2.5f);
+  }
+}
+
+void test_fused_moe_and_gdn_supergraph_lowering() {
+  // 1. Router + FusedMoE inside a single BucketProgram (verifies row_count masking + stream vs MME).
+  {
+    BucketProgram prog(
+        {1, 1, 0, 0, 0, 0},
+        {FxNode::moe_router_topk(1, std::nullopt, 4, 0, true, 1.0f),
+         FxNode{FxOp::moe_router_ids, {6}, std::monostate{}},
+         FxNode::fused_moe(0, 2, 3, 6, 7, 4, 5, 1, 0, 0, 4)},
+        {8});
+    auto w13 = make_dev_tensor({8, 256, 256}, at::kFloat8_e4m3fn);
+    auto w2 = make_dev_tensor({8, 128, 256}, at::kFloat8_e4m3fn);
+    auto s13 = make_dev_tensor({8, 2, 2}, at::kFloat);
+    auto s2 = make_dev_tensor({8, 1, 2}, at::kFloat);
+
+    // M = 4 (bucket 4 <= 32, pairs = 4 <= 64): grouped stream path + row_count masking.
+    g_state.clear_graph_records();
+    auto out4 = prog.run({make_dev_tensor({4, 256}, at::kBFloat16),
+                          make_dev_tensor({4, 32}, at::kBFloat16),
+                          w13, w2, s13, s2});
+    assert(out4.size() == 1 && out4[0].sizes().equals({4, 256}));
+    assert(count_guid("gk_moe_router_topk_bf16_v2") == 1);
+    assert(count_guid("range_i32") == 1);
+    assert(count_guid("gk_moe_group_pairs_i32_v1") == 1);
+    assert(count_guid("gk_moe_stream_up_act_fp8_v1") == 1);
+    assert(count_guid("gk_moe_stream_down_acc_fp8_v1") == 1);
+    assert(count_guid("batch_gemm") == 0);
+
+    // M = 128 (bucket 128 > 32): zero-overflow virtual-tile 3D batch_gemm MME path.
+    g_state.clear_graph_records();
+    auto out128 = prog.run({make_dev_tensor({128, 256}, at::kBFloat16),
+                            make_dev_tensor({128, 32}, at::kBFloat16),
+                            w13, w2, s13, s2});
+    assert(out128.size() == 1 && out128[0].sizes().equals({128, 256}));
+    assert(count_guid("gk_moe_stripe_prepare_i32_v1") == 1);
+    assert(count_guid("gk_moe_tile_plan_i32_v1") == 1);
+    assert(count_guid("gk_moe_build_tables_i32_v1") == 1);
+    assert(count_guid("gather_fwd_bf16") == 1);
+    assert(count_guid("gk_fp8_gather_dequant_bf16_v1") == 2);
+    assert(count_guid("batch_gemm") == 2);
+    assert(count_guid("gk_silu_and_mul_bf16_v1") == 1);
+    assert(count_guid("gk_moe_final_acc_bf16_v1") == 1);
+  }
+
+  // 1b. Unified MXFP4 FusedMoE (quant_mode=2): EP-invariant (G*K)/E_total >= 1.5 crossover
+  // between LUT_256 TPC streaming (max_cnt=4) and lossless MXFP4->FP8 3D SRAM-MME.
+  {
+    BucketProgram prog(
+        {1, 1, 0, 0, 0, 0},
+        {FxNode::moe_router_topk(1, std::nullopt, 6, 0, true, 1.0f),
+         FxNode{FxOp::moe_router_ids, {6}, std::monostate{}},
+         FxNode::fused_moe(0, 2, 3, 6, 7, 4, 5, 2, 0, 0, 4)},
+        {8});
+    // E_local=96, EP=4 -> E_total=384, K=6, H=256, I=128
+    auto w13 = make_dev_tensor({96, 128, 256}, at::kByte);
+    auto w2 = make_dev_tensor({96, 64, 256}, at::kByte);
+    auto s13 = make_dev_tensor({96, 8, 256}, at::kByte);
+    auto s2 = make_dev_tensor({96, 4, 256}, at::kByte);
+
+    // M = 32 -> (32*6)/384 = 0.5 < 1.0 -> LUT_256 TPC stream (max_cnt=4)
+    g_state.clear_graph_records();
+    auto out32 = prog.run({make_dev_tensor({32, 256}, at::kBFloat16),
+                           make_dev_tensor({32, 384}, at::kBFloat16),
+                           w13, w2, s13, s2});
+    assert(out32.size() == 1 && out32[0].sizes().equals({32, 256}));
+    assert(count_guid("gk_moe_group_pairs_i32_v1") == 1);
+    assert(count_guid("gk_moe_stream_up_act_mxfp4_lut_v1") == 1);
+    assert(count_guid("gk_moe_stream_down_acc_mxfp4_lut_v1") == 1);
+    assert(count_guid("gk_moe_group_acc_bf16_v1") == 1);
+    assert(count_guid("batch_gemm") == 0);
+
+    // M = 64 -> (64*6)/384 = 1.0 >= 1.0 -> lossless MXFP4->FP8 3D SRAM-MME
+    g_state.clear_graph_records();
+    auto out64 = prog.run({make_dev_tensor({64, 256}, at::kBFloat16),
+                           make_dev_tensor({64, 384}, at::kBFloat16),
+                           w13, w2, s13, s2});
+    assert(out64.size() == 1 && out64[0].sizes().equals({64, 256}));
+    assert(count_guid("gk_mxfp4_col_exp_u8_v1") == 2);
+    assert(count_guid("gk_fp8_row_quant_bf16_v1") == 1);
+    assert(count_guid("gather_fwd_hf8") == 1);
+    assert(count_guid("gk_mxfp4_dequant_3d_lut_fp8_v1") == 2);
+    assert(count_guid("gk_mxfp4_dequant_3d_lut_bf16_v1") == 0);
+    assert(count_guid("batch_gemm") == 2);
+    assert(count_guid("gk_moe_scale_act_quant_fp8_v1") == 1);
+    assert(count_guid("gk_moe_final_acc_scaled_bf16_v1") == 1);
+  }
+
+  // 1c. Zero-workspace 800-TFLOP/s dynamic & static FxOp::fp8_linear lowering.
+  {
+    auto w = make_dev_tensor({384, 256}, at::kFloat8_e4m3fn);
+    auto s = make_dev_tensor({384}, at::kFloat);
+    auto b = make_dev_tensor({384}, at::kBFloat16);
+
+    // Dynamic 2D with bias
+    BucketProgram prog_dyn({1, 0, 0, 0}, {FxNode::fp8(0, 1, 2, 3)}, {4});
+    g_state.clear_graph_records();
+    auto yd = prog_dyn.run({make_dev_tensor({128, 256}, at::kBFloat16), w, s, b});
+    assert(yd.size() == 1 && yd[0].sizes().equals({128, 384}));
+    assert(count_guid("gk_fp8_row_quant_bf16_v1") == 1);
+    assert(count_guid("gemm") == 1);
+    assert(count_guid("gk_fp8_row_col_scale_bias_bf16_v1") == 1);
+    assert(count_guid("gk_fp8_token_quant_bf16_v1") == 0);
+
+    // Static 3D without bias (DiT static-shape compile)
+    BucketProgram prog_stat({0, 0, 0}, {FxNode::fp8(0, 1, 2, std::nullopt)}, {3});
+    g_state.clear_graph_records();
+    auto ys = prog_stat.run({make_dev_tensor({1, 4140, 256}, at::kBFloat16), w, s});
+    assert(ys.size() == 1 && ys[0].sizes().equals({1, 4140, 384}));
+    assert(count_guid("gk_fp8_row_quant_bf16_v1") == 1);
+    assert(count_guid("gemm") == 1);
+    assert(count_guid("gk_fp8_row_col_scale_bf16_v1") == 1);
+  }
+
+  // 1d. Coalesced multi-slice FxOp::slice_dim on non-inner axis emits 1 split node.
+  {
+    std::vector<FxNode> ops;
+    std::vector<int64_t> outs;
+    for (int64_t i = 0; i < 8; ++i) {
+      ops.push_back(FxNode::slice_dim(0, 1, i, 1));
+      outs.push_back(1 + i);
+    }
+    BucketProgram prog({1}, ops, outs);
+    g_state.clear_graph_records();
+    auto ys = prog.run({make_dev_tensor({5, 8, 256}, at::kBFloat16)});
+    assert(ys.size() == 8);
+    for (const auto& y : ys) assert(y.sizes().equals({5, 1, 256}));
+    assert(count_guid("split") == 1);
+  }
+
+  // 2. GDN Attn inside BucketProgram: RMW shared_slot section aliasing + decode split + prefill WY.
+  {
+    const int64_t h = 2, hv = 4, k = 128, v = 128;
+    const int64_t d_total = 2 * h * k + hv * v;  // 1024
+    auto conv_st = make_dev_tensor({16, d_total, 3}, at::kBFloat16);
+    auto wt = make_dev_tensor({4, d_total}, at::kFloat);
+    auto bias = make_dev_tensor({d_total}, at::kFloat);
+    auto alog = make_dev_tensor({hv}, at::kFloat);
+    auto dtb = make_dev_tensor({hv}, at::kFloat);
+    auto ssm_st = make_dev_tensor({16, hv, v, k}, at::kFloat);
+    auto qsl_cap = make_dev_tensor({129}, at::kInt);
+    auto cidx_cap = make_dev_tensor({128}, at::kInt);
+    auto hinit_cap = make_dev_tensor({128}, at::kInt);
+
+    // Decode (is_decode = true): slices static cap=128 metadata to t_bucket=8 and masks via row_count.
+    BucketProgram dec_prog(
+        {1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0},
+        {FxNode::gdn_attn(0, 1, 2, 9, 3, 4, 10, 11, 5, 6, 7, 8,
+                          h, hv, k, v, true, 0, true, 0.0883883f)},
+        {12});
+    g_state.clear_graph_records();
+    auto dec_out = dec_prog.run({make_dev_tensor({6, d_total}, at::kBFloat16),
+                                 conv_st, wt,
+                                 make_dev_tensor({6, hv}, at::kBFloat16),
+                                 make_dev_tensor({6, hv}, at::kBFloat16),
+                                 qsl_cap, cidx_cap, hinit_cap, ssm_st,
+                                 bias, alog, dtb});
+    assert(dec_out.size() == 1 && dec_out[0].sizes().equals({6, hv, v}));
+    assert(count_guid("gk_causal_conv1d_update_bf16_v1") == 1);
+    assert(count_guid("gk_gdn_recurrent_f32_v1") == 1);
+    assert(count_guid("range_i32") == 1);
+    const auto& conv_node = find_single_node("gk_causal_conv1d_update_bf16_v1");
+    const auto& rec_node = find_single_node("gk_gdn_recurrent_f32_v1");
+    assert(g_state.tensors.at(conv_node.inputs[4]).section ==
+           g_state.tensors.at(conv_node.outputs[0]).section);
+    assert(g_state.tensors.at(rec_node.inputs[10]).section ==
+           g_state.tensors.at(rec_node.outputs[0]).section);
+
+    // Prefill (is_decode = false, T = 128, static cap = 128): force_wy_eligible triggers WY batch_gemm!
+    BucketProgram ext_prog(
+        {1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0},
+        {FxNode::gdn_attn(0, 1, 2, 9, 3, 4, 10, 11, 5, 6, 7, 8,
+                          h, hv, k, v, true, 0, false, 0.0883883f)},
+        {12});
+    g_state.clear_graph_records();
+    auto ext_out = ext_prog.run({make_dev_tensor({128, d_total}, at::kBFloat16),
+                                 conv_st, wt,
+                                 make_dev_tensor({128, hv}, at::kBFloat16),
+                                 make_dev_tensor({128, hv}, at::kBFloat16),
+                                 qsl_cap, cidx_cap, hinit_cap, ssm_st,
+                                 bias, alog, dtb});
+    assert(ext_out.size() == 1 && ext_out[0].sizes().equals({128, hv, v}));
+    assert(count_guid("gk_causal_conv1d_fn_bf16_v1") == 1);
+    assert(count_guid("gk_gdn_wy_prep_v1") == 1);
+    assert(count_guid("gk_gdn_wy_solve64_v1") == 1);
+    assert(count_guid("gk_gdn_wy_scan_f32_v1") == 1);
+    assert(count_guid("batch_gemm") == 6);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -712,6 +969,8 @@ int main() {
   test_prefill_fp16_1k_biased_bf16_and_fp32();
   test_3d_activation_threshold_and_reshapes();
   test_large_n_accum_budget_column_tiling();
+  test_moe_router_topk_fused_lowering();
+  test_fused_moe_and_gdn_supergraph_lowering();
 
   gaudirt::generic::g_ctx.reset();
   std::cout << "block_fp8_hybrid_lowering_unit_test PASSED (" << g_state.launches

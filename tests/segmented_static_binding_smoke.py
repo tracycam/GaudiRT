@@ -116,7 +116,44 @@ def main():
     model.out = torch.nn.Parameter(torch.ones((256, 256), dtype=torch.bfloat16).to("gaudirt"), False)
     replaced = compiled(*args).cpu()
     assert len(captures) == 2 and not torch.equal(changed_storage, replaced), len(captures)
-    print("static bindings, output alias lifetime, cache release and parameter replacement passed", flush=True)
+
+    # Nested nn.ModuleList / DictGuardManager parameters and buffers must also bind statically.
+    class NestedBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter((torch.randn(256, 256) * .025).to(torch.bfloat16).to("gaudirt"), False)
+            self.register_buffer("scale", torch.ones(256, dtype=torch.bfloat16).to("gaudirt"))
+
+        def forward(self, h):
+            return F.linear(h, self.w) * self.scale
+
+    class NestedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([NestedBlock(), NestedBlock()])
+
+        def forward(self, h, q, k, v):
+            for layer in self.layers:
+                h = layer(h)
+            y = F.scaled_dot_product_attention(q, k, v)
+            return h, y
+
+    captures.clear()
+    bound_calls.clear()
+    bindings.clear()
+    nested = NestedModel()
+    compiled_nested = compiler.compile(nested, dynamic_arg_indices=(0,))
+    q = torch.randn(1, 2, 1, 64, dtype=torch.bfloat16).to("gaudirt")
+    k = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16).to("gaudirt")
+    v = torch.randn(1, 2, 4, 64, dtype=torch.bfloat16).to("gaudirt")
+    h0, _ = compiled_nested(x, q, k, v)
+    h1, _ = compiled_nested(x, q, k, v)
+    assert torch.equal(h0.cpu(), h1.cpu())
+    assert bindings and bindings[0][0] == 4 and bound_calls == [4], (bindings, bound_calls)
+    nested.layers[0].w = torch.nn.Parameter(torch.zeros((256, 256), dtype=torch.bfloat16).to("gaudirt"), False)
+    h2, _ = compiled_nested(x, q, k, v)
+    assert len(captures) == 2 and torch.count_nonzero(h2.cpu()) == 0, len(captures)
+    print("static bindings, nested ModuleList binding, output alias lifetime, cache release and parameter replacement passed", flush=True)
 
 
 if __name__ == "__main__":

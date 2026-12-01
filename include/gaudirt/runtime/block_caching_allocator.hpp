@@ -9,6 +9,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace gaudirt::runtime {
@@ -66,6 +68,8 @@ class BlockCachingAllocator {
   std::unique_ptr<EventPool> owned_events_;
   EventPool& events_;
   Blocks blocks_;
+  // Ordered by (bytes, address) for O(log F) best-fit allocation and O(1) largest_free_block.
+  std::set<std::pair<uint64_t, uint64_t>> free_by_size_;
   mutable std::mutex mutex_;
 };
 

@@ -57,17 +57,23 @@ CastType cast_type(at::ScalarType type) {
   switch (type) {
     case at::kBFloat16: return {syn_type_bf16, "bf16"};
     case at::kFloat: return {syn_type_float, "f32"};
+    case at::kFloat8_e4m3fn: return {syn_type_fp8_143, "hf8"};
     case at::kInt: return {syn_type_int32, "i32"};
     case at::kLong: return {syn_type_int64, "i64"};
-    case at::kBool: return {syn_type_uint8, "u8"};
+    case at::kBool:
+    case at::kByte:
+      return {syn_type_uint8, "u8"};
     default: TORCH_CHECK(false, "GaudiRT: unsupported cast dtype");
   }
 }
 
 bool supported_cast(at::ScalarType from, at::ScalarType to) {
   return
-      (from == at::kBFloat16 && (to == at::kFloat || to == at::kInt || to == at::kLong)) ||
-      (from == at::kFloat && (to == at::kBFloat16 || to == at::kInt || to == at::kLong)) ||
+      (from == at::kBFloat16 &&
+       (to == at::kFloat || to == at::kFloat8_e4m3fn || to == at::kInt || to == at::kLong)) ||
+      (from == at::kFloat &&
+       (to == at::kBFloat16 || to == at::kFloat8_e4m3fn || to == at::kInt || to == at::kLong)) ||
+      (from == at::kFloat8_e4m3fn && (to == at::kBFloat16 || to == at::kFloat)) ||
       (from == at::kInt && (to == at::kBFloat16 || to == at::kFloat || to == at::kLong)) ||
       (from == at::kLong && (to == at::kInt || to == at::kFloat || to == at::kBFloat16)) ||
       (from == at::kBool && (to == at::kBFloat16 || to == at::kFloat ||
@@ -223,10 +229,18 @@ at::Tensor& fill(at::Tensor& tensor, const at::Scalar& scalar) {
   uint64_t pattern = 0;
   switch (tensor.scalar_type()) {
     case at::kBool: pattern = scalar.to<bool>(); break;
+    case at::kByte: pattern = scalar.to<uint8_t>(); break;
+    case at::kChar: pattern = static_cast<uint8_t>(scalar.to<int8_t>()); break;
+    case at::kFloat8_e4m3fn: pattern = scalar.to<c10::Float8_e4m3fn>().x; break;
+    case at::kFloat8_e5m2: pattern = scalar.to<c10::Float8_e5m2>().x; break;
+    case at::kFloat8_e8m0fnu: pattern = scalar.to<c10::Float8_e8m0fnu>().x; break;
+    case at::kShort: pattern = static_cast<uint16_t>(scalar.to<int16_t>()); break;
+    case at::kHalf: pattern = scalar.to<c10::Half>().x; break;
     case at::kBFloat16: pattern = scalar.to<c10::BFloat16>().x; break;
     case at::kFloat: pattern = std::bit_cast<uint32_t>(scalar.to<float>()); break;
     case at::kInt: pattern = std::bit_cast<uint32_t>(scalar.to<int32_t>()); break;
     case at::kLong: pattern = std::bit_cast<uint64_t>(scalar.to<int64_t>()); break;
+    case at::kDouble: pattern = std::bit_cast<uint64_t>(scalar.to<double>()); break;
     default: TORCH_CHECK(false, "GaudiRT: fill dtype is not implemented");
   }
   if (width == 1) pattern = (pattern & 0xff) * uint64_t{0x01010101};
@@ -289,7 +303,27 @@ void cast_direct(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
   auto target = address_of(dst, *ctx);
   at::assert_no_overlap(dst, src);
   const uint64_t count = static_cast<uint64_t>(src.numel());
-  TORCH_CHECK(count <= (1ULL << 30), "GaudiRT: cast tensor exceeds max supported elements");
+  constexpr uint64_t kMaxCastChunk = 1ULL << 28;
+  if (count > kMaxCastChunk) {
+    at::Tensor src_c = src;
+    if (!src_c.is_contiguous()) {
+      auto staged = at::empty(src.sizes(), src.options());
+      copy(staged, src, true);
+      src_c = std::move(staged);
+    }
+    const bool dst_contig = dst.is_contiguous();
+    at::Tensor dst_c = dst_contig ? dst : at::empty(dst.sizes(), dst.options());
+    auto src_1d = src_c.view({static_cast<int64_t>(count)});
+    auto dst_1d = dst_c.view({static_cast<int64_t>(count)});
+    for (uint64_t off = 0; off < count; off += kMaxCastChunk) {
+      const int64_t len = static_cast<int64_t>(std::min<uint64_t>(kMaxCastChunk, count - off));
+      auto s_chunk = src_1d.narrow(0, static_cast<int64_t>(off), len);
+      auto d_chunk = dst_1d.narrow(0, static_cast<int64_t>(off), len);
+      cast_direct(d_chunk, s_chunk, /*non_blocking=*/true);
+    }
+    if (!dst_contig) copy(dst, dst_c, /*non_blocking=*/true);
+    return;
+  }
   const uint64_t max_count = std::max<uint64_t>(65536ULL, std::bit_ceil(count));
   std::lock_guard lock(ctx->cold_mutex);
   auto& recipe = cast_recipe(*ctx, max_count, src.scalar_type(), dst.scalar_type());
@@ -319,7 +353,7 @@ void cast_direct(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
     dma_copy(target, &layout, output->address, nullptr, 0, dst.numel(), dst.element_size(),
              stream, DRAM_TO_DRAM);
   }
-  if (!non_blocking) ctx->synchronize_stream();
+  (void)non_blocking;
 }
 
 at::Tensor compare(const at::Tensor& a, const at::Tensor& b, const char* op);
@@ -457,6 +491,248 @@ void cast_device(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
   cast_direct(dst, src, non_blocking);
 }
 
+namespace {
+
+bool try_device_transpose_copy(Context& ctx, const at::Tensor& dst, const at::Tensor& src,
+                               uint64_t dst_addr, uint64_t src_addr, synStreamHandle stream) {
+  if (!dst.is_contiguous() || src.is_contiguous()) return false;
+  if (dst_addr % BlockCachingAllocator::kAlignment != 0 ||
+      src_addr % BlockCachingAllocator::kAlignment != 0) {
+    return false;
+  }
+  synDataType syn_dtype;
+  const char* type_name = nullptr;
+  switch (src.scalar_type()) {
+    case at::kBFloat16: syn_dtype = syn_type_bf16; type_name = "bf16"; break;
+    case at::kFloat: syn_dtype = syn_type_float; type_name = "f32"; break;
+    case at::kInt: syn_dtype = syn_type_int32; type_name = "i32"; break;
+    case at::kBool:
+    case at::kByte: syn_dtype = syn_type_uint8; type_name = "u8"; break;
+    case at::kFloat8_e4m3fn: syn_dtype = syn_type_fp8_143; type_name = "fp8"; break;
+    default: return false;
+  }
+  // Squeeze size-1 dimensions so pure permutations of rank <= 5 (even with extra unit dims)
+  // map cleanly to Synapse hardware transpose.
+  std::vector<int64_t> eff_dims;
+  eff_dims.reserve(static_cast<size_t>(src.dim()));
+  for (int64_t d = 0; d < src.dim(); ++d) {
+    if (src.size(d) > 1) eff_dims.push_back(d);
+  }
+  const size_t k = eff_dims.size();
+  if (k < 2 || k > 5) return false;
+
+  std::vector<size_t> order(k);
+  for (size_t i = 0; i < k; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return src.stride(eff_dims[a]) > src.stride(eff_dims[b]);
+  });
+
+  int64_t expected = 1;
+  for (size_t j = k; j-- > 0;) {
+    const int64_t d = eff_dims[order[j]];
+    if (src.stride(d) != expected) return false;
+    const int64_t sz = src.size(d);
+    if (sz <= 0 || static_cast<uint64_t>(sz) > UINT32_MAX) return false;
+    expected *= sz;
+  }
+  if (expected != src.numel()) return false;
+
+  std::vector<size_t> inv_order(k);
+  for (size_t j = 0; j < k; ++j) inv_order[order[j]] = j;
+
+  // Build Synapse FCD-first dims and permutation where out_syn[b] = in_syn[perm[b]].
+  std::vector<uint64_t> in_syn(k), out_syn(k);
+  synTransposeParams tp{};
+  tp.tensorDim = static_cast<unsigned>(k);
+  for (size_t a = 0; a < k; ++a) {
+    in_syn[a] = static_cast<uint64_t>(src.size(eff_dims[order[k - 1 - a]]));
+    out_syn[a] = static_cast<uint64_t>(src.size(eff_dims[k - 1 - a]));
+    tp.permutation[a] = static_cast<TransposePermutationDim>(k - 1 - inv_order[k - 1 - a]);
+  }
+
+  std::ostringstream sig;
+  sig << "tp_copy_v1:" << type_name << ":" << k;
+  for (size_t a = 0; a < k; ++a) sig << ":" << in_syn[a];
+  sig << ":p";
+  for (size_t a = 0; a < k; ++a) sig << static_cast<unsigned>(tp.permutation[a]);
+  const auto sig_str = sig.str();
+  const auto hash = common::sha256_bytes(reinterpret_cast<const uint8_t*>(sig_str.data()),
+                                         sig_str.size());
+  const std::string key = "cold_tp_copy_" + hash;
+
+  ColdRecipe* recipe_ptr = nullptr;
+  {
+    std::lock_guard lock(ctx.cold_mutex);
+    auto found = ctx.cold_recipes.find(key);
+    if (found != ctx.cold_recipes.end()) {
+      recipe_ptr = found->second.get();
+    } else {
+      auto recipe = std::make_unique<ColdRecipe>(2);
+      {
+        SynapseGraphBuilder builder("tpc_" + hash.substr(0, 12), *recipe);
+        auto in_t = builder.tensor(syn_dtype, in_syn, 0);
+        auto out_t = builder.tensor(syn_dtype, out_syn, 1);
+        builder.node(NodeSpec{"transpose", {in_t}, {out_t}, tp});
+        builder.compile(ctx.cache, key);
+      }
+      auto [it, inserted] = ctx.cold_recipes.emplace(key, std::move(recipe));
+      TORCH_CHECK(inserted, "GaudiRT: duplicate transpose copy recipe");
+      recipe_ptr = it->second.get();
+    }
+  }
+
+  auto bindings = recipe_ptr->tensors;
+  bindings[0].pTensorAddress = src_addr;
+  bindings[1].pTensorAddress = dst_addr;
+  std::unique_ptr<TemporaryDevice> workspace;
+  if (recipe_ptr->workspace) {
+    workspace = std::make_unique<TemporaryDevice>(ctx, recipe_ptr->workspace);
+    ctx.allocator.record_stream(workspace->address, stream);
+  }
+  TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(),
+                        workspace ? workspace->address : 0, recipe_ptr->recipe, 0) == synSuccess,
+              "GaudiRT: transpose copy launch failed");
+  return true;
+}
+
+bool try_device_strided_view_copy(Context& ctx, const at::Tensor& dst, const at::Tensor& src,
+                                  uint64_t dst_addr, uint64_t src_addr, synStreamHandle stream) {
+  if (!dst.is_contiguous() || src.is_contiguous()) return false;
+  if (dst_addr % BlockCachingAllocator::kAlignment != 0) return false;
+  synDataType syn_dtype;
+  const char* type_name = nullptr;
+  switch (src.scalar_type()) {
+    case at::kBFloat16: syn_dtype = syn_type_bf16; type_name = "bf16"; break;
+    case at::kHalf: syn_dtype = syn_type_fp16; type_name = "f16"; break;
+    case at::kFloat: syn_dtype = syn_type_float; type_name = "f32"; break;
+    case at::kInt: syn_dtype = syn_type_int32; type_name = "i32"; break;
+    case at::kBool:
+    case at::kByte: syn_dtype = syn_type_uint8; type_name = "u8"; break;
+    case at::kFloat8_e4m3fn: syn_dtype = syn_type_fp8_143; type_name = "fp8"; break;
+    default: return false;
+  }
+  const uint64_t elem_size = static_cast<uint64_t>(src.element_size());
+  const uint64_t aligned_src = src_addr & ~(BlockCachingAllocator::kAlignment - 1ULL);
+  const uint64_t byte_off = src_addr - aligned_src;
+  if (byte_off % elem_size != 0) return false;
+  const uint64_t base_offset = byte_off / elem_size;
+
+  std::vector<uint64_t> eff_sizes, eff_strides;
+  eff_sizes.reserve(static_cast<size_t>(src.dim()));
+  eff_strides.reserve(static_cast<size_t>(src.dim()));
+  for (int64_t d = 0; d < src.dim(); ++d) {
+    const int64_t sz = src.size(d);
+    const int64_t st = src.stride(d);
+    if (sz <= 1) continue;
+    if (st < 0) return false;
+    const uint64_t usz = static_cast<uint64_t>(sz);
+    const uint64_t ust = static_cast<uint64_t>(st);
+    if (!eff_sizes.empty() && ust > 0 && eff_strides.back() == ust * usz) {
+      eff_sizes.back() *= usz;
+      eff_strides.back() = ust;
+    } else if (!eff_sizes.empty() && eff_strides.back() == 0 && ust == 0) {
+      eff_sizes.back() *= usz;
+    } else {
+      eff_sizes.push_back(usz);
+      eff_strides.push_back(ust);
+    }
+  }
+  if (eff_sizes.empty()) {
+    eff_sizes.push_back(1);
+    eff_strides.push_back(1);
+  }
+  const size_t k = eff_sizes.size();
+  if (k > 5) return false;
+
+  // For tiny chunk counts (<= 4 contiguous DMA runs), raw dma_copy avoids recipe compile.
+  uint64_t dma_runs = 1;
+  const size_t outer_end = (eff_strides.back() == 1) ? (k - 1) : k;
+  for (size_t i = 0; i < outer_end; ++i) {
+    if (dma_runs > 4) break;
+    dma_runs *= eff_sizes[i];
+  }
+  if (dma_runs <= 4) return false;
+
+  uint64_t max_off = base_offset;
+  bool has_zero_stride = false;
+  for (size_t i = 0; i < k; ++i) {
+    if (eff_sizes[i] > UINT32_MAX) return false;
+    if (eff_strides[i] == 0) {
+      has_zero_stride = true;
+    } else {
+      if (eff_strides[i] > UINT32_MAX) return false;
+      const uint64_t span = (eff_sizes[i] - 1ULL) * eff_strides[i];
+      if (span > UINT32_MAX - max_off) return false;
+      max_off += span;
+    }
+  }
+  const uint64_t in_elems = max_off + 1ULL;
+
+  std::vector<uint64_t> out_syn(k), base_syn(k);
+  synStridedOpParams sp{};
+  sp.baseOffset = base_offset;
+  for (size_t a = 0; a < k; ++a) {
+    const uint64_t sz = eff_sizes[k - 1 - a];
+    const uint64_t st = eff_strides[k - 1 - a];
+    out_syn[a] = sz;
+    base_syn[a] = (st == 0) ? 1ULL : sz;
+    sp.strides[a] = (st == 0) ? 1ULL : st;
+  }
+
+  std::ostringstream sig;
+  sig << "sv_copy_v1:" << type_name << ":" << k << ":" << in_elems << ":" << base_offset
+      << ":" << (has_zero_stride ? 1 : 0);
+  for (size_t a = 0; a < k; ++a) sig << ":" << out_syn[a] << "," << eff_strides[k - 1 - a];
+  const auto sig_str = sig.str();
+  const auto hash = common::sha256_bytes(reinterpret_cast<const uint8_t*>(sig_str.data()),
+                                         sig_str.size());
+  const std::string key = "cold_sv_copy_" + hash;
+
+  ColdRecipe* recipe_ptr = nullptr;
+  {
+    std::lock_guard lock(ctx.cold_mutex);
+    auto found = ctx.cold_recipes.find(key);
+    if (found != ctx.cold_recipes.end()) {
+      recipe_ptr = found->second.get();
+    } else {
+      auto recipe = std::make_unique<ColdRecipe>(2);
+      {
+        SynapseGraphBuilder builder("svc_" + hash.substr(0, 12), *recipe);
+        auto in_t = builder.tensor(syn_dtype, {in_elems}, 0);
+        auto out_t = builder.tensor(syn_dtype, out_syn, 1);
+        std::vector<unsigned char> sp_bytes(sizeof(sp));
+        std::memcpy(sp_bytes.data(), &sp, sizeof(sp));
+        if (!has_zero_stride) {
+          builder.node(NodeSpec{"strided_view", {in_t}, {out_t}, std::move(sp_bytes)});
+        } else {
+          auto mid_t = builder.tensor(syn_dtype, base_syn, -1);
+          builder.node(NodeSpec{"strided_view", {in_t}, {mid_t}, std::move(sp_bytes)});
+          builder.node(NodeSpec{"broadcast", {mid_t}, {out_t}, {}});
+        }
+        builder.compile(ctx.cache, key);
+      }
+      auto [it, inserted] = ctx.cold_recipes.emplace(key, std::move(recipe));
+      TORCH_CHECK(inserted, "GaudiRT: duplicate strided_view copy recipe");
+      recipe_ptr = it->second.get();
+    }
+  }
+
+  auto bindings = recipe_ptr->tensors;
+  bindings[0].pTensorAddress = aligned_src;
+  bindings[1].pTensorAddress = dst_addr;
+  std::unique_ptr<TemporaryDevice> workspace;
+  if (recipe_ptr->workspace) {
+    workspace = std::make_unique<TemporaryDevice>(ctx, recipe_ptr->workspace);
+    ctx.allocator.record_stream(workspace->address, stream);
+  }
+  TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(),
+                        workspace ? workspace->address : 0, recipe_ptr->recipe, 0) == synSuccess,
+              "GaudiRT: strided_view copy launch failed");
+  return true;
+}
+
+}  // namespace
+
 at::Tensor& copy(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
   if (dst.sizes() != src.sizes()) {
     auto expanded = src.expand(dst.sizes());
@@ -470,8 +746,19 @@ at::Tensor& copy(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
   TORCH_CHECK((dst_device || dst.device().is_cpu()) && (src_device || src.device().is_cpu()) &&
               (dst_device || src_device), "GaudiRT: unsupported copy devices");
   if (dst.scalar_type() != src.scalar_type()) {
-    TORCH_CHECK(supported_cast(src.scalar_type(), dst.scalar_type()),
-                "GaudiRT: requested dtype conversion is not implemented");
+    if (!supported_cast(src.scalar_type(), dst.scalar_type())) {
+      if (!src_device) {
+        auto converted = src.to(dst.scalar_type());
+        return copy(dst, converted, non_blocking);
+      }
+      if (!dst_device) {
+        auto host_tmp = at::empty(src.sizes(), dst.options().dtype(src.scalar_type()));
+        copy(host_tmp, src, false);
+        dst.copy_(host_tmp.to(dst.scalar_type()));
+        return dst;
+      }
+      TORCH_CHECK(false, "GaudiRT: requested device dtype conversion is not implemented");
+    }
     if (!src_device) {
       auto temporary = at::empty(src.sizes(), dst.options().dtype(src.scalar_type()));
       copy(temporary, src, true);
@@ -493,11 +780,17 @@ at::Tensor& copy(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
     at::assert_no_overlap(dst, src);
     ctx->allocator.record_stream(d, compute);
     ctx->allocator.record_stream(s, compute);
-    const Layout dl(dst), sl(src);
-    dma_copy(d, &dl, s, &sl, 0, src.numel(), src.element_size(), compute, DRAM_TO_DRAM);
-    if (!non_blocking) ctx->synchronize_stream();
+    if (!try_device_transpose_copy(*ctx, dst, src, d, s, compute) &&
+        !try_device_strided_view_copy(*ctx, dst, src, d, s, compute)) {
+      const Layout dl(dst), sl(src);
+      dma_copy(d, &dl, s, &sl, 0, src.numel(), src.element_size(), compute, DRAM_TO_DRAM);
+    }
     return dst;
   }
+  // Serialize concurrent H2D/D2H host-staging copies per device context so
+  // multi-threaded weight loaders do not race on shared DMA stream events or
+  // exhaust the bounded PinnedHostPool staging arena.
+  std::lock_guard copy_lock(ctx->copy_mutex);
   const uint64_t device = address_of(dst_device ? dst : src, *ctx);
   const uint64_t item = src.element_size();
   const uint64_t elements = src.numel();
@@ -550,7 +843,6 @@ at::Tensor& copy(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
     if (!temporary) {
       ready.record_and_wait(stream, compute);
     }
-    if (!non_blocking) ctx->synchronize_stream();
   } else {
     auto stream = ctx->device.d2h_stream();
     auto& ready = stream_state.d2h_reusable;

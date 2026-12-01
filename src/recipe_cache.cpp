@@ -136,9 +136,10 @@ synRecipeHandle compile_cached(synGraphHandle graph, const std::string& name,
                                const std::string& key, RecipeCache* cache) {
   synRecipeHandle recipe = cache != nullptr ? cache->load(key) : nullptr;
   if (recipe != nullptr) return recipe;
-  if (synGraphCompile(&recipe, graph, name.c_str(), nullptr) != synSuccess ||
-      recipe == nullptr) {
-    throw std::runtime_error("RecipeCache: graph compilation failed for " + name);
+  const synStatus status = synGraphCompile(&recipe, graph, name.c_str(), nullptr);
+  if (status != synSuccess || recipe == nullptr) {
+    throw std::runtime_error("RecipeCache: graph compilation failed for " + name +
+                             " status=" + std::to_string(static_cast<int>(status)));
   }
   if (cache != nullptr) cache->save(recipe, key);
   return recipe;
@@ -153,7 +154,8 @@ void initialize_launch_tensor_ids(synRecipeHandle recipe,
   uint32_t recipe_count = 0;
   if (synTensorRetrieveLaunchAmount(recipe, &recipe_count) != synSuccess ||
       recipe_count != count) {
-    throw std::runtime_error("initialize_launch_tensor_ids: tensor count mismatch");
+    throw std::runtime_error("initialize_launch_tensor_ids: tensor count mismatch (recipe=" +
+                             std::to_string(recipe_count) + " expected=" + std::to_string(count) + ")");
   }
   if (count == 0) return;
   std::vector<uint64_t> ids(count, 0);

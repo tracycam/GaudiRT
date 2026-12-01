@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 832ULL * 1024 * 1024);
     RecipeCache cache(argv[1]);
     const auto q_addr = arena.allocate(q.size() * 2);

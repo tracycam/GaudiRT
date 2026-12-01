@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     const std::array<int32_t, 3> header{static_cast<int32_t>(valid_rows),
                                         static_cast<int32_t>(visible_keys), 0};
     std::vector<uint16_t> output(scores.size(), 0x7fc0);
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 32ULL * 1024 * 1024);
     RecipeCache cache(argv[1]);
     const auto scores_addr = arena.allocate(scores.size() * 4);

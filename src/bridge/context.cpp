@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "context.hpp"
+
+#include "gaudirt/runtime/dma_transfer.hpp"
 #include "attention_plan.hpp"
 #include "segmented_runner.hpp"
 
@@ -62,6 +64,23 @@ StreamRegistry::StreamState& StreamRegistry::state(c10::StreamId id) {
   return *streams_[static_cast<size_t>(id)];
 }
 
+StreamRegistry::StreamState* StreamRegistry::find(synStreamHandle handle) {
+  if (handle == primary_->handle) return primary_;
+  std::lock_guard lock(mutex_);
+  for (const auto& stream : streams_) {
+    if (stream->handle == handle) return stream.get();
+  }
+  return nullptr;
+}
+
+std::vector<StreamRegistry::StreamState*> StreamRegistry::all_states() {
+  std::lock_guard lock(mutex_);
+  std::vector<StreamState*> result;
+  result.reserve(streams_.size());
+  for (const auto& stream : streams_) result.push_back(stream.get());
+  return result;
+}
+
 void StreamRegistry::synchronize() {
   std::lock_guard lock(mutex_);
   for (const auto& stream : streams_)
@@ -85,6 +104,7 @@ Context::~Context() {
     synStreamSynchronize(device.d2h_stream());
   }
   trim_segment_outputs();
+  trim_stream_workspaces();
   if (comm_teardown) {
     try { comm_teardown(unwinding); } catch (...) {}
     comm_teardown = nullptr;
@@ -111,6 +131,7 @@ void Context::synchronize_stream() {
 void Context::synchronize_all() { streams.synchronize(); device.synchronize_all(); }
 
 void Context::prepare_stream(synStreamHandle stream) {
+  runtime::dma_transfer_prepare(stream);
   allocator.prepare_stream(stream);
   pinned.prepare_stream(stream);
   attention_staging_pool->prepare_stream(stream);
@@ -129,6 +150,45 @@ runtime::GraphPool& Context::ensure_graph_pool(uint64_t budget, synStreamHandle 
     graph_pool = std::move(pool);
   }
   return *graph_pool;
+}
+
+Context::StreamWorkspace Context::acquire_stream_workspace(synStreamHandle stream, uint64_t bytes) {
+  if (bytes == 0) return {};
+  auto* st = (stream == device.compute_stream()) ? streams.primary_state() : streams.find(stream);
+  TORCH_CHECK(st != nullptr, "GaudiRT: unknown stream for recipe workspace");
+  std::unique_lock<std::mutex> wlock(st->workspace_mutex);
+  if (bytes <= st->workspace_bytes) {
+    return {std::move(wlock), st->workspace_address};
+  }
+  constexpr uint64_t kAlign = runtime::BlockCachingAllocator::kAlignment;
+  const uint64_t aligned_bytes = (std::max<uint64_t>(bytes, kAlign) + kAlign - 1) & ~(kAlign - 1);
+  std::lock_guard clock(cold_mutex);
+  if (!graph_pool) {
+    const uint64_t budget = std::min<uint64_t>(allocator.capacity_bytes() / 4, uint64_t{2} << 30);
+    TORCH_CHECK(budget >= kAlign, "GaudiRT FX: HBM budget is too small for graph temporaries");
+    ensure_graph_pool(budget, stream);
+  }
+  if (st->workspace_address != 0) {
+    graph_pool->free(st->workspace_address);
+    st->workspace_address = 0;
+    st->workspace_bytes = 0;
+  }
+  const uint64_t addr = graph_pool->allocate(aligned_bytes, stream);
+  st->workspace_address = addr;
+  st->workspace_bytes = aligned_bytes;
+  return {std::move(wlock), addr};
+}
+
+void Context::trim_stream_workspaces() {
+  for (auto* st : streams.all_states()) {
+    std::lock_guard wlock(st->workspace_mutex);
+    if (st->workspace_address != 0) {
+      std::lock_guard clock(cold_mutex);
+      if (graph_pool) graph_pool->free(st->workspace_address);
+      st->workspace_address = 0;
+      st->workspace_bytes = 0;
+    }
+  }
 }
 
 void Context::register_segment_outputs(const std::shared_ptr<SegmentOutputPool>& pool) {
@@ -181,6 +241,66 @@ uint64_t Context::row_count_address(uint32_t rows) {
     row_count_table = address;
   });
   return row_count_table + static_cast<uint64_t>(rows - 1) * 256;
+}
+
+uint64_t Context::zero_int32_address(uint32_t slot) {
+  TORCH_CHECK(slot < kZeroSlotCount, "GaudiRT: zero_int32_address slot out of range");
+  std::call_once(zero_int32_once, [&] {
+    auto h2d = device.h2d_stream();
+    const auto address = allocator.allocate(kZeroSlotsBytes, h2d);
+    try {
+      void* staging = pinned.allocate(kZeroSlotsBytes);
+      try {
+        std::memset(staging, 0, kZeroSlotsBytes);
+        pinned.copy_h2d(address, staging, kZeroSlotsBytes, h2d, false);
+      } catch (...) {
+        pinned.free(staging);
+        throw;
+      }
+      pinned.free(staging);
+    } catch (...) {
+      allocator.free(address);
+      throw;
+    }
+    zero_int32_slot = address;
+  });
+  return zero_int32_slot + static_cast<uint64_t>(slot) * 256ULL;
+}
+
+uint64_t Context::mxfp4_lut_address() {
+  std::call_once(mxfp4_lut_once, [&] {
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      return static_cast<uint16_t>(bits >> 16);
+    };
+    auto h2d = device.h2d_stream();
+    const auto address = allocator.allocate(kMxfp4LutBytes, h2d);
+    try {
+      void* staging = pinned.allocate(kMxfp4LutBytes);
+      try {
+        auto* dst = static_cast<uint16_t*>(staging);
+        for (int b = 0; b < 256; ++b) {
+          dst[2 * b] = f32_to_bf16(kE2M1[b & 15]);
+          dst[2 * b + 1] = f32_to_bf16(kE2M1[b >> 4]);
+        }
+        pinned.copy_h2d(address, staging, kMxfp4LutBytes, h2d, false);
+      } catch (...) {
+        pinned.free(staging);
+        throw;
+      }
+      pinned.free(staging);
+    } catch (...) {
+      allocator.free(address);
+      throw;
+    }
+    mxfp4_lut_slot = address;
+  });
+  return mxfp4_lut_slot;
 }
 
 std::filesystem::path Context::cache_path() {

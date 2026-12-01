@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,10 +34,47 @@ inline bool device_module_exists(uint32_t module_id) {
          module_ids.end();
 }
 
+inline std::string default_gc_kernel_path() {
+  constexpr const char* kSystemKernels = "/usr/lib/habanalabs/libtpc_kernels.so";
+  const auto probe = [](const std::filesystem::path& dir) -> std::string {
+    if (dir.empty()) return {};
+    const auto bundle = dir / "libgaudi_kernels_bundle.so";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(bundle, ec)) {
+      return bundle.string() + ":" + kSystemKernels;
+    }
+    return {};
+  };
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<const void*>(&device_module_exists), &info) && info.dli_fname) {
+    if (auto found = probe(std::filesystem::path(info.dli_fname).parent_path()); !found.empty()) {
+      return found;
+    }
+  }
+#ifdef GAUDIRT_DEFAULT_KERNEL_BUNDLE_PATH
+  {
+    const std::filesystem::path compiled(GAUDIRT_DEFAULT_KERNEL_BUNDLE_PATH);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(compiled, ec)) {
+      return compiled.string() + ":" + kSystemKernels;
+    }
+  }
+#endif
+  return kSystemKernels;
+}
+
+inline void ensure_gc_kernel_path() {
+  const char* cur = std::getenv("GC_KERNEL_PATH");
+  if (!cur || !*cur) {
+    const std::string resolved = default_gc_kernel_path();
+    setenv("GC_KERNEL_PATH", resolved.c_str(), 1);
+  }
+}
+
 class SynapseContext {
 public:
   explicit SynapseContext(uint32_t module_id = 0) {
-    setenv("GC_KERNEL_PATH", "/usr/lib/habanalabs/libtpc_kernels.so", 0);
+    ensure_gc_kernel_path();
     GAUDIRT_SYN_CHECK(synInitialize());
     if (!device_module_exists(module_id)) GAUDIRT_SYN_CHECK(synFail);
     synModuleId mod = static_cast<synModuleId>(module_id);

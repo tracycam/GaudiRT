@@ -8,6 +8,7 @@
 #include <torch/csrc/distributed/c10d/Types.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -20,7 +21,8 @@ class WorkGaudiRT final : public c10d::Work {
  public:
   WorkGaudiRT(int rank, c10d::OpType op_type, std::vector<at::Tensor> outputs,
               std::weak_ptr<Context> owner, uint32_t comm_id,
-              bool comm_active, bool host_sync);
+              bool comm_active, bool host_sync,
+              std::shared_ptr<std::atomic<bool>> aborted_flag = nullptr);
   ~WorkGaudiRT() override = default;
 
   bool isCompleted() override;
@@ -38,6 +40,7 @@ class WorkGaudiRT final : public c10d::Work {
   bool comm_active_ = false;
   bool host_sync_ = false;
   bool stream_waited_ = false;
+  std::shared_ptr<std::atomic<bool>> aborted_flag_;
 };
 
 class ProcessGroupGaudiRT final : public c10d::Backend {
@@ -141,8 +144,13 @@ class ProcessGroupGaudiRT final : public c10d::Backend {
   bool initialized_ = false;
   bool closed_ = false;
   uint32_t comm_id_ = 0;
+  uint64_t watch_token_ = 0;
+  std::shared_ptr<std::atomic<bool>> aborted_flag_;
   std::weak_ptr<Context> owner_;
 };
+
+void abort_all_process_groups(const std::string& reason);
+void stop_process_group_watcher();
 
 c10::intrusive_ptr<c10d::Backend> create_process_group_gaudirt(
     const c10::intrusive_ptr<c10d::Store>& store, int rank, int size,

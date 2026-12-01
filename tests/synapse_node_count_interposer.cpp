@@ -23,6 +23,11 @@ std::atomic<uint64_t> event_destroys{0};
 std::atomic<uint64_t> event_synchronizes{0};
 std::atomic<uint64_t> stream_event_creates{0};
 std::atomic<uint64_t> launches{0};
+std::atomic<uint64_t> stream_synchronizes{0};
+std::atomic<uint64_t> device_synchronizes{0};
+std::atomic<uint64_t> stream_queries{0};
+std::atomic<uint64_t> event_queries{0};
+std::atomic<uint64_t> blocking_copies{0};
 std::atomic<bool> launch_gate_enabled{false};
 std::mutex launch_gate_mutex;
 std::condition_variable launch_gate_cv;
@@ -40,6 +45,11 @@ extern "C" uint64_t gaudirt_test_event_destroy_count() { return event_destroys.l
 extern "C" uint64_t gaudirt_test_event_synchronize_count() { return event_synchronizes.load(); }
 extern "C" uint64_t gaudirt_test_stream_event_create_count() { return stream_event_creates.load(); }
 extern "C" uint64_t gaudirt_test_launch_count() { return launches.load(); }
+extern "C" uint64_t gaudirt_test_stream_synchronize_count() { return stream_synchronizes.load(); }
+extern "C" uint64_t gaudirt_test_device_synchronize_count() { return device_synchronizes.load(); }
+extern "C" uint64_t gaudirt_test_stream_query_count() { return stream_queries.load(); }
+extern "C" uint64_t gaudirt_test_event_query_count() { return event_queries.load(); }
+extern "C" uint64_t gaudirt_test_blocking_copy_count() { return blocking_copies.load(); }
 extern "C" void gaudirt_test_launch_gate_arm() {
   std::lock_guard lock(launch_gate_mutex);
   launch_gate_waiting = 0;
@@ -112,6 +122,67 @@ extern "C" synStatus SYN_API_CALL synStreamWaitEvent(
   }();
   if (stream == last_h2d_stream.load()) ++h2d_stream_waits;
   return real(stream, event, flags);
+}
+
+extern "C" synStatus SYN_API_CALL synStreamSynchronize(synStreamHandle stream) {
+  ++stream_synchronizes;
+  using Function = decltype(&synStreamSynchronize);
+  static const auto real = [] {
+    void* library = dlopen("libSynapse.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) std::abort();
+    return reinterpret_cast<Function>(dlsym(library, "synStreamSynchronize"));
+  }();
+  return real(stream);
+}
+
+extern "C" synStatus SYN_API_CALL synDeviceSynchronize(synDeviceId device) {
+  ++device_synchronizes;
+  using Function = decltype(&synDeviceSynchronize);
+  static const auto real = [] {
+    void* library = dlopen("libSynapse.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) std::abort();
+    return reinterpret_cast<Function>(dlsym(library, "synDeviceSynchronize"));
+  }();
+  return real(device);
+}
+
+// A polling wait is a host wait too, and a blocking copy is one by definition.
+extern "C" synStatus SYN_API_CALL synStreamQuery(const synStreamHandle stream) {
+  ++stream_queries;
+  using Function = decltype(&synStreamQuery);
+  static const auto real = [] {
+    void* library = dlopen("libSynapse.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) std::abort();
+    return reinterpret_cast<Function>(dlsym(library, "synStreamQuery"));
+  }();
+  return real(stream);
+}
+
+extern "C" synStatus SYN_API_CALL synEventQuery(const synEventHandle event) {
+  ++event_queries;
+  using Function = decltype(&synEventQuery);
+  static const auto real = [] {
+    void* library = dlopen("libSynapse.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) std::abort();
+    return reinterpret_cast<Function>(dlsym(library, "synEventQuery"));
+  }();
+  return real(event);
+}
+
+// This API has no blocking synMemCopy; every copy is synMemCopyAsync or its
+// multiple form, so both are counted as copies (d2h/h2d above and here).
+extern "C" synStatus SYN_API_CALL synMemCopyAsyncMultiple(
+    const synStreamHandle stream, const uint64_t* src, const uint64_t* size,
+    const uint64_t* dst, const synDmaDir direction, const uint64_t count) {
+  using Function = decltype(&synMemCopyAsyncMultiple);
+  static const auto real = [] {
+    void* library = dlopen("libSynapse.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!library) std::abort();
+    return reinterpret_cast<Function>(dlsym(library, "synMemCopyAsyncMultiple"));
+  }();
+  if (direction == DRAM_TO_HOST) ++d2h_copies;
+  else if (direction == HOST_TO_DRAM) ++h2d_copies;
+  return real(stream, src, size, dst, direction, count);
 }
 
 extern "C" synStatus SYN_API_CALL synEventCreate(synEventHandle* event, synDeviceId device, uint32_t flags) {

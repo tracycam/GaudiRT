@@ -25,7 +25,7 @@ int main() {
     const auto destroys = reinterpret_cast<uint64_t (*)()>(dlsym(RTLD_DEFAULT, "gaudirt_test_event_destroy_count"));
     if (!creates || !destroys) throw std::runtime_error("event counter interposer is required");
     constexpr uint64_t steps = 512, bytes = 256;
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 4ULL * 1024 * 1024);
     BlockCachingAllocator pool(runtime.device_id(), bytes);
     void* memory = nullptr;

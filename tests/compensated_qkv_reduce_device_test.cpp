@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     throw std::invalid_argument("expected optional --include-subnormal");
   const bool include_subnormal = argc == 2;
   constexpr unsigned columns = 1024, rows = 32, groups = 2;
-  DeviceRuntime runtime(DeviceRuntime::Config{});
+  DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
   gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 64ULL * 1024 * 1024);
   synGraphHandle graph = nullptr;
   synRecipeHandle recipe = nullptr;

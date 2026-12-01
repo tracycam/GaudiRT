@@ -893,6 +893,13 @@ synStatus synSectionSetRMW(synSectionHandle s, bool rmw) {
   static_cast<MockSection*>(s)->rmw = rmw;
   return synSuccess;
 }
+synStatus synDeviceGetAttribute(uint64_t* value, const synDeviceAttribute* attribute,
+                                unsigned count, synDeviceId) {
+  if (!value || !attribute || count != 1) return synFail;
+  if (*attribute != DEVICE_ATTRIBUTE_MAX_RMW_SIZE) return synFail;
+  *value = 16ULL << 20;
+  return synSuccess;
+}
 
 synStatus synTensorCreate(synTensor* out, const synTensorDescriptor* desc,
                           const synSectionHandle sec, uint64_t offset) {
@@ -1330,7 +1337,8 @@ size_t run_synthetic_block(Context& ctx, uint32_t num_tiles, uint32_t q_bucket, 
   plan.address = ctx.allocator.allocate(plan.bytes, ctx.stream());
 
   const uint64_t q_addr = ctx.allocator.allocate(static_cast<uint64_t>(q_bucket) * q_heads * head_dim * 2, ctx.stream());
-  const uint64_t pool_addr = ctx.allocator.allocate(2ULL * kPagedKvDescriptorSlots * kv_heads * head_dim * 2, ctx.stream());
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
+  const uint64_t pool_addr = ctx.allocator.allocate(2ULL * desc_slots * kv_heads * head_dim * 2, ctx.stream());
   const uint64_t out_addr = ctx.allocator.allocate(static_cast<uint64_t>(q_bucket) * q_heads * head_dim * 2, ctx.stream());
 
   mock().reset_counters();
@@ -1512,8 +1520,9 @@ int main() {
     const int64_t ctx_len = dec_case.first;
     auto sched = build_schedule(ctx_len - 1, 1, 65536, 32768, kQHeads, kKvHeads, kHeadDim);
     const auto& plan = attention_plan_data(sched.plan_tensor, ctx);
-    assert(plan.blocks.size() == 1 && plan.blocks[0].tiles.size() == 1);
-    assert(plan.blocks[0].kv_bucket == dec_case.second);
+    assert(plan.batched_decode.enabled);
+    assert(plan.batched_decode.batch_bucket == 1);
+    assert(plan.batched_decode.kv_bucket == dec_case.second);
     assert(plan.scratch_bytes == 0);
     auto q = make_device_tensor({1, kQHeads * kHeadDim}, at::kBFloat16);
     auto k = make_device_tensor({1, kKvHeads * kHeadDim}, at::kBFloat16);

@@ -37,6 +37,7 @@ struct CommGroup {
   std::string group_name;
   bool initialized = false;
   bool destroyed = false;
+  bool aborted = false;
   hcclComm_t comm = nullptr;
   synStreamHandle comm_stream = nullptr;
   runtime::StreamEvent compute_to_comm;
@@ -54,7 +55,11 @@ struct HcclTransferSpec {
 
 class CommunicatorRegistry {
  public:
-  static constexpr uint64_t kMaxGatherReduceBytes = 128ULL << 20;
+  // Deterministic all_gather + rank_sum avoids small-message HCCL reduction drift
+  // (e.g. decode M<=64, control/AdaLN tables), while medium/large tensors (>=2 MiB/rank
+  // at TP=4) route directly to native hcclAllReduce at ~106-110 GB/s busbw (3x faster
+  // than 4x-traffic all_gather + rank_sum).
+  static constexpr uint64_t kMaxGatherReduceBytes = 8ULL << 20;
 
   CommunicatorRegistry() = default;
   ~CommunicatorRegistry() = default;
@@ -67,9 +72,11 @@ class CommunicatorRegistry {
 
   uint64_t ensure_scratch(Context& ctx, CommGroup& grp, uint64_t bytes, synStreamHandle stream);
   void trim_scratch(Context& ctx);
+  bool abort_group(uint32_t comm_id);
   void destroy_group(Context& ctx, uint32_t comm_id, bool abort_mode);
   void teardown_all(Context& ctx, bool abort_mode);
 
+  static std::string pci_bus_id_for_module(uint32_t module_id);
   static void record_tensor_on_stream(Context& ctx, const at::Tensor& tensor, synStreamHandle stream);
   static HcclTransferSpec resolve_hccl_transfer(uint64_t numel, at::ScalarType dtype, bool is_reduction);
   static void check_hccl(hcclResult_t status, const char* op);
@@ -90,5 +97,6 @@ class CommunicatorRegistry {
 };
 
 CommunicatorRegistry& communicator_registry(Context& ctx);
+at::Tensor rank_sum_validated(const at::Tensor& gathered, int64_t world_size);
 
 }  // namespace gaudirt::generic

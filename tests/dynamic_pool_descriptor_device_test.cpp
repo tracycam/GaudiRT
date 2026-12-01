@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     constexpr uint64_t width = 1024, max_slots = 131072, tile = 4;
     if (slots < 2 || slots > max_slots || (mode != "cold" && mode != "warm"))
       throw std::invalid_argument("invalid pool size or mode");
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 64ULL * 1024 * 1024);
     RecipeCache cache(argv[2]);
     const auto canary_before = arena.allocate(width * 2);

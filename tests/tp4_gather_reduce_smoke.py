@@ -102,6 +102,76 @@ def _run_checks(rank: int, world_size: int, port: int, gaudirt, torch, dist, fun
                     f"cross-rank FX drift at dtype={dtype}, m={m}, rank={r}"
                 )
 
+        # 4. Compiled FX ReduceScatter lowered to deterministic AllToAll + _rank_sum_validated
+        #    (covers both dynamic M=3/48/49 and static M=1 specialization).
+        def _fx_reduce_scatter(x, s, b):
+            g = funcol.wait_tensor(funcol.all_gather_tensor(x, 0, pg))
+            y = g * s
+            z = funcol.wait_tensor(funcol.reduce_scatter_tensor(y, "sum", 0, pg))
+            return z - b
+
+        compiled_rs = gaudirt_compile(_fx_reduce_scatter, dynamic_arg_indices=(0,))
+        for m in (1, 3, 48, 49):
+            rank_inputs = []
+            for r in range(world_size):
+                g = torch.Generator(device="cpu").manual_seed(15000 + m * 101 + r * 29)
+                rank_inputs.append(torch.randn((m, 512), generator=g, dtype=dtype))
+            # Each rank scales its gathered [W*m, 512] by rank-specific scalar (1.5 + 0.125*r)
+            # so ReduceScatter sums distinct rank contributions into rank's [m, 512] slice.
+            scale_r = torch.full((512,), 1.5 + 0.125 * rank, dtype=dtype, device=dev)
+            contribs = [(rank_inputs[rank] * (1.5 + 0.125 * p)).to(dtype) for p in range(world_size)]
+            ref_rs = (_canonical_rank_sum(contribs) - 0.5).to(dtype)
+
+            out_rs = compiled_rs(rank_inputs[rank].to(dev), scale_r, bias_t)
+            out_rs_cpu = out_rs.cpu()
+            assert torch.equal(out_rs_cpu.view(torch.uint8), ref_rs.view(torch.uint8)), (
+                f"compiled FX reduce_scatter rank_sum mismatch at dtype={dtype}, m={m}, rank={rank}"
+            )
+
+        # 5. Registered external inplace_out ReduceScatter (mirrors SGLang custom collective op
+        #    where register_collective_op stores int(CollectiveKind.ReduceScatter)).
+        if dtype == torch.bfloat16:
+            op_name = f"_test_reg_rs_{port}"
+            lib = torch.library.Library("gaudirt_test_coll", "FRAGMENT")
+            lib.define(f"{op_name}(Tensor(a!) out, Tensor inp, str group_name) -> ()")
+            lib.impl(op_name, lambda out, inp, group_name: None, "PrivateUse1")
+            lib.impl(op_name, lambda out, inp, group_name: None, "Meta")
+            pkt = getattr(torch.ops.gaudirt_test_coll, op_name)
+            gaudirt.register_collective_op(
+                pkt,
+                gaudirt._C.CollectiveKind.ReduceScatter,
+                mode="inplace_out",
+                src_index=1,
+                out_index=0,
+                group_index=2,
+            )
+            group_name = pg.group_name
+
+            def _fx_reg_rs(x, s, b):
+                g = funcol.wait_tensor(funcol.all_gather_tensor(x, 0, pg))
+                y = g * s
+                out = torch.empty((x.shape[0], y.shape[1]), dtype=y.dtype, device=y.device)
+                pkt(out, y, group_name)
+                return out - b
+
+            compiled_reg_rs = gaudirt_compile(_fx_reg_rs, dynamic_arg_indices=(0,))
+            for m in (1, 11):
+                rank_inputs = [
+                    torch.randn(
+                        (m, 512),
+                        generator=torch.Generator(device="cpu").manual_seed(29000 + m * 67 + r * 17),
+                        dtype=dtype,
+                    )
+                    for r in range(world_size)
+                ]
+                scale_r = torch.full((512,), 1.5 + 0.125 * rank, dtype=dtype, device=dev)
+                contribs = [(rank_inputs[rank] * (1.5 + 0.125 * p)).to(dtype) for p in range(world_size)]
+                ref_rs = (_canonical_rank_sum(contribs) - 0.5).to(dtype)
+                out_rs = compiled_reg_rs(rank_inputs[rank].to(dev), scale_r, bias_t).cpu()
+                assert torch.equal(out_rs.view(torch.uint8), ref_rs.view(torch.uint8)), (
+                    f"registered inplace_out reduce_scatter mismatch at m={m}, rank={rank}"
+                )
+
     gaudirt.synchronize()
 
 

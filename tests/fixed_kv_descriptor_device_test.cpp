@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
       key[i] = static_cast<uint16_t>(0x3f80 + i % 127);
       value[i] = static_cast<uint16_t>(0x4000 + (i * 7) % 127);
     }
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 832ULL * 1024 * 1024);
     RecipeCache cache(argv[2]);
     // Logical bindings: 0:key, 1:value, 2:locations, 3:header, 4:old_pool, 5:pool, 6:gather_idx, 7:gathered.

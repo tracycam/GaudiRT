@@ -24,6 +24,10 @@ def _scalar_type_code(dtype: torch.dtype) -> int:
 
 
 def _resolve_scalar_value(value):
+    if isinstance(value, torch.fx.Node):
+        ex = value.meta.get("example_value", value.meta.get("val"))
+        if ex is not None and not isinstance(ex, torch.Tensor):
+            value = ex
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -87,6 +91,7 @@ def build_op_target_groups():
         "linear": (torch.nn.functional.linear, aten.linear.default),
         "block_fp8": _gaudirt_targets("block_fp8_linear"),
         "fp8": _gaudirt_targets("fp8_linear"),
+        "mxfp4": _gaudirt_targets("mxfp4_linear"),
         "mm": (torch.mm, aten.mm.default, torch.matmul, aten.matmul.default, operator.matmul),
         "bmm": (torch.bmm, aten.bmm.default),
         "addmm": (torch.addmm, aten.addmm.default),
@@ -95,8 +100,28 @@ def build_op_target_groups():
         "mul": (operator.mul, torch.mul, aten.mul.Tensor, aten.mul.Scalar),
         "div": (operator.truediv, torch.div, torch.true_divide, aten.div.Tensor, aten.div.Scalar),
         "norm": _gaudirt_targets("rms_norm"),
+        "aten_rms_norm": (torch.rms_norm, torch.nn.functional.rms_norm, aten.rms_norm.default),
+        "rms_norm_gated": _gaudirt_targets("rms_norm_gated"),
+        "adaln_modulate": _gaudirt_targets("adaln_modulate"),
+        "gated_residual_add": _gaudirt_targets("gated_residual_add"),
+        "mhc_pre": _gaudirt_targets("mhc_pre"),
+        "mhc_post": _gaudirt_targets("mhc_post"),
+        "act_qdq_fp8_g32": _gaudirt_targets("act_qdq_fp8_g32"),
+        "mhc_mix_stats": _gaudirt_targets("mhc_mix_stats"),
+        "mhc_combine": _gaudirt_targets("mhc_combine"),
+        "engram_gate": _gaudirt_targets("engram_gate"),
+        "rope_tail": _gaudirt_targets("rope_tail"),
+        "grouped_linear": _gaudirt_targets("grouped_linear"),
+        "dsv4_key_source_select": _gaudirt_targets("dsv4_key_source_select"),
+        "dsv4_sparse_attn": _gaudirt_targets("dsv4_sparse_attn"),
         "fused_norm": _gaudirt_targets("fused_add_rms_norm"),
+        "moe_router": _gaudirt_targets("_moe_router_topk_validated"),
+        "fused_moe": _gaudirt_targets("_fused_moe_validated"),
+        "gdn_attn": _gaudirt_targets("_gdn_attn_validated"),
+        "rank_sum": _gaudirt_targets("_rank_sum_validated"),
         "silu_mul": _gaudirt_targets("silu_and_mul"),
+        "swiglu_oai": _gaudirt_targets("swiglu_oai"),
+        "apply_rope": _gaudirt_targets("apply_rope"),
         "gelu_mul": _gaudirt_targets("gelu_and_mul"),
         "rotary": _gaudirt_targets("_rotary_embedding_validated"),
         "rotary_pos": _gaudirt_targets("rotary_embedding_positions"),

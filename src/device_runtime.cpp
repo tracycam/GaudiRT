@@ -9,10 +9,29 @@
 
 namespace gaudirt::runtime {
 
+DeviceRuntime::Config DeviceRuntime::Config::from_environment() {
+  const char* value = std::getenv("HABANA_VISIBLE_MODULES");
+  const auto invalid = [&]() -> void {
+    throw std::runtime_error(std::string("HABANA_VISIBLE_MODULES=") +
+                             (value ? "'" + std::string(value) + "'" : "<unset>") +
+                             " must be one decimal module ID in 0..7");
+  };
+  if (!value || !*value) invalid();
+  uint32_t module = 0;
+  for (const char* p = value; *p; ++p) {
+    if (*p < '0' || *p > '9') invalid();
+    module = module * 10 + static_cast<uint32_t>(*p - '0');
+    if (module > 7) invalid();
+  }
+  Config config{};
+  config.module_id = module;
+  return config;
+}
+
 DeviceRuntime::DeviceRuntime(const Config& cfg)
     : cfg_(cfg),
       host_policy_(common::lock_host_policy(cfg.pin_cpu, cfg.uclamp_min)) {
-  setenv("GC_KERNEL_PATH", "/usr/lib/habanalabs/libtpc_kernels.so", 0);
+  common::ensure_gc_kernel_path();
   const std::string mod_str = std::to_string(cfg_.module_id);
   setenv("ID", mod_str.c_str(), 1);
   setenv("HLS_MODULE_ID", mod_str.c_str(), 1);

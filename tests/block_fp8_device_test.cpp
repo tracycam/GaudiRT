@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
         original_scales[index] = static_cast<float>((nb * 7 + g * 11) % 13 + 1) / 1024.f;
         scales[index] = original_scales[index] * 2.f;
       }
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     const bool use_hybrid = m >= 512;
     if (!use_hybrid && tile_width) {
       uint64_t limit = 0;

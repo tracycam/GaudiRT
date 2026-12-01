@@ -213,7 +213,9 @@ def _match_dynamic_gather_rows(node: torch.fx.Node):
     if (not isinstance(src_ex, torch.Tensor) or src_ex.ndim != 2 or
             not isinstance(src_ex.shape[1], int) or src_ex.shape[1] <= 0):
         return None
-    if isinstance(src_ex.shape[0], int) and (src_ex.shape[0] <= 0 or src_ex.shape[0] > 8192):
+    # Static tables indexed by a dynamic 1D index lower in-graph via FxOp::gather_rows
+    # without creating a SegmentedRunner boundary.
+    if isinstance(src_ex.shape[0], int):
         return None
     if (not isinstance(idx_ex, torch.Tensor) or idx_ex.ndim != 1 or
             isinstance(idx_ex.shape[0], int) or

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 namespace gaudirt::generic {
@@ -34,10 +35,12 @@ void release_attention_plan(void* pointer) {
 }
 
 ColdRecipe& indices_recipe(Context& ctx, uint32_t rows, uint32_t tasks, uint64_t map_elements) {
-  const uint64_t map_cap = std::max<uint64_t>(256 * kPagedKvDescriptorSlots, std::bit_ceil(map_elements));
+  const uint64_t map_cap = std::min<uint64_t>(
+      static_cast<uint64_t>(INT32_MAX),
+      std::max<uint64_t>(1ULL << 20, std::bit_ceil(map_elements)));
   const uint64_t req_cap = std::max<uint64_t>(kMaxBucketRows, std::bit_ceil(static_cast<uint64_t>(rows)));
-  std::string structure = "attention_indices_v2:" + std::to_string(req_cap) + ":" + std::to_string(tasks);
-  if (map_cap > 256 * kPagedKvDescriptorSlots) structure += ":" + std::to_string(map_cap);
+  const std::string structure = "attention_indices_v3:" + std::to_string(req_cap) + ":" +
+                                std::to_string(tasks) + ":" + std::to_string(map_cap);
   const auto digest = common::sha256_bytes(reinterpret_cast<const uint8_t*>(structure.data()), structure.size());
   const auto key = "attention_indices_" + digest;
   if (auto found = ctx.cold_recipes.find(key); found != ctx.cold_recipes.end()) return *found->second;
@@ -89,9 +92,15 @@ bool AttentionStagingPool::trim() {
 
 AttentionStagingPool::Lease AttentionStagingPool::acquire(uint64_t device_bytes, uint64_t host_bytes) {
   std::lock_guard lock(mutex_);
+  size_t empty_index = slots_.size();
   for (size_t i = 0; i < slots_.size(); ++i) {
     auto& slot = slots_[i];
-    if (slot.in_use || slot.device_bytes < device_bytes || slot.host_bytes < host_bytes) continue;
+    if (slot.in_use) continue;
+    if (slot.address == 0 && slot.host == nullptr) {
+      if (empty_index == slots_.size()) empty_index = i;
+      continue;
+    }
+    if (slot.device_bytes < device_bytes || slot.host_bytes < host_bytes) continue;
     if (slot.recorded) {
       const auto status = events_.query(slot.completed);
       TORCH_CHECK(status == synSuccess || status == synBusy, "GaudiRT attention: staging event query failed");
@@ -101,6 +110,45 @@ AttentionStagingPool::Lease AttentionStagingPool::acquire(uint64_t device_bytes,
     slot.in_use = true;
     return {i, slot.address, slot.host};
   }
+  // Reclaim idle undersized slots before growing so monotonically increasing
+  // chunked-prefill steps do not accumulate dead pinned/HBM buffers.
+  auto reclaim_slot = [&](Slot& slot, bool wait) -> bool {
+    if (slot.in_use || (slot.address == 0 && slot.host == nullptr)) return false;
+    if (slot.recorded) {
+      if (wait) {
+        TORCH_CHECK(events_.synchronize(slot.completed) == synSuccess,
+                    "GaudiRT attention: staging completion wait failed");
+      } else {
+        const auto status = events_.query(slot.completed);
+        TORCH_CHECK(status == synSuccess || status == synBusy, "GaudiRT attention: staging event query failed");
+        if (status == synBusy) return false;
+      }
+      slot.recorded = false;
+    }
+    if (slot.host) context_.pinned.free(slot.host);
+    if (slot.address) context_.allocator.free(slot.address);
+    slot.host = nullptr;
+    slot.address = 0;
+    slot.device_bytes = 0;
+    slot.host_bytes = 0;
+    return true;
+  };
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    auto& slot = slots_[i];
+    if (!slot.in_use && (slot.device_bytes < device_bytes || slot.host_bytes < host_bytes)) {
+      if (reclaim_slot(slot, /*wait=*/false) && empty_index == slots_.size()) empty_index = i;
+    }
+  }
+  if (context_.pinned.largest_free_block() < host_bytes ||
+      context_.allocator.largest_free_block() < device_bytes) {
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (reclaim_slot(slots_[i], /*wait=*/true) && empty_index == slots_.size()) empty_index = i;
+      if (context_.pinned.largest_free_block() >= host_bytes &&
+          context_.allocator.largest_free_block() >= device_bytes) {
+        break;
+      }
+    }
+  }
   Slot slot;
   slot.device_bytes = device_bytes;
   slot.host_bytes = host_bytes;
@@ -108,6 +156,10 @@ AttentionStagingPool::Lease AttentionStagingPool::acquire(uint64_t device_bytes,
   try {
     slot.address = context_.allocator.allocate(device_bytes, context_.device.h2d_stream());
     slot.host = context_.pinned.allocate(host_bytes);
+    if (empty_index < slots_.size()) {
+      slots_[empty_index] = slot;
+      return {empty_index, slot.address, slot.host};
+    }
     slots_.push_back(slot);
   } catch (...) {
     if (slot.host) context_.pinned.free(slot.host);
@@ -167,9 +219,10 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
   }
   TORCH_CHECK(query_heads > 0 && query_heads <= 256 && kv_heads > 0 && kv_heads <= 256 &&
               query_heads % kv_heads == 0 && (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
-              slots_ > 0 && static_cast<uint64_t>(slots_) <= kPagedKvDescriptorSlots &&
-              request_count_ > 0 && mapping_.numel() <= INT32_MAX &&
-              context_ <= static_cast<int64_t>(kPagedKvDescriptorSlots),
+              slots_ > 0 && static_cast<uint64_t>(slots_) <= kMaxPagedKvSlots + 64 &&
+              2 * paged_kv_descriptor_slots(slots_) * static_cast<uint64_t>(kv_heads) <=
+                  static_cast<uint64_t>(INT32_MAX) &&
+              request_count_ > 0 && context_ > 0 && mapping_.numel() <= INT32_MAX,
               "GaudiRT attention: unsupported head or request-map geometry");
 
   auto plan = std::make_unique<AttentionPlan>();
@@ -181,7 +234,71 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
   plan->head_dim = head_dim;
   plan->sliding_window = normalized_window;
   std::vector<std::array<int32_t, 4>> tasks;
+  bool all_decode = !sequences_.empty() && rows_ == static_cast<int64_t>(sequences_.size());
+  int32_t max_decode_end = 0;
+  uint64_t sum_decode_kv = 0;
+  std::vector<int32_t> decode_valid_keys;
+  std::vector<int32_t> decode_kv_starts;
+  if (all_decode) {
+    decode_valid_keys.reserve(sequences_.size());
+    decode_kv_starts.reserve(sequences_.size());
+    for (const auto& sequence : sequences_) {
+      if (sequence.length != 1) {
+        all_decode = false;
+        break;
+      }
+      const int32_t full_visible = sequence.prefix + 1;
+      const int32_t effective_len = (normalized_window > 0)
+          ? std::min<int32_t>(full_visible, static_cast<int32_t>(normalized_window))
+          : full_visible;
+      const uint32_t seq_kv = (effective_len > 512)
+          ? static_cast<uint32_t>((effective_len + 511) & ~511)
+          : std::max<uint32_t>(128, static_cast<uint32_t>((effective_len + 127) & ~127));
+      max_decode_end = std::max(max_decode_end, effective_len);
+      sum_decode_kv += seq_kv;
+      decode_valid_keys.push_back(effective_len);
+      decode_kv_starts.push_back(normalized_window > 0 ? (full_visible - effective_len) : 0);
+    }
+  }
+  const uint32_t b_bucket = all_decode ? std::bit_ceil(static_cast<uint32_t>(rows_)) : 0;
+  const uint32_t batched_kv = !all_decode ? 0
+      : (max_decode_end > 512
+             ? static_cast<uint32_t>((max_decode_end + 511) & ~511)
+             : std::max<uint32_t>(128, static_cast<uint32_t>((max_decode_end + 127) & ~127)));
+  const bool use_batched_decode = all_decode &&
+      max_decode_end > 0 && max_decode_end <= 8192 &&
+      b_bucket <= 256 &&
+      static_cast<uint64_t>(b_bucket) * kv_heads <= 65536 &&
+      static_cast<uint64_t>(batched_kv) * query_heads * b_bucket <= 32ULL * 1024 * 1024 &&
+      static_cast<uint64_t>(b_bucket) * batched_kv <=
+          std::max<uint64_t>(2 * sum_decode_kv, static_cast<uint64_t>(b_bucket) * 512);
+
+  if (use_batched_decode) {
+    plan->batched_decode.enabled = true;
+    plan->batched_decode.batch_bucket = b_bucket;
+    plan->batched_decode.kv_bucket = batched_kv;
+    plan->batched_decode.indices_offset = 0;
+    tasks.reserve(static_cast<size_t>(2) * b_bucket * kv_heads * (batched_kv / 64));
+    for (int32_t kind = 0; kind < 2; ++kind) {
+      for (uint32_t seq = 0; seq < b_bucket; ++seq) {
+        const bool active = seq < sequences_.size();
+        const int32_t row = active ? sequences_[seq].row : 0;
+        const int32_t valid_len = active ? decode_valid_keys[seq] : 0;
+        const int32_t kv_start = active ? decode_kv_starts[seq] : 0;
+        for (int32_t head = 0; head < kv_heads; ++head) {
+          const int32_t head_base = static_cast<int32_t>((kind * kv_heads + head) * slots_);
+          for (uint32_t key = 0; key < batched_kv; key += 64) {
+            const auto lanes = active ? std::clamp(valid_len - static_cast<int32_t>(key), 0, 64) : 0;
+            tasks.push_back({row, kv_start + static_cast<int32_t>(key), lanes, head_base});
+          }
+        }
+      }
+    }
+  } else {
   for (const auto& sequence : sequences_) {
+    // All query blocks in the same sequence share identical request_id, so full
+    // KV tiles at the same (kv_start_pos + first, kv_bucket) reuse one tile-index slice.
+    std::unordered_map<uint64_t, uint64_t> shared_full_tiles;
     for (int32_t done = 0; done < sequence.length;) {
       const int32_t remaining = sequence.length - done;
       const int32_t full_visible = sequence.prefix + done + remaining;
@@ -240,18 +357,28 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
       const bool emit_tile_indices = (block.kv_source_row < 0);
       for (const auto& candidate : kept_tiles) {
         AttentionTile tile{};
-        tile.indices_offset = emit_tile_indices ? static_cast<uint64_t>(tasks.size()) * 64 * sizeof(int32_t) : 0;
         tile.first_key = candidate.first;
         tile.valid_keys = candidate.valid;
         if (emit_tile_indices) {
-          for (int32_t kind = 0; kind < 2; ++kind) {
-            for (int32_t head = 0; head < kv_heads; ++head) {
-              for (int32_t key = 0; key < static_cast<int32_t>(kv_bucket); key += 64) {
-                const auto lanes = std::clamp(candidate.valid - key, 0, 64);
-                tasks.push_back({block.first_row, kv_start_pos + candidate.first + key, lanes,
-                                 static_cast<int32_t>((kind * kv_heads + head) * slots_)});
+          const bool full_tile = (candidate.valid == static_cast<int32_t>(kv_bucket));
+          const uint64_t tile_key =
+              (static_cast<uint64_t>(static_cast<uint32_t>(kv_start_pos + candidate.first)) << 32) |
+              static_cast<uint64_t>(kv_bucket);
+          auto cached = full_tile ? shared_full_tiles.find(tile_key) : shared_full_tiles.end();
+          if (cached != shared_full_tiles.end()) {
+            tile.indices_offset = cached->second;
+          } else {
+            tile.indices_offset = static_cast<uint64_t>(tasks.size()) * 64 * sizeof(int32_t);
+            for (int32_t kind = 0; kind < 2; ++kind) {
+              for (int32_t head = 0; head < kv_heads; ++head) {
+                for (int32_t key = 0; key < static_cast<int32_t>(kv_bucket); key += 64) {
+                  const auto lanes = std::clamp(candidate.valid - key, 0, 64);
+                  tasks.push_back({sequence.row, kv_start_pos + candidate.first + key, lanes,
+                                   static_cast<int32_t>((kind * kv_heads + head) * slots_)});
+                }
               }
             }
+            if (full_tile) shared_full_tiles.emplace(tile_key, tile.indices_offset);
           }
         }
         block.tiles.push_back(tile);
@@ -259,6 +386,7 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
       plan->blocks.push_back(std::move(block));
       done += count;
     }
+  }
   }
   TORCH_CHECK(tasks.size() <= (uint64_t{1} << 21), "GaudiRT attention: too many tile-index tasks");
   const auto task_bucket = tasks.empty() ? uint32_t{0} : std::bit_ceil(static_cast<uint32_t>(tasks.size()));
@@ -275,6 +403,11 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
   const uint64_t context_offset = append_aligned({static_cast<int32_t>(context_)});
   plan->store_header_offset = append_aligned({static_cast<int32_t>(rows_), static_cast<int32_t>(slots_),
                                                static_cast<int32_t>(kv_heads)});
+  if (use_batched_decode) {
+    std::vector<int32_t> valid_keys_padded(b_bucket, 0);
+    for (size_t i = 0; i < decode_valid_keys.size(); ++i) valid_keys_padded[i] = decode_valid_keys[i];
+    plan->batched_decode.valid_keys_offset = append_aligned(valid_keys_padded);
+  }
   size_t sequence_index = 0;
   for (auto& block : plan->blocks) {
     while (sequence_index + 1 < sequences_.size() &&
@@ -339,18 +472,20 @@ at::Tensor PagedMetadata::attention_plan_for(int64_t query_heads, int64_t kv_hea
     const auto request_address = address_of(requests_, *ctx);
     ctx->allocator.record_stream(map_address, compute);
     ctx->allocator.record_stream(request_address, compute);
-    std::lock_guard lock(ctx->cold_mutex);
-    auto& recipe = indices_recipe(*ctx, bucket_, task_bucket, static_cast<uint64_t>(mapping_.numel()));
-    std::unique_ptr<TemporaryDevice> workspace;
-    if (recipe.workspace) workspace = std::make_unique<TemporaryDevice>(*ctx, recipe.workspace);
-    auto bindings = recipe.tensors;
+    ColdRecipe* recipe = nullptr;
+    {
+      std::lock_guard lock(ctx->cold_mutex);
+      recipe = &indices_recipe(*ctx, bucket_, task_bucket, static_cast<uint64_t>(mapping_.numel()));
+    }
+    auto workspace = ctx->acquire_stream_workspace(compute, recipe->workspace);
+    c10::SmallVector<synLaunchTensorInfo, 8> bindings(recipe->tensors.begin(), recipe->tensors.end());
     const std::array<uint64_t, 5> addresses{map_address, request_address, address + index_bytes,
                                             address + context_offset, address};
     for (size_t i = 0; i < addresses.size(); ++i) bindings[i].pTensorAddress = addresses[i];
     bindings[0].tensorSize[0] = mapping_.numel();
     bindings[1].tensorSize[0] = bucket_;
-    TORCH_CHECK(synLaunch(compute, bindings.data(), bindings.size(), workspace ? workspace->address : 0,
-                          recipe.recipe, 0) == synSuccess, "GaudiRT attention: tile-index launch failed");
+    TORCH_CHECK(synLaunch(compute, bindings.data(), bindings.size(), workspace.address,
+                          recipe->recipe, 0) == synSuccess, "GaudiRT attention: tile-index launch failed");
   }
   if (normalized_window <= 0) {
     attention_plan_ = tensor;

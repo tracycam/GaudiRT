@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
         832ULL * 1024 * 1024,
         descriptor_bytes + q.size() * 4 + 768ULL * 1024 * 1024);
 
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), arena_bytes);
     RecipeCache cache(argv[1]);
     const auto q_addr = arena.allocate(q.size() * 2);

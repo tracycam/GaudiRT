@@ -2,6 +2,7 @@
 #include "layout_copy.hpp"
 
 #include "bridge_internal.hpp"
+#include "gaudirt/runtime/dma_transfer.hpp"
 #include "graph_builder.hpp"
 #include "gaudirt/common/sha256.hpp"
 
@@ -18,6 +19,7 @@
 namespace gaudirt::generic {
 using runtime::BlockCachingAllocator;
 namespace {
+
 
 ColdRecipe& strided_2d_pack_recipe(Context& ctx, uint32_t rows, uint64_t u_stride,
                                    uint64_t u_col, uint64_t u_width) {
@@ -103,11 +105,8 @@ void dma_copy(uint64_t dst, const Layout* dst_layout, uint64_t src,
   auto flush = [&] {
     if (!used) return;
     if (used > 1 && direction == DRAM_TO_DRAM) had_multi_d2d = true;
-    const auto status = used == 1
-        ? synMemCopyAsync(stream, sources[0], sizes[0], destinations[0], direction)
-        : synMemCopyAsyncMultiple(stream, sources.data(), sizes.data(), destinations.data(),
-                                  direction, used);
-    if (status != synSuccess) throw std::runtime_error("GaudiRT: strided DMA failed");
+    runtime::dma_transfer_many(stream, sources.data(), sizes.data(), destinations.data(), used,
+                               direction);
     used = 0;
   };
   for (uint64_t done = 0; done < elements;) {

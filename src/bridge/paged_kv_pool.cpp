@@ -7,6 +7,7 @@
 #include <c10/util/Exception.h>
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <limits>
 
@@ -14,13 +15,16 @@ namespace gaudirt::generic {
 
 at::Tensor allocate_paged_kv(int64_t layers, int64_t slots, int64_t heads, int64_t head_dim) {
   TORCH_CHECK(layers > 0 && layers <= 4096 && slots > 0 &&
-              static_cast<uint64_t>(slots) <= kPagedKvDescriptorSlots &&
+              static_cast<uint64_t>(slots) <= kMaxPagedKvSlots + 64 &&
               heads > 0 && heads <= 256 &&
               (head_dim == 64 || head_dim == 128 || head_dim == 256),
               "GaudiRT: unsupported head-major KV pool geometry");
+  const uint64_t desc_slots = paged_kv_descriptor_slots(slots);
+  TORCH_CHECK(2 * desc_slots * static_cast<uint64_t>(heads) <= static_cast<uint64_t>(INT32_MAX),
+              "GaudiRT: KV pool descriptor exceeds int32 gather index range");
   const uint64_t width = static_cast<uint64_t>(heads) * head_dim;
   const uint64_t layer_bytes = 2 * static_cast<uint64_t>(slots) * width * sizeof(uint16_t);
-  const uint64_t descriptor_bytes = 2 * kPagedKvDescriptorSlots * width * sizeof(uint16_t);
+  const uint64_t descriptor_bytes = 2 * desc_slots * width * sizeof(uint16_t);
   const uint64_t count = static_cast<uint64_t>(layers);
   TORCH_CHECK(layer_bytes <= (std::numeric_limits<uint64_t>::max() - descriptor_bytes) / count,
               "GaudiRT: KV pool size overflow");

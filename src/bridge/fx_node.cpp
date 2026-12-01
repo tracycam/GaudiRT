@@ -45,6 +45,55 @@ void FxNode::append_normalized(std::ostream& output) const {
     else if constexpr (std::is_same_v<T, FxConstant>)
       output << ":k" << std::bit_cast<uint32_t>(value.float_value) << ":" << value.int_value << ":"
              << value.scalar_type << ":" << value.is_integral;
+    else if constexpr (std::is_same_v<T, FxRmsNormGated>)
+      output << ":rng" << std::bit_cast<uint32_t>(value.epsilon) << ":" << value.gate_mode
+             << ":" << value.norm_before_gate;
+    else if constexpr (std::is_same_v<T, FxMoeRouter>)
+      output << ":mr" << value.top_k << ":" << value.scoring_mode << ":" << value.renormalize
+             << ":" << value.has_bias << ":" << std::bit_cast<uint32_t>(value.routed_scale);
+    else if constexpr (std::is_same_v<T, FxRankSum>)
+      output << ":rs" << value.world_size;
+    else if constexpr (std::is_same_v<T, FxFusedMoe>)
+      output << ":fm" << value.quant_mode << ":" << value.activation_mode << ":"
+             << value.ep_rank << ":" << value.ep_size << ":"
+             << std::bit_cast<uint32_t>(value.clamp_limit);
+    else if constexpr (std::is_same_v<T, FxGdnAttn>)
+      output << ":ga" << value.has_bias << ":" << value.fuse_gating << ":"
+             << value.num_k_heads << ":" << value.num_v_heads << ":"
+             << value.head_k_dim << ":" << value.head_v_dim << ":"
+             << value.apply_silu << ":" << value.pad_slot_id << ":"
+             << value.is_decode << ":" << std::bit_cast<uint32_t>(value.q_scale)
+             << ":" << value.is_kda << ":" << std::bit_cast<uint32_t>(value.gate_lower_bound);
+    else if constexpr (std::is_same_v<T, FxAdalnModulate>)
+      output << ":am" << std::bit_cast<uint32_t>(value.epsilon) << ":" << value.shift_chunk
+             << ":" << value.scale_chunk << ":" << value.has_gamma;
+    else if constexpr (std::is_same_v<T, FxGatedResidualAdd>)
+      output << ":gr" << value.gate_chunk;
+    else if constexpr (std::is_same_v<T, FxMhcPre>)
+      output << ":mp" << std::bit_cast<uint32_t>(value.rms_eps) << ":"
+             << std::bit_cast<uint32_t>(value.hc_pre_eps) << ":"
+             << std::bit_cast<uint32_t>(value.hc_sinkhorn_eps) << ":"
+             << std::bit_cast<uint32_t>(value.post_mult) << ":" << value.sinkhorn_iters;
+    else if constexpr (std::is_same_v<T, FxSiluMul>)
+      output << ":sm" << std::bit_cast<uint32_t>(value.clamp_limit);
+    else if constexpr (std::is_same_v<T, FxSwigluOai>)
+      output << ":so" << std::bit_cast<uint32_t>(value.alpha) << ":"
+             << std::bit_cast<uint32_t>(value.limit) << ":"
+             << std::bit_cast<uint32_t>(value.up_bias);
+    else if constexpr (std::is_same_v<T, FxApplyRope>)
+      output << ":ar" << value.mode;
+    else if constexpr (std::is_same_v<T, FxEngramGate>)
+      output << ":eg" << std::bit_cast<uint32_t>(value.epsilon) << ":"
+             << std::bit_cast<uint32_t>(value.clamp_value);
+    else if constexpr (std::is_same_v<T, FxRopeTail>)
+      output << ":rt" << value.rope_dim << ":" << value.inverse;
+    else if constexpr (std::is_same_v<T, FxDsv4KeySourceSelect>)
+      output << ":dks" << value.has_compressor << ":" << value.pooled << ":"
+             << value.ratio << ":" << value.top_k << ":" << value.sequences << ":"
+             << value.slot_capacity << ":" << std::bit_cast<uint32_t>(value.rms_eps);
+    else if constexpr (std::is_same_v<T, FxDsv4SparseAttn>)
+      output << ":dsa" << value.has_comp << ":" << value.sequences << ":"
+             << value.window_size << ":" << std::bit_cast<uint32_t>(value.softmax_scale);
   }, parameters);
   output << ";";
 }

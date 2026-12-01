@@ -15,6 +15,7 @@ namespace gaudirt::runtime {
 class DeviceRuntime {
  public:
   struct Config {
+    static Config from_environment();
     uint32_t module_id = 0;
     uint32_t uclamp_min = 1024;
     int pin_cpu = -1;

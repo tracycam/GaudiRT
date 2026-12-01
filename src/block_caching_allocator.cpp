@@ -40,6 +40,7 @@ BlockCachingAllocator::BlockCachingAllocator(synDeviceId device, uint64_t addres
   if (!address || address % kAlignment || !bytes || bytes % kAlignment)
     throw std::invalid_argument("BlockCachingAllocator: invalid graph pool region");
   blocks_.emplace(base_, Block{capacity_, false, {}, {}});
+  free_by_size_.emplace(capacity_, base_);
 }
 
 bool BlockCachingAllocator::release_idle_borrowed_slab(
@@ -59,6 +60,7 @@ bool BlockCachingAllocator::release_idle_borrowed_slab(
     retain(block.pending_streams);
   }
   blocks_.clear();
+  free_by_size_.clear();
   base_ = 0;
   capacity_ = 0;
   return true;
@@ -77,7 +79,10 @@ void BlockCachingAllocator::reserve_slab() {
   }
   try {
     blocks_.emplace(base_, Block{capacity_, false, {}, {}});
+    free_by_size_.emplace(capacity_, base_);
   } catch (...) {
+    blocks_.clear();
+    free_by_size_.clear();
     synDeviceFree(device_, base_, 0);
     base_ = 0;
     throw;
@@ -92,6 +97,7 @@ BlockCachingAllocator::~BlockCachingAllocator() {
     for (auto stream : block.pending_streams) synStreamSynchronize(stream);
   }
   blocks_.clear();
+  free_by_size_.clear();
   if (base_ && owns_slab_) synDeviceFree(device_, base_, 0);
 }
 
@@ -107,15 +113,14 @@ uint64_t BlockCachingAllocator::allocate(uint64_t bytes, synStreamHandle stream)
   if (size > capacity_) throw std::runtime_error("BlockCachingAllocator: request exceeds budget");
   std::lock_guard lock(mutex_);
   if (!base_) reserve_slab();
-  auto best = blocks_.end();
-  for (auto it = blocks_.begin(); it != blocks_.end(); ++it)
-    if (!it->second.allocated && it->second.bytes >= size &&
-        (best == blocks_.end() || it->second.bytes < best->second.bytes)) best = it;
-  if (best == blocks_.end())
+  auto free_it = free_by_size_.lower_bound({size, 0});
+  if (free_it == free_by_size_.end())
     throw std::runtime_error("BlockCachingAllocator: out of HBM: requested=" +
                              std::to_string(size) + ", allocated=" +
                              std::to_string(allocated_) + ", capacity=" +
                              std::to_string(capacity_));
+  const uint64_t address = free_it->second;
+  auto best = blocks_.find(address);
   // All uses were submitted before free. FIFO orders same-stream reuse;
   // for another stream, record after those uses and wait before recycling.
   for (auto producer : best->second.pending_streams) {
@@ -123,11 +128,13 @@ uint64_t BlockCachingAllocator::allocate(uint64_t bytes, synStreamHandle stream)
     auto event = events_.record(producer);
     check(events_.wait(event, stream), "stream wait failed");
   }
-  const uint64_t address = best->first;
+  free_by_size_.erase(free_it);
   if (best->second.bytes > size) {
-    Block remainder{best->second.bytes - size, false, {}, {}};
+    const uint64_t rem_bytes = best->second.bytes - size;
+    Block remainder{rem_bytes, false, {}, {}};
     remainder.pending_streams = best->second.pending_streams;
     blocks_.emplace(address + size, std::move(remainder));
+    free_by_size_.emplace(rem_bytes, address + size);
   }
   auto& block = best->second;
   block.bytes = size;
@@ -161,6 +168,7 @@ BlockCachingAllocator::Blocks::iterator BlockCachingAllocator::merge_free(Blocks
   };
   auto next = std::next(it);
   if (next != blocks_.end() && !next->second.allocated) {
+    free_by_size_.erase({next->second.bytes, next->first});
     it->second.bytes += next->second.bytes;
     retain_streams(it->second.pending_streams, next->second.pending_streams);
     blocks_.erase(next);
@@ -168,12 +176,14 @@ BlockCachingAllocator::Blocks::iterator BlockCachingAllocator::merge_free(Blocks
   if (it != blocks_.begin()) {
     auto prev = std::prev(it);
     if (!prev->second.allocated) {
+      free_by_size_.erase({prev->second.bytes, prev->first});
       prev->second.bytes += it->second.bytes;
       retain_streams(prev->second.pending_streams, it->second.pending_streams);
       blocks_.erase(it);
       it = prev;
     }
   }
+  free_by_size_.emplace(it->second.bytes, it->first);
   return it;
 }
 
@@ -200,6 +210,7 @@ void BlockCachingAllocator::empty_cache() {
   if (base_ && owns_slab_ && allocated_ == 0) {
     check(synDeviceFree(device_, base_, 0), "slab release failed");
     blocks_.clear();
+    free_by_size_.clear();
     base_ = 0;
   }
 }
@@ -215,12 +226,7 @@ uint64_t BlockCachingAllocator::max_memory_allocated() const {
 uint64_t BlockCachingAllocator::largest_free_block() const {
   std::lock_guard lock(mutex_);
   if (!base_) return capacity_;
-  uint64_t largest = 0;
-  for (const auto& [address, block] : blocks_) {
-    (void)address;
-    if (!block.allocated) largest = std::max(largest, block.bytes);
-  }
-  return largest;
+  return free_by_size_.empty() ? 0 : free_by_size_.rbegin()->first;
 }
 bool BlockCachingAllocator::contains_live_range(uint64_t address, uint64_t bytes) const {
   std::lock_guard lock(mutex_);

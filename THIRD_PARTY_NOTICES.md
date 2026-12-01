@@ -35,6 +35,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## 1CatAI/1cat-vllm-gaudi FP8 E4M3FN load/conversion pattern (Apache-2.0)
+
+The native FP8 load/conversion pattern (`python/gaudirt/fp8_codec.py`) is
+derived from the Apache-2.0 licensed `1CatAI/1cat-vllm-gaudi` revision
+`9f2b52ae3b3be7c4e3d081329b4e87b9d3bea096`. The upstream license is preserved
+at `third_party/1cat/LICENSE`.
+
 ## External SDK, runtime, and model dependencies
 
 This repository does not bundle or relicense Intel Gaudi drivers, firmware,

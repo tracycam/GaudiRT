@@ -48,13 +48,15 @@ def main():
             x_cpu = torch.randn(rows, 64, generator=rng)
             actual = fn(x_cpu.to("gaudirt:0"), weights[variant]).cpu()
             assert torch.allclose(actual, F.linear(x_cpu, host[variant]), atol=2e-4, rtol=2e-4)
-        assert calls == [1, 1], calls
+        # Non-segmented fast path hits Dynamo's C++ guard manager on warm calls,
+        # avoiding outer signature() evaluation once the shape/dtype/device match.
+        assert calls == [1, 0], calls
         host[0].mul_(0.5)
         weights[0].copy_(host[0])
         x_cpu = torch.randn(3, 64, generator=rng)
         actual = fn(x_cpu.to("gaudirt:0"), weights[0]).cpu()
         assert torch.allclose(actual, F.linear(x_cpu, host[0]), atol=2e-4, rtol=2e-4)
-        assert calls == [2, 1], calls
+        assert calls == [1, 0], calls
         with torch.inference_mode():
             host.append(torch.randn(64, 64, generator=rng))
             weights.append(host[-1].to("gaudirt:0"))
@@ -74,7 +76,7 @@ def main():
             assert weights[2].data_ptr() == address
             actual = fn(x_cpu.to("gaudirt:0"), weights[2]).cpu()
             assert torch.allclose(actual, F.linear(x_cpu, host[2]), atol=2e-4, rtol=2e-4)
-        assert calls == [2, 1, 1], calls
+        assert calls == [1, 0, 1], calls
     finally:
         sys.setprofile(previous)
     assert len(captures) == 3, captures

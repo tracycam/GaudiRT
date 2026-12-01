@@ -23,6 +23,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -35,6 +36,18 @@
 
 namespace gaudirt::generic {
 using namespace runtime;
+
+namespace {
+
+bool strict_index_checks_enabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("GAUDIRT_CHECK_INDICES");
+    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
+}  // namespace
 
 ColdRecipe& validate_indices_recipe(Context& ctx, uint64_t max_count, bool wide) {
   const std::string key = "cold_validate_indices_v2_" + std::string(wide ? "i64_" : "i32_") +
@@ -143,26 +156,37 @@ void validate_indices(const at::Tensor& index, int64_t upper) {
 ColdRecipe& gather_recipe(Context& ctx, at::ScalarType src_dtype, const std::vector<uint64_t>& in_max_dims,
                           const std::vector<uint64_t>& in_min_dims, uint64_t idx_max,
                           const std::vector<uint64_t>& out_max_dims,
-                          const std::vector<uint64_t>& out_min_dims, int64_t axis, bool wide_indices) {
-  std::string signature = "gather_v2:" + std::to_string(static_cast<int>(src_dtype)) + ":" +
+                          const std::vector<uint64_t>& out_min_dims, int64_t axis, bool wide_indices,
+                          bool is_dynamic) {
+  std::string signature = std::string(is_dynamic ? "gather_v2:" : "gather_s1:") +
+                          std::to_string(static_cast<int>(src_dtype)) + ":" +
                           std::to_string(axis) + ":" + std::to_string(idx_max) + ":" +
                           std::to_string(wide_indices);
   for (auto size : in_max_dims) signature += ":" + std::to_string(size);
   const auto hash = common::sha256_bytes(reinterpret_cast<const uint8_t*>(signature.data()),
                                           signature.size());
-  const std::string key = "cold_gather_v2_" + hash;
+  const std::string key = (is_dynamic ? "cold_gather_v2_" : "cold_gather_s1_") + hash;
   auto found = ctx.cold_recipes.find(key);
   if (found != ctx.cold_recipes.end()) return *found->second;
   auto recipe = std::make_unique<ColdRecipe>(3);
   {
     const auto type = cast_type(src_dtype);
     SynapseGraphBuilder builder("gath_" + hash.substr(0, 12), *recipe);
-    auto in = builder.tensor(type.syn, in_max_dims, 0, -1, 0, true, in_min_dims);
-    auto idx = builder.tensor(wide_indices ? syn_type_int64 : syn_type_int32, {idx_max}, 1, -1, 0, true,
-                              {1ULL});
-    auto out = builder.tensor(type.syn, out_max_dims, 2, -1, 0, true, out_min_dims);
+    synTensor in = nullptr, idx = nullptr, out = nullptr;
+    if (is_dynamic) {
+      in = builder.tensor(type.syn, in_max_dims, 0, -1, 0, true, in_min_dims);
+      idx = builder.tensor(wide_indices ? syn_type_int64 : syn_type_int32, {idx_max}, 1, -1, 0, true,
+                           {1ULL});
+      out = builder.tensor(type.syn, out_max_dims, 2, -1, 0, true, out_min_dims);
+    } else {
+      in = builder.tensor(type.syn, in_max_dims, 0);
+      idx = builder.tensor(wide_indices ? syn_type_int64 : syn_type_int32, {idx_max}, 1);
+      out = builder.tensor(type.syn, out_max_dims, 2);
+    }
     if (wide_indices) {
-      auto idx_i32 = builder.tensor(syn_type_int32, {idx_max}, -1, -1, 0, true, {1ULL});
+      auto idx_i32 = is_dynamic
+          ? builder.tensor(syn_type_int32, {idx_max}, -1, -1, 0, true, {1ULL})
+          : builder.tensor(syn_type_int32, {idx_max}, -1);
       ns_CastKernel::ParamsV3 cast{};
       cast.round_mode = CAST_ROUND_HALF_NE;
       builder.node(NodeSpec{"cast_i64_to_i32", {idx}, {idx_i32}, cast});
@@ -188,7 +212,7 @@ at::Tensor index_select_impl(const at::Tensor& input, int64_t axis, const at::Te
   cast_type(input.scalar_type());
   axis = at::maybe_wrap_dim(axis, input.dim());
   const auto count = index.numel();
-  if (!validated) validate_indices(index, input.size(axis));
+  if (!validated && strict_index_checks_enabled()) validate_indices(index, input.size(axis));
   std::vector<int64_t> shape(input.sizes().begin(), input.sizes().end());
   shape[axis] = count;
   auto result = at::empty(shape, input.options());
@@ -224,18 +248,31 @@ at::Tensor index_select_impl(const at::Tensor& input, int64_t axis, const at::Te
   };
   const auto in_dims = synapse_dims(source);
   const size_t syn_axis = static_cast<size_t>(source.dim() - axis - 1);
+  // Large gathers (>64 MiB) use static shapes to avoid bit_ceil 2x upper-bound
+  // inflation and multi-GiB Synapse dynamic workspace allocation.
+  const bool use_dynamic = (source.nbytes() <= (64ULL << 20)) && (result.nbytes() <= (64ULL << 20));
   auto in_max_dims = in_dims;
   auto in_min_dims = in_dims;
-  in_max_dims[syn_axis] = std::max<uint64_t>(65536ULL, std::bit_ceil(in_dims[syn_axis]));
-  in_min_dims[syn_axis] = 1ULL;
-  const uint64_t idx_max = std::max<uint64_t>(65536ULL, std::bit_ceil(static_cast<uint64_t>(count)));
+  uint64_t idx_max = static_cast<uint64_t>(count);
   auto out_max_dims = in_dims;
   auto out_min_dims = in_dims;
   out_max_dims[syn_axis] = idx_max;
-  out_min_dims[syn_axis] = 1ULL;
+  if (use_dynamic) {
+    const uint64_t other_elems =
+        std::max<uint64_t>(1ULL, static_cast<uint64_t>(source.numel()) / std::max<uint64_t>(1ULL, in_dims[syn_axis]));
+    const uint64_t elem_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(source.element_size()));
+    const uint64_t budget_cap = (32ULL << 20) / std::max<uint64_t>(1ULL, other_elems * elem_bytes);
+    const uint64_t min_dyn_cap = std::min<uint64_t>(65536ULL, std::max<uint64_t>(1ULL, budget_cap));
+    in_max_dims[syn_axis] = std::max<uint64_t>(min_dyn_cap, std::bit_ceil(in_dims[syn_axis]));
+    in_min_dims[syn_axis] = 1ULL;
+    idx_max = std::max<uint64_t>(min_dyn_cap, std::bit_ceil(static_cast<uint64_t>(count)));
+    out_max_dims[syn_axis] = idx_max;
+    out_min_dims[syn_axis] = 1ULL;
+  }
   std::lock_guard lock(ctx->cold_mutex);
   auto& recipe = gather_recipe(*ctx, source.scalar_type(), in_max_dims, in_min_dims, idx_max,
-                               out_max_dims, out_min_dims, axis, ids.scalar_type() == at::kLong);
+                               out_max_dims, out_min_dims, axis, ids.scalar_type() == at::kLong,
+                               use_dynamic);
   auto stream = ctx->stream();
   auto bindings = recipe.tensors;
   bindings[0].pTensorAddress = address_of(source, *ctx);
@@ -294,14 +331,335 @@ ColdRecipe& index_put_recipe(Context& ctx, uint32_t slots, bool wide_indices) {
 }
 
 at::Tensor index_tensor(const at::Tensor& input, const c10::List<std::optional<at::Tensor>>& indices) {
-  TORCH_CHECK(indices.size() == 1 && indices.get(0).has_value() && indices.get(0)->dim() == 1,
-              "GaudiRT: index supports one one-dimensional index tensor");
-  return gaudirt::generic::index_select(input, 0, *indices.get(0));
+  TORCH_CHECK(input.device().type() == c10::kPrivateUse1,
+              "GaudiRT: index requires PrivateUse1 tensor");
+  TORCH_CHECK(input.dim() > 0 && input.dim() <= 5 && indices.size() <= static_cast<size_t>(input.dim()),
+              "GaudiRT: index rank or indices count is not supported");
+  std::vector<int64_t> axis_list;
+  std::vector<at::Tensor> index_list;
+  for (size_t i = 0; i < indices.size(); ++i) {
+    const auto& opt = indices.get(i);
+    if (opt.has_value() && opt->defined()) {
+      axis_list.push_back(static_cast<int64_t>(i));
+      index_list.push_back(*opt);
+    }
+  }
+  TORCH_CHECK(!axis_list.empty(), "GaudiRT: index requires at least one tensor index");
+  if (axis_list.size() == 1) {
+    const int64_t axis = axis_list[0];
+    at::Tensor idx = index_list[0];
+    if (idx.scalar_type() == at::kBool) {
+      if (idx.device().is_cpu()) {
+        auto dev_idx = at::empty(idx.sizes(), idx.options().device(input.device()));
+        copy(dev_idx, idx, false);
+        idx = std::move(dev_idx);
+      }
+      if (idx.dim() == 1) {
+        TORCH_CHECK(idx.size(0) == input.size(axis),
+                    "GaudiRT: boolean mask length mismatch along axis ", axis);
+        auto nz = at::nonzero(idx).reshape({-1});
+        return gaudirt::generic::index_select(input, axis, nz);
+      }
+      TORCH_CHECK(axis == 0 && idx.sizes() == input.sizes(),
+                  "GaudiRT: multi-dim boolean index must match tensor shape");
+      auto src_c = input.is_contiguous() ? input : input.contiguous();
+      auto mask_c = idx.is_contiguous() ? idx : idx.contiguous();
+      auto nz = at::nonzero(mask_c.reshape({-1})).reshape({-1});
+      return gaudirt::generic::index_select(src_c.reshape({-1}), 0, nz);
+    }
+    TORCH_CHECK(idx.scalar_type() == at::kInt || idx.scalar_type() == at::kLong,
+                "GaudiRT: index supports int32/int64 tensor index");
+    if (idx.device().is_cpu()) {
+      auto dev_idx = at::empty(idx.sizes(), idx.options().device(input.device()));
+      copy(dev_idx, idx, false);
+      idx = std::move(dev_idx);
+    }
+    const auto idx_sizes = idx.sizes().vec();
+    auto idx_1d = idx.dim() == 0 ? idx.reshape({1}) : idx.contiguous().reshape({-1});
+    auto out = gaudirt::generic::index_select(input, axis, idx_1d);
+    if (idx.dim() == 0) {
+      return out.squeeze(axis);
+    }
+    if (idx.dim() == 1) {
+      return out;
+    }
+    std::vector<int64_t> out_shape;
+    out_shape.reserve(static_cast<size_t>(input.dim() - 1 + idx.dim()));
+    for (int64_t d = 0; d < axis; ++d) {
+      out_shape.push_back(input.size(d));
+    }
+    for (int64_t s : idx_sizes) {
+      out_shape.push_back(s);
+    }
+    for (int64_t d = axis + 1; d < input.dim(); ++d) {
+      out_shape.push_back(input.size(d));
+    }
+    return out.reshape(out_shape);
+  }
+
+  // Multi-axis leading integer indexing: `table[rows, cols, ...]` linearizes the
+  // leading contiguous axes into one flat index and delegates to `index_select`.
+  const size_t k = axis_list.size();
+  int64_t common_len = -1;
+  bool all_scalar = true;
+  for (size_t i = 0; i < k; ++i) {
+    TORCH_CHECK(axis_list[i] == static_cast<int64_t>(i),
+                "GaudiRT: multi-axis index requires contiguous leading axes (got axis ",
+                axis_list[i], " at position ", i, ")");
+    const auto& idx = index_list[i];
+    TORCH_CHECK(idx.dim() <= 1 && (idx.scalar_type() == at::kInt || idx.scalar_type() == at::kLong),
+                "GaudiRT: multi-axis index supports 0-D or 1-D int32/int64 indices");
+    if (idx.dim() == 1) {
+      all_scalar = false;
+      if (common_len < 0) {
+        common_len = idx.size(0);
+      } else {
+        TORCH_CHECK(idx.size(0) == common_len || idx.size(0) == 1 || common_len == 1,
+                    "GaudiRT: multi-axis index lengths must match or broadcast");
+        common_len = std::max(common_len, idx.size(0));
+      }
+    }
+  }
+  const int64_t target_len = all_scalar ? 1 : common_len;
+  auto src = input;
+  if (!src.is_contiguous()) {
+    src = at::empty(input.sizes(), input.options());
+    copy(src, input, true);
+  }
+  auto to_dev_1d_long = [&](const at::Tensor& t) -> at::Tensor {
+    auto wide = t.to(at::kLong);
+    if (wide.device().is_cpu()) {
+      auto dev = at::empty(wide.sizes(), wide.options().device(input.device()));
+      copy(dev, wide, false);
+      wide = std::move(dev);
+    }
+    if (wide.dim() == 0) {
+      wide = wide.reshape({1});
+    }
+    if (wide.size(0) != target_len) {
+      wide = wide.expand({target_len});
+    }
+    return wide;
+  };
+  at::Tensor linear = to_dev_1d_long(index_list[0]);
+  int64_t lead_numel = src.size(0);
+  for (size_t i = 1; i < k; ++i) {
+    const int64_t dim_i = src.size(static_cast<int64_t>(i));
+    linear = linear * dim_i + to_dev_1d_long(index_list[i]);
+    lead_numel *= dim_i;
+  }
+  std::vector<int64_t> flat_shape;
+  flat_shape.reserve(static_cast<size_t>(src.dim() - static_cast<int64_t>(k) + 1));
+  flat_shape.push_back(lead_numel);
+  for (int64_t d = static_cast<int64_t>(k); d < src.dim(); ++d) {
+    flat_shape.push_back(src.size(d));
+  }
+  auto out = gaudirt::generic::index_select(src.reshape(flat_shape), 0, linear);
+  return all_scalar ? out.squeeze(0) : out;
 }
+
+// `self[mask] = values`, 1-D mask over the first dimension, all on the device.
+// The true rows, in order, take the rows of `values` (one row broadcasts to all
+// of them); the running count of true rows is an `aten::cumsum` over the mask,
+// the row selection is one `index_select`, and the write is a masked copy. No
+// branch reads the mask, so this costs a handful of small kernels and never
+// synchronises the stream.
+at::Tensor& index_put_mask(at::Tensor& self, const at::Tensor& mask,
+                           const at::Tensor& values) {
+  at::Tensor v = values.device().is_cpu() ? values.to(self.options()) : values;
+  if (v.scalar_type() != self.scalar_type()) v = v.to(self.scalar_type());
+  std::vector<int64_t> cond_shape(static_cast<size_t>(self.dim()), 1);
+  cond_shape[0] = self.size(0);
+  auto cond = mask.reshape(cond_shape).expand(self.sizes());
+  if (v.dim() == 0) {
+    auto merged = gaudirt::generic::where(cond, v.expand(self.sizes()), self);
+    copy(self, merged, true);
+    return self;
+  }
+  if (v.dim() == self.dim() - 1) v = v.unsqueeze(0);
+  TORCH_CHECK(v.dim() == self.dim(),
+              "GaudiRT: a boolean index put value must broadcast to [true rows] plus the "
+              "tensor's trailing dimensions (value ", v.sizes(), " for self ", self.sizes(), ")");
+  for (int64_t d = 1; d < self.dim(); ++d)
+    TORCH_CHECK(v.size(d) == self.size(d),
+                "GaudiRT: a boolean index put value must match dimension ", d, " (value ",
+                v.sizes(), " for self ", self.sizes(), ")");
+  const int64_t rows = v.size(0);
+  // A value with no rows is the all-false mask's write: nothing to do. A single
+  // row is every true row's value, so one masked copy is the whole write.
+  if (rows == 0) return self;
+  if (rows == 1) {
+    auto merged = gaudirt::generic::where(cond, v.expand(self.sizes()), self);
+    copy(self, merged, true);
+    return self;
+  }
+  // One value row per true position: row r of `values` is the (r+1)-th true row
+  // of self, so the rank of every row is its inclusive mask count minus one.
+  const int64_t count = self.size(0);
+  auto flat = mask.reshape({count});
+  auto ranks = gaudirt::generic::cumsum_op(flat.to(at::kInt), 0, std::nullopt) - 1;
+  ranks = ranks.clamp(0, rows - 1);
+  auto zero = at::zeros({count}, ranks.options());
+  auto gather = gaudirt::generic::where(flat, ranks, zero);
+  auto picked = gaudirt::generic::index_select(v, 0, gather);
+  auto merged = gaudirt::generic::where(cond, picked, self);
+  copy(self, merged, true);
+  return self;
+}
+
+// Advanced indexing with one 1-D index per leading axis: `table[rows, cols] = v`
+// and its 3-D neighbours, which SGLang's request table writes on every decode
+// step (`req_to_token[req_pool_idx, :len] = ...`). The indices linearize to one
+// flat position over the contiguous tensor and the single-axis path does the
+// copies, so this costs one index chain and the same write loop.
+at::Tensor& index_put_leading_axes(at::Tensor& self, const std::vector<int64_t>& axes,
+                                   const std::vector<at::Tensor>& index_tensors,
+                                   const at::Tensor& values);
 
 at::Tensor& index_put_impl(at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices,
                            const at::Tensor& values, bool accumulate, bool unsafe, bool validated) {
-  TORCH_CHECK(!accumulate && !unsafe && indices.size() == 1 && indices.get(0).has_value(),
+  TORCH_CHECK(!accumulate && !unsafe && self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: index put supports safe non-accumulating PrivateUse1 writes");
+
+  auto is_fast_path_i64 = [&]() -> bool {
+    if (indices.size() != 1) {
+      return false;
+    }
+    const auto opt0 = indices.get(0);
+    if (!opt0.has_value() || !opt0->defined()) {
+      return false;
+    }
+    const auto& idx0 = *opt0;
+    if (self.dim() != 1 || self.scalar_type() != at::kLong ||
+        idx0.device() != self.device() || idx0.dim() != 1 ||
+        (idx0.scalar_type() != at::kInt && idx0.scalar_type() != at::kLong) ||
+        idx0.numel() > 4096) {
+      return false;
+    }
+    if (values.device().is_cpu() && values.dim() == 0) {
+      return true;
+    }
+    return values.device() == self.device() && values.scalar_type() == at::kLong &&
+           values.dim() <= 1 && (values.numel() == idx0.numel() || values.numel() == 1);
+  };
+
+  if (!validated && !is_fast_path_i64()) {
+    TORCH_CHECK(1 <= self.dim() && self.dim() <= 5 && indices.size() <= static_cast<size_t>(self.dim()),
+                "GaudiRT: cold index put rank or indices count is not supported");
+    TORCH_CHECK(values.device().is_cpu() || values.device() == self.device(),
+                "GaudiRT: index put values must be on CPU or same PrivateUse1 device");
+    std::vector<int64_t> axis_list;
+    std::vector<at::Tensor> index_list;
+    for (size_t i = 0; i < indices.size(); ++i) {
+      const auto& opt = indices.get(i);
+      if (opt.has_value() && opt->defined()) {
+        axis_list.push_back(static_cast<int64_t>(i));
+        index_list.push_back(*opt);
+      }
+    }
+    TORCH_CHECK(!axis_list.empty(), "GaudiRT: cold index put needs one tensor index axis");
+    if (axis_list.size() > 1)
+      return index_put_leading_axes(self, axis_list, index_list, values);
+    const int64_t axis = axis_list.front();
+    at::Tensor idx = index_list.front();
+
+    auto stage_values_to_device = [&]() -> at::Tensor {
+      if (values.device().is_cpu()) {
+        auto v_cpu = values.scalar_type() == self.scalar_type() ? values : values.to(self.scalar_type());
+        auto v_dev = at::empty(v_cpu.sizes(), self.options());
+        copy(v_dev, v_cpu, /*non_blocking=*/false);
+        return v_dev;
+      }
+      return values.scalar_type() == self.scalar_type() ? values : values.to(self.scalar_type());
+    };
+
+    if (axis < 0) {
+      auto v_dev = stage_values_to_device().expand(self.sizes());
+      if (!v_dev.is_contiguous() || self.storage().is_alias_of(v_dev.storage())) {
+        auto staged = at::empty(v_dev.sizes(), self.options());
+        copy(staged, v_dev, true);
+        v_dev = std::move(staged);
+      }
+      copy(self, v_dev, true);
+      return self;
+    }
+
+    // `self[mask] = values` for a 1-D mask over the first dimension runs on the
+    // device (see index_put_mask below): the attention-DP metadata exchange masks
+    // inactive ranks every step, and a host read of the mask there would be a
+    // per-step device synchronisation.
+    if (idx.scalar_type() == at::kBool) {
+      if (axis == 0 && idx.sizes() == self.sizes() && values.numel() == 1) {
+        auto v_dev = stage_values_to_device();
+        auto mask_dev = idx.device() == self.device() ? idx : idx.to(self.device());
+        copy(self, gaudirt::generic::where(mask_dev, v_dev, self), /*non_blocking=*/true);
+        return self;
+      }
+      TORCH_CHECK(axis == 0 && idx.dim() == 1 && idx.size(0) == self.size(0),
+                  "GaudiRT: a boolean index put mask must be one 1-D mask over the first "
+                  "dimension of self (mask ", idx.sizes(), " for self ", self.sizes(), ")");
+      return index_put_mask(self, idx, values);
+    }
+    TORCH_CHECK(idx.dim() <= 1 && (idx.scalar_type() == at::kInt || idx.scalar_type() == at::kLong) &&
+                (idx.device().is_cpu() || idx.device() == self.device()),
+                "GaudiRT: cold index put supports 0-D or 1-D int32/int64 indices on CPU or device");
+    at::Tensor idx_cpu;
+    if (idx.device().is_cpu()) {
+      idx_cpu = idx.to(at::kLong).contiguous().view({-1});
+    } else {
+      idx_cpu = at::empty(idx.sizes(), idx.options().device(at::kCPU));
+      copy(idx_cpu, idx, /*non_blocking=*/false);
+      idx_cpu = idx_cpu.to(at::kLong).contiguous().view({-1});
+    }
+
+    const int64_t n = idx_cpu.numel();
+    const int64_t axis_len = self.size(axis);
+    const int64_t* raw_ptr = idx_cpu.data_ptr<int64_t>();
+    std::vector<int64_t> pos(static_cast<size_t>(n));
+    for (int64_t k = 0; k < n; ++k) {
+      const int64_t raw_p = raw_ptr[k];
+      const int64_t p = raw_p < 0 ? raw_p + axis_len : raw_p;
+      TORCH_CHECK(p >= 0 && p < axis_len, "GaudiRT: index out of bounds");
+      pos[static_cast<size_t>(k)] = p;
+    }
+
+    if (n == 0) {
+      return self;
+    }
+    at::Tensor v_dev = stage_values_to_device();
+    if (idx.dim() == 0) {
+      std::vector<int64_t> slice_shape;
+      slice_shape.reserve(static_cast<size_t>(self.dim() - 1));
+      for (int64_t d = 0; d < self.dim(); ++d) {
+        if (d != axis) slice_shape.push_back(self.size(d));
+      }
+      v_dev = v_dev.expand(slice_shape).unsqueeze(axis);
+    } else {
+      std::vector<int64_t> target_shape(self.sizes().begin(), self.sizes().end());
+      target_shape[axis] = n;
+      v_dev = v_dev.expand(target_shape);
+    }
+
+    if (!v_dev.is_contiguous() || self.storage().is_alias_of(v_dev.storage())) {
+      auto staged = at::empty(v_dev.sizes(), self.options());
+      copy(staged, v_dev, true);
+      v_dev = std::move(staged);
+    }
+    for (int64_t k = 0; k < n;) {
+      int64_t run = 1;
+      const int64_t p0 = pos[static_cast<size_t>(k)];
+      while (k + run < n && pos[static_cast<size_t>(k + run)] == p0 + run) {
+        ++run;
+      }
+      auto dst_slice = self.narrow(axis, p0, run);
+      auto src_slice = v_dev.narrow(axis, k, run);
+      copy(dst_slice, src_slice, /*non_blocking=*/true);
+      k += run;
+    }
+    return self;
+  }
+
+  TORCH_CHECK(indices.size() == 1 && indices.get(0).has_value(),
               "GaudiRT: index put supports one safe non-accumulating index");
   auto index = *indices.get(0);
   auto incoming = values;
@@ -317,7 +675,7 @@ at::Tensor& index_put_impl(at::Tensor& self, const c10::List<std::optional<at::T
               "GaudiRT: index put supports INT64 vectors with matching device indices and values; ",
               "self=", self.scalar_type(), "/", self.dim(), " values=", incoming.scalar_type(), "/", incoming.dim(),
               "/", incoming.numel(), " indices=", index.scalar_type(), "/", index.dim(), "/", index.numel());
-  if (!validated) validate_indices(index, self.numel());
+  if (!validated && strict_index_checks_enabled()) validate_indices(index, self.numel());
   if (!index.numel()) return self;
   auto ctx = current();
   auto output = self;
@@ -383,6 +741,101 @@ at::Tensor& index_put_validated(at::Tensor& self, const at::Tensor& index, const
   c10::List<std::optional<at::Tensor>> indices;
   indices.push_back(index);
   return index_put_impl(self, indices, values, false, false, true);
+}
+
+at::Tensor& index_copy_inplace(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                               const at::Tensor& source) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: index_copy_ requires PrivateUse1 tensor");
+  TORCH_CHECK(self.dim() >= 1 && self.dim() <= 5,
+              "GaudiRT: index_copy_ supports rank 1..5");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (index.numel() == 0) return self;
+  auto flat_idx = index.reshape({-1});
+  c10::List<std::optional<at::Tensor>> indices;
+  for (int64_t d = 0; d < dim; ++d) indices.push_back(std::nullopt);
+  indices.push_back(flat_idx);
+  return index_put_impl(self, indices, source, /*accumulate=*/false, /*unsafe=*/false,
+                        /*validated=*/false);
+}
+
+at::Tensor& index_fill_inplace(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                               const at::Scalar& value) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: index_fill_ requires PrivateUse1 tensor");
+  TORCH_CHECK(self.dim() >= 1 && self.dim() <= 5,
+              "GaudiRT: index_fill_ supports rank 1..5");
+  TORCH_CHECK(index.dim() <= 1 && (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong) &&
+                  (index.device().is_cpu() || index.device() == self.device()),
+              "GaudiRT: index_fill_ requires 0-D or 1-D int32/int64 indices");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (index.numel() == 0) return self;
+  at::Tensor idx_cpu;
+  if (index.device().is_cpu()) {
+    idx_cpu = index.to(at::kLong).contiguous().view({-1});
+  } else {
+    idx_cpu = at::empty(index.sizes(), index.options().device(at::kCPU));
+    copy(idx_cpu, index, /*non_blocking=*/false);
+    idx_cpu = idx_cpu.to(at::kLong).contiguous().view({-1});
+  }
+  const int64_t n = idx_cpu.numel();
+  const int64_t axis_len = self.size(dim);
+  const int64_t* raw_ptr = idx_cpu.data_ptr<int64_t>();
+  std::vector<int64_t> pos(static_cast<size_t>(n));
+  for (int64_t k = 0; k < n; ++k) {
+    const int64_t raw_p = raw_ptr[k];
+    const int64_t p = raw_p < 0 ? raw_p + axis_len : raw_p;
+    TORCH_CHECK(p >= 0 && p < axis_len, "GaudiRT: index_fill_ index out of bounds");
+    pos[static_cast<size_t>(k)] = p;
+  }
+  for (int64_t k = 0; k < n;) {
+    int64_t run = 1;
+    const int64_t p0 = pos[static_cast<size_t>(k)];
+    while (k + run < n && pos[static_cast<size_t>(k + run)] == p0 + run) ++run;
+    auto dst_slice = self.narrow(dim, p0, run);
+    fill(dst_slice, value);
+    k += run;
+  }
+  return self;
+}
+
+at::Tensor index_fill_op(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                         const at::Scalar& value) {
+  auto out = at::empty(self.sizes(), self.options());
+  copy(out, self, /*non_blocking=*/true);
+  return index_fill_inplace(out, dim, index, value);
+}
+
+at::Tensor& index_put_leading_axes(at::Tensor& self, const std::vector<int64_t>& axes,
+                                   const std::vector<at::Tensor>& index_tensors,
+                                   const at::Tensor& values) {
+  TORCH_CHECK(self.is_contiguous(),
+              "GaudiRT: a multi-axis index put needs a contiguous tensor");
+  TORCH_CHECK(static_cast<int64_t>(axes.size()) <= self.dim(),
+              "GaudiRT: a multi-axis index put indexes at most one axis per dimension");
+  for (size_t k = 0; k < axes.size(); ++k) {
+    TORCH_CHECK(axes[k] == static_cast<int64_t>(k),
+                "GaudiRT: a multi-axis index put indexes the leading axes in order (axis ",
+                axes[k], " at position ", k, ")");
+    const auto& index = index_tensors[k];
+    TORCH_CHECK(index.dim() == 1 &&
+                    (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong),
+                "GaudiRT: a multi-axis index put needs 1-D int32/int64 indices (axis ", k, ")");
+    TORCH_CHECK(index.numel() == index_tensors.front().numel(),
+                "GaudiRT: a multi-axis index put needs indices of one length");
+  }
+  auto to_device = [&](const at::Tensor& index) {
+    auto wide = index.to(at::kLong);
+    return wide.device().is_cpu() ? wide.to(self.device()) : wide;
+  };
+  at::Tensor linear = to_device(index_tensors.front());
+  for (size_t k = 1; k < index_tensors.size(); ++k)
+    linear = linear * self.size(static_cast<int64_t>(k)) + to_device(index_tensors[k]);
+  auto flat = self.reshape({-1});
+  c10::List<std::optional<at::Tensor>> flat_indices;
+  flat_indices.push_back(linear);
+  index_put_impl(flat, flat_indices, values, false, false, false);
+  return self;
 }
 
 at::Tensor embedding(const at::Tensor& weight, const at::Tensor& index, int64_t padding_idx,

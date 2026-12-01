@@ -15,12 +15,38 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 using namespace gaudirt::runtime;
 
 namespace {
+
+void test_device_config_environment() {
+  const pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    for (const char* value : std::array<const char*, 5>{nullptr, "", "8", "0,1", "x"}) {
+      if (value) setenv("HABANA_VISIBLE_MODULES", value, 1);
+      else unsetenv("HABANA_VISIBLE_MODULES");
+      bool rejected = false;
+      try { (void)DeviceRuntime::Config::from_environment(); }
+      catch (const std::runtime_error& e) {
+        const std::string message = e.what();
+        rejected = message.find("HABANA_VISIBLE_MODULES") != std::string::npos &&
+                   message.find(value ? std::string("'") + value + "'" : "<unset>") != std::string::npos;
+      }
+      assert(rejected);
+    }
+    setenv("HABANA_VISIBLE_MODULES", "5", 1);
+    assert(DeviceRuntime::Config::from_environment().module_id == 5);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
 
 void test_sha256_vectors() {
   assert(gaudirt::common::sha256_bytes(nullptr, 0) ==
@@ -97,8 +123,7 @@ synRecipeHandle compile_test_add_recipe(const std::string& recipe_name,
 
 void test_foundation_on_hardware() {
   setenv("GC_KERNEL_PATH", "/usr/lib/habanalabs/libtpc_kernels.so", 0);
-  DeviceRuntime::Config cfg{};
-  cfg.module_id = 0;
+  DeviceRuntime::Config cfg = DeviceRuntime::Config::from_environment();
   cfg.uclamp_min = 1024;
 
   DeviceRuntime rt(cfg);
@@ -179,6 +204,7 @@ void test_invalid_module_fails() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  test_device_config_environment();
   test_sha256_vectors();
   test_recipe_cache_contract();
   if (argc == 2 && std::strcmp(argv[1], "--host-only") == 0) {

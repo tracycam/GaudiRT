@@ -18,7 +18,7 @@ static void require(bool condition, const char* message) {
 
 int main() {
   try {
-    DeviceRuntime::Config cfg{};
+    DeviceRuntime::Config cfg = DeviceRuntime::Config::from_environment();
     cfg.uclamp_min = 0;
     DeviceRuntime rt(cfg);
     constexpr uint64_t slab_bytes = 4 * 1024 * 1024;

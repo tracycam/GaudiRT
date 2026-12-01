@@ -34,6 +34,13 @@ struct SampleVocabParameters {
   int32_t nan_to_neg_inf;
 };
 
+struct SampleVocabTwoStageParameters {
+  int32_t vocab_size;
+  int32_t nan_to_neg_inf;
+  int32_t num_slices;
+  int32_t slice_tokens;
+};
+
 struct VocabBitmaskParameters {
   int32_t active_cols;
   int32_t mask_tail;
@@ -77,9 +84,20 @@ ColdRecipe& cached_vocab_bitmask_recipe(Context& ctx, bool bf16, int64_t vocab_c
 
 ColdRecipe& sample_vocab_recipe(Context& ctx, bool bf16, int64_t vocab_size, uint32_t bucket_rows,
                                 bool nan_to_neg_inf) {
+  const bool two_stage = (vocab_size > 2048);
+  const int32_t max_blocks = static_cast<int32_t>((vocab_size + 2047) / 2048);
+  int32_t num_slices = 1;
+  int32_t slice_tokens = 2048;
+  if (two_stage) {
+    num_slices = std::min<int32_t>(8, std::max<int32_t>(1, 24 / static_cast<int32_t>(bucket_rows)));
+    num_slices = std::min<int32_t>(num_slices, max_blocks);
+    slice_tokens = static_cast<int32_t>((((vocab_size + num_slices - 1) / num_slices + 2047) / 2048) * 2048);
+  }
   std::ostringstream signature;
-  signature << "sample_vocab_v1;" << (bf16 ? "bf16;" : "f32;") << vocab_size << ';'
+  signature << (two_stage ? "sample_vocab_v4;" : "sample_vocab_v1;")
+            << (bf16 ? "bf16;" : "f32;") << vocab_size << ';'
             << bucket_rows << ';' << (nan_to_neg_inf ? 1 : 0);
+  if (two_stage) signature << ';' << num_slices << ';' << slice_tokens;
   const auto structure = signature.str();
   const auto digest = common::sha256_bytes(reinterpret_cast<const uint8_t*>(structure.data()), structure.size());
   const auto key = "sample_vocab_" + digest;
@@ -97,11 +115,34 @@ ColdRecipe& sample_vocab_recipe(Context& ctx, bool bf16, int64_t vocab_size, uin
   auto min_ps = graph.tensor(syn_type_float, {rows}, 4);
   auto seeds = graph.tensor(syn_type_int32, {2, rows}, 5);
   auto output_ids = graph.tensor(syn_type_int32, {rows}, 6);
-  graph.node({bf16 ? "gk_sample_vocab_bf16_v1" : "gk_sample_vocab_f32_v1",
-              {logits, temperatures, top_ps, top_ks, min_ps, seeds},
-              {output_ids},
-              pack_node_params(SampleVocabParameters{static_cast<int32_t>(vocab_size),
-                                                     nan_to_neg_inf ? 1 : 0})});
+  if (!two_stage) {
+    graph.node({bf16 ? "gk_sample_vocab_bf16_v1" : "gk_sample_vocab_f32_v1",
+                {logits, temperatures, top_ps, top_ks, min_ps, seeds},
+                {output_ids},
+                pack_node_params(SampleVocabParameters{static_cast<int32_t>(vocab_size),
+                                                       nan_to_neg_inf ? 1 : 0})});
+  } else {
+    const uint64_t slices = static_cast<uint64_t>(num_slices);
+    const uint64_t bits_words = slices * (static_cast<uint64_t>(slice_tokens) / 32u);
+    const uint64_t sum_stride = (((static_cast<uint64_t>(slice_tokens) / 1024u) + 63u) / 64u) * 64u;
+    synTensor slice_meta = nullptr, ge_bits = nullptr, ge_summary = nullptr;
+    if (!graph.tensor_on_chip(syn_type_int32, {64u, slices, rows}, slice_meta))
+      slice_meta = graph.tensor(syn_type_int32, {64u, slices, rows}, -1);
+    if (!graph.tensor_on_chip(syn_type_int32, {bits_words, rows}, ge_bits))
+      ge_bits = graph.tensor(syn_type_int32, {bits_words, rows}, -1);
+    if (!graph.tensor_on_chip(syn_type_int32, {sum_stride, slices, rows}, ge_summary))
+      ge_summary = graph.tensor(syn_type_int32, {sum_stride, slices, rows}, -1);
+    const auto params = pack_node_params(SampleVocabTwoStageParameters{
+        static_cast<int32_t>(vocab_size), nan_to_neg_inf ? 1 : 0, num_slices, slice_tokens});
+    graph.node({bf16 ? "gk_sample_vocab_mark_bf16_v1" : "gk_sample_vocab_mark_f32_v1",
+                {logits, temperatures, top_ps, top_ks, min_ps},
+                {slice_meta, ge_bits, ge_summary},
+                params});
+    graph.node({bf16 ? "gk_sample_vocab_finish_bf16_v1" : "gk_sample_vocab_finish_f32_v1",
+                {logits, temperatures, top_ps, top_ks, min_ps, seeds, slice_meta, ge_bits, ge_summary},
+                {output_ids},
+                params});
+  }
   graph.compile(ctx.cache, key);
   auto [it, inserted] = ctx.cold_recipes.emplace(key, std::move(recipe));
   TORCH_CHECK(inserted, "GaudiRT sampler: duplicate vocabulary sampling recipe");

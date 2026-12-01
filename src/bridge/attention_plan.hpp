@@ -56,6 +56,14 @@ struct AttentionBlock {
   std::vector<AttentionTile> tiles;
 };
 
+struct BatchedDecodePlan {
+  bool enabled = false;
+  uint32_t batch_bucket = 0;
+  uint32_t kv_bucket = 0;
+  uint64_t indices_offset = 0;
+  uint64_t valid_keys_offset = 0;
+};
+
 // Carried by the device tensor itself. This keeps the host schedule alive
 // without a global pointer table or any per-layer lookups.
 struct AttentionPlan {
@@ -69,6 +77,7 @@ struct AttentionPlan {
   size_t staging_slot = 0;
   int64_t rows, slots, query_heads, kv_heads, head_dim;
   int64_t sliding_window = -1;
+  BatchedDecodePlan batched_decode;
   std::vector<AttentionBlock> blocks;
 };
 

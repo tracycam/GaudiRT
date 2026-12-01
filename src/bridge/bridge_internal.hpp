@@ -57,6 +57,7 @@ void shutdown();
 void shutdown_at_exit(bool abnormal = false);
 uint64_t memory_allocated();
 uint64_t max_memory_allocated();
+uint64_t largest_free_block();
 std::vector<uint64_t> recipe_cache_stats();
 std::vector<std::string> recipe_cache_keys();
 void empty_cache();

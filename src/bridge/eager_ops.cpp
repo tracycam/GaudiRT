@@ -2,7 +2,10 @@
 #include "eager_ops.hpp"
 
 #include "bridge_internal.hpp"
+#include "conv_ops.hpp"
+#include "sdpa_ops.hpp"
 #include "bucket_program.hpp"
+#include "cold_recipe.hpp"
 #include "eager_copy.hpp"
 #include "eager_index.hpp"
 #include "fx_node.hpp"
@@ -96,59 +99,33 @@ void launch_cold_recipe(const std::string& prefix, const std::string& raw_signat
     regions.emplace_back(addr, input.nbytes());
   }
 
-  const auto digest = common::sha256_bytes(
-      reinterpret_cast<const uint8_t*>(raw_signature.data()), raw_signature.size());
-  const std::string key = prefix + "_" + digest;
-
-  std::lock_guard lock(ctx->cold_mutex);
-  ColdRecipe* recipe_ptr = nullptr;
-  auto found = ctx->cold_recipes.find(key);
-  if (found != ctx->cold_recipes.end()) {
-    recipe_ptr = found->second.get();
-  } else {
-    auto recipe = std::make_unique<ColdRecipe>(inputs.size() + outputs.size());
-    {
-      SynapseGraphBuilder builder("c" + digest.substr(0, 12), *recipe);
-      std::vector<synTensor> syn_inputs;
-      std::vector<synTensor> syn_outputs;
-      syn_inputs.reserve(inputs.size());
-      syn_outputs.reserve(outputs.size());
-      int ext_idx = 0;
-      for (const auto& t : inputs) {
-        syn_inputs.push_back(
-            builder.tensor(cast_type(t.scalar_type()).syn, to_syn_dims(t), ext_idx++));
-      }
-      for (const auto& t : outputs) {
-        syn_outputs.push_back(
-            builder.tensor(cast_type(t.scalar_type()).syn, to_syn_dims(t), ext_idx++));
-      }
-      build_fn(builder, syn_inputs, syn_outputs);
-      builder.compile(ctx->cache, key);
-    }
-    auto [it, inserted] = ctx->cold_recipes.emplace(key, std::move(recipe));
-    TORCH_CHECK(inserted, "GaudiRT: duplicate cold recipe");
-    recipe_ptr = it->second.get();
+  const std::string key = sha_recipe_key((prefix + "_").c_str(), raw_signature);
+  ColdRecipe* recipe = nullptr;
+  {
+    std::lock_guard lock(ctx->cold_mutex);
+    recipe = &get_or_compile_cold_recipe(*ctx, key, inputs.size() + outputs.size(),
+                                         [&](SynapseGraphBuilder& builder) {
+                                           std::vector<synTensor> syn_inputs;
+                                           std::vector<synTensor> syn_outputs;
+                                           syn_inputs.reserve(inputs.size());
+                                           syn_outputs.reserve(outputs.size());
+                                           int ext_idx = 0;
+                                           for (const auto& t : inputs) {
+                                             syn_inputs.push_back(builder.tensor(
+                                                 cast_type(t.scalar_type()).syn, to_syn_dims(t), ext_idx++));
+                                           }
+                                           for (const auto& t : outputs) {
+                                             syn_outputs.push_back(builder.tensor(
+                                                 cast_type(t.scalar_type()).syn, to_syn_dims(t), ext_idx++));
+                                           }
+                                           build_fn(builder, syn_inputs, syn_outputs);
+                                         });
   }
-
-  auto bindings = recipe_ptr->tensors;
-  size_t idx = 0;
-  for (const auto& t : inputs) {
-    bindings[idx].pTensorAddress = address_of(t, *ctx);
-    ctx->allocator.record_stream(bindings[idx].pTensorAddress, stream);
-    ++idx;
-  }
-  for (const auto& t : outputs) {
-    bindings[idx].pTensorAddress = address_of(t, *ctx);
-    ctx->allocator.record_stream(bindings[idx].pTensorAddress, stream);
-    ++idx;
-  }
-  std::unique_ptr<TemporaryDevice> workspace;
-  if (recipe_ptr->workspace) {
-    workspace = std::make_unique<TemporaryDevice>(*ctx, recipe_ptr->workspace);
-  }
-  TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(),
-                        workspace ? workspace->address : 0, recipe_ptr->recipe, 0) == synSuccess,
-              "GaudiRT: cold recipe launch failed");
+  std::vector<uint64_t> addrs;
+  addrs.reserve(inputs.size() + outputs.size());
+  for (const auto& t : inputs) addrs.push_back(address_of(t, *ctx));
+  for (const auto& t : outputs) addrs.push_back(address_of(t, *ctx));
+  launch_cold_recipe_addrs(*ctx, stream, *recipe, addrs, prefix.c_str());
 }
 
 template <typename BuildFn>
@@ -401,13 +378,49 @@ at::Tensor binary_ewise_op(const at::Tensor& a, const at::Tensor& b, FxOp op,
 
   auto left = align_device_operand(a, dev_peer, dtype);
   auto right = align_device_operand(b, dev_peer, dtype);
-  TORCH_CHECK(left.dim() <= 5 && right.dim() <= 5,
-              "GaudiRT: binary operation requires tensor rank <= 5");
   const auto inferred = at::infer_size(left.sizes(), right.sizes());
   const std::vector<int64_t> shape(inferred.begin(), inferred.end());
   const bool is_cmp = (op == FxOp::eq || op == FxOp::ne || op == FxOp::lt ||
                        op == FxOp::le || op == FxOp::gt || op == FxOp::ge);
   const auto out_dtype = is_cmp ? at::kBool : dtype;
+  if (left.dim() > 5 || right.dim() > 5) {
+    auto empty_out = at::empty(shape, dev_peer.options().dtype(out_dtype));
+    if (!empty_out.numel()) return empty_out;
+    auto ensure_contig = [](at::Tensor t) -> at::Tensor {
+      if (t.is_contiguous()) return t;
+      auto staged = at::empty(t.sizes(), t.options());
+      copy(staged, t, true);
+      return staged;
+    };
+    left = ensure_contig(std::move(left));
+    right = ensure_contig(std::move(right));
+    const size_t nd = shape.size();
+    std::vector<int64_t> l_pad(nd, 1), r_pad(nd, 1);
+    for (int64_t i = 0; i < left.dim(); ++i)
+      l_pad[nd - static_cast<size_t>(left.dim()) + static_cast<size_t>(i)] = left.size(i);
+    for (int64_t i = 0; i < right.dim(); ++i)
+      r_pad[nd - static_cast<size_t>(right.dim()) + static_cast<size_t>(i)] = right.size(i);
+    std::vector<int64_t> l_col, r_col;
+    for (size_t i = 0; i < nd; ++i) {
+      if (shape[i] == 1) continue;
+      const bool l_bcast = (l_pad[i] == 1);
+      const bool r_bcast = (r_pad[i] == 1);
+      if (!l_col.empty() && (l_col.back() == 1) == l_bcast && (r_col.back() == 1) == r_bcast) {
+        l_col.back() *= l_pad[i];
+        r_col.back() *= r_pad[i];
+      } else {
+        l_col.push_back(l_pad[i]);
+        r_col.push_back(r_pad[i]);
+      }
+    }
+    if (l_col.empty()) {
+      l_col.push_back(1);
+      r_col.push_back(1);
+    }
+    TORCH_CHECK(l_col.size() <= 5,
+                "GaudiRT: binary operation broadcast rank exceeds 5 after coalescing");
+    return binary_ewise_op(left.view(l_col), right.view(r_col), op, true_div).view(shape);
+  }
   auto out = at::empty(shape, dev_peer.options().dtype(out_dtype));
   if (!out.numel()) return out;
 
@@ -482,8 +495,7 @@ at::Tensor cat(const at::ITensorListRef& tensors, int64_t axis) {
   const at::Tensor* reference = &all.front();
   for (const auto& tensor : all)
     if (!(tensor.dim() == 1 && tensor.size(0) == 0)) { reference = &tensor; break; }
-  TORCH_CHECK(reference->dim() > 0 && reference->dim() <= 5,
-              "GaudiRT: cat requires tensors of rank 1 to 5");
+  TORCH_CHECK(reference->dim() > 0, "GaudiRT: cat requires tensors of rank >= 1");
   axis = at::maybe_wrap_dim(axis, reference->dim());
   auto dtype = reference->scalar_type();
   for (const auto& tensor : all) dtype = c10::promoteTypes(dtype, tensor.scalar_type());
@@ -503,6 +515,24 @@ at::Tensor cat(const at::ITensorListRef& tensors, int64_t axis) {
                 "GaudiRT: cat size overflow");
     sizes[axis] += tensor.size(axis);
     if (tensor.numel()) active.push_back(tensor.scalar_type() == dtype ? tensor : tensor.to(dtype));
+  }
+  if (reference->dim() > 5) {
+    auto empty_res = at::empty(sizes, reference->options().dtype(dtype));
+    if (!empty_res.numel()) return empty_res;
+    int64_t outer = 1, inner = 1;
+    for (int64_t d = 0; d < axis; ++d) outer *= sizes[d];
+    for (int64_t d = axis + 1; d < static_cast<int64_t>(sizes.size()); ++d) inner *= sizes[d];
+    std::vector<at::Tensor> flat_active;
+    flat_active.reserve(active.size());
+    for (auto& t : active) {
+      if (!t.is_contiguous()) {
+        auto staged = at::empty(t.sizes(), t.options());
+        copy(staged, t, true);
+        t = std::move(staged);
+      }
+      flat_active.push_back(t.view({outer, t.size(axis), inner}));
+    }
+    return gaudirt::generic::cat(flat_active, 1).view(sizes);
   }
   auto result = at::empty(sizes, reference->options().dtype(dtype));
   if (!result.numel()) return result;
@@ -641,7 +671,7 @@ at::Tensor& arange_dyadic_out(const at::Scalar& start_value, const at::Scalar& e
               "GaudiRT: arange is too large");
   const int64_t count = static_cast<int64_t>(count_double);
   const std::array<int64_t, 1> shape{count};
-  const int64_t exact_limit = out.scalar_type() == at::kBFloat16 ? 1 << 8 : 1 << 24;
+  const int64_t exact_limit = 1 << 24;
   int scale_shift = -1;
   int64_t scaled_start = 0, scaled_step = 0;
   for (int shift = 0; shift <= 16; ++shift) {
@@ -715,7 +745,7 @@ at::Tensor& arange_out(const at::Scalar& start_value, const at::Scalar& end_valu
                                step < INT32_MIN || step > INT32_MAX;
   const bool floating = out.scalar_type() == at::kFloat || out.scalar_type() == at::kBFloat16;
   if (floating && count) {
-    const int64_t exact_limit = out.scalar_type() == at::kBFloat16 ? 1 << 8 : 1 << 24;
+    const int64_t exact_limit = 1 << 24;
     const auto in_exact_range = [exact_limit](__int128 value) {
       return value >= -exact_limit && value <= exact_limit;
     };
@@ -877,6 +907,29 @@ GAUDIRT_COMPARE(gt, "greater")
 GAUDIRT_COMPARE(ge, "greater_equal")
 #undef GAUDIRT_COMPARE
 
+namespace {
+
+bool is_unit_alpha(const at::Scalar& alpha) {
+  return alpha.isIntegral(false) ? (alpha.toLong() == 1) : (alpha.toDouble() == 1.0);
+}
+
+at::Scalar multiply_scalars(const at::Scalar& lhs, const at::Scalar& rhs, at::ScalarType dtype) {
+  if (is_unit_alpha(rhs)) return lhs;
+  if (dtype == at::kInt || dtype == at::kLong) {
+    return at::Scalar(lhs.toLong() * rhs.toLong());
+  }
+  return at::Scalar(lhs.toDouble() * rhs.toDouble());
+}
+
+at::Tensor scale_for_alpha(const at::Tensor& tensor, const at::Scalar& alpha) {
+  if (is_unit_alpha(alpha)) return tensor;
+  const auto dtype = at::result_type(tensor, alpha);
+  auto operand = tensor.scalar_type() == dtype ? tensor : tensor.to(dtype);
+  return binary_ewise_op(operand, scalar_to_device(operand, alpha, dtype), FxOp::mul);
+}
+
+}  // namespace
+
 at::Tensor subtract_scalar(const at::Tensor& a, const at::Scalar& b, const at::Scalar& alpha);
 
 at::Tensor subtract(const at::Tensor& a, const at::Tensor& b, const at::Scalar& alpha) {
@@ -887,17 +940,18 @@ at::Tensor subtract(const at::Tensor& a, const at::Tensor& b, const at::Scalar& 
   }
   TORCH_CHECK(a.device() == b.device() && a.device().type() == c10::kPrivateUse1,
               "GaudiRT: subtraction requires same-device tensors");
-  TORCH_CHECK(alpha.toDouble() == 1.0, "GaudiRT: subtraction supports alpha=1 only");
-  const auto dtype = at::result_type(a, b);
+  auto rhs = scale_for_alpha(b, alpha);
+  const auto dtype = at::result_type(a, rhs);
   TORCH_CHECK(dtype == at::kInt || dtype == at::kLong || dtype == at::kFloat || dtype == at::kBFloat16,
               "GaudiRT: subtraction dtype is not supported");
-  return binary_ewise_op(a, b, FxOp::sub);
+  return binary_ewise_op(a, rhs, FxOp::sub);
 }
 
 at::Tensor subtract_scalar(const at::Tensor& a, const at::Scalar& b, const at::Scalar& alpha) {
-  const auto dtype = at::result_type(a, b);
+  const auto dtype = c10::promoteTypes(at::result_type(a, b), at::result_type(a, alpha));
   auto left = a.scalar_type() == dtype ? a : a.to(dtype);
-  return gaudirt::generic::subtract(left, scalar_to_device(left, b, dtype), alpha);
+  const auto scaled_b = multiply_scalars(b, alpha, dtype);
+  return gaudirt::generic::subtract(left, scalar_to_device(left, scaled_b, dtype), at::Scalar(1));
 }
 
 at::Tensor& subtract_out(const at::Tensor& a, const at::Tensor& b, const at::Scalar& alpha, at::Tensor& out) {
@@ -920,21 +974,23 @@ at::Tensor add_scalar(const at::Tensor& a, const at::Scalar& b, const at::Scalar
 at::Tensor add(const at::Tensor& a, const at::Tensor& b, const at::Scalar& alpha) {
   if (a.device().type() == c10::kPrivateUse1 && b.device().is_cpu() && b.dim() == 0)
     return add_scalar(a, b.item(), alpha);
-  if (b.device().type() == c10::kPrivateUse1 && a.device().is_cpu() && a.dim() == 0)
-    return add_scalar(b, a.item(), alpha);
+  if (b.device().type() == c10::kPrivateUse1 && a.device().is_cpu() && a.dim() == 0) {
+    return gaudirt::generic::add(scalar_to_device(b, a.item(), at::result_type(a, b)), b, alpha);
+  }
   TORCH_CHECK(a.device() == b.device() && a.device().type() == c10::kPrivateUse1,
               "GaudiRT: addition requires same-device tensors");
-  TORCH_CHECK(alpha.toDouble() == 1.0, "GaudiRT: addition supports alpha=1 only");
-  const auto dtype = at::result_type(a, b);
+  auto rhs = scale_for_alpha(b, alpha);
+  const auto dtype = at::result_type(a, rhs);
   TORCH_CHECK(dtype == at::kInt || dtype == at::kLong || dtype == at::kFloat || dtype == at::kBFloat16,
               "GaudiRT: addition dtype is not supported");
-  return binary_ewise_op(a, b, FxOp::add);
+  return binary_ewise_op(a, rhs, FxOp::add);
 }
 
 at::Tensor add_scalar(const at::Tensor& a, const at::Scalar& b, const at::Scalar& alpha) {
-  const auto dtype = at::result_type(a, b);
+  const auto dtype = c10::promoteTypes(at::result_type(a, b), at::result_type(a, alpha));
   auto left = a.scalar_type() == dtype ? a : a.to(dtype);
-  return gaudirt::generic::add(left, scalar_to_device(left, b, dtype), alpha);
+  const auto scaled_b = multiply_scalars(b, alpha, dtype);
+  return gaudirt::generic::add(left, scalar_to_device(left, scaled_b, dtype), at::Scalar(1));
 }
 
 at::Tensor& add_out(const at::Tensor& a, const at::Tensor& b, const at::Scalar& alpha, at::Tensor& out) {
@@ -995,8 +1051,18 @@ at::Tensor& copy_inplace(at::Tensor& self, const at::Tensor& value) {
 
 at::Tensor unary_ewise_op(const at::Tensor& self, FxUnaryOp op_kind,
                           float alpha = 0.f, float beta = 0.f) {
-  TORCH_CHECK(self.device().type() == c10::kPrivateUse1 && self.dim() <= 5,
-              "GaudiRT: unary op requires PrivateUse1 tensor of rank <= 5");
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: unary op requires PrivateUse1 tensor");
+  if (self.dim() > 5) {
+    if (!self.numel()) return at::empty(self.sizes(), self.options());
+    at::Tensor flat = self;
+    if (!flat.is_contiguous()) {
+      auto staged = at::empty(flat.sizes(), flat.options());
+      copy(staged, flat, true);
+      flat = std::move(staged);
+    }
+    return unary_ewise_op(flat.view({flat.numel()}), op_kind, alpha, beta).view(self.sizes());
+  }
   const bool fp_only = op_kind != FxUnaryOp::neg && op_kind != FxUnaryOp::abs &&
                        op_kind != FxUnaryOp::clamp;
   at::Tensor work = self;
@@ -1068,8 +1134,8 @@ at::Tensor softmax_impl(const at::Tensor& self, int64_t dim, bool is_log,
 at::Tensor reduce_dims_impl(const at::Tensor& self, FxOp op,
                             at::OptionalIntArrayRef dims_opt, bool keepdim,
                             std::optional<at::ScalarType> out_dtype) {
-  TORCH_CHECK(self.device().type() == c10::kPrivateUse1 && self.dim() <= 5,
-              "GaudiRT: reduction requires PrivateUse1 tensor of rank <= 5");
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: reduction requires PrivateUse1 tensor");
   at::ScalarType compute_dtype = out_dtype.value_or(self.scalar_type());
   if (op == FxOp::sum_dim && compute_dtype == at::kBool) compute_dtype = at::kInt;
   if (op == FxOp::sum_dim && !out_dtype && self.scalar_type() == at::kBool) compute_dtype = at::kInt;
@@ -1106,12 +1172,35 @@ at::Tensor reduce_dims_impl(const at::Tensor& self, FxOp op,
     }
     const bool scalar_out = out_sizes.empty();
     std::vector<int64_t> alloc_sizes = scalar_out ? std::vector<int64_t>{1} : out_sizes;
+    if (cur.dim() > 5) {
+      if (!cur.numel()) {
+        TORCH_CHECK(op == FxOp::sum_dim && cur.size(d) == 0,
+                    "GaudiRT: mean/amax cannot reduce zero-length dimension");
+        auto out = at::empty(alloc_sizes, cur.options());
+        zero_(out);
+        cur = scalar_out ? out.view(at::IntArrayRef{}) : out;
+        continue;
+      }
+      if (!cur.is_contiguous()) {
+        auto staged = at::empty(cur.sizes(), cur.options());
+        copy(staged, cur, true);
+        cur = std::move(staged);
+      }
+      int64_t outer = 1, inner = 1;
+      for (int64_t i = 0; i < d; ++i) outer *= cur.size(i);
+      for (int64_t i = d + 1; i < cur.dim(); ++i) inner *= cur.size(i);
+      const int64_t dim_arr[1] = {1};
+      auto reduced = reduce_dims_impl(cur.view({outer, cur.size(d), inner}), op,
+                                      at::IntArrayRef(dim_arr, 1), false, std::nullopt);
+      cur = scalar_out ? reduced.view(at::IntArrayRef{}) : reduced.view(out_sizes);
+      continue;
+    }
     auto out = at::empty(alloc_sizes, cur.options());
     if (!cur.numel()) {
       TORCH_CHECK(op == FxOp::sum_dim && cur.size(d) == 0,
                   "GaudiRT: mean/amax cannot reduce zero-length dimension");
       zero_(out);
-      cur = scalar_out ? out.view({}) : out;
+      cur = scalar_out ? out.view(at::IntArrayRef{}) : out;
       continue;
     }
     const auto in_syn = to_syn_dims(cur);
@@ -1127,7 +1216,7 @@ at::Tensor reduce_dims_impl(const at::Tensor& self, FxOp op,
           emit_reduction(builder, op, in[0], out_t[0], cur.scalar_type(),
                          in_syn, out_syn, d, keepdim);
         });
-    cur = scalar_out ? out.view({}) : out;
+    cur = scalar_out ? out.view(at::IntArrayRef{}) : out;
   }
   const at::ScalarType final_dtype = out_dtype.value_or(
       (op == FxOp::sum_dim && self.scalar_type() == at::kBool) ? at::kLong : self.scalar_type());
@@ -1164,7 +1253,143 @@ at::Tensor rms_norm(const at::Tensor& input, const at::Tensor& weight, double ep
       "cold_rms", sig.str(), {input, weight}, {out},
       [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
           const std::vector<synTensor>& out_t) {
-        emit_rms_norm(builder, in[0], nullptr, in[1], out_t[0], nullptr, syn_dims, eps, offset);
+        emit_generic_rms_norm(builder, in[0], in[1], out_t[0], input.scalar_type(), syn_dims, eps, offset);
+      });
+  return out;
+}
+
+at::Tensor aten_rms_norm_op(const at::Tensor& input, c10::IntArrayRef normalized_shape,
+                            const std::optional<at::Tensor>& weight, std::optional<double> eps) {
+  TORCH_CHECK(input.device().type() == c10::kPrivateUse1,
+              "GaudiRT rms_norm: input must be on gaudirt device");
+  TORCH_CHECK(input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kFloat,
+              "GaudiRT rms_norm: only bfloat16 and float32 are supported, got ", input.scalar_type());
+  TORCH_CHECK(input.dim() >= 1 && input.dim() <= 5,
+              "GaudiRT rms_norm: expected rank 1..5, got ", input.dim());
+  TORCH_CHECK(normalized_shape.size() == 1 && normalized_shape[0] == input.size(-1),
+              "GaudiRT rms_norm: normalized_shape must match the trailing dimension");
+  const bool has_weight = weight.has_value() && weight->defined();
+  at::Tensor weight_cast;
+  if (has_weight) {
+    TORCH_CHECK(weight->device() == input.device() &&
+                    (weight->scalar_type() == at::kBFloat16 || weight->scalar_type() == at::kFloat) &&
+                    weight->dim() == 1 && weight->size(0) == input.size(-1),
+                "GaudiRT rms_norm: invalid affine weight");
+    weight_cast = weight->scalar_type() == input.scalar_type() ? *weight : weight->to(input.scalar_type());
+  }
+  const double eps_val = eps.has_value()
+      ? *eps
+      : (input.scalar_type() == at::kBFloat16 ? 7.8125e-3 : 1.1920928955078125e-7);
+  const float eps_f = static_cast<float>(eps_val);
+  TORCH_CHECK(std::isfinite(eps_val) && std::isfinite(eps_f) && eps_f > 0.0f,
+              "GaudiRT rms_norm: eps must be positive finite");
+  if (!input.numel()) return at::empty(input.sizes(), input.options());
+  auto out = at::empty(input.sizes(), input.options());
+  const auto syn_dims = to_syn_dims(input);
+  std::ostringstream sig;
+  sig << "aten_rms_v1:" << static_cast<int>(input.scalar_type()) << ":" << (has_weight ? 1 : 0) << ":"
+      << std::bit_cast<uint32_t>(eps_f) << ":" << format_dims_key(syn_dims);
+  std::vector<at::Tensor> ins{input};
+  if (has_weight) ins.push_back(weight_cast);
+  launch_cold_recipe(
+      "cold_aten_rms", sig.str(), ins, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        emit_generic_rms_norm(builder, in[0], has_weight ? in[1] : nullptr, out_t[0],
+                              input.scalar_type(), syn_dims, eps_f, 0.0f);
+      });
+  return out;
+}
+
+at::Tensor adaln_modulate_op(const at::Tensor& x, const at::Tensor& mod_table,
+                             const at::Tensor& adaln_idx, const std::optional<at::Tensor>& gamma,
+                             double epsilon, int64_t shift_chunk, int64_t scale_chunk) {
+  const float eps_f = static_cast<float>(epsilon);
+  TORCH_CHECK(std::isfinite(epsilon) && std::isfinite(eps_f) && eps_f >= 0.0f,
+              "GaudiRT adaln_modulate: epsilon must be finite and non-negative");
+  TORCH_CHECK(x.device().type() == c10::kPrivateUse1 &&
+                  mod_table.device() == x.device() && adaln_idx.device() == x.device(),
+              "GaudiRT adaln_modulate: inputs must be on the same gaudirt device");
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 && mod_table.scalar_type() == at::kBFloat16 &&
+                  (adaln_idx.scalar_type() == at::kInt || adaln_idx.scalar_type() == at::kLong),
+              "GaudiRT adaln_modulate: expected BF16 x/mod_table and INT32/INT64 adaln_idx");
+  auto idx_i32 = adaln_idx.scalar_type() == at::kInt ? adaln_idx : adaln_idx.to(at::kInt);
+  const bool ok_rank = (x.dim() == 2) || (x.dim() == 3 && x.size(0) == 1);
+  TORCH_CHECK(ok_rank && mod_table.dim() == 2 && idx_i32.dim() == 1,
+              "GaudiRT adaln_modulate: invalid input ranks");
+  const int64_t width = x.size(-1);
+  const int64_t rows = x.dim() == 2 ? x.size(0) : x.size(1);
+  TORCH_CHECK(width >= 128 && width <= 16384 && (width % 128) == 0 &&
+                  idx_i32.size(0) == rows && mod_table.size(0) > 0 &&
+                  mod_table.size(1) > 0 && (mod_table.size(1) % width) == 0,
+              "GaudiRT adaln_modulate: invalid tensor geometry");
+  const int64_t num_chunks = mod_table.size(1) / width;
+  TORCH_CHECK(shift_chunk >= 0 && shift_chunk < num_chunks &&
+                  scale_chunk >= 0 && scale_chunk < num_chunks,
+              "GaudiRT adaln_modulate: chunk index out of range");
+  const bool has_gamma = gamma.has_value() && gamma->defined();
+  if (has_gamma) {
+    TORCH_CHECK(gamma->device() == x.device() && gamma->scalar_type() == at::kBFloat16 &&
+                    gamma->dim() == 1 && gamma->size(0) == width,
+                "GaudiRT adaln_modulate: invalid gamma tensor");
+  }
+  if (!x.numel()) return at::empty(x.sizes(), x.options());
+  auto out = at::empty(x.sizes(), x.options());
+  const auto x_syn = to_syn_dims(x);
+  std::ostringstream sig;
+  sig << "adaln_mod_v1:" << std::bit_cast<uint32_t>(eps_f) << ":" << shift_chunk << ":"
+      << scale_chunk << ":" << (has_gamma ? 1 : 0) << ":" << format_dims_key(x_syn) << ":"
+      << mod_table.size(0) << "x" << mod_table.size(1);
+  std::vector<at::Tensor> ins{x, mod_table, idx_i32};
+  if (has_gamma) ins.push_back(*gamma);
+  launch_cold_recipe(
+      "cold_adaln_mod", sig.str(), ins, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        emit_adaln_modulate(builder, in[0], in[1], in[2], has_gamma ? in[3] : nullptr, out_t[0],
+                            x_syn, eps_f, static_cast<int32_t>(shift_chunk),
+                            static_cast<int32_t>(scale_chunk), has_gamma ? 1 : 0);
+      });
+  return out;
+}
+
+at::Tensor gated_residual_add_op(const at::Tensor& residual, const at::Tensor& sub,
+                                 const at::Tensor& mod_table, const at::Tensor& adaln_idx,
+                                 int64_t gate_chunk) {
+  TORCH_CHECK(residual.device().type() == c10::kPrivateUse1 &&
+                  sub.device() == residual.device() && mod_table.device() == residual.device() &&
+                  adaln_idx.device() == residual.device(),
+              "GaudiRT gated_residual_add: inputs must be on the same gaudirt device");
+  TORCH_CHECK(residual.scalar_type() == at::kBFloat16 && sub.scalar_type() == at::kBFloat16 &&
+                  mod_table.scalar_type() == at::kBFloat16 &&
+                  (adaln_idx.scalar_type() == at::kInt || adaln_idx.scalar_type() == at::kLong),
+              "GaudiRT gated_residual_add: expected BF16 residual/sub/mod_table and INT32/INT64 adaln_idx");
+  auto idx_i32 = adaln_idx.scalar_type() == at::kInt ? adaln_idx : adaln_idx.to(at::kInt);
+  const bool ok_rank = (residual.dim() == 2) || (residual.dim() == 3 && residual.size(0) == 1);
+  TORCH_CHECK(ok_rank && residual.sizes() == sub.sizes() &&
+                  mod_table.dim() == 2 && idx_i32.dim() == 1,
+              "GaudiRT gated_residual_add: invalid input shapes");
+  const int64_t width = residual.size(-1);
+  const int64_t rows = residual.dim() == 2 ? residual.size(0) : residual.size(1);
+  TORCH_CHECK(width >= 128 && width <= 16384 && (width % 128) == 0 &&
+                  idx_i32.size(0) == rows && mod_table.size(0) > 0 &&
+                  mod_table.size(1) > 0 && (mod_table.size(1) % width) == 0,
+              "GaudiRT gated_residual_add: invalid tensor geometry");
+  const int64_t num_chunks = mod_table.size(1) / width;
+  TORCH_CHECK(gate_chunk >= 0 && gate_chunk < num_chunks,
+              "GaudiRT gated_residual_add: gate_chunk out of range");
+  if (!residual.numel()) return at::empty(residual.sizes(), residual.options());
+  auto out = at::empty(residual.sizes(), residual.options());
+  const auto syn_dims = to_syn_dims(residual);
+  std::ostringstream sig;
+  sig << "gated_res_v1:" << gate_chunk << ":" << format_dims_key(syn_dims) << ":"
+      << mod_table.size(0) << "x" << mod_table.size(1);
+  launch_cold_recipe(
+      "cold_gated_res", sig.str(), {residual, sub, mod_table, idx_i32}, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        emit_gated_residual_add(builder, in[0], in[1], in[2], in[3], out_t[0],
+                                syn_dims, static_cast<int32_t>(gate_chunk));
       });
   return out;
 }
@@ -1297,6 +1522,62 @@ at::Tensor& softcap_(at::Tensor& logits, double cap) {
               "GaudiRT: softcap_ requires PrivateUse1 tensor and finite positive cap");
   if (!logits.numel()) return logits;
   return copy_inplace(logits, unary_ewise_op(logits, FxUnaryOp::softcap, static_cast<float>(cap), 0.f));
+}
+
+// A device prefix sum along one dimension. Hillis-Steele doubling over the
+// registered copy and add graphs: each step shifts the running sum right by
+// `shift` (zero-filling the first `shift` entries along `dim`) and adds it back,
+// so `log2(n)` steps give every entry the sum up to it. No host round trip and
+// no scan kernel: the arrays this runs on are index bookkeeping (batch start
+// locations, token counts), and the same stream carries the result to its
+// consumer. Integer accumulators only, because that is what the callers index
+// with; the dtype argument may narrow or widen between int32 and int64.
+at::Tensor cumsum_op(const at::Tensor& self, int64_t dim,
+                     std::optional<at::ScalarType> dtype) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: cumsum requires a PrivateUse1 tensor");
+  TORCH_CHECK(self.scalar_type() == at::kInt || self.scalar_type() == at::kLong,
+              "GaudiRT: cumsum supports int32 and int64 tensors, got ", self.scalar_type());
+  if (dtype.has_value()) {
+    TORCH_CHECK(dtype.value() == at::kInt || dtype.value() == at::kLong,
+                "GaudiRT: cumsum supports an int32 or int64 accumulator, got ",
+                dtype.value());
+  }
+  // ATen accumulates integers in int64 unless the caller names a dtype; the
+  // functional form is implemented through this out variant with a fresh output,
+  // so the default has to match or the two forms disagree.
+  const at::ScalarType accumulator = dtype.value_or(at::kLong);
+  auto x = accumulator != self.scalar_type() ? self.to(accumulator) : self;
+  dim = at::maybe_wrap_dim(dim, x.dim());
+  auto y = at::empty(x.sizes(), x.options());
+  if (!x.numel()) return y;
+  copy(y, x, true);
+  const int64_t n = x.size(dim);
+  for (int64_t shift = 1; shift < n; shift *= 2) {
+    auto shifted = at::zeros(x.sizes(), x.options());
+    if (n > shift) {
+      auto destination = shifted.narrow(dim, shift, n - shift);
+      auto source = y.narrow(dim, 0, n - shift);
+      copy(destination, source, true);
+    }
+    y = y + shifted;
+  }
+  return y;
+}
+
+// ATen's out-variant schema puts the input first and the output last
+// (`cumsum.out(Tensor self, int dim, *, ScalarType? dtype, Tensor(a!) out)`), so
+// the registered kernel must take that order.
+at::Tensor& cumsum_out(const at::Tensor& self, int64_t dim,
+                       std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  auto value = cumsum_op(self, dim, dtype);
+  TORCH_CHECK(out.device() == value.device() &&
+                  out.scalar_type() == value.scalar_type() && out.sizes() == value.sizes(),
+              "GaudiRT: cumsum out must have the accumulator's dtype (",
+              value.scalar_type(), "), shape ", value.sizes(), " and device; got ",
+              out.scalar_type(), " ", out.sizes());
+  copy(out, value, true);
+  return out;
 }
 
 namespace {
@@ -1491,6 +1772,51 @@ at::Tensor amax_op(const at::Tensor& self, at::IntArrayRef dim, bool keepdim) {
   return reduce_dims_impl(self, FxOp::amax_dim, dim, keepdim, std::nullopt);
 }
 
+
+c10::Scalar local_scalar_dense_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: _local_scalar_dense requires PrivateUse1 tensor");
+  TORCH_CHECK(self.numel() == 1,
+              "GaudiRT: _local_scalar_dense requires a 1-element tensor, got ", self.numel());
+  auto host = at::empty({1}, self.options().device(at::kCPU));
+  host.copy_(self.reshape({1}), /*non_blocking=*/false);
+  return host.item();
+}
+
+at::Tensor count_nonzero_dim_op(const at::Tensor& self, at::IntArrayRef dim) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: count_nonzero requires PrivateUse1 tensor");
+  at::Tensor mask = self.scalar_type() == at::kBool ? self : ne_scalar(self, 0);
+  if (dim.empty()) {
+    return sum_all_op(mask, std::nullopt);
+  }
+  return sum_dim_op(mask, at::OptionalIntArrayRef(dim), /*keepdim=*/false, std::nullopt);
+}
+
+at::Tensor& uniform_op(at::Tensor& self, double from, double to,
+                       std::optional<at::Generator> generator) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: uniform_ requires PrivateUse1 tensor");
+  TORCH_CHECK(!generator.has_value() || !generator->defined() || generator->device().is_cpu(),
+              "GaudiRT: uniform_ supports CPU generator only");
+  auto host = at::empty(self.sizes(), self.options().device(at::kCPU));
+  host.uniform_(from, to, generator);
+  copy(self, host, /*non_blocking=*/false);
+  return self;
+}
+
+at::Tensor& normal_op(at::Tensor& self, double mean, double std,
+                      std::optional<at::Generator> generator) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: normal_ requires PrivateUse1 tensor");
+  TORCH_CHECK(!generator.has_value() || !generator->defined() || generator->device().is_cpu(),
+              "GaudiRT: normal_ supports CPU generator only");
+  auto host = at::empty(self.sizes(), self.options().device(at::kCPU));
+  host.normal_(mean, std, generator);
+  copy(self, host, /*non_blocking=*/false);
+  return self;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_op(
     const at::Tensor& input, c10::SymIntArrayRef normalized_shape_sym,
     const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias,
@@ -1575,7 +1901,724 @@ at::Tensor layer_norm_op(const at::Tensor& input, c10::SymIntArrayRef normalized
   return std::get<0>(native_layer_norm_op(input, normalized_shape, weight, bias, epsilon));
 }
 
+// `aten::unfold` is a view: the folded dimension shrinks, one step-sized window
+// strides along it, and a new trailing dimension of `size` holds the window.
+// ATen's own implementation is this same `as_strided` and nothing else — it is
+// registered here because the composite kernel is absent from a PrivateUse1
+// build, and `Tensor.repeat` (the attention-DP batch metadata all-gather) is
+// `unsqueeze` + `unfold` + `reshape`.
+at::Tensor unfold_op(const at::Tensor& self, int64_t dim, int64_t size, int64_t step) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: unfold requires a PrivateUse1 tensor");
+  TORCH_CHECK(self.dim() >= 1, "GaudiRT: unfold needs at least one dimension");
+  TORCH_CHECK(size >= 0, "GaudiRT: unfold size must be non-negative, got ", size);
+  TORCH_CHECK(step > 0, "GaudiRT: unfold step must be positive, got ", step);
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(size <= self.size(dim), "GaudiRT: unfold size ", size,
+              " exceeds dimension ", dim, " of size ", self.size(dim));
+  std::vector<int64_t> sizes(self.sizes().begin(), self.sizes().end());
+  std::vector<int64_t> strides(self.strides().begin(), self.strides().end());
+  sizes[dim] = (sizes[dim] - size) / step + 1;
+  strides[dim] *= step;
+  sizes.push_back(size);
+  strides.push_back(self.stride(dim));
+  return at::native::as_strided_tensorimpl(self, sizes, strides, self.storage_offset());
+}
+
+at::Tensor mm_op(const at::Tensor& self, const at::Tensor& mat2) {
+  TORCH_CHECK(self.device() == mat2.device() && self.device().type() == c10::kPrivateUse1,
+              "GaudiRT mm: requires same-device PrivateUse1 tensors");
+  TORCH_CHECK(self.dim() == 2 && mat2.dim() == 2 && self.size(1) == mat2.size(0),
+              "GaudiRT mm: expected 2D [M,K] and [K,N], got ", self.sizes(), " and ", mat2.sizes());
+  TORCH_CHECK(self.scalar_type() == mat2.scalar_type() &&
+                  (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat),
+              "GaudiRT mm: supports matching BF16 or FP32 tensors");
+  const int64_t m = self.size(0), k = self.size(1), n = mat2.size(1);
+  auto out = at::empty({m, n}, self.options());
+  if (m == 0 || n == 0) return out;
+  if (k == 0) return zero_(out);
+
+  bool ta = false;
+  at::Tensor a = self;
+  if (!a.is_contiguous()) {
+    if (a.t().is_contiguous()) {
+      a = a.t();
+      ta = true;
+    } else {
+      a = a.contiguous();
+    }
+  }
+  bool tb = false;
+  at::Tensor b = mat2;
+  if (!b.is_contiguous()) {
+    if (b.t().is_contiguous()) {
+      b = b.t();
+      tb = true;
+    } else {
+      b = b.contiguous();
+    }
+  }
+  const auto a_syn = to_syn_dims(a);
+  const auto b_syn = to_syn_dims(b);
+  const auto o_syn = to_syn_dims(out);
+  std::ostringstream sig;
+  sig << "mm_v1:" << cast_type(self.scalar_type()).name << ":" << (ta ? 1 : 0) << ":"
+      << (tb ? 1 : 0) << ":" << format_dims_key(a_syn) << ":" << format_dims_key(b_syn) << ":"
+      << format_dims_key(o_syn);
+  launch_cold_recipe(
+      "cold_mm", sig.str(), {a, b}, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        builder.node(NodeSpec{"gemm", {in[0], in[1]}, {out_t[0]}, synGEMMParams{ta, tb}});
+      });
+  return out;
+}
+
+at::Tensor& mm_out_op(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
+  return copy_inplace(out, mm_op(self, mat2));
+}
+
+at::Tensor bmm_op(const at::Tensor& self, const at::Tensor& mat2) {
+  TORCH_CHECK(self.device() == mat2.device() && self.device().type() == c10::kPrivateUse1,
+              "GaudiRT bmm: requires same-device PrivateUse1 tensors");
+  TORCH_CHECK(self.dim() == 3 && mat2.dim() == 3 &&
+                  self.size(0) == mat2.size(0) && self.size(2) == mat2.size(1),
+              "GaudiRT bmm: expected 3D [B,M,K] and [B,K,N], got ", self.sizes(), " and ",
+              mat2.sizes());
+  TORCH_CHECK(self.scalar_type() == mat2.scalar_type() &&
+                  (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat),
+              "GaudiRT bmm: supports matching BF16 or FP32 tensors");
+  const int64_t bsz = self.size(0), m = self.size(1), k = self.size(2), n = mat2.size(2);
+  auto out = at::empty({bsz, m, n}, self.options());
+  if (bsz == 0 || m == 0 || n == 0) return out;
+  if (k == 0) return zero_(out);
+
+  bool ta = false;
+  at::Tensor a = self;
+  if (!a.is_contiguous()) {
+    if (a.transpose(1, 2).is_contiguous()) {
+      a = a.transpose(1, 2);
+      ta = true;
+    } else {
+      a = a.contiguous();
+    }
+  }
+  bool tb = false;
+  at::Tensor b = mat2;
+  if (!b.is_contiguous()) {
+    if (b.transpose(1, 2).is_contiguous()) {
+      b = b.transpose(1, 2);
+      tb = true;
+    } else {
+      b = b.contiguous();
+    }
+  }
+  const auto a_syn = to_syn_dims(a);
+  const auto b_syn = to_syn_dims(b);
+  const auto o_syn = to_syn_dims(out);
+  std::ostringstream sig;
+  sig << "bmm_v1:" << cast_type(self.scalar_type()).name << ":" << (ta ? 1 : 0) << ":"
+      << (tb ? 1 : 0) << ":" << format_dims_key(a_syn) << ":" << format_dims_key(b_syn) << ":"
+      << format_dims_key(o_syn);
+  launch_cold_recipe(
+      "cold_bmm", sig.str(), {a, b}, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        builder.node(NodeSpec{"batch_gemm", {in[0], in[1]}, {out_t[0]}, synGEMMParams{ta, tb}});
+      });
+  return out;
+}
+
+at::Tensor& bmm_out_op(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
+  return copy_inplace(out, bmm_op(self, mat2));
+}
+
+at::Tensor addmm_op(const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+                    const at::Scalar& beta, const at::Scalar& alpha) {
+  auto prod = mm_op(mat1, mat2);
+  if (!is_unit_alpha(alpha)) {
+    prod = mul_scalar(prod, alpha);
+  }
+  const double beta_d = beta.toDouble();
+  if (beta_d == 0.0) return prod;
+  if (beta_d == 1.0) return gaudirt::generic::add(prod, self, at::Scalar(1));
+  return gaudirt::generic::add(prod, mul_scalar(self, beta), at::Scalar(1));
+}
+
+at::Tensor& addmm_out_op(const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+                         const at::Scalar& beta, const at::Scalar& alpha, at::Tensor& out) {
+  return copy_inplace(out, addmm_op(self, mat1, mat2, beta, alpha));
+}
+
+at::Tensor& exp_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, exp_op(self));
+}
+
+at::Tensor& abs_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, abs_op(self));
+}
+
+at::Tensor& clamp_out_op(const at::Tensor& self, const std::optional<at::Scalar>& min,
+                         const std::optional<at::Scalar>& max, at::Tensor& out) {
+  return copy_inplace(out, clamp_op(self, min, max));
+}
+
+at::Tensor& sum_IntList_out_op(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
+                               std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  auto res = sum_dim_op(self, dim, keepdim, dtype.has_value() ? dtype : std::optional<at::ScalarType>(out.scalar_type()));
+  return copy_inplace(out, res);
+}
+
+at::Tensor reciprocal_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: reciprocal requires PrivateUse1 tensor");
+  const auto dtype = c10::isFloatingType(self.scalar_type()) ? self.scalar_type() : at::kFloat;
+  auto work = self.scalar_type() == dtype ? self : self.to(dtype);
+  if (!work.numel()) return at::empty(work.sizes(), work.options());
+  return div_tensor(scalar_to_device(work, at::Scalar(1.0), dtype), work);
+}
+
+at::Tensor& reciprocal_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, reciprocal_op(self));
+}
+
+at::Tensor bitwise_not_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: bitwise_not requires PrivateUse1 tensor");
+  if (self.scalar_type() == at::kBool) return logical_not_op(self);
+  if (self.scalar_type() == at::kInt || self.scalar_type() == at::kLong) {
+    return gaudirt::generic::subtract(scalar_to_device(self, at::Scalar(int64_t{-1}), self.scalar_type()),
+                                      self, at::Scalar(1));
+  }
+  auto host = at::bitwise_not(self.cpu());
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor& bitwise_not_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, bitwise_not_op(self));
+}
+
+at::Tensor isinf_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: isinf requires PrivateUse1 tensor");
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kBool));
+  if (!out.numel()) return out;
+  if (self.scalar_type() != at::kBFloat16 && self.scalar_type() != at::kFloat) {
+    return zero_(out);
+  }
+  return eq_scalar(abs_op(self), at::Scalar(std::numeric_limits<double>::infinity()));
+}
+
+at::Tensor isfinite_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: isfinite requires PrivateUse1 tensor");
+  auto out = at::empty(self.sizes(), self.options().dtype(at::kBool));
+  if (!out.numel()) return out;
+  if (self.scalar_type() != at::kBFloat16 && self.scalar_type() != at::kFloat) {
+    return fill(out, at::Scalar(true));
+  }
+  return logical_not_op(logical_or_op(isnan_op(self), isinf_op(self)));
+}
+
+at::Tensor any_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: any requires PrivateUse1 tensor");
+  if (!self.numel()) {
+    auto out = at::empty({}, self.options().dtype(at::kBool));
+    return fill(out, at::Scalar(false));
+  }
+  at::Tensor mask = self.scalar_type() == at::kBool ? self : ne_scalar(self, 0);
+  if (self.dim() == 0) return mask.clone();
+  return gt_scalar(sum_all_op(mask, at::kInt), 0);
+}
+
+at::Tensor& any_all_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, any_op(self));
+}
+
+at::Tensor any_dim_op(const at::Tensor& self, int64_t dim, bool keepdim) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: any.dim requires PrivateUse1 tensor");
+  at::Tensor mask = self.scalar_type() == at::kBool ? self : ne_scalar(self, 0);
+  if (self.dim() == 0) return mask.clone();
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (!self.numel()) {
+    std::vector<int64_t> out_sizes(self.sizes().begin(), self.sizes().end());
+    if (keepdim) out_sizes[dim] = 1;
+    else out_sizes.erase(out_sizes.begin() + dim);
+    auto out = at::empty(out_sizes, self.options().dtype(at::kBool));
+    return zero_(out);
+  }
+  return gt_scalar(sum_dim_op(mask, at::OptionalIntArrayRef({dim}), keepdim, at::kInt), 0);
+}
+
+at::Tensor all_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: all requires PrivateUse1 tensor");
+  if (!self.numel()) {
+    auto out = at::empty({}, self.options().dtype(at::kBool));
+    return fill(out, at::Scalar(true));
+  }
+  at::Tensor mask = self.scalar_type() == at::kBool ? self : ne_scalar(self, 0);
+  if (self.dim() == 0) return mask.clone();
+  return eq_scalar(sum_all_op(mask, at::kInt), static_cast<int64_t>(self.numel()));
+}
+
+at::Tensor& all_all_out_op(const at::Tensor& self, at::Tensor& out) {
+  return copy_inplace(out, all_op(self));
+}
+
+at::Tensor all_dim_op(const at::Tensor& self, int64_t dim, bool keepdim) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: all.dim requires PrivateUse1 tensor");
+  at::Tensor mask = self.scalar_type() == at::kBool ? self : ne_scalar(self, 0);
+  if (self.dim() == 0) return mask.clone();
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  const int64_t dim_len = self.size(dim);
+  if (!self.numel()) {
+    std::vector<int64_t> out_sizes(self.sizes().begin(), self.sizes().end());
+    if (keepdim) out_sizes[dim] = 1;
+    else out_sizes.erase(out_sizes.begin() + dim);
+    auto out = at::empty(out_sizes, self.options().dtype(at::kBool));
+    return fill(out, at::Scalar(true));
+  }
+  return eq_scalar(sum_dim_op(mask, at::OptionalIntArrayRef({dim}), keepdim, at::kInt), dim_len);
+}
+
+at::Tensor masked_fill_scalar_op(const at::Tensor& self, const at::Tensor& mask,
+                                 const at::Scalar& value) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: masked_fill requires PrivateUse1 tensor");
+  auto mask_dev = mask.device() == self.device() ? mask : mask.to(self.device());
+  auto val_dev = scalar_to_device(self, value, self.scalar_type());
+  return gaudirt::generic::where(mask_dev, val_dev, self);
+}
+
+at::Tensor& masked_fill_scalar_inplace_op(at::Tensor& self, const at::Tensor& mask,
+                                          const at::Scalar& value) {
+  return copy_inplace(self, masked_fill_scalar_op(self, mask, value));
+}
+
+at::Tensor max_all_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: max requires PrivateUse1 tensor");
+  if ((self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat ||
+       self.scalar_type() == at::kInt) && self.numel() > 0) {
+    return amax_op(self, {}, false);
+  }
+  auto host = at::max(self.cpu());
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor min_all_op(const at::Tensor& self) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: min requires PrivateUse1 tensor");
+  if ((self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat) && self.numel() > 0) {
+    return neg_op(amax_op(neg_op(self), {}, false));
+  }
+  auto host = at::min(self.cpu());
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> max_dim_op(const at::Tensor& self, int64_t dim, bool keepdim) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: max.dim requires PrivateUse1 tensor");
+  if ((self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat ||
+       self.scalar_type() == at::kInt) &&
+      self.dim() >= 1 && self.dim() <= 5 && self.numel() > 0) {
+    auto values = amax_op(self, {dim}, keepdim);
+    auto indices = gaudirt::generic::argmax(self, dim, keepdim);
+    return {std::move(values), std::move(indices)};
+  }
+  auto [vals_cpu, idx_cpu] = at::max(self.cpu(), dim, keepdim);
+  auto vals = at::empty(vals_cpu.sizes(), self.options().dtype(vals_cpu.scalar_type()));
+  auto idx = at::empty(idx_cpu.sizes(), self.options().dtype(idx_cpu.scalar_type()));
+  copy(vals, vals_cpu, /*non_blocking=*/false);
+  copy(idx, idx_cpu, /*non_blocking=*/false);
+  return {std::move(vals), std::move(idx)};
+}
+
+at::Tensor cpu_staged_unary(const at::Tensor& self, at::Tensor (*fn)(const at::Tensor&)) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: eager op requires PrivateUse1 tensor");
+  auto host = fn(self.cpu());
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor cos_op(const at::Tensor& self) { return cpu_staged_unary(self, at::cos); }
+at::Tensor& cos_out_op(const at::Tensor& self, at::Tensor& out) { return copy_inplace(out, cos_op(self)); }
+at::Tensor sin_op(const at::Tensor& self) { return cpu_staged_unary(self, at::sin); }
+at::Tensor& sin_out_op(const at::Tensor& self, at::Tensor& out) { return copy_inplace(out, sin_op(self)); }
+at::Tensor log_op(const at::Tensor& self) { return cpu_staged_unary(self, at::log); }
+at::Tensor& log_out_op(const at::Tensor& self, at::Tensor& out) { return copy_inplace(out, log_op(self)); }
+
+at::Tensor nonzero_op(const at::Tensor& self) {
+  return cpu_staged_unary(self, at::nonzero);
+}
+
+at::Tensor& nonzero_out_op(const at::Tensor& self, at::Tensor& out) {
+  auto host = at::nonzero(self.cpu());
+  out.resize_(host.sizes());
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor bincount_op(const at::Tensor& self, const std::optional<at::Tensor>& weights,
+                       c10::SymInt minlength) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: bincount requires PrivateUse1 tensor");
+  std::optional<at::Tensor> w_cpu;
+  if (weights.has_value() && weights->defined()) w_cpu = weights->cpu();
+  auto host = at::bincount(self.cpu(), w_cpu, minlength.expect_int());
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor pow_tensor_scalar_op(const at::Tensor& self, const at::Scalar& exponent) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: pow requires PrivateUse1 tensor");
+  const double exp_d = exponent.toDouble();
+  if (exp_d == 2.0 && (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat ||
+                       self.scalar_type() == at::kInt || self.scalar_type() == at::kLong)) {
+    return mul_tensor(self, self);
+  }
+  if (exp_d == 0.5 && (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat)) {
+    return sqrt_op(self);
+  }
+  if (exp_d == -0.5 && (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat)) {
+    return rsqrt_op(self);
+  }
+  if (exp_d == -1.0 && (self.scalar_type() == at::kBFloat16 || self.scalar_type() == at::kFloat)) {
+    return reciprocal_op(self);
+  }
+  auto host = at::pow(self.cpu(), exponent);
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor& pow_tensor_scalar_out_op(const at::Tensor& self, const at::Scalar& exponent,
+                                     at::Tensor& out) {
+  return copy_inplace(out, pow_tensor_scalar_op(self, exponent));
+}
+
+at::Tensor pow_scalar_tensor_op(const at::Scalar& self, const at::Tensor& exponent) {
+  TORCH_CHECK(exponent.device().type() == c10::kPrivateUse1,
+              "GaudiRT: pow requires PrivateUse1 tensor");
+  auto host = at::pow(self, exponent.cpu());
+  auto out = at::empty(host.sizes(), exponent.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor& pow_scalar_tensor_out_op(const at::Scalar& self, const at::Tensor& exponent,
+                                     at::Tensor& out) {
+  return copy_inplace(out, pow_scalar_tensor_op(self, exponent));
+}
+
+at::Tensor& linspace_out_op(const at::Scalar& start, const at::Scalar& end, int64_t steps,
+                            at::Tensor& out) {
+  TORCH_CHECK(out.device().type() == c10::kPrivateUse1,
+              "GaudiRT: linspace.out requires PrivateUse1 output tensor");
+  auto host = at::linspace(start, end, steps, out.options().device(at::kCPU));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor floor_divide_op(const at::Tensor& self, const at::Tensor& other) {
+  const auto dev = self.device().type() == c10::kPrivateUse1 ? self.device() : other.device();
+  TORCH_CHECK(dev.type() == c10::kPrivateUse1,
+              "GaudiRT: floor_divide requires PrivateUse1 tensor");
+  auto host = at::floor_divide(self.device().is_cpu() ? self : self.cpu(),
+                               other.device().is_cpu() ? other : other.cpu());
+  auto out = at::empty(host.sizes(), self.options().device(dev).dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor remainder_tensor_op(const at::Tensor& self, const at::Tensor& other) {
+  const auto dev = self.device().type() == c10::kPrivateUse1 ? self.device() : other.device();
+  TORCH_CHECK(dev.type() == c10::kPrivateUse1,
+              "GaudiRT: remainder requires PrivateUse1 tensor");
+  auto host = at::remainder(self.device().is_cpu() ? self : self.cpu(),
+                            other.device().is_cpu() ? other : other.cpu());
+  auto out = at::empty(host.sizes(), self.options().device(dev).dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor& remainder_tensor_out_op(const at::Tensor& self, const at::Tensor& other,
+                                    at::Tensor& out) {
+  return copy_inplace(out, remainder_tensor_op(self, other));
+}
+
+at::Tensor remainder_scalar_op(const at::Tensor& self, const at::Scalar& other) {
+  TORCH_CHECK(self.device().type() == c10::kPrivateUse1,
+              "GaudiRT: remainder requires PrivateUse1 tensor");
+  auto host = at::remainder(self.cpu(), other);
+  auto out = at::empty(host.sizes(), self.options().dtype(host.scalar_type()));
+  if (out.numel()) copy(out, host, /*non_blocking=*/false);
+  return out;
+}
+
+at::Tensor& remainder_scalar_out_op(const at::Tensor& self, const at::Scalar& other,
+                                    at::Tensor& out) {
+  return copy_inplace(out, remainder_scalar_op(self, other));
+}
+
+template <typename BuildFn>
+void launch_typed_cold_recipe(const std::string& prefix, const std::string& raw_signature,
+                              const std::vector<std::pair<at::Tensor, synDataType>>& inputs,
+                              const std::vector<std::pair<at::Tensor, synDataType>>& outputs,
+                              BuildFn&& build_fn) {
+  auto ctx = current();
+  auto stream = ctx->stream();
+  for (const auto& [t, _] : inputs) {
+    TORCH_CHECK(t.device().type() == c10::kPrivateUse1 && t.device().index() == ctx->device_index &&
+                t.is_contiguous(),
+                "GaudiRT: typed cold recipe inputs must be contiguous on the active device");
+    TORCH_CHECK(address_of(t, *ctx) % BlockCachingAllocator::kAlignment == 0,
+                "GaudiRT: typed cold recipe input must be aligned");
+  }
+  for (const auto& [t, _] : outputs) {
+    TORCH_CHECK(t.device().type() == c10::kPrivateUse1 && t.device().index() == ctx->device_index &&
+                t.is_contiguous(),
+                "GaudiRT: typed cold recipe outputs must be contiguous on the active device");
+    TORCH_CHECK(address_of(t, *ctx) % BlockCachingAllocator::kAlignment == 0,
+                "GaudiRT: typed cold recipe output must be aligned");
+  }
+  const std::string key = sha_recipe_key((prefix + "_").c_str(), raw_signature);
+  ColdRecipe* recipe = nullptr;
+  {
+    std::lock_guard lock(ctx->cold_mutex);
+    recipe = &get_or_compile_cold_recipe(
+        *ctx, key, inputs.size() + outputs.size(), [&](SynapseGraphBuilder& builder) {
+          std::vector<synTensor> syn_inputs;
+          std::vector<synTensor> syn_outputs;
+          syn_inputs.reserve(inputs.size());
+          syn_outputs.reserve(outputs.size());
+          int ext_idx = 0;
+          for (const auto& [t, syn_dt] : inputs) {
+            syn_inputs.push_back(builder.tensor(syn_dt, to_syn_dims(t), ext_idx++));
+          }
+          for (const auto& [t, syn_dt] : outputs) {
+            syn_outputs.push_back(builder.tensor(syn_dt, to_syn_dims(t), ext_idx++));
+          }
+          build_fn(builder, syn_inputs, syn_outputs);
+        });
+  }
+  std::vector<uint64_t> addrs;
+  addrs.reserve(inputs.size() + outputs.size());
+  for (const auto& [t, _] : inputs) addrs.push_back(address_of(t, *ctx));
+  for (const auto& [t, _] : outputs) addrs.push_back(address_of(t, *ctx));
+  launch_cold_recipe_addrs(*ctx, stream, *recipe, addrs, prefix.c_str());
+}
+
 }  // namespace
+
+at::Tensor transpose_3d_kn_op(const at::Tensor& input) {
+  TORCH_CHECK(input.dim() == 3 && input.is_contiguous() && input.numel() > 0,
+              "GaudiRT: transpose_3d_kn requires a nonempty contiguous 3D tensor");
+  synDataType syn_dt = syn_type_na;
+  switch (input.scalar_type()) {
+    case at::kByte:
+    case at::kChar:
+    case at::kFloat8_e4m3fn:
+    case at::kFloat8_e8m0fnu:
+      syn_dt = syn_type_uint8;
+      break;
+    case at::kBFloat16:
+      syn_dt = syn_type_bf16;
+      break;
+    case at::kFloat:
+      syn_dt = syn_type_float;
+      break;
+    default:
+      TORCH_CHECK(false, "GaudiRT: transpose_3d_kn unsupported dtype ", input.scalar_type());
+  }
+  const int64_t e = input.size(0);
+  const int64_t n = input.size(1);
+  const int64_t k = input.size(2);
+  auto out = at::empty({e, k, n}, input.options());
+  const std::string sig = "transpose_3d_kn_v1:" + std::to_string(static_cast<int>(syn_dt)) + ":" +
+                          std::to_string(e) + "x" + std::to_string(n) + "x" + std::to_string(k);
+  launch_typed_cold_recipe(
+      "transpose_3d_kn", sig, {{input, syn_dt}}, {{out, syn_dt}},
+      [](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+         const std::vector<synTensor>& out_t) {
+        synTransposeParams tp{};
+        tp.tensorDim = 3;
+        tp.permutation[0] = TPD_Width;
+        tp.permutation[1] = TPD_Channel;
+        tp.permutation[2] = TPD_Height;
+        builder.node(NodeSpec{"transpose", {in[0]}, {out_t[0]}, tp});
+      });
+  return out;
+}
+
+at::Tensor mxfp4_col_exp_op(const at::Tensor& scales_kn) {
+  TORCH_CHECK(scales_kn.dim() == 3 && scales_kn.is_contiguous() && scales_kn.numel() > 0 &&
+              (scales_kn.scalar_type() == at::kByte ||
+               scales_kn.scalar_type() == at::kFloat8_e8m0fnu),
+              "GaudiRT: mxfp4_col_exp requires contiguous 3D uint8/e8m0 [E, K/32, N] scales");
+  const int64_t e = scales_kn.size(0);
+  const int64_t kg = scales_kn.size(1);
+  const int64_t n = scales_kn.size(2);
+  auto out = at::empty({e, n}, scales_kn.options().dtype(at::kByte));
+  const std::string sig = "mxfp4_col_exp_v1:" + std::to_string(e) + "x" + std::to_string(kg) +
+                          "x" + std::to_string(n);
+  launch_typed_cold_recipe(
+      "mxfp4_col_exp", sig, {{scales_kn, syn_type_uint8}}, {{out, syn_type_uint8}},
+      [](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+         const std::vector<synTensor>& out_t) {
+        builder.node(NodeSpec{"gk_mxfp4_col_exp_u8_v1", {in[0]}, {out_t[0]}, std::monostate{}});
+      });
+  return out;
+}
+
+at::Tensor dequant_fp8_g32_to_bf16_op(const at::Tensor& weight_fp8,
+                                      const at::Tensor& scales_e8m0) {
+  TORCH_CHECK(weight_fp8.dim() == 2 && weight_fp8.is_contiguous() &&
+              (weight_fp8.scalar_type() == at::kFloat8_e4m3fn ||
+               weight_fp8.scalar_type() == at::kByte),
+              "GaudiRT: dequant_fp8_g32_to_bf16 requires contiguous 2D fp8_e4m3fn/uint8 weight");
+  TORCH_CHECK(scales_e8m0.dim() == 2 && scales_e8m0.is_contiguous() &&
+              (scales_e8m0.scalar_type() == at::kFloat8_e8m0fnu ||
+               scales_e8m0.scalar_type() == at::kByte),
+              "GaudiRT: dequant_fp8_g32_to_bf16 requires contiguous 2D e8m0/uint8 scales");
+  const int64_t n = weight_fp8.size(0);
+  const int64_t k = weight_fp8.size(1);
+  TORCH_CHECK(n > 0 && k > 0 && (n % 32) == 0 && (k % 32) == 0 &&
+              scales_e8m0.size(0) == n / 32 && scales_e8m0.size(1) == k / 32,
+              "GaudiRT: dequant_fp8_g32_to_bf16 shape mismatch");
+  auto out = at::empty({n, k}, weight_fp8.options().dtype(at::kBFloat16));
+  const std::string sig = "dequant_fp8_g32_v1:" + std::to_string(n) + "x" + std::to_string(k);
+  launch_typed_cold_recipe(
+      "dequant_fp8_g32", sig,
+      {{weight_fp8, syn_type_uint8}, {scales_e8m0, syn_type_uint8}},
+      {{out, syn_type_bf16}},
+      [](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+         const std::vector<synTensor>& out_t) {
+        builder.node(
+            NodeSpec{"gk_dequant_fp8_g32_bf16_v1", {in[0], in[1]}, {out_t[0]}, std::monostate{}});
+      });
+  return out;
+}
+
+at::Tensor relu_op(const at::Tensor& self) {
+  return clamp_min_op(self, at::Scalar(0));
+}
+
+at::Tensor& relu_inplace_op(at::Tensor& self) {
+  auto out = clamp_min_op(self, at::Scalar(0));
+  self.copy_(out);
+  return self;
+}
+
+at::Tensor elu_op(const at::Tensor& self, const at::Scalar& alpha, const at::Scalar& scale,
+                  const at::Scalar& input_scale) {
+  TORCH_CHECK(self.device().is_privateuseone(), "GaudiRT: elu requires PrivateUse1 tensor");
+  const auto orig_dtype = self.scalar_type();
+  at::Tensor x = (orig_dtype == at::kFloat) ? self : self.to(at::kFloat);
+  const double a = alpha.toDouble();
+  const double s = scale.toDouble();
+  const double is = input_scale.toDouble();
+  at::Tensor pos = (s == 1.0) ? x : at::mul(x, s);
+  at::Tensor neg_in = (is == 1.0) ? x : at::mul(x, is);
+  at::Tensor neg = at::mul(at::sub(at::exp(neg_in), 1.0), s * a);
+  at::Tensor out = at::where(at::gt(x, 0.0), pos, neg);
+  return (orig_dtype == at::kFloat) ? out : out.to(orig_dtype);
+}
+
+at::Tensor& elu_out_op(const at::Tensor& self, const at::Scalar& alpha, const at::Scalar& scale,
+                       const at::Scalar& input_scale, at::Tensor& out) {
+  at::Tensor res = elu_op(self, alpha, scale, input_scale);
+  out.resize_(res.sizes());
+  out.copy_(res);
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> sort_stable_op(const at::Tensor& self,
+                                                  std::optional<bool> stable,
+                                                  int64_t dim, bool descending) {
+  TORCH_CHECK(self.device().is_privateuseone(), "GaudiRT: sort requires PrivateUse1 tensor");
+  auto [vals, idx] = at::sort(self.cpu(), stable, dim, descending);
+  return {vals.to(self.device()), idx.to(self.device())};
+}
+
+std::tuple<at::Tensor&, at::Tensor&> sort_values_stable_op(const at::Tensor& self,
+                                                           std::optional<bool> stable,
+                                                           int64_t dim, bool descending,
+                                                           at::Tensor& values,
+                                                           at::Tensor& indices) {
+  TORCH_CHECK(self.device().is_privateuseone(), "GaudiRT: sort requires PrivateUse1 tensor");
+  auto [vals, idx] = at::sort(self.cpu(), stable, dim, descending);
+  values.resize_(vals.sizes());
+  indices.resize_(idx.sizes());
+  values.copy_(vals.to(self.device()));
+  indices.copy_(idx.to(self.device()));
+  return {values, indices};
+}
+
+std::tuple<at::Tensor, at::Tensor> sort_op(const at::Tensor& self, int64_t dim, bool descending) {
+  return sort_stable_op(self, std::nullopt, dim, descending);
+}
+
+std::tuple<at::Tensor&, at::Tensor&> sort_values_op(const at::Tensor& self, int64_t dim,
+                                                    bool descending, at::Tensor& values,
+                                                    at::Tensor& indices) {
+  return sort_values_stable_op(self, std::nullopt, dim, descending, values, indices);
+}
+
+at::Tensor apply_rope_op(const at::Tensor& x, const at::Tensor& sin, const at::Tensor& cos,
+                         int64_t mode) {
+  TORCH_CHECK(x.device().is_privateuseone() && sin.device() == x.device() && cos.device() == x.device(),
+              "GaudiRT apply_rope: x, sin, cos must be on the same PrivateUse1 device");
+  TORCH_CHECK(x.dim() >= 2 && x.dim() <= 4 && sin.dim() == x.dim() && cos.dim() == x.dim(),
+              "GaudiRT apply_rope: expected matching 2D..4D tensors, got x=", x.sizes(),
+              " sin=", sin.sizes(), " cos=", cos.sizes());
+  TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kFloat,
+              "GaudiRT apply_rope: supports BF16 or FP32");
+  TORCH_CHECK(mode == 0 || mode == 1, "GaudiRT apply_rope: mode must be 0 (blockwise) or 1 (pairwise)");
+  if (!x.numel()) return at::empty(x.sizes(), x.options());
+
+  at::Tensor x_c = x.is_contiguous() ? x : x.contiguous();
+  at::Tensor s_c = (sin.scalar_type() == x.scalar_type()) ? sin : sin.to(x.scalar_type());
+  at::Tensor c_c = (cos.scalar_type() == x.scalar_type()) ? cos : cos.to(x.scalar_type());
+  if (!s_c.is_contiguous()) s_c = s_c.contiguous();
+  if (!c_c.is_contiguous()) c_c = c_c.contiguous();
+  auto out = at::empty(x_c.sizes(), x_c.options());
+
+  const auto x_syn = to_syn_dims(x_c);
+  const auto s_syn = to_syn_dims(s_c);
+  const auto c_syn = to_syn_dims(c_c);
+  const auto type = cast_type(x_c.scalar_type());
+  std::ostringstream sig;
+  sig << "rope_st2_v1:" << type.name << ":" << mode << ":"
+      << format_dims_key(x_syn) << ":" << format_dims_key(s_syn) << ":" << format_dims_key(c_syn);
+  ns_RoPESt2::ParamsV2 p{};
+  p.offset = 0;
+  p.mode = (mode == 1) ? ROTARY_POS_EMBEDDING_MODE_PAIRWISE : ROTARY_POS_EMBEDDING_MODE_BLOCKWISE;
+  std::vector<unsigned char> p_bytes(sizeof(p));
+  std::memcpy(p_bytes.data(), &p, sizeof(p));
+  launch_cold_recipe(
+      "cold_rope_st2", sig.str(), {x_c, s_c, c_c}, {out},
+      [&](SynapseGraphBuilder& builder, const std::vector<synTensor>& in,
+          const std::vector<synTensor>& out_t) {
+        builder.node(NodeSpec{"rotary_pos_embedding_fwd_" + std::string(type.name),
+                              {in[0], in[1], in[2]}, {out_t[0]}, p_bytes});
+      });
+  return out;
+}
 
 }  // namespace gaudirt::generic
 
@@ -1587,6 +2630,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("as_strided", TORCH_FN(at::native::as_strided_tensorimpl));
   m.impl("view", TORCH_FN(at::native::view));
   m.impl("_reshape_alias", TORCH_FN(at::native::_reshape_alias));
+  m.impl("unfold", TORCH_FN(gaudirt::generic::unfold_op));
   m.impl("set_.source_Storage_storage_offset", TORCH_FN(gaudirt::generic::set_storage));
   m.impl("fill_.Scalar", TORCH_FN(gaudirt::generic::fill));
   m.impl("zero_", TORCH_FN(gaudirt::generic::zero));
@@ -1594,6 +2638,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("cat.out", TORCH_FN(gaudirt::generic::cat_out));
   m.impl("arange.start_out", TORCH_FN(gaudirt::generic::arange_out));
   m.impl("arange.out", TORCH_FN(gaudirt::generic::arange_end_out));
+  m.impl("linspace.out", TORCH_FN(gaudirt::generic::linspace_out_op));
+  m.impl("mm", TORCH_FN(gaudirt::generic::mm_op));
+  m.impl("mm.out", TORCH_FN(gaudirt::generic::mm_out_op));
+  m.impl("bmm", TORCH_FN(gaudirt::generic::bmm_op));
+  m.impl("bmm.out", TORCH_FN(gaudirt::generic::bmm_out_op));
+  m.impl("addmm", TORCH_FN(gaudirt::generic::addmm_op));
+  m.impl("addmm.out", TORCH_FN(gaudirt::generic::addmm_out_op));
   m.impl("eq.Tensor", TORCH_FN(gaudirt::generic::eq_tensor));
   m.impl("eq.Scalar", TORCH_FN(gaudirt::generic::eq_scalar));
   m.impl("ne.Tensor", TORCH_FN(gaudirt::generic::ne_tensor));
@@ -1628,6 +2679,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("div_.Tensor", TORCH_FN(gaudirt::generic::div_inplace));
   m.impl("div_.Scalar", TORCH_FN(gaudirt::generic::div_scalar_inplace));
   m.impl("div.out", TORCH_FN(gaudirt::generic::div_out));
+  m.impl("floor_divide", TORCH_FN(gaudirt::generic::floor_divide_op));
+  m.impl("remainder.Tensor", TORCH_FN(gaudirt::generic::remainder_tensor_op));
+  m.impl("remainder.Tensor_out", TORCH_FN(gaudirt::generic::remainder_tensor_out_op));
+  m.impl("remainder.Scalar", TORCH_FN(gaudirt::generic::remainder_scalar_op));
+  m.impl("remainder.Scalar_out", TORCH_FN(gaudirt::generic::remainder_scalar_out_op));
   m.impl("minimum", TORCH_FN(gaudirt::generic::minimum_op));
   m.impl("maximum", TORCH_FN(gaudirt::generic::maximum_op));
   m.impl("logical_and", TORCH_FN(gaudirt::generic::logical_and_op));
@@ -1635,12 +2691,27 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("logical_not", TORCH_FN(gaudirt::generic::logical_not_op));
   m.impl("bitwise_and.Tensor", TORCH_FN(gaudirt::generic::bitwise_and_op));
   m.impl("bitwise_or.Tensor", TORCH_FN(gaudirt::generic::bitwise_or_op));
+  m.impl("bitwise_not", TORCH_FN(gaudirt::generic::bitwise_not_op));
+  m.impl("bitwise_not.out", TORCH_FN(gaudirt::generic::bitwise_not_out_op));
   m.impl("tanh", TORCH_FN(gaudirt::generic::tanh_op));
   m.impl("tanh_", TORCH_FN(gaudirt::generic::tanh_inplace));
   m.impl("sigmoid", TORCH_FN(gaudirt::generic::sigmoid_op));
   m.impl("sigmoid_", TORCH_FN(gaudirt::generic::sigmoid_inplace));
   m.impl("exp", TORCH_FN(gaudirt::generic::exp_op));
   m.impl("exp_", TORCH_FN(gaudirt::generic::exp_inplace));
+  m.impl("exp.out", TORCH_FN(gaudirt::generic::exp_out_op));
+  m.impl("cos", TORCH_FN(gaudirt::generic::cos_op));
+  m.impl("cos.out", TORCH_FN(gaudirt::generic::cos_out_op));
+  m.impl("sin", TORCH_FN(gaudirt::generic::sin_op));
+  m.impl("sin.out", TORCH_FN(gaudirt::generic::sin_out_op));
+  m.impl("log", TORCH_FN(gaudirt::generic::log_op));
+  m.impl("log.out", TORCH_FN(gaudirt::generic::log_out_op));
+  m.impl("reciprocal", TORCH_FN(gaudirt::generic::reciprocal_op));
+  m.impl("reciprocal.out", TORCH_FN(gaudirt::generic::reciprocal_out_op));
+  m.impl("pow.Tensor_Scalar", TORCH_FN(gaudirt::generic::pow_tensor_scalar_op));
+  m.impl("pow.Tensor_Scalar_out", TORCH_FN(gaudirt::generic::pow_tensor_scalar_out_op));
+  m.impl("pow.Scalar", TORCH_FN(gaudirt::generic::pow_scalar_tensor_op));
+  m.impl("pow.Scalar_out", TORCH_FN(gaudirt::generic::pow_scalar_tensor_out_op));
   m.impl("silu", TORCH_FN(gaudirt::generic::silu_op));
   m.impl("silu_", TORCH_FN(gaudirt::generic::silu_inplace));
   m.impl("rsqrt", TORCH_FN(gaudirt::generic::rsqrt_op));
@@ -1651,10 +2722,14 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("neg_", TORCH_FN(gaudirt::generic::neg_inplace));
   m.impl("abs", TORCH_FN(gaudirt::generic::abs_op));
   m.impl("abs_", TORCH_FN(gaudirt::generic::abs_inplace));
+  m.impl("abs.out", TORCH_FN(gaudirt::generic::abs_out_op));
   m.impl("gelu", TORCH_FN(gaudirt::generic::gelu_op));
   m.impl("isnan", TORCH_FN(gaudirt::generic::isnan_op));
+  m.impl("isinf", TORCH_FN(gaudirt::generic::isinf_op));
+  m.impl("isfinite", TORCH_FN(gaudirt::generic::isfinite_op));
   m.impl("clamp", TORCH_FN(gaudirt::generic::clamp_op));
   m.impl("clamp_", TORCH_FN(gaudirt::generic::clamp_inplace));
+  m.impl("clamp.out", TORCH_FN(gaudirt::generic::clamp_out_op));
   m.impl("clamp_min", TORCH_FN(gaudirt::generic::clamp_min_op));
   m.impl("clamp_max", TORCH_FN(gaudirt::generic::clamp_max_op));
   m.impl("softmax.int", TORCH_FN(gaudirt::generic::softmax_int_op));
@@ -1663,15 +2738,58 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_log_softmax", TORCH_FN(gaudirt::generic::_log_softmax_op));
   m.impl("sum", TORCH_FN(gaudirt::generic::sum_all_op));
   m.impl("sum.dim_IntList", TORCH_FN(gaudirt::generic::sum_dim_op));
+  m.impl("sum.IntList_out", TORCH_FN(gaudirt::generic::sum_IntList_out_op));
   m.impl("mean", TORCH_FN(gaudirt::generic::mean_all_op));
   m.impl("mean.dim", TORCH_FN(gaudirt::generic::mean_dim_op));
   m.impl("amax", TORCH_FN(gaudirt::generic::amax_op));
+  m.impl("max", TORCH_FN(gaudirt::generic::max_all_op));
+  m.impl("min", TORCH_FN(gaudirt::generic::min_all_op));
+  m.impl("max.dim", TORCH_FN(gaudirt::generic::max_dim_op));
+  m.impl("any", TORCH_FN(gaudirt::generic::any_op));
+  m.impl("any.all_out", TORCH_FN(gaudirt::generic::any_all_out_op));
+  m.impl("any.dim", TORCH_FN(gaudirt::generic::any_dim_op));
+  m.impl("all", TORCH_FN(gaudirt::generic::all_op));
+  m.impl("all.all_out", TORCH_FN(gaudirt::generic::all_all_out_op));
+  m.impl("all.dim", TORCH_FN(gaudirt::generic::all_dim_op));
+  m.impl("nonzero", TORCH_FN(gaudirt::generic::nonzero_op));
+  m.impl("nonzero.out", TORCH_FN(gaudirt::generic::nonzero_out_op));
+  m.impl("bincount", TORCH_FN(gaudirt::generic::bincount_op));
+  m.impl("cumsum", TORCH_FN(gaudirt::generic::cumsum_op));
+  m.impl("cumsum.out", TORCH_FN(gaudirt::generic::cumsum_out));
   m.impl("native_layer_norm", TORCH_FN(gaudirt::generic::native_layer_norm_op));
   m.impl("layer_norm", TORCH_FN(gaudirt::generic::layer_norm_op));
+  m.impl("rms_norm", TORCH_FN(gaudirt::generic::aten_rms_norm_op));
   m.impl("where.self", TORCH_FN(gaudirt::generic::where));
+  m.impl("masked_fill.Scalar", TORCH_FN(gaudirt::generic::masked_fill_scalar_op));
+  m.impl("masked_fill_.Scalar", TORCH_FN(gaudirt::generic::masked_fill_scalar_inplace_op));
   m.impl("index_select", TORCH_FN(gaudirt::generic::index_select));
   m.impl("index.Tensor", TORCH_FN(gaudirt::generic::index_tensor));
   m.impl("_index_put_impl_", TORCH_FN(gaudirt::generic::index_put));
+  m.impl("index_copy_", TORCH_FN(gaudirt::generic::index_copy_inplace));
+  m.impl("index_fill_.int_Scalar", TORCH_FN(gaudirt::generic::index_fill_inplace));
+  m.impl("index_fill.int_Scalar", TORCH_FN(gaudirt::generic::index_fill_op));
   m.impl("embedding", TORCH_FN(gaudirt::generic::embedding));
   m.impl("argmax", TORCH_FN(gaudirt::generic::argmax));
+  m.impl("_local_scalar_dense", TORCH_FN(gaudirt::generic::local_scalar_dense_op));
+  m.impl("count_nonzero.dim_IntList", TORCH_FN(gaudirt::generic::count_nonzero_dim_op));
+  m.impl("uniform_", TORCH_FN(gaudirt::generic::uniform_op));
+  m.impl("normal_", TORCH_FN(gaudirt::generic::normal_op));
+  m.impl("scaled_dot_product_attention", TORCH_FN(gaudirt::generic::scaled_dot_product_attention_op));
+  m.impl("convolution_overrideable", TORCH_FN(gaudirt::generic::convolution_overrideable_op));
+  m.impl("upsample_nearest2d", TORCH_FN(gaudirt::generic::upsample_nearest2d_op));
+  m.impl("upsample_nearest2d.out", TORCH_FN(gaudirt::generic::upsample_nearest2d_out_op));
+  m.impl("_upsample_nearest_exact2d", TORCH_FN(gaudirt::generic::upsample_nearest_exact2d_op));
+  m.impl("_upsample_nearest_exact2d.out", TORCH_FN(gaudirt::generic::upsample_nearest_exact2d_out_op));
+  m.impl("upsample_bilinear2d", TORCH_FN(gaudirt::generic::upsample_bilinear2d_op));
+  m.impl("upsample_bilinear2d.out", TORCH_FN(gaudirt::generic::upsample_bilinear2d_out_op));
+  m.impl("upsample_trilinear3d", TORCH_FN(gaudirt::generic::upsample_trilinear3d_op));
+  m.impl("upsample_trilinear3d.out", TORCH_FN(gaudirt::generic::upsample_trilinear3d_out_op));
+  m.impl("elu", TORCH_FN(gaudirt::generic::elu_op));
+  m.impl("elu.out", TORCH_FN(gaudirt::generic::elu_out_op));
+  m.impl("relu", TORCH_FN(gaudirt::generic::relu_op));
+  m.impl("relu_", TORCH_FN(gaudirt::generic::relu_inplace_op));
+  m.impl("sort", TORCH_FN(gaudirt::generic::sort_op));
+  m.impl("sort.stable", TORCH_FN(gaudirt::generic::sort_stable_op));
+  m.impl("sort.values", TORCH_FN(gaudirt::generic::sort_values_op));
+  m.impl("sort.values_stable", TORCH_FN(gaudirt::generic::sort_values_stable_op));
 }

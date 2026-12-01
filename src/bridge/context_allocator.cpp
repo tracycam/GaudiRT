@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bridge_internal.hpp"
 #include "attention_plan.hpp"
+#include "process_group.hpp"
 
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
@@ -509,7 +510,9 @@ void shutdown() {
     TORCH_CHECK(context, "GaudiRT: device is not initialized");
     TORCH_CHECK(context->attention_staging().trim(), "GaudiRT: attention metadata must be destroyed before shutdown");
     TORCH_CHECK(context->trim_segment_outputs(), "GaudiRT: segment execution is still active during shutdown");
+    context->trim_stream_workspaces();
     if (context->comm_trim) context->comm_trim();
+    try { stop_process_group_watcher(); } catch (...) {}
     if (context->comm_teardown) {
       context->comm_teardown(false);
       context->comm_teardown = nullptr;
@@ -546,6 +549,10 @@ void shutdown_at_exit(bool abnormal) {
   }
   if (!old) return;
   const bool abort_mode = abnormal || std::uncaught_exceptions() > 0;
+  if (abort_mode) {
+    try { abort_all_process_groups("abnormal_exit"); } catch (...) {}
+  }
+  try { stop_process_group_watcher(); } catch (...) {}
   if (!abort_mode) {
     try { old->synchronize_all(); } catch (...) {}
   }
@@ -560,6 +567,7 @@ void shutdown_at_exit(bool abnormal) {
 
 uint64_t memory_allocated() { return current()->allocator.memory_allocated(); }
 uint64_t max_memory_allocated() { return current()->allocator.max_memory_allocated(); }
+uint64_t largest_free_block() { return current()->allocator.largest_free_block(); }
 
 std::vector<uint64_t> recipe_cache_stats() {
   auto ctx = current();
@@ -585,6 +593,7 @@ void empty_cache() {
   auto ctx = current();
   ctx->attention_staging().trim();
   ctx->trim_segment_outputs();
+  ctx->trim_stream_workspaces();
   if (ctx->comm_trim) ctx->comm_trim();
   std::lock_guard lock(ctx->cold_mutex);
   if (ctx->graph_pool && !ctx->graph_pool->memory_allocated()) ctx->graph_pool.reset();

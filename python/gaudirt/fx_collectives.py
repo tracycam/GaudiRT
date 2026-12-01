@@ -1,5 +1,8 @@
 """FX collective canonicalization and external collective plugin registration."""
 
+import math
+import operator
+
 import torch
 
 from . import _C
@@ -7,9 +10,54 @@ from . import _C
 _COMM_GROUP_RESOLVERS = []
 _COLLECTIVE_OPS = {}
 
+_INPLACE_OPERATOR_TARGETS = (
+    operator.iadd,
+    operator.isub,
+    operator.imul,
+    operator.itruediv,
+    operator.iand,
+    operator.ior,
+    operator.ixor,
+)
+
+_GAUDIRT_IMPURE_OP_NAMES = (
+    "_paged_attn_validated",
+    "_causal_conv1d_update_validated",
+    "_causal_conv1d_fn_validated",
+    "_gdn_recurrent_validated",
+    "_gdn_attn_validated",
+    "softcap_",
+    "apply_token_bitmask_inplace_",
+    "_index_put_validated_",
+    "_mamba_slot_clear_",
+    "_mamba_slot_copy_",
+)
+
 
 def _fx_collective(source, comm_id, kind):
     raise RuntimeError("GaudiRT FX: internal _fx_collective must be lowered")
+
+
+def _is_impure_fx_node(node: torch.fx.Node, extra_impure=()) -> bool:
+    """Return True if FX DCE must treat `node` as side-effecting."""
+    if node.op in ("placeholder", "output"):
+        return True
+    if node.op == "call_method" and isinstance(node.target, str) and node.target.endswith("_"):
+        return True
+    if node.op == "call_function" and node.target in _INPLACE_OPERATOR_TARGETS:
+        return True
+    if node.target is _fx_collective or node.target in extra_impure:
+        return True
+    if getattr(getattr(node.target, "_schema", None), "is_mutable", False):
+        return True
+    if node.op == "call_function":
+        gaudirt_ns = getattr(torch.ops, "gaudirt", None)
+        if gaudirt_ns is not None:
+            for name in _GAUDIRT_IMPURE_OP_NAMES:
+                pkt = getattr(gaudirt_ns, name, None)
+                if pkt is not None and (node.target is pkt or node.target is getattr(pkt, "default", None)):
+                    return True
+    return False
 
 
 def register_comm_group_resolver(resolver) -> None:
@@ -96,25 +144,93 @@ def _normalize_collectives(graph: torch.fx.Graph, extra_impure=()) -> None:
             if pos.get(user, -1) > pivot_idx:
                 user.replace_input_with(target_tensor, replacement)
 
+    def _should_fuse_rank_sum(src, world_size: int) -> bool:
+        if world_size <= 2 or world_size > 8 or not isinstance(src, torch.fx.Node):
+            return False
+        ex = src.meta.get("example_value")
+        if not (isinstance(ex, torch.Tensor) and ex.dtype in (torch.bfloat16, torch.float32) and
+                1 <= ex.ndim <= 5 and isinstance(ex.shape[0], torch.SymInt)):
+            return False
+        if any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in ex.shape[1:]):
+            return False
+        row_bytes = math.prod(int(d) for d in ex.shape[1:]) * ex.element_size()
+        return row_bytes * world_size * 4096 <= (256 << 20)
+
+    def _should_fuse_reduce_scatter_rank_sum(src, world_size: int, out_meta) -> bool:
+        if world_size not in (2, 4, 8) or not isinstance(src, torch.fx.Node):
+            return False
+        ex = src.meta.get("example_value")
+        out_ex = out_meta.get("example_value") if isinstance(out_meta, dict) else None
+        if not (isinstance(ex, torch.Tensor) and isinstance(out_ex, torch.Tensor) and
+                ex.dtype in (torch.bfloat16, torch.float32) and ex.dtype == out_ex.dtype and
+                1 <= ex.ndim <= 5 and ex.ndim == out_ex.ndim):
+            return False
+        if any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in ex.shape[1:]):
+            return False
+        if tuple(int(d) for d in ex.shape[1:]) != tuple(int(d) for d in out_ex.shape[1:]):
+            return False
+        in_d0, out_d0 = ex.shape[0], out_ex.shape[0]
+        if isinstance(in_d0, int) and not isinstance(in_d0, bool) and isinstance(out_d0, int) and not isinstance(out_d0, bool):
+            return out_d0 > 0 and in_d0 == world_size * out_d0
+        if isinstance(in_d0, torch.SymInt) and isinstance(out_d0, torch.SymInt):
+            return (str(in_d0) == str(world_size * out_d0) or
+                    str(out_d0) == str(in_d0 // world_size))
+        return False
+
+    def _emit_coll_or_gather_sum(anchor_node, src, comm_id, world_size, kind, out_meta):
+        kind_id = int(kind)
+        if kind_id == int(_C.CollectiveKind.AllReduce) and _should_fuse_rank_sum(src, world_size):
+            src_ex = src.meta["example_value"]
+            with graph.inserting_before(anchor_node):
+                ag = graph.call_function(
+                    _fx_collective, args=(src, comm_id, int(_C.CollectiveKind.AllGather))
+                )
+                ag.meta["example_value"] = src_ex.new_empty(
+                    (world_size * src_ex.shape[0], *(int(d) for d in src_ex.shape[1:]))
+                )
+                rs = graph.call_function(
+                    torch.ops.gaudirt._rank_sum_validated.default, args=(ag, int(world_size))
+                )
+            rs.meta.update(out_meta)
+            return rs, (ag, rs)
+        if kind_id == int(_C.CollectiveKind.ReduceScatter) and _should_fuse_reduce_scatter_rank_sum(
+            src, world_size, out_meta
+        ):
+            src_ex = src.meta["example_value"]
+            out_ex = out_meta["example_value"]
+            with graph.inserting_before(anchor_node):
+                a2a = graph.call_function(
+                    _fx_collective, args=(src, comm_id, int(_C.CollectiveKind.AllToAll))
+                )
+                a2a.meta["example_value"] = src_ex.new_empty(
+                    (world_size * out_ex.shape[0], *(int(d) for d in out_ex.shape[1:]))
+                )
+                rs = graph.call_function(
+                    torch.ops.gaudirt._rank_sum_validated.default, args=(a2a, int(world_size))
+                )
+            rs.meta.update(out_meta)
+            return rs, (a2a, rs)
+        with graph.inserting_before(anchor_node):
+            coll = graph.call_function(_fx_collective, args=(src, comm_id, kind_id))
+        coll.meta.update(out_meta)
+        return coll, (coll,)
+
     def _emit_outplace(node, src, comm_id, world_size, kind):
         if world_size == 1:
             node.replace_all_uses_with(src)
         else:
-            with graph.inserting_before(node):
-                coll = graph.call_function(_fx_collective, args=(src, comm_id, int(kind)))
-            coll.meta.update(node.meta)
-            node.replace_all_uses_with(coll)
+            res, _ = _emit_coll_or_gather_sum(node, src, comm_id, world_size, kind, node.meta)
+            node.replace_all_uses_with(res)
         graph.erase_node(node)
 
     def _emit_inplace_self(idx, node, src, comm_id, world_size, kind):
         if world_size > 1:
-            with graph.inserting_before(node):
-                coll = graph.call_function(_fx_collective, args=(src, comm_id, int(kind)))
-            coll.meta.update(src.meta)
-            pos[coll] = idx
-            _replace_uses_after(src, coll, idx)
+            res, created = _emit_coll_or_gather_sum(node, src, comm_id, world_size, kind, src.meta)
+            for c in created:
+                pos[c] = idx
+            _replace_uses_after(src, res, idx)
             if node.users:
-                node.replace_all_uses_with(coll)
+                node.replace_all_uses_with(res)
         elif node.users:
             node.replace_all_uses_with(src)
         graph.erase_node(node)
@@ -123,11 +239,10 @@ def _normalize_collectives(graph: torch.fx.Graph, extra_impure=()) -> None:
         if world_size == 1:
             _replace_uses_after(out_buf, src, idx)
         else:
-            with graph.inserting_before(node):
-                coll = graph.call_function(_fx_collective, args=(src, comm_id, int(kind)))
-            coll.meta.update(out_buf.meta)
-            pos[coll] = idx
-            _replace_uses_after(out_buf, coll, idx)
+            res, created = _emit_coll_or_gather_sum(node, src, comm_id, world_size, kind, out_buf.meta)
+            for c in created:
+                pos[c] = idx
+            _replace_uses_after(out_buf, res, idx)
         graph.erase_node(node)
         if (isinstance(out_buf, torch.fx.Node) and not out_buf.users and
                 out_buf.op == "call_function" and out_buf.target in empty_targets):
@@ -250,19 +365,4 @@ def _normalize_collectives(graph: torch.fx.Graph, extra_impure=()) -> None:
         graph.erase_node(r1)
         graph.erase_node(coll)
 
-    softcap_pkt = getattr(torch.ops.gaudirt, "softcap_", None)
-    impure = {
-        _fx_collective,
-        *extra_impure,
-        torch.ops.gaudirt._paged_attn_validated,
-        torch.ops.gaudirt._paged_attn_validated.default,
-    }
-    if softcap_pkt is not None:
-        impure.add(softcap_pkt)
-        if hasattr(softcap_pkt, "default"):
-            impure.add(softcap_pkt.default)
-    graph.eliminate_dead_code(
-        is_impure_node=lambda n: n.op in ("placeholder", "output")
-        or n.target in impure
-        or getattr(getattr(n.target, "_schema", None), "is_mutable", False)
-    )
+    graph.eliminate_dead_code(is_impure_node=lambda n: _is_impure_fx_node(n, extra_impure))

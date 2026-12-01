@@ -58,11 +58,10 @@ class PinnedHostPool {
                        synStreamHandle stream, bool non_blocking);
 
  private:
-  using Event = EventPool::Event;
   struct Fence {
     synStreamHandle stream;
     uint64_t sequence;
-    Event event;
+    synEventHandle event;
   };
   struct Block {
     uint64_t bytes = 0;
@@ -70,6 +69,11 @@ class PinnedHostPool {
     std::vector<synStreamHandle> streams;
     std::vector<Fence> fences;
   };
+  synEventHandle acquire_event_locked();
+  void release_event_locked(synEventHandle event);
+  void coalesce_unfenced_locked(std::map<uint64_t, Block>::iterator it);
+  void reap_completed_fences_locked();
+  void drain_all_fences_locked();
   void copy(void* host, uint64_t device, uint64_t bytes, synStreamHandle stream,
             bool non_blocking, synDmaDir direction);
   synDeviceId device_;
@@ -77,7 +81,7 @@ class PinnedHostPool {
   void* base_ = nullptr;
   uint64_t allocated_ = 0;
   uint64_t next_fence_sequence_ = 0;
-  EventPool events_;
+  std::vector<synEventHandle> idle_events_;
   std::map<uint64_t, Block> blocks_;
   mutable std::mutex mutex_;
 };

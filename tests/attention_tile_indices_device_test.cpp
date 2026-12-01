@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
       work[t * 4 + 2] = t % 2 ? 9 : 64;
       work[t * 4 + 3] = (t / 2) * slots;
     }
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 32ULL * 1024 * 1024);
     RecipeCache cache(argv[1]);
     const std::array<uint64_t, 5> addresses{arena.allocate(map.size() * 4), arena.allocate(sizeof(row_requests)),

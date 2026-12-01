@@ -23,7 +23,7 @@ int main() {
     auto event_count = reinterpret_cast<uint64_t (*)()>(dlsym(RTLD_DEFAULT, "gaudirt_test_event_create_count"));
     if (!event_count) throw std::runtime_error("event counter interposer is required");
     constexpr uint64_t steps = 512, bytes = 256;
-    DeviceRuntime runtime({});
+    DeviceRuntime runtime(DeviceRuntime::Config::from_environment());
     gaudirt::testing::TestDeviceSlab arena(runtime.device_id(), 4ULL * 1024 * 1024);
     void* memory = nullptr;
     check(synHostMalloc(runtime.device_id(), steps * bytes, 0, &memory), "host allocation");

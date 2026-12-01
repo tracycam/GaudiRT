@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "paged_attention.hpp"
 
+#include "gaudirt/runtime/dma_transfer.hpp"
+
 #include "attention_plan.hpp"
 #include "bridge_internal.hpp"
 #include "graph_builder.hpp"
@@ -38,12 +40,13 @@ enum FusedSlot {
 
 ColdRecipe& fused_recipe(Context& ctx, const AttentionPlan& plan, const AttentionBlock& block, float scale,
                          float softcap, int32_t sliding_window, bool write_kv) {
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
   std::ostringstream signature;
   signature << (write_kv ? "paged_fused_v3:" : "paged_fused_read_v3:")
             << block.query_bucket << ':' << block.kv_bucket << ':'
             << plan.query_heads << ':' << plan.kv_heads << ':' << plan.head_dim << ':'
             << std::bit_cast<uint32_t>(scale) << ':' << std::bit_cast<uint32_t>(softcap) << ':'
-            << sliding_window;
+            << sliding_window << ':' << desc_slots;
   const auto structure = signature.str();
   const auto digest = common::sha256_bytes(reinterpret_cast<const uint8_t*>(structure.data()), structure.size());
   const auto prefix = "g" + digest.substr(0, 12) + "_b" + std::to_string(block.query_bucket);
@@ -69,12 +72,12 @@ ColdRecipe& fused_recipe(Context& ctx, const AttentionPlan& plan, const Attentio
     const auto locations = graph.tensor(syn_type_int32, {rows}, slot++);
     const auto store_header = graph.tensor(syn_type_int32, {3}, slot++);
     const auto old_pool_slot = slot++;
-    const auto pool_input = graph.tensor(syn_type_bf16, {d, 2 * kPagedKvDescriptorSlots * kv_heads}, old_pool_slot);
-    pool = graph.tensor(syn_type_bf16, {d, 2 * kPagedKvDescriptorSlots * kv_heads}, slot++, old_pool_slot);
+    const auto pool_input = graph.tensor(syn_type_bf16, {d, 2 * desc_slots * kv_heads}, old_pool_slot);
+    pool = graph.tensor(syn_type_bf16, {d, 2 * desc_slots * kv_heads}, slot++, old_pool_slot);
     graph.node({kv_store_guid(d), {key_input, value_input, locations, store_header, pool_input},
                 {pool}, {}});
   } else {
-    pool = graph.tensor(syn_type_bf16, {d, 2 * kPagedKvDescriptorSlots * kv_heads}, slot++);
+    pool = graph.tensor(syn_type_bf16, {d, 2 * desc_slots * kv_heads}, slot++);
   }
   const auto key_indices_slot = slot++;
   const auto key_indices = graph.tensor(syn_type_int32, {kv * kv_heads}, key_indices_slot);
@@ -126,10 +129,102 @@ ColdRecipe& fused_recipe(Context& ctx, const AttentionPlan& plan, const Attentio
   return *it->second;
 }
 
+struct BatchedSoftmaxParameters {
+  float scale;
+  float softcap;
+};
+
+ColdRecipe& batched_decode_recipe(Context& ctx, const AttentionPlan& plan, float scale, float softcap) {
+  const auto& bd = plan.batched_decode;
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
+  std::ostringstream signature;
+  signature << "paged_batched_decode_v1:"
+            << bd.batch_bucket << ':' << bd.kv_bucket << ':'
+            << plan.query_heads << ':' << plan.kv_heads << ':' << plan.head_dim << ':'
+            << std::bit_cast<uint32_t>(scale) << ':' << std::bit_cast<uint32_t>(softcap) << ':'
+            << desc_slots;
+  const auto structure = signature.str();
+  const auto digest = common::sha256_bytes(reinterpret_cast<const uint8_t*>(structure.data()), structure.size());
+  const auto prefix = "g" + digest.substr(0, 12) + "_d" + std::to_string(bd.batch_bucket);
+  const auto key = "paged_batched_decode_" + digest;
+  if (auto found = ctx.cold_recipes.find(key); found != ctx.cold_recipes.end()) return *found->second;
+
+  auto recipe = std::make_unique<ColdRecipe>(11);
+  SynapseGraphBuilder graph(prefix, *recipe);
+  const uint64_t d = plan.head_dim, b = bd.batch_bucket, kv = bd.kv_bucket;
+  const uint64_t heads = plan.query_heads, kv_heads = plan.kv_heads, group = heads / kv_heads;
+  const uint64_t kv_width = kv_heads * d;
+  const uint64_t kv_batch = kv_heads * b;
+  int slot = 0;
+
+  const auto query = graph.tensor(syn_type_bf16, {d, group, kv_batch}, slot++);
+  const auto key_input = graph.tensor(syn_type_bf16, {kv_width, b}, slot++);
+  const auto value_input = graph.tensor(syn_type_bf16, {kv_width, b}, slot++);
+  const auto locations = graph.tensor(syn_type_int32, {b}, slot++);
+  const auto store_header = graph.tensor(syn_type_int32, {3}, slot++);
+  const auto old_pool_slot = slot++;
+  const auto pool_input = graph.tensor(syn_type_bf16, {d, 2 * desc_slots * kv_heads}, old_pool_slot);
+  const auto pool = graph.tensor(syn_type_bf16, {d, 2 * desc_slots * kv_heads}, slot++, old_pool_slot);
+  const auto key_indices_slot = slot++;
+  const auto key_indices = graph.tensor(syn_type_int32, {kv, kv_batch}, key_indices_slot);
+  const auto value_indices = graph.tensor(syn_type_int32, {kv, kv_batch}, slot++,
+                                          key_indices_slot, kv * kv_batch * sizeof(int32_t));
+  const auto valid_keys = graph.tensor(syn_type_int32, {b}, slot++);
+  const auto result = graph.tensor(syn_type_bf16, {d, group, kv_batch}, slot++);
+
+  graph.node({kv_store_guid(d), {key_input, value_input, locations, store_header, pool_input}, {pool}, {}});
+
+  const auto k_tile = graph.tensor(syn_type_bf16, {d, kv, kv_batch}, -1);
+  const auto v_tile = graph.tensor(syn_type_bf16, {d, kv, kv_batch}, -1);
+  graph.node({"gk_kv_gather_3d_bf16_v1", {pool, key_indices}, {k_tile}, {}});
+  graph.node({"gk_kv_gather_3d_bf16_v1", {pool, value_indices}, {v_tile}, {}});
+
+  const auto score = graph.tensor(syn_type_float, {kv, group, kv_batch}, -1);
+  const auto score3 = graph.tensor(syn_type_float, {kv, heads, b}, -1);
+  const auto prob3 = graph.tensor(syn_type_bf16, {kv, heads, b}, -1);
+  const auto prob = graph.tensor(syn_type_bf16, {kv, group, kv_batch}, -1);
+  graph.node({"batch_gemm", {query, k_tile}, {score}, synGEMMParams{false, true}});
+  graph.node({"reshape", {score}, {score3}, {}});
+  graph.node({"gk_attn_batched_decode_softmax_bf16_v1", {score3, valid_keys}, {prob3},
+              pack_node_params(BatchedSoftmaxParameters{scale, softcap})});
+  graph.node({"reshape", {prob3}, {prob}, {}});
+  graph.node({"batch_gemm", {prob, v_tile}, {result}, synGEMMParams{false, false}});
+
+  graph.compile(ctx.cache, key);
+  auto [it, inserted] = ctx.cold_recipes.emplace(key, std::move(recipe));
+  TORCH_CHECK(inserted, "GaudiRT attention: duplicate batched decode recipe");
+  return *it->second;
+}
+
+ColdRecipe& cached_batched_decode_recipe(Context& ctx, const AttentionPlan& plan, float scale, float softcap) {
+  struct Cache {
+    uint64_t generation = 0;
+    uint64_t desc_slots = 0;
+    uint32_t batch = 0, kv = 0, scale = 0, softcap = 0;
+    int64_t heads = 0, kv_heads = 0, head_dim = 0;
+    ColdRecipe* recipe = nullptr;
+  };
+  thread_local Cache cache;
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
+  const auto scale_bits = std::bit_cast<uint32_t>(scale);
+  const auto softcap_bits = std::bit_cast<uint32_t>(softcap);
+  if (cache.recipe && cache.generation == ctx.generation && cache.desc_slots == desc_slots &&
+      cache.batch == plan.batched_decode.batch_bucket &&
+      cache.kv == plan.batched_decode.kv_bucket && cache.scale == scale_bits && cache.softcap == softcap_bits &&
+      cache.heads == plan.query_heads && cache.kv_heads == plan.kv_heads && cache.head_dim == plan.head_dim)
+    return *cache.recipe;
+  std::lock_guard lock(ctx.cold_mutex);
+  auto& recipe = batched_decode_recipe(ctx, plan, scale, softcap);
+  cache = {ctx.generation, desc_slots, plan.batched_decode.batch_bucket, plan.batched_decode.kv_bucket, scale_bits,
+           softcap_bits, plan.query_heads, plan.kv_heads, plan.head_dim, &recipe};
+  return recipe;
+}
+
 ColdRecipe& cached_fused_recipe(Context& ctx, const AttentionPlan& plan, const AttentionBlock& block, float scale,
                                 float softcap, int32_t sliding_window, bool write_kv) {
   struct Cache {
     uint64_t generation = 0;
+    uint64_t desc_slots = 0;
     uint32_t rows = 0, kv = 0, scale = 0, softcap = 0;
     int32_t sliding_window = -1;
     int64_t heads = 0, kv_heads = 0, head_dim = 0;
@@ -137,16 +232,18 @@ ColdRecipe& cached_fused_recipe(Context& ctx, const AttentionPlan& plan, const A
     ColdRecipe* recipe = nullptr;
   };
   thread_local Cache cache;
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
   const auto scale_bits = std::bit_cast<uint32_t>(scale);
   const auto softcap_bits = std::bit_cast<uint32_t>(softcap);
-  if (cache.recipe && cache.generation == ctx.generation && cache.rows == block.query_bucket &&
+  if (cache.recipe && cache.generation == ctx.generation && cache.desc_slots == desc_slots &&
+      cache.rows == block.query_bucket &&
       cache.kv == block.kv_bucket && cache.scale == scale_bits && cache.softcap == softcap_bits &&
       cache.sliding_window == sliding_window && cache.heads == plan.query_heads &&
       cache.kv_heads == plan.kv_heads && cache.head_dim == plan.head_dim && cache.write_kv == write_kv)
     return *cache.recipe;
   std::lock_guard lock(ctx.cold_mutex);
   auto& recipe = fused_recipe(ctx, plan, block, scale, softcap, sliding_window, write_kv);
-  cache = {ctx.generation, block.query_bucket, block.kv_bucket, scale_bits, softcap_bits,
+  cache = {ctx.generation, desc_slots, block.query_bucket, block.kv_bucket, scale_bits, softcap_bits,
            sliding_window, plan.query_heads, plan.kv_heads, plan.head_dim, write_kv, &recipe};
   return recipe;
 }
@@ -203,7 +300,8 @@ at::Tensor paged_attn_internal(const at::Tensor& query, const at::Tensor& key, c
   const auto pool_address = reinterpret_cast<uint64_t>(key_pool.data_ptr());
   const auto value_address = reinterpret_cast<uint64_t>(value_pool.data_ptr());
   const uint64_t value_offset = static_cast<uint64_t>(plan.slots) * plan.kv_heads * head_dim * sizeof(uint16_t);
-  const uint64_t descriptor_bytes = 2 * kPagedKvDescriptorSlots * plan.kv_heads * head_dim * sizeof(uint16_t);
+  const uint64_t desc_slots = paged_kv_descriptor_slots(plan.slots);
+  const uint64_t descriptor_bytes = 2 * desc_slots * plan.kv_heads * head_dim * sizeof(uint16_t);
   const auto pool_storage = key_pool.storage();
   const auto storage_base = reinterpret_cast<uint64_t>(pool_storage.data());
   TORCH_CHECK(pool_storage.unsafeGetStorageImpl() == value_pool.storage().unsafeGetStorageImpl() &&
@@ -246,6 +344,34 @@ at::Tensor paged_attn_internal(const at::Tensor& query, const at::Tensor& key, c
     regions.emplace_back(result, bytes);
     return result;
   };
+  if (plan.batched_decode.enabled) {
+    TORCH_CHECK(!(swa > 0 && plan.sliding_window != sliding_window),
+                "GaudiRT attention: batched decode with sliding_window requires matching SWA attention_plan");
+    const auto& bd = plan.batched_decode;
+    std::vector<std::unique_ptr<TemporaryDevice>> temporary;
+    std::vector<std::pair<uint64_t, uint64_t>> regions{{pool_address, descriptor_bytes},
+                                                       {plan.address, plan.bytes}};
+    const auto q_address = input_address(query, 0, plan.rows, bd.batch_bucket, regions, temporary);
+    const auto k_address = input_address(key, 0, plan.rows, bd.batch_bucket, regions, temporary);
+    const auto v_address = input_address(value, 0, plan.rows, bd.batch_bucket, regions, temporary);
+    const auto loc_address = input_address(locations, 0, plan.rows, bd.batch_bucket, regions, temporary);
+    const uint64_t out_address = reinterpret_cast<uint64_t>(output.data_ptr());
+    const uint64_t value_indices_offset =
+        static_cast<uint64_t>(bd.kv_bucket) * plan.kv_heads * bd.batch_bucket * sizeof(int32_t);
+    auto& recipe = cached_batched_decode_recipe(*ctx, plan, scale_f, softcap_f);
+    c10::SmallVector<synLaunchTensorInfo, 16> bindings(recipe.tensors.begin(), recipe.tensors.end());
+    const std::array<uint64_t, 11> addresses{
+        q_address, k_address, v_address, loc_address,
+        plan.address + plan.store_header_offset, pool_address, pool_address,
+        plan.address + bd.indices_offset, plan.address + bd.indices_offset + value_indices_offset,
+        plan.address + bd.valid_keys_offset, out_address};
+    for (size_t i = 0; i < addresses.size(); ++i) bindings[i].pTensorAddress = addresses[i];
+    auto workspace = ctx->acquire_stream_workspace(stream, recipe.workspace);
+    TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(), workspace.address,
+                          recipe.recipe, 0) == synSuccess,
+                "GaudiRT attention: batched decode launch failed");
+    return output;
+  }
   // Multiple query blocks share one state update. The metadata contract makes
   // their target slots unique, and causal masking hides future rows.
   const bool separate_store = plan.blocks.size() != 1 || plan.blocks.front().tiles.size() != 1;
@@ -305,15 +431,15 @@ at::Tensor paged_attn_internal(const at::Tensor& query, const at::Tensor& key, c
           auto tail_kv = std::make_unique<TemporaryDevice>(*ctx, 2 * tile_bytes);
           tiled_input.tail_key = tail_kv->address;
           tiled_input.tail_value = tail_kv->address + tile_bytes;
-          TORCH_CHECK(synMemCopyAsync(stream, tiled_input.direct_key + tail_src_off, valid_bytes,
-                                      tiled_input.tail_key, DRAM_TO_DRAM) == synSuccess &&
-                      synMemCopyAsync(stream, tiled_input.direct_value + tail_src_off, valid_bytes,
-                                      tiled_input.tail_value, DRAM_TO_DRAM) == synSuccess &&
-                      synMemsetD32Async(tiled_input.tail_key + valid_bytes, 0,
+          runtime::dma_transfer(stream, tiled_input.direct_key + tail_src_off, valid_bytes,
+                                tiled_input.tail_key, DRAM_TO_DRAM);
+          runtime::dma_transfer(stream, tiled_input.direct_value + tail_src_off, valid_bytes,
+                                tiled_input.tail_value, DRAM_TO_DRAM);
+          TORCH_CHECK(synMemsetD32Async(tiled_input.tail_key + valid_bytes, 0,
                                         pad_bytes / sizeof(uint32_t), stream) == synSuccess &&
                       synMemsetD32Async(tiled_input.tail_value + valid_bytes, 0,
                                         pad_bytes / sizeof(uint32_t), stream) == synSuccess,
-                      "GaudiRT attention: partial KV tile staging failed");
+                      "GaudiRT attention: partial KV tile padding failed");
           temporary.push_back(std::move(tail_kv));
         }
       }
@@ -322,9 +448,9 @@ at::Tensor paged_attn_internal(const at::Tensor& query, const at::Tensor& key, c
       TORCH_CHECK(!(block.kv_bucket > 512 && swa > 0 && plan.sliding_window != sliding_window),
                   "GaudiRT attention: decode >512 with sliding_window requires matching SWA attention_plan");
       auto* recipe = &cached_fused_recipe(*ctx, plan, block, scale_f, softcap_f, swa, !separate_store);
-      auto bindings = recipe->tensors;
+      c10::SmallVector<synLaunchTensorInfo, 16> bindings(recipe->tensors.begin(), recipe->tensors.end());
       const uint64_t value_indices_offset = static_cast<uint64_t>(block.kv_bucket) * plan.kv_heads * sizeof(int32_t);
-      std::vector<uint64_t> addresses{q_address};
+      c10::SmallVector<uint64_t, 16> addresses{q_address};
       if (!separate_store) {
         addresses.insert(addresses.end(), {k_address, v_address, locations_address,
                          plan.address + block.store_header_offset, pool_address});
@@ -333,15 +459,14 @@ at::Tensor paged_attn_internal(const at::Tensor& query, const at::Tensor& key, c
           plan.address + tile.indices_offset + value_indices_offset, plan.address + block.positions_offset,
           plan.address + tile.header_offset, out_binding});
       for (size_t i = 0; i < addresses.size(); ++i) bindings[i].pTensorAddress = addresses[i];
-      std::unique_ptr<TemporaryDevice> workspace;
-      if (recipe->workspace) workspace = std::make_unique<TemporaryDevice>(*ctx, recipe->workspace);
-      TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(), workspace ? workspace->address : 0,
+      auto workspace = ctx->acquire_stream_workspace(stream, recipe->workspace);
+      TORCH_CHECK(synLaunch(stream, bindings.data(), bindings.size(), workspace.address,
                             recipe->recipe, 0) == synSuccess, "GaudiRT attention: fused launch failed");
     }
     if (!direct_out)
-      TORCH_CHECK(synMemCopyAsync(stream, out_binding,
-          static_cast<uint64_t>(block.valid_rows) * query.size(1) * sizeof(uint16_t), out, DRAM_TO_DRAM) == synSuccess,
-          "GaudiRT attention: output copy failed");
+      runtime::dma_transfer(stream, out_binding,
+                            static_cast<uint64_t>(block.valid_rows) * query.size(1) * sizeof(uint16_t),
+                            out, DRAM_TO_DRAM);
   }
   return output;
 }
