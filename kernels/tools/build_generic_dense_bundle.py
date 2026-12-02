@@ -489,8 +489,9 @@ def main():
         if x86_obj.exists() and x86_obj.stat().st_mtime >= req_mtime:
             return (f"{name}_x86.o", False)
         flags = flag_map.get(name, [])
-        subprocess.run([args.tpc_clang, "-O2", "-ffp-contract=off", "-mcpu=gaudi2", "-c",
-                        *flags, str(src_path), "-o", str(tpc_obj)],
+        subprocess.run([args.tpc_clang, "-O2", "-ffp-contract=off", "-mcpu=gaudi2",
+                        "-fdebug-compilation-dir=.", "-fcoverage-compilation-dir=.",
+                        "-c", *flags, str(src_path), "-o", f"{name}.o"],
                        cwd=out, check=True)
         if name in contracts:
             verify_tpc_abi(tpc_obj, src_path, contracts[name])

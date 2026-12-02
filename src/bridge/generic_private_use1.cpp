@@ -709,12 +709,26 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   pybind11::register_exception_translator([](std::exception_ptr p) {
+    auto set_torch_oom = [](const char* msg) {
+      PyObject* oom_type = nullptr;
+      if (PyObject* torch_mod = PyImport_ImportModule("torch")) {
+        oom_type = PyObject_GetAttrString(torch_mod, "OutOfMemoryError");
+        Py_DECREF(torch_mod);
+      }
+      if (oom_type) {
+        PyErr_SetString(oom_type, msg);
+        Py_DECREF(oom_type);
+      } else {
+        PyErr_Clear();
+        PyErr_SetString(PyExc_MemoryError, msg);
+      }
+    };
     try {
       if (p) std::rethrow_exception(p);
     } catch (const c10::OutOfMemoryError& e) {
-      PyErr_SetString(THPException_OutOfMemoryError, e.what_without_backtrace());
+      set_torch_oom(e.what_without_backtrace());
     } catch (const gaudirt::OutOfMemoryError& e) {
-      PyErr_SetString(THPException_OutOfMemoryError, e.what());
+      set_torch_oom(e.what());
     }
   });
   gaudirt::generic::register_backend();
