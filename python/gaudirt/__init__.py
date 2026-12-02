@@ -3,6 +3,13 @@
 import atexit
 import os
 import sys
+from pathlib import Path
+
+from ._module_fence import (
+    _assert_allowed_visible_modules,
+    _parse_allowed_modules,
+    _resolve_fenced_module_id,
+)
 
 if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD") != "0":
     raise RuntimeError("set TORCH_DEVICE_BACKEND_AUTOLOAD=0 before importing torch")
@@ -29,19 +36,22 @@ def _ensure_gc_kernel_path():
     candidates = []
     spec = importlib.util.find_spec("_gaudirt_C")
     if spec and spec.origin:
-        candidates.append(
-            os.path.join(os.path.dirname(os.path.abspath(spec.origin)), "libgaudi_kernels_bundle.so")
-        )
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    candidates.append(os.path.join(repo_root, "build", "libgaudi_kernels_bundle.so"))
+        ext_dir = Path(spec.origin).resolve().parent
+        candidates.append(ext_dir / "libgaudi_kernels_bundle.so")
+        candidates.append(ext_dir / "gaudirt" / "libgaudi_kernels_bundle.so")
+    pkg_dir = Path(__file__).resolve().parent
+    candidates.append(pkg_dir / "libgaudi_kernels_bundle.so")
+    repo_root = pkg_dir.parent.parent
+    candidates.append(repo_root / "build" / "libgaudi_kernels_bundle.so")
     for path in candidates:
-        if os.path.isfile(path):
+        if path.is_file():
             tail = existing if existing else "/usr/lib/habanalabs/libtpc_kernels.so"
             os.environ["GC_KERNEL_PATH"] = f"{path}:{tail}"
             return
 
 
 _audit_legacy_bridge()
+_assert_allowed_visible_modules()
 _ensure_gc_kernel_path()
 import torch
 import torch.distributed as _dist
@@ -493,18 +503,21 @@ if "gaudirt" not in _dist.Backend.backend_list:
 
 
 def configure_default_runtime(hbm_bytes=256 * 1024 * 1024, pinned_bytes=8 * 1024 * 1024):
+    _assert_allowed_visible_modules(require_explicit_visible=True)
     _C.configure_default_runtime(hbm_bytes, pinned_bytes)
 
 
 def initialize_current_device(hbm_bytes=256 * 1024 * 1024, pinned_bytes=8 * 1024 * 1024):
+    _assert_allowed_visible_modules(require_explicit_visible=True)
     _C.initialize_current_device(hbm_bytes, pinned_bytes)
 
 
 def initialize(module_id=None, hbm_bytes=256 * 1024 * 1024, pinned_bytes=8 * 1024 * 1024):
-    if module_id is None:
+    resolved = _resolve_fenced_module_id(module_id)
+    if resolved is None:
         _C.initialize_current_device(hbm_bytes, pinned_bytes)
     else:
-        _C.initialize(module_id, hbm_bytes, pinned_bytes)
+        _C.initialize(resolved, hbm_bytes, pinned_bytes)
 
 
 def _reserve_rotary_cache(cache):

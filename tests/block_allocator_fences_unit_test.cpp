@@ -194,6 +194,54 @@ int main() {
     assert(waited[0].stream == stream(1) && waited[1].stream == stream(2));
     graph.free(g2);
   }
+  reset();
+  {
+    using gaudirt::OutOfMemoryError;
+    using gaudirt::runtime::GraphPool;
+    // Budget exceeding available HBM throws OutOfMemoryError.
+    bool threw_budget = false;
+    try {
+      BlockCachingAllocator too_big(0, 8192);
+    } catch (const OutOfMemoryError&) {
+      threw_budget = true;
+    }
+    assert(threw_budget);
+
+    BlockCachingAllocator pool(0, 4096);
+    // Request exceeding capacity throws OutOfMemoryError.
+    bool threw_over_cap = false;
+    try {
+      (void)pool.allocate(8192, stream(1));
+    } catch (const OutOfMemoryError&) {
+      threw_over_cap = true;
+    }
+    assert(threw_over_cap);
+
+    // Exhausted pool throws OutOfMemoryError.
+    const auto full = pool.allocate(4096, stream(1));
+    bool threw_exhausted = false;
+    try {
+      (void)pool.allocate(256, stream(1));
+    } catch (const OutOfMemoryError&) {
+      threw_exhausted = true;
+    }
+    assert(threw_exhausted);
+    pool.free(full);
+
+    // GraphPool exhaustion throws OutOfMemoryError.
+    GraphPool graph(pool, 512, stream(1));
+    const auto g_fill = graph.allocate(512, stream(1));
+    const auto p_fill = pool.allocate(3584, stream(1));
+    bool threw_graph_oom = false;
+    try {
+      (void)graph.allocate(256, stream(1));
+    } catch (const OutOfMemoryError&) {
+      threw_graph_oom = true;
+    }
+    assert(threw_graph_oom);
+    pool.free(p_fill);
+    graph.free(g_fill);
+  }
   assert(live_events == 0);
   std::cout << "Same-stream reuse has no event records; cross-stream dependencies survive split and merge\n";
 }

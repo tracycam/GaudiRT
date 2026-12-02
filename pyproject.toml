@@ -1,0 +1,26 @@
+[build-system]
+requires = ["scikit-build-core>=0.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "gaudirt"
+version = "1.0.0"
+description = "Direct Synapse C++ runtime, PyTorch PrivateUse1 backend, and FX graph compiler for Intel Gaudi2"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+]
+
+[tool.scikit-build]
+cmake.version = ">=3.20"
+wheel.packages = ["python/gaudirt"]
+wheel.license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+cmake.define.GAUDIRT_BUILD_TORCH = "ON"
+cmake.define.GAUDIRT_BUILD_KERNELS = "ON"
+cmake.define.GAUDIRT_BUILD_TESTS = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

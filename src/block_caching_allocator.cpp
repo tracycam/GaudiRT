@@ -70,8 +70,14 @@ void BlockCachingAllocator::reserve_slab() {
   uint64_t free_bytes = 0, total_bytes = 0;
   check(synDeviceGetMemoryInfo(device_, &free_bytes, &total_bytes), "memory query failed");
   if (capacity_ > free_bytes)
-    throw std::runtime_error("BlockCachingAllocator: budget exceeds available HBM");
-  check(synDeviceMalloc(device_, capacity_, 0, 0, &base_), "slab allocation failed");
+    throw OutOfMemoryError("BlockCachingAllocator: budget exceeds available HBM: requested=" +
+                           std::to_string(capacity_) + ", free=" + std::to_string(free_bytes) +
+                           ", total=" + std::to_string(total_bytes));
+  const synStatus status = synDeviceMalloc(device_, capacity_, 0, 0, &base_);
+  if (status != synSuccess)
+    throw OutOfMemoryError("BlockCachingAllocator: slab allocation failed: requested=" +
+                           std::to_string(capacity_) + ", status=" +
+                           std::to_string(static_cast<int>(status)));
   if (!base_ || base_ % kAlignment) {
     if (base_) synDeviceFree(device_, base_, 0);
     base_ = 0;
@@ -110,15 +116,17 @@ void BlockCachingAllocator::prepare_stream(synStreamHandle stream) {
 uint64_t BlockCachingAllocator::allocate(uint64_t bytes, synStreamHandle stream) {
   const uint64_t size = aligned(bytes);
   if (!stream) throw std::invalid_argument("BlockCachingAllocator: null stream");
-  if (size > capacity_) throw std::runtime_error("BlockCachingAllocator: request exceeds budget");
+  if (size > capacity_)
+    throw OutOfMemoryError("BlockCachingAllocator: request exceeds budget: requested=" +
+                           std::to_string(size) + ", capacity=" + std::to_string(capacity_));
   std::lock_guard lock(mutex_);
   if (!base_) reserve_slab();
   auto free_it = free_by_size_.lower_bound({size, 0});
   if (free_it == free_by_size_.end())
-    throw std::runtime_error("BlockCachingAllocator: out of HBM: requested=" +
-                             std::to_string(size) + ", allocated=" +
-                             std::to_string(allocated_) + ", capacity=" +
-                             std::to_string(capacity_));
+    throw OutOfMemoryError("BlockCachingAllocator: out of HBM: requested=" +
+                           std::to_string(size) + ", allocated=" +
+                           std::to_string(allocated_) + ", capacity=" +
+                           std::to_string(capacity_));
   const uint64_t address = free_it->second;
   auto best = blocks_.find(address);
   // All uses were submitted before free. FIFO orders same-stream reuse;
@@ -304,7 +312,9 @@ uint64_t GraphPool::allocate(uint64_t bytes, synStreamHandle stream) {
       }
     }
     const auto available = parent_.largest_free_block();
-    if (available < size) throw std::runtime_error("GraphPool: out of HBM for graph temporaries");
+    if (available < size)
+      throw OutOfMemoryError("GraphPool: out of HBM for graph temporaries: requested=" +
+                             std::to_string(size) + ", available=" + std::to_string(available));
     const auto region_bytes = std::min(available, std::max(size, pool_->capacity_bytes()));
     const auto reservation = parent_.allocate(region_bytes, stream);
     try {

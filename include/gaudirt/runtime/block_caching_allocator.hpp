@@ -10,10 +10,22 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
+namespace gaudirt {
+
+class OutOfMemoryError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+}  // namespace gaudirt
+
 namespace gaudirt::runtime {
+
+using gaudirt::OutOfMemoryError;
 
 // A single device allocation subdivided into 256-byte blocks. Every stream
 // which uses an allocation must be recorded before that allocation is freed.

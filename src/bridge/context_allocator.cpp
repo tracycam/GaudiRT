@@ -167,9 +167,14 @@ std::shared_ptr<Context> current() {
     TORCH_CHECK(active_device_idx >= 0 && static_cast<size_t>(active_device_idx) < modules.size(),
                 "GaudiRT: active device index ", static_cast<int>(active_device_idx),
                 " outside visible count ", modules.size());
-    auto created = std::make_shared<Context>(
-        modules[static_cast<size_t>(active_device_idx)],
-        configured_hbm_bytes, configured_pinned_bytes);
+    std::shared_ptr<Context> created;
+    try {
+      created = std::make_shared<Context>(
+          modules[static_cast<size_t>(active_device_idx)],
+          configured_hbm_bytes, configured_pinned_bytes);
+    } catch (const gaudirt::OutOfMemoryError& e) {
+      TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+    }
     created->device_index = active_device_idx;
     context = std::move(created);
     active_stream_id = 0;
@@ -264,7 +269,12 @@ class Allocator final : public c10::Allocator {
     auto ctx = current();
     if (!bytes) return {nullptr, c10::Device(c10::kPrivateUse1, ctx->device_index)};
     const auto stream = ctx->stream();
-    const uint64_t address = ctx->allocator.allocate(bytes, stream);
+    uint64_t address = 0;
+    try {
+      address = ctx->allocator.allocate(bytes, stream);
+    } catch (const gaudirt::OutOfMemoryError& e) {
+      TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+    }
     return allocation_data_ptr(ctx, address, bytes, stream, AllocationKind::device);
   }
   void copy_data(void* dst, const void* src, size_t bytes) const override {
@@ -464,7 +474,12 @@ void initialize(uint32_t module, uint64_t hbm_bytes, uint64_t pinned_bytes) {
   std::lock_guard lock(context_mutex);
   TORCH_CHECK(!context, "GaudiRT: device already initialized");
   get_visible_modules_locked(true);
-  auto created = std::make_shared<Context>(module, hbm_bytes, pinned_bytes);
+  std::shared_ptr<Context> created;
+  try {
+    created = std::make_shared<Context>(module, hbm_bytes, pinned_bytes);
+  } catch (const gaudirt::OutOfMemoryError& e) {
+    TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+  }
   created->device_index = active_device_idx;
   context = std::move(created);
   active_stream_id = 0;
@@ -477,8 +492,13 @@ void initialize_current_device(uint64_t hbm_bytes, uint64_t pinned_bytes) {
   const auto& modules = get_visible_modules_locked(true);
   TORCH_CHECK(active_device_idx >= 0 && static_cast<size_t>(active_device_idx) < modules.size(),
               "GaudiRT: invalid active device index");
-  auto created = std::make_shared<Context>(
-      modules[static_cast<size_t>(active_device_idx)], hbm_bytes, pinned_bytes);
+  std::shared_ptr<Context> created;
+  try {
+    created = std::make_shared<Context>(
+        modules[static_cast<size_t>(active_device_idx)], hbm_bytes, pinned_bytes);
+  } catch (const gaudirt::OutOfMemoryError& e) {
+    TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+  }
   created->device_index = active_device_idx;
   context = std::move(created);
   active_stream_id = 0;

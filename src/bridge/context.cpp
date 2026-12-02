@@ -173,7 +173,12 @@ Context::StreamWorkspace Context::acquire_stream_workspace(synStreamHandle strea
     st->workspace_address = 0;
     st->workspace_bytes = 0;
   }
-  const uint64_t addr = graph_pool->allocate(aligned_bytes, stream);
+  uint64_t addr = 0;
+  try {
+    addr = graph_pool->allocate(aligned_bytes, stream);
+  } catch (const gaudirt::OutOfMemoryError& e) {
+    TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+  }
   st->workspace_address = addr;
   st->workspace_bytes = aligned_bytes;
   return {std::move(wlock), addr};

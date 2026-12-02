@@ -47,19 +47,14 @@ inline std::string default_gc_kernel_path() {
   };
   Dl_info info{};
   if (dladdr(reinterpret_cast<const void*>(&device_module_exists), &info) && info.dli_fname) {
-    if (auto found = probe(std::filesystem::path(info.dli_fname).parent_path()); !found.empty()) {
+    const auto module_dir = std::filesystem::path(info.dli_fname).parent_path();
+    if (auto found = probe(module_dir); !found.empty()) {
+      return found;
+    }
+    if (auto found = probe(module_dir / "gaudirt"); !found.empty()) {
       return found;
     }
   }
-#ifdef GAUDIRT_DEFAULT_KERNEL_BUNDLE_PATH
-  {
-    const std::filesystem::path compiled(GAUDIRT_DEFAULT_KERNEL_BUNDLE_PATH);
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(compiled, ec)) {
-      return compiled.string() + ":" + kSystemKernels;
-    }
-  }
-#endif
   return kSystemKernels;
 }
 

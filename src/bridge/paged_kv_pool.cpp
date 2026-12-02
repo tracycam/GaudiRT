@@ -34,7 +34,12 @@ at::Tensor allocate_paged_kv(int64_t layers, int64_t slots, int64_t heads, int64
   const uint64_t storage_bytes = (count - 1) * layer_bytes + descriptor_bytes;
   auto ctx = current();
   const auto stream = ctx->stream();
-  const auto address = ctx->allocator.allocate(storage_bytes, stream);
+  uint64_t address = 0;
+  try {
+    address = ctx->allocator.allocate(storage_bytes, stream);
+  } catch (const gaudirt::OutOfMemoryError& e) {
+    TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
+  }
   auto data = allocation_data_ptr(ctx, address, storage_bytes, stream, AllocationKind::device);
   const std::array<int64_t, 5> shape{layers, 2, heads, slots, head_dim};
   auto result = tensor_from_allocation(std::move(data), storage_bytes, shape,

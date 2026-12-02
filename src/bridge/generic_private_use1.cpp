@@ -96,12 +96,16 @@ std::optional<at::Tensor> prepare_strided_input(const at::Tensor& input, bool al
   uint64_t destination = 0;
   {
     std::lock_guard lock(ctx->cold_mutex);
-    if (!ctx->graph_pool) {
-      const uint64_t budget = std::min<uint64_t>(ctx->allocator.capacity_bytes() / 8, uint64_t{1} << 30);
-      TORCH_CHECK(budget >= 256, "GaudiRT FX: HBM budget is too small for graph temporaries");
-      ctx->ensure_graph_pool(budget, stream);
+    try {
+      if (!ctx->graph_pool) {
+        const uint64_t budget = std::min<uint64_t>(ctx->allocator.capacity_bytes() / 8, uint64_t{1} << 30);
+        TORCH_CHECK(budget >= 256, "GaudiRT FX: HBM budget is too small for graph temporaries");
+        ctx->ensure_graph_pool(budget, stream);
+      }
+      destination = ctx->graph_pool->allocate(bytes, stream);
+    } catch (const gaudirt::OutOfMemoryError& e) {
+      TORCH_CHECK_WITH(OutOfMemoryError, false, e.what());
     }
-    destination = ctx->graph_pool->allocate(bytes, stream);
     allocation = allocation_data_ptr(ctx, destination, bytes, stream, AllocationKind::graph);
     if (ctx->graph_pool->contains_live_range(source, 1)) ctx->graph_pool->record_stream(source, stream);
     ctx->allocator.record_stream(source, stream);
@@ -704,6 +708,15 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  pybind11::register_exception_translator([](std::exception_ptr p) {
+    try {
+      if (p) std::rethrow_exception(p);
+    } catch (const c10::OutOfMemoryError& e) {
+      PyErr_SetString(THPException_OutOfMemoryError, e.what_without_backtrace());
+    } catch (const gaudirt::OutOfMemoryError& e) {
+      PyErr_SetString(THPException_OutOfMemoryError, e.what());
+    }
+  });
   gaudirt::generic::register_backend();
   pybind11::module_::import("torch.distributed");
   m.def("device_count", []() { return static_cast<int>(gaudirt::generic::device_count()); });
