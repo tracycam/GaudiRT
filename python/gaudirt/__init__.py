@@ -668,50 +668,11 @@ def _exit_audit():
         os._exit(1)
 
 
+from .aten_composites import register_aten_composites  # noqa: E402
 from .fx_collectives import register_collective_op, register_comm_group_resolver  # noqa: E402
 from .compiler import compile, gaudirt_backend  # noqa: E402
 
-_aten_composite_lib = torch.library.Library("aten", "IMPL")
-
-
-def _gaudirt_linalg_vector_norm(self, ord=2.0, dim=None, keepdim=False, *, dtype=None):
-    out_dtype = dtype if dtype is not None else (self.dtype if self.is_floating_point() else torch.float32)
-    acc_dtype = torch.float32 if out_dtype in (torch.bfloat16, torch.float16) else out_dtype
-    x = self.to(acc_dtype)
-    if dim is None or len(dim) == 0:
-        dims = list(range(x.ndim))
-    else:
-        dims = [d % x.ndim for d in dim]
-    p = float(ord)
-    if p == 2.0:
-        res = torch.sqrt(torch.sum(x * x, dim=dims, keepdim=keepdim))
-    elif p == 1.0:
-        res = torch.sum(torch.abs(x), dim=dims, keepdim=keepdim)
-    elif p == float("inf"):
-        res = torch.abs(x)
-        for d in sorted(dims, reverse=True):
-            res = torch.amax(res, dim=d, keepdim=keepdim)
-    elif p == float("-inf"):
-        res = -torch.abs(x)
-        for d in sorted(dims, reverse=True):
-            res = torch.amax(res, dim=d, keepdim=keepdim)
-        res = -res
-    elif p == 0.0:
-        res = torch.sum((x != 0).to(acc_dtype), dim=dims, keepdim=keepdim)
-    else:
-        res = torch.pow(torch.sum(torch.pow(torch.abs(x), p), dim=dims, keepdim=keepdim), 1.0 / p)
-    return res.to(out_dtype)
-
-
-def _gaudirt_linalg_vector_norm_out(self, ord=2.0, dim=None, keepdim=False, *, dtype=None, out):
-    res = _gaudirt_linalg_vector_norm(self, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype)
-    out.resize_(res.shape)
-    out.copy_(res)
-    return out
-
-
-_aten_composite_lib.impl("linalg_vector_norm", _gaudirt_linalg_vector_norm, "PrivateUse1")
-_aten_composite_lib.impl("linalg_vector_norm.out", _gaudirt_linalg_vector_norm_out, "PrivateUse1")
+_aten_composite_lib = register_aten_composites()
 
 ops = torch.ops.gaudirt
 
