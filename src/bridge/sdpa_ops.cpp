@@ -140,32 +140,43 @@ synTensor emit_gqa_expand(SynapseGraphBuilder& builder, synTensor kv, synDataTyp
   return out;
 }
 
+// Emit a 1-byte FP8 E4M3 zero tensor of the given Synapse shape via constant_hf8.
+synTensor emit_zero_fp8(SynapseGraphBuilder& builder, const std::vector<uint64_t>& dims) {
+  auto z = builder.tensor(syn_type_fp8_143, dims, -1);
+  ns_ConstantKernel::ParamsV3 p{};
+  p.constant.f = 0.0f;
+  builder.node(NodeSpec{"constant_hf8", {}, {z}, p});
+  return z;
+}
+
 // Dynamic per-tensor BF16 -> FP8 (E4M3, max=240.0) quantization fully on-device.
+// Works on any 4D layout {D, dim1, dim2, B} (head-first or seq-first) because
+// per-tensor absmax is invariant to axis permutation, GQA repetition, and zero-padding.
 // Produces:
-//   *out_fp8     : syn_type_fp8_143 tensor of shape {D, L, H, B}
+//   *out_fp8     : syn_type_fp8_143 tensor of shape {D, dim1, dim2, B}
 //   *out_d_scale : syn_type_float scalar tensor of shape {1} where real ~= fp8 * d_scale
 void emit_bf16_dynamic_fp8_quant(SynapseGraphBuilder& builder, synTensor x_bf16,
-                                   uint64_t D, uint64_t L, uint64_t H, uint64_t B,
+                                   uint64_t D, uint64_t dim1, uint64_t dim2, uint64_t B,
                                    synTensor target_fp8, synTensor target_d_scale,
                                    synTensor* out_fp8, synTensor* out_d_scale) {
-  const std::vector<uint64_t> dims4{D, L, H, B};
-  const uint64_t hb = H * B;
+  const std::vector<uint64_t> dims4{D, dim1, dim2, B};
+  const uint64_t d2b = dim2 * B;
 
   // 1. Multi-stage parallel absmax reduction (all TPC cores parallel, never single-core 1D scan):
-  //    {D, L, H*B} -> reduce axis 0 -> {L, H*B} -> reduce axis 0 -> {H*B} -> cast F32 -> {1}.
+  //    {D, dim1, dim2*B} -> reduce axis 0 -> {dim1, dim2*B} -> reduce axis 0 -> {dim2*B} -> cast F32 -> {1}.
   auto x_abs = builder.tensor(syn_type_bf16, dims4, -1);
   builder.node(NodeSpec{"abs_fwd_bf16", {x_bf16}, {x_abs}, std::monostate{}});
-  auto x_abs_3d = builder.tensor(syn_type_bf16, {D, L, hb}, -1);
+  auto x_abs_3d = builder.tensor(syn_type_bf16, {D, dim1, d2b}, -1);
   builder.node(NodeSpec{"reshape", {x_abs}, {x_abs_3d}, std::monostate{}});
-  auto max_d = builder.tensor(syn_type_bf16, {1, L, hb}, -1);
+  auto max_d = builder.tensor(syn_type_bf16, {1, dim1, d2b}, -1);
   builder.node(NodeSpec{"reduce_max_bf16", {x_abs_3d}, {max_d}, ns_Reduction::Params{0}});
-  auto max_l_in = builder.tensor(syn_type_bf16, {L, hb}, -1);
+  auto max_l_in = builder.tensor(syn_type_bf16, {dim1, d2b}, -1);
   builder.node(NodeSpec{"reshape", {max_d}, {max_l_in}, std::monostate{}});
-  auto max_l = builder.tensor(syn_type_bf16, {1, hb}, -1);
+  auto max_l = builder.tensor(syn_type_bf16, {1, d2b}, -1);
   builder.node(NodeSpec{"reduce_max_bf16", {max_l_in}, {max_l}, ns_Reduction::Params{0}});
-  auto max_hb_bf16 = builder.tensor(syn_type_bf16, {hb}, -1);
+  auto max_hb_bf16 = builder.tensor(syn_type_bf16, {d2b}, -1);
   builder.node(NodeSpec{"reshape", {max_l}, {max_hb_bf16}, std::monostate{}});
-  auto max_hb_f32 = emit_cast(builder, max_hb_bf16, {hb}, at::kBFloat16, at::kFloat);
+  auto max_hb_f32 = emit_cast(builder, max_hb_bf16, {d2b}, at::kBFloat16, at::kFloat);
   auto amax_f32 = builder.tensor(syn_type_float, {1}, -1);
   builder.node(NodeSpec{"reduce_max_f32", {max_hb_f32}, {amax_f32}, ns_Reduction::Params{0}});
 
@@ -203,7 +214,7 @@ ColdRecipe& sdpa_prep_kv_recipe(Context& ctx, at::ScalarType dtype,
                                 uint64_t B, uint64_t H_q, uint64_t H_kv,
                                 uint64_t L_kv, uint64_t L_kv_pad, uint64_t D_qk, uint64_t D_v,
                                 bool is_seq_first, bool quant_fp8) {
-  std::string sig = "sdpa_prep_kv_v2:" + std::to_string(static_cast<int>(dtype)) + ":" +
+  std::string sig = "sdpa_prep_kv_v3:" + std::to_string(static_cast<int>(dtype)) + ":" +
                     std::to_string(B) + ":" + std::to_string(H_q) + ":" + std::to_string(H_kv) + ":" +
                     std::to_string(L_kv) + ":" + std::to_string(L_kv_pad) + ":" +
                     std::to_string(D_qk) + ":" + std::to_string(D_v) + ":" +
@@ -226,43 +237,50 @@ ColdRecipe& sdpa_prep_kv_recipe(Context& ctx, at::ScalarType dtype,
     auto k_out = builder.tensor(out_t, {D_qk, L_kv_pad, H_q, B}, 2);
     auto v_out = builder.tensor(out_t, {D_v, L_kv_pad, H_q, B}, 3);
 
-    synTensor k_hf = k_in;
-    synTensor v_hf = v_in;
-    if (is_seq_first) {
-      const bool direct_out = (!quant_fp8 && H_q == H_kv && pad_kv == 0);
-      k_hf = emit_seq_first_transpose_4d(builder, k_in, syn_t, {D_qk, L_kv, H_kv, B},
-                                         direct_out ? k_out : nullptr);
-      v_hf = emit_seq_first_transpose_4d(builder, v_in, syn_t, {D_v, L_kv, H_kv, B},
-                                         direct_out ? v_out : nullptr);
-    }
-    if (H_q != H_kv) {
-      const bool direct_out = (!quant_fp8 && pad_kv == 0);
-      k_hf = emit_gqa_expand(builder, k_hf, syn_t, D_qk, L_kv, H_kv, H_q, B,
-                             direct_out ? k_out : nullptr);
-      v_hf = emit_gqa_expand(builder, v_hf, syn_t, D_v, L_kv, H_kv, H_q, B,
-                             direct_out ? v_out : nullptr);
-    }
-    if (pad_kv > 0) {
-      auto zk = emit_constant(builder, dtype, {D_qk, pad_kv, H_q, B}, 0.0f, 0, false);
-      auto kp = quant_fp8 ? builder.tensor(syn_t, {D_qk, L_kv_pad, H_q, B}, -1) : k_out;
-      builder.node(NodeSpec{"concat", {k_hf, zk}, {kp}, synAxisParams{1}});
-      k_hf = kp;
-
-      auto zv = emit_constant(builder, dtype, {D_v, pad_kv, H_q, B}, 0.0f, 0, false);
-      auto vp = quant_fp8 ? builder.tensor(syn_t, {D_v, L_kv_pad, H_q, B}, -1) : v_out;
-      builder.node(NodeSpec{"concat", {v_hf, zv}, {vp}, synAxisParams{1}});
-      v_hf = vp;
-    }
+    // When quant_fp8 is active, quantize compact BF16 -> 1-byte FP8 FIRST so that
+    // seq-first transpose, GQA expand, and 128-alignment zero-pad all move half the bytes.
+    synTensor k_cur = k_in;
+    synTensor v_cur = v_in;
+    const synDataType move_t = quant_fp8 ? syn_type_fp8_143 : syn_t;
     if (quant_fp8) {
       auto d_scale_k = builder.tensor(syn_type_float, {1}, 4);
       auto d_scale_v = builder.tensor(syn_type_float, {1}, 5);
+      const bool quant_direct = (!is_seq_first && H_q == H_kv && pad_kv == 0);
+      const uint64_t dim1 = is_seq_first ? H_kv : L_kv;
+      const uint64_t dim2 = is_seq_first ? L_kv : H_kv;
       synTensor k8 = nullptr, dsk = nullptr, v8 = nullptr, dsv = nullptr;
-      emit_bf16_dynamic_fp8_quant(builder, k_hf, D_qk, L_kv_pad, H_q, B, k_out, d_scale_k, &k8, &dsk);
-      emit_bf16_dynamic_fp8_quant(builder, v_hf, D_v, L_kv_pad, H_q, B, v_out, d_scale_v, &v8, &dsv);
-    } else if (!is_seq_first && H_q == H_kv && pad_kv == 0) {
-      // Unreachable in practice because caller skips prep when !is_seq_first && H_q == H_kv && !quant_fp8 && pad_kv == 0.
-      builder.node(NodeSpec{"identity", {k_hf}, {k_out}, std::monostate{}});
-      builder.node(NodeSpec{"identity", {v_hf}, {v_out}, std::monostate{}});
+      emit_bf16_dynamic_fp8_quant(builder, k_in, D_qk, dim1, dim2, B,
+                                  quant_direct ? k_out : nullptr, d_scale_k, &k8, &dsk);
+      emit_bf16_dynamic_fp8_quant(builder, v_in, D_v, dim1, dim2, B,
+                                  quant_direct ? v_out : nullptr, d_scale_v, &v8, &dsv);
+      k_cur = k8;
+      v_cur = v8;
+    }
+    if (is_seq_first) {
+      const bool direct_out = (H_q == H_kv && pad_kv == 0);
+      k_cur = emit_seq_first_transpose_4d(builder, k_cur, move_t, {D_qk, L_kv, H_kv, B},
+                                          direct_out ? k_out : nullptr);
+      v_cur = emit_seq_first_transpose_4d(builder, v_cur, move_t, {D_v, L_kv, H_kv, B},
+                                          direct_out ? v_out : nullptr);
+    }
+    if (H_q != H_kv) {
+      const bool direct_out = (pad_kv == 0);
+      k_cur = emit_gqa_expand(builder, k_cur, move_t, D_qk, L_kv, H_kv, H_q, B,
+                              direct_out ? k_out : nullptr);
+      v_cur = emit_gqa_expand(builder, v_cur, move_t, D_v, L_kv, H_kv, H_q, B,
+                              direct_out ? v_out : nullptr);
+    }
+    if (pad_kv > 0) {
+      synTensor zk = quant_fp8 ? emit_zero_fp8(builder, {D_qk, pad_kv, H_q, B})
+                               : emit_constant(builder, dtype, {D_qk, pad_kv, H_q, B}, 0.0f, 0, false);
+      builder.node(NodeSpec{"concat", {k_cur, zk}, {k_out}, synAxisParams{1}});
+
+      synTensor zv = quant_fp8 ? emit_zero_fp8(builder, {D_v, pad_kv, H_q, B})
+                               : emit_constant(builder, dtype, {D_v, pad_kv, H_q, B}, 0.0f, 0, false);
+      builder.node(NodeSpec{"concat", {v_cur, zv}, {v_out}, synAxisParams{1}});
+    } else if (!quant_fp8 && !is_seq_first && H_q == H_kv) {
+      builder.node(NodeSpec{"identity", {k_cur}, {k_out}, std::monostate{}});
+      builder.node(NodeSpec{"identity", {v_cur}, {v_out}, std::monostate{}});
     }
   });
 }
@@ -483,7 +501,7 @@ ColdRecipe& sdpa_hf8_recipe(Context& ctx,
                             bool has_sinks = false) {
   uint32_t scale_bits = 0;
   std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
-  std::string sig = "sdpa_hf8_v4:" +
+  std::string sig = "sdpa_hf8_v5:" +
                     std::to_string(B) + ":" + std::to_string(H_q) + ":" + std::to_string(H_kv) + ":" +
                     std::to_string(L_q) + ":" + std::to_string(L_kv) + ":" +
                     std::to_string(L_q_pad) + ":" + std::to_string(L_kv_pad) + ":" +
@@ -504,19 +522,24 @@ ColdRecipe& sdpa_hf8_recipe(Context& ctx,
         is_seq_first ? std::vector<uint64_t>{D_v, H_q, L_q, B}
                      : std::vector<uint64_t>{D_v, L_q, H_q, B};
 
+    // Quantize compact BF16 -> 1-byte FP8 FIRST so seq-first transpose, GQA expand,
+    // and 128-alignment zero-pad all move half the HBM bytes (exact amax invariance).
     int slot = 0;
     auto q_in = builder.tensor(syn_type_bf16, q_in_dims, slot++);
-    synTensor q_hf = is_seq_first
-                         ? emit_seq_first_transpose_4d(builder, q_in, syn_type_bf16, {D_qk, L_q, H_q, B})
-                         : q_in;
-    if (pad_q > 0) {
-      auto zq = emit_constant(builder, at::kBFloat16, {D_qk, pad_q, H_q, B}, 0.0f, 0, false);
-      auto q_padded = builder.tensor(syn_type_bf16, {D_qk, L_q_pad, H_q, B}, -1);
-      builder.node(NodeSpec{"concat", {q_hf, zq}, {q_padded}, synAxisParams{1}});
-      q_hf = q_padded;
-    }
     synTensor q_fp8 = nullptr, d_scale_q = nullptr;
-    emit_bf16_dynamic_fp8_quant(builder, q_hf, D_qk, L_q_pad, H_q, B, nullptr, nullptr, &q_fp8, &d_scale_q);
+    emit_bf16_dynamic_fp8_quant(builder, q_in, D_qk,
+                                is_seq_first ? H_q : L_q,
+                                is_seq_first ? L_q : H_q, B,
+                                nullptr, nullptr, &q_fp8, &d_scale_q);
+    if (is_seq_first) {
+      q_fp8 = emit_seq_first_transpose_4d(builder, q_fp8, syn_type_fp8_143, {D_qk, L_q, H_q, B});
+    }
+    if (pad_q > 0) {
+      auto zq = emit_zero_fp8(builder, {D_qk, pad_q, H_q, B});
+      auto q_padded = builder.tensor(syn_type_fp8_143, {D_qk, L_q_pad, H_q, B}, -1);
+      builder.node(NodeSpec{"concat", {q_fp8, zq}, {q_padded}, synAxisParams{1}});
+      q_fp8 = q_padded;
+    }
 
     synTensor k_fp8 = nullptr, v_fp8 = nullptr, d_scale_k = nullptr, d_scale_v = nullptr;
     synTensor sink_in = nullptr;
@@ -539,26 +562,28 @@ ColdRecipe& sdpa_hf8_recipe(Context& ctx,
       auto v_in = builder.tensor(syn_type_bf16, v_in_dims, slot++);
       if (has_sinks) sink_in = builder.tensor(syn_type_float, {H_q}, slot++);
       out = builder.tensor(syn_type_bf16, out_dims, slot++);
-      synTensor k_hf = is_seq_first
-                           ? emit_seq_first_transpose_4d(builder, k_in, syn_type_bf16, {D_qk, L_kv, H_kv, B})
-                           : k_in;
-      synTensor v_hf = is_seq_first
-                           ? emit_seq_first_transpose_4d(builder, v_in, syn_type_bf16, {D_v, L_kv, H_kv, B})
-                           : v_in;
-      k_hf = emit_gqa_expand(builder, k_hf, syn_type_bf16, D_qk, L_kv, H_kv, H_q, B);
-      v_hf = emit_gqa_expand(builder, v_hf, syn_type_bf16, D_v, L_kv, H_kv, H_q, B);
-      if (pad_kv > 0) {
-        auto zk = emit_constant(builder, at::kBFloat16, {D_qk, pad_kv, H_q, B}, 0.0f, 0, false);
-        auto kp = builder.tensor(syn_type_bf16, {D_qk, L_kv_pad, H_q, B}, -1);
-        builder.node(NodeSpec{"concat", {k_hf, zk}, {kp}, synAxisParams{1}});
-        k_hf = kp;
-        auto zv = emit_constant(builder, at::kBFloat16, {D_v, pad_kv, H_q, B}, 0.0f, 0, false);
-        auto vp = builder.tensor(syn_type_bf16, {D_v, L_kv_pad, H_q, B}, -1);
-        builder.node(NodeSpec{"concat", {v_hf, zv}, {vp}, synAxisParams{1}});
-        v_hf = vp;
+      const uint64_t kv_dim1 = is_seq_first ? H_kv : L_kv;
+      const uint64_t kv_dim2 = is_seq_first ? L_kv : H_kv;
+      emit_bf16_dynamic_fp8_quant(builder, k_in, D_qk, kv_dim1, kv_dim2, B,
+                                  nullptr, nullptr, &k_fp8, &d_scale_k);
+      emit_bf16_dynamic_fp8_quant(builder, v_in, D_v, kv_dim1, kv_dim2, B,
+                                  nullptr, nullptr, &v_fp8, &d_scale_v);
+      if (is_seq_first) {
+        k_fp8 = emit_seq_first_transpose_4d(builder, k_fp8, syn_type_fp8_143, {D_qk, L_kv, H_kv, B});
+        v_fp8 = emit_seq_first_transpose_4d(builder, v_fp8, syn_type_fp8_143, {D_v, L_kv, H_kv, B});
       }
-      emit_bf16_dynamic_fp8_quant(builder, k_hf, D_qk, L_kv_pad, H_q, B, nullptr, nullptr, &k_fp8, &d_scale_k);
-      emit_bf16_dynamic_fp8_quant(builder, v_hf, D_v, L_kv_pad, H_q, B, nullptr, nullptr, &v_fp8, &d_scale_v);
+      k_fp8 = emit_gqa_expand(builder, k_fp8, syn_type_fp8_143, D_qk, L_kv, H_kv, H_q, B);
+      v_fp8 = emit_gqa_expand(builder, v_fp8, syn_type_fp8_143, D_v, L_kv, H_kv, H_q, B);
+      if (pad_kv > 0) {
+        auto zk = emit_zero_fp8(builder, {D_qk, pad_kv, H_q, B});
+        auto kp = builder.tensor(syn_type_fp8_143, {D_qk, L_kv_pad, H_q, B}, -1);
+        builder.node(NodeSpec{"concat", {k_fp8, zk}, {kp}, synAxisParams{1}});
+        k_fp8 = kp;
+        auto zv = emit_zero_fp8(builder, {D_v, pad_kv, H_q, B});
+        auto vp = builder.tensor(syn_type_fp8_143, {D_v, L_kv_pad, H_q, B}, -1);
+        builder.node(NodeSpec{"concat", {v_fp8, zv}, {vp}, synAxisParams{1}});
+        v_fp8 = vp;
+      }
     }
 
     // For has_sinks, power-of-2 q_scale_s=128.0 ensures Synapse sdpa_recomp_fwd_hf8
@@ -1270,7 +1295,7 @@ at::Tensor sdpa_validated_impl(const at::Tensor& query, const at::Tensor& key, c
 
   const bool auto_pad_128 =
       use_fp8 && !has_mask && !is_causal &&
-      (L_kv >= 8192) && (((L_kv % 128) != 0) || ((L_q % 128) != 0));
+      (L_kv >= 1024) && (((L_kv % 128) != 0) || ((L_q % 128) != 0));
   const int64_t L_kv_pad = auto_pad_128 ? (((L_kv + 127) / 128) * 128) : L_kv;
   const int64_t L_q_pad_full = auto_pad_128 ? (((L_q + 127) / 128) * 128) : L_q;
 
