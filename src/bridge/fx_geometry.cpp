@@ -376,16 +376,6 @@ FxGeometry infer_fx_geometry(const std::vector<at::Tensor>& inputs, const std::v
       specs.push_back({at::kInt, {prod.sizes[0], static_cast<int64_t>(mr.top_k)}, prod.dynamic()});
       continue;
     }
-    if (op.op == FxOp::mhc_pre_res || op.op == FxOp::mhc_mix_comb) {
-      const auto& prod = specs[op.inputs[0]];
-      specs.push_back({at::kFloat, {prod.sizes[0], 16}, prod.dynamic()});
-      continue;
-    }
-    if (op.op == FxOp::mhc_pre_post || op.op == FxOp::mhc_mix_post) {
-      const auto& prod = specs[op.inputs[0]];
-      specs.push_back({at::kFloat, {prod.sizes[0], 4}, prod.dynamic()});
-      continue;
-    }
     if (op.op == FxOp::rotary) {
       const auto& params = std::get<FxRotary>(op.parameters);
       const auto& key = specs[op.inputs[1]];
@@ -459,7 +449,7 @@ FxGeometry infer_fx_geometry(const std::vector<at::Tensor>& inputs, const std::v
       specs.push_back({a.dtype, std::move(sizes), a.dynamic()});
       continue;
     }
-    if (op.op == FxOp::silu_and_mul || op.op == FxOp::gelu_and_mul || op.op == FxOp::swiglu_oai) {
+    if (op.op == FxOp::silu_and_mul || op.op == FxOp::gelu_and_mul) {
       if (op.op == FxOp::gelu_and_mul) {
         const auto& gm = std::get<FxGeluMul>(op.parameters);
         TORCH_CHECK(gm.approximate == 0 || gm.approximate == 1,
@@ -848,90 +838,10 @@ FxGeometry infer_fx_geometry(const std::vector<at::Tensor>& inputs, const std::v
       specs.push_back(a);
       continue;
     }
-    if (op.op == FxOp::mhc_pre) {
-      const auto& fn = specs[op.inputs[1]];
-      const auto& scale = specs[op.inputs[2]];
-      const auto& base = specs[op.inputs[3]];
-      const auto& p = std::get<FxMhcPre>(op.parameters);
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.sizes.size() == 2 &&
-                  a.sizes[1] > 0 && (a.sizes[1] % 512) == 0 &&
-                  !fn.dynamic() && fn.dtype == at::kFloat && fn.sizes.size() == 2 &&
-                  fn.sizes[0] == 24 && fn.sizes[1] == a.sizes[1] &&
-                  !scale.dynamic() && scale.dtype == at::kFloat && scale.sizes.size() == 1 && scale.sizes[0] == 3 &&
-                  !base.dynamic() && base.dtype == at::kFloat && base.sizes.size() == 1 && base.sizes[0] == 24 &&
-                  std::isfinite(p.rms_eps) && p.rms_eps > 0.0f &&
-                  std::isfinite(p.hc_pre_eps) && p.hc_pre_eps >= 0.0f &&
-                  std::isfinite(p.hc_sinkhorn_eps) && p.hc_sinkhorn_eps > 0.0f &&
-                  std::isfinite(p.post_mult) && p.sinkhorn_iters >= 1 && p.sinkhorn_iters <= 128,
-                  "GaudiRT FX: invalid mhc_pre geometry or parameters");
-      specs.push_back({at::kBFloat16, {a.sizes[0], a.sizes[1] / 4}, a.dynamic()});
-      continue;
-    }
-    if (op.op == FxOp::mhc_post) {
-      const auto& res = specs[op.inputs[1]];
-      const auto& h_post = specs[op.inputs[2]];
-      const auto& h_res = specs[op.inputs[3]];
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.sizes.size() == 2 &&
-                  a.sizes[1] > 0 && (a.sizes[1] % 128) == 0 &&
-                  res.dtype == at::kBFloat16 && res.dynamic() == a.dynamic() && res.sizes.size() == 2 &&
-                  (a.dynamic() || res.sizes[0] == a.sizes[0]) && res.sizes[1] == 4 * a.sizes[1] &&
-                  h_post.dtype == at::kFloat && h_post.dynamic() == a.dynamic() && h_post.sizes.size() == 2 &&
-                  (a.dynamic() || h_post.sizes[0] == a.sizes[0]) && h_post.sizes[1] == 4 &&
-                  h_res.dtype == at::kFloat && h_res.dynamic() == a.dynamic() && h_res.sizes.size() == 2 &&
-                  (a.dynamic() || h_res.sizes[0] == a.sizes[0]) && h_res.sizes[1] == 16,
-                  "GaudiRT FX: invalid mhc_post geometry");
-      specs.push_back(res);
-      continue;
-    }
     if (op.op == FxOp::act_qdq_fp8_g32) {
       TORCH_CHECK(a.dtype == at::kBFloat16 && a.sizes.size() >= 2 && a.sizes.size() <= 4 &&
                   a.sizes.back() >= 128 && (a.sizes.back() % 128) == 0,
                   "GaudiRT FX: invalid act_qdq_fp8_g32 geometry");
-      specs.push_back(a);
-      continue;
-    }
-    if (op.op == FxOp::mhc_mix_stats) {
-      const auto& fn = specs[op.inputs[1]];
-      const auto& scale = specs[op.inputs[2]];
-      const auto& base = specs[op.inputs[3]];
-      const auto& p = std::get<FxMhcPre>(op.parameters);
-      const bool fn_f32 = (fn.dtype == at::kFloat && fn.sizes.size() == 2 && fn.sizes[0] == 24);
-      const bool fn_bf16_pair = (fn.dtype == at::kBFloat16 && fn.sizes.size() == 2 && fn.sizes[0] == 48);
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.dynamic() && a.sizes.size() == 2 &&
-                  a.sizes[1] > 0 && (a.sizes[1] % 512) == 0 &&
-                  !fn.dynamic() && (fn_f32 || fn_bf16_pair) && fn.sizes[1] == a.sizes[1] &&
-                  !scale.dynamic() && scale.dtype == at::kFloat && scale.sizes.size() == 1 && scale.sizes[0] == 3 &&
-                  !base.dynamic() && base.dtype == at::kFloat && base.sizes.size() == 1 && base.sizes[0] == 24 &&
-                  std::isfinite(p.rms_eps) && p.rms_eps > 0.0f &&
-                  std::isfinite(p.hc_pre_eps) && p.hc_pre_eps >= 0.0f &&
-                  std::isfinite(p.hc_sinkhorn_eps) && p.hc_sinkhorn_eps > 0.0f &&
-                  std::isfinite(p.post_mult) && p.sinkhorn_iters >= 1 && p.sinkhorn_iters <= 128,
-                  "GaudiRT FX: invalid mhc_mix_stats geometry or parameters");
-      specs.push_back({at::kFloat, {-1, 4}, true});
-      continue;
-    }
-    if (op.op == FxOp::mhc_combine) {
-      const auto& pre = specs[op.inputs[1]];
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.dynamic() && a.sizes.size() == 2 &&
-                  a.sizes[1] > 0 && (a.sizes[1] % 512) == 0 &&
-                  pre.dtype == at::kFloat && pre.dynamic() && pre.sizes.size() == 2 && pre.sizes[1] == 4,
-                  "GaudiRT FX: invalid mhc_combine geometry");
-      specs.push_back({at::kBFloat16, {-1, a.sizes[1] / 4}, true});
-      continue;
-    }
-    if (op.op == FxOp::engram_gate) {
-      const auto& kv = specs[op.inputs[1]];
-      const auto& gp = specs[op.inputs[2]];
-      const auto& p = std::get<FxEngramGate>(op.parameters);
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.dynamic() && a.sizes.size() == 3 &&
-                  a.sizes[1] == 4 && a.sizes[2] > 0 && (a.sizes[2] % 128) == 0 &&
-                  kv.dtype == at::kBFloat16 && kv.dynamic() && kv.sizes.size() == 2 &&
-                  kv.sizes[1] == 5 * a.sizes[2] &&
-                  !gp.dynamic() && gp.dtype == at::kFloat && gp.sizes.size() == 2 &&
-                  gp.sizes[0] == 4 && gp.sizes[1] == a.sizes[2] &&
-                  std::isfinite(p.epsilon) && p.epsilon > 0.0f &&
-                  std::isfinite(p.clamp_value) && p.clamp_value > 0.0f,
-                  "GaudiRT FX: invalid engram_gate geometry or parameters");
       specs.push_back(a);
       continue;
     }
@@ -960,103 +870,6 @@ FxGeometry infer_fx_geometry(const std::vector<at::Tensor>& inputs, const std::v
                   w.sizes[0] == a.sizes[1] && w.sizes[2] == a.sizes[2],
                   "GaudiRT FX: invalid grouped_linear geometry");
       specs.push_back({at::kBFloat16, {-1, a.sizes[1], w.sizes[1]}, true});
-      continue;
-    }
-    if (op.op == FxOp::dsv4_key_source_select) {
-      const auto& p = std::get<FxDsv4KeySourceSelect>(op.parameters);
-      const auto& ql = specs[op.inputs[1]];
-      const auto& ss = specs[op.inputs[2]];
-      const auto& pos = specs[op.inputs[3]];
-      const auto& fpos = specs[op.inputs[4]];
-      const auto& wq = specs[op.inputs[6]];
-      const auto& wproj = specs[op.inputs[7]];
-      const auto& rpairs = specs[op.inputs[8]];
-      const auto& idx_c = specs[op.inputs[9]];
-      const int64_t hidden = a.sizes.size() == 2 ? a.sizes[1] : 0;
-      const int64_t q_lora_rank = ql.sizes.size() == 2 ? ql.sizes[1] : 0;
-      const int64_t index_heads = wproj.sizes.size() == 2 ? wproj.sizes[0] : 0;
-      const int64_t index_dim = idx_c.sizes.size() == 2 ? idx_c.sizes[1] : 0;
-      const int64_t cache_rows = static_cast<int64_t>(p.sequences) * static_cast<int64_t>(p.slot_capacity);
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.dynamic() && a.sizes.size() == 2 && hidden > 0 &&
-                  ql.dtype == at::kBFloat16 && ql.dynamic() && ql.sizes.size() == 2 && q_lora_rank > 0 &&
-                  ss.dynamic() && ss.sizes.size() == 1 && (ss.dtype == at::kInt || ss.dtype == at::kLong) &&
-                  pos.dynamic() && pos.sizes.size() == 1 && (pos.dtype == at::kInt || pos.dtype == at::kLong) &&
-                  fpos.dynamic() && fpos.sizes.size() == 1 && (fpos.dtype == at::kInt || fpos.dtype == at::kLong) &&
-                  op.inputs[5] < static_cast<int64_t>(roles.size()) && roles[op.inputs[5]] == kHostScalarMetaRole &&
-                  !wq.dynamic() && wq.dtype == at::kBFloat16 && wq.sizes.size() == 2 &&
-                  !wproj.dynamic() && wproj.dtype == at::kBFloat16 && wproj.sizes.size() == 2 &&
-                  wproj.sizes[1] == hidden && index_heads > 0 &&
-                  !rpairs.dynamic() && rpairs.dtype == at::kFloat && rpairs.sizes.size() == 2 &&
-                  rpairs.sizes[1] == 128 &&
-                  !idx_c.dynamic() && idx_c.dtype == at::kBFloat16 && idx_c.sizes.size() == 2 &&
-                  idx_c.sizes[0] == cache_rows && index_dim >= 128 && (index_dim % 128) == 0 &&
-                  wq.sizes[0] == index_heads * index_dim && wq.sizes[1] == q_lora_rank,
-                  "GaudiRT FX: invalid dsv4_key_source_select geometry");
-      if (p.has_compressor) {
-        const auto& wkv = specs[op.inputs[10]];
-        const auto& cnorm = specs[op.inputs[11]];
-        const auto& wk = specs[op.inputs[12]];
-        const auto& knorm = specs[op.inputs[13]];
-        const auto& rtbl = specs[op.inputs[14]];
-        const auto& comp_c = specs[op.inputs[15]];
-        const int64_t key_width = comp_c.sizes.size() == 2 ? comp_c.sizes[1] : 0;
-        const std::vector<int64_t> exp_wkv{key_width, hidden};
-        const std::vector<int64_t> exp_cnorm{key_width};
-        const std::vector<int64_t> exp_wk{index_dim, key_width};
-        const std::vector<int64_t> exp_knorm{index_dim};
-        TORCH_CHECK(!comp_c.dynamic() && comp_c.dtype == at::kBFloat16 && comp_c.sizes.size() == 2 &&
-                    comp_c.sizes[0] == cache_rows && key_width >= 128 && (key_width % 128) == 0 &&
-                    !wkv.dynamic() && wkv.dtype == at::kBFloat16 && wkv.sizes == exp_wkv &&
-                    !cnorm.dynamic() && cnorm.dtype == at::kBFloat16 && cnorm.sizes == exp_cnorm &&
-                    !wk.dynamic() && wk.dtype == at::kBFloat16 && wk.sizes == exp_wk &&
-                    !knorm.dynamic() && knorm.dtype == at::kBFloat16 && knorm.sizes == exp_knorm &&
-                    !rtbl.dynamic() && rtbl.dtype == at::kFloat && rtbl.sizes == rpairs.sizes,
-                    "GaudiRT FX: invalid dsv4_key_source_select compressor geometry");
-        if (p.pooled) {
-          const auto& wgate = specs[op.inputs[16]];
-          const auto& ckv = specs[op.inputs[17]];
-          const auto& csc = specs[op.inputs[18]];
-          const std::vector<int64_t> exp_st{p.sequences, p.ratio, key_width};
-          TORCH_CHECK(!wgate.dynamic() && wgate.dtype == at::kBFloat16 && wgate.sizes == exp_wkv &&
-                      !ckv.dynamic() && ckv.dtype == at::kFloat && ckv.sizes == exp_st &&
-                      !csc.dynamic() && csc.dtype == at::kFloat && csc.sizes == exp_st,
-                      "GaudiRT FX: invalid dsv4_key_source_select pooled state geometry");
-        }
-      }
-      specs.push_back({at::kInt, {-1, static_cast<int64_t>(p.top_k)}, true});
-      continue;
-    }
-    if (op.op == FxOp::dsv4_sparse_attn) {
-      const auto& p = std::get<FxDsv4SparseAttn>(op.parameters);
-      const auto& kv = specs[op.inputs[1]];
-      const auto& ss = specs[op.inputs[2]];
-      const auto& pos = specs[op.inputs[3]];
-      const auto& fpos = specs[op.inputs[4]];
-      const auto& sink = specs[op.inputs[5]];
-      const auto& pool = specs[op.inputs[6]];
-      const int64_t num_heads = a.sizes.size() == 3 ? a.sizes[1] : 0;
-      const int64_t head_dim = a.sizes.size() == 3 ? a.sizes[2] : 0;
-      const int64_t step_base = static_cast<int64_t>(p.sequences) * static_cast<int64_t>(p.window_size);
-      TORCH_CHECK(a.dtype == at::kBFloat16 && a.dynamic() && a.sizes.size() == 3 &&
-                  num_heads > 0 && head_dim >= 128 && (head_dim % 128) == 0 &&
-                  kv.dtype == at::kBFloat16 && kv.dynamic() && kv.sizes.size() == 2 && kv.sizes[1] == head_dim &&
-                  ss.dynamic() && ss.sizes.size() == 1 && (ss.dtype == at::kInt || ss.dtype == at::kLong) &&
-                  pos.dynamic() && pos.sizes.size() == 1 && (pos.dtype == at::kInt || pos.dtype == at::kLong) &&
-                  fpos.dynamic() && fpos.sizes.size() == 1 && (fpos.dtype == at::kInt || fpos.dtype == at::kLong) &&
-                  !sink.dynamic() && sink.dtype == at::kFloat && sink.sizes == std::vector<int64_t>{num_heads} &&
-                  !pool.dynamic() && pool.dtype == at::kBFloat16 && pool.sizes.size() == 2 &&
-                  pool.sizes[1] == head_dim && pool.sizes[0] > step_base,
-                  "GaudiRT FX: invalid dsv4_sparse_attn geometry");
-      if (p.has_comp) {
-        const auto& comp_c = specs[op.inputs[7]];
-        const auto& sel = specs[op.inputs[8]];
-        TORCH_CHECK(!comp_c.dynamic() && comp_c.dtype == at::kBFloat16 && comp_c.sizes.size() == 2 &&
-                    comp_c.sizes[1] == head_dim &&
-                    sel.dynamic() && sel.sizes.size() == 2 && sel.sizes[1] > 0 &&
-                    (sel.dtype == at::kInt || sel.dtype == at::kLong),
-                    "GaudiRT FX: invalid dsv4_sparse_attn compressed cache or selection geometry");
-      }
-      specs.push_back(a);
       continue;
     }
     const auto& b = specs[op.inputs[1]];

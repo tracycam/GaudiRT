@@ -29,28 +29,6 @@ using namespace runtime;
 
 namespace {
 
-ColdRecipe& swiglu_oai_recipe(Context& ctx, uint64_t rows, uint64_t width,
-                              float alpha, float limit, float up_bias) {
-  uint32_t a_bits = 0, l_bits = 0, b_bits = 0;
-  std::memcpy(&a_bits, &alpha, sizeof(a_bits));
-  std::memcpy(&l_bits, &limit, sizeof(l_bits));
-  std::memcpy(&b_bits, &up_bias, sizeof(b_bits));
-  const std::string sig = "swiglu_oai_v1:" + std::to_string(rows) + ":" + std::to_string(width) +
-                          ":" + std::to_string(a_bits) + ":" + std::to_string(l_bits) + ":" +
-                          std::to_string(b_bits);
-  return get_or_compile_cold_recipe_sig(ctx, "cold_swiglu_oai_", sig, 2,
-                                        [&](SynapseGraphBuilder& builder) {
-    auto in = builder.tensor(syn_type_bf16, {2ULL * width, rows}, 0);
-    auto out = builder.tensor(syn_type_bf16, {width, rows}, 1);
-    struct SwigluOaiParams {
-      float alpha;
-      float limit;
-      float up_bias;
-    } p{alpha, limit, up_bias};
-    builder.node(NodeSpec{"gk_swiglu_oai_bf16_v1", {in}, {out}, pack_node_params(p)});
-  });
-}
-
 ColdRecipe& rms_norm_gated_recipe(Context& ctx, uint64_t d, uint64_t rows, bool gamma_f32,
                                   float epsilon, int32_t gate_mode, int32_t norm_before_gate) {
   uint32_t eps_bits = 0;
@@ -191,38 +169,6 @@ ColdRecipe& fused_moe_recipe(Context& ctx, uint64_t t_bucket, uint64_t hidden, u
 }
 
 }  // namespace
-
-at::Tensor swiglu_oai(const at::Tensor& gate_up, double alpha, double limit, double up_bias) {
-  TORCH_CHECK(gate_up.device().type() == c10::kPrivateUse1 &&
-                  gate_up.scalar_type() == at::kBFloat16 && gate_up.dim() >= 2,
-              "GaudiRT swiglu_oai: expected >=2D BF16 PrivateUse1 tensor");
-  const int64_t last = gate_up.size(-1);
-  TORCH_CHECK(last > 0 && (last % 2) == 0,
-              "GaudiRT swiglu_oai: last dim must be positive and even, got ", last);
-  TORCH_CHECK(std::isfinite(alpha) && std::isfinite(limit) && std::isfinite(up_bias),
-              "GaudiRT swiglu_oai: alpha, limit, up_bias must be finite");
-  std::vector<int64_t> out_sizes(gate_up.sizes().begin(), gate_up.sizes().end());
-  const int64_t width = last / 2;
-  out_sizes.back() = width;
-  if (gate_up.numel() == 0) {
-    return at::empty(out_sizes, gate_up.options());
-  }
-  auto ctx = current();
-  auto stream = ctx->stream();
-  auto in_c = ensure_contiguous_aligned(gate_up, *ctx);
-  const uint64_t rows = static_cast<uint64_t>(in_c.numel()) / static_cast<uint64_t>(last);
-  auto out_buf = at::empty({static_cast<int64_t>(rows), width}, in_c.options());
-  ColdRecipe* recipe = nullptr;
-  {
-    std::lock_guard lock(ctx->cold_mutex);
-    recipe = &swiglu_oai_recipe(*ctx, rows, static_cast<uint64_t>(width),
-                                static_cast<float>(alpha), static_cast<float>(limit),
-                                static_cast<float>(up_bias));
-  }
-  launch_cold_recipe_addrs(*ctx, stream, *recipe,
-                           {address_of(in_c, *ctx), address_of(out_buf, *ctx)}, "swiglu_oai");
-  return out_buf.view(out_sizes);
-}
 
 at::Tensor rms_norm_gated(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& weight,
                           double epsilon, int64_t gate_mode, int64_t norm_before_gate) {

@@ -23,7 +23,7 @@
 #include "paged_attention.hpp"
 #include "gdn_ops.hpp"
 #include "moe_ops.hpp"
-#include "dsv4_ops.hpp"
+#include "generic_ops.hpp"
 #include "sdpa_ops.hpp"
 #include "paged_kv_pool.hpp"
 #include "paged_slot_allocator.hpp"
@@ -615,7 +615,6 @@ TORCH_LIBRARY(gaudirt, m) {
   m.def("_index_select_validated(Tensor input, int axis, Tensor indices) -> Tensor");
   m.def("_index_put_validated_(Tensor(a!) input, Tensor indices, Tensor values) -> Tensor(a!)");
   m.def("_advance_decode_lengths(Tensor seq_lens, Tensor orig_seq_lens) -> (Tensor, Tensor)");
-  m.def("swiglu_oai(Tensor gate_up, float alpha=1.702, float limit=7.0, float up_bias=1.0) -> Tensor");
   m.def("rms_norm_gated(Tensor x, Tensor gate, Tensor weight, float epsilon, int gate_mode, int norm_before_gate) -> Tensor");
   m.def("mxfp4_linear(Tensor input, Tensor weight, Tensor weight_scale, Tensor? bias=None) -> Tensor");
   m.def("_moe_router_topk_validated(Tensor logits, Tensor? correction_bias, int top_k, int scoring_mode, bool renormalize, float routed_scale) -> (Tensor, Tensor)");
@@ -636,16 +635,9 @@ TORCH_LIBRARY(gaudirt, m) {
   m.def("pooled_kv_topk(Tensor query, Tensor key, Tensor? prior_bias=None, int block_size=128, int k_sel=0, float keep_ratio=0.2, bool is_seq_first=False) -> Tensor");
   m.def("adaln_modulate(Tensor x, Tensor mod_table, Tensor adaln_idx, Tensor? gamma, float epsilon, int shift_chunk, int scale_chunk) -> Tensor");
   m.def("gated_residual_add(Tensor residual, Tensor sub, Tensor mod_table, Tensor adaln_idx, int gate_chunk) -> Tensor");
-  m.def("mhc_pre(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters) -> (Tensor, Tensor, Tensor)");
-  m.def("mhc_post(Tensor x, Tensor residual, Tensor h_post, Tensor h_res) -> Tensor");
   m.def("act_qdq_fp8_g32(Tensor input) -> Tensor");
-  m.def("mhc_mix_stats(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float post_mult, int sinkhorn_iters) -> (Tensor, Tensor, Tensor)");
-  m.def("mhc_combine(Tensor residual, Tensor pre) -> Tensor");
-  m.def("engram_gate(Tensor streams, Tensor kv, Tensor gate_product, float epsilon, float clamp_value) -> Tensor");
   m.def("rope_tail(Tensor input, Tensor rope_table, Tensor positions, int rope_dim, bool inverse=False) -> Tensor");
   m.def("grouped_linear(Tensor input, Tensor weight) -> Tensor");
-  m.def("dsv4_key_source_select(Tensor x_norm, Tensor q_lora, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor bucket_meta, Tensor? wkv_comp, Tensor? wgate_comp, Tensor? comp_norm, Tensor? idx_wk, Tensor? idx_k_norm, Tensor idx_wq, Tensor idx_weights_proj, Tensor? rope_table, Tensor rope_pairs, Tensor(a!)? compressed_cache, Tensor(b!) index_cache, Tensor(c!)? comp_kv_state, Tensor(d!)? comp_score_state, int ratio, int top_k, int sequences, int slot_capacity, float rms_eps) -> Tensor");
-  m.def("dsv4_sparse_attn(Tensor q, Tensor kv, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor sink, Tensor(a!) window_pool, Tensor? compressed_cache, Tensor? selection, int sequences, int window_size, float softmax_scale) -> Tensor");
   m.def("transpose_3d_kn(Tensor input) -> Tensor");
   m.def("mxfp4_col_exp(Tensor scales_kn) -> Tensor");
   m.def("dequant_fp8_g32_to_bf16(Tensor weight_fp8, Tensor scales_e8m0) -> Tensor");
@@ -670,7 +662,6 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
   m.impl("_index_select_validated", TORCH_FN(gaudirt::generic::index_select_validated));
   m.impl("_index_put_validated_", TORCH_FN(gaudirt::generic::index_put_validated));
   m.impl("_advance_decode_lengths", TORCH_FN(gaudirt::generic::advance_decode_lengths));
-  m.impl("swiglu_oai", TORCH_FN(gaudirt::generic::swiglu_oai));
   m.impl("rms_norm_gated", TORCH_FN(gaudirt::generic::rms_norm_gated));
   m.impl("mxfp4_linear", TORCH_FN(gaudirt::generic::mxfp4_linear));
   m.impl("_moe_router_topk_validated", TORCH_FN(gaudirt::generic::moe_router_topk_validated));
@@ -691,16 +682,9 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
   m.impl("pooled_kv_topk", TORCH_FN(gaudirt::generic::pooled_kv_topk_op));
   m.impl("adaln_modulate", TORCH_FN(gaudirt::generic::adaln_modulate_op));
   m.impl("gated_residual_add", TORCH_FN(gaudirt::generic::gated_residual_add_op));
-  m.impl("mhc_pre", TORCH_FN(gaudirt::generic::mhc_pre_op));
-  m.impl("mhc_post", TORCH_FN(gaudirt::generic::mhc_post_op));
   m.impl("act_qdq_fp8_g32", TORCH_FN(gaudirt::generic::act_qdq_fp8_g32_op));
-  m.impl("mhc_mix_stats", TORCH_FN(gaudirt::generic::mhc_mix_stats_op));
-  m.impl("mhc_combine", TORCH_FN(gaudirt::generic::mhc_combine_op));
-  m.impl("engram_gate", TORCH_FN(gaudirt::generic::engram_gate_op));
   m.impl("rope_tail", TORCH_FN(gaudirt::generic::rope_tail_op));
   m.impl("grouped_linear", TORCH_FN(gaudirt::generic::grouped_linear_op));
-  m.impl("dsv4_key_source_select", TORCH_FN(gaudirt::generic::dsv4_key_source_select_op));
-  m.impl("dsv4_sparse_attn", TORCH_FN(gaudirt::generic::dsv4_sparse_attn_op));
   m.impl("transpose_3d_kn", TORCH_FN(gaudirt::generic::transpose_3d_kn_op));
   m.impl("mxfp4_col_exp", TORCH_FN(gaudirt::generic::mxfp4_col_exp_op));
   m.impl("dequant_fp8_g32_to_bf16", TORCH_FN(gaudirt::generic::dequant_fp8_g32_to_bf16_op));
@@ -837,21 +821,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .value("fused_moe", FxOp::fused_moe).value("gdn_attn", FxOp::gdn_attn)
       .value("adaln_modulate", FxOp::adaln_modulate)
       .value("gated_residual_add", FxOp::gated_residual_add)
-      .value("mhc_pre", FxOp::mhc_pre)
-      .value("mhc_pre_res", FxOp::mhc_pre_res)
-      .value("mhc_pre_post", FxOp::mhc_pre_post)
-      .value("mhc_post", FxOp::mhc_post)
       .value("act_qdq_fp8_g32", FxOp::act_qdq_fp8_g32)
-      .value("mhc_mix_stats", FxOp::mhc_mix_stats)
-      .value("mhc_mix_post", FxOp::mhc_mix_post)
-      .value("mhc_mix_comb", FxOp::mhc_mix_comb)
-      .value("mhc_combine", FxOp::mhc_combine)
-      .value("engram_gate", FxOp::engram_gate)
       .value("rope_tail", FxOp::rope_tail)
       .value("grouped_linear", FxOp::grouped_linear)
-      .value("dsv4_key_source_select", FxOp::dsv4_key_source_select)
-      .value("dsv4_sparse_attn", FxOp::dsv4_sparse_attn)
-      .value("swiglu_oai", FxOp::swiglu_oai)
       .value("apply_rope", FxOp::apply_rope);
   pybind11::class_<FxNode>(m, "FxNode")
       .def_readonly("op", &FxNode::op)
@@ -886,53 +858,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_static("gated_residual_add", &FxNode::gated_residual_add, pybind11::arg("residual"),
                   pybind11::arg("sub"), pybind11::arg("mod_table"), pybind11::arg("adaln_idx"),
                   pybind11::arg("gate_chunk"))
-      .def_static("mhc_pre", &FxNode::mhc_pre, pybind11::arg("residual"),
-                  pybind11::arg("fn"), pybind11::arg("scale"), pybind11::arg("base"),
-                  pybind11::arg("rms_eps"), pybind11::arg("hc_pre_eps"),
-                  pybind11::arg("hc_sinkhorn_eps"), pybind11::arg("post_mult"),
-                  pybind11::arg("sinkhorn_iters"))
-      .def_static("mhc_post", &FxNode::mhc_post, pybind11::arg("x"),
-                  pybind11::arg("residual"), pybind11::arg("h_post"), pybind11::arg("h_res"))
-      .def_static("mhc_mix_stats", &FxNode::mhc_mix_stats, pybind11::arg("residual"),
-                  pybind11::arg("fn"), pybind11::arg("scale"), pybind11::arg("base"),
-                  pybind11::arg("rms_eps"), pybind11::arg("hc_pre_eps"),
-                  pybind11::arg("hc_sinkhorn_eps"), pybind11::arg("post_mult"),
-                  pybind11::arg("sinkhorn_iters"))
-      .def_static("mhc_combine", &FxNode::mhc_combine, pybind11::arg("residual"),
-                  pybind11::arg("pre"))
-      .def_static("engram_gate", &FxNode::engram_gate, pybind11::arg("streams"),
-                  pybind11::arg("kv"), pybind11::arg("gate_product"),
-                  pybind11::arg("epsilon"), pybind11::arg("clamp_value"))
       .def_static("rope_tail", &FxNode::rope_tail, pybind11::arg("input"),
                   pybind11::arg("rope_pairs"), pybind11::arg("positions"),
                   pybind11::arg("rope_dim"), pybind11::arg("inverse") = false)
       .def_static("grouped_linear", &FxNode::grouped_linear, pybind11::arg("input"),
                   pybind11::arg("weight"))
-      .def_static("dsv4_key_source_select", &FxNode::dsv4_key_source_select,
-                  pybind11::arg("x_norm"), pybind11::arg("q_lora"),
-                  pybind11::arg("seq_slot"), pybind11::arg("positions"),
-                  pybind11::arg("first_pos"), pybind11::arg("bucket_meta"),
-                  pybind11::arg("wkv_comp"), pybind11::arg("wgate_comp"),
-                  pybind11::arg("comp_norm"), pybind11::arg("idx_wk"),
-                  pybind11::arg("idx_k_norm"), pybind11::arg("idx_wq"),
-                  pybind11::arg("idx_weights_proj"), pybind11::arg("rope_table"),
-                  pybind11::arg("rope_pairs"), pybind11::arg("compressed_cache"),
-                  pybind11::arg("index_cache"), pybind11::arg("comp_kv_state"),
-                  pybind11::arg("comp_score_state"), pybind11::arg("ratio"),
-                  pybind11::arg("top_k"), pybind11::arg("sequences"),
-                  pybind11::arg("slot_capacity"), pybind11::arg("rms_eps"))
-      .def_static("dsv4_sparse_attn", &FxNode::dsv4_sparse_attn,
-                  pybind11::arg("q"), pybind11::arg("kv"),
-                  pybind11::arg("seq_slot"), pybind11::arg("positions"),
-                  pybind11::arg("first_pos"), pybind11::arg("sink"),
-                  pybind11::arg("window_pool"), pybind11::arg("compressed_cache"),
-                  pybind11::arg("selection"), pybind11::arg("sequences"),
-                  pybind11::arg("window_size"), pybind11::arg("softmax_scale"))
       .def_static("silu_and_mul", &FxNode::silu_and_mul, pybind11::arg("input"),
                   pybind11::arg("clamp_limit") = 0.0f)
-      .def_static("swiglu_oai", &FxNode::swiglu_oai, pybind11::arg("input"),
-                  pybind11::arg("alpha") = 1.702f, pybind11::arg("limit") = 7.0f,
-                  pybind11::arg("up_bias") = 1.0f)
       .def_static("apply_rope", &FxNode::apply_rope, pybind11::arg("input"),
                   pybind11::arg("sin"), pybind11::arg("cos"), pybind11::arg("mode") = 1)
       .def_static("mxfp4_linear", &FxNode::mxfp4_linear,

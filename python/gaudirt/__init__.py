@@ -323,12 +323,6 @@ def _fake_sdpa_with_sink_validated(query, key, value, sinks, attn_mask, is_causa
     return query.new_empty((*query.shape[:-1], value.shape[-1]))
 
 
-@torch.library.register_fake("gaudirt::swiglu_oai")
-def _fake_swiglu_oai(gate_up, alpha=1.702, limit=7.0, up_bias=1.0):
-    del alpha, limit, up_bias
-    return gate_up.new_empty((*gate_up.shape[:-1], gate_up.shape[-1] // 2))
-
-
 @torch.library.register_fake("gaudirt::apply_rope")
 def _fake_apply_rope(x, sin, cos, mode=1):
     del sin, cos, mode
@@ -380,53 +374,9 @@ def _fake_gated_residual_add(residual, sub, mod_table, adaln_idx, gate_chunk):
     return torch.empty_like(residual)
 
 
-@torch.library.register_fake("gaudirt::mhc_pre")
-def _fake_mhc_pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, post_mult, sinkhorn_iters):
-    del fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, post_mult, sinkhorn_iters
-    s, total = residual.shape
-    return (
-        residual.new_empty((s, total // 4)),
-        residual.new_empty((s, 16), dtype=torch.float32),
-        residual.new_empty((s, 4), dtype=torch.float32),
-    )
-
-
-@torch.library.register_fake("gaudirt::mhc_post")
-def _fake_mhc_post(x, residual, h_post, h_res):
-    torch._check(x.shape[0] == residual.shape[0])
-    torch._check(h_post.shape[0] == residual.shape[0])
-    torch._check(h_res.shape[0] == residual.shape[0])
-    return torch.empty_like(residual)
-
-
 @torch.library.register_fake("gaudirt::act_qdq_fp8_g32")
 def _fake_act_qdq_fp8_g32(x):
     return torch.empty_like(x)
-
-
-@torch.library.register_fake("gaudirt::mhc_mix_stats")
-def _fake_mhc_mix_stats(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, post_mult, sinkhorn_iters):
-    del fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, post_mult, sinkhorn_iters
-    s = residual.shape[0]
-    return (
-        residual.new_empty((s, 4), dtype=torch.float32),
-        residual.new_empty((s, 4), dtype=torch.float32),
-        residual.new_empty((s, 16), dtype=torch.float32),
-    )
-
-
-@torch.library.register_fake("gaudirt::mhc_combine")
-def _fake_mhc_combine(residual, pre):
-    torch._check(pre.shape[0] == residual.shape[0])
-    s, total = residual.shape
-    return residual.new_empty((s, total // 4))
-
-
-@torch.library.register_fake("gaudirt::engram_gate")
-def _fake_engram_gate(streams, kv, gate_product, epsilon, clamp_value):
-    torch._check(kv.shape[0] == streams.shape[0])
-    del gate_product, epsilon, clamp_value
-    return torch.empty_like(streams)
 
 
 @torch.library.register_fake("gaudirt::rope_tail")
@@ -439,39 +389,6 @@ def _fake_rope_tail(x, rope_table, positions, rope_dim, inverse=False):
 @torch.library.register_fake("gaudirt::grouped_linear")
 def _fake_grouped_linear(x, weight):
     return x.new_empty((x.shape[0], x.shape[1], weight.shape[1]))
-
-
-@torch.library.register_fake("gaudirt::dsv4_key_source_select")
-def _fake_dsv4_key_source_select(
-    x_norm, q_lora, seq_slot, positions, first_pos, bucket_meta,
-    wkv_comp, wgate_comp, comp_norm, idx_wk, idx_k_norm, idx_wq, idx_weights_proj,
-    rope_table, rope_pairs, compressed_cache, index_cache, comp_kv_state, comp_score_state,
-    ratio, top_k, sequences, slot_capacity, rms_eps,
-):
-    torch._check(q_lora.shape[0] == x_norm.shape[0])
-    torch._check(seq_slot.shape[0] == x_norm.shape[0])
-    torch._check(positions.shape[0] == x_norm.shape[0])
-    torch._check(first_pos.shape[0] == x_norm.shape[0])
-    del bucket_meta, wkv_comp, wgate_comp
-    del comp_norm, idx_wk, idx_k_norm, idx_wq, idx_weights_proj, rope_table, rope_pairs
-    del compressed_cache, index_cache, comp_kv_state, comp_score_state, ratio, sequences, slot_capacity, rms_eps
-    return x_norm.new_empty((x_norm.shape[0], int(top_k)), dtype=torch.int32)
-
-
-@torch.library.register_fake("gaudirt::dsv4_sparse_attn")
-def _fake_dsv4_sparse_attn(
-    q, kv, seq_slot, positions, first_pos, sink, window_pool,
-    compressed_cache, selection, sequences, window_size, softmax_scale,
-):
-    torch._check(kv.shape[0] == q.shape[0])
-    torch._check(seq_slot.shape[0] == q.shape[0])
-    torch._check(positions.shape[0] == q.shape[0])
-    torch._check(first_pos.shape[0] == q.shape[0])
-    if selection is not None:
-        torch._check(selection.shape[0] == q.shape[0])
-    del sink, window_pool, compressed_cache
-    del sequences, window_size, softmax_scale
-    return torch.empty_like(q)
 
 
 MAX_BUCKET_ROWS = int(_C._max_bucket_rows)

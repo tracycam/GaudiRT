@@ -113,7 +113,7 @@ if(GAUDIRT_BUILD_TORCH)
             src/bridge/gdn_ops.cpp
             src/bridge/sdpa_ops.cpp
             src/bridge/conv_ops.cpp
-            src/bridge/dsv4_ops.cpp
+            src/bridge/generic_ops.cpp
         )
         target_compile_definitions(_gaudirt_C PRIVATE TORCH_EXTENSION_NAME=_gaudirt_C GAUDIRT_TORCH_ERRORS)
         target_compile_options(_gaudirt_C PRIVATE ${TORCH_CXX_FLAGS})
@@ -226,6 +226,9 @@ if(GAUDIRT_BUILD_TESTS)
     if(Python3_Interpreter_FOUND)
         add_test(NAME module_fence_unit_test
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_module_fence.py
+        )
+        add_test(NAME runtime_boundaries_unit_test
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runtime_boundaries.py
         )
     endif()
 

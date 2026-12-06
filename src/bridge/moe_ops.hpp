@@ -11,9 +11,6 @@
 
 namespace gaudirt::generic {
 
-at::Tensor swiglu_oai(const at::Tensor& gate_up, double alpha = 1.702,
-                      double limit = 7.0, double up_bias = 1.0);
-
 at::Tensor rms_norm_gated(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& weight,
                           double epsilon, int64_t gate_mode, int64_t norm_before_gate);
 

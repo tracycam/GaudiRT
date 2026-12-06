@@ -89,32 +89,8 @@ void emit_gated_residual_add(SynapseGraphBuilder& builder, synTensor residual, s
                              synTensor mod_table, synTensor adaln_idx, synTensor output,
                              const std::vector<uint64_t>& syn_dims, int32_t gate_chunk);
 
-void emit_mhc_pre(SynapseGraphBuilder& builder, synTensor residual, synTensor fn,
-                  synTensor scale, synTensor base, synTensor out_y,
-                  synTensor out_res, synTensor out_post, uint64_t tokens, uint64_t width,
-                  float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps,
-                  float post_mult, int32_t sinkhorn_iters);
-
-void emit_mhc_post(SynapseGraphBuilder& builder, synTensor x, synTensor residual,
-                   synTensor h_post, synTensor h_res, synTensor output,
-                   uint64_t tokens, uint64_t width);
-
 void emit_act_qdq_fp8_g32(SynapseGraphBuilder& builder, synTensor input, synTensor output,
                           const std::vector<uint64_t>& syn_dims);
-
-void emit_mhc_mix_stats(SynapseGraphBuilder& builder, synTensor residual, synTensor fn,
-                        bool fn_is_bf16_pair, synTensor scale, synTensor base,
-                        synTensor out_pre, synTensor out_post, synTensor out_comb,
-                        uint64_t tokens, uint64_t width,
-                        float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps,
-                        float post_mult, int32_t sinkhorn_iters);
-
-void emit_mhc_combine(SynapseGraphBuilder& builder, synTensor residual, synTensor pre,
-                      synTensor output, uint64_t tokens, uint64_t width);
-
-void emit_engram_gate_fx(SynapseGraphBuilder& builder, synTensor streams, synTensor kv,
-                         synTensor gate_product, synTensor output,
-                         uint64_t tokens, uint64_t width, float epsilon, float clamp_value);
 
 void emit_rope_tail(SynapseGraphBuilder& builder, synTensor input, synTensor table,
                     synTensor positions, synTensor output,
@@ -298,60 +274,5 @@ void lower_gdn_attn(SynapseGraphBuilder& builder, const FxNode& op,
                     const std::vector<TensorSpec>& specs, uint32_t bucket,
                     synTensor row_count, synTensor conv_out_st, synTensor ssm_out_st,
                     const std::vector<synTensor>& values, synTensor output);
-
-struct Dsv4KeySourceEmitArgs {
-  bool has_compressor = false;
-  bool pooled = false;
-  uint64_t t_bucket = 0;
-  uint64_t hidden = 0;
-  uint64_t q_lora_rank = 0;
-  uint64_t key_width = 0;
-  uint64_t index_dim = 0;
-  uint64_t index_heads = 0;
-  uint64_t ratio = 1;
-  int32_t top_k = 0;
-  uint64_t sequences = 0;
-  uint64_t slot_capacity = 0;
-  uint64_t index_bucket = 0;
-  float rms_eps = 1e-6f;
-  // RMW alias slot indices (only used when has_compressor / pooled).
-  int comp_in_slot = -1;
-  int comp_out_slot = -1;
-  int idx_view_in_slot = -1;
-  int idx_view_out_slot = -1;
-  int ckv_in_slot = -1;
-  int ckv_out_slot = -1;
-  int csc_in_slot = -1;
-  int csc_out_slot = -1;
-};
-
-void emit_dsv4_key_source_select(
-    SynapseGraphBuilder& builder, const Dsv4KeySourceEmitArgs& args,
-    synTensor t_x, synTensor t_ql, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
-    synTensor t_wq, synTensor t_wproj, synTensor t_rpairs,
-    synTensor t_wkv, synTensor t_cnorm, synTensor t_wk, synTensor t_knorm,
-    synTensor t_rtbl, synTensor t_wgate,
-    synTensor& t_comp_cache, synTensor& t_idx_view,
-    synTensor t_ckv, synTensor t_csc, synTensor t_sel);
-
-struct Dsv4SparseAttnEmitArgs {
-  bool has_comp = false;
-  uint64_t t_bucket = 0;
-  uint64_t num_heads = 0;
-  uint64_t head_dim = 0;
-  uint64_t sequences = 0;
-  uint64_t window_size = 0;
-  uint64_t pool_rows = 0;
-  uint64_t comp_keys = 0;
-  float softmax_scale = 1.0f;
-  int pool_in_slot = -1;
-  int pool_out_slot = -1;
-};
-
-void emit_dsv4_sparse_attn(
-    SynapseGraphBuilder& builder, const Dsv4SparseAttnEmitArgs& args,
-    synTensor t_q, synTensor t_kv, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
-    synTensor t_sink, synTensor& t_pool,
-    synTensor t_comp, synTensor t_sel, synTensor t_out);
 
 }  // namespace gaudirt::generic

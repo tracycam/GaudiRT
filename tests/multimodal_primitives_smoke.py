@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Card-0 real-dimension accuracy + physical roofline smoke for S12.2 generic primitives
-(sdpa_with_sink, swiglu_oai, GroupedMoE act_mode=4 BF16 & Block-FP8, 4-stream mHC,
+(sdpa_with_sink, GroupedMoE act_mode=4 BF16 & Block-FP8,
 generic Conv1d/ConvTranspose1d/Conv2d/Conv3d + depthwise Conv3d, on-device FP8 quant).
 """
 
@@ -158,32 +158,9 @@ def test_sdpa_with_sink(dev):
         assert c_bs >= (0.996 if fp8_flag else 0.9998), f"block_sparse -1 sentinel failed: {c_bs}"
 
 
-def ref_swiglu_oai(gate_up: torch.Tensor, alpha=1.702, limit=7.0, up_bias=1.0):
-    x = gate_up.float()
-    g, u = x.chunk(2, dim=-1)
-    if limit > 0:
-        g = g.clamp(max=limit)
-        u = u.clamp(min=-limit, max=limit)
-    return (g * torch.sigmoid(alpha * g) * (u + up_bias)).to(torch.bfloat16)
-
-
-def test_swiglu_oai_and_grouped_moe(dev):
-    print("\n=== [P2] swiglu_oai + GroupedMoE (act_mode=4, BF16 & Block-FP8) ===")
+def test_grouped_moe(dev):
+    print("\n=== [P2] GroupedMoE (act_mode=4, BF16 & Block-FP8) ===")
     torch.manual_seed(22)
-    for rows, width, name in (
-        (4096, 1280, "MoE inter=1280"),
-        (4096, 8192, "Dense inter=8192"),
-        (2048, 10920, "Refiner inter=10920 (tail)"),
-    ):
-        x = (torch.randn(rows, 2 * width, dtype=torch.bfloat16) * 4.0)
-        ref = ref_swiglu_oai(x)
-        x_d = x.to(dev)
-        out_d = torch.ops.gaudirt.swiglu_oai(x_d, 1.702, 7.0, 1.0)
-        c, l2 = cos_sim(out_d, ref), rel_l2(out_d, ref)
-        assert c >= 0.99995, f"swiglu_oai {name} failed: cos={c}"
-        ms = bench_ms(lambda: torch.ops.gaudirt.swiglu_oai(x_d, 1.702, 7.0, 1.0))
-        bw = (rows * 3 * width * 2) / (ms * 1e-3) / 1e9
-        print(f"  swiglu_oai {name:28s}: cos={c:.7f} l2={l2:.6f} | {ms:.3f} ms ({bw:.0f} GB/s)")
 
     # GroupedMoE accuracy check: d_head=256, d_expert=1280, E=32, K=6, T=512
     T, H, I, E, K = 512, 256, 1280, 32, 6
@@ -267,120 +244,6 @@ def test_swiglu_oai_and_grouped_moe(dev):
         )
 
 
-def test_mhc(dev):
-    print("\n=== [P3] 4-stream mHC (n=4, H=3072, Multimodal-DiT exact equivalence) ===")
-    torch.manual_seed(33)
-    T, N, H = 4096, 4, 3072
-    total = N * H
-    s = torch.randn(T, N, H, dtype=torch.bfloat16)
-    attn_out = torch.randn(T, H, dtype=torch.bfloat16)
-    norm_w = torch.randn(total, dtype=torch.float32) * 0.1
-    phi_fused = torch.randn(total, 24, dtype=torch.float32) * 0.05
-    alpha_pre = torch.tensor([0.15], dtype=torch.float32)
-    alpha_post = torch.tensor([0.20], dtype=torch.float32)
-    alpha_res = torch.tensor([0.25], dtype=torch.float32)
-    bias_pre = torch.randn(N, dtype=torch.float32) * 0.2
-    bias_post = torch.randn(N, dtype=torch.float32) * 0.2
-    bias_res = torch.randn(N, N, dtype=torch.float32) * 0.2
-
-    # Reference Multimodal-DiT MHCHandler (exact formula from reference MHCHandler)
-    sf = s.reshape(T, total).float()
-    rms_inv = torch.rsqrt(sf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-    x_norm = sf * rms_inv * (norm_w + 1.0)
-    h_fused = x_norm @ phi_fused
-    h_pre_, h_post_, h_res_ = h_fused.split([4, 4, 16], dim=-1)
-    ms_scale = 1.0 / math.sqrt(float(total))
-    h_pre = torch.sigmoid(alpha_pre * ms_scale * h_pre_ + bias_pre)
-    h_post = 2.0 * torch.sigmoid(alpha_post * ms_scale * h_post_ + bias_post)
-    h_r = alpha_res * ms_scale * h_res_.view(T, 4, 4) + bias_res.unsqueeze(0)
-    m = torch.exp(h_r - h_r.amax(dim=(-2, -1), keepdim=True))
-    for _ in range(20):
-        m = m / (m.sum(dim=-2, keepdim=True) + 1e-12)
-        m = m / (m.sum(dim=-1, keepdim=True) + 1e-12)
-    h_res = m
-    ref_y = torch.einsum("tn,tnc->tc", h_pre, s.float()).to(torch.bfloat16)
-    ref_out = (
-        torch.einsum("tij,tjc->tic", h_res, s.float())
-        + torch.einsum("tn,tc->tnc", h_post, attn_out.float())
-    ).to(torch.bfloat16)
-
-    # GaudiRT mhc_pre + mhc_post:
-    # 1. Fold (norm_w + 1) into phi_fused and ms_scale into scale.
-    # 2. mhc_post_bf16.c computes sum_j comb[j, s] * res[j], whereas Multimodal-DiT computes
-    #    sum_j h_res[s, j] * res[j]. Transposing the 4x4 h_res columns/bias once at load
-    #    makes BOTH Sinkhorn (Row->Col on M^T == Col->Row on M) and mhc_post bit-exact!
-    phi_folded = phi_fused * (norm_w + 1.0).unsqueeze(1)  # [12288, 24]
-    phi_pre_post = phi_folded[:, :8]
-    phi_res_t = phi_folded[:, 8:24].view(total, 4, 4).transpose(1, 2).reshape(total, 16)
-    phi_t = torch.cat([phi_pre_post, phi_res_t], dim=1).transpose(0, 1).contiguous()  # [24, 12288]
-    scale_vec = torch.tensor(
-        [alpha_pre.item() * ms_scale, alpha_post.item() * ms_scale, alpha_res.item() * ms_scale],
-        dtype=torch.float32,
-    )
-    base_vec = torch.cat(
-        [bias_pre, bias_post, bias_res.transpose(0, 1).contiguous().reshape(16)], dim=0
-    ).contiguous()
-
-    s_flat_d = s.reshape(T, total).contiguous().to(dev)
-    y_d, hres_d, hpost_d = torch.ops.gaudirt.mhc_pre(
-        s_flat_d, phi_t.to(dev), scale_vec.to(dev), base_vec.to(dev),
-        1e-6, 0.0, 1e-12, 2.0, 20,
-    )
-    out_d = torch.ops.gaudirt.mhc_post(attn_out.to(dev), s_flat_d, hpost_d, hres_d)
-    cy, l2y = cos_sim(y_d, ref_y), rel_l2(y_d, ref_y)
-    co, l2o = cos_sim(out_d.view(T, N, H), ref_out), rel_l2(out_d.view(T, N, H), ref_out)
-    hres_t_diff = (hres_d.cpu().view(T, 4, 4).transpose(-1, -2) - h_res).abs().max().item()
-    print(
-        f"  mHC T={T} H={H}: pre cos={cy:.7f} l2={l2y:.6f} | "
-        f"post cos={co:.7f} l2={l2o:.6f} | "
-        f"h_res^T max_abs={hres_t_diff:.2e}"
-    )
-    assert cy >= 0.9999 and co >= 0.9999 and l2o < 0.005, f"mHC mismatch: pre={cy}, post={co}, l2o={l2o}"
-
-    # Wide-dynamic-range regression (trained Multimodal-DiT L10+ h_res spans [-30, +18]):
-    # must NOT inflate suppressed exp(-48) entries via an additive +eps entry floor.
-    bias_wide = torch.tensor(
-        [
-            [-9.9451, -7.1094, 8.1704, -2.3934],
-            [18.2924, 8.6634, -1.6150, -5.1552],
-            [-18.8825, -22.0034, -7.3752, 0.7081],
-            [-18.1795, -29.8089, -15.4799, -0.6326],
-        ],
-        dtype=torch.float32,
-    )
-    h_r_w = alpha_res * ms_scale * h_res_.view(T, 4, 4) + bias_wide.unsqueeze(0)
-    mw = torch.exp(h_r_w - h_r_w.amax(dim=(-2, -1), keepdim=True))
-    for _ in range(20):
-        mw = mw / (mw.sum(dim=-2, keepdim=True) + 1e-12)
-        mw = mw / (mw.sum(dim=-1, keepdim=True) + 1e-12)
-    base_wide = torch.cat(
-        [bias_pre, bias_post, bias_wide.transpose(0, 1).contiguous().reshape(16)], dim=0
-    ).contiguous()
-    _, hres_wd, _ = torch.ops.gaudirt.mhc_pre(
-        s_flat_d, phi_t.to(dev), scale_vec.to(dev), base_wide.to(dev),
-        1e-6, 0.0, 1e-12, 2.0, 20,
-    )
-    wide_diff = (hres_wd.cpu().view(T, 4, 4).transpose(-1, -2) - mw).abs().max().item()
-    print(f"  mHC wide-range [-30,+18] h_res^T max_abs={wide_diff:.2e}")
-    assert wide_diff < 5e-4, f"Wide-range Sinkhorn regression failed: max_abs={wide_diff}"
-
-    # PerRowSoftmax convention (hc_pre_eps > 0): per-row softmax + additive hc_pre_eps entry floor.
-    ds_eps = 1e-6
-    h_ds = alpha_res * ms_scale * h_res_.view(T, 4, 4).transpose(-1, -2) + bias_res.transpose(0, 1).unsqueeze(0)
-    comb_ds = h_ds.softmax(dim=-1) + ds_eps
-    comb_ds = comb_ds / (comb_ds.sum(dim=-2, keepdim=True) + ds_eps)
-    for _ in range(19):
-        comb_ds = comb_ds / (comb_ds.sum(dim=-1, keepdim=True) + ds_eps)
-        comb_ds = comb_ds / (comb_ds.sum(dim=-2, keepdim=True) + ds_eps)
-    _, hres_dsd, _ = torch.ops.gaudirt.mhc_pre(
-        s_flat_d, phi_t.to(dev), scale_vec.to(dev), base_vec.to(dev),
-        1e-6, ds_eps, ds_eps, 2.0, 20,
-    )
-    ds_diff = (hres_dsd.cpu().view(T, 4, 4) - comb_ds).abs().max().item()
-    print(f"  mHC PerRowSoftmax (hc_pre_eps=1e-6) comb max_abs={ds_diff:.2e}")
-    assert ds_diff < 5e-4, f"PerRowSoftmax Sinkhorn regression failed: max_abs={ds_diff}"
-
-
 def test_convolutions(dev):
     print("\n=== [P4] Generic aten.convolution (1D / ConvT1d / 2D / 3D / Depthwise 3D) ===")
     torch.manual_seed(44)
@@ -427,12 +290,11 @@ def test_device_fp8_quant(dev):
 
 def main():
     import gc
-    gaudirt.initialize(0, hbm_bytes=32 << 30)
+    gaudirt.initialize(hbm_bytes=32 << 30)
     try:
-        dev = torch.device("gaudirt:0")
+        dev = torch.device(f"gaudirt:{gaudirt.current_device()}")
         test_sdpa_with_sink(dev)
-        test_swiglu_oai_and_grouped_moe(dev)
-        test_mhc(dev)
+        test_grouped_moe(dev)
         test_convolutions(dev)
         test_device_fp8_quant(dev)
         print("\nALL S12.2 PRIMITIVES PASSED!")

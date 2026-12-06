@@ -68,14 +68,4 @@ void mamba_slot_clear_(at::Tensor& state, const at::Tensor& slots);
 
 void mamba_slot_copy_(at::Tensor& state, const at::Tensor& src_slots, const at::Tensor& dst_slots);
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre_op(
-    const at::Tensor& residual, const at::Tensor& fn,
-    const at::Tensor& hc_scale, const at::Tensor& hc_base,
-    double rms_eps, double hc_pre_eps, double hc_sinkhorn_eps,
-    double post_mult, int64_t sinkhorn_iters);
-
-at::Tensor mhc_post_op(
-    const at::Tensor& x, const at::Tensor& residual,
-    const at::Tensor& h_post, const at::Tensor& h_res);
-
 }  // namespace gaudirt::generic
