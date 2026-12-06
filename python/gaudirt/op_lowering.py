@@ -21,6 +21,48 @@ from .op_lowering_helpers import (
 Node = _C.FxNode
 Op = _C.FxOp
 
+_CUSTOM_FX_FUNCTION_LOWERINGS = {}
+_CUSTOM_FX_METHOD_LOWERINGS = {}
+
+
+def register_fx_lowering(target, handler, *, is_method=False):
+    """Register an external FX lowering handler `(builder, node) -> None`.
+
+    Enables model-specific runtimes/engines to extend FX lowering without modifying
+    core GaudiRT. Raises ValueError on invalid arguments.
+    """
+    if not callable(handler):
+        raise ValueError("GaudiRT FX: lowering handler must be callable")
+    if is_method:
+        if not isinstance(target, str) or not target:
+            raise ValueError("GaudiRT FX: method lowering target must be a non-empty string")
+        _CUSTOM_FX_METHOD_LOWERINGS[target] = handler
+    else:
+        if target is None:
+            raise ValueError("GaudiRT FX: function lowering target must not be None")
+        _CUSTOM_FX_FUNCTION_LOWERINGS[target] = handler
+
+
+def unregister_fx_lowering(target, *, is_method=False):
+    """Remove a previously registered external FX lowering handler."""
+    registry = _CUSTOM_FX_METHOD_LOWERINGS if is_method else _CUSTOM_FX_FUNCTION_LOWERINGS
+    return registry.pop(target, None)
+
+
+def _validate_same_gaudirt_device(device_arg):
+    if device_arg is None:
+        return
+    if isinstance(device_arg, torch.device):
+        dev = device_arg
+    elif isinstance(device_arg, str):
+        dev = torch.device(device_arg)
+    else:
+        raise RuntimeError(f"GaudiRT FX: unsupported cast device argument {device_arg!r}")
+    if dev.type != "gaudirt":
+        raise RuntimeError(f"GaudiRT FX: cross-device cast to {dev} is unsupported")
+    if dev.index is not None and _C.is_initialized() and dev.index != _C.current_device():
+        raise RuntimeError(f"GaudiRT FX: cross-device cast to {dev} is unsupported")
+
 
 def _op(name):
     if not hasattr(Op, name):
@@ -486,25 +528,133 @@ class _ProgramLoweringBuilder:
         self.append_op(node, _node_ctor("expand")(self.tensor_id(source), resolved),
                        tuple(resolved), self.dtype_of(source), resolved[0] == -1)
 
+    def lower_repeat_interleave(self, node):
+        if len(node.args) not in (2, 3) or set(node.kwargs) - {"dim", "output_size"} or (
+            len(node.args) == 3 and "dim" in node.kwargs
+        ):
+            raise RuntimeError(
+                f"GaudiRT FX: unsupported repeat_interleave arguments: args={node.args} kwargs={node.kwargs}"
+            )
+        source = node.args[0]
+        repeats_val = _resolve_scalar_value(node.args[1])
+        if repeats_val is None or isinstance(repeats_val, bool) or not isinstance(repeats_val, int) or repeats_val < 1:
+            raise RuntimeError("GaudiRT FX: repeat_interleave requires a constant positive int repeats")
+        repeats = int(repeats_val)
+        dim = node.args[2] if len(node.args) == 3 else node.kwargs.get("dim", None)
+        output_size = node.kwargs.get("output_size", None)
+        if output_size is not None:
+            output_size = _resolve_scalar_value(output_size)
+            if output_size is None or isinstance(output_size, bool) or not isinstance(output_size, int):
+                raise RuntimeError("GaudiRT FX: repeat_interleave output_size must be a constant int")
+
+        src_shape = self.shape_of(source)
+        src_dtype = self.dtype_of(source)
+        src_dyn = self.is_dyn_of(source)
+        if src_shape is None or not src_shape:
+            raise RuntimeError("GaudiRT FX: repeat_interleave requires known non-scalar source shape")
+
+        if dim is None:
+            if src_dyn:
+                if len(src_shape) != 1:
+                    raise RuntimeError("GaudiRT FX: repeat_interleave(dim=None) on dynamic rank > 1 is unsupported")
+                raise RuntimeError("GaudiRT FX: cannot repeat_interleave along dynamic outer axis")
+            total = math.prod(int(s) for s in src_shape)
+            if output_size is not None and int(output_size) != total * repeats:
+                raise RuntimeError("GaudiRT FX: repeat_interleave output_size mismatch")
+            if repeats == 1 and len(src_shape) == 1:
+                self.ids[node] = self.tensor_id(source, consume=False)
+                self.record_derived(node, (total,), src_dtype, False)
+                return
+            src_id = self.tensor_id(source)
+            unsq_id = len(self.tensor_indices) + len(self.operations)
+            self.operations.append(Node.reshape(src_id, [total, 1]))
+            exp_id = len(self.tensor_indices) + len(self.operations)
+            self.operations.append(_node_ctor("expand")(unsq_id, [total, repeats]))
+            self.append_op(node, Node.reshape(exp_id, [total * repeats]), (total * repeats,), src_dtype, False)
+            return
+
+        if isinstance(dim, bool) or not isinstance(dim, int):
+            raise RuntimeError("GaudiRT FX: repeat_interleave dim must be an int")
+        ndim = len(src_shape)
+        wdim = int(dim) % ndim
+        if src_dyn and wdim == 0:
+            raise RuntimeError("GaudiRT FX: cannot repeat_interleave along dynamic outer axis")
+        dim_size = src_shape[wdim]
+        if not isinstance(dim_size, int) or dim_size <= 0:
+            raise RuntimeError("GaudiRT FX: repeat_interleave requires static positive dimension width")
+        out_dim = dim_size * repeats
+        if output_size is not None and int(output_size) != out_dim:
+            raise RuntimeError("GaudiRT FX: repeat_interleave output_size mismatch")
+        if repeats == 1:
+            self.ids[node] = self.tensor_id(source, consume=False)
+            self.record_derived(node, src_shape, src_dtype, src_dyn)
+            return
+        if ndim + 1 > 5:
+            raise RuntimeError("GaudiRT FX: repeat_interleave requires input rank <= 4")
+
+        unsq_shape = list(src_shape)
+        unsq_shape.insert(wdim + 1, 1)
+        exp_shape = list(unsq_shape)
+        exp_shape[wdim + 1] = repeats
+        out_shape = list(src_shape)
+        out_shape[wdim] = out_dim
+
+        src_id = self.tensor_id(source)
+        unsq_fx_dims = unsq_shape[1:] if src_dyn else unsq_shape
+        unsq_id = len(self.tensor_indices) + len(self.operations)
+        self.operations.append(Node.reshape(src_id, unsq_fx_dims))
+
+        exp_id = len(self.tensor_indices) + len(self.operations)
+        self.operations.append(_node_ctor("expand")(unsq_id, exp_shape))
+
+        out_fx_dims = out_shape[1:] if src_dyn else out_shape
+        self.append_op(node, Node.reshape(exp_id, out_fx_dims), tuple(out_shape), src_dtype, src_dyn)
+
     def lower_cast_or_copy(self, node):
         aten = torch.ops.aten
         explicit_copy = node.op == "call_function"
         if explicit_copy:
-            if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dtype", "non_blocking", "copy"} or
+            allowed_kw = {"dtype", "non_blocking", "copy", "device", "memory_format"}
+            if (len(node.args) not in (1, 2) or set(node.kwargs) - allowed_kw or
                     (len(node.args) == 2 and "dtype" in node.kwargs)):
                 raise RuntimeError(
                     f"GaudiRT FX: unsupported copy arguments: {node.target} args={node.args} kwargs={node.kwargs}"
                 )
+            mem_fmt = node.kwargs.get("memory_format")
+            if mem_fmt not in (None, torch.contiguous_format, torch.preserve_format):
+                raise RuntimeError(f"GaudiRT FX: unsupported copy memory_format {mem_fmt}")
+            _validate_same_gaudirt_device(node.kwargs.get("device"))
             dtype = node.args[1] if len(node.args) == 2 else node.kwargs.get("dtype")
         elif node.target in ("float", "bfloat16", "contiguous"):
             if len(node.args) != 1 or node.kwargs:
                 raise RuntimeError("GaudiRT FX: unsupported cast arguments")
             dtype = torch.float32 if node.target == "float" else (torch.bfloat16 if node.target == "bfloat16" else None)
         else:
-            if (len(node.args) not in (1, 2) or set(node.kwargs) - {"dtype", "non_blocking"} or
-                    (len(node.args) == 2 and "dtype" in node.kwargs)):
+            allowed_kw = {"dtype", "device", "non_blocking", "copy", "memory_format"}
+            if len(node.args) not in (1, 2, 3) or set(node.kwargs) - allowed_kw:
                 raise RuntimeError("GaudiRT FX: unsupported cast arguments")
-            dtype = node.args[1] if len(node.args) == 2 else node.kwargs.get("dtype")
+            mem_fmt = node.kwargs.get("memory_format")
+            if mem_fmt not in (None, torch.contiguous_format, torch.preserve_format):
+                raise RuntimeError(f"GaudiRT FX: unsupported cast memory_format {mem_fmt}")
+            device_arg = node.kwargs.get("device")
+            dtype = node.kwargs.get("dtype")
+            if len(node.args) == 2:
+                arg1 = node.args[1]
+                if isinstance(arg1, torch.dtype):
+                    if dtype is not None:
+                        raise RuntimeError("GaudiRT FX: duplicate dtype in to()")
+                    dtype = arg1
+                elif isinstance(arg1, (torch.device, str)):
+                    if device_arg is not None:
+                        raise RuntimeError("GaudiRT FX: duplicate device in to()")
+                    device_arg = arg1
+                else:
+                    raise RuntimeError(f"GaudiRT FX: unsupported cast argument {arg1!r}")
+            elif len(node.args) == 3:
+                if device_arg is not None or dtype is not None:
+                    raise RuntimeError("GaudiRT FX: duplicate device/dtype in to()")
+                device_arg, dtype = node.args[1], node.args[2]
+            _validate_same_gaudirt_device(device_arg)
         source = node.args[0]
         src_dtype = self.dtype_of(source)
         src_shape = self.shape_of(source)
@@ -1918,6 +2068,7 @@ class _ProgramLoweringBuilder:
             ("unsqueeze", self.lower_unsqueeze),
             ("squeeze", self.lower_squeeze),
             ("expand", self.lower_expand),
+            ("repeat_interleave", self.lower_repeat_interleave),
             ("split", self.lower_split),
             ("cat", self.lower_cat),
             ("embedding", self.lower_embedding),
@@ -2006,6 +2157,8 @@ class _ProgramLoweringBuilder:
         for key, fn in param_map:
             for t in g[key]:
                 handlers[t] = fn
+        for target, custom_fn in _CUSTOM_FX_FUNCTION_LOWERINGS.items():
+            handlers[target] = lambda n, _fn=custom_fn: _fn(self, n)
         return handlers
 
     def _bind_placeholders(self):
@@ -2088,6 +2241,7 @@ class _ProgramLoweringBuilder:
             "unsqueeze": self.lower_unsqueeze,
             "squeeze": self.lower_squeeze,
             "expand": self.lower_expand,
+            "repeat_interleave": self.lower_repeat_interleave,
             "to": self.lower_cast_or_copy,
             "float": self.lower_cast_or_copy,
             "bfloat16": self.lower_cast_or_copy,
@@ -2096,7 +2250,21 @@ class _ProgramLoweringBuilder:
             "chunk": self.lower_chunk,
             "narrow": self.lower_narrow,
             "index_select": self.lower_index_select,
+            "__eq__": lambda n: self.lower_cmp(n, "eq", "scalar_eq"),
+            "eq": lambda n: self.lower_cmp(n, "eq", "scalar_eq"),
+            "__ne__": lambda n: self.lower_cmp(n, "ne", "scalar_ne"),
+            "ne": lambda n: self.lower_cmp(n, "ne", "scalar_ne"),
+            "__lt__": lambda n: self.lower_cmp(n, "lt", "scalar_lt"),
+            "lt": lambda n: self.lower_cmp(n, "lt", "scalar_lt"),
+            "__le__": lambda n: self.lower_cmp(n, "le", "scalar_le"),
+            "le": lambda n: self.lower_cmp(n, "le", "scalar_le"),
+            "__gt__": lambda n: self.lower_cmp(n, "gt", "scalar_gt"),
+            "gt": lambda n: self.lower_cmp(n, "gt", "scalar_gt"),
+            "__ge__": lambda n: self.lower_cmp(n, "ge", "scalar_ge"),
+            "ge": lambda n: self.lower_cmp(n, "ge", "scalar_ge"),
         }
+        for name, custom_fn in _CUSTOM_FX_METHOD_LOWERINGS.items():
+            method_handlers[name] = lambda n, _fn=custom_fn: _fn(self, n)
         output, single_output = None, False
         for node in self.nodes:
             if node.op == "placeholder":

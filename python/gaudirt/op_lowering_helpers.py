@@ -134,6 +134,7 @@ def build_op_target_groups():
         "unsqueeze": (torch.unsqueeze, aten.unsqueeze.default),
         "squeeze": (torch.squeeze, aten.squeeze.default, aten.squeeze.dim, aten.squeeze.dims),
         "expand": (aten.expand.default,),
+        "repeat_interleave": (torch.repeat_interleave, aten.repeat_interleave.self_int),
         "exp": (torch.exp, aten.exp.default),
         "tanh": (torch.tanh, aten.tanh.default),
         "sigmoid": (torch.sigmoid, aten.sigmoid.default),

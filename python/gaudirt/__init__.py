@@ -670,7 +670,27 @@ def _exit_audit():
 
 from .aten_composites import register_aten_composites  # noqa: E402
 from .fx_collectives import register_collective_op, register_comm_group_resolver  # noqa: E402
+from .op_lowering import register_fx_lowering, unregister_fx_lowering  # noqa: E402
 from .compiler import compile, gaudirt_backend  # noqa: E402
+
+
+def register_tpc_library(so_path):
+    """Register an external custom TPC kernel `.so` path into `GC_KERNEL_PATH`.
+
+    Must be called before Synapse compiles graphs referencing kernels in `so_path`
+    (ideally prior to `gaudirt.initialize()`). Validates that `so_path` exists.
+    """
+    if not isinstance(so_path, (str, os.PathLike)) or not str(so_path).strip():
+        raise ValueError("GaudiRT: register_tpc_library requires a non-empty file path")
+    resolved = os.path.abspath(os.fspath(so_path))
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(f"GaudiRT: TPC kernel library not found: {resolved}")
+    existing = [p for p in os.environ.get("GC_KERNEL_PATH", "").split(":") if p]
+    if resolved not in existing:
+        existing.append(resolved)
+        os.environ["GC_KERNEL_PATH"] = ":".join(existing)
+    return resolved
+
 
 _aten_composite_lib = register_aten_composites()
 
