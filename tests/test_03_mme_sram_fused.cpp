@@ -10,25 +10,13 @@
 #include <vector>
 
 #include "gaudirt/gaudirt.hpp"
+#include "numeric_check.hpp"
 
 using namespace gaudirt;
+using gaudirt::test::bf16_to_f32;
+using gaudirt::test::f32_to_bf16;
 
 namespace {
-
-uint16_t f32_to_bf16(float f) {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, 4);
-  uint32_t lsb = (u >> 16) & 1u;
-  u += 0x7FFFu + lsb;
-  return static_cast<uint16_t>(u >> 16);
-}
-
-float bf16_to_f32(uint16_t b) {
-  uint32_t u = static_cast<uint32_t>(b) << 16;
-  float f = 0.0f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 uint8_t make_fp8_143(bool neg, uint8_t exp4, uint8_t mant3) {
   return static_cast<uint8_t>(((neg ? 1u : 0u) << 7) | ((exp4 & 0xFu) << 3) | (mant3 & 0x7u));
@@ -42,38 +30,22 @@ float fp8_143_to_f32(uint8_t v, int bias = 7) {
   return sign * std::ldexp(1.0f + static_cast<float>(m) / 8.0f, e - bias);
 }
 
-double check_gemm_ref(uint32_t M, uint32_t N, uint32_t K, bool trans_b,
-                      const std::vector<float>& a_f32,
-                      const std::vector<float>& b_f32,
-                      const std::vector<float>& c_got,
-                      float scale = 1.0f, float bias = 0.0f) {
-  double max_abs = 0.0, max_rel = 0.0;
-  std::vector<uint32_t> rows, cols;
-  for (uint32_t r = 0; r < M; r += std::max(1u, M / 32u)) rows.push_back(r);
-  rows.push_back(M - 1);
-  if (M > 256) { rows.push_back(255); rows.push_back(256); }
-  for (uint32_t c = 0; c < N; c += std::max(1u, N / 32u)) cols.push_back(c);
-  cols.push_back(N - 1);
-  if (N > 256) { cols.push_back(255); cols.push_back(256); }
-
-  for (uint32_t r : rows) {
-    for (uint32_t c : cols) {
-      double acc = 0.0;
-      for (uint32_t k = 0; k < K; ++k) {
-        const float av = a_f32[static_cast<size_t>(r) * K + k];
-        const float bv = trans_b ? b_f32[static_cast<size_t>(c) * K + k]
-                                 : b_f32[static_cast<size_t>(k) * N + c];
-        acc += static_cast<double>(av) * static_cast<double>(bv);
-      }
-      const double ref = acc * scale + bias;
-      const double got = c_got[static_cast<size_t>(r) * N + c];
-      const double diff = std::fabs(got - ref);
-      max_abs = std::max(max_abs, diff);
-      if (std::fabs(ref) > 1e-3) max_rel = std::max(max_rel, diff / std::fabs(ref));
-    }
+bool verify_gemm(uint32_t M, uint32_t N, uint32_t K, bool trans_b,
+                 const std::vector<float>& a_f32,
+                 const std::vector<float>& b_f32,
+                 const std::vector<float>& c_got,
+                 double atol, double rtol,
+                 float scale = 1.0f, float bias = 0.0f) {
+  auto res = gaudirt::test::check_gemm_ref(M, N, K, trans_b, a_f32, b_f32,
+                                           c_got, atol, rtol, scale, bias);
+  printf("    max_abs=%.5g, max_rel=%.5g, non_finite=%zu (atol=%.3g, rtol=%.3g) -> %s\n",
+         res.max_abs, res.max_rel, res.non_finite_count, atol, rtol,
+         res.ok ? "OK" : "FAIL");
+  if (!res.ok) {
+    printf("    FIRST BAD idx=%zu: got=%.6g, ref=%.6g\n",
+           res.first_bad_idx, res.first_bad_got, res.first_bad_ref);
   }
-  printf("    max_abs=%.5g, max_rel=%.5g\n", max_abs, max_rel);
-  return max_rel;
+  return res.ok;
 }
 
 }  // namespace
@@ -122,10 +94,11 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_c.data(), d_c.dev_addr, h_c.size() * 2);
+    if (!gaudirt::test::check_all_finite_bf16(h_c.data(), h_c.size())) return 1;
     for (size_t i = 0; i < c_f32.size(); ++i) c_f32[i] = bf16_to_f32(h_c[i]);
     printf("  Test A (BF16 AB 512x1024x768, 2xMME + A-SB reuse, %zu acts):\n",
            graph.num_mme_ops());
-    if (check_gemm_ref(M, N, K, false, a_f32, b_f32, c_f32) > 0.015) return 1;
+    if (!verify_gemm(M, N, K, false, a_f32, b_f32, c_f32, 0.05, 0.015)) return 1;
     printf("  Test A PASS!\n");
   }
 
@@ -157,7 +130,7 @@ int main(int argc, char** argv) {
 
     dev->copy_d2h(h_c.data(), d_c.dev_addr, h_c.size() * 4);
     printf("  Test B1 (BF16 ABT -> FP32 64x512x512):\n");
-    if (check_gemm_ref(M, N, K, true, a_f32, b_f32, h_c) > 0.005) return 1;
+    if (!verify_gemm(M, N, K, true, a_f32, b_f32, h_c, 1e-3, 0.005)) return 1;
     printf("  Test B1 PASS!\n");
   }
 
@@ -188,9 +161,10 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_c.data(), d_c.dev_addr, h_c.size() * 2);
+    if (!gaudirt::test::check_all_finite_bf16(h_c.data(), h_c.size())) return 1;
     for (size_t i = 0; i < c_f32.size(); ++i) c_f32[i] = bf16_to_f32(h_c[i]);
     printf("  Test B2 (BF16 ABT large-K 256x1024x4096, no-SB N-loop):\n");
-    if (check_gemm_ref(M, N, K, true, a_f32, b_f32, c_f32) > 0.015) return 1;
+    if (!verify_gemm(M, N, K, true, a_f32, b_f32, c_f32, 0.05, 0.015)) return 1;
     printf("  Test B2 PASS!\n");
   }
 
@@ -224,9 +198,10 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_c.data(), d_c.dev_addr, h_c.size() * 2);
+    if (!gaudirt::test::check_all_finite_bf16(h_c.data(), h_c.size())) return 1;
     for (size_t i = 0; i < c_f32.size(); ++i) c_f32[i] = bf16_to_f32(h_c[i]);
     printf("  Test C (Native IEEE FP8_143 E4M3 bias=7 ABT -> BF16 512x1024x768):\n");
-    if (check_gemm_ref(M, N, K, true, a_f32, b_f32, c_f32) > 0.015) return 1;
+    if (!verify_gemm(M, N, K, true, a_f32, b_f32, c_f32, 0.05, 0.015)) return 1;
     printf("  Test C PASS!\n");
   }
 
@@ -294,11 +269,12 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_y.data(), d_y.dev_addr, h_y.size() * 2);
+    if (!gaudirt::test::check_all_finite_bf16(h_y.data(), h_y.size())) return 1;
     for (size_t i = 0; i < y_f32.size(); ++i) y_f32[i] = bf16_to_f32(h_y[i]);
 
     printf("  Test D (ZERO-HBM-SPILL 48MB SRAM Ping-Pong, auto-SOB=%zu, %zu MME + %zu TPC ops):\n",
            graph.num_virtual_sob_waits(), graph.num_mme_ops(), graph.num_tpc_ops());
-    if (check_gemm_ref(M, N, K, true, a_f32, b_f32, y_f32, alpha, beta) > 0.015) return 1;
+    if (!verify_gemm(M, N, K, true, a_f32, b_f32, y_f32, 0.05, 0.015, alpha, beta)) return 1;
     printf("  Test D PASS!\n");
 
     constexpr int kBurst = 32, kBursts = 10;

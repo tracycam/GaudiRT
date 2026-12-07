@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <vector>
 
 #include "gaudirt/gaudirt.hpp"
 
@@ -96,6 +98,129 @@ int main(int argc, char** argv) {
 
   printf("  PERF: CCB submit = %.3f us/launch (%d ops), amortized HW e2e = %.3f us/op\n",
          sub_us_tot / kTotal, kTotal, e2e_us_tot / kTotal);
+
+  // Test 3 (P1 #4): Physical queue exclusivity & public vs internal DMA isolation
+  {
+    auto expect_throw = [](auto&& fn, const char* label) -> bool {
+      try {
+        fn();
+      } catch (const std::exception&) {
+        return true;
+      }
+      printf("  FAIL: expected exception for %s\n", label);
+      return false;
+    };
+
+    if (!expect_throw([&] { (void)dev->create_stream(StreamKind::DmaH2D, 1); },
+                      "public DmaH2D index=1")) return 1;
+    if (!expect_throw([&] { (void)dev->create_stream(StreamKind::DmaD2H, 1); },
+                      "public DmaD2H index=1")) return 1;
+    if (!expect_throw([&] { (void)dev->create_stream(StreamKind::DmaH2D, 0); },
+                      "duplicate DmaH2D index=0")) return 1;
+    if (!expect_throw([&] { (void)dev->create_stream(StreamKind::DmaD2H, 0); },
+                      "duplicate DmaD2H index=0")) return 1;
+
+    {
+      auto c0 = dev->create_stream(StreamKind::Compute, 0);
+      if (!expect_throw([&] { (void)dev->create_stream(StreamKind::Compute, 0); },
+                        "duplicate Compute index=0")) return 1;
+    }
+
+    // Interleave public async DmaH2D(0) / DmaD2H(0) with Device internal copy_h2d/d2h (pdma_tx1/rx1)
+    constexpr size_t kSz = 256 * 1024;
+    auto h_pub_src = dev->alloc_host_pinned(kSz);
+    auto h_pub_dst = dev->alloc_host_pinned(kSz);
+    auto d_pub = dev->alloc_hbm(kSz, 256);
+    auto d_sys = dev->alloc_hbm(kSz, 256);
+    std::vector<uint32_t> sys_src(kSz / 4), sys_dst(kSz / 4, 0);
+    auto* pub_src = static_cast<uint32_t*>(h_pub_src.host_ptr);
+    auto* pub_dst = static_cast<uint32_t*>(h_pub_dst.host_ptr);
+    for (size_t i = 0; i < kSz / 4; ++i) {
+      pub_src[i] = static_cast<uint32_t>(0x11000000u ^ i);
+      sys_src[i] = static_cast<uint32_t>(0x22000000u ^ (i * 17u));
+      pub_dst[i] = 0;
+    }
+
+    tx.copy_h2d(d_pub.dev_addr, h_pub_src.dev_addr, kSz);
+    dev->copy_h2d(d_sys.dev_addr, sys_src.data(), kSz);  // uses pdma_tx1 internally
+    Event ev_pub = tx.record();
+    rx.wait(ev_pub);
+    rx.copy_d2h(h_pub_dst.dev_addr, d_pub.dev_addr, kSz);
+    dev->copy_d2h(sys_dst.data(), d_sys.dev_addr, kSz);  // uses pdma_rx1 internally
+    rx.sync();
+
+    for (size_t i = 0; i < kSz / 4; ++i) {
+      if (pub_dst[i] != pub_src[i] || sys_dst[i] != sys_src[i]) {
+        printf("  FAIL: public/internal DMA interleave mismatch at %zu\n", i);
+        return 1;
+      }
+    }
+    printf("  PASS: Physical queue exclusivity + public(0)/internal(1) DMA interleaving BIT-EXACT!\n");
+  }
+
+  // Test 4 (P1 #5 + P1 #3): Move-safe Event & Stream destruction drains in-flight work
+  {
+    constexpr size_t kSz = 2 * 1024 * 1024;
+    auto h_src = dev->alloc_host_pinned(kSz);
+    auto d_dst = dev->alloc_hbm(kSz, 256);
+    std::vector<uint32_t> check_buf(kSz / 4, 0);
+    auto* src_u32 = static_cast<uint32_t*>(h_src.host_ptr);
+    for (size_t i = 0; i < kSz / 4; ++i) {
+      src_u32[i] = static_cast<uint32_t>(0x5A000000u ^ (i * 31u));
+    }
+
+    // 4a. Record event, MOVE the Stream while DMA is in-flight, sync through Event!
+    tx.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+    Event ev_moved = tx.record();
+    Stream tx_moved = std::move(tx);
+    if (!ev_moved.valid()) {
+      printf("  FAIL: Event invalid after Stream move\n");
+      return 1;
+    }
+    ev_moved.sync();
+    dev->copy_d2h(check_buf.data(), d_dst.dev_addr, kSz);
+    for (size_t i = 0; i < kSz / 4; ++i) {
+      if (check_buf[i] != src_u32[i]) {
+        printf("  FAIL: move-safe Event data mismatch at %zu\n", i);
+        return 1;
+      }
+    }
+
+    // 4b. Submit async DMA then immediately destroy Stream WITHOUT explicit sync():
+    //     ~Stream() must drain to completion, and ev_after_dtor.sync() must be safe.
+    for (size_t i = 0; i < kSz / 4; ++i) src_u32[i] ^= 0x00FF00FFu;
+    Event ev_after_dtor;
+    {
+      Stream tx_scoped = std::move(tx_moved);
+      tx_scoped.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+      ev_after_dtor = tx_scoped.record();
+    }  // ~Stream() drains here and releases pdma_tx0 slot
+    ev_after_dtor.sync();
+
+    dev->copy_d2h(check_buf.data(), d_dst.dev_addr, kSz);
+    for (size_t i = 0; i < kSz / 4; ++i) {
+      if (check_buf[i] != src_u32[i]) {
+        printf("  FAIL: Stream destructor drain mismatch at %zu\n", i);
+        return 1;
+      }
+    }
+
+    // 4c. Verify physical queue slot was released and can be cleanly re-acquired!
+    {
+      auto tx_reborn = dev->create_stream(StreamKind::DmaH2D, 0);
+      for (size_t i = 0; i < kSz / 4; ++i) src_u32[i] ^= 0x0F0F0F0Fu;
+      tx_reborn.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+      tx_reborn.sync();
+      dev->copy_d2h(check_buf.data(), d_dst.dev_addr, kSz);
+      for (size_t i = 0; i < kSz / 4; ++i) {
+        if (check_buf[i] != src_u32[i]) {
+          printf("  FAIL: Re-acquired DmaH2D(0) stream mismatch at %zu\n", i);
+          return 1;
+        }
+      }
+    }
+    printf("  PASS: Move-safe Event + ~Stream() drain + queue re-acquisition BIT-EXACT!\n");
+  }
 
   printf("=== TEST 01 PASSED ===\n");
   return 0;

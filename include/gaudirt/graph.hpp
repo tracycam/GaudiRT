@@ -58,8 +58,11 @@ struct TpcLaunchParams {
 };
 
 // Compiled bare-metal GraphExec (Gaudi2 analogue of cudaGraphExec_t).
-// Submits an entire multi-engine (MME + 24xTPC) 48 MiB SRAM Virtual SOB DAG in <0.5 us,
-// with optional <50 ns zero-recompile address/SRF hot patching.
+// Submits an entire multi-engine (MME + 24xTPC) 48 MiB SRAM Virtual SOB DAG.
+// Immutable op descriptors stay resident in static base[0] (HBM for pure-static
+// graphs; write-once host_shared for mixed graphs to match base[1]'s upper 32-bit
+// window); only ops referencing PatchSlots are snapshotted per launch into the
+// Stream's host_shared ring, keeping in-flight executions race-free without sync().
 class GraphExec {
  public:
   GraphExec();
@@ -67,7 +70,7 @@ class GraphExec {
   GraphExec(GraphExec&&) noexcept;
   GraphExec& operator=(GraphExec&&) noexcept;
 
-  // Zero-recompile parameter updates (valid when Graph contains ParamSlots).
+  // Zero-recompile parameter updates (slot must belong to this GraphExec).
   void set_addr(PatchSlot slot, uint64_t new_base_addr);
   void set_addr(const AddrRef& param, uint64_t new_base_addr) {
     set_addr(param.slot(), new_base_addr);
@@ -82,11 +85,14 @@ class GraphExec {
   }
 
   // Launch entire graph onto a Compute stream.
+  // The Stream retains GraphExec's internal device resources until completion.
   void launch(Stream& compute_stream) const;
 
   size_t num_mme_ops() const;
   size_t num_tpc_ops() const;
   size_t num_virtual_sob_waits() const;
+  size_t immutable_blob_bytes() const;
+  size_t patched_blob_bytes() const;
   bool has_patches() const;
   explicit operator bool() const;
 
@@ -95,8 +101,10 @@ class GraphExec {
 
  private:
   friend class Graph;
-  explicit GraphExec(std::unique_ptr<Impl> impl);
-  std::unique_ptr<Impl> impl_;
+  friend class Stream;
+  explicit GraphExec(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> shared_impl() const { return impl_; }
+  std::shared_ptr<Impl> impl_;
 };
 
 // Declarative bare-metal DAG builder with deterministic RAW/WAR/WAW Virtual SOB insertion.

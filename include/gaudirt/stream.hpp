@@ -14,26 +14,18 @@
 
 namespace gaudirt {
 
+class Event;
 class Stream;
-
-// Lightweight completion event recorded on a Stream.
-class Event {
- public:
-  Event() = default;
-  bool valid() const { return stream_ != nullptr; }
-  void sync(uint64_t timeout_us = 10'000'000ULL) const;
-
- private:
-  friend class Stream;
-  Event(Stream* stream, uint64_t target) : stream_(stream), target_(target) {}
-  Stream* stream_ = nullptr;
-  uint64_t target_ = 0;
-};
+struct StreamInternalAccess;
 
 // Unified CUDA-like Gaudi2 hardware stream:
-//   - StreamKind::Compute: direct zero-PDMA Eager execution AND Stream Capture
-//     (begin_capture / end_capture) using the exact same gemm()/tpc() calls.
-//   - StreamKind::DmaH2D / DmaD2H: direct async PDMA transfers on pinned/device memory.
+//   - StreamKind::Compute (index 0 or 1): direct zero-PDMA Eager execution AND
+//     Stream Capture (begin_capture / end_capture) using the same gemm()/tpc() calls.
+//   - StreamKind::DmaH2D / DmaD2H (index 0 only; index 1 is reserved for Device's
+//     internal synchronous DMA channels): direct async PDMA transfers.
+// Each physical SCAL queue is exclusively owned by at most one live Stream per Device.
+// Destroying (or move-assigning over) a live Stream drains all in-flight operations
+// before releasing command buffers, retained GraphExec/TpcKernel handles, and the queue.
 class Stream {
  public:
   Stream(const Device& dev, StreamKind kind = StreamKind::Compute,
@@ -71,6 +63,9 @@ class Stream {
 
   // --- Synchronization ---
   Event record();
+  // Stage 1 contract: same-stream or already-destroyed-stream events are no-ops;
+  // waiting on an Event from a different live Stream blocks the host thread on
+  // ev.sync() before returning (device-side cross-stream fences are planned later).
   void wait(const Event& ev);
   void sync(uint64_t timeout_us = 10'000'000ULL);
 
@@ -78,7 +73,29 @@ class Stream {
   Impl& impl() const { return *impl_; }
 
  private:
-  std::unique_ptr<Impl> impl_;
+  friend class Event;
+  friend struct StreamInternalAccess;
+  explicit Stream(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> impl_;
+};
+
+// Lightweight completion event recorded on a Stream.
+// Remains valid across Stream moves; if the originating Stream has already been
+// destroyed (whose destructor drains all in-flight device work first), sync()
+// safely returns immediately as already completed.
+class Event {
+ public:
+  Event() = default;
+  bool valid() const { return valid_; }
+  void sync(uint64_t timeout_us = 10'000'000ULL) const;
+
+ private:
+  friend class Stream;
+  Event(std::weak_ptr<Stream::Impl> impl, uint64_t target)
+      : impl_(std::move(impl)), target_(target), valid_(true) {}
+  std::weak_ptr<Stream::Impl> impl_;
+  uint64_t target_ = 0;
+  bool valid_ = false;
 };
 
 }  // namespace gaudirt

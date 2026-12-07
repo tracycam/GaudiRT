@@ -1,36 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "gaudirt/gaudirt.hpp"
+#include "numeric_check.hpp"
 
 using namespace gaudirt;
-
-namespace {
-
-uint16_t f32_to_bf16(float f) {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, 4);
-  uint32_t lsb = (u >> 16) & 1u;
-  u += 0x7FFFu + lsb;
-  return static_cast<uint16_t>(u >> 16);
-}
-
-float bf16_to_f32(uint16_t b) {
-  uint32_t u = static_cast<uint32_t>(b) << 16;
-  float f = 0.0f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
-}  // namespace
+using gaudirt::test::bf16_to_f32;
+using gaudirt::test::f32_to_bf16;
 
 int main(int argc, char** argv) {
   if (argc < 3) {
@@ -42,7 +28,7 @@ int main(int argc, char** argv) {
   const uint32_t mod_id =
       (argc > 3) ? static_cast<uint32_t>(std::atoi(argv[3])) : 2u;
 
-  printf("=== Test 04: Zero-PDMA Eager Mode + Stream Capture + Hot Parameter Patching (mod=%u) ===\n",
+  printf("=== Test 04: Eager + Capture + Race-Free Hot Patching + RAII + Alias Guard (mod=%u) ===\n",
          mod_id);
 
   auto dev = Device::open(mod_id);
@@ -51,12 +37,12 @@ int main(int argc, char** argv) {
   auto k_ep = TpcKernel::load(*dev, ep_elf);
 
   // ---------------------------------------------------------------------------
-  // Test A: Zero-PDMA Eager Mode (MME -> TPC back-to-back, NO capture, NO manual sync)
+  // Test A: Zero-PDMA Eager Mode (MME -> TPC back-to-back, NO capture, NO sync)
   // ---------------------------------------------------------------------------
   {
     constexpr uint32_t M = 128, N = 256, K = 128;
     std::vector<uint16_t> h_a(M * K), h_b(N * K), h_y(M * N, 0);
-    std::vector<float> a_f32(M * K), b_f32(N * K);
+    std::vector<float> a_f32(M * K), b_f32(N * K), y_f32(M * N);
     for (size_t i = 0; i < h_a.size(); ++i) {
       h_a[i] = f32_to_bf16(static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f);
       a_f32[i] = bf16_to_f32(h_a[i]);
@@ -79,7 +65,6 @@ int main(int argc, char** argv) {
     lp.box  = {N / 128u, 6u, 1, 1, 1};
     lp.srfs = {SrfArg::f32(alpha), SrfArg::f32(beta)};
 
-    // Pure Eager: sequential calls on same Stream are automatically FIFO-ordered!
     stream.gemm({d_a.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
                  DType::BF16, DType::BF16, /*trans_b=*/true});
     stream.tpc(k_ep,
@@ -89,20 +74,14 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_y.data(), d_y.dev_addr, M * N * 2);
-    double max_abs = 0.0;
-    for (uint32_t r = 0; r < M; r += 7) {
-      for (uint32_t c = 0; c < N; c += 13) {
-        double acc = 0.0;
-        for (uint32_t k = 0; k < K; ++k) acc += a_f32[r * K + k] * b_f32[c * K + k];
-        double ref = acc * alpha + beta;
-        max_abs = std::max(max_abs, std::fabs(bf16_to_f32(h_y[r * N + c]) - ref));
-      }
-    }
-    printf("  Test A (Eager Zero-PDMA MME -> TPC): max_abs = %.5g %s\n",
-           max_abs, max_abs < 0.25 ? "PASS!" : "FAIL!");
-    if (max_abs >= 0.25) return 1;
+    if (!gaudirt::test::check_all_finite_bf16(h_y.data(), h_y.size())) return 1;
+    for (size_t i = 0; i < y_f32.size(); ++i) y_f32[i] = bf16_to_f32(h_y[i]);
+    auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32, b_f32, y_f32,
+                                             0.05, 0.015, alpha, beta);
+    printf("  Test A (Eager Zero-PDMA MME -> TPC): max_abs=%.5g, max_rel=%.5g %s\n",
+           res.max_abs, res.max_rel, res.ok ? "PASS!" : "FAIL!");
+    if (!res.ok) return 1;
 
-    // Benchmark Eager ring dispatch across 160 launches (bursts of 16)
     constexpr uint32_t kCols = 4096, kRows = 24;
     auto ea = dev->alloc_hbm(kCols * kRows * 4, 256);
     auto eb = dev->alloc_hbm(kCols * kRows * 4, 256);
@@ -134,10 +113,9 @@ int main(int argc, char** argv) {
   }
 
   // ---------------------------------------------------------------------------
-  // Test B: Zero-Recompile Hot Parameter Patching (set_addr + set_srf_f32)
-  // Capture ONE 2-tile SRAM-ping-pong MME -> TPC graph with unbound x_ptr / y_ptr
-  // and dynamic (alpha, beta), then execute 3 completely different buffer pairs &
-  // scalar configs with ZERO recompilation!
+  // Test B (P1 #2): Race-Free Back-to-Back Unsynced Hot Parameter Patching!
+  // Submit 3 completely different (A_i, Y_i, alpha_i, beta_i) runs back-to-back
+  // WITHOUT intermediate stream.sync(), then verify ALL 3 outputs strictly!
   // ---------------------------------------------------------------------------
   {
     constexpr uint32_t kTiles = 2, kTileM = 256;
@@ -157,8 +135,8 @@ int main(int argc, char** argv) {
     const SramSlice slot[2] = {sram.alloc(kTileBytes, 256), sram.alloc(kTileBytes, 256)};
 
     stream.begin_capture();
-    AddrRef x_param = stream.param_addr();           // Unbound (0) -> must set_addr before launch!
-    AddrRef y_param = stream.param_addr();           // Unbound (0)
+    AddrRef x_param = stream.param_addr();
+    AddrRef y_param = stream.param_addr();
     SrfArg alpha_param = stream.param_srf_f32(1.0f);
     SrfArg beta_param = stream.param_srf_f32(0.0f);
 
@@ -179,7 +157,6 @@ int main(int argc, char** argv) {
     }
     auto exec = stream.end_capture();
 
-    // Verify fail-fast when unbound PatchSlot is launched!
     bool threw_unbound = false;
     try {
       stream.launch(exec);
@@ -191,50 +168,334 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    // Run 3 distinct (A_i, Y_i, alpha_i, beta_i) cases on the EXACT SAME compiled GraphExec!
-    const float alphas[3] = {1.5f, -0.75f, 2.25f};
-    const float betas[3] = {0.5f, 3.0f, -1.25f};
-    for (int run = 0; run < 3; ++run) {
-      auto d_a = dev->alloc_hbm(M * K * 2, 256);
-      auto d_y = dev->alloc_hbm(M * N * 2, 256);
-      std::vector<uint16_t> h_a(M * K), h_y(M * N, 0);
-      std::vector<float> a_f32(M * K);
+    constexpr int kRuns = 3;
+    const float alphas[kRuns] = {1.5f, -0.75f, 2.25f};
+    const float betas[kRuns]  = {0.5f, 3.0f, -1.25f};
+    std::array<Buffer, kRuns> d_a, d_y;
+    std::array<std::vector<float>, kRuns> a_f32;
+    for (int run = 0; run < kRuns; ++run) {
+      d_a[run] = dev->alloc_hbm(M * K * 2, 256);
+      d_y[run] = dev->alloc_hbm(M * N * 2, 256);
+      std::vector<uint16_t> h_a(M * K);
+      a_f32[run].resize(M * K);
       for (size_t i = 0; i < h_a.size(); ++i) {
         int v = static_cast<int>((i * (5 + 2 * run) + run + 1) % 11) - 5;
         h_a[i] = f32_to_bf16(static_cast<float>(v) * 0.125f);
-        a_f32[i] = bf16_to_f32(h_a[i]);
+        a_f32[run][i] = bf16_to_f32(h_a[i]);
       }
-      dev->copy_h2d(d_a.dev_addr, h_a.data(), M * K * 2);
+      dev->copy_h2d(d_a[run].dev_addr, h_a.data(), M * K * 2);
+    }
 
-      auto tp0 = std::chrono::steady_clock::now();
-      exec.set_addr(x_param, d_a.dev_addr);
-      exec.set_addr(y_param, d_y.dev_addr);
+    // Back-to-back unsynced hot-patched launches!
+    for (int run = 0; run < kRuns; ++run) {
+      exec.set_addr(x_param, d_a[run].dev_addr);
+      exec.set_addr(y_param, d_y[run].dev_addr);
       exec.set_srf_f32(alpha_param, alphas[run]);
       exec.set_srf_f32(beta_param, betas[run]);
-      auto tp1 = std::chrono::steady_clock::now();
-      const double patch_ns =
-          std::chrono::duration<double, std::nano>(tp1 - tp0).count();
-
-      stream.launch(exec);
-      stream.sync();
-
-      dev->copy_d2h(h_y.data(), d_y.dev_addr, M * N * 2);
-      double max_abs = 0.0, max_rel = 0.0;
-      for (uint32_t r = 0; r < M; r += 19) {
-        for (uint32_t c = 0; c < N; c += 23) {
-          double acc = 0.0;
-          for (uint32_t k = 0; k < K; ++k) acc += a_f32[r * K + k] * b_f32[c * K + k];
-          double ref = acc * alphas[run] + betas[run];
-          double diff = std::fabs(bf16_to_f32(h_y[r * N + c]) - ref);
-          max_abs = std::max(max_abs, diff);
-          if (std::fabs(ref) > 1e-2) max_rel = std::max(max_rel, diff / std::fabs(ref));
-        }
-      }
-      printf("  Test B run %d (patch=%.0f ns, alpha=%.2f, beta=%.2f): max_abs=%.5g, max_rel=%.5g %s\n",
-             run, patch_ns, alphas[run], betas[run], max_abs, max_rel,
-             max_rel < 0.015 ? "PASS!" : "FAIL!");
-      if (max_rel >= 0.015) return 1;
+      stream.launch(exec);  // NO stream.sync() between runs!
     }
+    stream.sync();
+
+    for (int run = 0; run < kRuns; ++run) {
+      std::vector<uint16_t> h_y(M * N, 0);
+      std::vector<float> y_f32(M * N);
+      dev->copy_d2h(h_y.data(), d_y[run].dev_addr, M * N * 2);
+      if (!gaudirt::test::check_all_finite_bf16(h_y.data(), h_y.size())) return 1;
+      for (size_t i = 0; i < y_f32.size(); ++i) y_f32[i] = bf16_to_f32(h_y[i]);
+      auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32[run], b_f32, y_f32,
+                                               0.05, 0.015, alphas[run], betas[run]);
+      printf("  Test B unsynced run %d (alpha=%.2f, beta=%.2f): max_abs=%.5g, max_rel=%.5g %s\n",
+             run, alphas[run], betas[run], res.max_abs, res.max_rel,
+             res.ok ? "PASS!" : "FAIL!");
+      if (!res.ok) return 1;
+    }
+
+    // Measure full hot-patch + launch submit & HW e2e on small graph (patched=%zu B)
+    constexpr int kBench = 32;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kBench; ++i) {
+      int r = i % kRuns;
+      exec.set_addr(x_param, d_a[r].dev_addr);
+      exec.set_addr(y_param, d_y[r].dev_addr);
+      exec.set_srf_f32(alpha_param, alphas[r]);
+      exec.set_srf_f32(beta_param, betas[r]);
+      stream.launch(exec);
+    }
+    auto t_sub = std::chrono::steady_clock::now();
+    stream.sync();
+    auto t_done = std::chrono::steady_clock::now();
+    printf("  Test B-PERF (small patched graph: imm=%zu B, patched=%zu B, %d unsynced runs): "
+           "set+launch = %.3f us/run, e2e = %.2f us/run\n",
+           exec.immutable_blob_bytes(), exec.patched_blob_bytes(), kBench,
+           std::chrono::duration<double, std::micro>(t_sub - t0).count() / kBench,
+           std::chrono::duration<double, std::micro>(t_done - t0).count() / kBench);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test C (P1 #2 Cost Verification): Real-layer 256-activation graph
+  // 255 immutable MME ops stay resident in static base[0] (~375 KiB, written once
+  // at compile) while ONLY 1 patched MME op is snapshotted per launch (base[1] < 4 KiB)!
+  // ---------------------------------------------------------------------------
+  {
+    constexpr uint32_t M = 64, N = 256, K = 64;
+    auto d_a_imm = dev->alloc_hbm(M * K * 2, 256);
+    auto d_b_imm = dev->alloc_hbm(N * K * 2, 256);
+    auto d_c_imm = dev->alloc_hbm(M * N * 2, 256);
+    std::vector<uint16_t> h_a(M * K), h_b(N * K);
+    std::vector<float> a_f32(M * K), b_f32(N * K);
+    for (size_t i = 0; i < h_a.size(); ++i) {
+      h_a[i] = f32_to_bf16(static_cast<float>(static_cast<int>((i * 3 + 1) % 7) - 3) * 0.25f);
+      a_f32[i] = bf16_to_f32(h_a[i]);
+    }
+    for (size_t i = 0; i < h_b.size(); ++i) {
+      h_b[i] = f32_to_bf16(static_cast<float>(static_cast<int>((i * 5 + 2) % 7) - 3) * 0.25f);
+      b_f32[i] = bf16_to_f32(h_b[i]);
+    }
+    dev->copy_h2d(d_a_imm.dev_addr, h_a.data(), M * K * 2);
+    dev->copy_h2d(d_b_imm.dev_addr, h_b.data(), N * K * 2);
+
+    auto d_c0 = dev->alloc_hbm(M * N * 2, 256);
+    auto d_c1 = dev->alloc_hbm(M * N * 2, 256);
+
+    stream.begin_capture();
+    AddrRef out_slot = stream.param_addr();
+    // 255 immutable MME ops -> base[0] in HBM (~375 KiB)
+    for (int i = 0; i < 255; ++i) {
+      stream.gemm({d_a_imm.dev_addr, d_b_imm.dev_addr, d_c_imm.dev_addr,
+                   M, N, K, DType::BF16, DType::BF16, /*trans_b=*/true});
+    }
+    // 1 patched MME op -> base[1] snapshot (~1.5 KiB)
+    stream.gemm({d_a_imm.dev_addr, d_b_imm.dev_addr, out_slot,
+                 M, N, K, DType::BF16, DType::BF16, /*trans_b=*/true});
+    auto big_exec = stream.end_capture();
+
+    if (big_exec.num_mme_ops() != 256u ||
+        big_exec.immutable_blob_bytes() < 350000u ||
+        big_exec.patched_blob_bytes() == 0u ||
+        big_exec.patched_blob_bytes() >= 4096u) {
+      printf("  Test C FAIL: unexpected split (acts=%zu, imm=%zu B, patched=%zu B)\n",
+             big_exec.num_mme_ops(), big_exec.immutable_blob_bytes(),
+             big_exec.patched_blob_bytes());
+      return 1;
+    }
+
+    // Back-to-back unsynced launches with two distinct output buffers
+    big_exec.set_addr(out_slot, d_c0.dev_addr);
+    stream.launch(big_exec);
+    big_exec.set_addr(out_slot, d_c1.dev_addr);
+    stream.launch(big_exec);
+    stream.sync();
+
+    for (const auto& d_out : {d_c0.dev_addr, d_c1.dev_addr}) {
+      std::vector<uint16_t> h_out(M * N, 0);
+      std::vector<float> out_f32(M * N);
+      dev->copy_d2h(h_out.data(), d_out, M * N * 2);
+      if (!gaudirt::test::check_all_finite_bf16(h_out.data(), h_out.size())) return 1;
+      for (size_t i = 0; i < out_f32.size(); ++i) out_f32[i] = bf16_to_f32(h_out[i]);
+      auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32, b_f32, out_f32,
+                                               0.05, 0.015);
+      if (!res.ok) {
+        printf("  Test C FAIL: 256-activation graph output mismatch!\n");
+        return 1;
+      }
+    }
+
+    constexpr int kIters = 16;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+      big_exec.set_addr(out_slot, (i & 1) ? d_c1.dev_addr : d_c0.dev_addr);
+      stream.launch(big_exec);
+    }
+    auto t_sub = std::chrono::steady_clock::now();
+    stream.sync();
+    auto t_done = std::chrono::steady_clock::now();
+    printf("  Test C-PERF (256-act graph: static base[0]=%zu B, ring base[1]=%zu B, %d unsynced runs): "
+           "set+launch = %.3f us/run, e2e = %.2f us/run PASS!\n",
+           big_exec.immutable_blob_bytes(), big_exec.patched_blob_bytes(), kIters,
+           std::chrono::duration<double, std::micro>(t_sub - t0).count() / kIters,
+           std::chrono::duration<double, std::micro>(t_done - t0).count() / kIters);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test D (P1 #3): Lifetime safety — destroy TpcKernel and temporary GraphExec
+  // immediately after async submission (BEFORE stream.sync())!
+  // ---------------------------------------------------------------------------
+  {
+    constexpr uint32_t kCols = 2048, kRows = 24, kN = kCols * kRows;
+    std::vector<float> ha(kN), hb(kN), hc(kN, 0.0f);
+    for (uint32_t i = 0; i < kN; ++i) {
+      ha[i] = static_cast<float>(i % 19) * 0.5f;
+      hb[i] = static_cast<float>((i * 3) % 13) * 0.25f;
+    }
+    auto da = dev->alloc_hbm(kN * 4, 256);
+    auto db = dev->alloc_hbm(kN * 4, 256);
+    auto dc = dev->alloc_hbm(kN * 4, 256);
+    dev->copy_h2d(da.dev_addr, ha.data(), kN * 4);
+    dev->copy_h2d(db.dev_addr, hb.data(), kN * 4);
+
+    TpcLaunchParams lp;
+    lp.grid = {kCols / 64, kRows, 1, 1, 1};
+    lp.box  = {kCols / 64, 1,     1, 1, 1};
+    std::vector<TensorDesc> ts = {
+        TensorDesc::read(da.dev_addr, DType::FP32, {kCols, kRows}),
+        TensorDesc::read(db.dev_addr, DType::FP32, {kCols, kRows}),
+        TensorDesc::write(dc.dev_addr, DType::FP32, {kCols, kRows}),
+    };
+
+    // D1: Eager TPC with immediate TpcKernel destruction before sync()
+    {
+      auto k_tmp = TpcKernel::load(*dev, add_elf);
+      stream.tpc(k_tmp, ts, lp);
+    }  // k_tmp destroyed while kernel is still executing on hardware!
+    stream.sync();
+    dev->copy_d2h(hc.data(), dc.dev_addr, kN * 4);
+    for (uint32_t i = 0; i < kN; ++i) {
+      if (hc[i] != ha[i] + hb[i]) {
+        printf("  Test D1 FAIL: Eager TPC after TpcKernel dtor mismatch at %u\n", i);
+        return 1;
+      }
+    }
+
+    // D2: Temporary GraphExec destroyed at semicolon: stream.launch(stream.end_capture());
+    //     plus TpcKernel destroyed BEFORE launch!
+    dev->memset_u32(dc.dev_addr, 0u, kN * 4);
+    stream.begin_capture();
+    {
+      auto k_tmp2 = TpcKernel::load(*dev, add_elf);
+      stream.tpc(k_tmp2, ts, lp);
+    }  // k_tmp2 destroyed before end_capture() / launch()!
+    stream.launch(stream.end_capture());  // temporary GraphExec destroyed at semicolon!
+    stream.sync();
+
+    dev->copy_d2h(hc.data(), dc.dev_addr, kN * 4);
+    for (uint32_t i = 0; i < kN; ++i) {
+      if (hc[i] != ha[i] + hb[i]) {
+        printf("  Test D2 FAIL: launch(end_capture()) after dtor mismatch at %u\n", i);
+        return 1;
+      }
+    }
+    // D3: Scoped Compute(1) stream submits async launch(end_capture()) and is
+    //     destroyed WITHOUT explicit sync() -> ~Stream() MUST drain before freeing
+    //     CCB, in-flight GraphExec/TpcKernel tickets, and the physical queue slot!
+    dev->memset_u32(dc.dev_addr, 0u, kN * 4);
+    {
+      auto s1 = dev->create_stream(StreamKind::Compute, 1);
+      s1.begin_capture();
+      s1.tpc(k_add, ts, lp);
+      s1.launch(s1.end_capture());
+      // NO s1.sync() here — destructor MUST drain!
+    }
+    dev->copy_d2h(hc.data(), dc.dev_addr, kN * 4);
+    for (uint32_t i = 0; i < kN; ++i) {
+      if (hc[i] != ha[i] + hb[i]) {
+        printf("  Test D3 FAIL: Compute ~Stream() drain mismatch at %u\n", i);
+        return 1;
+      }
+    }
+    // Verify Compute(1) physical queue slot was cleanly released and can be re-acquired!
+    {
+      auto s1_reborn = dev->create_stream(StreamKind::Compute, 1);
+      s1_reborn.sync();
+    }
+    printf("  Test D (RAII ownership: Eager TpcKernel dtor + launch(end_capture()) + ~Stream() drain) BIT-EXACT PASS!\n");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test E (P1 #1 + P2 #1): Cross-graph PatchSlot rejection, unused unbound slot,
+  // slot swap without false rejection, and runtime aliasing rejection!
+  // ---------------------------------------------------------------------------
+  {
+    auto expect_throw = [](auto&& fn, const char* label) -> bool {
+      try {
+        fn();
+      } catch (const std::exception&) {
+        return true;
+      }
+      printf("  Test E FAIL: expected exception for %s\n", label);
+      return false;
+    };
+
+    constexpr uint32_t M = 64, N = 256, K = 64;
+    auto d1 = dev->alloc_hbm(M * N * 2, 256);
+    auto d2 = dev->alloc_hbm(M * N * 2, 256);
+    auto d3 = dev->alloc_hbm(M * N * 2, 256);
+
+    Graph ga, gb;
+    AddrRef sa = ga.param_addr();
+    AddrRef sb = gb.param_addr();
+    AddrRef sb_unused = gb.param_addr();  // Declared, never referenced!
+    SrfArg srf_a = ga.param_srf_f32(1.0f);
+
+    // Cross-graph slot rejected at op recording time
+    if (!expect_throw([&] {
+          gb.add_gemm({sa, d1.dev_addr, d2.dev_addr, M, N, K,
+                       DType::BF16, DType::BF16, true});
+        }, "cross-graph AddrRef in add_gemm")) return 1;
+
+    ga.add_gemm({sa, d1.dev_addr, d2.dev_addr, M, N, K,
+                 DType::BF16, DType::BF16, true});
+    gb.add_gemm({sb, d1.dev_addr, d2.dev_addr, M, N, K,
+                 DType::BF16, DType::BF16, true});
+    auto ex_a = ga.compile(*dev);
+    auto ex_b = gb.compile(*dev);
+
+    // Cross-graph slot rejected at set_addr / set_srf time
+    if (!expect_throw([&] { ex_b.set_addr(sa, d3.dev_addr); },
+                      "cross-graph slot in set_addr")) return 1;
+    if (!expect_throw([&] { ex_b.set_srf_f32(srf_a, 2.0f); },
+                      "cross-graph slot in set_srf")) return 1;
+    // Wrong slot kind rejected
+    if (!expect_throw([&] { ex_a.set_addr(srf_a.slot(), d3.dev_addr); },
+                      "SRF slot in set_addr")) return 1;
+
+    // Unused unbound slot does NOT block launch, AND set_addr on it also succeeds
+    ex_b.set_addr(sb, d3.dev_addr);
+    stream.launch(ex_b);
+    stream.sync();
+    ex_b.set_addr(sb_unused, d3.dev_addr);  // clean no-op, no Catch-22 error
+    stream.launch(ex_b);
+    stream.sync();
+
+    // Runtime aliasing check: MME writes s1, TPC reads s2 (unordered distinct slots)
+    Graph g_alias;
+    AddrRef s1 = g_alias.param_addr();
+    AddrRef s2 = g_alias.param_addr();
+    g_alias.add_gemm({d1.dev_addr, d1.dev_addr, s1, M, N, K,
+                      DType::BF16, DType::BF16, true});
+    TpcLaunchParams lp;
+    lp.grid = {N / 128u, M, 1, 1, 1};
+    lp.box  = {N / 128u, 4u, 1, 1, 1};
+    lp.srfs = {SrfArg::f32(1.0f), SrfArg::f32(0.0f)};
+    g_alias.add_tpc(k_ep,
+                    {TensorDesc::read(s2, DType::BF16, {N, M}),
+                     TensorDesc::write(d2.dev_addr, DType::BF16, {N, M})},
+                    lp);
+    auto ex_alias = g_alias.compile(*dev);
+
+    // Binding s1 and s2 to SAME address -> launch MUST reject!
+    ex_alias.set_addr(s1, d3.dev_addr);
+    ex_alias.set_addr(s2, d3.dev_addr);
+    if (!expect_throw([&] { stream.launch(ex_alias); },
+                      "two distinct slots bound to same address")) return 1;
+
+    // Binding s1 (MME write) to fixed concrete buffer d2 (TPC write) -> launch MUST reject!
+    ex_alias.set_addr(s1, d2.dev_addr);
+    ex_alias.set_addr(s2, d3.dev_addr);
+    if (!expect_throw([&] { stream.launch(ex_alias); },
+                      "PatchSlot overlapping fixed concrete buffer")) return 1;
+
+    // Clean disjoint binding -> PASS, then SWAP (s1 <-> s2) -> MUST PASS without intermediate rejection!
+    auto d4 = dev->alloc_hbm(M * N * 2, 256);
+    ex_alias.set_addr(s1, d3.dev_addr);
+    ex_alias.set_addr(s2, d4.dev_addr);
+    stream.launch(ex_alias);
+    // Swap: intermediate state has s1==s2==d4, final state has s1==d4, s2==d3!
+    ex_alias.set_addr(s1, d4.dev_addr);
+    ex_alias.set_addr(s2, d3.dev_addr);
+    stream.launch(ex_alias);
+    stream.sync();
+
+    printf("  Test E (Cross-graph slot + unused slot + slot swap + aliasing rejection) PASS!\n");
   }
 
   printf("=== TEST 04 PASSED ===\n");

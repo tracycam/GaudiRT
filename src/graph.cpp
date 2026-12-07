@@ -42,60 +42,24 @@ size_t align_up(size_t v, size_t align) {
 }
 
 // -----------------------------------------------------------------------------
-// Deterministic Interval Hazard Engine (RAW / WAR / WAW -> Hardware Virtual SOB)
+// Helpers
 // -----------------------------------------------------------------------------
-struct Interval {
-  uint32_t domain = 0;  // 0 = concrete uint64 VA space; >0 = PatchSlot id (int64 offset space)
-  uint64_t u_lo = 0;
-  uint64_t u_hi = 0;
-  int64_t s_lo = 0;
-  int64_t s_hi = 0;
-
-  static Interval make(const AddrRef& ref, size_t bytes) {
-    Interval iv{};
-    iv.domain = ref.patch_id;
-    if (ref.patch_id == 0) {
-      iv.u_lo = ref.addr;
-      iv.u_hi = ref.addr + bytes;
-    } else {
-      iv.s_lo = ref.patch_offset;
-      iv.s_hi = ref.patch_offset + static_cast<int64_t>(bytes);
+uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
+  if (offset < 0) {
+    const uint64_t mag = static_cast<uint64_t>(-offset);
+    if (mag > base) {
+      throw std::invalid_argument("PatchSlot negative offset underflows base address");
     }
-    return iv;
+    return base - mag;
   }
-
-  bool empty() const { return domain == 0 ? (u_lo >= u_hi) : (s_lo >= s_hi); }
-
-  bool overlaps(const Interval& o) const {
-    if (domain != o.domain || empty() || o.empty()) return false;
-    if (domain == 0) return u_lo < o.u_hi && o.u_lo < u_hi;
-    return s_lo < o.s_hi && o.s_lo < s_hi;
+  const uint64_t pos = static_cast<uint64_t>(offset);
+  if (base > UINT64_MAX - pos) {
+    throw std::invalid_argument("PatchSlot offset overflows 64-bit address space");
   }
+  return base + pos;
+}
 
-  bool exact_same(const Interval& o) const {
-    if (domain != o.domain) return false;
-    return domain == 0 ? (u_lo == o.u_lo && u_hi == o.u_hi)
-                       : (s_lo == o.s_lo && s_hi == o.s_hi);
-  }
-};
-
-struct OpStamp {
-  uint16_t tpc = 0;
-  uint16_t mme = 0;
-  uint16_t edma = 0;
-
-  void merge(const OpStamp& o) {
-    tpc = std::max(tpc, o.tpc);
-    mme = std::max(mme, o.mme);
-    edma = std::max(edma, o.edma);
-  }
-};
-
-struct AccessRec {
-  Interval region;
-  OpStamp stamp;
-  bool is_write = false;
-};
+std::atomic<uint64_t> g_next_graph_id{1};
 
 // -----------------------------------------------------------------------------
 // ECB & QMAN Binary Emitters
@@ -262,7 +226,8 @@ void emit_tpc_tensor_wregs(std::vector<uint8_t>& out, uint32_t tensor_idx,
   }
 }
 
-size_t encode_virtual_sobs_delta(const OpStamp& wait, OpStamp& prev_waited,
+size_t encode_virtual_sobs_delta(const detail::OpStamp& wait,
+                                 detail::OpStamp& prev_waited,
                                  uint8_t& bitmap_out, virt_sob_ids_t& ids_out) {
   bitmap_out = 0;
   std::memset(&ids_out, 0, sizeof(ids_out));
@@ -299,7 +264,7 @@ size_t encode_virtual_sobs_delta(const OpStamp& wait, OpStamp& prev_waited,
 
 struct MmeOpRec {
   MmeActivationPair pair;
-  OpStamp wait;
+  detail::OpStamp wait;
   AddrRef addr_a;
   AddrRef addr_b;
   AddrRef addr_c;
@@ -309,7 +274,7 @@ struct TpcOpRec {
   uint64_t kernel_addr = 0;
   std::vector<TensorDesc> tensors;
   TpcLaunchParams params;
-  OpStamp wait;
+  detail::OpStamp wait;
 };
 
 uint64_t read_desc_u64(const Gaudi2MmeDesc& d, size_t word_idx) {
@@ -321,6 +286,35 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
                      const std::vector<TpcOpRec>& tpc_ops) {
   PackedGraph out{};
 
+  auto mme_is_patched = [](const MmeOpRec& op) {
+    return op.addr_a.is_patched() || op.addr_b.is_patched() || op.addr_c.is_patched();
+  };
+  auto tpc_is_patched = [](const TpcOpRec& op) {
+    for (const auto& t : op.tensors) {
+      if (t.addr.is_patched()) return true;
+    }
+    for (const auto& s : op.params.srfs) {
+      if (s.is_patched()) return true;
+    }
+    return false;
+  };
+
+  // Gaudi2 Engine ARC static CQ shares upper 32 bits (CQ_PTR_HI) across base[0]
+  // and base[1]. When ALL ops are patched (no immutable ops), emit patched ops
+  // directly on base[0] (addr_index=0) so base[0] always programs CQ_PTR_HI!
+  // When both immutable and patched ops exist, Graph::compile() places base[0]
+  // in host_shared alongside the Stream ring (base[1]) so both share 0xfff0f800.
+  bool has_any_immutable = false;
+  for (const auto& op : mme_ops) {
+    if (!mme_is_patched(op)) { has_any_immutable = true; break; }
+  }
+  if (!has_any_immutable) {
+    for (const auto& op : tpc_ops) {
+      if (!tpc_is_patched(op)) { has_any_immutable = true; break; }
+    }
+  }
+  const uint8_t patched_addr_index = has_any_immutable ? 1u : 0u;
+
   // 1. Emit MME ECB lists (Dynamic + Static[MME0] + Static[MME1])
   if (!mme_ops.empty()) {
     EcbWriter mme_dyn(/*topology_start=*/true);
@@ -329,16 +323,20 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
 
     mme_dyn.push_nop(/*switch_cq=*/true, /*yield=*/false);
 
-    OpStamp mme_prev_wait{};
+    detail::OpStamp mme_prev_wait{};
     for (size_t idx = 0; idx < mme_ops.size(); ++idx) {
       const MmeOpRec& op = mme_ops[idx];
       const uint32_t wd_slot = static_cast<uint32_t>(idx % WD_CTXT_COUNT);
+      const bool is_patched = mme_is_patched(op);
+      std::vector<uint8_t>& blob_vec =
+          is_patched ? out.patched_blobs : out.immutable_blobs;
+      const uint8_t addr_index = is_patched ? patched_addr_index : 0u;
 
       size_t blob_offs[2]{};
       size_t blob_sizes[2]{};
       for (int core = 0; core < 2; ++core) {
-        const size_t off = align_up(out.static_blobs.size(), 8);
-        out.static_blobs.resize(off, 0);
+        const size_t off = align_up(blob_vec.size(), 8);
+        blob_vec.resize(off, 0);
         std::vector<uint8_t> qman;
         qman.reserve(sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc));
         const size_t desc_off =
@@ -346,11 +344,11 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
                            op.pair.mme[core].words.data(),
                            Gaudi2MmeDesc::kNumDwords,
                            /*swtc=*/true, /*mb=*/true, /*eb=*/false);
-        out.static_blobs.insert(out.static_blobs.end(), qman.begin(), qman.end());
+        blob_vec.insert(blob_vec.end(), qman.begin(), qman.end());
         blob_offs[core] = off;
         blob_sizes[core] = qman.size();
 
-        // Record hot-patch targets for COUT0 (words[2..3]), A (words[4..5]), B (words[6..7]).
+        // Record hot-patch targets inside patched_blobs (base[1]) for COUT0, A, B.
         const size_t base = off + desc_off;
         auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx) {
           if (!ref.is_patched()) return;
@@ -369,13 +367,14 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
         record_mme_patch(op.addr_b, 6u);
       }
 
-      auto push_mme_sdesc = [](EcbWriter& w, uint8_t cpu_idx, size_t sz, size_t off) {
+      auto push_mme_sdesc = [addr_index](EcbWriter& w, uint8_t cpu_idx,
+                                         size_t sz, size_t off) {
         eng_arc_cmd_static_desc_v2_t sdesc{};
         sdesc.cmd_type = ECB_CMD_STATIC_DESC_V2;
         sdesc.yield = 1;
         sdesc.cpu_index = cpu_idx;
         sdesc.size = static_cast<uint32_t>(sz);
-        sdesc.addr_index = 0;
+        sdesc.addr_index = addr_index;
         sdesc.addr_offset = static_cast<uint32_t>(off);
         w.push(&sdesc, sizeof(sdesc));
       };
@@ -452,13 +451,18 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
 
     tpc_dyn.push_nop(/*switch_cq=*/true, /*yield=*/false);
 
-    OpStamp tpc_prev_wait{};
+    detail::OpStamp tpc_prev_wait{};
     for (size_t idx = 0; idx < tpc_ops.size(); ++idx) {
       const TpcOpRec& op = tpc_ops[idx];
       const uint32_t wd_slot = static_cast<uint32_t>(idx % WD_CTXT_COUNT);
 
-      const size_t blob_off = align_up(out.static_blobs.size(), 8);
-      out.static_blobs.resize(blob_off, 0);
+      const bool is_patched = tpc_is_patched(op);
+      std::vector<uint8_t>& blob_vec =
+          is_patched ? out.patched_blobs : out.immutable_blobs;
+      const uint8_t addr_index = is_patched ? patched_addr_index : 0u;
+
+      const size_t blob_off = align_up(blob_vec.size(), 8);
+      blob_vec.resize(blob_off, 0);
 
       std::vector<uint8_t> op_qman;
       for (uint32_t t = 0; t < op.tensors.size(); ++t) {
@@ -512,14 +516,14 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
       if (op_qman.size() > 8191) {
         throw std::runtime_error("Single TPC static descriptor exceeds 8191B limit");
       }
-      out.static_blobs.insert(out.static_blobs.end(), op_qman.begin(), op_qman.end());
+      blob_vec.insert(blob_vec.end(), op_qman.begin(), op_qman.end());
 
       eng_arc_cmd_static_desc_v2_t sdesc{};
       sdesc.cmd_type = ECB_CMD_STATIC_DESC_V2;
       sdesc.yield = 1;
       sdesc.cpu_index = CPU_INDEX_ALL;
       sdesc.size = static_cast<uint32_t>(op_qman.size());
-      sdesc.addr_index = 0;
+      sdesc.addr_index = addr_index;
       sdesc.addr_offset = static_cast<uint32_t>(blob_off);
       tpc_stat.push(&sdesc, sizeof(sdesc));
 
@@ -633,7 +637,7 @@ PackedGraph pack_single_gemm(const GemmParams& params) {
   std::vector<MmeOpRec> mme_ops;
   mme_ops.reserve(acts.size());
   for (const auto& pair : acts) {
-    mme_ops.push_back(MmeOpRec{pair, OpStamp{}, params.addr_a, params.addr_b, params.addr_c});
+    mme_ops.push_back(MmeOpRec{pair, detail::OpStamp{}, params.addr_a, params.addr_b, params.addr_c});
   }
   return pack_ops(mme_ops, {});
 }
@@ -663,68 +667,59 @@ PackedGraph pack_single_tpc(const TpcKernel& kernel,
 }
 
 // -----------------------------------------------------------------------------
-// Graph::Impl (Deterministic Automatic RAW / WAR / WAW Hazard Tracker)
+// Graph::Impl (Single-source-of-truth HazardEngine + Kernel & Slot Ownership)
 // -----------------------------------------------------------------------------
 struct Graph::Impl {
+  uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
-  std::vector<AccessRec> history;
-  // Transitive closure of completed stamps for each 1-based op index (index 0 = empty).
-  std::vector<OpStamp> mme_trans{OpStamp{}};
-  std::vector<OpStamp> tpc_trans{OpStamp{}};
-  OpStamp barrier_stamp{};
+  detail::HazardEngine hazard;
+  std::vector<std::shared_ptr<Buffer>> kernel_refs;
+
   uint32_t next_patch_id = 1;
-  std::vector<uint8_t> patch_initially_bound{1};  // index 0 unused
+  std::vector<PatchSlotKind> slot_kinds{PatchSlotKind::None};
+  std::vector<uint8_t> patch_required{0};
+  std::vector<uint8_t> patch_initially_bound{1};
+  std::vector<uint64_t> patch_initial_bases{0};
 
-  OpStamp transitive_closure(const OpStamp& s) const {
-    OpStamp out = s;
-    if (s.mme > 0 && s.mme < mme_trans.size()) out.merge(mme_trans[s.mme]);
-    if (s.tpc > 0 && s.tpc < tpc_trans.size()) out.merge(tpc_trans[s.tpc]);
-    return out;
+  void validate_addr_ref(const AddrRef& ref) const {
+    if (!ref.is_patched()) return;
+    if (ref.graph_id != graph_id || ref.patch_id >= slot_kinds.size()) {
+      throw std::invalid_argument(
+          "AddrRef PatchSlot does not belong to this Graph");
+    }
+    if (slot_kinds[ref.patch_id] != PatchSlotKind::Addr) {
+      throw std::invalid_argument(
+          "PatchSlot used as AddrRef is not an address parameter");
+    }
   }
 
-  OpStamp compute_wait(const std::vector<Interval>& reads,
-                       const std::vector<Interval>& writes) const {
-    OpStamp wait = barrier_stamp;
-    for (const auto& r : reads) {
-      for (const auto& rec : history) {
-        if (rec.is_write && rec.region.overlaps(r)) {
-          wait.merge(rec.stamp);  // RAW
-        }
-      }
+  void validate_srf_arg(const SrfArg& srf) const {
+    if (!srf.is_patched()) return;
+    if (srf.graph_id != graph_id || srf.patch_id >= slot_kinds.size()) {
+      throw std::invalid_argument(
+          "SrfArg PatchSlot does not belong to this Graph");
     }
-    for (const auto& w : writes) {
-      for (const auto& rec : history) {
-        if (rec.region.overlaps(w)) {
-          wait.merge(rec.stamp);  // WAR & WAW
-        }
-      }
+    if (slot_kinds[srf.patch_id] != PatchSlotKind::Srf) {
+      throw std::invalid_argument(
+          "PatchSlot used as SrfArg is not an SRF parameter");
     }
-    // Transitive reduction: drop any engine wait already subsumed by another wait.
-    if (wait.tpc > 0 && wait.mme > 0) {
-      if (tpc_trans[wait.tpc].mme >= wait.mme) {
-        wait.mme = 0;
-      } else if (mme_trans[wait.mme].tpc >= wait.tpc) {
-        wait.tpc = 0;
-      }
-    }
-    return wait;
   }
 
-  void record_accesses(const std::vector<Interval>& reads,
-                       const std::vector<Interval>& writes,
-                       const OpStamp& stamp) {
-    // Prune superseded exact-region entries on write to keep history compact.
-    for (const auto& w : writes) {
-      history.erase(
-          std::remove_if(history.begin(), history.end(),
-                         [&](const AccessRec& r) { return r.region.exact_same(w); }),
-          history.end());
-      history.push_back(AccessRec{w, stamp, /*is_write=*/true});
+  void mark_addr_used(const AddrRef& ref) {
+    if (ref.is_patched()) patch_required[ref.patch_id] = 1u;
+  }
+
+  void mark_srf_used(const SrfArg& srf) {
+    if (srf.is_patched()) patch_required[srf.patch_id] = 1u;
+  }
+
+  void retain_kernel(const std::shared_ptr<Buffer>& buf) {
+    if (!buf) return;
+    for (const auto& existing : kernel_refs) {
+      if (existing.get() == buf.get()) return;
     }
-    for (const auto& r : reads) {
-      history.push_back(AccessRec{r, stamp, /*is_write=*/false});
-    }
+    kernel_refs.push_back(buf);
   }
 };
 
@@ -739,14 +734,20 @@ bool Graph::empty() const {
 
 AddrRef Graph::param_addr(uint64_t initial_addr) {
   const uint32_t pid = impl_->next_patch_id++;
+  impl_->slot_kinds.push_back(PatchSlotKind::Addr);
+  impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(initial_addr != 0 ? 1u : 0u);
-  return AddrRef(initial_addr, pid, 0);
+  impl_->patch_initial_bases.push_back(initial_addr);
+  return AddrRef(initial_addr, impl_->graph_id, pid, 0);
 }
 
 SrfArg Graph::param_srf(uint32_t initial_val) {
   const uint32_t pid = impl_->next_patch_id++;
+  impl_->slot_kinds.push_back(PatchSlotKind::Srf);
+  impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(1u);
-  return SrfArg(initial_val, pid);
+  impl_->patch_initial_bases.push_back(0ull);
+  return SrfArg(initial_val, impl_->graph_id, pid);
 }
 
 SrfArg Graph::param_srf_f32(float initial_val) {
@@ -756,12 +757,14 @@ SrfArg Graph::param_srf_f32(float initial_val) {
 }
 
 void Graph::barrier() {
-  impl_->barrier_stamp.mme = static_cast<uint16_t>(impl_->mme_ops.size());
-  impl_->barrier_stamp.tpc = static_cast<uint16_t>(impl_->tpc_ops.size());
-  impl_->history.clear();
+  impl_->hazard.barrier();
 }
 
 void Graph::add_gemm(const GemmParams& params) {
+  impl_->validate_addr_ref(params.addr_a);
+  impl_->validate_addr_ref(params.addr_b);
+  impl_->validate_addr_ref(params.addr_c);
+
   auto acts = build_gemm_activations(params);
   if (impl_->mme_ops.size() + acts.size() > 8191u) {
     throw std::runtime_error("Graph exceeds 8191 MME virtual SOB limit");
@@ -769,34 +772,30 @@ void Graph::add_gemm(const GemmParams& params) {
 
   const size_t in_b = dtype_size(params.dtype_in);
   const size_t out_b = dtype_size(params.dtype_out);
-  std::vector<Interval> reads = {
-      Interval::make(params.addr_a, static_cast<size_t>(params.M) * params.K * in_b),
-      Interval::make(params.addr_b, static_cast<size_t>(params.N) * params.K * in_b),
+  std::vector<detail::Interval> reads = {
+      detail::Interval::make(params.addr_a, static_cast<size_t>(params.M) * params.K * in_b),
+      detail::Interval::make(params.addr_b, static_cast<size_t>(params.N) * params.K * in_b),
   };
-  std::vector<Interval> writes = {
-      Interval::make(params.addr_c, static_cast<size_t>(params.M) * params.N * out_b),
+  std::vector<detail::Interval> writes = {
+      detail::Interval::make(params.addr_c, static_cast<size_t>(params.M) * params.N * out_b),
   };
 
-  const OpStamp wait = impl_->compute_wait(reads, writes);
+  const detail::OpStamp wait = impl_->hazard.add_op(
+      detail::EngineKind::Mme, static_cast<uint16_t>(acts.size()), reads, writes);
 
-  OpStamp trans = impl_->transitive_closure(wait);
+  impl_->mark_addr_used(params.addr_a);
+  impl_->mark_addr_used(params.addr_b);
+  impl_->mark_addr_used(params.addr_c);
+
   for (size_t i = 0; i < acts.size(); ++i) {
     MmeOpRec rec{};
     rec.pair = acts[i];
-    rec.wait = (i == 0) ? wait : OpStamp{};
+    rec.wait = (i == 0) ? wait : detail::OpStamp{};
     rec.addr_a = params.addr_a;
     rec.addr_b = params.addr_b;
     rec.addr_c = params.addr_c;
     impl_->mme_ops.push_back(rec);
-
-    OpStamp act_trans = trans;
-    act_trans.mme = static_cast<uint16_t>(impl_->mme_ops.size());
-    impl_->mme_trans.push_back(act_trans);
   }
-
-  OpStamp done{};
-  done.mme = static_cast<uint16_t>(impl_->mme_ops.size());
-  impl_->record_accesses(reads, writes, done);
 }
 
 void Graph::add_tpc(const TpcKernel& kernel,
@@ -809,10 +808,13 @@ void Graph::add_tpc(const TpcKernel& kernel,
     throw std::runtime_error("Graph exceeds 1023 TPC virtual SOB limit");
   }
 
-  std::vector<Interval> reads;
-  std::vector<Interval> writes;
+  for (const auto& t : tensors) impl_->validate_addr_ref(t.addr);
+  for (const auto& s : params.srfs) impl_->validate_srf_arg(s);
+
+  std::vector<detail::Interval> reads;
+  std::vector<detail::Interval> writes;
   for (const auto& t : tensors) {
-    const Interval iv = Interval::make(t.addr, t.byte_span());
+    const detail::Interval iv = detail::Interval::make(t.addr, t.byte_span());
     if (t.access == Access::Read || t.access == Access::ReadWrite) {
       reads.push_back(iv);
     }
@@ -821,7 +823,12 @@ void Graph::add_tpc(const TpcKernel& kernel,
     }
   }
 
-  const OpStamp wait = impl_->compute_wait(reads, writes);
+  const detail::OpStamp wait =
+      impl_->hazard.add_op(detail::EngineKind::Tpc, 1u, reads, writes);
+
+  for (const auto& t : tensors) impl_->mark_addr_used(t.addr);
+  for (const auto& s : params.srfs) impl_->mark_srf_used(s);
+  impl_->retain_kernel(TpcKernelAccess::code_buf(kernel));
 
   TpcOpRec op{};
   op.kernel_addr = kernel.code_addr();
@@ -830,13 +837,6 @@ void Graph::add_tpc(const TpcKernel& kernel,
   op.params.small_vlm = params.small_vlm || kernel.small_vlm();
   op.wait = wait;
   impl_->tpc_ops.push_back(std::move(op));
-
-  OpStamp done{};
-  done.tpc = static_cast<uint16_t>(impl_->tpc_ops.size());
-  OpStamp trans = impl_->transitive_closure(wait);
-  trans.tpc = done.tpc;
-  impl_->tpc_trans.push_back(trans);
-  impl_->record_accesses(reads, writes, done);
 }
 
 GraphExec Graph::compile(const Device& dev) const {
@@ -845,64 +845,82 @@ GraphExec Graph::compile(const Device& dev) const {
   }
 
   PackedGraph packed = pack_ops(impl_->mme_ops, impl_->tpc_ops);
-  const bool has_patches =
-      !packed.addr_patches.empty() || !packed.srf_patches.empty();
 
-  const size_t stat_sz = align_up(std::max<size_t>(packed.static_blobs.size(), 256), 256);
+  const size_t imm_raw_sz = packed.immutable_blobs.size();
+  const size_t imm_sz = imm_raw_sz > 0 ? align_up(std::max<size_t>(imm_raw_sz, 256), 256) : 0u;
   const size_t wd_sz = align_up(std::max<size_t>(packed.dynamic_wds.size(), 256), 256);
   const size_t ecb_sz = packed.ecb.size();
 
-  auto ex = std::make_unique<GraphExec::Impl>();
+  auto ex = std::make_shared<GraphExec::Impl>();
+  ex->graph_id = impl_->graph_id;
   ex->num_mme_ops = packed.num_mme_ops;
   ex->num_tpc_ops = packed.num_tpc_ops;
   ex->num_virtual_sob_waits = packed.num_virtual_sob_waits;
+  ex->immutable_blob_bytes = imm_raw_sz;
+  ex->kernel_refs = impl_->kernel_refs;
+  ex->patched_blobs_cpu = std::move(packed.patched_blobs);
   ex->addr_patches = std::move(packed.addr_patches);
   ex->srf_patches = std::move(packed.srf_patches);
+  ex->slot_kinds = impl_->slot_kinds;
+  ex->patch_required = impl_->patch_required;
   ex->patch_bound = impl_->patch_initially_bound;
+  ex->patch_bases = impl_->patch_initial_bases;
+  ex->alias_pairs = impl_->hazard.unique_alias_pairs();
+  ex->addr_dirty = !ex->alias_pairs.empty();
 
+  const bool has_patched = !ex->patched_blobs_cpu.empty();
   ex->dynamic_wd_buf = dev.impl().alloc_hbm_shared(wd_sz, 256);
   ex->ecb_buf = dev.impl().alloc_hbm_shared(ecb_sz, 256);
 
-  if (has_patches) {
-    // Patchable graphs place static_blobs in host_shared so set_addr()/set_srf()
-    // update hardware descriptors in-place (<50 ns, zero PDMA, zero recompile).
-    ex->static_blobs_buf = dev.impl().alloc_host_shared(stat_sz, 256);
-    std::memset(ex->static_blobs_buf.host_ptr, 0, stat_sz);
-    std::memcpy(ex->static_blobs_buf.host_ptr, packed.static_blobs.data(),
-                packed.static_blobs.size());
+  if (imm_sz > 0 && has_patched) {
+    // Mixed graph (both immutable and patched ops): place immutable descriptors
+    // (base[0]) in host_shared so base[0] and Stream's per-launch snapshot ring
+    // (base[1]) share the exact same upper 32-bit address required by Gaudi2's
+    // Engine ARC static CQ. Written once here (zero PDMA, never copied on launch).
+    ex->immutable_blobs_buf = dev.impl().alloc_host_shared(imm_sz, 256);
+    std::memset(ex->immutable_blobs_buf.host_ptr, 0, imm_sz);
+    std::memcpy(ex->immutable_blobs_buf.host_ptr, packed.immutable_blobs.data(),
+                imm_raw_sz);
     std::atomic_thread_fence(std::memory_order_release);
 
-    // Upload WD + ECB in one batched PDMA transfer (single sync).
     auto stage = dev.alloc_host_pinned(wd_sz + ecb_sz);
     std::memset(stage.host_ptr, 0, wd_sz + ecb_sz);
-    std::memcpy(stage.host_ptr, packed.dynamic_wds.data(), packed.dynamic_wds.size());
-    std::memcpy(static_cast<uint8_t*>(stage.host_ptr) + wd_sz,
-                packed.ecb.data(), packed.ecb.size());
+    auto* stage_u8 = static_cast<uint8_t*>(stage.host_ptr);
+    std::memcpy(stage_u8, packed.dynamic_wds.data(), packed.dynamic_wds.size());
+    std::memcpy(stage_u8 + wd_sz, packed.ecb.data(), packed.ecb.size());
     std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
     Stream& tx = dev.impl().get_sys_tx(dev);
     tx.copy_h2d(ex->dynamic_wd_buf.dev_addr, stage.dev_addr, wd_sz);
     tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + wd_sz, ecb_sz);
     tx.sync();
   } else {
-    // Non-patchable graphs place everything in HBM / hbm_shared for minimum HW latency.
-    ex->static_blobs_buf = dev.alloc_hbm(stat_sz, 256);
-    auto stage = dev.alloc_host_pinned(stat_sz + wd_sz + ecb_sz);
-    std::memset(stage.host_ptr, 0, stat_sz + wd_sz + ecb_sz);
-    std::memcpy(stage.host_ptr, packed.static_blobs.data(), packed.static_blobs.size());
-    std::memcpy(static_cast<uint8_t*>(stage.host_ptr) + stat_sz,
-                packed.dynamic_wds.data(), packed.dynamic_wds.size());
-    std::memcpy(static_cast<uint8_t*>(stage.host_ptr) + stat_sz + wd_sz,
-                packed.ecb.data(), packed.ecb.size());
+    // Pure static graph (base[0] in HBM) or all-patched graph (base[0] in ring).
+    if (imm_sz > 0) {
+      ex->immutable_blobs_buf = dev.alloc_hbm(imm_sz, 256);
+    }
+    auto stage = dev.alloc_host_pinned(imm_sz + wd_sz + ecb_sz);
+    std::memset(stage.host_ptr, 0, imm_sz + wd_sz + ecb_sz);
+    auto* stage_u8 = static_cast<uint8_t*>(stage.host_ptr);
+    if (imm_raw_sz > 0) {
+      std::memcpy(stage_u8, packed.immutable_blobs.data(), imm_raw_sz);
+    }
+    std::memcpy(stage_u8 + imm_sz, packed.dynamic_wds.data(), packed.dynamic_wds.size());
+    std::memcpy(stage_u8 + imm_sz + wd_sz, packed.ecb.data(), packed.ecb.size());
+
     std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
     Stream& tx = dev.impl().get_sys_tx(dev);
-    tx.copy_h2d(ex->static_blobs_buf.dev_addr, stage.dev_addr, stat_sz);
-    tx.copy_h2d(ex->dynamic_wd_buf.dev_addr, stage.dev_addr + stat_sz, wd_sz);
-    tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + stat_sz + wd_sz, ecb_sz);
+    if (imm_sz > 0) {
+      tx.copy_h2d(ex->immutable_blobs_buf.dev_addr, stage.dev_addr, imm_sz);
+    }
+    tx.copy_h2d(ex->dynamic_wd_buf.dev_addr, stage.dev_addr + imm_sz, wd_sz);
+    tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + imm_sz + wd_sz, ecb_sz);
     tx.sync();
   }
 
   const uint32_t ecb_base_256 = ex->ecb_buf.core_addr >> 8;
-  ex->dispatch.static_blobs_dev_addr = ex->static_blobs_buf.dev_addr;
+  ex->dispatch.immutable_blobs_dev_addr =
+      ex->immutable_blobs_buf ? ex->immutable_blobs_buf.dev_addr : 0ull;
+  ex->dispatch.patched_blobs_dev_addr = 0ull;
   ex->dispatch.dynamic_wd_dev_addr = ex->dynamic_wd_buf.dev_addr;
   ex->dispatch.barrier_target_all = dev.props().barrier_target_all;
 
@@ -932,57 +950,62 @@ GraphExec::GraphExec() = default;
 GraphExec::~GraphExec() = default;
 GraphExec::GraphExec(GraphExec&&) noexcept = default;
 GraphExec& GraphExec::operator=(GraphExec&&) noexcept = default;
-GraphExec::GraphExec(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+GraphExec::GraphExec(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   if (!impl_ || !slot.valid()) {
     throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_addr");
   }
+  if (slot.graph_id != impl_->graph_id || slot.id >= impl_->slot_kinds.size()) {
+    throw std::invalid_argument(
+        "PatchSlot does not belong to this GraphExec in set_addr()");
+  }
+  if (impl_->slot_kinds[slot.id] != PatchSlotKind::Addr) {
+    throw std::invalid_argument(
+        "PatchSlot is an SRF slot, not an address slot, in set_addr()");
+  }
   if (new_base_addr == 0) {
     throw std::invalid_argument("GraphExec::set_addr requires non-zero device address");
   }
-  auto* base = static_cast<uint8_t*>(impl_->static_blobs_buf.host_ptr);
-  if (!base) {
-    throw std::logic_error("GraphExec has no host-writable patch buffer");
+
+  if (impl_->patch_required[slot.id]) {
+    uint8_t* base = impl_->patched_blobs_cpu.data();
+    for (const auto& t : impl_->addr_patches) {
+      if (t.patch_id != slot.id) continue;
+      const uint64_t val = apply_signed_offset(new_base_addr, t.byte_offset);
+      const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFull);
+      const uint32_t hi = static_cast<uint32_t>(val >> 32);
+      std::memcpy(base + t.lo_word_off, &lo, sizeof(lo));
+      std::memcpy(base + t.hi_word_off, &hi, sizeof(hi));
+    }
+    if (!impl_->alias_pairs.empty()) {
+      impl_->addr_dirty = true;
+    }
   }
-  bool matched = false;
-  for (const auto& t : impl_->addr_patches) {
-    if (t.patch_id != slot.id) continue;
-    const uint64_t val =
-        static_cast<uint64_t>(static_cast<int64_t>(new_base_addr) + t.byte_offset);
-    const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFull);
-    const uint32_t hi = static_cast<uint32_t>(val >> 32);
-    std::memcpy(base + t.lo_word_off, &lo, sizeof(lo));
-    std::memcpy(base + t.hi_word_off, &hi, sizeof(hi));
-    matched = true;
-  }
-  if (!matched) {
-    throw std::invalid_argument("PatchSlot not referenced by any op in GraphExec");
-  }
-  if (slot.id < impl_->patch_bound.size()) {
-    impl_->patch_bound[slot.id] = 1u;
-  }
-  std::atomic_thread_fence(std::memory_order_release);
+  impl_->patch_bases[slot.id] = new_base_addr;
+  impl_->patch_bound[slot.id] = 1u;
 }
 
 void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {
   if (!impl_ || !slot.valid()) {
     throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_srf");
   }
-  auto* base = static_cast<uint8_t*>(impl_->static_blobs_buf.host_ptr);
-  if (!base) {
-    throw std::logic_error("GraphExec has no host-writable patch buffer");
+  if (slot.graph_id != impl_->graph_id || slot.id >= impl_->slot_kinds.size()) {
+    throw std::invalid_argument(
+        "PatchSlot does not belong to this GraphExec in set_srf()");
   }
-  bool matched = false;
-  for (const auto& t : impl_->srf_patches) {
-    if (t.patch_id != slot.id) continue;
-    std::memcpy(base + t.val_word_off, &new_val, sizeof(new_val));
-    matched = true;
+  if (impl_->slot_kinds[slot.id] != PatchSlotKind::Srf) {
+    throw std::invalid_argument(
+        "PatchSlot is an address slot, not an SRF slot, in set_srf()");
   }
-  if (!matched) {
-    throw std::invalid_argument("SRF PatchSlot not referenced by any op in GraphExec");
+
+  if (impl_->patch_required[slot.id]) {
+    uint8_t* base = impl_->patched_blobs_cpu.data();
+    for (const auto& t : impl_->srf_patches) {
+      if (t.patch_id != slot.id) continue;
+      std::memcpy(base + t.val_word_off, &new_val, sizeof(new_val));
+    }
   }
-  std::atomic_thread_fence(std::memory_order_release);
 }
 
 void GraphExec::set_srf_f32(PatchSlot slot, float new_val) {
@@ -1000,8 +1023,14 @@ size_t GraphExec::num_tpc_ops() const { return impl_ ? impl_->num_tpc_ops : 0; }
 size_t GraphExec::num_virtual_sob_waits() const {
   return impl_ ? impl_->num_virtual_sob_waits : 0;
 }
+size_t GraphExec::immutable_blob_bytes() const {
+  return impl_ ? impl_->immutable_blob_bytes : 0;
+}
+size_t GraphExec::patched_blob_bytes() const {
+  return impl_ ? impl_->patched_blobs_cpu.size() : 0;
+}
 bool GraphExec::has_patches() const {
-  return impl_ && (!impl_->addr_patches.empty() || !impl_->srf_patches.empty());
+  return impl_ && !impl_->patched_blobs_cpu.empty();
 }
 GraphExec::operator bool() const { return impl_ != nullptr; }
 

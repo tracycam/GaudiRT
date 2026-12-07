@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/stream.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <deque>
@@ -23,26 +24,41 @@ size_t align_up(size_t v, size_t align) {
                            std::to_string(rc) + ")");
 }
 
-void resolve_stream_names(StreamKind kind, uint32_t index,
-                          std::string& stream_name, std::string& cg_name) {
+void resolve_stream_slot_and_names(StreamKind kind, uint32_t index,
+                                   bool allow_internal, int& slot_out,
+                                   std::string& stream_name,
+                                   std::string& cg_name) {
   switch (kind) {
     case StreamKind::Compute:
       if (index > 1u) {
         throw std::invalid_argument("Gaudi2 compute stream index must be 0 or 1");
       }
+      slot_out = static_cast<int>(index);  // 0, 1
       stream_name = "compute" + std::to_string(index);
       cg_name = "compute_completion_queue" + std::to_string(index);
       return;
     case StreamKind::DmaH2D:
-      if (index > 1u) {
-        throw std::invalid_argument("Gaudi2 DmaH2D stream index must be 0 or 1");
+      if (index == 0u) {
+        slot_out = 2;
+      } else if (index == 1u && allow_internal) {
+        slot_out = 3;
+      } else {
+        throw std::invalid_argument(
+            "Public Gaudi2 DmaH2D stream only supports index 0 "
+            "(index 1 is reserved for Device internal synchronous DMA)");
       }
       stream_name = "pdma_tx" + std::to_string(index);
       cg_name = "pdma_tx_completion_queue" + std::to_string(index);
       return;
     case StreamKind::DmaD2H:
-      if (index > 1u) {
-        throw std::invalid_argument("Gaudi2 DmaD2H stream index must be 0 or 1");
+      if (index == 0u) {
+        slot_out = 4;
+      } else if (index == 1u && allow_internal) {
+        slot_out = 5;
+      } else {
+        throw std::invalid_argument(
+            "Public Gaudi2 DmaD2H stream only supports index 0 "
+            "(index 1 is reserved for Device internal synchronous DMA)");
       }
       stream_name = "pdma_rx" + std::to_string(index);
       cg_name = "pdma_rx_completion_queue" + std::to_string(index);
@@ -51,13 +67,15 @@ void resolve_stream_names(StreamKind kind, uint32_t index,
   throw std::invalid_argument("Unknown StreamKind");
 }
 
-struct EagerRingTicket {
-  size_t lo = 0;
+struct InflightTicket {
+  size_t lo = 0;  // [lo, hi) slice inside host_shared ring (lo == hi == 0 if none)
   size_t hi = 0;
   uint64_t target = 0;
+  std::shared_ptr<GraphExec::Impl> graph_ref;
+  std::shared_ptr<Buffer> kernel_ref;
 };
 
-constexpr size_t kEagerRingBytes = 4u * 1024u * 1024u;  // 4 MiB host_shared ring
+constexpr size_t kStreamRingBytes = 8u * 1024u * 1024u;  // 8 MiB host_shared ring
 
 }  // namespace
 
@@ -65,6 +83,7 @@ struct Stream::Impl {
   const Device& dev;
   StreamKind kind = StreamKind::Compute;
   uint32_t index = 0;
+  int owned_slot = -1;
 
   scal_stream_handle_t stream = nullptr;
   scal_comp_group_handle_t cg = nullptr;
@@ -80,16 +99,36 @@ struct Stream::Impl {
   uint64_t expected_target = 0;
   uint64_t completed_target = 0;
 
-  // Lazy zero-PDMA host_shared ring buffer for Eager compute ops (gemm/tpc).
-  Buffer eager_ring;
-  size_t eager_head = 0;
-  std::deque<EagerRingTicket> eager_tickets;
+  // Lazy zero-PDMA 8 MiB host_shared ring buffer shared by:
+  //   - Eager compute ops (gemm/tpc)
+  //   - Per-launch patched descriptor snapshots (base[1]) for hot-patched GraphExecs
+  Buffer ring_buf;
+  size_t ring_head = 0;
+  std::deque<InflightTicket> inflight_tickets;
 
   // Active capture Graph when inside begin_capture() .. end_capture().
   std::unique_ptr<Graph> capture_graph;
 
   Impl(const Device& d, StreamKind k, uint32_t idx)
       : dev(d), kind(k), index(idx) {}
+
+  ~Impl() noexcept {
+    // Drain all in-flight device commands BEFORE releasing command buffers,
+    // retained GraphExec/TpcKernel resources, or the physical SCAL queue slot.
+    if (cg && expected_target > completed_target) {
+      try {
+        wait_target(expected_target);
+      } catch (...) {
+      }
+    }
+    inflight_tickets.clear();
+    ring_buf.reset();
+    ccb_buf.reset();
+    if (owned_slot >= 0) {
+      dev.impl().release_stream_slot(owned_slot);
+      owned_slot = -1;
+    }
+  }
 
   void write_nop_padding(size_t pad_bytes) {
     if (pad_bytes == 0) return;
@@ -135,8 +174,9 @@ struct Stream::Impl {
       throw_rc("scal_completion_group_wait", rc);
     }
     completed_target = target;
-    while (!eager_tickets.empty() && eager_tickets.front().target <= completed_target) {
-      eager_tickets.pop_front();
+    while (!inflight_tickets.empty() &&
+           inflight_tickets.front().target <= completed_target) {
+      inflight_tickets.pop_front();
     }
   }
 
@@ -157,24 +197,93 @@ struct Stream::Impl {
     return expected_target;
   }
 
+  std::pair<size_t, size_t> reserve_ring_slice(size_t bytes) {
+    if (!ring_buf) {
+      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256);
+      ring_head = 0;
+    }
+    if (bytes > kStreamRingBytes) {
+      throw std::runtime_error(
+          "Payload exceeds 8 MiB Stream host_shared ring buffer");
+    }
+    if (ring_head + bytes > kStreamRingBytes) {
+      ring_head = 0;
+    }
+    const size_t lo = ring_head;
+    const size_t hi = lo + bytes;
+
+    // Backpressure wait ONLY if any active ring ticket overlaps [lo, hi).
+    uint64_t need_target = 0;
+    for (const auto& t : inflight_tickets) {
+      if (t.lo < t.hi && t.lo < hi && lo < t.hi) {
+        need_target = std::max(need_target, t.target);
+      }
+    }
+    if (need_target > completed_target) {
+      wait_target(need_target);
+    }
+    return {lo, hi};
+  }
+
   uint64_t dispatch(const DispatchMeta& meta) {
+    if (!meta.has_mme && !meta.has_tpc) {
+      throw std::invalid_argument("DispatchMeta has neither MME nor TPC ops");
+    }
+    if (meta.dynamic_wd_dev_addr == 0 ||
+        (meta.immutable_blobs_dev_addr == 0 && meta.patched_blobs_dev_addr == 0)) {
+      throw std::invalid_argument("DispatchMeta missing required recipe base addresses");
+    }
+
     struct alignas(4) UpdateBase2Cmd {
       sched_arc_cmd_update_recipe_base_v2_t hdr;
       uint64_t addrs[2];
     } __attribute__((packed));
+    struct alignas(4) UpdateBase3Cmd {
+      sched_arc_cmd_update_recipe_base_v2_t hdr;
+      uint64_t addrs[3];
+    } __attribute__((packed));
+    static_assert(sizeof(UpdateBase2Cmd) == 24, "Unexpected UpdateBase2Cmd size");
+    static_assert(sizeof(UpdateBase3Cmd) == 32, "Unexpected UpdateBase3Cmd size");
 
-    UpdateBase2Cmd upd{};
-    upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
-    upd.hdr.num_recipe_addrs = 2;
-    upd.hdr.recipe_base_index0 = 0;
-    upd.hdr.recipe_base_index1 = 2;
     uint32_t ng = 0;
-    if (meta.has_mme) upd.hdr.engine_group_type[ng++] = SCAL_MME_COMPUTE_GROUP;
-    if (meta.has_tpc) upd.hdr.engine_group_type[ng++] = SCAL_TPC_COMPUTE_GROUP;
-    upd.hdr.num_engine_group_type = ng;
-    upd.addrs[0] = meta.static_blobs_dev_addr;
-    upd.addrs[1] = meta.dynamic_wd_dev_addr;
-    push_cmd(&upd, sizeof(upd));
+    uint8_t groups[4]{};
+    if (meta.has_mme) groups[ng++] = SCAL_MME_COMPUTE_GROUP;
+    if (meta.has_tpc) groups[ng++] = SCAL_TPC_COMPUTE_GROUP;
+
+    if (meta.immutable_blobs_dev_addr != 0 && meta.patched_blobs_dev_addr != 0) {
+      if ((meta.immutable_blobs_dev_addr >> 32) !=
+          (meta.patched_blobs_dev_addr >> 32)) {
+        throw std::logic_error(
+            "Gaudi2 static CQ requires base[0] and base[1] to share upper 32 bits");
+      }
+      UpdateBase3Cmd upd{};
+      upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
+      upd.hdr.num_recipe_addrs = 3;
+      upd.hdr.recipe_base_index0 = 0;  // host_shared immutable descriptors
+      upd.hdr.recipe_base_index1 = 1;  // host_shared ring patched snapshot
+      upd.hdr.recipe_base_index2 = 2;  // hbm_shared dynamic WDs
+      upd.hdr.num_engine_group_type = ng;
+      for (uint32_t i = 0; i < ng; ++i) upd.hdr.engine_group_type[i] = groups[i];
+      upd.addrs[0] = meta.immutable_blobs_dev_addr;
+      upd.addrs[1] = meta.patched_blobs_dev_addr;
+      upd.addrs[2] = meta.dynamic_wd_dev_addr;
+      push_cmd(&upd, sizeof(upd));
+    } else {
+      // Pure static (base[0]=HBM) OR all-patched (base[0]=ring snapshot):
+      // always program base[0] so Engine ARC updates both CQ_PTR_HI and CQ_PTR_LO.
+      UpdateBase2Cmd upd{};
+      upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
+      upd.hdr.num_recipe_addrs = 2;
+      upd.hdr.recipe_base_index0 = 0;
+      upd.hdr.recipe_base_index1 = 2;
+      upd.hdr.num_engine_group_type = ng;
+      for (uint32_t i = 0; i < ng; ++i) upd.hdr.engine_group_type[i] = groups[i];
+      upd.addrs[0] = (meta.immutable_blobs_dev_addr != 0)
+                         ? meta.immutable_blobs_dev_addr
+                         : meta.patched_blobs_dev_addr;
+      upd.addrs[1] = meta.dynamic_wd_dev_addr;
+      push_cmd(&upd, sizeof(upd));
+    }
 
     sched_arc_cmd_alloc_barrier_v2_t ab{};
     ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
@@ -231,50 +340,32 @@ struct Stream::Impl {
     return target;
   }
 
-  // Zero-PDMA eager execution via pre-allocated 4 MiB host_shared ring buffer.
-  void dispatch_eager(const PackedGraph& packed) {
-    if (!eager_ring) {
-      eager_ring = dev.impl().alloc_host_shared(kEagerRingBytes, 256);
-      eager_head = 0;
-    }
-    const size_t stat_sz = align_up(std::max<size_t>(packed.static_blobs.size(), 256), 256);
-    const size_t wd_sz = align_up(std::max<size_t>(packed.dynamic_wds.size(), 256), 256);
+  // Zero-PDMA eager execution via pre-allocated 8 MiB host_shared ring buffer.
+  void dispatch_eager(const PackedGraph& packed,
+                      std::shared_ptr<Buffer> kernel_ref) {
+    const size_t stat_sz =
+        align_up(std::max<size_t>(packed.immutable_blobs.size(), 256), 256);
+    const size_t wd_sz =
+        align_up(std::max<size_t>(packed.dynamic_wds.size(), 256), 256);
     const size_t ecb_sz = align_up(packed.ecb.size(), 256);
     const size_t total = stat_sz + wd_sz + ecb_sz;
-    if (total > kEagerRingBytes) {
-      throw std::runtime_error("Single eager op exceeds 4 MiB host_shared ring");
-    }
 
-    if (eager_head + total > kEagerRingBytes) {
-      eager_head = 0;
-    }
-    const size_t lo = eager_head;
-    const size_t hi = lo + total;
+    const auto [lo, hi] = reserve_ring_slice(total);
 
-    // Wait only if any active ring ticket still overlaps [lo, hi).
-    uint64_t need_target = 0;
-    for (const auto& t : eager_tickets) {
-      if (t.lo < hi && lo < t.hi) {
-        need_target = std::max(need_target, t.target);
-      }
-    }
-    if (need_target > completed_target) {
-      wait_target(need_target);
-    }
-
-    auto* dst = static_cast<uint8_t*>(eager_ring.host_ptr) + lo;
-    std::memcpy(dst, packed.static_blobs.data(), packed.static_blobs.size());
+    auto* dst = static_cast<uint8_t*>(ring_buf.host_ptr) + lo;
+    std::memcpy(dst, packed.immutable_blobs.data(), packed.immutable_blobs.size());
     std::memcpy(dst + stat_sz, packed.dynamic_wds.data(), packed.dynamic_wds.size());
     std::memcpy(dst + stat_sz + wd_sz, packed.ecb.data(), packed.ecb.size());
     std::atomic_thread_fence(std::memory_order_release);
 
     DispatchMeta meta{};
-    meta.static_blobs_dev_addr = eager_ring.dev_addr + lo;
-    meta.dynamic_wd_dev_addr = eager_ring.dev_addr + lo + stat_sz;
+    meta.immutable_blobs_dev_addr = ring_buf.dev_addr + lo;
+    meta.patched_blobs_dev_addr = 0ull;
+    meta.dynamic_wd_dev_addr = ring_buf.dev_addr + lo + stat_sz;
     meta.barrier_target_all = dev.props().barrier_target_all;
 
     const uint32_t ecb_core_256 =
-        static_cast<uint32_t>((eager_ring.core_addr + lo + stat_sz + wd_sz) >> 8);
+        static_cast<uint32_t>((ring_buf.core_addr + lo + stat_sz + wd_sz) >> 8);
     meta.has_mme = packed.has_mme;
     if (packed.has_mme) {
       meta.mme_dyn_ecb_core_addr_256 = ecb_core_256 + packed.mme_dyn_ecb_off_256;
@@ -292,8 +383,9 @@ struct Stream::Impl {
     }
 
     const uint64_t target = dispatch(meta);
-    eager_tickets.push_back(EagerRingTicket{lo, hi, target});
-    eager_head = hi;
+    inflight_tickets.push_back(
+        InflightTicket{lo, hi, target, {}, std::move(kernel_ref)});
+    ring_head = hi;
   }
 
   uint64_t submit_pdma(uint64_t src_addr, uint64_t dst_addr, size_t bytes,
@@ -329,92 +421,79 @@ struct Stream::Impl {
   }
 };
 
-// -----------------------------------------------------------------------------
-// Internal bridge helpers
-// -----------------------------------------------------------------------------
-void stream_wait_target(Stream& s, uint64_t target, uint64_t timeout_us) {
-  s.impl().wait_target(target, timeout_us);
-}
+namespace {
 
-uint64_t stream_dispatch_graph(Stream& s, const DispatchMeta& meta) {
-  return s.impl().dispatch(meta);
-}
-
-// -----------------------------------------------------------------------------
-// Event
-// -----------------------------------------------------------------------------
-void Event::sync(uint64_t timeout_us) const {
-  if (stream_ && target_ > 0) {
-    stream_wait_target(*stream_, target_, timeout_us);
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Stream
-// -----------------------------------------------------------------------------
-Stream::Stream(const Device& dev, StreamKind kind, uint32_t index)
-    : impl_(std::make_unique<Impl>(dev, kind, index)) {
+std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
+                                                 StreamKind kind,
+                                                 uint32_t index,
+                                                 bool allow_internal) {
+  int slot = -1;
   std::string stream_name, cg_name;
-  resolve_stream_names(kind, index, stream_name, cg_name);
+  resolve_stream_slot_and_names(kind, index, allow_internal, slot, stream_name,
+                                cg_name);
+
+  auto impl = std::make_shared<Stream::Impl>(dev, kind, index);
+  dev.impl().acquire_stream_slot(slot, stream_name.c_str());
+  impl->owned_slot = slot;
 
   int rc = scal_get_stream_handle_by_name(dev.impl().scal, stream_name.c_str(),
-                                          &impl_->stream);
-  if (rc != SCAL_SUCCESS || !impl_->stream) {
+                                          &impl->stream);
+  if (rc != SCAL_SUCCESS || !impl->stream) {
     throw_rc(("scal_get_stream_handle_by_name(" + stream_name + ")").c_str(), rc);
   }
 
   rc = scal_get_completion_group_handle_by_name(dev.impl().scal, cg_name.c_str(),
-                                                &impl_->cg);
-  if (rc != SCAL_SUCCESS || !impl_->cg) {
+                                                &impl->cg);
+  if (rc != SCAL_SUCCESS || !impl->cg) {
     throw_rc(("scal_get_completion_group_handle_by_name(" + cg_name + ")").c_str(), rc);
   }
 
-  rc = scal_completion_group_get_infoV3(impl_->cg, &impl_->cg_info);
+  rc = scal_completion_group_get_infoV3(impl->cg, &impl->cg_info);
   if (rc != SCAL_SUCCESS) {
     throw_rc("scal_completion_group_get_infoV3", rc);
   }
 
-  impl_->ccb_buf = dev.impl().alloc_host_shared(impl_->ccb_size, 4096);
-  impl_->ccb_host = static_cast<uint8_t*>(impl_->ccb_buf.host_ptr);
-  std::memset(impl_->ccb_host, 0, impl_->ccb_size);
+  impl->ccb_buf = dev.impl().alloc_host_shared(impl->ccb_size, 4096);
+  impl->ccb_host = static_cast<uint8_t*>(impl->ccb_buf.host_ptr);
+  std::memset(impl->ccb_host, 0, impl->ccb_size);
 
   rc = scal_stream_set_commands_buffer(
-      impl_->stream, BufferAccess::raw(impl_->ccb_buf));
+      impl->stream, BufferAccess::raw(impl->ccb_buf));
   if (rc != SCAL_SUCCESS) {
     throw_rc("scal_stream_set_commands_buffer", rc);
   }
 
-  rc = scal_stream_set_priority(impl_->stream, SCAL_HIGH_PRIORITY_STREAM);
+  rc = scal_stream_set_priority(impl->stream, SCAL_HIGH_PRIORITY_STREAM);
   if (rc != SCAL_SUCCESS) {
     throw_rc("scal_stream_set_priority", rc);
   }
 
-  rc = scal_stream_get_info(impl_->stream, &impl_->stream_info);
+  rc = scal_stream_get_info(impl->stream, &impl->stream_info);
   if (rc != SCAL_SUCCESS) {
     throw_rc("scal_stream_get_info", rc);
   }
 
-  impl_->pi = impl_->stream_info.current_pi;
-  impl_->cmd_align =
-      impl_->stream_info.command_alignment ? impl_->stream_info.command_alignment : 256u;
-  impl_->sub_align =
-      impl_->stream_info.submission_alignment ? impl_->stream_info.submission_alignment : 2u;
+  impl->pi = impl->stream_info.current_pi;
+  impl->cmd_align =
+      impl->stream_info.command_alignment ? impl->stream_info.command_alignment : 256u;
+  impl->sub_align =
+      impl->stream_info.submission_alignment ? impl->stream_info.submission_alignment : 2u;
 
   uint64_t cur = 0;
-  if (scal_completion_group_get_expected_ctr(impl_->cg, &cur) == SCAL_SUCCESS) {
-    impl_->expected_target = cur;
+  if (scal_completion_group_get_expected_ctr(impl->cg, &cur) == SCAL_SUCCESS) {
+    impl->expected_target = cur;
   } else {
-    impl_->expected_target = impl_->cg_info.current_value;
+    impl->expected_target = impl->cg_info.current_value;
   }
-  impl_->completed_target = impl_->cg_info.current_value;
+  impl->completed_target = impl->cg_info.current_value;
 
   // Prime fresh compute streams with one empty barrier so B2B SO-set state is synchronized.
-  if (kind == StreamKind::Compute && impl_->expected_target == 0) {
+  if (kind == StreamKind::Compute && impl->expected_target == 0) {
     sched_arc_cmd_alloc_barrier_v2_t ab{};
     ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
-    ab.comp_group_index = impl_->cg_info.index_in_scheduler;
+    ab.comp_group_index = impl->cg_info.index_in_scheduler;
     ab.target_value =
-        dev.props().barrier_target_all + impl_->cg_info.force_order_inc_value;
+        dev.props().barrier_target_all + impl->cg_info.force_order_inc_value;
     ab.allocate_so_set = 0;
     ab.rel_so_set = 0;
     ab.b2b_exec_with_no_fence = 0;
@@ -423,7 +502,7 @@ Stream::Stream(const Device& dev, StreamKind kind, uint32_t index)
     ab.engine_group_type[1] = SCAL_TPC_COMPUTE_GROUP;
     ab.engine_group_type[2] = SCAL_EDMA_COMPUTE_GROUP;
     ab.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
-    impl_->push_cmd(&ab, sizeof(ab));
+    impl->push_cmd(&ab, sizeof(ab));
 
     sched_arc_cmd_dispatch_barrier_t db{};
     db.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_BARRIER;
@@ -432,173 +511,264 @@ Stream::Stream(const Device& dev, StreamKind kind, uint32_t index)
     db.engine_group_type[1] = SCAL_TPC_COMPUTE_GROUP;
     db.engine_group_type[2] = SCAL_EDMA_COMPUTE_GROUP;
     db.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
-    impl_->push_cmd(&db, sizeof(db));
+    impl->push_cmd(&db, sizeof(db));
 
-    impl_->bump_target(1);
-    impl_->submit();
-    sync();
+    const uint64_t prime_target = impl->bump_target(1);
+    impl->submit();
+    impl->wait_target(prime_target);
   }
+  return impl;
 }
 
+Stream::Impl& require_live(const std::shared_ptr<Stream::Impl>& p) {
+  if (!p) {
+    throw std::logic_error("Operation on moved-from Stream");
+  }
+  return *p;
+}
+
+}  // namespace
+
+Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
+                                             uint32_t index) {
+  return Stream(create_stream_impl(dev, kind, index, /*allow_internal=*/true));
+}
+
+// -----------------------------------------------------------------------------
+// Event (Move-safe weak reference to Stream::Impl)
+// -----------------------------------------------------------------------------
+void Event::sync(uint64_t timeout_us) const {
+  if (!valid_ || target_ == 0) return;
+  if (auto sp = impl_.lock()) {
+    sp->wait_target(target_, timeout_us);
+  }
+  // If sp is null, the originating Stream was already destroyed and its
+  // destructor drained all in-flight operations before returning.
+}
+
+// -----------------------------------------------------------------------------
+// Stream
+// -----------------------------------------------------------------------------
+Stream::Stream(const Device& dev, StreamKind kind, uint32_t index)
+    : impl_(create_stream_impl(dev, kind, index, /*allow_internal=*/false)) {}
+
+Stream::Stream(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Stream::~Stream() = default;
 Stream::Stream(Stream&&) noexcept = default;
 Stream& Stream::operator=(Stream&&) noexcept = default;
 
-StreamKind Stream::kind() const { return impl_->kind; }
+StreamKind Stream::kind() const { return require_live(impl_).kind; }
 
-bool Stream::is_capturing() const { return impl_->capture_graph != nullptr; }
+bool Stream::is_capturing() const {
+  return require_live(impl_).capture_graph != nullptr;
+}
 
 void Stream::begin_capture() {
-  if (impl_->kind != StreamKind::Compute) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
     throw std::logic_error("Stream capture is only supported on Compute streams");
   }
-  if (impl_->capture_graph) {
+  if (s.capture_graph) {
     throw std::logic_error("Stream is already capturing");
   }
-  impl_->capture_graph = std::make_unique<Graph>();
+  s.capture_graph = std::make_unique<Graph>();
 }
 
 AddrRef Stream::param_addr(uint64_t initial_addr) {
-  if (!impl_->capture_graph) {
+  auto& s = require_live(impl_);
+  if (!s.capture_graph) {
     throw std::logic_error("Stream::param_addr() requires active begin_capture()");
   }
-  return impl_->capture_graph->param_addr(initial_addr);
+  return s.capture_graph->param_addr(initial_addr);
 }
 
 SrfArg Stream::param_srf(uint32_t initial_val) {
-  if (!impl_->capture_graph) {
+  auto& s = require_live(impl_);
+  if (!s.capture_graph) {
     throw std::logic_error("Stream::param_srf() requires active begin_capture()");
   }
-  return impl_->capture_graph->param_srf(initial_val);
+  return s.capture_graph->param_srf(initial_val);
 }
 
 SrfArg Stream::param_srf_f32(float initial_val) {
-  if (!impl_->capture_graph) {
+  auto& s = require_live(impl_);
+  if (!s.capture_graph) {
     throw std::logic_error("Stream::param_srf_f32() requires active begin_capture()");
   }
-  return impl_->capture_graph->param_srf_f32(initial_val);
+  return s.capture_graph->param_srf_f32(initial_val);
 }
 
 GraphExec Stream::end_capture() {
-  if (!impl_->capture_graph) {
+  auto& s = require_live(impl_);
+  if (!s.capture_graph) {
     throw std::logic_error("Stream::end_capture() called without begin_capture()");
   }
-  auto g = std::move(impl_->capture_graph);
-  return g->compile(impl_->dev);
+  auto g = std::move(s.capture_graph);
+  return g->compile(s.dev);
 }
 
 void Stream::gemm(const GemmParams& params) {
-  if (impl_->kind != StreamKind::Compute) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
     throw std::logic_error("gemm() requires a Compute stream");
   }
-  if (impl_->capture_graph) {
-    impl_->capture_graph->add_gemm(params);
+  if (s.capture_graph) {
+    s.capture_graph->add_gemm(params);
     return;
   }
-  impl_->dispatch_eager(pack_single_gemm(params));
+  s.dispatch_eager(pack_single_gemm(params), {});
 }
 
 void Stream::tpc(const TpcKernel& kernel,
                  const std::vector<TensorDesc>& tensors,
                  const TpcLaunchParams& params) {
-  if (impl_->kind != StreamKind::Compute) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
     throw std::logic_error("tpc() requires a Compute stream");
   }
-  if (impl_->capture_graph) {
-    impl_->capture_graph->add_tpc(kernel, tensors, params);
+  if (s.capture_graph) {
+    s.capture_graph->add_tpc(kernel, tensors, params);
     return;
   }
-  impl_->dispatch_eager(pack_single_tpc(kernel, tensors, params));
+  s.dispatch_eager(pack_single_tpc(kernel, tensors, params),
+                   TpcKernelAccess::code_buf(kernel));
 }
 
 void Stream::barrier() {
-  if (impl_->kind != StreamKind::Compute) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
     throw std::logic_error("barrier() requires a Compute stream");
   }
-  if (impl_->capture_graph) {
-    impl_->capture_graph->barrier();
+  if (s.capture_graph) {
+    s.capture_graph->barrier();
   }
   // In Eager mode, each op completes with a force_order completion-group barrier,
   // so sequential ops on the same stream are already strictly FIFO-ordered.
 }
 
 void Stream::launch(const GraphExec& exec) {
-  if (impl_->kind != StreamKind::Compute) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
     throw std::logic_error("launch() requires a Compute stream");
   }
-  if (impl_->capture_graph) {
+  if (s.capture_graph) {
     throw std::logic_error("Cannot launch a compiled GraphExec while capturing");
   }
   if (!exec) {
     throw std::invalid_argument("Cannot launch an empty GraphExec");
   }
-  const auto& ex = exec.impl();
-  for (size_t pid = 1; pid < ex.patch_bound.size(); ++pid) {
-    if (!ex.patch_bound[pid]) {
+
+  auto exec_sp = exec.shared_impl();
+  const auto& ex = *exec_sp;
+
+  // 1. Only PatchSlots actually referenced by an op must be bound before launch.
+  for (size_t pid = 1; pid < ex.patch_required.size(); ++pid) {
+    if (ex.patch_required[pid] && !ex.patch_bound[pid]) {
       throw std::logic_error(
           "GraphExec::launch() called before binding PatchSlot " +
           std::to_string(pid) + " via set_addr()");
     }
   }
-  impl_->dispatch(ex.dispatch);
+
+  // 2. Validate exact unordered cross-domain alias pairs once whenever bound
+  //    addresses changed (allows swapping two slots without false intermediate
+  //    rejection; zero scan cost when only set_srf() changed or replaying).
+  if (ex.addr_dirty) {
+    detail::HazardEngine::validate_runtime_aliases(ex.alias_pairs, ex.patch_bases);
+    ex.addr_dirty = false;
+  }
+
+  // 3. Snapshot ONLY patched ops (base[1]) into this Stream's host_shared ring
+  //    so back-to-back launches with different parameters never race in-flight HW.
+  if (!ex.patched_blobs_cpu.empty()) {
+    const size_t snap_sz =
+        align_up(std::max<size_t>(ex.patched_blobs_cpu.size(), 256), 256);
+    const auto [lo, hi] = s.reserve_ring_slice(snap_sz);
+
+    auto* dst = static_cast<uint8_t*>(s.ring_buf.host_ptr) + lo;
+    std::memcpy(dst, ex.patched_blobs_cpu.data(), ex.patched_blobs_cpu.size());
+    std::atomic_thread_fence(std::memory_order_release);
+
+    DispatchMeta meta = ex.dispatch;
+    meta.patched_blobs_dev_addr = s.ring_buf.dev_addr + lo;
+    const uint64_t target = s.dispatch(meta);
+    s.inflight_tickets.push_back(
+        InflightTicket{lo, hi, target, std::move(exec_sp), {}});
+    s.ring_head = hi;
+  } else {
+    // Pure static graph: zero ring copy, still retain GraphExec::Impl until done.
+    const uint64_t target = s.dispatch(ex.dispatch);
+    s.inflight_tickets.push_back(
+        InflightTicket{0, 0, target, std::move(exec_sp), {}});
+  }
 }
 
 void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) {
-  if (impl_->kind != StreamKind::DmaH2D) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("copy_h2d() requires a StreamKind::DmaH2D stream");
   }
-  impl_->submit_pdma(src_host_dev_va, dst_dev, bytes,
-                     PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+  s.submit_pdma(src_host_dev_va, dst_dev, bytes,
+                PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
 }
 
 void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) {
-  if (impl_->kind != StreamKind::DmaD2H) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaD2H) {
     throw std::logic_error("copy_d2h() requires a StreamKind::DmaD2H stream");
   }
-  impl_->submit_pdma(src_dev, dst_host_dev_va, bytes,
-                     PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
+  s.submit_pdma(src_dev, dst_host_dev_va, bytes,
+                PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
 }
 
 void Stream::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) {
-  if (impl_->kind != StreamKind::DmaH2D) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("copy_d2d() requires a StreamKind::DmaH2D stream");
   }
   // PDMA H2D/D2D transfers do not carry an intra-engine RAW barrier between
   // consecutive PDMA_BATCH_TRANSFER commands; drain prior writes on this stream
   // so chained H2D -> D2D -> D2D maintains strict CUDA-like FIFO semantics.
-  if (impl_->expected_target > impl_->completed_target) {
+  if (s.expected_target > s.completed_target) {
     sync();
   }
-  impl_->submit_pdma(src_dev, dst_dev, bytes,
-                     PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+  s.submit_pdma(src_dev, dst_dev, bytes,
+                PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
 }
 
 void Stream::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) {
-  if (impl_->kind != StreamKind::DmaH2D) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("memset_u32() requires a StreamKind::DmaH2D stream");
   }
-  impl_->submit_pdma(value, dst_dev, bytes,
-                     PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/true);
+  s.submit_pdma(value, dst_dev, bytes,
+                PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/true);
 }
 
 Event Stream::record() {
-  if (impl_->capture_graph) {
+  auto& s = require_live(impl_);
+  if (s.capture_graph) {
     throw std::logic_error("Cannot record an Event while capturing a Graph");
   }
-  return Event(this, impl_->expected_target);
+  return Event(impl_, s.expected_target);
 }
 
 void Stream::wait(const Event& ev) {
-  if (!ev.valid() || ev.stream_ == this) return;
-  if (impl_->capture_graph) {
+  auto& self = require_live(impl_);
+  if (!ev.valid() || ev.target_ == 0) return;
+  auto src = ev.impl_.lock();
+  if (!src || src.get() == &self) return;
+  if (self.capture_graph) {
     throw std::logic_error("Cannot wait on an external Event while capturing");
   }
-  ev.sync();
+  // Stage 1 explicit contract: cross-stream wait blocks host until producer completes.
+  src->wait_target(ev.target_, 10'000'000ULL);
 }
 
 void Stream::sync(uint64_t timeout_us) {
-  if (impl_->expected_target > 0) {
-    impl_->wait_target(impl_->expected_target, timeout_us);
+  auto& s = require_live(impl_);
+  if (s.expected_target > 0) {
+    s.wait_target(s.expected_target, timeout_us);
   }
 }
 

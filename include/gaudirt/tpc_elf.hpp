@@ -3,14 +3,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "gaudirt/device.hpp"
 
 namespace gaudirt {
 
-// Minimal ELF64 .text loader for Gaudi2 TPC-C kernels compiled with `tpc-clang -march=greco`.
-// Uploads kernel machine code once into device HBM via the Device's internal DMA channel.
+struct TpcKernelAccess;
+
+// Minimal ELF32/ELF64 .text loader for Gaudi2 TPC-C kernels compiled with
+// `tpc-clang -mcpu=gaudi2`. Uploads kernel machine code once into device HBM.
+// Graphs and in-flight Eager launches retain the underlying code buffer until
+// device completion, so callers may destroy TpcKernel right after enqueue/compile.
 class TpcKernel {
  public:
   TpcKernel() = default;
@@ -21,13 +26,16 @@ class TpcKernel {
   static TpcKernel load_bytes(const Device& dev, const uint8_t* elf_bytes,
                               size_t elf_size);
 
-  uint64_t code_addr() const { return code_buf_.dev_addr; }
+  uint64_t code_addr() const { return code_buf_ ? code_buf_->dev_addr : 0ull; }
   size_t code_size() const { return code_size_; }
   bool small_vlm() const { return small_vlm_; }
-  explicit operator bool() const { return static_cast<bool>(code_buf_); }
+  explicit operator bool() const {
+    return code_buf_ && static_cast<bool>(*code_buf_);
+  }
 
  private:
-  Buffer code_buf_;
+  friend struct TpcKernelAccess;
+  std::shared_ptr<Buffer> code_buf_;
   size_t code_size_ = 0;
   bool small_vlm_ = false;
 };

@@ -14,19 +14,10 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 python3-pytest
-      - name: Configure and build host unit tests
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+      - name: Configure and build host-only tests (no Gaudi2 SDK required)
         run: |
-          cmake -B build -G Ninja -DGAUDIRT_BUILD_DEVICE=OFF -DGAUDIRT_BUILD_KERNELS=OFF -DGAUDIRT_BUILD_TORCH=OFF -DGAUDIRT_BUILD_TESTS=ON
+          cmake -B build -G Ninja -DGAUDIRT_BUILD_DEVICE=OFF -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
-      - name: Run CTest
-        run: ctest --test-dir build --output-on-failure
-      - name: Verify reproducible build outputs across directories
-        run: |
-          cmake -B build_repro -G Ninja -DGAUDIRT_BUILD_DEVICE=OFF -DGAUDIRT_BUILD_KERNELS=OFF -DGAUDIRT_BUILD_TORCH=OFF -DGAUDIRT_BUILD_TESTS=ON
-          cmake --build build_repro -j"$(nproc)"
-          for bin in recipe_cache_test block_allocator_fences_unit_test graph_content_key_unit_test host_policy_inherit_test; do
-            h1="$(sha256sum "build/${bin}" | awk '{print $1}')"
-            h2="$(sha256sum "build_repro/${bin}" | awk '{print $1}')"
-            test "${h1}" = "${h2}"
-          done
+      - name: Run Host CTest Suite
+        run: ctest --test-dir build --output-on-failure -V

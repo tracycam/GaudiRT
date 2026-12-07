@@ -147,16 +147,39 @@ Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment) const {
   return alloc_from_pool(pool_host_shared, bytes, alignment);
 }
 
+void Device::Impl::acquire_stream_slot(int slot, const char* name) const {
+  if (slot < 0 || static_cast<size_t>(slot) >= stream_slots_in_use.size()) {
+    throw std::invalid_argument("Invalid physical stream slot");
+  }
+  std::lock_guard<std::mutex> lk(stream_slot_mu);
+  if (stream_slots_in_use[static_cast<size_t>(slot)]) {
+    throw std::runtime_error(
+        std::string("Physical Gaudi2 queue '") + name +
+        "' is already owned by an active Stream");
+  }
+  stream_slots_in_use[static_cast<size_t>(slot)] = true;
+}
+
+void Device::Impl::release_stream_slot(int slot) const noexcept {
+  if (slot < 0 || static_cast<size_t>(slot) >= stream_slots_in_use.size()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(stream_slot_mu);
+  stream_slots_in_use[static_cast<size_t>(slot)] = false;
+}
+
 Stream& Device::Impl::get_sys_tx(const Device& dev) const {
   if (!sys_tx) {
-    sys_tx = std::make_unique<Stream>(dev, StreamKind::DmaH2D, /*index=*/1);
+    sys_tx = std::make_unique<Stream>(
+        StreamInternalAccess::create_internal(dev, StreamKind::DmaH2D, /*index=*/1));
   }
   return *sys_tx;
 }
 
 Stream& Device::Impl::get_sys_rx(const Device& dev) const {
   if (!sys_rx) {
-    sys_rx = std::make_unique<Stream>(dev, StreamKind::DmaD2H, /*index=*/1);
+    sys_rx = std::make_unique<Stream>(
+        StreamInternalAccess::create_internal(dev, StreamKind::DmaD2H, /*index=*/1));
   }
   return *sys_rx;
 }

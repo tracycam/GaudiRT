@@ -54,41 +54,45 @@ enum class StreamKind : uint8_t {
   DmaD2H = 2,
 };
 
-// Handle identifying a hot-patchable parameter slot inside a compiled GraphExec.
+// Handle identifying a hot-patchable parameter slot bound to a specific Graph/GraphExec.
 struct PatchSlot {
+  uint64_t graph_id = 0;
   uint32_t id = 0;
-  constexpr bool valid() const { return id != 0; }
+  constexpr bool valid() const { return graph_id != 0 && id != 0; }
 };
 
 // Device address reference: either a fixed HBM/SRAM address or a PatchSlot + byte offset.
 struct AddrRef {
   uint64_t addr = 0;         // Concrete device address (initial value if patched)
+  uint64_t graph_id = 0;     // Owning Graph id when patched (0 if fixed)
   uint32_t patch_id = 0;     // 0 = fixed; >0 = bound to PatchSlot
   int64_t patch_offset = 0;  // Byte offset relative to patched base
 
   constexpr AddrRef() = default;
   constexpr AddrRef(uint64_t fixed_addr) : addr(fixed_addr) {}
-  constexpr AddrRef(uint64_t initial_addr, uint32_t pid, int64_t off)
-      : addr(initial_addr), patch_id(pid), patch_offset(off) {}
+  constexpr AddrRef(uint64_t initial_addr, uint64_t gid, uint32_t pid,
+                    int64_t off)
+      : addr(initial_addr), graph_id(gid), patch_id(pid), patch_offset(off) {}
 
   constexpr AddrRef operator+(int64_t byte_off) const {
     return AddrRef(static_cast<uint64_t>(static_cast<int64_t>(addr) + byte_off),
-                   patch_id, patch_offset + byte_off);
+                   graph_id, patch_id, patch_offset + byte_off);
   }
 
   constexpr bool is_patched() const { return patch_id != 0; }
-  constexpr PatchSlot slot() const { return PatchSlot{patch_id}; }
+  constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
 };
 
 // TPC scalar register argument: either a fixed 32-bit constant or a PatchSlot.
 struct SrfArg {
   uint32_t value = 0;
+  uint64_t graph_id = 0;
   uint32_t patch_id = 0;
 
   constexpr SrfArg() = default;
   constexpr SrfArg(uint32_t fixed_val) : value(fixed_val) {}
-  constexpr SrfArg(uint32_t initial_val, uint32_t pid)
-      : value(initial_val), patch_id(pid) {}
+  constexpr SrfArg(uint32_t initial_val, uint64_t gid, uint32_t pid)
+      : value(initial_val), graph_id(gid), patch_id(pid) {}
 
   static SrfArg f32(float v) {
     uint32_t bits = 0;
@@ -97,7 +101,7 @@ struct SrfArg {
   }
 
   constexpr bool is_patched() const { return patch_id != 0; }
-  constexpr PatchSlot slot() const { return PatchSlot{patch_id}; }
+  constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
 };
 
 }  // namespace gaudirt

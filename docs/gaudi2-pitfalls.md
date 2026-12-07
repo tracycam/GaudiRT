@@ -55,11 +55,22 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 ## 6. `host_shared` (`ARC_REGION9_PCIE`) Direct Execution & PDMA Chained D2D RAW Ordering
 
 - **Verified Silicon Capability (`host_shared` Zero-PDMA Path)**:
-  - SCAL's `host_shared` pool (`128 MiB`, `core_base = 0x90000000`) is directly readable by **all** Gaudi2 Engine ARCs (ECB + dynamic WD contexts) and QMANs (static register blobs) over PCIe with zero PDMA upload and zero host sync.
-  - Measured on HL-225: 24×TPC op HW e2e is `4.95 µs` when descriptors reside in HBM vs `8.86 µs` when fetched from `host_shared` (PCIe fetch delta `~3.9 µs`).
-  - **Architecture Split**: Eager mode uses a 4 MiB `host_shared` ring buffer (`2.82 µs` submit, zero PDMA); static `GraphExec` resides in HBM for minimum latency; patchable `GraphExec` keeps `static_blobs` in `host_shared` for `~1.3 µs` zero-recompile hot patching (`set_addr`/`set_srf`) while keeping WD/ECB in `hbm_shared`.
+  - SCAL's `host_shared` pool (`128 MiB`, `core_base = 0x90000000`, `dev_addr = 0xfff0f800_90000000..`) is directly readable by **all** Gaudi2 Engine ARCs (ECB + dynamic WD contexts) and QMANs (static register blobs) over PCIe with zero PDMA upload and zero host sync.
+  - **Architecture Split**: Eager mode and per-launch hot-patch snapshots share an 8 MiB `host_shared` ring buffer per `Stream` with automatic ticket-overlap backpressure; pure-static `GraphExec` keeps descriptors in HBM (`base[0]`) for minimum HW latency; mixed patched `GraphExec` splits descriptors across static write-once `base[0]` (`host_shared`) and per-launch ring-snapshotted `base[1]` (`host_shared` ring, copying only patched ops — e.g. `1,472 B` out of `375 KiB` on a 256-activation graph!).
 - **PDMA Chained `H2D -> D2D -> D2D` RAW Hazard**:
   - **Symptom**: Submitting back-to-back `PDMA_BATCH_TRANSFER` commands (`copy_h2d(A)` followed immediately by `copy_d2d(B, A)`) on `pdma_tx0` without draining reads stale zeros from `A`, because `PDMA_BATCH_TRANSFER` does not insert an intra-engine memory barrier across consecutive transfers.
   - **Hard Rule**: `Stream::copy_d2d()` drains any prior uncompleted transfer on the same `DmaH2D` stream before issuing the D2D transfer, preserving strict CUDA-like FIFO semantics while leaving consecutive independent `copy_h2d()` uploads fully pipelined.
   - **Verification**: [src/stream.cpp](../src/stream.cpp), verified by `test_01_device_pdma` and `test_04_eager_capture_patch`.
+
+---
+
+## 7. `ECB_CMD_STATIC_DESC_V2` Shares `CQ_PTR_HI` Across `base[0]` and `base[1]`
+
+- **Symptom**: Launching a graph whose `ECB_CMD_STATIC_DESC_V2` uses `addr_index = 1` pointing to `host_shared` (`0xfff0f800_9004xxxx`) when `base[0]` was either uninitialized (`0x0`) or pointed to HBM (`0x10016001_5axxxxxx`) faults immediately in LowerQM with `PMMU page fault on va 0x00000000_9004xxxx` or `undefined OPCODE 0x0` at `ptr 0x10016001_9004xxxx`.
+- **Root Cause**: Gaudi2 Engine ARC firmware's Static CP-DMA path reuses `recipe_base[0]`'s upper 32 bits (`CQ_PTR_HI`) when fetching static descriptors from `addr_index = 1`, assuming all static/patching descriptor buffers reside within the same upper 32-bit address space (as in Synapse where both execution and patching blobs live in HBM).
+- **Hard Rule**:
+  1. Pure-static graphs place all ops on `base[0]` in HBM (`addr_index = 0`).
+  2. All-patched graphs (zero immutable ops) emit all patched ops directly on `base[0]` (`addr_index = 0`) pointing at the `Stream`'s `host_shared` ring snapshot so `base[0]` always programs both `CQ_PTR_HI` and `CQ_PTR_LO`.
+  3. Mixed graphs (both immutable and patched ops) place write-once immutable ops (`base[0]`) in `host_shared` alongside the `Stream`'s per-launch ring snapshot (`base[1]`), guaranteeing identical upper 32 bits (`0xfff0f800`) while copying only patched ops on every `launch()`. `Stream::dispatch()` enforces `(base[0] >> 32) == (base[1] >> 32)` fail-fast.
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified by `test_04_eager_capture_patch` (Test B all-patched + Test C 256-activation mixed `375,360 B` `base[0]` / `1,472 B` `base[1]`).
 
