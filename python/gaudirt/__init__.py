@@ -391,6 +391,93 @@ def _fake_grouped_linear(x, weight):
     return x.new_empty((x.shape[0], x.shape[1], weight.shape[1]))
 
 
+@torch.library.register_fake("gaudirt::fp8_g32_linear")
+def _fake_fp8_g32_linear(input, weight, weight_scale, bias=None, qdq_act=False):
+    del weight_scale, bias, qdq_act
+    return input.new_empty((*input.shape[:-1], weight.shape[0]))
+
+
+@torch.library.register_fake("gaudirt::host_gather_fp8_e8m0")
+def _fake_host_gather_fp8_e8m0(weight_u8, scale_u8, indices):
+    del scale_u8
+    return torch.empty((*indices.shape, weight_u8.shape[1]), dtype=torch.bfloat16, device=weight_u8.device)
+
+
+@torch.library.register_fake("gaudirt::sinkhorn_stream_stats")
+def _fake_sinkhorn_stream_stats(
+    residual, fn, scale, base, rms_eps, pre_eps, sinkhorn_eps, post_mult, sinkhorn_iters
+):
+    del fn, scale, base, rms_eps, pre_eps, sinkhorn_eps, post_mult, sinkhorn_iters
+    t = residual.shape[0]
+    return (
+        residual.new_empty((t, 4), dtype=torch.float32),
+        residual.new_empty((t, 4), dtype=torch.float32),
+        residual.new_empty((t, 16), dtype=torch.float32),
+    )
+
+
+@torch.library.register_fake("gaudirt::stream_combine")
+def _fake_stream_combine(residual, pre):
+    torch._check(pre.shape[0] == residual.shape[0])
+    return residual.new_empty((residual.shape[0], residual.shape[1] // 4))
+
+
+@torch.library.register_fake("gaudirt::stream_post")
+def _fake_stream_post(x, residual, post_mix, comb):
+    t = residual.shape[0]
+    torch._check(x.shape[0] == t)
+    torch._check(post_mix.shape[0] == t)
+    torch._check(comb.shape[0] == t)
+    return torch.empty_like(residual)
+
+
+@torch.library.register_fake("gaudirt::gated_rms_residual")
+def _fake_gated_rms_residual(streams, kv, gate_product, epsilon, clamp_value):
+    torch._check(kv.shape[0] == streams.shape[0])
+    del gate_product, epsilon, clamp_value
+    return torch.empty_like(streams)
+
+
+@torch.library.register_fake("gaudirt::compressed_kv_select")
+def _fake_compressed_kv_select(
+    x_norm, q_lora, seq_slot, positions, first_pos, bucket_meta,
+    wkv_comp, wgate_comp, comp_norm, idx_wk, idx_k_norm, idx_wq, idx_wproj,
+    rope_table, rope_pairs, comp_cache, index_cache, comp_kv_state, comp_score_state,
+    ratio, top_k, sequences, slot_capacity, rms_eps,
+):
+    t = x_norm.shape[0]
+    torch._check(q_lora.shape[0] == t)
+    torch._check(seq_slot.shape[0] == t)
+    torch._check(positions.shape[0] == t)
+    torch._check(first_pos.shape[0] == t)
+    del (
+        bucket_meta,
+        wkv_comp, wgate_comp, comp_norm, idx_wk, idx_k_norm, idx_wq, idx_wproj,
+        rope_table, rope_pairs, comp_cache, index_cache, comp_kv_state, comp_score_state,
+        ratio, sequences, slot_capacity, rms_eps,
+    )
+    return x_norm.new_empty((t, int(top_k)), dtype=torch.int32)
+
+
+@torch.library.register_fake("gaudirt::window_sparse_attn")
+def _fake_window_sparse_attn(
+    q, kv, seq_slot, positions, first_pos, sink, window_pool,
+    compressed_cache, selection, sequences, window_size, softmax_scale,
+):
+    t = q.shape[0]
+    torch._check(kv.shape[0] == t)
+    torch._check(seq_slot.shape[0] == t)
+    torch._check(positions.shape[0] == t)
+    torch._check(first_pos.shape[0] == t)
+    if selection is not None:
+        torch._check(selection.shape[0] == t)
+    del (
+        sink, window_pool, compressed_cache,
+        sequences, window_size, softmax_scale,
+    )
+    return torch.empty_like(q)
+
+
 MAX_BUCKET_ROWS = int(_C._max_bucket_rows)
 
 

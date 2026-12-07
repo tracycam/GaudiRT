@@ -24,7 +24,10 @@ enum class FxOp {
   moe_router_topk, moe_router_ids, rank_sum, fused_moe, gdn_attn,
   adaln_modulate, gated_residual_add,
   act_qdq_fp8_g32, rope_tail, grouped_linear,
-  apply_rope,
+  apply_rope, fp8_g32_linear,
+  sinkhorn_stream_stats, sinkhorn_stream_post_out, sinkhorn_stream_comb_out,
+  stream_combine, stream_post, gated_rms_residual,
+  compressed_kv_select, window_sparse_attn,
 };
 
 enum class FxUnaryOp : int32_t {
@@ -89,13 +92,42 @@ struct FxGatedResidualAdd {
 struct FxSiluMul { float clamp_limit; };
 struct FxApplyRope { int32_t mode; };
 struct FxRopeTail { int32_t rope_dim; int32_t inverse; };
+struct FxFp8G32Linear { int32_t qdq_act; };
+struct FxSinkhornStream {
+  float rms_eps;
+  float pre_eps;
+  float sinkhorn_eps;
+  float post_mult;
+  int32_t sinkhorn_iters;
+};
+struct FxGatedRmsResidual {
+  float epsilon;
+  float clamp_value;
+};
+struct FxCompressedKvSelect {
+  int32_t has_compressor;
+  int32_t pooled;
+  int32_t ratio;
+  int32_t top_k;
+  int32_t sequences;
+  int32_t slot_capacity;
+  float rms_eps;
+};
+struct FxWindowSparseAttn {
+  int32_t has_comp;
+  int32_t sequences;
+  int32_t window_size;
+  float softmax_scale;
+};
 using FxParameters = std::variant<std::monostate, FxLinear, FxSlice, FxRmsNorm,
                                   FxRotary, FxCast, FxCastDtype, FxShape, FxTranspose, FxScalar,
                                   FxShardEmbedding, FxUnary, FxGeluMul, FxAxis, FxReduce,
                                   FxLayerNorm, FxSliceDim, FxConstant, FxRmsNormGated,
                                   FxMoeRouter, FxRankSum, FxFusedMoe, FxGdnAttn,
                                   FxAdalnModulate, FxGatedResidualAdd,
-                                  FxSiluMul, FxApplyRope, FxRopeTail>;
+                                  FxSiluMul, FxApplyRope, FxRopeTail, FxFp8G32Linear,
+                                  FxSinkhornStream, FxGatedRmsResidual,
+                                  FxCompressedKvSelect, FxWindowSparseAttn>;
 
 struct FxNode {
   FxOp op;
@@ -221,6 +253,75 @@ struct FxNode {
     std::vector<int64_t> inputs{input, weight, scale};
     if (bias.has_value()) inputs.push_back(*bias);
     return {FxOp::mxfp4_linear, std::move(inputs), {}};
+  }
+  static FxNode fp8_g32_linear(int64_t input, int64_t weight, int64_t scale,
+                               std::optional<int64_t> bias = std::nullopt,
+                               bool qdq_act = false) {
+    std::vector<int64_t> inputs{input, weight, scale};
+    if (bias.has_value()) inputs.push_back(*bias);
+    return {FxOp::fp8_g32_linear, std::move(inputs), FxFp8G32Linear{qdq_act ? 1 : 0}};
+  }
+  static FxNode sinkhorn_stream_stats(int64_t residual, int64_t fn, int64_t scale, int64_t base,
+                                      float rms_eps, float pre_eps, float sinkhorn_eps,
+                                      float post_mult, int32_t sinkhorn_iters) {
+    return {FxOp::sinkhorn_stream_stats, {residual, fn, scale, base},
+            FxSinkhornStream{rms_eps, pre_eps, sinkhorn_eps, post_mult, sinkhorn_iters}};
+  }
+  static FxNode stream_combine(int64_t residual, int64_t pre) {
+    return {FxOp::stream_combine, {residual, pre}, {}};
+  }
+  static FxNode stream_post(int64_t x, int64_t residual, int64_t post_mix, int64_t comb) {
+    return {FxOp::stream_post, {x, residual, post_mix, comb}, {}};
+  }
+  static FxNode gated_rms_residual(int64_t streams, int64_t kv, int64_t gate_product,
+                                   float epsilon, float clamp_value) {
+    return {FxOp::gated_rms_residual, {streams, kv, gate_product},
+            FxGatedRmsResidual{epsilon, clamp_value}};
+  }
+  static FxNode compressed_kv_select(
+      int64_t x_norm, int64_t q_lora, int64_t seq_slot, int64_t positions, int64_t first_pos,
+      int64_t bucket_meta, int64_t idx_wq, int64_t idx_wproj, int64_t rope_pairs,
+      int64_t index_cache,
+      std::optional<int64_t> wkv_comp, std::optional<int64_t> comp_norm,
+      std::optional<int64_t> idx_wk, std::optional<int64_t> idx_k_norm,
+      std::optional<int64_t> rope_table, std::optional<int64_t> comp_cache,
+      std::optional<int64_t> wgate_comp, std::optional<int64_t> comp_kv_state,
+      std::optional<int64_t> comp_score_state,
+      int32_t ratio, int32_t top_k, int32_t sequences, int32_t slot_capacity, float rms_eps) {
+    std::vector<int64_t> inputs{
+        x_norm, q_lora, seq_slot, positions, first_pos,
+        bucket_meta, idx_wq, idx_wproj, rope_pairs, index_cache};
+    const bool hc = wkv_comp.has_value();
+    const bool pl = wgate_comp.has_value();
+    if (hc) {
+      inputs.push_back(*wkv_comp);
+      inputs.push_back(*comp_norm);
+      inputs.push_back(*idx_wk);
+      inputs.push_back(*idx_k_norm);
+      inputs.push_back(*rope_table);
+      inputs.push_back(*comp_cache);
+      if (pl) {
+        inputs.push_back(*wgate_comp);
+        inputs.push_back(*comp_kv_state);
+        inputs.push_back(*comp_score_state);
+      }
+    }
+    return {FxOp::compressed_kv_select, std::move(inputs),
+            FxCompressedKvSelect{hc ? 1 : 0, pl ? 1 : 0, ratio, top_k, sequences, slot_capacity, rms_eps}};
+  }
+  static FxNode window_sparse_attn(
+      int64_t q, int64_t kv, int64_t seq_slot, int64_t positions, int64_t first_pos,
+      int64_t sink, int64_t window_pool,
+      std::optional<int64_t> compressed_cache, std::optional<int64_t> selection,
+      int32_t sequences, int32_t window_size, float softmax_scale) {
+    std::vector<int64_t> inputs{q, kv, seq_slot, positions, first_pos, sink, window_pool};
+    const bool hc = compressed_cache.has_value();
+    if (hc) {
+      inputs.push_back(*compressed_cache);
+      inputs.push_back(*selection);
+    }
+    return {FxOp::window_sparse_attn, std::move(inputs),
+            FxWindowSparseAttn{hc ? 1 : 0, sequences, window_size, softmax_scale}};
   }
   static FxNode moe_router_topk(int64_t logits, std::optional<int64_t> bias, int32_t top_k,
                                 int32_t scoring_mode, bool renormalize, float routed_scale) {

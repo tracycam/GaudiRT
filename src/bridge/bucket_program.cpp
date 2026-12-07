@@ -49,7 +49,8 @@ BucketProgram::BucketProgram(std::vector<int64_t> roles, std::vector<FxNode> ope
   has_dynamic_ = has_dynamic;
   rmw_input_mask_.assign(roles_.size(), false);
   std::vector<bool> non_rmw_uses(roles_.size(), false);
-  std::vector<int64_t> residual_producers, rotary_producers, router_producers;
+  std::vector<int64_t> residual_producers, rotary_producers, router_producers,
+      sinkhorn_post_producers, sinkhorn_comb_producers;
   for (size_t i = 0; i < operations_.size(); ++i) {
     const auto& op = operations_[i];
     const int64_t upper = roles_.size() + i;
@@ -59,7 +60,10 @@ BucketProgram::BucketProgram(std::vector<int64_t> roles, std::vector<FxNode> ope
       const auto id = op.inputs[in_idx];
       if (id < static_cast<int64_t>(roles_.size())) {
         const bool allowed_pool_use =
-            (op.op == FxOp::gdn_attn && (in_idx == 1 || in_idx == 8));
+            (op.op == FxOp::gdn_attn && (in_idx == 1 || in_idx == 8)) ||
+            (op.op == FxOp::window_sparse_attn && (in_idx == 6 || in_idx == 7)) ||
+            (op.op == FxOp::compressed_kv_select &&
+             (in_idx == 9 || in_idx == 15 || in_idx == 17 || in_idx == 18));
         if (!allowed_pool_use) {
           non_rmw_uses[static_cast<size_t>(id)] = true;
         }
@@ -75,6 +79,117 @@ BucketProgram::BucketProgram(std::vector<int64_t> roles, std::vector<FxNode> ope
       case FxOp::block_fp8_linear: case FxOp::fp8_linear: case FxOp::mxfp4_linear:
         valid = (op.inputs.size() == 3 || op.inputs.size() == 4) && no_params;
         break;
+      case FxOp::fp8_g32_linear: {
+        const auto* params = std::get_if<FxFp8G32Linear>(&op.parameters);
+        valid = params && (op.inputs.size() == 3 || op.inputs.size() == 4) &&
+                (params->qdq_act == 0 || params->qdq_act == 1);
+        break;
+      }
+      case FxOp::sinkhorn_stream_stats: {
+        const auto* params = std::get_if<FxSinkhornStream>(&op.parameters);
+        valid = params && op.inputs.size() == 4u &&
+                std::isfinite(params->rms_eps) && params->rms_eps > 0.0f &&
+                std::isfinite(params->pre_eps) && params->pre_eps > 0.0f &&
+                std::isfinite(params->sinkhorn_eps) && params->sinkhorn_eps > 0.0f &&
+                std::isfinite(params->post_mult) &&
+                params->sinkhorn_iters >= 1 && params->sinkhorn_iters <= 128;
+        break;
+      }
+      case FxOp::sinkhorn_stream_post_out:
+      case FxOp::sinkhorn_stream_comb_out: {
+        valid = op.inputs.size() == 1u && no_params && op.inputs[0] >= static_cast<int64_t>(roles_.size());
+        if (valid) {
+          auto& producers = (op.op == FxOp::sinkhorn_stream_comb_out)
+                                ? sinkhorn_comb_producers
+                                : sinkhorn_post_producers;
+          const auto producer_op = operations_[op.inputs[0] - roles_.size()].op;
+          valid = (producer_op == FxOp::sinkhorn_stream_stats) &&
+                  std::find(producers.begin(), producers.end(), op.inputs[0]) == producers.end();
+          if (valid) producers.push_back(op.inputs[0]);
+        }
+        break;
+      }
+      case FxOp::stream_combine:
+        valid = op.inputs.size() == 2u && no_params;
+        break;
+      case FxOp::stream_post:
+        valid = op.inputs.size() == 4u && no_params;
+        break;
+      case FxOp::gated_rms_residual: {
+        const auto* params = std::get_if<FxGatedRmsResidual>(&op.parameters);
+        valid = params && op.inputs.size() == 3u &&
+                std::isfinite(params->epsilon) && params->epsilon > 0.0f &&
+                std::isfinite(params->clamp_value) && params->clamp_value > 0.0f;
+        break;
+      }
+      case FxOp::compressed_kv_select: {
+        const auto* params = std::get_if<FxCompressedKvSelect>(&op.parameters);
+        const bool hc = params && params->has_compressor != 0;
+        const bool pl = params && params->pooled != 0;
+        const size_t expected_in = hc ? (pl ? 19u : 16u) : 10u;
+        valid = params && op.inputs.size() == expected_in &&
+                (params->has_compressor == 0 || params->has_compressor == 1) &&
+                (params->pooled == 0 || params->pooled == 1) &&
+                (!pl || (hc && params->ratio > 1)) &&
+                params->ratio >= 1 && params->top_k > 0 && (params->top_k % 64) == 0 &&
+                params->sequences > 0 && params->slot_capacity >= 128 &&
+                (params->slot_capacity % 128) == 0 &&
+                std::isfinite(params->rms_eps) && params->rms_eps > 0.0f &&
+                op.inputs[5] < static_cast<int64_t>(roles_.size()) &&
+                roles_[static_cast<size_t>(op.inputs[5])] == kHostScalarMetaRole &&
+                op.inputs[9] < static_cast<int64_t>(roles_.size()) &&
+                roles_[static_cast<size_t>(op.inputs[9])] == 0;
+        if (valid && hc) {
+          const auto comp_id = static_cast<size_t>(op.inputs[15]);
+          const auto idx_id = static_cast<size_t>(op.inputs[9]);
+          valid = op.inputs[15] < static_cast<int64_t>(roles_.size()) &&
+                  roles_[comp_id] == 0 && comp_id != idx_id &&
+                  !rmw_input_mask_[comp_id] && !rmw_input_mask_[idx_id];
+          if (valid) {
+            rmw_input_mask_[comp_id] = true;
+            rmw_input_mask_[idx_id] = true;
+            rmw_aliased_inputs_.push_back(comp_id);
+            rmw_aliased_inputs_.push_back(idx_id);
+          }
+          if (valid && pl) {
+            const auto ckv_id = static_cast<size_t>(op.inputs[17]);
+            const auto csc_id = static_cast<size_t>(op.inputs[18]);
+            valid = op.inputs[17] < static_cast<int64_t>(roles_.size()) &&
+                    op.inputs[18] < static_cast<int64_t>(roles_.size()) &&
+                    roles_[ckv_id] == 0 && roles_[csc_id] == 0 &&
+                    ckv_id != csc_id && !rmw_input_mask_[ckv_id] && !rmw_input_mask_[csc_id];
+            if (valid) {
+              rmw_input_mask_[ckv_id] = true;
+              rmw_input_mask_[csc_id] = true;
+              rmw_aliased_inputs_.push_back(ckv_id);
+              rmw_aliased_inputs_.push_back(csc_id);
+            }
+          }
+        }
+        if (valid) has_embedding_ = true;
+        break;
+      }
+      case FxOp::window_sparse_attn: {
+        const auto* params = std::get_if<FxWindowSparseAttn>(&op.parameters);
+        const bool hc = params && params->has_comp != 0;
+        const size_t expected_in = hc ? 9u : 7u;
+        const bool pow2_win = params && params->window_size >= 64 &&
+                              (params->window_size & (params->window_size - 1)) == 0;
+        valid = params && op.inputs.size() == expected_in &&
+                (params->has_comp == 0 || params->has_comp == 1) &&
+                params->sequences > 0 && pow2_win &&
+                std::isfinite(params->softmax_scale) && params->softmax_scale >= 0.0f &&
+                op.inputs[6] < static_cast<int64_t>(roles_.size()) &&
+                roles_[static_cast<size_t>(op.inputs[6])] == 0 &&
+                !rmw_input_mask_[static_cast<size_t>(op.inputs[6])];
+        if (valid) {
+          const auto pool_id = static_cast<size_t>(op.inputs[6]);
+          rmw_input_mask_[pool_id] = true;
+          rmw_aliased_inputs_.push_back(pool_id);
+          has_embedding_ = true;
+        }
+        break;
+      }
       case FxOp::add: case FxOp::sub: case FxOp::mul: case FxOp::div: case FxOp::bmm:
       case FxOp::minimum: case FxOp::maximum: case FxOp::eq: case FxOp::ne:
       case FxOp::lt: case FxOp::le: case FxOp::gt: case FxOp::ge:
@@ -369,10 +484,37 @@ BucketProgram::BucketProgram(std::vector<int64_t> roles, std::vector<FxNode> ope
         if (op.inputs.size() == 3) mark_weight(op.inputs[2]);
         break;
       case FxOp::block_fp8_linear: case FxOp::fp8_linear: case FxOp::mxfp4_linear:
+      case FxOp::fp8_g32_linear:
         mark_weight(op.inputs[1]);
         mark_weight(op.inputs[2]);
         if (op.inputs.size() == 4) mark_weight(op.inputs[3]);
         break;
+      case FxOp::sinkhorn_stream_stats:
+        mark_weight(op.inputs[1]);
+        mark_weight(op.inputs[2]);
+        mark_weight(op.inputs[3]);
+        break;
+      case FxOp::gated_rms_residual:
+        mark_weight(op.inputs[2]);
+        break;
+      case FxOp::compressed_kv_select: {
+        const auto& p = std::get<FxCompressedKvSelect>(op.parameters);
+        mark_weight(op.inputs[6]);
+        mark_weight(op.inputs[7]);
+        mark_weight(op.inputs[8]);
+        mark_weight(op.inputs[9]);
+        if (p.has_compressor) {
+          for (size_t idx = 10; idx < op.inputs.size(); ++idx) mark_weight(op.inputs[idx]);
+        }
+        break;
+      }
+      case FxOp::window_sparse_attn: {
+        const auto& p = std::get<FxWindowSparseAttn>(op.parameters);
+        mark_weight(op.inputs[5]);
+        mark_weight(op.inputs[6]);
+        if (p.has_comp) mark_weight(op.inputs[7]);
+        break;
+      }
       case FxOp::rms_norm: case FxOp::embedding: case FxOp::shard_embedding:
         if (op.inputs.size() >= 2) mark_weight(op.inputs[1]);
         break;
@@ -660,12 +802,28 @@ ColdRecipe& BucketProgram::recipe(Context& ctx, uint32_t bucket,
         role_used[static_cast<size_t>(out_id)] = true;
       }
     }
+    std::unordered_map<size_t, uint64_t> idx_view_rows_by_input;
+    for (const auto& op : operations_) {
+      if (op.op != FxOp::compressed_kv_select) continue;
+      const auto& p = std::get<FxCompressedKvSelect>(op.parameters);
+      const auto meta_id = static_cast<size_t>(op.inputs[5]);
+      const int32_t ib = host_meta_val.at(meta_id);
+      TORCH_CHECK(ib >= 128 && (ib % 128) == 0 && ib <= p.slot_capacity,
+                  "GaudiRT FX: invalid compressed_kv_select index_bucket=", ib);
+      const uint64_t vr = (static_cast<uint64_t>(p.sequences) - 1ULL) *
+                              static_cast<uint64_t>(p.slot_capacity) +
+                          static_cast<uint64_t>(ib);
+      idx_view_rows_by_input[static_cast<size_t>(op.inputs[9])] = vr;
+    }
     for (size_t i = 0; i < roles_.size(); ++i) {
       if (!role_used[i] || roles_[i] == kHostScalarMetaRole) continue;
       const auto& spec = specs_[i];
       if (rotary_cache_capacities_[i] > 0) {
         const auto width = static_cast<uint64_t>(spec.sizes[1]);
         values[i] = builder.tensor(cast_type(spec.dtype).syn, {width, rotary_cache_capacities_[i]}, i);
+      } else if (auto it = idx_view_rows_by_input.find(i); it != idx_view_rows_by_input.end()) {
+        const auto width = static_cast<uint64_t>(spec.sizes[1]);
+        values[i] = builder.tensor(cast_type(spec.dtype).syn, {width, it->second}, i);
       } else {
         values[i] = tensor_from_spec(spec, i);
       }
@@ -715,7 +873,8 @@ ColdRecipe& BucketProgram::recipe(Context& ctx, uint32_t bucket,
     for (size_t i = 0; i < operations_.size(); ++i) {
       const auto& op = operations_[i];
       const auto id = roles_.size() + i;
-      if (op.op == FxOp::fused_residual || op.op == FxOp::rotary_key || op.op == FxOp::moe_router_ids) {
+      if (op.op == FxOp::fused_residual || op.op == FxOp::rotary_key || op.op == FxOp::moe_router_ids ||
+          op.op == FxOp::sinkhorn_stream_post_out || op.op == FxOp::sinkhorn_stream_comb_out) {
         TORCH_CHECK(values[id], "GaudiRT FX: missing secondary result tensor");
         continue;
       }
@@ -818,7 +977,8 @@ ColdRecipe& BucketProgram::recipe(Context& ctx, uint32_t bucket,
         continue;
       }
       if (op.op == FxOp::shard_embedding) {
-        lower_shard_embedding(builder, op, spec, bucket, row_count, values, values[id]);
+        lower_shard_embedding(builder, op, spec, specs_[op.inputs[0]].dtype, bucket, row_count,
+                              values, values[id]);
         continue;
       }
       if (op.op == FxOp::rotary) {
@@ -1073,6 +1233,168 @@ ColdRecipe& BucketProgram::recipe(Context& ctx, uint32_t bucket,
       }
       if (op.op == FxOp::mxfp4_linear) {
         lower_mxfp4_linear(builder, op, specs_, bucket, values, values[id]);
+        continue;
+      }
+      if (op.op == FxOp::fp8_g32_linear) {
+        lower_fp8_g32_linear(builder, op, specs_, bucket, values, values[id]);
+        continue;
+      }
+      if (op.op == FxOp::sinkhorn_stream_stats) {
+        const auto& p = std::get<FxSinkhornStream>(op.parameters);
+        size_t post_id = specs_.size(), comb_id = specs_.size();
+        for (size_t j = i + 1; j < operations_.size(); ++j) {
+          if (operations_[j].op == FxOp::sinkhorn_stream_post_out &&
+              operations_[j].inputs[0] == static_cast<int64_t>(id))
+            post_id = roles_.size() + j;
+          if (operations_[j].op == FxOp::sinkhorn_stream_comb_out &&
+              operations_[j].inputs[0] == static_cast<int64_t>(id))
+            comb_id = roles_.size() + j;
+        }
+        auto alloc_sec = [&](size_t sec_id, uint64_t cols) -> synTensor {
+          if (sec_id < specs_.size()) {
+            const auto out_it = std::find(outputs_.begin(), outputs_.end(), static_cast<int64_t>(sec_id));
+            const int sec_slot = out_it == outputs_.end()
+                                     ? -1
+                                     : static_cast<int>(roles_.size() + std::distance(outputs_.begin(), out_it));
+            values[sec_id] = tensor_from_spec(specs_[sec_id], sec_slot);
+            return values[sec_id];
+          }
+          return builder.tensor(syn_type_float, {cols, bucket}, -1);
+        };
+        synTensor out_post = alloc_sec(post_id, 4ULL);
+        synTensor out_comb = alloc_sec(comb_id, 16ULL);
+        const bool fn_bf16 = (specs_[op.inputs[1]].dtype == at::kBFloat16);
+        const uint64_t stream_w = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[1]) / 4ULL;
+        emit_sinkhorn_stream_stats(
+            builder, values[op.inputs[0]], values[op.inputs[1]], fn_bf16,
+            values[op.inputs[2]], values[op.inputs[3]],
+            values[id], out_post, out_comb, bucket, stream_w,
+            p.rms_eps, p.pre_eps, p.sinkhorn_eps, p.post_mult, p.sinkhorn_iters);
+        continue;
+      }
+      if (op.op == FxOp::stream_combine) {
+        const uint64_t stream_w = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[1]) / 4ULL;
+        emit_stream_combine(builder, values[op.inputs[0]], values[op.inputs[1]], values[id],
+                            bucket, stream_w);
+        continue;
+      }
+      if (op.op == FxOp::stream_post) {
+        const uint64_t stream_w = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[1]);
+        emit_stream_post(builder, values[op.inputs[0]], values[op.inputs[1]],
+                         values[op.inputs[2]], values[op.inputs[3]], values[id],
+                         bucket, stream_w);
+        continue;
+      }
+      if (op.op == FxOp::gated_rms_residual) {
+        const auto& p = std::get<FxGatedRmsResidual>(op.parameters);
+        const uint64_t stream_w = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[2]);
+        emit_gated_rms_residual(builder, values[op.inputs[0]], values[op.inputs[1]],
+                                values[op.inputs[2]], values[id],
+                                bucket, stream_w, p.epsilon, p.clamp_value);
+        continue;
+      }
+      if (op.op == FxOp::compressed_kv_select) {
+        const auto& p = std::get<FxCompressedKvSelect>(op.parameters);
+        const bool hc = p.has_compressor != 0;
+        const bool pl = p.pooled != 0;
+        const int32_t ib = host_meta_val.at(static_cast<size_t>(op.inputs[5]));
+        CompressedKvSelectEmitArgs args{};
+        args.has_compressor = hc;
+        args.pooled = pl;
+        args.t_bucket = bucket;
+        args.hidden = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[1]);
+        args.q_lora_rank = static_cast<uint64_t>(specs_[op.inputs[1]].sizes[1]);
+        args.index_heads = static_cast<uint64_t>(specs_[op.inputs[7]].sizes[0]);
+        args.index_dim = static_cast<uint64_t>(specs_[op.inputs[9]].sizes[1]);
+        args.ratio = static_cast<uint64_t>(p.ratio);
+        args.top_k = static_cast<uint64_t>(p.top_k);
+        args.sequences = static_cast<uint64_t>(p.sequences);
+        args.slot_capacity = static_cast<uint64_t>(p.slot_capacity);
+        args.index_bucket = static_cast<uint64_t>(ib);
+        args.rms_eps = p.rms_eps;
+        synTensor t_wkv = nullptr, t_cnorm = nullptr, t_wk = nullptr, t_knorm = nullptr;
+        synTensor t_rtbl = nullptr, t_wgate = nullptr, t_comp = nullptr;
+        synTensor t_ckv = nullptr, t_csc = nullptr;
+        if (hc) {
+          args.key_width = static_cast<uint64_t>(specs_[op.inputs[10]].sizes[0]);
+          t_wkv = values[op.inputs[10]];
+          t_cnorm = values[op.inputs[11]];
+          t_wk = values[op.inputs[12]];
+          t_knorm = values[op.inputs[13]];
+          t_rtbl = values[op.inputs[14]];
+          t_comp = values[op.inputs[15]];
+          args.comp_in_slot = static_cast<int>(op.inputs[15]);
+          args.comp_out_slot = static_cast<int>(rmw_base_slot + rmw_cursor++);
+          args.idx_view_in_slot = static_cast<int>(op.inputs[9]);
+          args.idx_view_out_slot = static_cast<int>(rmw_base_slot + rmw_cursor++);
+          if (pl) {
+            t_wgate = values[op.inputs[16]];
+            t_ckv = values[op.inputs[17]];
+            t_csc = values[op.inputs[18]];
+            args.ckv_in_slot = static_cast<int>(op.inputs[17]);
+            args.ckv_out_slot = static_cast<int>(rmw_base_slot + rmw_cursor++);
+            args.csc_in_slot = static_cast<int>(op.inputs[18]);
+            args.csc_out_slot = static_cast<int>(rmw_base_slot + rmw_cursor++);
+          }
+        }
+        synTensor t_ss = resolve_masked_i32(op.inputs[2], -1);
+        synTensor t_pos = resolve_masked_i32(op.inputs[3], 0);
+        synTensor t_fpos = resolve_masked_i32(op.inputs[4], 0);
+        synTensor& t_idx = values[op.inputs[9]];
+        emit_compressed_kv_select(
+            builder, args,
+            values[op.inputs[0]], values[op.inputs[1]], t_ss, t_pos, t_fpos,
+            values[op.inputs[6]], values[op.inputs[7]], values[op.inputs[8]],
+            t_wkv, t_cnorm, t_wk, t_knorm, t_rtbl, t_wgate,
+            t_comp, t_idx, t_ckv, t_csc, values[id]);
+        if (hc) values[op.inputs[15]] = t_comp;
+        continue;
+      }
+      if (op.op == FxOp::window_sparse_attn) {
+        const auto& p = std::get<FxWindowSparseAttn>(op.parameters);
+        const bool hc = p.has_comp != 0;
+        const uint64_t pool_rows = static_cast<uint64_t>(specs_[op.inputs[6]].sizes[0]);
+        const uint64_t step_base = static_cast<uint64_t>(p.sequences) * static_cast<uint64_t>(p.window_size);
+        TORCH_CHECK(pool_rows >= step_base + bucket,
+                    "GaudiRT FX: window_sparse_attn window_pool rows (", pool_rows,
+                    ") too small for sequences*window_size + bucket (", step_base + bucket, ")");
+        WindowSparseAttnEmitArgs args{};
+        args.has_comp = hc;
+        args.t_bucket = bucket;
+        args.num_heads = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[1]);
+        args.head_dim = static_cast<uint64_t>(specs_[op.inputs[0]].sizes[2]);
+        args.sequences = static_cast<uint64_t>(p.sequences);
+        args.window_size = static_cast<uint64_t>(p.window_size);
+        args.pool_rows = pool_rows;
+        args.softmax_scale = p.softmax_scale;
+        args.pool_in_slot = static_cast<int>(op.inputs[6]);
+        args.pool_out_slot = static_cast<int>(rmw_base_slot + rmw_cursor++);
+        synTensor t_comp = nullptr, t_sel = nullptr;
+        if (hc) {
+          args.comp_keys = static_cast<uint64_t>(specs_[op.inputs[8]].sizes[1]);
+          t_comp = values[op.inputs[7]];
+          t_sel = values[op.inputs[8]];
+          if (specs_[op.inputs[8]].dtype == at::kLong) {
+            t_sel = emit_cast(builder, t_sel, {args.comp_keys, bucket}, at::kLong, at::kInt);
+          }
+          if (op.inputs[8] < static_cast<int64_t>(roles_.size())) {
+            auto valid_r = builder.tensor(syn_type_uint8, {1ULL, bucket}, -1);
+            auto valid_2d = builder.tensor(syn_type_uint8, {args.comp_keys, bucket}, -1);
+            builder.node(NodeSpec{"reshape", {get_valid_rows_1d()}, {valid_r}, {}});
+            builder.node(NodeSpec{"broadcast", {valid_r}, {valid_2d}, {}});
+            auto neg_one = emit_constant(builder, at::kInt, {args.comp_keys, bucket}, 0.f, -1, true);
+            auto sel_masked = builder.tensor(syn_type_int32, {args.comp_keys, bucket}, -1);
+            builder.node(NodeSpec{"where_fwd_i32", {valid_2d, t_sel, neg_one}, {sel_masked}, {}});
+            t_sel = sel_masked;
+          }
+        }
+        synTensor t_ss = resolve_masked_i32(op.inputs[2], -1);
+        synTensor t_pos = resolve_masked_i32(op.inputs[3], 0);
+        synTensor t_fpos = resolve_masked_i32(op.inputs[4], 0);
+        emit_window_sparse_attn(
+            builder, args,
+            values[op.inputs[0]], values[op.inputs[1]], t_ss, t_pos, t_fpos,
+            values[op.inputs[5]], values[op.inputs[6]], t_comp, t_sel, values[id]);
         continue;
       }
       if (op.op == FxOp::rank_sum) {

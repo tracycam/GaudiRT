@@ -75,6 +75,23 @@ void FxNode::append_normalized(std::ostream& output) const {
       output << ":ar" << value.mode;
     else if constexpr (std::is_same_v<T, FxRopeTail>)
       output << ":rt" << value.rope_dim << ":" << value.inverse;
+    else if constexpr (std::is_same_v<T, FxFp8G32Linear>)
+      output << ":fg32:" << value.qdq_act;
+    else if constexpr (std::is_same_v<T, FxSinkhornStream>)
+      output << ":sk" << std::bit_cast<uint32_t>(value.rms_eps) << ":"
+             << std::bit_cast<uint32_t>(value.pre_eps) << ":"
+             << std::bit_cast<uint32_t>(value.sinkhorn_eps) << ":"
+             << std::bit_cast<uint32_t>(value.post_mult) << ":" << value.sinkhorn_iters;
+    else if constexpr (std::is_same_v<T, FxGatedRmsResidual>)
+      output << ":grr" << std::bit_cast<uint32_t>(value.epsilon) << ":"
+             << std::bit_cast<uint32_t>(value.clamp_value);
+    else if constexpr (std::is_same_v<T, FxCompressedKvSelect>)
+      output << ":cks" << value.has_compressor << ":" << value.pooled << ":" << value.ratio
+             << ":" << value.top_k << ":" << value.sequences << ":" << value.slot_capacity
+             << ":" << std::bit_cast<uint32_t>(value.rms_eps);
+    else if constexpr (std::is_same_v<T, FxWindowSparseAttn>)
+      output << ":wsa" << value.has_comp << ":" << value.sequences << ":" << value.window_size
+             << ":" << std::bit_cast<uint32_t>(value.softmax_scale);
   }, parameters);
   output << ";";
 }

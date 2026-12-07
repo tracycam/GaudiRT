@@ -3,7 +3,12 @@
 
 #include "bridge_internal.hpp"
 #include "bucket_program.hpp"
+#include "parts/compressor.hpp"
 #include "parts/experts.hpp"
+#include "parts/index_select.hpp"
+#include "parts/key_source.hpp"
+#include "parts/sparse_attention.hpp"
+#include "parts/window_keys.hpp"
 
 #include <c10/util/Exception.h>
 #include <perf_lib_layer_params.h>
@@ -782,7 +787,7 @@ void emit_grouped_linear(SynapseGraphBuilder& builder, synTensor input, synTenso
 }
 
 void lower_shard_embedding(SynapseGraphBuilder& builder, const FxNode& op, const TensorSpec& spec,
-                           uint32_t bucket, synTensor row_count,
+                           at::ScalarType tok_dtype, uint32_t bucket, synTensor row_count,
                            const std::vector<synTensor>& values, synTensor output) {
   const auto type = cast_type(spec.dtype);
   const uint64_t width = spec.sizes.back();
@@ -795,6 +800,9 @@ void lower_shard_embedding(SynapseGraphBuilder& builder, const FxNode& op, const
   const int32_t added_len = added_end - added_start;
 
   auto tok_in = values[op.inputs[0]];
+  if (tok_dtype == at::kLong) {
+    tok_in = emit_cast(builder, tok_in, {bucket}, at::kLong, at::kInt);
+  }
   auto input = builder.tensor(syn_type_int32, {1, bucket}, -1);
   auto masked = builder.tensor(syn_type_int32, {bucket}, -1);
   auto status = builder.tensor(syn_type_int32, {bucket}, -1);
@@ -2300,6 +2308,291 @@ void lower_gdn_attn(SynapseGraphBuilder& builder, const FxNode& op,
       /*force_wy_eligible=*/!is_decode,
       ga.is_kda != 0,
       ga.gate_lower_bound);
+}
+
+void lower_fp8_g32_linear(SynapseGraphBuilder& builder, const FxNode& op,
+                          const std::vector<TensorSpec>& specs, uint32_t bucket,
+                          const std::vector<synTensor>& values, synTensor output) {
+  const auto in_syn = specs[op.inputs[0]].synapse_sizes(bucket);
+  const auto flat_in = flatten_2d_syn_dims(in_syn);
+  const uint64_t k_dim = flat_in[0];
+  const uint64_t rows = flat_in[1];
+  const uint64_t n_dim = static_cast<uint64_t>(specs[op.inputs[1]].sizes[0]);
+  const std::vector<uint64_t> flat_out{n_dim, rows};
+  const auto& params = std::get<FxFp8G32Linear>(op.parameters);
+
+  synTensor act = values[op.inputs[0]];
+  if (in_syn.size() != 2) {
+    auto flat_x = builder.tensor(syn_type_bf16, flat_in, -1);
+    add_single_out_node(builder, {act}, flat_x, std::monostate{}, "reshape");
+    act = flat_x;
+  }
+  if (params.qdq_act != 0) {
+    auto qdq_x = builder.tensor(syn_type_bf16, flat_in, -1);
+    add_single_out_node(builder, {act}, qdq_x, std::monostate{}, "gk_act_qdq_fp8_g32_bf16_v1");
+    act = qdq_x;
+  }
+  auto w_bf16 = builder.tensor(syn_type_bf16, {k_dim, n_dim}, -1);
+  add_single_out_node(builder, {values[op.inputs[1]], values[op.inputs[2]]}, w_bf16,
+                      std::monostate{}, "gk_dequant_fp8_g32_bf16_v1");
+
+  if (op.inputs.size() == 3) {
+    auto gemm_out = (in_syn.size() == 2) ? output : builder.tensor(syn_type_bf16, flat_out, -1);
+    add_single_out_node(builder, {act, w_bf16}, gemm_out, synGEMMParams{false, true}, "gemm");
+    if (in_syn.size() != 2) {
+      add_single_out_node(builder, {gemm_out}, output, std::monostate{}, "reshape");
+    }
+    return;
+  }
+
+  auto gemm_f32 = builder.tensor(syn_type_float, flat_out, -1);
+  add_single_out_node(builder, {act, w_bf16}, gemm_f32, synGEMMParams{false, true}, "gemm");
+  synTensor bias = values[op.inputs[3]];
+  if (specs[op.inputs[3]].dtype == at::kBFloat16) {
+    auto wide_bias = builder.tensor(syn_type_float, {n_dim}, -1);
+    bias = emit_cast(builder, bias, {n_dim}, at::kBFloat16, at::kFloat, wide_bias);
+  }
+  auto bias_b = emit_broadcast_to(builder, bias, syn_type_float, {n_dim}, flat_out);
+  auto sum_f32 = builder.tensor(syn_type_float, flat_out, -1);
+  add_single_out_node(builder, {gemm_f32, bias_b}, sum_f32, std::monostate{}, "add_fwd_f32");
+  auto final_bf16 = (in_syn.size() == 2) ? output : builder.tensor(syn_type_bf16, flat_out, -1);
+  emit_cast(builder, sum_f32, flat_out, at::kFloat, at::kBFloat16, final_bf16);
+  if (in_syn.size() != 2) {
+    add_single_out_node(builder, {final_bf16}, output, std::monostate{}, "reshape");
+  }
+}
+
+void emit_sinkhorn_stream_stats(SynapseGraphBuilder& builder, synTensor residual, synTensor fn,
+                                bool fn_is_bf16_pair, synTensor scale, synTensor base,
+                                synTensor out_pre, synTensor out_post, synTensor out_comb,
+                                uint64_t tokens, uint64_t width,
+                                float rms_eps, float pre_eps, float sinkhorn_eps,
+                                float post_mult, int32_t sinkhorn_iters) {
+  const uint64_t total_w = 4ULL * width;
+  auto ms = builder.tensor(syn_type_float, {tokens}, -1);
+  add_single_out_node(builder, {residual}, ms, std::monostate{}, "gk_mhc_ms_bf16_v1");
+
+  auto pre_t = builder.tensor(syn_type_float, {tokens, 4ULL}, -1);
+  auto post_t = builder.tensor(syn_type_float, {tokens, 4ULL}, -1);
+  auto comb_t = builder.tensor(syn_type_float, {tokens, 16ULL}, -1);
+
+  const bool fast_split_params =
+      fn_is_bf16_pair && rms_eps == 1e-20f && pre_eps == 1e-6f &&
+      sinkhorn_eps == 1e-6f && post_mult == 2.0f && sinkhorn_iters == 20;
+
+  if (fast_split_params) {
+    auto raw = builder.tensor(syn_type_float, {tokens, 48ULL}, -1);
+    add_single_out_node(builder, {fn, residual}, raw, synGEMMParams{false, true}, "gemm");
+    builder.node(NodeSpec{"gk_hc_split_sinkhorn_f32_v1", {raw, ms, scale, base},
+                          {pre_t, post_t, comb_t}, {}});
+  } else {
+    synTensor mixes_t = nullptr;
+    if (fn_is_bf16_pair) {
+      auto raw = builder.tensor(syn_type_float, {tokens, 48ULL}, -1);
+      add_single_out_node(builder, {fn, residual}, raw, synGEMMParams{false, true}, "gemm");
+      auto hi = builder.tensor(syn_type_float, {tokens, 24ULL}, -1);
+      auto lo = builder.tensor(syn_type_float, {tokens, 24ULL}, -1);
+      builder.node(NodeSpec{"split", {raw}, {hi, lo}, synAxisParams{1}});
+      mixes_t = builder.tensor(syn_type_float, {tokens, 24ULL}, -1);
+      add_single_out_node(builder, {hi, lo}, mixes_t, std::monostate{}, "add_fwd_f32");
+    } else {
+      auto x_f32 = emit_cast(builder, residual, {total_w, tokens}, at::kBFloat16, at::kFloat);
+      mixes_t = builder.tensor(syn_type_float, {tokens, 24ULL}, -1);
+      add_single_out_node(builder, {fn, x_f32}, mixes_t, synGEMMParams{false, true}, "gemm");
+    }
+    struct SinkhornParams {
+      float rms_eps;
+      float pre_eps;
+      float sinkhorn_eps;
+      float post_mult;
+      int32_t sinkhorn_iters;
+    } sp{rms_eps, pre_eps, sinkhorn_eps, post_mult, sinkhorn_iters};
+    builder.node(NodeSpec{"gk_mhc_sinkhorn_f32_v1", {mixes_t, ms, scale, base},
+                          {pre_t, post_t, comb_t}, pack_node_params(sp)});
+  }
+
+  synTransposeParams tp{};
+  tp.tensorDim = 2;
+  tp.permutation[0] = TPD_Width;
+  tp.permutation[1] = TPD_Channel;
+  add_single_out_node(builder, {pre_t}, out_pre, tp, "transpose");
+  add_single_out_node(builder, {post_t}, out_post, tp, "transpose");
+  add_single_out_node(builder, {comb_t}, out_comb, tp, "transpose");
+}
+
+void emit_stream_combine(SynapseGraphBuilder& builder, synTensor residual, synTensor pre,
+                         synTensor output, uint64_t tokens, uint64_t width) {
+  auto pre_t = builder.tensor(syn_type_float, {tokens, 4ULL}, -1);
+  synTransposeParams tp{};
+  tp.tensorDim = 2;
+  tp.permutation[0] = TPD_Width;
+  tp.permutation[1] = TPD_Channel;
+  add_single_out_node(builder, {pre}, pre_t, tp, "transpose");
+  auto x_3d = builder.tensor(syn_type_bf16, {width, 4ULL, tokens}, -1);
+  add_single_out_node(builder, {residual}, x_3d, std::monostate{}, "reshape");
+  add_single_out_node(builder, {x_3d, pre_t}, output, std::monostate{}, "gk_mhc_collapse_bf16_v1");
+}
+
+void emit_stream_post(SynapseGraphBuilder& builder, synTensor x, synTensor residual,
+                      synTensor h_post, synTensor h_res, synTensor output,
+                      uint64_t tokens, uint64_t width) {
+  auto res_3d = builder.tensor(syn_type_bf16, {width, 4ULL, tokens}, -1);
+  auto out_3d = builder.tensor(syn_type_bf16, {width, 4ULL, tokens}, -1);
+  add_single_out_node(builder, {residual}, res_3d, std::monostate{}, "reshape");
+  add_single_out_node(builder, {x, res_3d, h_post, h_res}, out_3d, std::monostate{},
+                      "gk_mhc_post_bf16_v1");
+  add_single_out_node(builder, {out_3d}, output, std::monostate{}, "reshape");
+}
+
+void emit_gated_rms_residual(SynapseGraphBuilder& builder, synTensor streams, synTensor kv,
+                             synTensor gate_product, synTensor output,
+                             uint64_t tokens, uint64_t width, float epsilon, float clamp_value) {
+  struct GatedRmsParams {
+    float epsilon;
+    float clamp_value;
+    float inv_sqrt_dim;
+  } p{epsilon, clamp_value, static_cast<float>(std::pow(static_cast<double>(width), -0.5))};
+  auto gate_tmp = builder.tensor(syn_type_float, {64ULL, 4ULL, tokens}, -1);
+  builder.node(NodeSpec{"gk_engram_gate_bf16_v1", {streams, kv, gate_product},
+                        {gate_tmp, output}, pack_node_params(p)});
+}
+
+void emit_compressed_kv_select(
+    SynapseGraphBuilder& builder, const CompressedKvSelectEmitArgs& args,
+    synTensor t_x, synTensor t_ql, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
+    synTensor t_wq, synTensor t_wproj, synTensor t_rpairs,
+    synTensor t_wkv, synTensor t_cnorm, synTensor t_wk, synTensor t_knorm,
+    synTensor t_rtbl, synTensor t_wgate,
+    synTensor& t_comp_cache, synTensor& t_idx_view,
+    synTensor t_ckv, synTensor t_csc, synTensor t_sel) {
+  const uint64_t view_rows = (args.sequences - 1ULL) * args.slot_capacity + args.index_bucket;
+  if (args.has_compressor) {
+    CompressorState cstate{};
+    if (args.pooled) {
+      cstate.kv = t_ckv;
+      cstate.score = t_csc;
+      cstate.kv_slot = args.ckv_in_slot;
+      cstate.kv_out_slot = args.ckv_out_slot;
+      cstate.score_slot = args.csc_in_slot;
+      cstate.score_out_slot = args.csc_out_slot;
+    }
+    KeySourceShape ks{};
+    ks.tokens = args.t_bucket;
+    ks.capacity = args.slot_capacity;
+    ks.compressor.tokens = args.t_bucket;
+    ks.compressor.sequences = args.sequences;
+    ks.compressor.ratio = args.ratio;
+    ks.compressor.key_width = args.key_width;
+    ks.compressor.slot_capacity = args.slot_capacity;
+    ks.compressor.rms_eps = args.rms_eps;
+    ks.index_dim = args.index_dim;
+    ks.rms_eps = args.rms_eps;
+
+    KeySourceWeights ksw{};
+    ksw.compressor = CompressorWeights{t_wkv, t_wgate, t_cnorm, t_rtbl};
+    ksw.wk = t_wk;
+    ksw.k_norm = t_knorm;
+    ksw.rope_pairs = t_rpairs;
+
+    KeySourceState kss{};
+    kss.compressed = KeyCache{t_comp_cache, args.comp_in_slot, -1, args.comp_out_slot, -1};
+    kss.index = KeyCache{nullptr, -1, args.idx_view_in_slot, -1, args.idx_view_out_slot};
+    kss.compressor = cstate;
+    kss.index_view = t_idx_view;
+    kss.index_view_rows = view_rows;
+
+    auto t_latent = builder.tensor(syn_type_bf16, {args.key_width, args.t_bucket}, -1);
+    auto t_key = builder.tensor(syn_type_bf16, {args.key_width, args.t_bucket}, -1);
+    auto t_ikey = builder.tensor(syn_type_bf16, {args.index_dim, args.t_bucket}, -1);
+    auto t_emit = builder.tensor(syn_type_int32, {args.t_bucket}, -1);
+
+    emit_key_source(builder, ks, t_x, t_ss, t_pos, t_fpos, kss, ksw,
+                    t_latent, t_key, t_ikey, t_emit);
+    t_comp_cache = kss.compressed.tensor;
+    t_idx_view = kss.index_view;
+  }
+
+  IndexQueryShape iqs{};
+  iqs.tokens = args.t_bucket;
+  iqs.q_lora_rank = args.q_lora_rank;
+  iqs.index_heads = args.index_heads;
+  iqs.index_dim = args.index_dim;
+  auto t_iq = builder.tensor(syn_type_bf16, {args.index_dim, args.index_heads, args.t_bucket}, -1);
+  auto t_iw = builder.tensor(syn_type_bf16, {args.index_heads, args.t_bucket}, -1);
+  emit_index_query(builder, iqs, t_x, t_ql, t_pos,
+                   IndexQueryWeights{t_wq, t_wproj, t_rpairs}, t_iq, t_iw);
+
+  IndexSelectShape iss{};
+  iss.tokens = args.t_bucket;
+  iss.positions = args.index_bucket;
+  iss.k = args.top_k;
+  iss.offset = 0;
+  iss.index_heads = args.index_heads;
+  iss.index_dim = args.index_dim;
+  iss.ratio = static_cast<int32_t>(args.ratio);
+  iss.required = args.index_bucket;
+  iss.sequences = args.sequences;
+  iss.slot_capacity = args.slot_capacity;
+  emit_index_select(builder, iss, t_iq, t_idx_view, t_iw, t_pos, t_ss, t_sel);
+}
+
+void emit_window_sparse_attn(
+    SynapseGraphBuilder& builder, const WindowSparseAttnEmitArgs& args,
+    synTensor t_q, synTensor t_kv, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
+    synTensor t_sink, synTensor& t_pool,
+    synTensor t_comp, synTensor t_sel, synTensor t_out) {
+  const uint64_t step_base = args.sequences * args.window_size;
+  WindowKeysShape wks{};
+  wks.tokens = args.t_bucket;
+  wks.sequences = args.sequences;
+  wks.pool_rows = args.pool_rows;
+  wks.ring_base = 0;
+  wks.step_base = step_base;
+  wks.pool_input_slot = args.pool_in_slot;
+  wks.pool_output_slot = args.pool_out_slot;
+  wks.key_width = args.head_dim;
+  wks.window_size = args.window_size;
+
+  auto win_gather = builder.tensor(syn_type_int32, {args.window_size, args.t_bucket}, -1);
+  auto win_mask = builder.tensor(syn_type_int32, {args.window_size, args.t_bucket}, -1);
+  emit_window_keys(builder, wks, t_kv, t_ss, t_pos, t_fpos, t_pool, win_gather, win_mask);
+
+  SparseAttentionShape sas{};
+  sas.tokens = args.t_bucket;
+  sas.pool_rows = args.pool_rows;
+  sas.keys = args.has_comp ? (args.window_size + args.comp_keys) : args.window_size;
+  sas.num_heads = args.num_heads;
+  sas.head_dim = args.head_dim;
+  sas.softmax_scale = args.softmax_scale;
+
+  if (!args.has_comp) {
+    emit_sparse_attention(builder, sas, t_q, t_pool, win_gather, win_mask, t_sink, t_out);
+    return;
+  }
+
+  auto comp_gather = builder.tensor(syn_type_int32, {args.comp_keys, args.t_bucket}, -1);
+  auto comp_mask = builder.tensor(syn_type_int32, {args.comp_keys, args.t_bucket}, -1);
+  builder.node({"gk_select_mask_i32_v1", {t_sel}, {comp_gather, comp_mask}, {}});
+
+  auto flat_w = builder.tensor(syn_type_int32, {args.window_size * args.t_bucket}, -1);
+  auto flat_c = builder.tensor(syn_type_int32, {args.comp_keys * args.t_bucket}, -1);
+  auto w_rows = builder.tensor(syn_type_bf16, {args.head_dim, args.window_size * args.t_bucket}, -1);
+  auto c_rows = builder.tensor(syn_type_bf16, {args.head_dim, args.comp_keys * args.t_bucket}, -1);
+  auto w_keys = builder.tensor(syn_type_bf16, {args.head_dim, args.window_size, args.t_bucket}, -1);
+  auto c_keys = builder.tensor(syn_type_bf16, {args.head_dim, args.comp_keys, args.t_bucket}, -1);
+  ns_GatherKernel::ParamsV2 gather{};
+  gather.axis = 1;
+  builder.node({"reshape", {win_gather}, {flat_w}, {}});
+  builder.node({"gather_fwd_bf16", {t_pool, flat_w}, {w_rows}, gather});
+  builder.node({"reshape", {w_rows}, {w_keys}, {}});
+  builder.node({"reshape", {comp_gather}, {flat_c}, {}});
+  builder.node({"gather_fwd_bf16", {t_comp, flat_c}, {c_rows}, gather});
+  builder.node({"reshape", {c_rows}, {c_keys}, {}});
+  auto tile = builder.tensor(syn_type_bf16, {args.head_dim, args.window_size + args.comp_keys, args.t_bucket}, -1);
+  builder.node({"concat", {w_keys, c_keys}, {tile}, synConcatenateParams{1}});
+  auto mask = builder.tensor(syn_type_int32, {args.window_size + args.comp_keys, args.t_bucket}, -1);
+  builder.node({"concat", {win_mask, comp_mask}, {mask}, synConcatenateParams{0}});
+  emit_sparse_attention_tile(builder, sas, t_q, tile, mask, t_sink, t_out);
 }
 
 }  // namespace gaudirt::generic

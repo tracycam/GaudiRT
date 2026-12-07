@@ -102,7 +102,7 @@ void emit_grouped_linear(SynapseGraphBuilder& builder, synTensor input, synTenso
                          uint64_t k_dim, uint64_t n_dim);
 
 void lower_shard_embedding(SynapseGraphBuilder& builder, const FxNode& op, const TensorSpec& spec,
-                           uint32_t bucket, synTensor row_count,
+                           at::ScalarType tok_dtype, uint32_t bucket, synTensor row_count,
                            const std::vector<synTensor>& values, synTensor output);
 
 void lower_feature_slice(SynapseGraphBuilder& builder, size_t op_index,
@@ -163,6 +163,82 @@ void lower_rms_norm_gated(SynapseGraphBuilder& builder, const FxNode& op,
 void lower_mxfp4_linear(SynapseGraphBuilder& builder, const FxNode& op,
                         const std::vector<TensorSpec>& specs, uint32_t bucket,
                         const std::vector<synTensor>& values, synTensor output);
+
+void lower_fp8_g32_linear(SynapseGraphBuilder& builder, const FxNode& op,
+                          const std::vector<TensorSpec>& specs, uint32_t bucket,
+                          const std::vector<synTensor>& values, synTensor output);
+
+void emit_sinkhorn_stream_stats(SynapseGraphBuilder& builder, synTensor residual, synTensor fn,
+                                bool fn_is_bf16_pair, synTensor scale, synTensor base,
+                                synTensor out_pre, synTensor out_post, synTensor out_comb,
+                                uint64_t tokens, uint64_t width,
+                                float rms_eps, float pre_eps, float sinkhorn_eps,
+                                float post_mult, int32_t sinkhorn_iters);
+
+void emit_stream_combine(SynapseGraphBuilder& builder, synTensor residual, synTensor pre,
+                         synTensor output, uint64_t tokens, uint64_t width);
+
+void emit_stream_post(SynapseGraphBuilder& builder, synTensor x, synTensor residual,
+                      synTensor h_post, synTensor h_res, synTensor output,
+                      uint64_t tokens, uint64_t width);
+
+void emit_gated_rms_residual(SynapseGraphBuilder& builder, synTensor streams, synTensor kv,
+                             synTensor gate_product, synTensor output,
+                             uint64_t tokens, uint64_t width, float epsilon, float clamp_value);
+
+struct CompressedKvSelectEmitArgs {
+  bool has_compressor = false;
+  bool pooled = false;
+  uint64_t t_bucket = 0;
+  uint64_t hidden = 0;
+  uint64_t q_lora_rank = 0;
+  uint64_t key_width = 0;
+  uint64_t index_heads = 0;
+  uint64_t index_dim = 0;
+  uint64_t ratio = 1;
+  uint64_t top_k = 0;
+  uint64_t sequences = 0;
+  uint64_t slot_capacity = 0;
+  uint64_t index_bucket = 0;
+  float rms_eps = 1e-6f;
+  int comp_in_slot = -1;
+  int comp_out_slot = -1;
+  int idx_view_in_slot = -1;
+  int idx_view_out_slot = -1;
+  int ckv_in_slot = -1;
+  int ckv_out_slot = -1;
+  int csc_in_slot = -1;
+  int csc_out_slot = -1;
+};
+
+void emit_compressed_kv_select(
+    SynapseGraphBuilder& builder, const CompressedKvSelectEmitArgs& args,
+    synTensor t_x, synTensor t_ql, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
+    synTensor t_wq, synTensor t_wproj, synTensor t_rpairs,
+    synTensor t_wkv, synTensor t_cnorm, synTensor t_wk, synTensor t_knorm,
+    synTensor t_rtbl, synTensor t_wgate,
+    synTensor& t_comp_cache, synTensor& t_idx_view,
+    synTensor t_ckv, synTensor t_csc, synTensor t_sel);
+
+struct WindowSparseAttnEmitArgs {
+  bool has_comp = false;
+  uint64_t t_bucket = 0;
+  uint64_t num_heads = 0;
+  uint64_t head_dim = 0;
+  uint64_t sequences = 0;
+  uint64_t window_size = 0;
+  uint64_t pool_rows = 0;
+  uint64_t comp_keys = 0;
+  float softmax_scale = 0.0f;
+  int pool_in_slot = -1;
+  int pool_out_slot = -1;
+};
+
+void emit_window_sparse_attn(
+    SynapseGraphBuilder& builder, const WindowSparseAttnEmitArgs& args,
+    synTensor t_q, synTensor t_kv, synTensor t_ss, synTensor t_pos, synTensor t_fpos,
+    synTensor t_sink, synTensor& t_pool,
+    synTensor t_comp, synTensor t_sel, synTensor t_out);
 
 void emit_fused_moe_subgraph(SynapseGraphBuilder& builder,
                              synTensor x,

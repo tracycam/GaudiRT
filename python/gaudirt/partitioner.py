@@ -661,6 +661,7 @@ def _partition_backend(graph_module, example_inputs, row_chunk_size=0, bucket_st
                           torch.ops.gaudirt.fused_add_rms_norm.default,
                           torch.ops.aten.native_layer_norm.default)
     moe_router_targets = _op_pair("_moe_router_topk_validated")
+    sinkhorn_targets = _op_pair("sinkhorn_stream_stats")
     paged = _PAGED_TARGETS
     boundary_targets = _boundary_targets()
 
@@ -736,7 +737,7 @@ def _partition_backend(graph_module, example_inputs, row_chunk_size=0, bucket_st
             return True
         return n.op == "call_function" and (
             n.target in rotary_targets or n.target in fused_norm_targets or
-            n.target in moe_router_targets
+            n.target in moe_router_targets or n.target in sinkhorn_targets
         )
 
     # Clone shared consumer helpers (.t(), .T, 2D transpose, .long(), static weight casts/shapes)

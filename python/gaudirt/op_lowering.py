@@ -102,6 +102,7 @@ class _ProgramLoweringBuilder:
         self.fused_norms = {}
         self.rotations = {}
         self.moe_routers = {}
+        self.sinkhorn_streams = {}
         self.layer_norms = {}
         self.index_casts = {}
         self.alias_views = {}
@@ -956,6 +957,126 @@ class _ProgramLoweringBuilder:
             out_sh, torch.bfloat16, self.is_dyn_of(x),
         )
 
+    def lower_fp8_g32_linear(self, node):
+        if len(node.args) not in (3, 4, 5) or set(node.kwargs) - {"bias", "qdq_act"}:
+            raise RuntimeError("GaudiRT FX: unsupported fp8_g32_linear arguments")
+        x, w, s = node.args[:3]
+        bias = node.args[3] if len(node.args) >= 4 else node.kwargs.get("bias")
+        qdq_act = bool(node.args[4] if len(node.args) == 5 else node.kwargs.get("qdq_act", False))
+        x_sh, w_sh = self.shape_of(x), self.shape_of(w)
+        out_sh = (*x_sh[:-1], w_sh[0]) if x_sh and w_sh else None
+        self.append_op(
+            node,
+            _node_ctor("fp8_g32_linear")(
+                self.tensor_id(x), self.tensor_id(w), self.tensor_id(s),
+                None if bias is None else self.tensor_id(bias), qdq_act,
+            ),
+            out_sh, self.dtype_of(x), self.is_dyn_of(x),
+        )
+
+    def lower_sinkhorn_stream_stats(self, node):
+        if len(node.args) != 9 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported sinkhorn_stream_stats arguments")
+        res, fn, scale, base, rms_eps, pre_eps, sink_eps, post_mult, iters = node.args
+        res_sh = self.shape_of(res)
+        t_dim = res_sh[0] if res_sh else -1
+        producer = len(self.tensor_indices) + len(self.operations)
+        self.operations.append(_node_ctor("sinkhorn_stream_stats")(
+            self.tensor_id(res), self.tensor_id(fn), self.tensor_id(scale), self.tensor_id(base),
+            _finite_float32(float(rms_eps)), _finite_float32(float(pre_eps)),
+            _finite_float32(float(sink_eps)), _finite_float32(float(post_mult)), int(iters),
+        ))
+        self.sinkhorn_streams[node] = [producer, None, None, t_dim, self.is_dyn_of(res)]
+
+    def lower_stream_combine(self, node):
+        if len(node.args) != 2 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported stream_combine arguments")
+        res, pre = node.args
+        res_sh = self.shape_of(res)
+        out_sh = (res_sh[0], res_sh[1] // 4) if res_sh and len(res_sh) == 2 else None
+        self.append_op(
+            node,
+            _node_ctor("stream_combine")(self.tensor_id(res), self.tensor_id(pre)),
+            out_sh, self.dtype_of(res), self.is_dyn_of(res),
+        )
+
+    def lower_stream_post(self, node):
+        if len(node.args) != 4 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported stream_post arguments")
+        x, res, post_mix, comb = node.args
+        self.append_op(
+            node,
+            _node_ctor("stream_post")(
+                self.tensor_id(x), self.tensor_id(res),
+                self.tensor_id(post_mix), self.tensor_id(comb),
+            ),
+            self.shape_of(res), self.dtype_of(res), self.is_dyn_of(res),
+        )
+
+    def lower_gated_rms_residual(self, node):
+        if len(node.args) != 5 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported gated_rms_residual arguments")
+        streams, kv, gp, eps, clamp_val = node.args
+        self.append_op(
+            node,
+            _node_ctor("gated_rms_residual")(
+                self.tensor_id(streams), self.tensor_id(kv), self.tensor_id(gp),
+                _finite_float32(float(eps)), _finite_float32(float(clamp_val)),
+            ),
+            self.shape_of(streams), self.dtype_of(streams), self.is_dyn_of(streams),
+        )
+
+    def lower_compressed_kv_select(self, node):
+        if len(node.args) != 24 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported compressed_kv_select arguments")
+        (
+            x_norm, q_lora, seq_slot, positions, first_pos, bucket_meta,
+            wkv_comp, wgate_comp, comp_norm, idx_wk, idx_k_norm, idx_wq, idx_wproj,
+            rope_table, rope_pairs, comp_cache, index_cache, comp_kv_state, comp_score_state,
+            ratio, top_k, sequences, slot_capacity, rms_eps,
+        ) = node.args
+        meta_id = self.tensor_id(bucket_meta)
+        if meta_id >= len(self.roles) or self.roles[meta_id] != 9:
+            raise RuntimeError("GaudiRT FX: compressed_kv_select bucket_meta must be a CPU host-meta input")
+        opt_id = lambda v: None if v is None else self.tensor_id(v)
+        x_sh = self.shape_of(x_norm)
+        out_sh = (x_sh[0], int(top_k)) if x_sh else None
+        self.append_op(
+            node,
+            _node_ctor("compressed_kv_select")(
+                self.tensor_id(x_norm), self.tensor_id(q_lora),
+                self.tensor_id(seq_slot), self.tensor_id(positions), self.tensor_id(first_pos),
+                meta_id, self.tensor_id(idx_wq), self.tensor_id(idx_wproj),
+                self.tensor_id(rope_pairs), self.tensor_id(index_cache),
+                opt_id(wkv_comp), opt_id(comp_norm), opt_id(idx_wk), opt_id(idx_k_norm),
+                opt_id(rope_table), opt_id(comp_cache),
+                opt_id(wgate_comp), opt_id(comp_kv_state), opt_id(comp_score_state),
+                int(ratio), int(top_k), int(sequences), int(slot_capacity),
+                _finite_float32(float(rms_eps)),
+            ),
+            out_sh, torch.int32, self.is_dyn_of(x_norm),
+        )
+
+    def lower_window_sparse_attn(self, node):
+        if len(node.args) != 12 or node.kwargs:
+            raise RuntimeError("GaudiRT FX: unsupported window_sparse_attn arguments")
+        (
+            q, kv, seq_slot, positions, first_pos, sink, window_pool,
+            compressed_cache, selection, sequences, window_size, softmax_scale,
+        ) = node.args
+        opt_id = lambda v: None if v is None else self.tensor_id(v)
+        self.append_op(
+            node,
+            _node_ctor("window_sparse_attn")(
+                self.tensor_id(q), self.tensor_id(kv),
+                self.tensor_id(seq_slot), self.tensor_id(positions), self.tensor_id(first_pos),
+                self.tensor_id(sink), self.tensor_id(window_pool),
+                opt_id(compressed_cache), opt_id(selection),
+                int(sequences), int(window_size), _finite_float32(float(softmax_scale)),
+            ),
+            self.shape_of(q), self.dtype_of(q), self.is_dyn_of(q),
+        )
+
     def lower_rank_sum(self, node):
         if len(node.args) != 2 or node.kwargs:
             raise RuntimeError("GaudiRT FX: unsupported _rank_sum_validated arguments")
@@ -1131,6 +1252,33 @@ class _ProgramLoweringBuilder:
                 return
             entry[1] = len(self.tensor_indices) + len(self.operations)
             self.append_op(node, Node.unary(Op.moe_router_ids, producer), out_sh, torch.int32, dyn)
+            return
+        if len(node.args) == 2 and node.args[0] in self.sinkhorn_streams:
+            entry = self.sinkhorn_streams[node.args[0]]
+            producer, post_out, comb_out, t_dim, dyn = entry
+            index = node.args[1]
+            if node.kwargs or index not in (0, 1, 2):
+                raise RuntimeError("GaudiRT FX: invalid sinkhorn_stream_stats output index")
+            if index == 0:
+                self.ids[node] = producer
+                self.record_derived(node, (t_dim, 4), torch.float32, dyn)
+                return
+            if index == 1:
+                if post_out is not None:
+                    self.ids[node] = post_out
+                    self.record_derived(node, (t_dim, 4), torch.float32, dyn)
+                    return
+                entry[1] = len(self.tensor_indices) + len(self.operations)
+                self.append_op(node, Node.unary(_op("sinkhorn_stream_post_out"), producer),
+                               (t_dim, 4), torch.float32, dyn)
+                return
+            if comb_out is not None:
+                self.ids[node] = comb_out
+                self.record_derived(node, (t_dim, 16), torch.float32, dyn)
+                return
+            entry[2] = len(self.tensor_indices) + len(self.operations)
+            self.append_op(node, Node.unary(_op("sinkhorn_stream_comb_out"), producer),
+                           (t_dim, 16), torch.float32, dyn)
             return
         if len(node.args) == 2 and node.args[0] in self.layer_norms:
             producer, sh, dt, dyn = self.layer_norms[node.args[0]]
@@ -1866,6 +2014,13 @@ class _ProgramLoweringBuilder:
             ("act_qdq_fp8_g32", self.lower_act_qdq_fp8_g32),
             ("rope_tail", self.lower_rope_tail),
             ("grouped_linear", self.lower_grouped_linear),
+            ("fp8_g32", self.lower_fp8_g32_linear),
+            ("sinkhorn_stream_stats", self.lower_sinkhorn_stream_stats),
+            ("stream_combine", self.lower_stream_combine),
+            ("stream_post", self.lower_stream_post),
+            ("gated_rms_residual", self.lower_gated_rms_residual),
+            ("compressed_kv_select", self.lower_compressed_kv_select),
+            ("window_sparse_attn", self.lower_window_sparse_attn),
             ("silu_mul", self.lower_silu_and_mul),
             ("apply_rope", self.lower_apply_rope),
             ("gelu_mul", self.lower_gelu_and_mul),
@@ -1932,12 +2087,17 @@ class _ProgramLoweringBuilder:
         if len(placeholders) != len(self.example_inputs):
             raise RuntimeError("GaudiRT FX: placeholder count mismatch")
         rank_sum_targets = set(self.groups["rank_sum"])
+        cks_targets = set(self.groups["compressed_kv_select"])
         rank_sum_ph_roles = {}
+        host_meta_phs = set()
         for n in self.nodes:
             if (n.op == "call_function" and n.target in rank_sum_targets and len(n.args) == 2 and
                     isinstance(n.args[0], torch.fx.Node) and n.args[0].op == "placeholder" and
                     len(n.args[0].users) == 1 and isinstance(n.args[1], int) and not isinstance(n.args[1], bool)):
                 rank_sum_ph_roles[n.args[0]] = int(n.args[1])
+            if (n.op == "call_function" and n.target in cks_targets and len(n.args) >= 6 and
+                    isinstance(n.args[5], torch.fx.Node) and n.args[5].op == "placeholder"):
+                host_meta_phs.add(n.args[5])
 
         placeholder_tensors = []
         passthrough_placeholders = []
@@ -1947,9 +2107,12 @@ class _ProgramLoweringBuilder:
             dynamic = getattr(value, "_dynamo_dynamic_indices", set()) or set()
             if dynamic and dynamic != {0}:
                 raise RuntimeError("GaudiRT FX: only the outer token dimension may be dynamic")
-            role = int(node.meta.get("gaudirt_dynamic", bool(dynamic)))
-            if role and node in rank_sum_ph_roles:
-                role = rank_sum_ph_roles[node]
+            if node in host_meta_phs:
+                role = 9
+            else:
+                role = int(node.meta.get("gaudirt_dynamic", bool(dynamic)))
+                if role and node in rank_sum_ph_roles:
+                    role = rank_sum_ph_roles[node]
             if not node.users or (self._active_tensor_args is not None and index not in self._active_tensor_args):
                 passthrough_placeholders.append((index, node, role, value))
             else:

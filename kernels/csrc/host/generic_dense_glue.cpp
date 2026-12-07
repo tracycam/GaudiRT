@@ -1483,17 +1483,28 @@ GlueCodeReturn instantiate_dequant_fp8_g32_bf16(HabanaKernelParams* input,
   if (!generic_attention::shape(input->outputTensors[0], DATA_BF16, {k, n}))
     return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
   output->indexSpaceRank = 2;
+  const bool k_aligned_256 = (k % 256) == 0;
   const bool k_aligned_128 = (k % 128) == 0;
-  output->indexSpaceGeometry[0] = k_aligned_128 ? (k / 128) : 1;
+  output->indexSpaceGeometry[0] = k_aligned_256 ? (k / 256) : (k_aligned_128 ? (k / 128) : 1);
   output->indexSpaceGeometry[1] = n / 32;
-  output->inputTensorAccessPattern[0].allRequired = 1;
-  output->inputTensorAccessPattern[1].allRequired = 1;
-  if (k_aligned_128) {
+  if (k_aligned_256) {
+    generic_attention::mapped(output->inputTensorAccessPattern[0], 0, 0, 255, 256);
+    generic_attention::mapped(output->inputTensorAccessPattern[1], 0, 0, 7, 8);
+    generic_attention::mapped(output->outputTensorAccessPattern[0], 0, 0, 255, 256);
+  } else if (k_aligned_128) {
+    generic_attention::mapped(output->inputTensorAccessPattern[0], 0, 0, 127, 128);
+    generic_attention::mapped(output->inputTensorAccessPattern[1], 0, 0, 3, 4);
     generic_attention::mapped(output->outputTensorAccessPattern[0], 0, 0, 127, 128);
   } else {
+    generic_attention::mapped(output->inputTensorAccessPattern[0], 0, 0,
+                              static_cast<unsigned>(k - 1), 0);
+    generic_attention::mapped(output->inputTensorAccessPattern[1], 0, 0,
+                              static_cast<unsigned>(k / 32 - 1), 0);
     generic_attention::mapped(output->outputTensorAccessPattern[0], 0, 0,
                               static_cast<unsigned>(k - 1), 0);
   }
+  generic_attention::mapped(output->inputTensorAccessPattern[0], 1, 1, 31, 32);
+  generic_attention::mapped(output->inputTensorAccessPattern[1], 1, 1, 0, 1);
   generic_attention::mapped(output->outputTensorAccessPattern[0], 1, 1, 31, 32);
   output->kernel.paramsNr = 0;
   return generic_attention::binary(output, &_binary_dequant_fp8_g32_bf16_o_start,

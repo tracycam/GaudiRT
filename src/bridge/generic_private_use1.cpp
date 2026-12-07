@@ -642,6 +642,18 @@ TORCH_LIBRARY(gaudirt, m) {
   m.def("mxfp4_col_exp(Tensor scales_kn) -> Tensor");
   m.def("dequant_fp8_g32_to_bf16(Tensor weight_fp8, Tensor scales_e8m0) -> Tensor");
   m.def("apply_rope(Tensor x, Tensor sin, Tensor cos, int mode=1) -> Tensor");
+  m.def("fp8_g32_linear(Tensor input, Tensor weight, Tensor weight_scale, Tensor? bias=None, bool qdq_act=False) -> Tensor");
+  m.def("host_gather_fp8_e8m0(Tensor weight_u8, Tensor scale_u8, Tensor indices) -> Tensor");
+  m.def("sinkhorn_stream_stats(Tensor residual, Tensor fn, Tensor scale, Tensor base, float rms_eps, float pre_eps, float sinkhorn_eps, float post_mult, int sinkhorn_iters) -> (Tensor, Tensor, Tensor)");
+  m.def("stream_combine(Tensor residual, Tensor pre) -> Tensor");
+  m.def("stream_post(Tensor x, Tensor residual, Tensor post_mix, Tensor comb) -> Tensor");
+  m.def("gated_rms_residual(Tensor streams, Tensor kv, Tensor gate_product, float epsilon, float clamp_value) -> Tensor");
+  m.def("compressed_kv_select(Tensor x_norm, Tensor q_lora, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor bucket_meta, Tensor? wkv_comp, Tensor? wgate_comp, Tensor? comp_norm, Tensor? idx_wk, Tensor? idx_k_norm, Tensor idx_wq, Tensor idx_wproj, Tensor? rope_table, Tensor rope_pairs, Tensor? comp_cache, Tensor index_cache, Tensor? comp_kv_state, Tensor? comp_score_state, int ratio, int top_k, int sequences, int slot_capacity, float rms_eps) -> Tensor");
+  m.def("window_sparse_attn(Tensor q, Tensor kv, Tensor seq_slot, Tensor positions, Tensor first_pos, Tensor sink, Tensor window_pool, Tensor? compressed_cache, Tensor? selection, int sequences, int window_size, float softmax_scale) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(gaudirt, CPU, m) {
+  m.impl("host_gather_fp8_e8m0", TORCH_FN(gaudirt::generic::host_gather_fp8_e8m0_op));
 }
 
 TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
@@ -689,6 +701,13 @@ TORCH_LIBRARY_IMPL(gaudirt, PrivateUse1, m) {
   m.impl("mxfp4_col_exp", TORCH_FN(gaudirt::generic::mxfp4_col_exp_op));
   m.impl("dequant_fp8_g32_to_bf16", TORCH_FN(gaudirt::generic::dequant_fp8_g32_to_bf16_op));
   m.impl("apply_rope", TORCH_FN(gaudirt::generic::apply_rope_op));
+  m.impl("fp8_g32_linear", TORCH_FN(gaudirt::generic::fp8_g32_linear_op));
+  m.impl("sinkhorn_stream_stats", TORCH_FN(gaudirt::generic::sinkhorn_stream_stats_op));
+  m.impl("stream_combine", TORCH_FN(gaudirt::generic::stream_combine_op));
+  m.impl("stream_post", TORCH_FN(gaudirt::generic::stream_post_op));
+  m.impl("gated_rms_residual", TORCH_FN(gaudirt::generic::gated_rms_residual_op));
+  m.impl("compressed_kv_select", TORCH_FN(gaudirt::generic::compressed_kv_select_op));
+  m.impl("window_sparse_attn", TORCH_FN(gaudirt::generic::window_sparse_attn_op));
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -824,7 +843,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .value("act_qdq_fp8_g32", FxOp::act_qdq_fp8_g32)
       .value("rope_tail", FxOp::rope_tail)
       .value("grouped_linear", FxOp::grouped_linear)
-      .value("apply_rope", FxOp::apply_rope);
+      .value("apply_rope", FxOp::apply_rope)
+      .value("fp8_g32_linear", FxOp::fp8_g32_linear)
+      .value("sinkhorn_stream_stats", FxOp::sinkhorn_stream_stats)
+      .value("sinkhorn_stream_post_out", FxOp::sinkhorn_stream_post_out)
+      .value("sinkhorn_stream_comb_out", FxOp::sinkhorn_stream_comb_out)
+      .value("stream_combine", FxOp::stream_combine)
+      .value("stream_post", FxOp::stream_post)
+      .value("gated_rms_residual", FxOp::gated_rms_residual)
+      .value("compressed_kv_select", FxOp::compressed_kv_select)
+      .value("window_sparse_attn", FxOp::window_sparse_attn);
   pybind11::class_<FxNode>(m, "FxNode")
       .def_readonly("op", &FxNode::op)
       .def_static("unary", &FxNode::unary).def_static("binary", &FxNode::binary)
@@ -870,6 +898,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_static("mxfp4_linear", &FxNode::mxfp4_linear,
                   pybind11::arg("input"), pybind11::arg("weight"), pybind11::arg("scale"),
                   pybind11::arg("bias") = std::nullopt)
+      .def_static("fp8_g32_linear", &FxNode::fp8_g32_linear,
+                  pybind11::arg("input"), pybind11::arg("weight"), pybind11::arg("scale"),
+                  pybind11::arg("bias") = std::nullopt, pybind11::arg("qdq_act") = false)
+      .def_static("sinkhorn_stream_stats", &FxNode::sinkhorn_stream_stats)
+      .def_static("stream_combine", &FxNode::stream_combine)
+      .def_static("stream_post", &FxNode::stream_post)
+      .def_static("gated_rms_residual", &FxNode::gated_rms_residual)
+      .def_static("compressed_kv_select", &FxNode::compressed_kv_select)
+      .def_static("window_sparse_attn", &FxNode::window_sparse_attn)
       .def_static("moe_router_topk", &FxNode::moe_router_topk,
                   pybind11::arg("logits"), pybind11::arg("bias"),
                   pybind11::arg("top_k"), pybind11::arg("scoring_mode"),
