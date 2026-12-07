@@ -31,7 +31,7 @@
 
 7. **硬件引擎分工与热路径算力/发射刚性约束**
    - **引擎归位**：所有矩阵乘与可分块并行的线性代数运算必须交由 MME 矩阵引擎执行；TPC 热循环必须对齐全核并行、64-lane SIMD 输出粒度与跨核 256B 缓存行互不重叠契约，严禁在高频大循环中使用单核标量 SPU 全表遍历、无谓跨 lane 蝶形归约、V/S 管道同缓存行混写或未封装的缺陷硬件超越函数（必须统一走公共安全数学头并审计目标文件寄存器溢出与查表指令）。
-   - **零同步与最少发射**：设备推理热路径严禁逐层执行主机侧流同步（如 `synStreamSynchronize` / D2H 轮询）排空硬件队列；跨卡集合通信应作为唯一的构图切分边界，消除人为切碎导致的驱动发射风暴。
+   - **零同步与最少发射**：设备推理热路径严禁逐层执行主机侧流同步（如 `Stream::sync` / D2H 轮询）排空硬件队列；片上融合依赖必须通过硬件 Virtual SOBs（`WD_FENCE_AND_EXE`）在 48 MiB SRAM 内完成，严禁将中间张量静默落盘到 HBM。
 
 ---
 
@@ -56,7 +56,7 @@
 
 1. **禁止留旧兼容层、寄生旧桥与静默回退（Fallback）**
    - 不给旧烂模块打胶水补丁，不写双向兼容适配器，严禁写“快路径失败静默退回慢路径”的兜底逻辑，严禁通过 `sys.modules` 劫持或猴子补丁篡改上游框架内部类。
-   - **候选路径彻底禁用旧桥（`gaudi-pytorch-bridge` / `habana_frameworks` / `PT_HPU_LAZY_MODE`）**：旧桥仅允许出现在离线真值采集和独立基线对照进程中。候选臂 C++ 源码严禁 `#include` 旧桥头、产物严禁链接旧桥库，Python 候选进程严禁加载 `habana_frameworks`。
+   - **零 Synapse / 零 HCL / 零旧桥铁律**：`GaudiRT v2.0` 仅允许链接 `libhl-thunk.so` + `libscal.so` + `pthread`（以及 Phase 2 的 `libibverbs` / `libhbldv`）。C++ 源码与构建产物严禁引入或链接 `libSynapse.so`、`libSynapseMme.so`、`libhcl.so`、`libTPCFuser.so`、`libComplexGuid.so`、`libtorch` 或 `habana_frameworks`（由 `test_00_ldd_zero_synapse` 在 CI/CTest 中强守卫）。
 2. **禁止在跑通真实闭环前先搭空框架**
    - 严禁还没验证真实端到端收益，就先造抽象基类、插件注册表、多执行器外壳或通用配置系统。
 3. **禁止打假靶子自嗨**
