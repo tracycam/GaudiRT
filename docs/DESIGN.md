@@ -73,8 +73,17 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
 7. **Zero Dead Code**: Every file in `runtimes/GaudiRT` is part of the active CMake build and covered by CTest. Legacy v1.2 code stays strictly in git history (`archive/v1.2-synapse`).
 
 ### L1 — Fixed-Function Silicon Primitives
-1. **MME (`mme_desc`)**: Named hardware bitfield structs (zero unexplained hex constants). Covers full systolic geometry space (`256×256` balanced, `64×1024` / `128×512` wide-N for small-M LLM decode), A-SB and B-SB reuse, output accumulation (Split-K), BF16 / FP16 / IEEE FP8 (`E4M3` & `E5M2`).
-2. **EDMA (`edma_copy`)**: First-class async HBM ↔ 48 MiB SRAM transfers participating in the exact same `Graph` hazard table and Virtual SOBs, enabling 3-engine `EDMA ↔ MME ↔ 24×TPC` double-buffered streaming.
+1. **MME (`mme_desc` — Gaudi2 `cuBLASLt`)**:
+   - Named hardware bitfield structs (`src/hw/mme_regs.hpp`, zero unexplained hex constants).
+   - Table-driven **3 native Gaudi2 systolic geometries** per Master MME (4× `128×128` EUs):
+     - `4w×1h` (`128×512` per MME → `128×1024` dual-MME): small-M LLM decode (`M <= 128 && N > 256`);
+     - `2w×2h` (`256×256` per MME → `256×512` / `512×256`): balanced & prefill;
+     - `1w×4h` (`512×128` per MME → `1024×128` dual-MME): tall-M narrow-N projections / Attention / LoRA.
+   - Symmetric **A-SB & B-SB reuse**, native **3D Batched GEMM** (`batch, stride_a, stride_b, stride_c` via hardware `OUTER_LOOP`), and **hardware RMW output accumulation** (`accumulate = true` → `C += A @ B` for residual add fusion, K-chunked SB reuse on large `K = 5120+`, and Split-K).
+   - Formats: `BF16`, `FP16`, native IEEE `FP8_143` (`E4M3`) & `FP8_152` (`E5M2`); `FP32` / `BF16` outputs.
+2. **5×EDMA (`edma_copy` / `edma_copy_2d`)**:
+   - First-class high-bandwidth HBM ↔ 48 MiB SRAM transfers (1D linear + 2D strided slice) working identically in Eager mode, Capture mode, and `AddrRef` hot patching.
+   - Extends `Graph`'s deterministic interval hazard + transitive-reduction engine to all 3 compute engines (`EDMA`, `MME`, `TPC`) via `VIRTUAL_SOB_INDEX_EDMA`, enabling zero-HBM-spill **5×EDMA ↔ 2×MME ↔ 24×TPC** double-buffered SRAM streaming with zero manual syncs.
 3. **Scale-Up RDMA (`Comm`, zero `libhcl.so`)**: Direct `libibverbs` / `libhbldv` + NIC ARC queues + EDMA reduction synchronized via hardware Sync Manager SOBs — collectives live inside the same `Stream` / `Graph` without splitting graphs or bouncing to the CPU.
 
 ### L2 — Programmable TPC-C Compute Layer
@@ -96,8 +105,8 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
 | Stage | Scope | Verification Gate (Real HL-225 Silicon) | Status |
 | :--- | :--- | :--- | :---: |
 | **Stage 0** | Purge Synapse/HCL/PrivateUse1; prove bare-metal Device, PDMA, 24×TPC, MME BF16/FP8, 48 MiB SRAM Virtual SOB ping-pong | `ldd` zero-Synapse guard; 4/4 CTest PASS; 323.9T BF16 / 735.9T FP8; `0.45 µs` launch | **Done** (`664031f`) |
-| **Stage 1** | **L0 Finalization**: Private `src/hw/`, clean CUDA-like `Device`/`Stream`/`Event`, Eager + Capture unified API, deterministic automatic RAW/WAR Virtual SOB engine with transitive reduction, `GraphExec` hot parameter patching, purge unused legacy `kernels/` | 6/6 CTests PASS (0 warnings); zero HW headers in `include/gaudirt/`; Eager `2.82 µs` submit / `10.67 µs` HW; 6-tile SRAM ping-pong exact `10` auto-SOBs (`0.381 µs` submit, `21.69 µs` HW); `737.2 TFLOPS` FP8; hot-patch `~1.35 µs` | **Done** |
-| **Stage 2** | **L1 Single-Card Full Silicon**: Named MME bitfields, decode wide-N (`64×1024`/`128×512`) + B-SB reuse + Split-K; 5×EDMA async HBM↔SRAM engine integrated into `Graph` auto-SOB | Full M-sweep (`M = 1..2048`) MME efficiency report; 3-engine `EDMA ↔ MME ↔ 24×TPC` zero-HBM-spill SRAM streaming PASS | Planned |
+| **Stage 1** | **L0 Finalization**: Private `src/hw/`, clean CUDA-like `Device`/`Stream`/`Event`, Eager + Capture unified API, deterministic automatic RAW/WAR Virtual SOB engine with transitive reduction, `GraphExec` hot parameter patching, purge unused legacy `kernels/` | 6/6 CTests PASS (0 warnings); zero HW headers in `include/gaudirt/`; Eager `2.82 µs` submit / `10.67 µs` HW; 6-tile SRAM ping-pong exact `10` auto-SOBs (`0.381 µs` submit, `21.69 µs` HW); `737.2 TFLOPS` FP8; hot-patch `~1.35 µs` | **Done** (`3cfc794`) |
+| **Stage 2** | **L1 Single-Card Full Silicon**: Named MME bitfields (`src/hw/mme_regs.hpp`), table-driven 3 geometries (`4w×1h` / `2w×2h` / `1w×4h`), symmetric A/B-SB reuse, 3D BMM, hardware RMW `accumulate` / Split-K; 5×EDMA (`edma_copy` / `edma_copy_2d`) integrated into `Stream` & `Graph` 3-engine auto-SOB | All 3 geometries + B-SB + BMM + `accumulate`/Split-K bit-exact vs FP32 ref; full `M = 1..2048` (`N=K=5120`) Roofline report (TFLOPS + effective TB/s vs 2.45 TB/s ridge at `M=176`); 5×EDMA HBM↔SRAM BW + 6-tile **5×EDMA ↔ 2×MME ↔ 24×TPC** zero-HBM-spill SRAM pipeline PASS | Planned |
 | **Stage 3** | **L1 Multi-Card `Comm` (Zero `libhcl.so`)**: Bare-metal Scale-Up RDMA over `ibverbs`/`hbldv` + NIC ARC + EDMA reduction synchronized inside `Stream`/`Graph` | 4-card / 8-card AllReduce, ReduceScatter, AllGather, AllToAll bit-exact + BW & small-message latency benchmarks | Planned |
 | **Stage 4** | **L2 TPC-C Fusion Codegen + L3 `torch-gaudirt` & End-to-End Model Validation**: ~500 LOC pointwise/reduction codegen + thin `PrivateUse1` (Eager + Graph Capture + light compile) + real multi-card LLM/MoE validation | Bit-exact codegen vs FP32 ref; multi-card real LLM end-to-end TTFT, TPOT, and high-concurrency throughput | Planned |
 
