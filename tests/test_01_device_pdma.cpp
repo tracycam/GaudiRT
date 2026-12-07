@@ -4,10 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
 
-#include "gaudirt/device.hpp"
-#include "gaudirt/stream.hpp"
+#include "gaudirt/gaudirt.hpp"
 
 using namespace gaudirt;
 
@@ -18,7 +16,7 @@ int main(int argc, char** argv) {
     mod_id = static_cast<uint32_t>(std::atoi(env));
   }
 
-  printf("=== Gate 0: Zero-Synapse Bare-Metal Device + 48MB SRAM + PDMA (mod=%u) ===\n",
+  printf("=== Test 01: Bare-Metal Device + 48MB SRAM + Async PDMA (mod=%u) ===\n",
          mod_id);
 
   auto dev = Device::open(mod_id);
@@ -28,10 +26,9 @@ int main(int argc, char** argv) {
          (unsigned long)p.sram_base, p.num_tpc, p.num_mme,
          p.num_mme_completions, p.num_edma, p.num_rotator, p.barrier_target_all);
 
-  Stream tx(*dev, "pdma_tx0", "pdma_tx_completion_queue0");
-  Stream rx(*dev, "pdma_rx0", "pdma_rx_completion_queue0");
-
-  auto sram = dev->make_sram_arena();
+  auto tx = dev->create_stream(StreamKind::DmaH2D);
+  auto rx = dev->create_stream(StreamKind::DmaD2H);
+  auto sram = dev->sram_arena();
 
   // Test 1: H2D -> HBM -> 48MB On-Chip SRAM -> HBM -> D2H bit-exact roundtrip
   const size_t sizes[] = {16 * 1024, 1024 * 1024, 16 * 1024 * 1024};
@@ -41,7 +38,7 @@ int main(int argc, char** argv) {
     auto h_dst = dev->alloc_host_pinned(sz);
     auto d_hbm_a = dev->alloc_hbm(sz, 256);
     auto d_hbm_b = dev->alloc_hbm(sz, 256);
-    const uint64_t sram_addr = sram.alloc(sz, 256);
+    const SramSlice sram_buf = sram.alloc(sz, 256);
 
     auto* src_u32 = static_cast<uint32_t*>(h_src.host_ptr);
     auto* dst_u32 = static_cast<uint32_t*>(h_dst.host_ptr);
@@ -51,23 +48,12 @@ int main(int argc, char** argv) {
       dst_u32[i] = 0xDEADBEEFu;
     }
 
-    // Host -> HBM A
-    tx.pdma_copy(h_src.dev_addr, d_hbm_a.dev_addr, static_cast<uint32_t>(sz),
-                 PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP);
-    tx.sync();
-
-    // HBM A -> 48MB SRAM -> HBM B (direct D2D via PDMA proving explicit SRAM addressability!)
-    tx.pdma_copy(d_hbm_a.dev_addr, sram_addr, static_cast<uint32_t>(sz),
-                 PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP);
-    tx.sync();
-
-    tx.pdma_copy(sram_addr, d_hbm_b.dev_addr, static_cast<uint32_t>(sz),
-                 PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP);
-    tx.sync();
-
-    // HBM B -> Host
-    rx.pdma_copy(d_hbm_b.dev_addr, h_dst.dev_addr, static_cast<uint32_t>(sz),
-                 PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP);
+    tx.copy_h2d(d_hbm_a.dev_addr, h_src.dev_addr, sz);
+    tx.copy_d2d(sram_buf.addr, d_hbm_a.dev_addr, sz);
+    tx.copy_d2d(d_hbm_b.dev_addr, sram_buf.addr, sz);
+    Event done_tx = tx.record();
+    rx.wait(done_tx);
+    rx.copy_d2h(h_dst.dev_addr, d_hbm_b.dev_addr, sz);
     rx.sync();
 
     size_t mismatches = 0;
@@ -85,29 +71,22 @@ int main(int argc, char** argv) {
       return 1;
     }
     printf("  PASS: Host -> HBM -> 48MB SRAM (0x%lx) -> HBM -> Host (%zu KiB) BIT-EXACT!\n",
-           (unsigned long)sram_addr, sz / 1024);
+           (unsigned long)sram_buf.addr, sz / 1024);
   }
 
-  // Test 2: Measure pure CCB submission latency (zero-byte PDMA barriers).
-  // Keep in-flight burst <= 2 (well within pdma_tx_completion_queue0 sos_num=4).
+  // Test 2: Pure CCB submit latency (burst=2 within pdma_tx sos_num=4)
   constexpr int kBurst = 2;
   constexpr int kBursts = 250;
   constexpr int kTotal = kBurst * kBursts;
-  // Warmup
   for (int b = 0; b < 8; ++b) {
-    for (int i = 0; i < kBurst; ++i) {
-      tx.pdma_copy(0, 0, 0, PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP);
-    }
+    for (int i = 0; i < kBurst; ++i) tx.copy_h2d(0, 0, 0);
     tx.sync();
   }
 
-  double sub_us_tot = 0.0;
-  double e2e_us_tot = 0.0;
+  double sub_us_tot = 0.0, e2e_us_tot = 0.0;
   for (int b = 0; b < kBursts; ++b) {
     auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kBurst; ++i) {
-      tx.pdma_copy(0, 0, 0, PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP);
-    }
+    for (int i = 0; i < kBurst; ++i) tx.copy_h2d(0, 0, 0);
     auto t_sub = std::chrono::steady_clock::now();
     tx.sync();
     auto t_done = std::chrono::steady_clock::now();
@@ -118,6 +97,6 @@ int main(int argc, char** argv) {
   printf("  PERF: CCB submit = %.3f us/launch (%d ops), amortized HW e2e = %.3f us/op\n",
          sub_us_tot / kTotal, kTotal, e2e_us_tot / kTotal);
 
-  printf("=== GATE 0 PASSED ===\n");
+  printf("=== TEST 01 PASSED ===\n");
   return 0;
 }

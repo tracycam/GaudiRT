@@ -49,3 +49,17 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 - **Root Cause**: SCAL `default.json` provisions `pdma_tx_completion_queue0` with `sos_num = 4` (only 4 in-flight barriers) and `compute_completion_queue0` with `sos_num = 128`. Additionally, when `force_order` is enabled on a completion group, the completion SOB requires `target_value = barrier_target_all + force_order_inc_value`.
 - **Hard Rule**: Query `scal_completion_group_get_infoV3` at stream creation to obtain `force_order_inc_value` and `sos_num`, always add `cg_force_order_inc()` to `ALLOC_BARRIER_V2.target_value`, and never leave more than `sos_num - 1` barriers un-synced in flight on a stream.
 - **Verification**: [src/stream.cpp](../src/stream.cpp), [src/graph.cpp](../src/graph.cpp), verified by `test_01_device_pdma` (500 PDMA barriers in bursts of 2) and `test_03_mme_sram_fused` (320 compute graph launches crossing >2.5× the 128 CG ring).
+
+---
+
+## 6. `host_shared` (`ARC_REGION9_PCIE`) Direct Execution & PDMA Chained D2D RAW Ordering
+
+- **Verified Silicon Capability (`host_shared` Zero-PDMA Path)**:
+  - SCAL's `host_shared` pool (`128 MiB`, `core_base = 0x90000000`) is directly readable by **all** Gaudi2 Engine ARCs (ECB + dynamic WD contexts) and QMANs (static register blobs) over PCIe with zero PDMA upload and zero host sync.
+  - Measured on HL-225: 24×TPC op HW e2e is `4.95 µs` when descriptors reside in HBM vs `8.86 µs` when fetched from `host_shared` (PCIe fetch delta `~3.9 µs`).
+  - **Architecture Split**: Eager mode uses a 4 MiB `host_shared` ring buffer (`2.82 µs` submit, zero PDMA); static `GraphExec` resides in HBM for minimum latency; patchable `GraphExec` keeps `static_blobs` in `host_shared` for `~1.3 µs` zero-recompile hot patching (`set_addr`/`set_srf`) while keeping WD/ECB in `hbm_shared`.
+- **PDMA Chained `H2D -> D2D -> D2D` RAW Hazard**:
+  - **Symptom**: Submitting back-to-back `PDMA_BATCH_TRANSFER` commands (`copy_h2d(A)` followed immediately by `copy_d2d(B, A)`) on `pdma_tx0` without draining reads stale zeros from `A`, because `PDMA_BATCH_TRANSFER` does not insert an intra-engine memory barrier across consecutive transfers.
+  - **Hard Rule**: `Stream::copy_d2d()` drains any prior uncompleted transfer on the same `DmaH2D` stream before issuing the D2D transfer, preserving strict CUDA-like FIFO semantics while leaving consecutive independent `copy_h2d()` uploads fully pipelined.
+  - **Verification**: [src/stream.cpp](../src/stream.cpp), verified by `test_01_device_pdma` and `test_04_eager_capture_patch`.
+

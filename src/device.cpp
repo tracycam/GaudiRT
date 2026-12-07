@@ -9,6 +9,8 @@
 
 #include <hlthunk.h>
 
+#include "internal.hpp"
+
 namespace gaudirt {
 
 namespace {
@@ -25,31 +27,34 @@ size_t align_up(size_t v, size_t align) {
 
 }  // namespace
 
-HbmBuffer::HbmBuffer(HbmBuffer&& other) noexcept
-    : handle(std::exchange(other.handle, nullptr)),
-      dev_addr(std::exchange(other.dev_addr, 0)),
+// -----------------------------------------------------------------------------
+// Buffer (RAII SCAL buffer handle — zero scal.h exposure in public header)
+// -----------------------------------------------------------------------------
+Buffer::Buffer(Buffer&& other) noexcept
+    : dev_addr(std::exchange(other.dev_addr, 0)),
       core_addr(std::exchange(other.core_addr, 0)),
       host_ptr(std::exchange(other.host_ptr, nullptr)),
-      size(std::exchange(other.size, 0)) {}
+      size(std::exchange(other.size, 0)),
+      handle_(std::exchange(other.handle_, nullptr)) {}
 
-HbmBuffer& HbmBuffer::operator=(HbmBuffer&& other) noexcept {
+Buffer& Buffer::operator=(Buffer&& other) noexcept {
   if (this != &other) {
     reset();
-    handle = std::exchange(other.handle, nullptr);
     dev_addr = std::exchange(other.dev_addr, 0);
     core_addr = std::exchange(other.core_addr, 0);
     host_ptr = std::exchange(other.host_ptr, nullptr);
     size = std::exchange(other.size, 0);
+    handle_ = std::exchange(other.handle_, nullptr);
   }
   return *this;
 }
 
-HbmBuffer::~HbmBuffer() { reset(); }
+Buffer::~Buffer() { reset(); }
 
-void HbmBuffer::reset() {
-  if (handle) {
-    scal_free_buffer(handle);
-    handle = nullptr;
+void Buffer::reset() {
+  if (handle_) {
+    scal_free_buffer(static_cast<scal_buffer_handle_t>(handle_));
+    handle_ = nullptr;
   }
   dev_addr = 0;
   core_addr = 0;
@@ -57,19 +62,22 @@ void HbmBuffer::reset() {
   size = 0;
 }
 
+// -----------------------------------------------------------------------------
+// HostBuffer (RAII pinned host memory mapped into device VA space)
+// -----------------------------------------------------------------------------
 HostBuffer::HostBuffer(HostBuffer&& other) noexcept
-    : fd(std::exchange(other.fd, -1)),
-      host_ptr(std::exchange(other.host_ptr, nullptr)),
+    : host_ptr(std::exchange(other.host_ptr, nullptr)),
       dev_addr(std::exchange(other.dev_addr, 0)),
-      size(std::exchange(other.size, 0)) {}
+      size(std::exchange(other.size, 0)),
+      fd_(std::exchange(other.fd_, -1)) {}
 
 HostBuffer& HostBuffer::operator=(HostBuffer&& other) noexcept {
   if (this != &other) {
     reset();
-    fd = std::exchange(other.fd, -1);
     host_ptr = std::exchange(other.host_ptr, nullptr);
     dev_addr = std::exchange(other.dev_addr, 0);
     size = std::exchange(other.size, 0);
+    fd_ = std::exchange(other.fd_, -1);
   }
   return *this;
 }
@@ -77,19 +85,22 @@ HostBuffer& HostBuffer::operator=(HostBuffer&& other) noexcept {
 HostBuffer::~HostBuffer() { reset(); }
 
 void HostBuffer::reset() {
-  if (fd >= 0 && dev_addr != 0) {
-    hlthunk_memory_unmap(fd, dev_addr);
+  if (fd_ >= 0 && dev_addr != 0) {
+    hlthunk_memory_unmap(fd_, dev_addr);
   }
   if (host_ptr) {
     std::free(host_ptr);
   }
-  fd = -1;
+  fd_ = -1;
   host_ptr = nullptr;
   dev_addr = 0;
   size = 0;
 }
 
-uint64_t SramArena::alloc(size_t bytes, size_t alignment) {
+// -----------------------------------------------------------------------------
+// SramArena (Explicit 48 MiB on-chip SRAM; fail-fast OOM, zero HBM spills)
+// -----------------------------------------------------------------------------
+SramSlice SramArena::alloc(size_t bytes, size_t alignment) {
   const size_t aligned = align_up(offset_, alignment);
   if (aligned + bytes > capacity_) {
     throw std::runtime_error(
@@ -99,30 +110,83 @@ uint64_t SramArena::alloc(size_t bytes, size_t alignment) {
         " B (explicit SRAM budget exceeded; never silently spills to HBM)");
   }
   offset_ = aligned + bytes;
-  return base_ + aligned;
+  return SramSlice{base_ + aligned, bytes};
 }
 
-std::unique_ptr<Device> Device::open(uint32_t module_id) {
-  auto dev = std::unique_ptr<Device>(new Device());
-  dev->props_.module_id = module_id;
+// -----------------------------------------------------------------------------
+// Device::Impl
+// -----------------------------------------------------------------------------
+Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
+                                     size_t alignment) const {
+  if (bytes == 0) return {};
+  scal_buffer_handle_t h = nullptr;
+  const int rc = scal_allocate_aligned_buffer(pool, bytes, alignment, &h);
+  if (rc != SCAL_SUCCESS || !h) {
+    throw_rc("scal_allocate_aligned_buffer", rc);
+  }
+  scal_buffer_info_t info{};
+  const int irc = scal_buffer_get_info(h, &info);
+  if (irc != SCAL_SUCCESS) {
+    scal_free_buffer(h);
+    throw_rc("scal_buffer_get_info", irc);
+  }
+  Buffer buf;
+  BufferAccess::set(buf, h);
+  buf.dev_addr = info.device_address;
+  buf.core_addr = info.core_address;
+  buf.host_ptr = info.host_address;
+  buf.size = bytes;
+  return buf;
+}
 
-  dev->fd_ = hlthunk_open_by_module_id(module_id);
-  if (dev->fd_ < 0) {
-    throw_rc("hlthunk_open_by_module_id", dev->fd_);
+Buffer Device::Impl::alloc_hbm_shared(size_t bytes, size_t alignment) const {
+  return alloc_from_pool(pool_hbm_shared, bytes, alignment);
+}
+
+Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment) const {
+  return alloc_from_pool(pool_host_shared, bytes, alignment);
+}
+
+Stream& Device::Impl::get_sys_tx(const Device& dev) const {
+  if (!sys_tx) {
+    sys_tx = std::make_unique<Stream>(dev, StreamKind::DmaH2D, /*index=*/1);
+  }
+  return *sys_tx;
+}
+
+Stream& Device::Impl::get_sys_rx(const Device& dev) const {
+  if (!sys_rx) {
+    sys_rx = std::make_unique<Stream>(dev, StreamKind::DmaD2H, /*index=*/1);
+  }
+  return *sys_rx;
+}
+
+// -----------------------------------------------------------------------------
+// Device
+// -----------------------------------------------------------------------------
+Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+std::unique_ptr<Device> Device::open(uint32_t module_id) {
+  auto impl = std::make_unique<Impl>();
+  impl->props.module_id = module_id;
+
+  impl->fd = hlthunk_open_by_module_id(module_id);
+  if (impl->fd < 0) {
+    throw_rc("hlthunk_open_by_module_id", impl->fd);
   }
 
   hlthunk_hw_ip_info hw_ip{};
-  int rc = hlthunk_get_hw_ip_info(dev->fd_, &hw_ip);
+  int rc = hlthunk_get_hw_ip_info(impl->fd, &hw_ip);
   if (rc != 0) {
-    hlthunk_close(dev->fd_);
-    dev->fd_ = -1;
+    hlthunk_close(impl->fd);
+    impl->fd = -1;
     throw_rc("hlthunk_get_hw_ip_info", rc);
   }
 
-  // Gaudi2 ARC firmware configuration passed to scal_init (copied 64 bytes into
+  // Gaudi2 ARC firmware configuration passed to scal_init (64 bytes copied into
   // engine_config_t + 0x6c..0xab by libscal.so).
   // Word 0 = sync_scheme_mode:
-  //   0 = legacy (firmware predicates OFF MME/TPC WD_FENCE_AND_EXE sync-scheme packets)
+  //   0 = legacy (firmware predicates OFF MME/TPC WD_FENCE_AND_EXE sync packets)
   //   1 = ARC_FW_GAUDI2_SYNC_SCHEME (enables hardware Virtual SOBs & MME/TPC commits)
   struct alignas(16) Gaudi2ArcFwConfig {
     uint32_t sync_scheme_mode = 1u;
@@ -132,32 +196,34 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
                 "Gaudi2 ARC firmware config block must be 64 bytes");
   Gaudi2ArcFwConfig fw_cfg{};
 
-  rc = scal_init(dev->fd_, ":/default.json", &dev->scal_,
+  rc = scal_init(impl->fd, ":/default.json", &impl->scal,
                  reinterpret_cast<scal_arc_fw_config_handle_t>(&fw_cfg));
   if (rc != SCAL_SUCCESS) {
-    hlthunk_close(dev->fd_);
-    dev->fd_ = -1;
+    hlthunk_close(impl->fd);
+    impl->fd = -1;
     throw_rc("scal_init(:/default.json)", rc);
   }
 
-  dev->props_.dram_base = hw_ip.dram_base_address;
-  dev->props_.dram_size = hw_ip.dram_size;
-  dev->props_.sram_base = hw_ip.sram_base_address;
-  dev->props_.sram_size = scal_get_sram_size(dev->scal_);
-  dev->props_.tpc_mask = hw_ip.tpc_enabled_mask_ext;
+  impl->props.dram_base = hw_ip.dram_base_address;
+  impl->props.dram_size = hw_ip.dram_size;
+  impl->props.sram_base = hw_ip.sram_base_address;
+  impl->props.sram_size = scal_get_sram_size(impl->scal);
+  impl->props.tpc_mask = hw_ip.tpc_enabled_mask_ext;
 
-  if (scal_get_pool_handle_by_name(dev->scal_, "global_hbm",
-                                   &dev->pool_hbm_) != SCAL_SUCCESS ||
-      scal_get_pool_handle_by_name(dev->scal_, "hbm_shared",
-                                   &dev->pool_hbm_shared_) != SCAL_SUCCESS ||
-      scal_get_pool_handle_by_name(dev->scal_, "host_shared",
-                                   &dev->pool_host_shared_) != SCAL_SUCCESS) {
+  if (scal_get_pool_handle_by_name(impl->scal, "global_hbm",
+                                   &impl->pool_hbm) != SCAL_SUCCESS ||
+      scal_get_pool_handle_by_name(impl->scal, "hbm_shared",
+                                   &impl->pool_hbm_shared) != SCAL_SUCCESS ||
+      scal_get_pool_handle_by_name(impl->scal, "host_shared",
+                                   &impl->pool_host_shared) != SCAL_SUCCESS) {
+    scal_destroy(impl->scal);
+    hlthunk_close(impl->fd);
     throw std::runtime_error("Failed to query SCAL memory pools");
   }
 
   auto query_cluster = [&](const char* name, uint32_t& eng, uint32_t& comp) {
     scal_cluster_handle_t cl = nullptr;
-    if (scal_get_cluster_handle_by_name(dev->scal_, name, &cl) ==
+    if (scal_get_cluster_handle_by_name(impl->scal, name, &cl) ==
             SCAL_SUCCESS &&
         cl) {
       scal_cluster_info_t info{};
@@ -169,58 +235,35 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   };
 
   uint32_t tpc_comp = 0, edma_comp = 0, rtr_comp = 0;
-  query_cluster("compute_tpc", dev->props_.num_tpc, tpc_comp);
-  query_cluster("mme", dev->props_.num_mme, dev->props_.num_mme_completions);
-  query_cluster("compute_edma", dev->props_.num_edma, edma_comp);
-  query_cluster("rotator", dev->props_.num_rotator, rtr_comp);
-  dev->props_.barrier_target_all =
-      dev->props_.num_mme_completions + tpc_comp + edma_comp + rtr_comp;
+  query_cluster("compute_tpc", impl->props.num_tpc, tpc_comp);
+  query_cluster("mme", impl->props.num_mme, impl->props.num_mme_completions);
+  query_cluster("compute_edma", impl->props.num_edma, edma_comp);
+  query_cluster("rotator", impl->props.num_rotator, rtr_comp);
+  impl->props.barrier_target_all =
+      impl->props.num_mme_completions + tpc_comp + edma_comp + rtr_comp;
 
-  return dev;
+  return std::unique_ptr<Device>(new Device(std::move(impl)));
 }
 
 Device::~Device() {
-  if (scal_) {
-    scal_destroy(scal_);
-    scal_ = nullptr;
+  if (!impl_) return;
+  // Destroy internal DMA streams before tearing down SCAL.
+  impl_->sys_tx.reset();
+  impl_->sys_rx.reset();
+  if (impl_->scal) {
+    scal_destroy(impl_->scal);
+    impl_->scal = nullptr;
   }
-  if (fd_ >= 0) {
-    hlthunk_close(fd_);
-    fd_ = -1;
+  if (impl_->fd >= 0) {
+    hlthunk_close(impl_->fd);
+    impl_->fd = -1;
   }
 }
 
-HbmBuffer Device::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
-                                  size_t alignment) const {
-  if (bytes == 0) return {};
-  HbmBuffer buf;
-  const int rc = scal_allocate_aligned_buffer(pool, bytes, alignment, &buf.handle);
-  if (rc != SCAL_SUCCESS || !buf.handle) {
-    throw_rc("scal_allocate_aligned_buffer", rc);
-  }
-  scal_buffer_info_t info{};
-  const int irc = scal_buffer_get_info(buf.handle, &info);
-  if (irc != SCAL_SUCCESS) {
-    buf.reset();
-    throw_rc("scal_buffer_get_info", irc);
-  }
-  buf.dev_addr = info.device_address;
-  buf.core_addr = info.core_address;
-  buf.host_ptr = info.host_address;
-  buf.size = bytes;
-  return buf;
-}
+const DeviceProps& Device::props() const { return impl_->props; }
 
-HbmBuffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
-  return alloc_from_pool(pool_hbm_, bytes, alignment);
-}
-
-HbmBuffer Device::alloc_hbm_shared(size_t bytes, size_t alignment) const {
-  return alloc_from_pool(pool_hbm_shared_, bytes, alignment);
-}
-
-HbmBuffer Device::alloc_host_shared(size_t bytes, size_t alignment) const {
-  return alloc_from_pool(pool_host_shared_, bytes, alignment);
+Buffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
+  return impl_->alloc_from_pool(impl_->pool_hbm, bytes, alignment);
 }
 
 HostBuffer Device::alloc_host_pinned(size_t bytes) const {
@@ -231,17 +274,64 @@ HostBuffer Device::alloc_host_pinned(size_t bytes) const {
     throw std::bad_alloc();
   }
   std::memset(ptr, 0, alloc_bytes);
-  uint64_t dev_va = hlthunk_host_memory_map(fd_, ptr, 0, alloc_bytes);
+  uint64_t dev_va = hlthunk_host_memory_map(impl_->fd, ptr, 0, alloc_bytes);
   if (dev_va == 0) {
     std::free(ptr);
     throw std::runtime_error("hlthunk_host_memory_map failed");
   }
   HostBuffer buf;
-  buf.fd = fd_;
+  buf.fd_ = impl_->fd;
   buf.host_ptr = ptr;
   buf.dev_addr = dev_va;
   buf.size = bytes;
   return buf;
+}
+
+SramArena Device::sram_arena() const {
+  return SramArena(impl_->props.sram_base, impl_->props.sram_size);
+}
+
+Stream Device::create_stream(StreamKind kind, uint32_t index) const {
+  return Stream(*this, kind, index);
+}
+
+void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
+                      size_t bytes) const {
+  if (bytes == 0) return;
+  auto stage = alloc_host_pinned(bytes);
+  std::memcpy(stage.host_ptr, src_host, bytes);
+  std::lock_guard<std::mutex> lk(impl_->dma_mu);
+  Stream& tx = impl_->get_sys_tx(*this);
+  tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+  tx.sync();
+}
+
+void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
+  if (bytes == 0) return;
+  auto stage = alloc_host_pinned(bytes);
+  {
+    std::lock_guard<std::mutex> lk(impl_->dma_mu);
+    Stream& rx = impl_->get_sys_rx(*this);
+    rx.copy_d2h(stage.dev_addr, src_dev, bytes);
+    rx.sync();
+  }
+  std::memcpy(dst_host, stage.host_ptr, bytes);
+}
+
+void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {
+  if (bytes == 0) return;
+  std::lock_guard<std::mutex> lk(impl_->dma_mu);
+  Stream& tx = impl_->get_sys_tx(*this);
+  tx.copy_d2d(dst_dev, src_dev, bytes);
+  tx.sync();
+}
+
+void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
+  if (bytes == 0) return;
+  std::lock_guard<std::mutex> lk(impl_->dma_mu);
+  Stream& tx = impl_->get_sys_tx(*this);
+  tx.memset_u32(dst_dev, value, bytes);
+  tx.sync();
 }
 
 }  // namespace gaudirt

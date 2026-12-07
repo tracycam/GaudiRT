@@ -4,34 +4,40 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 
-#include "gaudirt/hw/scal.h"
+#include "gaudirt/types.hpp"
 
 namespace gaudirt {
 
 class Device;
+class Stream;
 
-struct HbmBuffer {
-  scal_buffer_handle_t handle = nullptr;
+// RAII device HBM / shared-pool allocation (zero vendor header exposure).
+struct Buffer {
   uint64_t dev_addr = 0;
   uint32_t core_addr = 0;
   void* host_ptr = nullptr;
   size_t size = 0;
 
-  HbmBuffer() = default;
-  HbmBuffer(const HbmBuffer&) = delete;
-  HbmBuffer& operator=(const HbmBuffer&) = delete;
-  HbmBuffer(HbmBuffer&& other) noexcept;
-  HbmBuffer& operator=(HbmBuffer&& other) noexcept;
-  ~HbmBuffer();
+  Buffer() = default;
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+  Buffer(Buffer&& other) noexcept;
+  Buffer& operator=(Buffer&& other) noexcept;
+  ~Buffer();
 
   void reset();
-  explicit operator bool() const { return handle != nullptr; }
+  uint64_t addr() const { return dev_addr; }
+  explicit operator bool() const { return handle_ != nullptr; }
+
+ private:
+  friend class Device;
+  friend struct BufferAccess;
+  void* handle_ = nullptr;
 };
 
+// Page-locked, device-mapped host memory for zero-copy PDMA transfers.
 struct HostBuffer {
-  int fd = -1;
   void* host_ptr = nullptr;
   uint64_t dev_addr = 0;
   size_t size = 0;
@@ -45,15 +51,28 @@ struct HostBuffer {
 
   void reset();
   explicit operator bool() const { return host_ptr != nullptr; }
+
+ private:
+  friend class Device;
+  int fd_ = -1;
 };
 
-// Explicit 48 MiB on-chip SRAM/DCache arena. Zero hidden spills to HBM.
+// Explicit slice inside the 48 MiB on-chip SRAM.
+struct SramSlice {
+  uint64_t addr = 0;
+  size_t bytes = 0;
+
+  constexpr operator uint64_t() const { return addr; }
+  constexpr operator AddrRef() const { return AddrRef(addr); }
+};
+
+// Explicit 48 MiB on-chip SRAM bump allocator. Fail-fast on OOM; never spills to HBM.
 class SramArena {
  public:
   SramArena(uint64_t base_addr, size_t capacity_bytes)
       : base_(base_addr), capacity_(capacity_bytes), offset_(0) {}
 
-  uint64_t alloc(size_t bytes, size_t alignment = 256);
+  SramSlice alloc(size_t bytes, size_t alignment = 256);
   void reset() { offset_ = 0; }
   void restore(size_t mark) { offset_ = mark; }
   size_t mark() const { return offset_; }
@@ -81,9 +100,10 @@ struct DeviceProps {
   uint32_t num_mme_completions = 0;
   uint32_t num_edma = 0;
   uint32_t num_rotator = 0;
-  uint32_t barrier_target_all = 0;  // MME + TPC + EDMA + RTR completions
+  uint32_t barrier_target_all = 0;
 };
 
+// Bare-metal Intel Gaudi2 device handle (links only libhl-thunk + libscal).
 class Device {
  public:
   static std::unique_ptr<Device> open(uint32_t module_id);
@@ -92,31 +112,29 @@ class Device {
   Device(const Device&) = delete;
   Device& operator=(const Device&) = delete;
 
-  int fd() const { return fd_; }
-  scal_handle_t scal() const { return scal_; }
-  const DeviceProps& props() const { return props_; }
+  const DeviceProps& props() const;
 
-  // Explicit memory domain allocations (RAII)
-  HbmBuffer alloc_hbm(size_t bytes, size_t alignment = 256) const;
-  HbmBuffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;
-  HbmBuffer alloc_host_shared(size_t bytes, size_t alignment = 256) const;
+  // Explicit memory domain allocations (RAII).
+  Buffer alloc_hbm(size_t bytes, size_t alignment = 256) const;
   HostBuffer alloc_host_pinned(size_t bytes) const;
+  SramArena sram_arena() const;
 
-  SramArena make_sram_arena() const {
-    return SramArena(props_.sram_base, props_.sram_size);
-  }
+  // Create a typed hardware stream (zero SCAL/completion-queue string leakage).
+  Stream create_stream(StreamKind kind = StreamKind::Compute,
+                       uint32_t index = 0) const;
+
+  // Convenience synchronous host <-> device transfers via internal system DMA streams.
+  void copy_h2d(uint64_t dst_dev, const void* src_host, size_t bytes) const;
+  void copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const;
+  void copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const;
+  void memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const;
+
+  struct Impl;
+  Impl& impl() const { return *impl_; }
 
  private:
-  Device() = default;
-  HbmBuffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
-                            size_t alignment) const;
-
-  int fd_ = -1;
-  scal_handle_t scal_ = nullptr;
-  scal_pool_handle_t pool_hbm_ = nullptr;
-  scal_pool_handle_t pool_hbm_shared_ = nullptr;
-  scal_pool_handle_t pool_host_shared_ = nullptr;
-  DeviceProps props_{};
+  explicit Device(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace gaudirt

@@ -1,0 +1,108 @@
+# GaudiRT v2.0 — First-Principles Architecture & Design (`docs/DESIGN.md`)
+
+**Goal**: Deliver a CUDA-grade — simple, general-purpose, peak-performance — bare-metal software stack for Intel Gaudi2 (HL-225), linking **only** `libhl-thunk.so` + `libscal.so` + `pthread` (+ `libibverbs` / `libhbldv` for Scale-Up RDMA). **Zero `libSynapse.so`, zero `libSynapseMme.so`, zero `libhcl.so`, zero `libtorch` in the runtime.**
+
+> Legacy v1.2 (Synapse / HCL / PyTorch `PrivateUse1` / FX) is archived at git tag `archive/v1.2-synapse`.
+
+---
+
+## 1. First-Principles Premise: CUDA's Essence vs. Gaudi2's Silicon Physics
+
+CUDA is simultaneously elegant, general-purpose, and fast not because of surface syntax, but because it decomposes the accelerator stack into **4 strictly orthogonal layers**, each solving exactly one physical problem without leaking across boundaries.
+
+At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreducible hardware fact**:
+
+| Property | NVIDIA GPU (Unified SM) | Intel Gaudi2 (4-Engine Heterogeneous + 48 MiB SRAM) |
+| :--- | :--- | :--- |
+| Where matrix & vector meet | Same SM: shared **registers + Shared Memory** | Physically separate **2×MME** and **24×TPC**, connected via **48 MiB unified on-chip SRAM** |
+| Zero-HBM-spill mechanism | Single fused kernel keeping intermediates in SM registers | **Two-level fusion**: (1) Intra-TPC vector/reduction fusion in VRF/VLM via 1 ELF; (2) Cross-engine `EDMA ↔ MME ↔ TPC ↔ NIC` pipelining in **48 MiB SRAM + hardware Virtual SOBs** |
+| Parallelism source | Single kernel saturates all SMs; FIFO stream is naturally full | 4 independent physical engine families; naive op-by-op HBM execution leaves 3 engine families idle |
+
+**Why closed-source graph compilers (`libSynapse.so`) fail**: hiding the 4 engines and 48 MiB SRAM behind a monolithic black-box runtime compiler turns global tiling, SRAM allocation, and Virtual SOB scheduling into an NP-hard runtime pass — causing multi-minute compile stalls, fragile heuristics, silent HBM spills, and tens of thousands of lines of workaround glue.
+
+---
+
+## 2. The Four-Layer Architecture
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ L3  Upper Ecosystems (physically separate; NEVER leak into L0/L1)       │
+│     • Pure C++ inference engine (minimal latency)                       │
+│     • Thin torch-gaudirt (PrivateUse1 Eager + Graph Capture + compile)  │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ Pure C++20 public headers (zero HW/SCAL leak)
+┌───────────────────────────────┴─────────────────────────────────────────┐
+│ L2  Programmable Compute Layer (eliminates 100+ hand-written kernels)   │
+│     • Minimal TPC-C fusion codegen (elementwise/reduction -> 1 ELF)     │
+│     • Curated ~5–8 algorithmic kernels (Attention / MoE / RoPE / TopK)  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ L1  Fixed-Function Silicon Primitives (Gaudi2 cuBLASLt + NCCL)          │
+│     • MME descriptor engine (named bitfields · full geometries · SB)    │
+│     • 5×EDMA async HBM <-> 48 MiB SRAM prefetch + ping-pong template    │
+│     • Comm (zero libhcl.so · NIC ARC + EDMA collectives, no graph split)│
+├─────────────────────────────────────────────────────────────────────────┤
+│ L0  Zero-Magic Bare-Metal Runtime: libgaudirt.so (~2.5k LOC C++20)      │
+│     • Device / Buffer / HostBuffer / explicit 48 MiB SramArena          │
+│     • Unified Stream (Eager + begin_capture/end_capture) + Event        │
+│     • Graph / GraphExec (deterministic RAW/WAR Virtual SOBs + hot patch)│
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ Links ONLY libhl-thunk + libscal (+ ibverbs)
+┌───────────────────────────────┴─────────────────────────────────────────┐
+│ Silicon: Intel Gaudi2 (2×MME · 24×TPC · 5×EDMA · 48 MiB SRAM · 24×100G) │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Layer Contracts & Hard Invariants
+
+### L0 — Bare-Metal Runtime (`runtimes/GaudiRT`, `libgaudirt.so`)
+1. **Zero Hardware / Vendor Header Leakage**: Public `include/gaudirt/*.hpp` includes **only** C++20 standard library headers. `scal.h`, `hlthunk.h`, and all Gaudi2 ARC/QMAN/register headers stay strictly private under `src/hw/`.
+2. **Zero Magic Strings & Zero Internal Plumbing**: Users open `Device::open(module_id)` and request typed streams (`dev.compute_stream()`, `dev.dma_stream(...)`) — never passing SCAL names (`"compute_completion_queue0"`) or internal PDMA streams into `TpcKernel::load()` or `Graph::compile()`.
+3. **Explicit Memory Domains — Zero Silent HBM Spills**: `SramArena` allocates explicitly inside the 48 MiB on-chip SRAM and throws immediately on OOM. HBM `Buffer` and `SramSlice` share the same unified 64-bit device address space so every op (`gemm`, `tpc`, `edma_copy`) operates transparently on HBM or SRAM.
+4. **Unified `Stream` (Eager + Stream Capture)**:
+   - Outside capture: `stream.gemm(...)` / `stream.tpc(...)` / `stream.copy_*` execute immediately in FIFO order (CUDA eager semantics, zero recipe compile stall).
+   - Inside `stream.begin_capture()` … `auto exec = stream.end_capture()`: the exact same user code records into an immutable `GraphExec` replaying in `< 0.5 µs`.
+5. **Deterministic Automatic Hazard Engine (Zero Manual Syncs, Zero Black-Box Heuristics)**:
+   - Every op declares its accessed device address intervals (`Read`, `Write`, `ReadWrite`) via `GemmParams` / `TensorDesc::read|write|read_write` / `EdmaCopy`.
+   - `Graph::compile()` runs a ~60-line deterministic interval hazard table (RAW / WAR / WAW) and emits exact per-engine **delta-encoded hardware Virtual SOBs** (`WD_FENCE_AND_EXE`).
+   - Disjoint SRAM slots automatically overlap across engines (e.g. `MME(slot[1]) || 24×TPC(slot[0])`), while conflicting slots automatically synchronize in silicon with zero host roundtrips.
+   - `stream.barrier()` provides an explicit escape hatch for indirect/aliased indexing (e.g. gather/scatter, MoE).
+6. **Zero-Recompile Parameter Patching (`ParamSlot`)**:
+   - Dynamic tensor base addresses and TPC scalar registers (SRFs) can be registered as patchable slots at capture/build time and updated via `exec.set_addr(slot, addr)` / `exec.set_srf(slot, val)` in sub-microsecond time without recompiling the graph.
+7. **Zero Dead Code**: Every file in `runtimes/GaudiRT` is part of the active CMake build and covered by CTest. Legacy v1.2 code stays strictly in git history (`archive/v1.2-synapse`).
+
+### L1 — Fixed-Function Silicon Primitives
+1. **MME (`mme_desc`)**: Named hardware bitfield structs (zero unexplained hex constants). Covers full systolic geometry space (`256×256` balanced, `64×1024` / `128×512` wide-N for small-M LLM decode), A-SB and B-SB reuse, output accumulation (Split-K), BF16 / FP16 / IEEE FP8 (`E4M3` & `E5M2`).
+2. **EDMA (`edma_copy`)**: First-class async HBM ↔ 48 MiB SRAM transfers participating in the exact same `Graph` hazard table and Virtual SOBs, enabling 3-engine `EDMA ↔ MME ↔ 24×TPC` double-buffered streaming.
+3. **Scale-Up RDMA (`Comm`, zero `libhcl.so`)**: Direct `libibverbs` / `libhbldv` + NIC ARC queues + EDMA reduction synchronized via hardware Sync Manager SOBs — collectives live inside the same `Stream` / `Graph` without splitting graphs or bouncing to the CPU.
+
+### L2 — Programmable TPC-C Compute Layer
+- **Minimal TPC-C Fusion Codegen (~500 LOC)**: Compiles arbitrary contiguous elementwise / broadcast / cast / quant-dequant / row-reduction chains into a single vectorized `tpc-clang` ELF (content-hash cached, keeping intermediates in 256B VRF + 80 KB VLM), permanently eliminating proliferation of one-off hand-written elementwise kernels.
+- **Curated Algorithmic Kernels (~5–8 kernels)**: Hand-tuned silicon-roofline TPC-C kernels only where algorithms require non-trivial tiling/scheduling (Paged/Flash Attention, MXFP4/FP8 MoE stream, TopK router, RoPE/Recurrence).
+
+### L3 — Thin PyTorch Binding (`torch-gaudirt`, Separate Package)
+- Physically isolated from `libgaudirt.so` (zero `libtorch` in `runtimes/GaudiRT`).
+- Maps PyTorch `PrivateUse1` directly onto L0/L1/L2 following the `torch.cuda` model:
+  - `CachingAllocator` → `Device::alloc_hbm` (tracking capture-local alloc/free lifetimes for automatic whole-tensor 48 MiB SRAM promotion of non-escaping intermediates);
+  - Eager ATen dispatch (~30–40 core LLM/MoE/DiT ops, fail-fast on unsupported ops, zero CPU fallback);
+  - `with torch.gaudi.graph(g):` → `Stream::begin_capture()` / `end_capture()` (`< 0.5 µs` replay, directly compatible with SGLang / vLLM `CudaGraphRunner`);
+  - Minimal `torch.compile` backend invoking L2 TPC-C fusion codegen + MME-Epilogue SRAM ping-pong lowering into `GraphExec` (zero `.recipe` files, zero Synapse).
+
+---
+
+## 4. Staged Execution Plan & Acceptance Gates
+
+| Stage | Scope | Verification Gate (Real HL-225 Silicon) | Status |
+| :--- | :--- | :--- | :---: |
+| **Stage 0** | Purge Synapse/HCL/PrivateUse1; prove bare-metal Device, PDMA, 24×TPC, MME BF16/FP8, 48 MiB SRAM Virtual SOB ping-pong | `ldd` zero-Synapse guard; 4/4 CTest PASS; 323.9T BF16 / 735.9T FP8; `0.45 µs` launch | **Done** (`664031f`) |
+| **Stage 1** | **L0 Finalization**: Private `src/hw/`, clean CUDA-like `Device`/`Stream`/`Event`, Eager + Capture unified API, deterministic automatic RAW/WAR Virtual SOB engine with transitive reduction, `GraphExec` hot parameter patching, purge unused legacy `kernels/` | 6/6 CTests PASS (0 warnings); zero HW headers in `include/gaudirt/`; Eager `2.82 µs` submit / `10.67 µs` HW; 6-tile SRAM ping-pong exact `10` auto-SOBs (`0.381 µs` submit, `21.69 µs` HW); `737.2 TFLOPS` FP8; hot-patch `~1.35 µs` | **Done** |
+| **Stage 2** | **L1 Single-Card Full Silicon**: Named MME bitfields, decode wide-N (`64×1024`/`128×512`) + B-SB reuse + Split-K; 5×EDMA async HBM↔SRAM engine integrated into `Graph` auto-SOB | Full M-sweep (`M = 1..2048`) MME efficiency report; 3-engine `EDMA ↔ MME ↔ 24×TPC` zero-HBM-spill SRAM streaming PASS | Planned |
+| **Stage 3** | **L1 Multi-Card `Comm` (Zero `libhcl.so`)**: Bare-metal Scale-Up RDMA over `ibverbs`/`hbldv` + NIC ARC + EDMA reduction synchronized inside `Stream`/`Graph` | 4-card / 8-card AllReduce, ReduceScatter, AllGather, AllToAll bit-exact + BW & small-message latency benchmarks | Planned |
+| **Stage 4** | **L2 TPC-C Fusion Codegen + L3 `torch-gaudirt` & End-to-End Model Validation**: ~500 LOC pointwise/reduction codegen + thin `PrivateUse1` (Eager + Graph Capture + light compile) + real multi-card LLM/MoE validation | Bit-exact codegen vs FP32 ref; multi-card real LLM end-to-end TTFT, TPOT, and high-concurrency throughput | Planned |
+
+---
+
+## 5. Hardware & Firmware Invariants
+
+Verified Gaudi2 hardware and ARC firmware constraints (`scal_init` `sync_scheme_mode = 1`, TPC `0xBADC` invariant, Virtual SOB delta accumulation, MME `0xB008..0xB2DC` layout, CG `sos_num` ring depth) are maintained in [docs/gaudi2-pitfalls.md](gaudi2-pitfalls.md).

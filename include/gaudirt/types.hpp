@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+
+namespace gaudirt {
+
+enum class DType : uint8_t {
+  INT8 = 0,
+  INT16 = 1,
+  INT32 = 2,
+  UINT8 = 3,
+  UINT16 = 4,
+  UINT32 = 5,
+  BF16 = 6,
+  FP32 = 7,
+  FP16 = 8,
+  FP8_143 = 10,  // Gaudi2 IEEE E4M3 (default bias 7)
+  FP8_152 = 11,  // Gaudi2 IEEE E5M2 (bias 15)
+};
+
+inline size_t dtype_size(DType dt) {
+  switch (dt) {
+    case DType::INT8:
+    case DType::UINT8:
+    case DType::FP8_143:
+    case DType::FP8_152:
+      return 1u;
+    case DType::INT16:
+    case DType::UINT16:
+    case DType::BF16:
+    case DType::FP16:
+      return 2u;
+    case DType::INT32:
+    case DType::UINT32:
+    case DType::FP32:
+      return 4u;
+  }
+  throw std::invalid_argument("Unknown DType");
+}
+
+enum class Access : uint8_t {
+  Read = 0,
+  Write = 1,
+  ReadWrite = 2,
+};
+
+enum class StreamKind : uint8_t {
+  Compute = 0,
+  DmaH2D = 1,
+  DmaD2H = 2,
+};
+
+// Handle identifying a hot-patchable parameter slot inside a compiled GraphExec.
+struct PatchSlot {
+  uint32_t id = 0;
+  constexpr bool valid() const { return id != 0; }
+};
+
+// Device address reference: either a fixed HBM/SRAM address or a PatchSlot + byte offset.
+struct AddrRef {
+  uint64_t addr = 0;         // Concrete device address (initial value if patched)
+  uint32_t patch_id = 0;     // 0 = fixed; >0 = bound to PatchSlot
+  int64_t patch_offset = 0;  // Byte offset relative to patched base
+
+  constexpr AddrRef() = default;
+  constexpr AddrRef(uint64_t fixed_addr) : addr(fixed_addr) {}
+  constexpr AddrRef(uint64_t initial_addr, uint32_t pid, int64_t off)
+      : addr(initial_addr), patch_id(pid), patch_offset(off) {}
+
+  constexpr AddrRef operator+(int64_t byte_off) const {
+    return AddrRef(static_cast<uint64_t>(static_cast<int64_t>(addr) + byte_off),
+                   patch_id, patch_offset + byte_off);
+  }
+
+  constexpr bool is_patched() const { return patch_id != 0; }
+  constexpr PatchSlot slot() const { return PatchSlot{patch_id}; }
+};
+
+// TPC scalar register argument: either a fixed 32-bit constant or a PatchSlot.
+struct SrfArg {
+  uint32_t value = 0;
+  uint32_t patch_id = 0;
+
+  constexpr SrfArg() = default;
+  constexpr SrfArg(uint32_t fixed_val) : value(fixed_val) {}
+  constexpr SrfArg(uint32_t initial_val, uint32_t pid)
+      : value(initial_val), patch_id(pid) {}
+
+  static SrfArg f32(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return SrfArg(bits);
+  }
+
+  constexpr bool is_patched() const { return patch_id != 0; }
+  constexpr PatchSlot slot() const { return PatchSlot{patch_id}; }
+};
+
+}  // namespace gaudirt

@@ -2,135 +2,135 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <vector>
 
 #include "gaudirt/device.hpp"
 #include "gaudirt/mme_desc.hpp"
-#include "gaudirt/stream.hpp"
 #include "gaudirt/tpc_elf.hpp"
+#include "gaudirt/types.hpp"
 
 namespace gaudirt {
 
-// Hardware-level tensor descriptor for TPC (points to HBM OR 48 MiB SRAM!).
+class Stream;
+
+// Hardware-level TPC tensor descriptor (points to HBM, explicit 48 MiB SRAM, or PatchSlot).
+// Explicit Access (Read / Write / ReadWrite) drives deterministic RAW/WAR/WAW Virtual SOBs.
 struct TensorDesc {
-  uint64_t addr = 0;
+  AddrRef addr{};
   DType dtype = DType::FP32;
+  Access access = Access::Read;
   uint32_t ndims = 1;
   std::array<uint32_t, 5> dims{1, 1, 1, 1, 1};
-  std::array<uint32_t, 5> strides{1, 1, 1, 1, 1};  // in elements!
+  std::array<uint32_t, 5> strides{1, 1, 1, 1, 1};  // in elements
   uint32_t padding_value = 0;
 
-  // Row-major helper: dims[0] is fastest-varying (contiguous) dimension.
-  static TensorDesc contiguous(uint64_t dev_addr, DType dt,
+  // Row-major helpers: dims[0] is the fastest-varying (contiguous) dimension.
+  static TensorDesc contiguous(AddrRef addr, DType dt, Access access,
                                std::initializer_list<uint32_t> shape);
-};
-
-// Hardware Virtual SOB dependency token returned by every op added to a Graph.
-// Works symmetrically across TPC <-> MME <-> EDMA with zero host roundtrip.
-struct SyncToken {
-  uint16_t tpc_threshold = 0;   // multiples of 32 (1 per TPC op)
-  uint16_t mme_threshold = 0;   // 1 per MME activation
-  uint16_t edma_threshold = 0;  // 1 per EDMA op
-
-  bool empty() const {
-    return tpc_threshold == 0 && mme_threshold == 0 && edma_threshold == 0;
+  static TensorDesc read(AddrRef addr, DType dt,
+                         std::initializer_list<uint32_t> shape) {
+    return contiguous(addr, dt, Access::Read, shape);
   }
-  static SyncToken merge(SyncToken a, SyncToken b);
+  static TensorDesc write(AddrRef addr, DType dt,
+                          std::initializer_list<uint32_t> shape) {
+    return contiguous(addr, dt, Access::Write, shape);
+  }
+  static TensorDesc read_write(AddrRef addr, DType dt,
+                               std::initializer_list<uint32_t> shape) {
+    return contiguous(addr, dt, Access::ReadWrite, shape);
+  }
+
+  // Exact byte span covered by [0 .. max_index] for interval hazard tracking.
+  size_t byte_span() const;
 };
 
 struct TpcLaunchParams {
   std::array<uint32_t, 5> grid{1, 1, 1, 1, 1};
   std::array<uint32_t, 5> box{1, 1, 1, 1, 1};
   std::array<uint32_t, 5> base{0, 0, 0, 0, 0};
-  std::vector<uint32_t> srfs;  // up to 32 scalar registers
+  std::vector<SrfArg> srfs;  // up to 32 scalar registers (fixed or patchable)
   bool small_vlm = false;
   bool invalidate_caches = true;
 };
 
-// Compiled bare-metal GraphExec (exact Gaudi2 analogue of cudaGraphExec_t).
-// One single launch() submits the entire multi-engine (MME + 24xTPC), 48 MiB SRAM-resident
-// Virtual SOB DAG onto the chip via CCB in <1 us.
+// Compiled bare-metal GraphExec (Gaudi2 analogue of cudaGraphExec_t).
+// Submits an entire multi-engine (MME + 24xTPC) 48 MiB SRAM Virtual SOB DAG in <0.5 us,
+// with optional <50 ns zero-recompile address/SRF hot patching.
 class GraphExec {
  public:
-  GraphExec() = default;
-  GraphExec(GraphExec&&) noexcept = default;
-  GraphExec& operator=(GraphExec&&) noexcept = default;
+  GraphExec();
+  ~GraphExec();
+  GraphExec(GraphExec&&) noexcept;
+  GraphExec& operator=(GraphExec&&) noexcept;
 
-  // Submit entire compiled graph onto a compute stream (e.g. compute0).
-  // Returns the completion target for wait_target() / sync().
-  uint64_t launch(Stream& compute_stream) const;
+  // Zero-recompile parameter updates (valid when Graph contains ParamSlots).
+  void set_addr(PatchSlot slot, uint64_t new_base_addr);
+  void set_addr(const AddrRef& param, uint64_t new_base_addr) {
+    set_addr(param.slot(), new_base_addr);
+  }
+  void set_srf(PatchSlot slot, uint32_t new_val);
+  void set_srf(const SrfArg& param, uint32_t new_val) {
+    set_srf(param.slot(), new_val);
+  }
+  void set_srf_f32(PatchSlot slot, float new_val);
+  void set_srf_f32(const SrfArg& param, float new_val) {
+    set_srf_f32(param.slot(), new_val);
+  }
 
-  size_t num_tpc_ops() const { return num_tpc_ops_; }
-  size_t num_mme_ops() const { return num_mme_ops_; }
-  size_t static_ecb_bytes() const { return tpc_static_ecb_bytes_ + mme_static_ecb_bytes_; }
-  size_t dynamic_ecb_bytes() const { return tpc_dynamic_ecb_bytes_ + mme_dynamic_ecb_bytes_; }
+  // Launch entire graph onto a Compute stream.
+  void launch(Stream& compute_stream) const;
+
+  size_t num_mme_ops() const;
+  size_t num_tpc_ops() const;
+  size_t num_virtual_sob_waits() const;
+  bool has_patches() const;
+  explicit operator bool() const;
+
+  struct Impl;
+  const Impl& impl() const { return *impl_; }
 
  private:
-  friend class GraphBuilder;
-
-  HbmBuffer static_blobs_buf_;   // HBM buffer for MME + TPC static QMAN blobs (base[0])
-  HbmBuffer dynamic_wd_buf_;     // hbm_shared buffer for MME + TPC WD contexts (base[2])
-  HbmBuffer ecb_buf_;            // hbm_shared buffer for all ECB lists
-
-  // MME ECB dispatch metadata (when has_mme_ == true)
-  bool has_mme_ = false;
-  uint32_t mme_dyn_ecb_core_addr_256_ = 0;
-  uint16_t mme_stat_ecb_offset_chunks_ = 0;
-  uint16_t mme_stat_ecb_eng_offset_chunks_ = 0;
-  bool mme_single_static_chunk_ = true;
-  bool mme_single_dynamic_chunk_ = true;
-  size_t num_mme_ops_ = 0;
-  size_t mme_static_ecb_bytes_ = 0;
-  size_t mme_dynamic_ecb_bytes_ = 0;
-
-  // TPC ECB dispatch metadata (when has_tpc_ == true)
-  bool has_tpc_ = false;
-  uint32_t tpc_dyn_ecb_core_addr_256_ = 0;
-  uint16_t tpc_stat_ecb_offset_chunks_ = 0;
-  bool tpc_single_static_chunk_ = true;
-  bool tpc_single_dynamic_chunk_ = true;
-  size_t num_tpc_ops_ = 0;
-  size_t tpc_static_ecb_bytes_ = 0;
-  size_t tpc_dynamic_ecb_bytes_ = 0;
-
-  uint32_t barrier_target_all_ = 0;
+  friend class Graph;
+  explicit GraphExec(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
 };
 
-// Clean declarative DAG builder emitting native Gaudi2 MME + TPC ECB + Virtual SOB chains.
-// ZERO libSynapse.so, ZERO libSynapseMme.so, ZERO black-box HBM spills.
-class GraphBuilder {
+// Declarative bare-metal DAG builder with deterministic RAW/WAR/WAW Virtual SOB insertion.
+// Disjoint HBM/SRAM buffers overlap automatically across engines; conflicting buffers
+// synchronize in hardware via delta-encoded Virtual SOBs with zero host involvement.
+class Graph {
  public:
-  GraphBuilder() = default;
+  Graph();
+  ~Graph();
+  Graph(Graph&&) noexcept;
+  Graph& operator=(Graph&&) noexcept;
 
-  // Add a 24xTPC kernel node. Tensors may reside in HBM or explicit 48 MiB SRAM.
-  SyncToken add_tpc(const TpcKernel& kernel,
-                    const std::vector<TensorDesc>& tensors,
-                    const TpcLaunchParams& params,
-                    SyncToken wait = {});
+  // Declare hot-patchable parameters usable across multiple ops / tiled offsets.
+  AddrRef param_addr(uint64_t initial_addr = 0);
+  SrfArg param_srf(uint32_t initial_val = 0);
+  SrfArg param_srf_f32(float initial_val = 0.0f);
 
-  // Add a bare-metal MME GEMM node (BF16 / FP8 / FP16 / FP32) across both MME units.
-  // Operands and outputs may reside in HBM or explicit 48 MiB SRAM!
-  SyncToken add_gemm(const GemmParams& params, SyncToken wait = {});
+  // Record compute ops in program order (dependencies inferred automatically).
+  void add_gemm(const GemmParams& params);
+  void add_tpc(const TpcKernel& kernel,
+               const std::vector<TensorDesc>& tensors,
+               const TpcLaunchParams& params);
 
-  // Compile into an immutable resident GraphExec (uploads descriptors once via PDMA).
-  GraphExec compile(const Device& dev, Stream& pdma_tx) const;
+  // Explicit full cross-engine hardware Virtual SOB barrier (escape hatch for indirect/aliased ops).
+  void barrier();
+
+  // Compile into an immutable resident GraphExec (zero manual pdma_tx parameter).
+  GraphExec compile(const Device& dev) const;
+
+  bool empty() const;
 
  private:
-  struct TpcOp {
-    uint64_t kernel_addr = 0;
-    std::vector<TensorDesc> tensors;
-    TpcLaunchParams params;
-    SyncToken wait;
-  };
-
-  struct MmeOp {
-    MmeActivationPair pair;
-    SyncToken wait;
-  };
-
-  std::vector<TpcOp> tpc_ops_;
-  std::vector<MmeOp> mme_ops_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace gaudirt

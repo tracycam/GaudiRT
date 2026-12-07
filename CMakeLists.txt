@@ -35,17 +35,20 @@ add_library(gaudirt SHARED
   src/graph.cpp
 )
 
+# Public include surface is 100% pure C++20 (zero scal/hlthunk/HW header leakage).
 target_include_directories(gaudirt
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  SYSTEM PUBLIC
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  SYSTEM PRIVATE
     ${HLTHUNK_INCLUDE_DIR}
     /usr/include/drm
     /usr/include/libdrm
 )
 
 target_link_libraries(gaudirt
-  PUBLIC
+  PRIVATE
     ${HLTHUNK_LIB}
     ${SCAL_LIB}
     Threads::Threads
@@ -55,16 +58,23 @@ target_compile_options(gaudirt PRIVATE -Wall -Wextra)
 
 enable_testing()
 
-# Automated architectural guard: libgaudirt.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
+# Guard 1: libgaudirt.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
 add_test(
   NAME test_00_ldd_zero_synapse
   COMMAND sh -c "out=\$(ldd $<TARGET_FILE:gaudirt>); echo \"\$out\"; ! echo \"\$out\" | grep -iE 'libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch'"
+)
+
+# Guard 2: Public include/gaudirt/ headers must NEVER leak vendor/HW/Synapse headers.
+add_test(
+  NAME test_00_clean_public_headers
+  COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
 )
 
 set(GAUDIRT_TEST_MODULE_ID "2" CACHE STRING "Gaudi2 module_id used by CTest hardware tests")
 
 add_executable(test_01_device_pdma tests/test_01_device_pdma.cpp)
 target_link_libraries(test_01_device_pdma PRIVATE gaudirt)
+target_compile_options(test_01_device_pdma PRIVATE -Wall -Wextra)
 add_test(NAME test_01_device_pdma COMMAND test_01_device_pdma ${GAUDIRT_TEST_MODULE_ID})
 
 # Compile bare-metal TPC-C test kernels with tpc-clang when available
@@ -84,9 +94,15 @@ endfunction()
 
 add_executable(test_02_tpc_kernel tests/test_02_tpc_kernel.cpp)
 target_link_libraries(test_02_tpc_kernel PRIVATE gaudirt)
+target_compile_options(test_02_tpc_kernel PRIVATE -Wall -Wextra)
 
 add_executable(test_03_mme_sram_fused tests/test_03_mme_sram_fused.cpp)
 target_link_libraries(test_03_mme_sram_fused PRIVATE gaudirt)
+target_compile_options(test_03_mme_sram_fused PRIVATE -Wall -Wextra)
+
+add_executable(test_04_eager_capture_patch tests/test_04_eager_capture_patch.cpp)
+target_link_libraries(test_04_eager_capture_patch PRIVATE gaudirt)
+target_compile_options(test_04_eager_capture_patch PRIVATE -Wall -Wextra)
 
 if(TPC_CLANG_BIN)
   gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
@@ -100,5 +116,8 @@ if(TPC_CLANG_BIN)
   )
   add_test(NAME test_03_mme_sram_fused
     COMMAND test_03_mme_sram_fused "${BF16_EPILOGUE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
+  )
+  add_test(NAME test_04_eager_capture_patch
+    COMMAND test_04_eager_capture_patch "${VEC_ADD_OBJ}" "${BF16_EPILOGUE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
   )
 endif()

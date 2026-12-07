@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
+#include <vector>
 
-#include "gaudirt/device.hpp"
-#include "gaudirt/graph.hpp"
-#include "gaudirt/stream.hpp"
-#include "gaudirt/tpc_elf.hpp"
+#include "gaudirt/gaudirt.hpp"
 
 using namespace gaudirt;
 
@@ -23,161 +21,131 @@ int main(int argc, char** argv) {
   const std::string scale_elf = argv[2];
   uint32_t mod_id = (argc > 3) ? static_cast<uint32_t>(std::atoi(argv[3])) : 2u;
 
-  printf("=== Gate 1: Zero-Synapse Bare-Metal 24x TPC + 48MB SRAM Chain (mod=%u) ===\n",
+  printf("=== Test 02: 24x TPC + Auto Virtual SOB 48MB SRAM Chain (mod=%u) ===\n",
          mod_id);
 
   auto dev = Device::open(mod_id);
-  Stream tx(*dev, "pdma_tx0", "pdma_tx_completion_queue0");
-  Stream rx(*dev, "pdma_rx0", "pdma_rx_completion_queue0");
-  Stream compute(*dev, "compute0", "compute_completion_queue0");
+  auto stream = dev->create_stream(StreamKind::Compute);
 
-  auto k_add = TpcKernel::load(*dev, tx, add_elf);
-  auto k_scale = TpcKernel::load(*dev, tx, scale_elf);
+  auto k_add = TpcKernel::load(*dev, add_elf);
+  auto k_scale = TpcKernel::load(*dev, scale_elf);
   printf("Loaded TPC ELFs: add=%zu B (@0x%lx), scale=%zu B (@0x%lx)\n",
          k_add.code_size(), (unsigned long)k_add.code_addr(),
          k_scale.code_size(), (unsigned long)k_scale.code_addr());
 
-  // 24 rows x 4096 floats = 98,304 floats = 384 KiB (uses ALL 24 TPC cores!)
-  constexpr uint32_t kCols = 4096;  // 64 vectors of float64 per row
+  constexpr uint32_t kCols = 4096;
   constexpr uint32_t kRows = 24;
   constexpr size_t kElems = kCols * kRows;
   constexpr size_t kBytes = kElems * sizeof(float);
 
-  auto h_a = dev->alloc_host_pinned(kBytes);
-  auto h_b = dev->alloc_host_pinned(kBytes);
-  auto h_out = dev->alloc_host_pinned(kBytes);
-
-  auto* pa = static_cast<float*>(h_a.host_ptr);
-  auto* pb = static_cast<float*>(h_b.host_ptr);
-  auto* pout = static_cast<float*>(h_out.host_ptr);
+  std::vector<float> h_a(kElems), h_b(kElems), h_out(kElems, -999.0f);
   for (size_t i = 0; i < kElems; ++i) {
-    pa[i] = static_cast<float>((i % 97) - 48) * 0.25f;
-    pb[i] = static_cast<float>((i % 53) - 26) * 0.5f;
-    pout[i] = -999.0f;
+    h_a[i] = static_cast<float>((i % 97) - 48) * 0.25f;
+    h_b[i] = static_cast<float>((i % 53) - 26) * 0.5f;
   }
 
   auto d_a = dev->alloc_hbm(kBytes, 256);
   auto d_b = dev->alloc_hbm(kBytes, 256);
   auto d_out = dev->alloc_hbm(kBytes, 256);
+  dev->copy_h2d(d_a.dev_addr, h_a.data(), kBytes);
+  dev->copy_h2d(d_b.dev_addr, h_b.data(), kBytes);
 
-  tx.pdma_copy(h_a.dev_addr, d_a.dev_addr, kBytes, PDMA_DIR_HOST2DEV,
-               SCAL_PDMA_TX_DATA_GROUP);
-  tx.pdma_copy(h_b.dev_addr, d_b.dev_addr, kBytes, PDMA_DIR_HOST2DEV,
-               SCAL_PDMA_TX_DATA_GROUP);
-  tx.sync();
-
-  // --- Test A: Single 24x TPC kernel in HBM: Out = A + B ---
+  // --- Test A: Single 24x TPC kernel via Stream Capture ---
   {
-    GraphBuilder gb;
     TpcLaunchParams lp;
     lp.grid = {kCols / 64, kRows, 1, 1, 1};
-    lp.box  = {kCols / 64, 1,     1, 1, 1};  // 24 boxes -> 1 box per TPC core!
-    gb.add_tpc(k_add,
-               {TensorDesc::contiguous(d_a.dev_addr, DType::FP32, {kCols, kRows}),
-                TensorDesc::contiguous(d_b.dev_addr, DType::FP32, {kCols, kRows}),
-                TensorDesc::contiguous(d_out.dev_addr, DType::FP32, {kCols, kRows})},
+    lp.box  = {kCols / 64, 1,     1, 1, 1};
+
+    stream.begin_capture();
+    stream.tpc(k_add,
+               {TensorDesc::read(d_a.dev_addr, DType::FP32, {kCols, kRows}),
+                TensorDesc::read(d_b.dev_addr, DType::FP32, {kCols, kRows}),
+                TensorDesc::write(d_out.dev_addr, DType::FP32, {kCols, kRows})},
                lp);
-    auto graph = gb.compile(*dev, tx);
-    graph.launch(compute);
-    compute.sync();
+    auto graph = stream.end_capture();
 
-    rx.pdma_copy(d_out.dev_addr, h_out.dev_addr, kBytes, PDMA_DIR_DEV2HOST,
-                 SCAL_PDMA_RX_GROUP);
-    rx.sync();
+    stream.launch(graph);
+    stream.sync();
 
+    dev->copy_d2h(h_out.data(), d_out.dev_addr, kBytes);
     float max_diff = 0.0f;
     for (size_t i = 0; i < kElems; ++i) {
-      max_diff = std::max(max_diff, std::fabs(pout[i] - (pa[i] + pb[i])));
+      max_diff = std::max(max_diff, std::fabs(h_out[i] - (h_a[i] + h_b[i])));
     }
-    printf("  Test A (24x TPC HBM Add): max_diff = %.6g %s\n",
-           max_diff, max_diff == 0.0f ? "BIT-EXACT PASS!" : "FAIL!");
+    printf("  Test A (24x TPC HBM Add): max_diff = %g %s\n",
+           max_diff, (max_diff == 0.0f) ? "BIT-EXACT PASS!" : "FAIL!");
     if (max_diff != 0.0f) return 1;
   }
 
-  // --- Test B: ZERO-HBM-SPILL 48 MiB SRAM CHAIN ---
-  // Op 1: T_sram = A_hbm + B_hbm (writes directly to 48 MiB On-Chip SRAM!)
-  // Op 2: waits on Hardware Virtual SOB -> Out_hbm = alpha * T_sram (reads SRAM!)
+  // --- Test B: 24xTPC -> 48MB SRAM -> Auto RAW Virtual SOB -> 24xTPC (ZERO manual sync!) ---
   {
-    auto sram = dev->make_sram_arena();
-    const uint64_t t_sram = sram.alloc(kBytes, 256);
+    auto sram = dev->sram_arena();
+    const SramSlice sram_mid = sram.alloc(kBytes, 256);
 
-    const float alpha = 3.5f;
-    uint32_t alpha_bits = 0;
-    std::memcpy(&alpha_bits, &alpha, sizeof(alpha));
+    TpcLaunchParams lp_add;
+    lp_add.grid = {kCols / 64, kRows, 1, 1, 1};
+    lp_add.box  = {kCols / 64, 1,     1, 1, 1};
 
-    GraphBuilder gb;
-    TpcLaunchParams lp1;
-    lp1.grid = {kCols / 64, kRows, 1, 1, 1};
-    lp1.box  = {kCols / 64, 1,     1, 1, 1};
-    auto tok1 = gb.add_tpc(
-        k_add,
-        {TensorDesc::contiguous(d_a.dev_addr, DType::FP32, {kCols, kRows}),
-         TensorDesc::contiguous(d_b.dev_addr, DType::FP32, {kCols, kRows}),
-         TensorDesc::contiguous(t_sram, DType::FP32, {kCols, kRows})},
-        lp1);
+    const float scale = 3.25f;
+    TpcLaunchParams lp_scale;
+    lp_scale.grid = {kCols / 64, kRows, 1, 1, 1};
+    lp_scale.box  = {kCols / 64, 1,     1, 1, 1};
+    lp_scale.srfs = {SrfArg::f32(scale)};
 
-    TpcLaunchParams lp2;
-    lp2.grid = {kCols / 64, kRows, 1, 1, 1};
-    lp2.box  = {kCols / 64, 1,     1, 1, 1};
-    lp2.srfs = {alpha_bits};
-    gb.add_tpc(
-        k_scale,
-        {TensorDesc::contiguous(t_sram, DType::FP32, {kCols, kRows}),
-         TensorDesc::contiguous(d_out.dev_addr, DType::FP32, {kCols, kRows})},
-        lp2, tok1);
+    stream.begin_capture();
+    stream.tpc(k_add,
+               {TensorDesc::read(d_a.dev_addr, DType::FP32, {kCols, kRows}),
+                TensorDesc::read(d_b.dev_addr, DType::FP32, {kCols, kRows}),
+                TensorDesc::write(sram_mid, DType::FP32, {kCols, kRows})},
+               lp_add);
+    stream.tpc(k_scale,
+               {TensorDesc::read(sram_mid, DType::FP32, {kCols, kRows}),
+                TensorDesc::write(d_out.dev_addr, DType::FP32, {kCols, kRows})},
+               lp_scale);
+    auto graph = stream.end_capture();
 
-    auto graph = gb.compile(*dev, tx);
-    std::memset(h_out.host_ptr, 0, kBytes);
+    if (graph.num_virtual_sob_waits() != 1u) {
+      printf("  Test B FAIL: expected 1 auto Virtual SOB wait, got %zu\n",
+             graph.num_virtual_sob_waits());
+      return 1;
+    }
 
-    graph.launch(compute);
-    compute.sync();
+    dev->memset_u32(d_out.dev_addr, 0, kBytes);
+    stream.launch(graph);
+    stream.sync();
 
-    rx.pdma_copy(d_out.dev_addr, h_out.dev_addr, kBytes, PDMA_DIR_DEV2HOST,
-                 SCAL_PDMA_RX_GROUP);
-    rx.sync();
-
+    dev->copy_d2h(h_out.data(), d_out.dev_addr, kBytes);
     float max_diff = 0.0f;
     for (size_t i = 0; i < kElems; ++i) {
-      const float ref = (pa[i] + pb[i]) * alpha;
-      max_diff = std::max(max_diff, std::fabs(pout[i] - ref));
+      const float expected = (h_a[i] + h_b[i]) * scale;
+      max_diff = std::max(max_diff, std::fabs(h_out[i] - expected));
     }
-    printf("  Test B (24x TPC -> 48MB SRAM 0x%lx -> Virtual SOB -> 24x TPC Scale, ZERO HBM spill): max_diff = %.6g %s\n",
-           (unsigned long)t_sram, max_diff,
-           max_diff == 0.0f ? "BIT-EXACT PASS!" : "FAIL!");
+    printf("  Test B (24x TPC -> 48MB SRAM 0x%lx -> Auto Virtual SOB (%zu) -> 24x TPC): max_diff = %g %s\n",
+           (unsigned long)sram_mid.addr, graph.num_virtual_sob_waits(),
+           max_diff, (max_diff == 0.0f) ? "BIT-EXACT PASS!" : "FAIL!");
     if (max_diff != 0.0f) return 1;
 
-    // --- Test C: Benchmark GraphExec::launch() host + hardware latency ---
-    // Keep burst <= 64 to measure pure unblocked host CCB submission latency,
-    // and repeat 16 bursts (= 1024 graph launches) for accurate HW e2e timing.
-    constexpr int kWarmup = 16;
+    // Test C: Benchmark 1024 launches (bursts of 32)
     constexpr int kBurst = 32;
     constexpr int kBursts = 32;
-    for (int i = 0; i < kWarmup; ++i) graph.launch(compute);
-    compute.sync();
+    constexpr int kTotal = kBurst * kBursts;
+    for (int i = 0; i < 8; ++i) stream.launch(graph);
+    stream.sync();
 
-    double total_sub_us = 0.0;
-    double total_hw_us = 0.0;
+    double sub_us_tot = 0.0, e2e_us_tot = 0.0;
     for (int b = 0; b < kBursts; ++b) {
       auto t0 = std::chrono::steady_clock::now();
-      for (int i = 0; i < kBurst; ++i) {
-        graph.launch(compute);
-      }
+      for (int i = 0; i < kBurst; ++i) stream.launch(graph);
       auto t_sub = std::chrono::steady_clock::now();
-      compute.sync();
+      stream.sync();
       auto t_done = std::chrono::steady_clock::now();
-      total_sub_us +=
-          std::chrono::duration<double, std::micro>(t_sub - t0).count();
-      total_hw_us +=
-          std::chrono::duration<double, std::micro>(t_done - t0).count();
+      sub_us_tot += std::chrono::duration<double, std::micro>(t_sub - t0).count();
+      e2e_us_tot += std::chrono::duration<double, std::micro>(t_done - t0).count();
     }
-
-    const int total_launches = kBurst * kBursts;
-    const double sub_us = total_sub_us / total_launches;
-    const double hw_us = total_hw_us / total_launches;
-    printf("  Test C (PERF 2-op 24xTPC SRAM GraphExec, %d launches): host submit = %.3f us/graph, HW e2e = %.3f us/graph (384 KiB x2)\n",
-           total_launches, sub_us, hw_us);
+    printf("  Test C (PERF 2-op 24xTPC SRAM GraphExec, %d launches): host submit = %.3f us/graph, HW e2e = %.3f us/graph\n",
+           kTotal, sub_us_tot / kTotal, e2e_us_tot / kTotal);
   }
 
-  printf("=== GATE 1 PASSED ===\n");
+  printf("=== TEST 02 PASSED ===\n");
   return 0;
 }
