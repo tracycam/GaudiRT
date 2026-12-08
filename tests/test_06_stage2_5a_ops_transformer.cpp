@@ -431,6 +431,93 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     verify_vec_close("Codegen Fused RMSNorm+FP8RowQuant", got_dequant, ref_norm, 0.12, 0.10);
   }
 
+  // 1e-range. Extreme-magnitude finite counterexamples for rms_norm_fp8_quant:
+  //   (a) Overflow guard: x=4.0, gamma=2^126 -> x*gamma would overflow to +Inf,
+  //       whereas contract order (x*inv_rms)*gamma = 1.0*2^126 gives finite
+  //       row_scale = 2^126/240 and out_fp8 = 0x77 (240.0).
+  //   (b) Underflow guard: x=2^-40, gamma=2^-88 (eps=0) -> x*gamma = 2^-128
+  //       flushes to 0 under VPU DAZ/FTZ, whereas contract order gives
+  //       norm = 2^-88, row_scale = 2^-88/240 > 1e-30, and out_fp8 = 0x77.
+  {
+    constexpr uint32_t rows = 8;
+    constexpr uint32_t cols = 256;
+    struct RangeCase {
+      const char* label;
+      float x_val;
+      float g_val;
+      float eps;
+    };
+    const RangeCase cases[] = {
+        {"1e-range(overflow x=4, g=2^126)", 4.0f, std::ldexp(1.0f, 126), 1e-6f},
+        {"1e-range(underflow x=2^-40, g=2^-88)", std::ldexp(1.0f, -40),
+         std::ldexp(1.0f, -88), 0.0f},
+    };
+    auto d_x = dev.alloc_hbm(rows * cols * 2);
+    auto d_g = dev.alloc_hbm(cols * 2);
+    auto d_q = dev.alloc_hbm(rows * cols);
+    auto d_sc = dev.alloc_hbm(rows * 4);
+
+    for (const auto& tc : cases) {
+      std::vector<uint16_t> h_x(rows * cols, f32_to_bf16(tc.x_val));
+      std::vector<uint16_t> h_g(cols, f32_to_bf16(tc.g_val));
+      dev.copy_h2d(d_x.addr(), h_x.data(), h_x.size() * 2);
+      dev.copy_h2d(d_g.addr(), h_g.data(), h_g.size() * 2);
+
+      rms_norm_fp8_quant(stream, cache, d_x.addr(), d_g.addr(),
+                         d_q.addr(), d_sc.addr(), rows, cols, tc.eps);
+      stream.sync();
+
+      std::vector<uint8_t> h_q(rows * cols, 0);
+      std::vector<float> h_sc(rows, 0.0f);
+      dev.copy_d2h(h_q.data(), d_q.addr(), h_q.size());
+      dev.copy_d2h(h_sc.data(), d_sc.addr(), h_sc.size() * 4);
+
+      const double expected_norm =
+          static_cast<double>(bf16_to_f32(h_x[0])) /
+          std::sqrt(static_cast<double>(bf16_to_f32(h_x[0])) *
+                        static_cast<double>(bf16_to_f32(h_x[0])) +
+                    static_cast<double>(tc.eps)) *
+          static_cast<double>(bf16_to_f32(h_g[0]));
+      const double expected_scale = expected_norm / 240.0;
+
+      bool ok = true;
+      double max_rel = 0.0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        if (!std::isfinite(h_sc[r])) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "row %u non-finite scale=%g", r, h_sc[r]);
+          fail_msg(tc.label, buf);
+          ok = false;
+          break;
+        }
+        const double rel = std::abs(static_cast<double>(h_sc[r]) - expected_scale) / expected_scale;
+        max_rel = std::max(max_rel, rel);
+      }
+      if (ok && max_rel > 1e-3) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "scale rel err=%.3e got=%g expected=%g",
+                      max_rel, h_sc[0], expected_scale);
+        fail_msg(tc.label, buf);
+        ok = false;
+      }
+      uint32_t bad_bytes = 0;
+      for (uint8_t b : h_q) {
+        if (b != 0x77u) ++bad_bytes;
+      }
+      if (ok && bad_bytes != 0) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%u/%zu bytes != 0x77 (first=0x%02x)",
+                      bad_bytes, h_q.size(), h_q[0]);
+        fail_msg(tc.label, buf);
+        ok = false;
+      }
+      if (ok) {
+        std::printf("  [PASS] %-44s (scale=%.4e, rel=%.2e, all 0x77)\n",
+                    tc.label, h_sc[0], max_rel);
+      }
+    }
+  }
+
   // 1f. Byte-exact FP8_143 single-rounding check (no FP32->BF16->FP8 double rounding!)
   {
     PointwiseBuilder pb("test06_fp8_single_round");
