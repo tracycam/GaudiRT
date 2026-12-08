@@ -196,7 +196,72 @@ int main() {
   }
 
   {
-    // 2f. 6-tile double-buffered SRAM ping-pong -> exact minimal 10 waits (6 RAW + 4 WAR)
+    // 2f. Intra-op cross-domain late-bound aliasing (covers TPC Codegen/AOT, MME, EDMA):
+    //     32x128 FP32 broadcast ColVec (512 B) + 2D output (16384 B):
+    //       - Two distinct PatchSlots bound to same addr -> REJECT
+    //       - PatchSlot input + fixed output bound to overlap -> REJECT
+    //       - Disjoint bindings -> PASS
+    //       - Two distinct output PatchSlots overlapping -> REJECT
+    //       - Same PatchSlot exact in-place (ReadWrite) -> PASS
+    {
+      auto throws_inv = [](auto&& fn) {
+        try {
+          fn();
+          return false;
+        } catch (const std::invalid_argument&) {
+          return true;
+        }
+      };
+      constexpr size_t kColBytes = 128u * 4u;
+      constexpr size_t kMatBytes = 32u * 128u * 4u;
+      // (a) Distinct PatchSlots (p_col vs p_out)
+      HazardEngine he1;
+      const AddrRef p_col(0, 1, 1, 0);
+      const AddrRef p_out(0, 1, 2, 0);
+      he1.add_op(EngineKind::Tpc, 1, {Interval::make(p_col, kColBytes)},
+                 {Interval::make(p_out, kMatBytes)});
+      const auto fg1 = he1.finalize_graph();
+      CHECK(fg1.alias_pairs.size() == 1u);
+      HazardEngine::validate_runtime_aliases(fg1.alias_pairs, {0ull, 0x100000ull, 0x200000ull});
+      CHECK(throws_inv([&] {
+        HazardEngine::validate_runtime_aliases(fg1.alias_pairs, {0ull, 0x100000ull, 0x100000ull});
+      }));
+      CHECK(throws_inv([&] {
+        HazardEngine::validate_runtime_aliases(fg1.alias_pairs, {0ull, 0x101000ull, 0x100000ull});
+      }));
+
+      // (b) PatchSlot input + fixed concrete output
+      HazardEngine he2;
+      he2.add_op(EngineKind::Tpc, 1, {Interval::make(p_col, kColBytes)},
+                 {Interval::make(AddrRef(0x100000ull), kMatBytes)});
+      const auto fg2 = he2.finalize_graph();
+      CHECK(fg2.alias_pairs.size() == 1u);
+      HazardEngine::validate_runtime_aliases(fg2.alias_pairs, {0ull, 0x100000ull + kMatBytes});
+      CHECK(throws_inv([&] {
+        HazardEngine::validate_runtime_aliases(fg2.alias_pairs, {0ull, 0x100000ull});
+      }));
+
+      // (c) Two distinct output PatchSlots overlapping in same op (WAW)
+      HazardEngine he3;
+      const AddrRef p_out2(0, 1, 3, 0);
+      he3.add_op(EngineKind::Tpc, 1, {},
+                 {Interval::make(p_out, kMatBytes), Interval::make(p_out2, 128u)});
+      const auto fg3 = he3.finalize_graph();
+      CHECK(fg3.alias_pairs.size() == 1u);
+      HazardEngine::validate_runtime_aliases(fg3.alias_pairs, {0ull, 0ull, 0x100000ull, 0x200000ull});
+      CHECK(throws_inv([&] {
+        HazardEngine::validate_runtime_aliases(fg3.alias_pairs, {0ull, 0ull, 0x100000ull, 0x100000ull});
+      }));
+
+      // (d) Intentional same-PatchSlot in-place ReadWrite -> 0 intra-op alias pairs, PASS!
+      HazardEngine he4;
+      he4.add_op(EngineKind::Tpc, 1, {Interval::make(p_out, kMatBytes)},
+                 {Interval::make(p_out, kMatBytes)});
+      const auto fg4 = he4.finalize_graph();
+      CHECK(fg4.alias_pairs.empty());
+    }
+
+    // 2g. 6-tile double-buffered SRAM ping-pong -> exact minimal 10 waits (6 RAW + 4 WAR)
     HazardEngine he;
     const uint64_t slot[2] = {0x10000000ull, 0x10080000ull};
     size_t wait_count = 0;
@@ -936,7 +1001,16 @@ int main() {
       (void)he.add_op(EngineKind::Tpc, 1, {ivG}, {Interval::make(slotB, 4096)});
       const auto fg = he.finalize_graph();
       CHECK(fg.shared_tpc_barriers_added == 0u && fg.tpc_waits[1].tpc == 0);
-      CHECK(fg.alias_pairs.empty());
+      // (slotA, slotB) is ordered via MME1 -> reusing 0x500000 for BOTH A & B MUST PASS!
+      HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x500000ull, 0x500000ull});
+      // Meanwhile T1's intra-op write/write (slotA vs fixed ivF) and T2's intra-op
+      // read/write (fixed ivG vs slotB) MUST reject overlapping late bindings!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x100000ull, 0x500000ull});
+      }));
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x500000ull, 0x200000ull});
+      }));
 
       HazardEngine he2;
       (void)he2.add_op(EngineKind::Mme, 4, {}, {Interval::make(slotA, 4096)});

@@ -222,6 +222,26 @@ class HazardEngine {
     for (const auto& r : reads) check_cross_domain(r, false);
     for (const auto& w : writes) check_cross_domain(w, true);
 
+    // 3b. Intra-op cross-domain read/write and write/write alias candidates:
+    //     An op's write in domain D1 must not overlap a read or another write in a
+    //     distinct domain D2 at launch() time (intentional in-place shares one
+    //     PatchSlot / domain so Access::ReadWrite and same-domain hazards stay exact).
+    //     Recording earlier_op == later_op == cur_op_idx ensures these pairs always
+    //     survive finalize_graph()'s completion-before-start filter and share dedup.
+    for (size_t wi = 0; wi < writes.size(); ++wi) {
+      const auto& w = writes[wi];
+      if (w.empty()) continue;
+      for (const auto& r : reads) {
+        if (r.empty() || r.domain == w.domain) continue;
+        candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, r, w});
+      }
+      for (size_t wj = wi + 1u; wj < writes.size(); ++wj) {
+        const auto& w2 = writes[wj];
+        if (w2.empty() || w2.domain == w.domain) continue;
+        candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, w, w2});
+      }
+    }
+
     // 4. Advance engine counters & transitive closure tables
     uint16_t start_seq = 0;
     uint16_t end_seq = 0;
