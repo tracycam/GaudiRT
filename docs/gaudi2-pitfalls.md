@@ -104,10 +104,10 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 - **Symptom**: Any `GraphExec` or Eager op containing a compute 5×EDMA transfer whose static QMAN descriptor blob (or ECB/WD buffer) resides in `host_shared` (`0xfff0f800_90000000`) immediately fails on silicon with `hlthunk_wait_for_interrupt_by_handle failed rc=-5 status=4096 errno=5 (EIO)` (triggering a driver card soft-reset) or times out (`SCAL_TIMED_OUT`), even though identical descriptors for MME and TPC succeed in `host_shared`.
 - **Root Cause**: On Gaudi2 silicon (also confirmed in `hl-thunk`: `"EDMA is blocked from accessing the PCIe in Gaudi2"`), compute EDMA QMANs are hardware-blocked from issuing PCIe/Host reads. Every EDMA static QMAN descriptor, dynamic WD context, and ECB list must reside in on-chip HBM (`global_hbm` or `hbm_shared`, `0x10016001_...`).
 - **Hard Rule**:
-  1. Pure-static graphs (including EDMA) keep `immutable_blobs` in `global_hbm` and `dynamic_wds`/`ecb` in `hbm_shared`.
-  2. Eager EDMA ops and hot-patched graphs with `has_edma == true` route through `Stream`'s 4 MiB `hbm_shared` ring (`0x10016001_52xxxxxx`) via a lazily allocated pre-pinned staging buffer + `sys_tx` PDMA upload.
-  3. Mixed immutable+patched graphs with `has_edma == true` place `immutable_blobs` (`base[0]`) in `hbm_shared` (never `global_hbm` or `host_shared`) so `base[0]` and `base[1]` are mathematically guaranteed to share the exact same upper 32 bits (`0x10016001`) regardless of how much user HBM is allocated.
-- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified by `test_05_stage2_mme_edma` (Section `[6]` Eager + Captured + Hot-Patched 5×EDMA & Section `[7]` 3-engine SRAM pipeline).
+  1. Emit independent per-engine-group `SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2` commands for `{MME, TPC}` vs `{EDMA}` (each Engine ARC maintains its own `recipe_base_addr[]` and `CQ_PTR_HI`).
+  2. Pure-static EDMA graphs — **including mixed graphs with static EDMA + hot-patched MME/TPC** — keep EDMA descriptors in `global_hbm` while MME/TPC hot-patched descriptors stay on `Stream`'s zero-PDMA 8 MiB `host_shared` ring (`set+launch` drops from `141.6 µs` to `3.5 µs` and end-to-end from `147.5 µs` to `12.2 µs` on Mod 2).
+  3. Eager EDMA ops and graphs with **patched EDMA ops** route EDMA patched descriptors through `Stream`'s 4 MiB `hbm_shared` ring (`0x10016001_52xxxxxx`) via a lazily allocated pre-pinned staging buffer + `sys_tx` PDMA upload; mixed immutable+patched EDMA places EDMA `base[0]` in `hbm_shared` so EDMA `base[0]` and `base[1]` share the exact same upper 32 bits (`0x10016001`).
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified by `test_05_stage2_mme_edma` (Sections `[6]`, `[7]`, `[8a]`/`[8b]` dual `UpdateBase3Cmd` + host/HBM ring wrap).
 
 ---
 
@@ -119,5 +119,25 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   2. `edma_wd_ctxt_t` requires `commit.wr_comp_en = 1`, `commit.add_offset_0 = 1`, `commit.lin = 1` (for `EDMA_OP_MEMCPY_LINEAR`) or `0` (for `EDMA_OP_MEMCPY_TENSOR`), `sig_inc_value = 1`, `grid_size[1..4] = 1` / `box_size[1..4] = 1` for linear, and byte-denominated `box_offset[0..4]` for both linear and 2D tensor copies.
   3. Gaudi2 PDMA `memset` (`SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER` with `memset = 1`) replicates the full 64-bit `src_addr` across 8-byte beats.
 - **Hard Rule**: Program `ctx.wr_comp_addr_hi = 0x1000007Fu`, `ctx.wr_comp_wdata = 0x80000001u`, and `commit.add_offset_0 = 1` for every compute EDMA op; replicate 32-bit `value` into `(uint64_t(value) << 32) | value` in `Stream::memset_u32()`.
-- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified bit-exact by `test_05_stage2_mme_edma` (128 B..16 MiB linear, 2D strided extract/scatter + hot patching, and 32 MiB 881–949 GB/s sweep).
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified bit-exact by `test_05_stage2_mme_edma` (128 B..16 MiB linear, 2D strided extract/scatter + hot patching, and 32 MiB 881–949 GB/s sweep) and `test_01_device_pdma` (asymmetric `0x12345678`/`0x9ABCDEF0` lane checks).
+
+---
+
+## 12. Unaligned `!trans_b` MME B-SB Reuse Doubles Cacheline Occupancy and Deadlocks Above 2,768 CLs
+
+- **Symptom**: Non-transposed GEMMs (`trans_b = false`) with B-SB reuse (`ReuseB`) succeed at `K = 2560` (BF16) / `K = 5120` (FP8) when `N * in_bytes` and `addr_b` are 128 B cacheline-aligned, but **deadlock on silicon** (`SCAL_TIMED_OUT`) when `N * in_bytes` is not a multiple of 128 B (e.g., `N = 254` BF16 at `K = 1408`, `N = 252` FP8 at `K = 5120`) or when `addr_b` is shifted off a 128 B boundary (e.g., `addr_b + 64 B` at `N = 256, K = 2560`).
+- **Root Cause**: Each Gaudi2 MME Scratchpad Buffer holds **2,768** 128 B cachelines (`0xAD0`). For `!trans_b`, each B SB half issues a 128 B read per step (`K` rows for BF16/FP16, `K/2` row-pairs for FP8). When every row starts on a 128 B boundary, occupancy is `1 CL/step` (`K = 2560 <= 2768`). When row stride `N * in_bytes` or `addr_b` is unaligned, each 128 B read straddles **two** cachelines (`2 CL/step`), doubling occupancy across `K` steps: silicon passes at `K = 1376` (`2,752 CLs <= 2,768`) and deadlocks at `K = 1408` (`2,816 CLs > 2,768`). (In contrast, `trans_b = true` and A-SB reuse only have `<= 64` rows per stream, so `+1 CL/row` adds at most `+64 CLs`, fitting inside the `208 CL` headroom `2768 - 2560`.)
+- **Hard Rule**: In `b_sb_cachelines()` and `choose_k_chunk()`, charge `1 CL/step` for `!trans_b` **only** when `(N * in_bytes) % 128 == 0` AND `addr_b` is a fixed 128 B-aligned address (`!addr_b.is_patched() && addr_b.addr % 128 == 0`); otherwise charge `2 CL/step` so unaligned or patched `!trans_b` GEMMs K-chunk cleanly with zero penalty to aligned workloads.
+- **Verification**: [src/mme_desc.cpp](../src/mme_desc.cpp), verified by `test_00_host_unit` (Section `6f`) and `test_05_stage2_mme_edma` (Section `[2]`).
+
+---
+
+## 13. SCAL Stream CCB Rebind Never Resets Hardware ARC `CI`/`PI` (`PI == CI` Silent Hang)
+
+- **Symptom**: Destroying a `Stream` (e.g., `pdma_tx0`) after submitting a command of size `N` bytes, then re-creating a `Stream` on the same physical queue and submitting another command of size `N` bytes, silently hangs until `SCAL_TIMED_OUT` (`rc=-2`).
+- **Root Cause**: `scal_stream_get_info()` always returns `current_pi = 0` and `scal_stream_set_commands_buffer()` does **not** reset the Scheduler ARC's hardware `CI` pointer back to 0. If the new `Stream` resets software `pi = 0` and writes a command of size `N` bytes, `scal_stream_submit(st, N, ...)` writes `PI = N == hardware CI`, which the Scheduler ARC interprets as an empty ring and ignores completely.
+- **Hard Rule**: Bind each physical SCAL queue's 128 KiB `ccb_buf` **once** for the lifetime of `Device::Impl` (`PhysicalQueueState`) and persist its monotonic `pi`, `expected_target`, and `completed_target` across `Stream` create/destroy cycles. Never free or rebind a physical stream's CCB until `Device::~Device()`.
+- **Verification**: [src/internal.hpp](../src/internal.hpp), [src/stream.cpp](../src/stream.cpp), [src/device.cpp](../src/device.cpp), verified by `test_01_device_pdma` (5× consecutive `DmaH2D(0)` destroy/re-acquire cycles with asymmetric `memset_u32`).
+
+
 

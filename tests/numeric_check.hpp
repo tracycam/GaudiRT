@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace gaudirt::test {
@@ -72,6 +73,8 @@ inline uint8_t make_fp8_143(bool neg, uint8_t exp4, uint8_t mant3) {
 }
 
 inline float fp8_143_to_f32(uint8_t v, int bias = 7) {
+  // Gaudi2 IEEE-143 (E4M3FNUZ): 0x80 encodes NaN; 0x00 is +0.0.
+  if (v == 0x80u) return std::numeric_limits<float>::quiet_NaN();
   const float sign = (v & 0x80u) ? -1.0f : 1.0f;
   const int e = (v >> 3) & 0xFu;
   const int m = v & 0x7u;
@@ -87,6 +90,10 @@ inline float fp8_152_to_f32(uint8_t v, int bias = 15) {
   const float sign = (v & 0x80u) ? -1.0f : 1.0f;
   const int e = (v >> 2) & 0x1Fu;
   const int m = v & 0x3u;
+  if (e == 31) {
+    return (m == 0) ? (sign * std::numeric_limits<float>::infinity())
+                    : std::numeric_limits<float>::quiet_NaN();
+  }
   if (e == 0) return sign * std::ldexp(static_cast<float>(m) / 4.0f, 1 - bias);
   return sign * std::ldexp(1.0f + static_cast<float>(m) / 4.0f, e - bias);
 }

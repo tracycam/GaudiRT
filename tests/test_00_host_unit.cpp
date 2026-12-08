@@ -7,9 +7,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -19,6 +23,24 @@
 #include "mme_internal.hpp"
 #include "numeric_check.hpp"
 #include "runtime_guards.hpp"
+
+namespace {
+thread_local bool g_fail_host_allocs = false;
+thread_local size_t g_host_alloc_count = 0;
+}  // namespace
+
+void* operator new(std::size_t sz) {
+  ++g_host_alloc_count;
+  if (g_fail_host_allocs) {
+    throw std::bad_alloc();
+  }
+  void* p = std::malloc(sz ? sz : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace gaudirt;
 using namespace gaudirt::detail;
@@ -452,6 +474,302 @@ int main() {
     CHECK(w_edma2.tpc == 1 && w_edma2.mme == 0 && w_edma2.edma == 0);
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2 MME/EDMA) ===\n");
+  // ---------------------------------------------------------------------------
+  // 6. Stage 2 Hardening Regressions (FP32 Input, 32-bit Overflow, Pair Init,
+  //    Zero-Allocation Drain-Failure Quarantine)
+  // ---------------------------------------------------------------------------
+  {
+    auto decode_regs = [](const Gaudi2MmeDesc& d) {
+      gaudirt::hw::MmeDescRegs r{};
+      std::memcpy(&r, d.words.data(), sizeof(r));
+      return r;
+    };
+
+    // 6a. FP32 input MUST be rejected; FP32 output + RMW MUST remain supported
+    GemmParams fp32_in{};
+    fp32_in.addr_a = AddrRef(0x100000);
+    fp32_in.addr_b = AddrRef(0x200000);
+    fp32_in.addr_c = AddrRef(0x300000);
+    fp32_in.M = 64; fp32_in.N = 128; fp32_in.K = 128;
+    fp32_in.dtype_in = DType::FP32;
+    fp32_in.dtype_out = DType::FP32;
+    bool threw_fp32_geo = false;
+    try { (void)select_mme_geometry(fp32_in); } catch (const std::invalid_argument&) { threw_fp32_geo = true; }
+    CHECK(threw_fp32_geo);
+    bool threw_fp32_act = false;
+    try { (void)build_gemm_activations(fp32_in); } catch (const std::invalid_argument&) { threw_fp32_act = true; }
+    CHECK(threw_fp32_act);
+
+    GemmParams fp32_out = fp32_in;
+    fp32_out.dtype_in = DType::BF16;
+    fp32_out.dtype_out = DType::FP32;
+    fp32_out.accumulate = true;
+    auto a_f32out = build_gemm_activations(fp32_out);
+    CHECK(a_f32out.size() == 1u);
+    auto rf32 = decode_regs(a_f32out[0].mme[0]);
+    CHECK(rf32.header.data_type_out == static_cast<uint32_t>(gaudirt::hw::MmeHwDType::FP32));
+    CHECK(rf32.axi_user_data.first ==
+          gaudirt::hw::make_reduction_cmd(gaudirt::hw::MmeReductionOp::Add,
+                                          gaudirt::hw::MmeReductionRm::RoundNearestEven,
+                                          gaudirt::hw::MmeReductionDType::FP32));
+
+    // 6b. MME 32-bit overflow protection:
+    //   - Tileable large trans_b (M=1, N=K=65536) MUST succeed with zero wrapped fields
+    //   - Tileable huge M (M=1,000,000, N=256, K=5120) MUST succeed with zero wrapped fields
+    //   - Untileable single-tile overflow MUST throw std::invalid_argument
+    GemmParams big_tb{};
+    big_tb.addr_a = AddrRef(0x100000);
+    big_tb.addr_b = AddrRef(0x200000);
+    big_tb.addr_c = AddrRef(0x300000);
+    big_tb.M = 1; big_tb.N = 65536; big_tb.K = 65536;
+    big_tb.trans_b = true;
+    big_tb.dtype_in = DType::BF16;
+    big_tb.dtype_out = DType::BF16;
+    auto a_big_tb = build_gemm_activations(big_tb);
+    CHECK(a_big_tb.size() == 1u);
+    auto r_tb_c0 = decode_regs(a_big_tb[0].mme[0]);
+    auto r_tb_c1 = decode_regs(a_big_tb[0].mme[1]);
+    // 64 interleaved 512-col strips/core => 65024 rows/core => 65024*65536 = 4,261,412,864 <= UINT32_MAX!
+    CHECK(r_tb_c0.tensor_b.valid_elements[1] == 65024u * 65536u);
+    CHECK(r_tb_c1.tensor_b.valid_elements[1] == 65024u * 65536u);
+    CHECK(r_tb_c1.base_addr.b == big_tb.addr_b.addr + 512ull * 65536ull * 2ull);
+
+    // Larger N=131072, K=65536 MUST split into >= 2 activations without 32-bit wrap
+    GemmParams big_tb2 = big_tb;
+    big_tb2.N = 131072;
+    auto a_big_tb2 = build_gemm_activations(big_tb2);
+    CHECK(a_big_tb2.size() >= 2u);
+    for (const auto& pair : a_big_tb2) {
+      for (int c = 0; c < 2; ++c) {
+        auto r = decode_regs(pair.mme[c]);
+        CHECK(r.tensor_b.valid_elements[1] > 0u);
+        CHECK(r.tensor_a.valid_elements[1] > 0u);
+        CHECK(r.tensor_cout.valid_elements[1] > 0u);
+      }
+    }
+    auto r_tb0 = decode_regs(a_big_tb2[0].mme[0]);
+    auto r_tb1 = decode_regs(a_big_tb2[1].mme[0]);
+    CHECK(r_tb1.base_addr.b > r_tb0.base_addr.b);
+
+    GemmParams big_m{};
+    big_m.addr_a = AddrRef(0x100000);
+    big_m.addr_b = AddrRef(0x200000);
+    big_m.addr_c = AddrRef(0x300000);
+    big_m.M = 1000000; big_m.N = 256; big_m.K = 5120;
+    big_m.trans_b = true;
+    big_m.dtype_in = DType::BF16;
+    big_m.dtype_out = DType::BF16;
+    auto a_big_m = build_gemm_activations(big_m);
+    CHECK(!a_big_m.empty());
+    for (const auto& pair : a_big_m) {
+      auto r = decode_regs(pair.mme[0]);
+      CHECK(r.tensor_a.valid_elements[1] > 0u);
+      CHECK(r.tensor_cout.valid_elements[1] > 0u);
+    }
+
+    // Untileable !trans_b: k_len * N = 65536 * 65536 = 2^32 overflows valid_elements[1]
+    GemmParams big_ntb = big_tb;
+    big_ntb.trans_b = false;
+    bool threw_ntb_ovf = false;
+    try { (void)build_gemm_activations(big_ntb); } catch (const std::invalid_argument&) { threw_ntb_ovf = true; }
+    CHECK(threw_ntb_ovf);
+
+    // Untileable single-tile K overflow: 64 * K > UINT32_MAX
+    GemmParams huge_k = big_tb;
+    huge_k.N = 256; huge_k.K = 100000000u;
+    bool threw_k_ovf = false;
+    try { (void)build_gemm_activations(huge_k); } catch (const std::invalid_argument&) { threw_k_ovf = true; }
+    CHECK(threw_k_ovf);
+
+    // 6c. 2D EDMA single-row delegation & 32-bit box_offset overflow checks
+    size_t s_span = 0, d_span = 0;
+    constexpr uint32_t k1GiB = 1024u * 1024u * 1024u;
+    auto ops_1row = plan_edma_2d_ops(AddrRef(0x100000), AddrRef(0x200000),
+                                     /*row_bytes=*/128u, /*rows=*/1u,
+                                     /*dst_stride=*/k1GiB, /*src_stride=*/k1GiB,
+                                     s_span, d_span);
+    CHECK(ops_1row.size() == 1u && !ops_1row[0].is_2d);
+    CHECK(s_span == 128u && d_span == 128u);
+    uint32_t span0 = 0;
+    std::array<uint32_t, kEdmaComputeEngines> so{}, doff{};
+    compute_edma_box_offsets(ops_1row[0], span0, so, doff);
+    CHECK(span0 == 128u && so[4] == 512u && doff[4] == 512u);
+
+    // 2 rows with 1 GiB stride -> lowers cleanly to 2 linear ops with 64-bit offsets
+    auto ops_2row_big = plan_edma_2d_ops(AddrRef(0x100000), AddrRef(0x200000),
+                                         128u, 2u, k1GiB, k1GiB, s_span, d_span);
+    CHECK(ops_2row_big.size() == 2u && !ops_2row_big[0].is_2d && !ops_2row_big[1].is_2d);
+    CHECK(ops_2row_big[1].dst.addr == 0x100000ull + k1GiB);
+    CHECK(ops_2row_big[1].src.addr == 0x200000ull + k1GiB);
+
+    // 6 rows with 512 MiB stride -> op 0 has 5 rows (box_offset[4] = 2 GiB), op 1 has 1 linear row
+    constexpr uint32_t k512MiB = 512u * 1024u * 1024u;
+    auto ops_6row_mid = plan_edma_2d_ops(AddrRef(0x100000), AddrRef(0x200000),
+                                         128u, 6u, k512MiB, k512MiB, s_span, d_span);
+    CHECK(ops_6row_mid.size() == 2u && ops_6row_mid[0].is_2d && ops_6row_mid[0].rows == 5u);
+    CHECK(!ops_6row_mid[1].is_2d);
+    compute_edma_box_offsets(ops_6row_mid[0], span0, so, doff);
+    CHECK(span0 == 1u && so[4] == 4u * k512MiB);
+
+    // Defense-in-depth: synthetic overflowing 2D op MUST throw inside compute_edma_box_offsets
+    EdmaOpPlan bad_2d{};
+    bad_2d.dst = AddrRef(0x100000);
+    bad_2d.src = AddrRef(0x200000);
+    bad_2d.row_bytes = 128u;
+    bad_2d.rows = 5u;
+    bad_2d.src_stride = k1GiB;
+    bad_2d.dst_stride = k1GiB;
+    bad_2d.is_2d = true;
+    bool threw_edma_ovf = false;
+    try { compute_edma_box_offsets(bad_2d, span0, so, doff); }
+    catch (const std::invalid_argument&) { threw_edma_ovf = true; }
+    CHECK(threw_edma_ovf);
+
+    // 6d. Strong exception safety for coupled lazy ring pair initialization:
+    //     Fail 2nd allocation -> 1st resource cleanly freed -> retry succeeds!
+    struct MockRes {
+      int* live = nullptr;
+      int id = 0;
+      MockRes() = default;
+      MockRes(int* counter, int v) : live(counter), id(v) { ++(*live); }
+      MockRes(MockRes&& o) noexcept : live(o.live), id(o.id) { o.live = nullptr; o.id = 0; }
+      MockRes& operator=(MockRes&& o) noexcept {
+        if (this != &o) {
+          reset();
+          live = o.live; id = o.id;
+          o.live = nullptr; o.id = 0;
+        }
+        return *this;
+      }
+      ~MockRes() { reset(); }
+      void reset() noexcept {
+        if (live) { --(*live); live = nullptr; }
+        id = 0;
+      }
+      explicit operator bool() const { return id != 0; }
+    };
+
+    int live_first = 0, live_second = 0;
+    MockRes ring_res, stage_res;
+    int second_attempts = 0;
+    bool threw_pair = false;
+    try {
+      ensure_pair_initialized(
+          ring_res, stage_res,
+          [&]() { return MockRes(&live_first, 1); },
+          [&]() -> MockRes {
+            ++second_attempts;
+            throw std::runtime_error("simulated alloc_host_pinned failure");
+          });
+    } catch (const std::runtime_error&) {
+      threw_pair = true;
+    }
+    CHECK(threw_pair && second_attempts == 1);
+    CHECK(!ring_res && !stage_res);
+    CHECK(live_first == 0 && live_second == 0);  // First allocation cleanly unwound!
+
+    // Retry on the exact same object pair MUST succeed cleanly!
+    ensure_pair_initialized(
+        ring_res, stage_res,
+        [&]() { return MockRes(&live_first, 2); },
+        [&]() { return MockRes(&live_second, 3); });
+    CHECK(ring_res && stage_res && ring_res.id == 2 && stage_res.id == 3);
+    CHECK(live_first == 1 && live_second == 1);
+
+    // 6e. Zero-allocation drain-failure quarantine under simulated total host OOM!
+    struct MockQuarantineBundle {
+      std::shared_ptr<int> ccb;
+      std::vector<std::shared_ptr<int>> tickets;
+    };
+    std::mutex q_mu;
+    std::list<MockQuarantineBundle> device_quarantine;
+    QuarantineSlot<MockQuarantineBundle> q_slot;  // Pre-allocated during Stream ctor
+
+    auto ccb_sp = std::make_shared<int>(100);
+    auto graph_sp = std::make_shared<int>(200);
+    std::weak_ptr<int> ccb_obs = ccb_sp;
+    std::weak_ptr<int> graph_obs = graph_sp;
+    std::vector<std::shared_ptr<int>> tickets;
+    tickets.push_back(std::move(graph_sp));
+
+    size_t allocs_during_quarantine = 999;
+    bool drained_oom = finalize_stream_drain(
+        /*has_pending_work=*/true, "compute0",
+        []() { throw std::runtime_error("simulated driver wait failure"); },
+        []() noexcept {},
+        [&]() noexcept {
+          const size_t before = g_host_alloc_count;
+          g_fail_host_allocs = true;
+          auto& b = q_slot.bundle();
+          b.ccb = std::move(ccb_sp);
+          b.tickets = std::move(tickets);
+          q_slot.commit_into(q_mu, device_quarantine);
+          g_fail_host_allocs = false;
+          allocs_during_quarantine = g_host_alloc_count - before;
+        });
+
+    CHECK(!drained_oom);
+    CHECK(allocs_during_quarantine == 0u);  // Strictly zero heap allocations!
+    CHECK(device_quarantine.size() == 1u);
+    CHECK(!ccb_obs.expired() && ccb_obs.use_count() == 1);
+    CHECK(!graph_obs.expired() && graph_obs.use_count() == 1);
+
+    // 6f. Alignment-aware !trans_b B-SB K-chunking (zero cost on aligned, safe on unaligned)
+    GemmParams ntb{};
+    ntb.addr_a = AddrRef(0x100000);
+    ntb.addr_b = AddrRef(0x200000);  // 128B-aligned
+    ntb.addr_c = AddrRef(0x300000);
+    ntb.M = 1024; ntb.N = 256; ntb.K = 2560;
+    ntb.trans_b = false;
+    ntb.dtype_in = DType::BF16;
+    ntb.dtype_out = DType::BF16;
+    ntb.geometry = MmeGeometry::G_2w2h;
+    CHECK(build_gemm_activations(ntb).size() == 1u);  // Aligned: 1 act (2560 CLs)
+
+    GemmParams ntb_unaligned_n = ntb;
+    ntb_unaligned_n.N = 254;
+    CHECK(build_gemm_activations(ntb_unaligned_n).size() == 2u);  // Unaligned stride: K-chunked!
+
+    GemmParams ntb_unaligned_addr = ntb;
+    ntb_unaligned_addr.addr_b = AddrRef(0x200040);  // +64B
+    CHECK(build_gemm_activations(ntb_unaligned_addr).size() == 2u);  // Unaligned base: K-chunked!
+
+    GemmParams ntb_patched = ntb;
+    ntb_patched.addr_b = AddrRef(0, /*gid=*/1, /*pid=*/1, 0);
+    CHECK(build_gemm_activations(ntb_patched).size() == 2u);  // Unknown runtime align: conservative K-chunk!
+
+    GemmParams ntb_fp8 = ntb;
+    ntb_fp8.dtype_in = DType::FP8_143;
+    ntb_fp8.K = 5120;
+    CHECK(build_gemm_activations(ntb_fp8).size() == 1u);  // Aligned FP8: 1 act (2560 CLs)
+    ntb_fp8.N = 252;
+    CHECK(build_gemm_activations(ntb_fp8).size() == 2u);  // Unaligned FP8: K-chunked!
+
+    // 6g. Dual-blob atomic patching (Compute + EDMA sharing one PatchSlot)
+    std::vector<uint8_t> comp_blob(16, 0xAA);
+    std::vector<uint8_t> edma_blob(16, 0xBB);
+    std::vector<AddrPatchTarget> dual_patches = {
+        AddrPatchTarget{1, 0, 0, 4, PatchBlobKind::Compute},
+        AddrPatchTarget{1, -4096, 8, 12, PatchBlobKind::Edma},
+    };
+    auto dual_bounds = build_slot_offset_bounds(2, dual_patches);
+    apply_addr_patches_atomic(comp_blob, &edma_blob, 1, 8192ull, dual_bounds[1], dual_patches);
+    uint64_t cv = 0, ev = 0;
+    std::memcpy(&cv, comp_blob.data() + 0, 8);
+    std::memcpy(&ev, edma_blob.data() + 8, 8);
+    CHECK(cv == 8192ull && ev == 4096ull);
+
+    const auto comp_snap = comp_blob;
+    const auto edma_snap = edma_blob;
+    bool threw_dual = false;
+    try {
+      apply_addr_patches_atomic(comp_blob, &edma_blob, 1, 2048ull, dual_bounds[1], dual_patches);
+    } catch (const std::invalid_argument&) {
+      threw_dual = true;
+    }
+    CHECK(threw_dual && comp_blob == comp_snap && edma_blob == edma_snap);
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2 Hardening) ===\n");
   return 0;
 }

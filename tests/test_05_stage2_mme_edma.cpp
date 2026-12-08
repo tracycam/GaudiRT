@@ -94,6 +94,12 @@ void unpack_output_to_f32(DType dt, const std::vector<uint8_t>& raw,
     const size_t n = raw.size() / 4;
     out_f32.resize(n);
     std::memcpy(out_f32.data(), raw.data(), n * 4);
+  } else if (dt == DType::FP8_143) {
+    out_f32.resize(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) out_f32[i] = fp8_143_to_f32(raw[i], 7);
+  } else if (dt == DType::FP8_152) {
+    out_f32.resize(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) out_f32[i] = fp8_152_to_f32(raw[i], 15);
   }
 }
 
@@ -133,8 +139,14 @@ bool run_single_gemm_case(const Device& dev, Stream& stream, const char* name,
   dev.copy_d2h(raw_c.data(), d_c.dev_addr, c_bytes);
   unpack_output_to_f32(dt_out, raw_c, c_f32);
 
-  const double atol = (dt_out == DType::FP32) ? 2e-2 : 5e-2;
-  const double rtol = (dt_out == DType::FP32) ? 2e-3 : 2e-2;
+  const double atol = (dt_out == DType::FP32)    ? 2e-2
+                    : (dt_out == DType::FP8_143) ? 0.25
+                    : (dt_out == DType::FP8_152) ? 0.50
+                                                 : 5e-2;
+  const double rtol = (dt_out == DType::FP32)    ? 2e-3
+                    : (dt_out == DType::FP8_143) ? 0.14
+                    : (dt_out == DType::FP8_152) ? 0.28
+                                                 : 2e-2;
   auto res = gaudirt::test::check_gemm_ref(M, N, K, trans_b, a_f32, b_f32,
                                            c_f32, atol, rtol, 1.0f, 0.0f,
                                            nullptr, relu);
@@ -187,6 +199,8 @@ int main(int argc, char** argv) {
       {"1w4h FP8_143 AB (512x256x128)",512,  256, 128, DType::FP8_143, DType::BF16, false, MmeGeometry::G_1w4h, false},
       {"1w4h FP8_143 ABT(512x128x128)",512,  128, 128, DType::FP8_143, DType::FP32, true,  MmeGeometry::G_1w4h, true},
       {"1w4h FP16 AB  (640x128x128)",  640,  128, 128, DType::FP16,    DType::FP16, false, MmeGeometry::G_1w4h, false},
+      {"2w2h FP8_143->FP8_143 ABT",    256,  512, 128, DType::FP8_143, DType::FP8_143, true, MmeGeometry::G_2w2h, false},
+      {"2w2h FP8_152->FP8_152 AB",     256,  256, 128, DType::FP8_152, DType::FP8_152, false, MmeGeometry::G_2w2h, false},
   };
   for (const auto& gc : geo_cases) {
     if (!run_single_gemm_case(*dev, stream, gc.name, gc.M, gc.N, gc.K,
@@ -211,6 +225,47 @@ int main(int argc, char** argv) {
   if (!run_single_gemm_case(*dev, stream, "A-SB reuse 4w1h ABT (128x2048x5120 K-chk)",
                             128, 2048, 5120, DType::BF16, DType::BF16, true,
                             MmeGeometry::G_4w1h)) return 1;
+
+  // Unaligned !trans_b B-SB regression (K=1408/2560 BF16 & K=5120 FP8 with non-128B row
+  // stride or +64B base offset must K-chunk safely without SB deadlock, while aligned stays 1 act).
+  if (!run_single_gemm_case(*dev, stream, "B-SB aligned   !trans_b BF16 (1024x256x2560)",
+                            1024, 256, 2560, DType::BF16, DType::BF16, false,
+                            MmeGeometry::G_2w2h)) return 1;
+  if (!run_single_gemm_case(*dev, stream, "B-SB unaligned !trans_b BF16 (1024x254x1408)",
+                            1024, 254, 1408, DType::BF16, DType::BF16, false,
+                            MmeGeometry::G_2w2h)) return 1;
+  if (!run_single_gemm_case(*dev, stream, "B-SB unaligned !trans_b FP8  (1024x252x5120)",
+                            1024, 252, 5120, DType::FP8_143, DType::BF16, false,
+                            MmeGeometry::G_2w2h)) return 1;
+  {
+    // Unaligned base address (addr_b + 64B) with aligned N=256, K=2560
+    constexpr uint32_t M = 1024, N = 256, K = 2560;
+    std::vector<uint8_t> raw_a, raw_b;
+    std::vector<float> a_f32, b_f32, c_f32;
+    fill_input_matrix(DType::BF16, static_cast<size_t>(M) * K, 11u, raw_a, a_f32);
+    fill_input_matrix(DType::BF16, static_cast<size_t>(K) * N, 23u, raw_b, b_f32);
+    auto d_a = dev->alloc_hbm(raw_a.size(), 256);
+    auto d_b = dev->alloc_hbm(raw_b.size() + 128, 256);
+    auto d_c = dev->alloc_hbm(static_cast<size_t>(M) * N * 2, 256);
+    dev->copy_h2d(d_a.dev_addr, raw_a.data(), raw_a.size());
+    dev->copy_h2d(d_b.dev_addr + 64, raw_b.data(), raw_b.size());
+    GemmParams p{};
+    p.addr_a = d_a.dev_addr;
+    p.addr_b = d_b.dev_addr + 64;
+    p.addr_c = d_c.dev_addr;
+    p.M = M; p.N = N; p.K = K;
+    p.dtype_in = DType::BF16; p.dtype_out = DType::BF16;
+    p.trans_b = false; p.geometry = MmeGeometry::G_2w2h;
+    stream.gemm(p);
+    stream.sync();
+    std::vector<uint8_t> raw_c(static_cast<size_t>(M) * N * 2);
+    dev->copy_d2h(raw_c.data(), d_c.dev_addr, raw_c.size());
+    unpack_output_to_f32(DType::BF16, raw_c, c_f32);
+    auto res = gaudirt::test::check_gemm_ref(M, N, K, false, a_f32, b_f32, c_f32, 0.25, 0.02);
+    if (!report_check("B-SB addrB+64B !trans_b BF16 (1024x256x2560)", res, 0.25, 0.02)) {
+      return 1;
+    }
+  }
 
   // ===========================================================================
   // 3. Hardware AXI RMW accumulate=true (C += A @ B) + Split-K with Auto-SOB
@@ -600,6 +655,50 @@ int main(int argc, char** argv) {
     if (!verify_2d(d_out1, h_big1, 0x5Au, "round1")) return 1;
     printf("    5xEDMA 2D strided extract+scatter + hot-patching bit-exact -> OK\n");
 
+    // 6b2. 2D EDMA small & non-multiple-of-5 row counts (rows = {1, 2, 4, 6}, plus
+    //      rows=1 with 1 GiB stride delegating cleanly to 1D linear copy).
+    for (uint32_t r_cnt : {1u, 2u, 4u, 6u}) {
+      constexpr uint32_t kEdgeRowBytes = 512;
+      constexpr uint32_t kEdgeStride = 1536;
+      constexpr uint32_t kEdgeOff = 256;
+      const size_t total = static_cast<size_t>(r_cnt) * kEdgeStride;
+      std::vector<uint8_t> h_in(total), h_got(total);
+      for (size_t i = 0; i < total; ++i) {
+        h_in[i] = static_cast<uint8_t>((i * 41u + r_cnt * 19u + 7u) & 0xFFu);
+      }
+      auto d_in = dev->alloc_hbm(total, 256);
+      auto d_out = dev->alloc_hbm(total, 256);
+      dev->copy_h2d(d_in.dev_addr, h_in.data(), total);
+      dev->memset_u32(d_out.dev_addr, 0xC3C3C3C3u, total);
+
+      const uint32_t s_stride = (r_cnt == 1u) ? (1024u * 1024u * 1024u) : kEdgeStride;
+      const uint32_t d_stride = (r_cnt == 1u) ? (1024u * 1024u * 1024u) : kEdgeStride;
+      stream.begin_capture();
+      stream.edma_copy_2d({sram_buf.addr, d_in.dev_addr + kEdgeOff,
+                           kEdgeRowBytes, r_cnt, kEdgeRowBytes, s_stride});
+      stream.edma_copy_2d({d_out.dev_addr + kEdgeOff, sram_buf.addr,
+                           kEdgeRowBytes, r_cnt, d_stride, kEdgeRowBytes});
+      auto edge_ex = stream.end_capture();
+      stream.launch(edge_ex);
+      stream.sync();
+
+      dev->copy_d2h(h_got.data(), d_out.dev_addr, total);
+      for (uint32_t r = 0; r < r_cnt; ++r) {
+        for (uint32_t c = 0; c < kEdgeStride; ++c) {
+          const size_t idx = static_cast<size_t>(r) * kEdgeStride + c;
+          const uint8_t exp = (c >= kEdgeOff && c < kEdgeOff + kEdgeRowBytes)
+                                  ? h_in[idx]
+                                  : 0xC3u;
+          if (h_got[idx] != exp) {
+            printf("FAIL: 5xEDMA 2D edge rows=%u mismatch at (%u,%u): got=0x%02x exp=0x%02x\n",
+                   r_cnt, r, c, h_got[idx], exp);
+            return 1;
+          }
+        }
+      }
+    }
+    printf("    5xEDMA 2D edge rows={1(stride=1GiB),2,4,6} bit-exact -> OK\n");
+
     // 6c. 5xEDMA HBM <-> SRAM bandwidth sweep
     printf("    --- 5xEDMA Bandwidth Sweep ---\n");
     printf("    %10s  %12s  %12s\n", "Size", "HBM->SRAM", "SRAM->HBM");
@@ -728,6 +827,203 @@ int main(int argc, char** argv) {
                                              y_f32, 6e-2, 2.5e-2, kScale, kBias);
     if (!report_check("6-tile 5xEDMA<->2xMME<->24xTPC SRAM pipe", res, 6e-2, 2.5e-2)) {
       return 1;
+    }
+  }
+
+  // ===========================================================================
+  // 8. Per-Engine-Group Mixed Graphs + Host/HBM Ring Wrap-Around Regressions
+  // ===========================================================================
+  printf("\n[8] Per-Engine-Group Mixed EDMA + Dynamic MME/TPC + Ring Wrap Stress...\n");
+  {
+    constexpr uint32_t M = 256, N = 512, K = 512;
+    const size_t a_bytes = static_cast<size_t>(M) * K * 2u;
+    const size_t w_bytes = static_cast<size_t>(N) * K * 2u;
+    const size_t y_bytes = static_cast<size_t>(M) * N * 2u;
+
+    auto sram = dev->sram_arena();
+    const SramSlice sram_w = sram.alloc(w_bytes, 256);
+    const SramSlice sram_a = sram.alloc(a_bytes, 256);
+    const SramSlice sram_c = sram.alloc(y_bytes, 256);
+    const SramSlice sram_y = sram.alloc(y_bytes, 256);
+
+    std::vector<uint8_t> raw_w;
+    std::vector<float> w_f32;
+    fill_input_matrix(DType::BF16, static_cast<size_t>(N) * K, 37u, raw_w, w_f32);
+    auto d_w = dev->alloc_hbm(w_bytes, 256);
+    dev->copy_h2d(d_w.dev_addr, raw_w.data(), w_bytes);
+
+    std::vector<Buffer> d_a(3), d_y(3);
+    std::vector<std::vector<float>> a_f32(3);
+    const float alphas[3] = {0.75f, -1.25f, 2.0f};
+    constexpr float kBeta = 0.5f;
+    for (int r = 0; r < 3; ++r) {
+      std::vector<uint8_t> raw_a;
+      fill_input_matrix(DType::BF16, static_cast<size_t>(M) * K,
+                        static_cast<uint32_t>(11u + r * 13u), raw_a, a_f32[r]);
+      d_a[r] = dev->alloc_hbm(a_bytes, 256);
+      d_y[r] = dev->alloc_hbm(y_bytes, 256);
+      dev->copy_h2d(d_a[r].dev_addr, raw_a.data(), a_bytes);
+      dev->memset_u32(d_y[r].dev_addr, 0xDEADDEADu, y_bytes);
+    }
+
+    // 8a. Static EDMA prefetch (HBM base[0]) + Dynamic MME/TPC (zero-PDMA host_shared ring!)
+    //     Verifies per-engine-group UPDATE_RECIPE_BASE_V2, unsynced back-to-back launches,
+    //     and >8 MiB host_shared ring wrap-around.
+    {
+      stream.begin_capture();
+      AddrRef p_a = stream.param_addr();
+      AddrRef p_y = stream.param_addr();
+      SrfArg p_alpha = stream.param_srf_f32(1.0f);
+      stream.edma_copy(sram_w, d_w.dev_addr, w_bytes);  // Immutable EDMA!
+      GemmParams gp{};
+      gp.addr_a = p_a; gp.addr_b = sram_w; gp.addr_c = sram_c;
+      gp.M = M; gp.N = N; gp.K = K;
+      gp.trans_b = true; gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16;
+      stream.gemm(gp);
+      TpcLaunchParams tp{};
+      tp.grid = {N / 128u, M, 1, 1, 1};
+      tp.box  = {N / 128u, (M + 23u) / 24u, 1, 1, 1};
+      tp.srfs = {p_alpha, SrfArg::f32(kBeta)};
+      stream.tpc(k_epilogue,
+                 {TensorDesc::read(sram_c, DType::BF16, {N, M}),
+                  TensorDesc::write(p_y, DType::BF16, {N, M})},
+                 tp);
+      auto ex = stream.end_capture();
+
+      for (int r = 0; r < 3; ++r) {
+        ex.set_addr(p_a, d_a[r].dev_addr);
+        ex.set_addr(p_y, d_y[r].dev_addr);
+        ex.set_srf_f32(p_alpha, alphas[r]);
+        stream.launch(ex);
+      }
+      stream.sync();
+      for (int r = 0; r < 3; ++r) {
+        std::vector<uint8_t> raw_y(y_bytes);
+        std::vector<float> y_f32;
+        dev->copy_d2h(raw_y.data(), d_y[r].dev_addr, y_bytes);
+        unpack_output_to_f32(DType::BF16, raw_y, y_f32);
+        auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32[r], w_f32,
+                                                 y_f32, 0.15, 0.02, alphas[r], kBeta);
+        if (!res.ok) {
+          report_check("8a Static-EDMA+Dyn-MME/TPC round", res, 0.15, 0.02);
+          return 1;
+        }
+      }
+
+      // Measure host set+launch vs end-to-end latency AND force >8 MiB host ring wrap!
+      const size_t snap_sz = ((std::max<size_t>(ex.patched_blob_bytes(), 256) + 255) & ~255ull);
+      const int wrap_iters = static_cast<int>((9ull * 1024 * 1024) / snap_sz) + 16;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < wrap_iters; ++i) {
+        const int r = i % 3;
+        ex.set_addr(p_a, d_a[r].dev_addr);
+        ex.set_addr(p_y, d_y[r].dev_addr);
+        ex.set_srf_f32(p_alpha, alphas[r]);
+        stream.launch(ex);
+      }
+      stream.sync();
+      const auto t1 = std::chrono::steady_clock::now();
+      const double e2e_us =
+          std::chrono::duration<double, std::micro>(t1 - t0).count() / wrap_iters;
+
+      for (int r = 0; r < 3; ++r) {
+        std::vector<uint8_t> raw_y(y_bytes);
+        std::vector<float> y_f32;
+        dev->copy_d2h(raw_y.data(), d_y[r].dev_addr, y_bytes);
+        unpack_output_to_f32(DType::BF16, raw_y, y_f32);
+        auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32[r], w_f32,
+                                                 y_f32, 0.15, 0.02, alphas[r], kBeta);
+        if (!res.ok) {
+          report_check("8a Host ring wrap verify", res, 0.15, 0.02);
+          return 1;
+        }
+      }
+      printf("    8a Static-EDMA + Dynamic-MME/TPC (%d launches, %.2f MiB host ring wrap): %.1f us/iter -> OK\n",
+             wrap_iters, (wrap_iters * snap_sz) / (1024.0 * 1024.0), e2e_us);
+    }
+
+    // 8b. Mixed Immutable + Patched EDMA (UpdateBase3Cmd on hbm_shared) + Dynamic MME/TPC
+    //     (host_shared) simultaneously + >4 MiB hbm_ring_buf wrap-around stress!
+    {
+      for (int r = 0; r < 3; ++r) dev->memset_u32(d_y[r].dev_addr, 0xDEADDEADu, y_bytes);
+
+      stream.begin_capture();
+      AddrRef p_a = stream.param_addr();
+      AddrRef p_y = stream.param_addr();
+      SrfArg p_alpha = stream.param_srf_f32(1.0f);
+      stream.edma_copy(sram_w, d_w.dev_addr, w_bytes);  // Immutable EDMA (base[0] in hbm_shared)
+      stream.edma_copy(sram_a, p_a, a_bytes);           // Patched EDMA   (base[1] in hbm_ring_buf)
+      GemmParams gp{};
+      gp.addr_a = sram_a; gp.addr_b = sram_w; gp.addr_c = sram_c;
+      gp.M = M; gp.N = N; gp.K = K;
+      gp.trans_b = true; gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16;
+      stream.gemm(gp);                                  // Immutable MME  (base[0] in host_shared)
+      TpcLaunchParams tp{};
+      tp.grid = {N / 128u, M, 1, 1, 1};
+      tp.box  = {N / 128u, (M + 23u) / 24u, 1, 1, 1};
+      tp.srfs = {p_alpha, SrfArg::f32(kBeta)};
+      stream.tpc(k_epilogue,
+                 {TensorDesc::read(sram_c, DType::BF16, {N, M}),
+                  TensorDesc::write(sram_y, DType::BF16, {N, M})},
+                 tp);                                   // Patched TPC    (base[1] in host_ring_buf)
+      stream.edma_copy(p_y, sram_y, y_bytes);           // Patched EDMA   (base[1] in hbm_ring_buf)
+      auto ex = stream.end_capture();
+
+      // 3 back-to-back unsynced launches exercising BOTH UpdateBase3Cmd paths simultaneously!
+      for (int r = 0; r < 3; ++r) {
+        ex.set_addr(p_a, d_a[r].dev_addr);
+        ex.set_addr(p_y, d_y[r].dev_addr);
+        ex.set_srf_f32(p_alpha, alphas[r]);
+        stream.launch(ex);
+      }
+      stream.sync();
+
+      for (int r = 0; r < 3; ++r) {
+        std::vector<uint8_t> raw_y(y_bytes);
+        std::vector<float> y_f32;
+        dev->copy_d2h(raw_y.data(), d_y[r].dev_addr, y_bytes);
+        unpack_output_to_f32(DType::BF16, raw_y, y_f32);
+        auto res = gaudirt::test::check_gemm_ref(M, N, K, true, a_f32[r], w_f32,
+                                                 y_f32, 0.15, 0.02, alphas[r], kBeta);
+        if (!res.ok) {
+          report_check("8b Mixed Imm+Patched EDMA + MME/TPC round", res, 0.15, 0.02);
+          return 1;
+        }
+      }
+
+      // Trigger >4 MiB hbm_ring_buf wrap-around cleanly (add enough patched EDMA ops in a
+      // compact graph so ~300 launches wrap the 4 MiB HBM ring quickly without long wall time).
+      stream.begin_capture();
+      AddrRef p_s = stream.param_addr();
+      AddrRef p_d = stream.param_addr();
+      for (int k = 0; k < 128; ++k) {
+        stream.edma_copy(sram_a.addr + static_cast<uint64_t>(k) * 256,
+                         p_s + static_cast<int64_t>(k) * 256, 256);
+      }
+      stream.edma_copy(p_d, sram_a, 128 * 256);
+      auto wrap_ex = stream.end_capture();
+      const size_t hbm_snap = ((wrap_ex.patched_blob_bytes() + 255) & ~255ull);
+      const int hbm_wrap_iters = static_cast<int>((4.5 * 1024 * 1024) / hbm_snap) + 4;
+      std::vector<uint8_t> h_src(128 * 256), h_dst(128 * 256);
+      for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = static_cast<uint8_t>((i * 23u + 5u) & 0xFFu);
+      auto d_ws = dev->alloc_hbm(h_src.size(), 256);
+      auto d_wd = dev->alloc_hbm(h_src.size(), 256);
+      dev->copy_h2d(d_ws.dev_addr, h_src.data(), h_src.size());
+      dev->memset_u32(d_wd.dev_addr, 0xDEADDEADu, h_src.size());
+
+      wrap_ex.set_addr(p_s, d_ws.dev_addr);
+      wrap_ex.set_addr(p_d, d_wd.dev_addr);
+      for (int i = 0; i < hbm_wrap_iters; ++i) {
+        stream.launch(wrap_ex);
+      }
+      stream.sync();
+      dev->copy_d2h(h_dst.data(), d_wd.dev_addr, h_dst.size());
+      if (h_dst != h_src) {
+        printf("FAIL: 8b hbm_ring_buf wrap-around data mismatch!\n");
+        return 1;
+      }
+      printf("    8b Mixed Imm+Patched EDMA+MME/TPC (dual UpdateBase3Cmd) + %d-iter (%.2f MiB) hbm_ring wrap -> OK\n",
+             hbm_wrap_iters, (hbm_wrap_iters * hbm_snap) / (1024.0 * 1024.0));
     }
   }
 

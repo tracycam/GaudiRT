@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -49,6 +50,43 @@ enum class PatchSlotKind : uint8_t {
 using AddrPatchTarget = detail::AddrPatchTarget;
 using SrfPatchTarget = detail::SrfPatchTarget;
 
+struct InflightTicket {
+  size_t host_lo = 0;  // [host_lo, host_hi) inside Stream's host_shared ring
+  size_t host_hi = 0;
+  size_t hbm_lo = 0;   // [hbm_lo, hbm_hi) inside Stream's hbm_shared ring
+  size_t hbm_hi = 0;
+  uint64_t target = 0;
+  std::shared_ptr<GraphExec::Impl> graph_ref;
+  std::shared_ptr<Buffer> kernel_ref;
+};
+
+struct QuarantinedStream {
+  Buffer ring;
+  Buffer hbm_ring;
+  std::vector<InflightTicket> tickets;
+};
+
+// Persistent per-physical-SCAL-queue CCB & monotonic producer index state owned
+// by Device::Impl. Gaudi2 SCAL binds a stream's CCB once for the lifetime of the
+// scal_handle_t and never resets ARC hardware CI/PI on re-bind, so Stream
+// create/destroy cycles cleanly resume from the persisted monotonic PI.
+struct PhysicalQueueState {
+  scal_stream_handle_t stream = nullptr;
+  scal_comp_group_handle_t cg = nullptr;
+  scal_stream_info_t stream_info{};
+  scal_completion_group_infoV3_t cg_info{};
+  Buffer ccb_buf;
+  uint8_t* ccb_host = nullptr;
+  uint32_t ccb_size = 128u * 1024u;
+  uint32_t pi = 0;
+  uint32_t cmd_align = 256;
+  uint32_t sub_align = 2;
+  uint64_t expected_target = 0;
+  uint64_t completed_target = 0;
+  bool initialized = false;
+  bool primed = false;
+};
+
 // Private implementation of Device.
 struct Device::Impl {
   int fd = -1;
@@ -62,13 +100,14 @@ struct Device::Impl {
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
   //   4: pdma_rx0, 5: pdma_rx1 (internal).
   mutable detail::QueueSlotTable<6> queue_slots;
+  mutable std::array<PhysicalQueueState, 6> physical_queues;
 
   // Resources quarantined after a failed ~Stream() drain so their device VAs
-  // are never recycled to subsequent allocations while the Device remains open.
+  // are never recycled while the Device remains open. Each Stream pre-allocates
+  // a QuarantineSlot<QuarantinedStream> at construction so splicing into this
+  // list on drain failure is strictly noexcept and allocation-free.
   mutable std::mutex quarantine_mu;
-  mutable std::vector<Buffer> quarantined_buffers;
-  mutable std::vector<std::shared_ptr<GraphExec::Impl>> quarantined_graphs;
-  mutable std::vector<std::shared_ptr<Buffer>> quarantined_kernels;
+  mutable std::list<QuarantinedStream> quarantined_streams;
 
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
@@ -79,10 +118,7 @@ struct Device::Impl {
   void acquire_stream_slot(int slot, const char* name) const;
   void release_stream_slot(int slot) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
-  void quarantine_resources(
-      Buffer ccb, Buffer ring, Buffer hbm_ring,
-      std::vector<std::shared_ptr<GraphExec::Impl>> graphs,
-      std::vector<std::shared_ptr<Buffer>> kernels) const noexcept;
+  void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
 
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
@@ -93,13 +129,19 @@ struct Device::Impl {
 };
 
 // Packed binary blobs + ECB dispatch metadata produced by Graph::compile() and Eager ops.
-// Static descriptors are split cleanly into:
-//   - immutable_blobs (base[0], HBM): ops with ZERO PatchSlots (uploaded once, never copied)
-//   - patched_blobs   (base[1], CPU template -> per-launch host_shared ring snapshot):
-//                     ONLY ops referencing at least one PatchSlot.
+// Static descriptors are separated per engine family so each Engine ARC group
+// receives its own UPDATE_RECIPE_BASE_V2 with optimal memory placement:
+//   - Compute (MME/TPC):
+//       immutable_blobs (base[0], HBM or write-once host_shared)
+//       patched_blobs   (base[1] or base[0], zero-PDMA host_shared Stream ring)
+//   - EDMA (Gaudi2 hardware blocks EDMA QMANs from accessing Host PCIe):
+//       edma_immutable_blobs (base[0], HBM or hbm_shared)
+//       edma_patched_blobs   (base[1] or base[0], hbm_shared Stream ring ONLY if non-empty)
 struct PackedGraph {
   std::vector<uint8_t> immutable_blobs;
   std::vector<uint8_t> patched_blobs;
+  std::vector<uint8_t> edma_immutable_blobs;
+  std::vector<uint8_t> edma_patched_blobs;
   std::vector<uint8_t> dynamic_wds;
   std::vector<uint8_t> ecb;
 
@@ -131,9 +173,11 @@ struct PackedGraph {
 };
 
 struct DispatchMeta {
-  uint64_t immutable_blobs_dev_addr = 0;  // base[0]: HBM static descriptors (optional)
-  uint64_t patched_blobs_dev_addr = 0;    // base[1]: per-launch ring snapshot (optional)
-  uint64_t dynamic_wd_dev_addr = 0;       // base[2]: hbm_shared or ring dynamic WDs
+  uint64_t immutable_blobs_dev_addr = 0;       // MME/TPC base[0]: HBM or host_shared
+  uint64_t patched_blobs_dev_addr = 0;         // MME/TPC base[1]/base[0]: host_shared ring
+  uint64_t edma_immutable_blobs_dev_addr = 0;  // EDMA base[0]: HBM or hbm_shared
+  uint64_t edma_patched_blobs_dev_addr = 0;    // EDMA base[1]/base[0]: hbm_shared ring
+  uint64_t dynamic_wd_dev_addr = 0;            // Shared base[2]: hbm_shared or eager ring
   uint32_t barrier_target_all = 0;
 
   bool has_mme = false;
@@ -159,14 +203,17 @@ struct DispatchMeta {
 struct GraphExec::Impl {
   uint64_t graph_id = 0;
 
-  Buffer immutable_blobs_buf;  // HBM (base[0], empty if all ops are patched)
-  Buffer dynamic_wd_buf;       // hbm_shared (base[2])
-  Buffer ecb_buf;              // hbm_shared
+  Buffer immutable_blobs_buf;       // MME/TPC static base[0] (HBM or write-once host_shared)
+  Buffer edma_immutable_blobs_buf;  // EDMA static base[0] (HBM or hbm_shared)
+  Buffer dynamic_wd_buf;            // hbm_shared (base[2])
+  Buffer ecb_buf;                   // hbm_shared
   std::vector<std::shared_ptr<Buffer>> kernel_refs;  // keeps TPC .text alive until HW done
 
-  // Host template of ONLY patched ops (base[1]); snapshotted into Stream's
-  // host_shared ring on each launch() so in-flight executions remain immutable.
+  // Host templates of ONLY patched ops; snapshotted per launch into Stream rings:
+  //   - patched_blobs_cpu      -> zero-PDMA host_shared ring (MME/TPC)
+  //   - edma_patched_blobs_cpu -> hbm_shared ring (EDMA, only when non-empty)
   std::vector<uint8_t> patched_blobs_cpu;
+  std::vector<uint8_t> edma_patched_blobs_cpu;
 
   DispatchMeta dispatch{};
   size_t num_mme_ops = 0;

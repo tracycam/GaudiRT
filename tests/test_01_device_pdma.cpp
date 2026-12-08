@@ -222,6 +222,48 @@ int main(int argc, char** argv) {
     printf("  PASS: Move-safe Event + ~Stream() drain + queue re-acquisition BIT-EXACT!\n");
   }
 
+  // Test 5: Asymmetric 32-bit memset_u32 lane regression (verifies both even & odd
+  //         32-bit lanes across 64-bit PDMA beats on both HBM and 48 MiB SRAM).
+  {
+    constexpr size_t kSz = 64 * 1024;
+    constexpr uint32_t kPatHbm  = 0x12345678u;
+    constexpr uint32_t kPatSram = 0x9ABCDEF0u;
+    auto d_buf = dev->alloc_hbm(kSz, 256);
+    sram.reset();
+    const SramSlice sram_buf = sram.alloc(kSz, 256);
+
+    // 5a. Device::memset_u32 -> HBM
+    dev->memset_u32(d_buf.dev_addr, kPatHbm, kSz);
+    std::vector<uint32_t> host_chk(kSz / 4, 0);
+    dev->copy_d2h(host_chk.data(), d_buf.dev_addr, kSz);
+    for (size_t i = 0; i < host_chk.size(); ++i) {
+      if (host_chk[i] != kPatHbm) {
+        printf("  FAIL: Device::memset_u32 asymmetric mismatch at lane %zu: got=0x%08x exp=0x%08x\n",
+               i, host_chk[i], kPatHbm);
+        return 1;
+      }
+    }
+
+    // 5b. Repeated Stream create/destroy (5x) + asymmetric Stream::memset_u32 -> SRAM -> HBM
+    for (int iter = 0; iter < 5; ++iter) {
+      const uint32_t pat = kPatSram ^ static_cast<uint32_t>(iter * 0x01010101u);
+      auto tx_m = dev->create_stream(StreamKind::DmaH2D, 0);
+      tx_m.memset_u32(sram_buf.addr, pat, kSz);
+      tx_m.copy_d2d(d_buf.dev_addr, sram_buf.addr, kSz);
+      tx_m.sync();
+      dev->copy_d2h(host_chk.data(), d_buf.dev_addr, kSz);
+      for (size_t i = 0; i < host_chk.size(); ++i) {
+        if (host_chk[i] != pat) {
+          printf("  FAIL: Stream::memset_u32 SRAM iter=%d mismatch at lane %zu: got=0x%08x exp=0x%08x\n",
+                 iter, i, host_chk[i], pat);
+          return 1;
+        }
+      }
+    }
+    printf("  PASS: Asymmetric memset_u32 (0x%08x / 0x%08x) + 5x DmaH2D(0) re-acquire BIT-EXACT!\n",
+           kPatHbm, kPatSram);
+  }
+
   printf("=== TEST 01 PASSED ===\n");
   return 0;
 }

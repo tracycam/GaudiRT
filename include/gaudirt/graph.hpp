@@ -73,10 +73,15 @@ struct EdmaCopy2DParams {
 
 // Compiled bare-metal GraphExec (Gaudi2 analogue of cudaGraphExec_t).
 // Submits an entire multi-engine (5xEDMA + 2xMME + 24xTPC) 48 MiB SRAM Virtual SOB DAG.
-// Immutable op descriptors stay resident in static base[0] (HBM for pure-static
-// graphs; write-once host_shared for mixed graphs to match base[1]'s upper 32-bit
-// window); only ops referencing PatchSlots are snapshotted per launch into the
-// Stream's host_shared ring, keeping in-flight executions race-free without sync().
+// Immutable op descriptors stay resident in static base[0]; only ops referencing
+// PatchSlots are snapshotted per launch into the Stream's ring, keeping in-flight
+// executions race-free without sync().
+//
+// Thread-safety contract (identical to cudaGraphExec_t):
+//   A single GraphExec instance is NOT safe for concurrent set_addr()/set_srf()/
+//   launch() calls from multiple host threads without external synchronization.
+//   Distinct GraphExec instances (or sequential set+launch calls on one thread)
+//   are independent and require no synchronization between consecutive launches.
 class GraphExec {
  public:
   GraphExec();
