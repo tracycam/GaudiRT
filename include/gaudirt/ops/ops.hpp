@@ -261,6 +261,56 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                                 AddrRef flat_gather_indices, uint32_t max_slots,
                                 AddrRef out_packed);
 
+// Compiled standalone SRAM Attention executable spanning 1..N GraphExec segments.
+// Automatically partitions work units across segments to satisfy Gaudi2 per-GraphExec
+// Virtual SOB limits (kMaxGraphTpcOps=1023 and kMaxGraphMmeOps=8191 simultaneously),
+// reusing the same 48 MiB SRAM workspace sequentially on a single Compute Stream.
+//
+// Logical Q/K/V/Out bindings are unified across segments while each GraphExec owns
+// its own physical PatchSlots. Because Stream::launch() forbids nested launches
+// during Stream Capture, CompiledAttention serves standalone (especially >=16K)
+// Attention; whole-layer capture continues to call flash_attention_sram() /
+// paged_attention_sram() directly.
+class CompiledAttention {
+ public:
+  CompiledAttention() = default;
+  CompiledAttention(CompiledAttention&&) noexcept = default;
+  CompiledAttention& operator=(CompiledAttention&&) noexcept = default;
+  CompiledAttention(const CompiledAttention&) = delete;
+  CompiledAttention& operator=(const CompiledAttention&) = delete;
+
+  static CompiledAttention compile_flash(Stream& stream, KernelCache& cache,
+                                         SramArena& sram, const AttentionPlan& plan);
+  static CompiledAttention compile_paged(Stream& stream, KernelCache& cache,
+                                         SramArena& sram, const AttentionPlan& plan,
+                                         uint32_t max_slots);
+
+  void launch(Stream& stream, uint64_t q, uint64_t k, uint64_t v, uint64_t out);
+  void launch_paged(Stream& stream, uint64_t q, uint64_t k_cache, uint64_t v_cache,
+                    uint64_t gather_indices, uint64_t out);
+
+  explicit operator bool() const { return !segments_.empty(); }
+  size_t num_segments() const { return segments_.size(); }
+  bool is_paged() const { return is_paged_; }
+  size_t total_mme_ops() const;
+  size_t total_tpc_ops() const;
+  size_t total_virtual_sob_waits() const;
+  size_t total_immutable_blob_bytes() const;
+  size_t total_patched_blob_bytes() const;
+
+ private:
+  struct Segment {
+    GraphExec exec;
+    PatchSlot p_q{};
+    PatchSlot p_k{};
+    PatchSlot p_v{};
+    PatchSlot p_gather{};
+    PatchSlot p_out{};
+  };
+  std::vector<Segment> segments_;
+  bool is_paged_ = false;
+};
+
 // 48 MiB On-Chip SRAM FP8 SwiGLU MLP Block (zero HBM intermediate scratch):
 //   x_fp8, x_sc     = rms_norm_fp8_quant(x, gamma, eps, weight_offset, fp8_max)
 //   gu_f32          = x_fp8 @ w_gate_up_fp8^T               (2xMME FP8_143 -> FP32)

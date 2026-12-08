@@ -120,52 +120,74 @@ std::string dtype_tag(DType dt) {
   }
 }
 
-void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
-                                         size_t& tpc_ops,
-                                         size_t& mme_acts) {
+struct AttentionUnitBudget {
+  size_t tpc_ops = 0;
+  size_t mme_acts = 0;
+};
+
+AttentionUnitBudget compute_attention_unit_budget(const AttentionPlan& plan,
+                                                  uint32_t hk_base,
+                                                  uint32_t qt) {
   const auto& cfg = plan.cfg;
   const uint32_t d = cfg.head_dim;
   const uint32_t tk = plan.tile_k;
   const uint32_t G = plan.gqa_group_size;
-  const uint32_t max_kv_g = plan.head_groups_per_pass;
+  const uint32_t cur_kv_heads = std::min(plan.head_groups_per_pass, cfg.num_kv_heads - hk_base);
+  const uint32_t cur_q = plan.q_tiles[qt].len;
+  const uint32_t folded_m = G * cur_q;
+  const auto kv_win = plan.active_kv_tile_range(qt);
+  const uint32_t n_kt = kv_win.count();
+  const bool multi_kv_tile = (n_kt > 1u);
 
-  for (uint32_t hk_base = 0u; hk_base < cfg.num_kv_heads; hk_base += max_kv_g) {
-    const uint32_t cur_kv_heads = std::min(max_kv_g, cfg.num_kv_heads - hk_base);
+  AttentionUnitBudget b{};
+  b.tpc_ops = 2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
 
-    for (uint32_t qt = 0u; qt < plan.q_tiles.size(); ++qt) {
-      const uint32_t cur_q = plan.q_tiles[qt].len;
-      const uint32_t folded_m = G * cur_q;
-      const auto kv_win = plan.active_kv_tile_range(qt);
-      const uint32_t n_kt = kv_win.count();
-      const bool multi_kv_tile = (n_kt > 1u);
+  // Use 256B-aligned dummy addresses matching SRAM tile alignment to obtain the
+  // exact hardware activation count from the MME descriptor generator.
+  GemmParams qk{};
+  qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
+  qk.M = folded_m; qk.N = tk; qk.K = d;
+  qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
+  qk.trans_b = true;
+  qk.batch = cur_kv_heads;
+  qk.stride_a = static_cast<int64_t>(folded_m) * d;
+  qk.stride_b = static_cast<int64_t>(tk) * d;
+  qk.stride_c = static_cast<int64_t>(folded_m) * tk;
 
-      tpc_ops += 2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
+  GemmParams pv{};
+  pv.addr_a = 0x100000ull; pv.addr_b = 0x200000ull; pv.addr_c = 0x300000ull;
+  pv.M = folded_m; pv.N = d; pv.K = tk;
+  pv.dtype_in = DType::BF16; pv.dtype_out = DType::FP32;
+  pv.trans_b = false;
+  pv.batch = cur_kv_heads;
+  pv.stride_a = static_cast<int64_t>(folded_m) * tk;
+  pv.stride_b = static_cast<int64_t>(tk) * d;
+  pv.stride_c = static_cast<int64_t>(folded_m) * d;
 
-      // Use 256B-aligned dummy addresses matching SRAM tile alignment to obtain the
-      // exact hardware activation count from the MME descriptor generator.
-      GemmParams qk{};
-      qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
-      qk.M = folded_m; qk.N = tk; qk.K = d;
-      qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
-      qk.trans_b = true;
-      qk.batch = cur_kv_heads;
-      qk.stride_a = static_cast<int64_t>(folded_m) * d;
-      qk.stride_b = static_cast<int64_t>(tk) * d;
-      qk.stride_c = static_cast<int64_t>(folded_m) * tk;
+  const size_t acts_per_kv = count_gemm_activations(qk) + count_gemm_activations(pv);
+  b.mme_acts = static_cast<size_t>(n_kt) * acts_per_kv;
+  return b;
+}
 
-      GemmParams pv{};
-      pv.addr_a = 0x100000ull; pv.addr_b = 0x200000ull; pv.addr_c = 0x300000ull;
-      pv.M = folded_m; pv.N = d; pv.K = tk;
-      pv.dtype_in = DType::BF16; pv.dtype_out = DType::FP32;
-      pv.trans_b = false;
-      pv.batch = cur_kv_heads;
-      pv.stride_a = static_cast<int64_t>(folded_m) * tk;
-      pv.stride_b = static_cast<int64_t>(tk) * d;
-      pv.stride_c = static_cast<int64_t>(folded_m) * d;
+uint32_t attention_total_work_units(const AttentionPlan& plan) {
+  const uint32_t head_passes = div_ceil(plan.cfg.num_kv_heads, plan.head_groups_per_pass);
+  return head_passes * static_cast<uint32_t>(plan.q_tiles.size());
+}
 
-      const size_t acts_per_kv = count_gemm_activations(qk) + count_gemm_activations(pv);
-      mme_acts += static_cast<size_t>(n_kt) * acts_per_kv;
-    }
+void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
+                                         size_t& tpc_ops,
+                                         size_t& mme_acts,
+                                         uint32_t unit_begin = 0u,
+                                         uint32_t unit_end = std::numeric_limits<uint32_t>::max()) {
+  const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
+  const uint32_t total_units = attention_total_work_units(plan);
+  const uint32_t u_end = std::min(unit_end, total_units);
+  for (uint32_t u = unit_begin; u < u_end; ++u) {
+    const uint32_t hk_base = (u / num_q) * plan.head_groups_per_pass;
+    const uint32_t qt = u % num_q;
+    const auto b = compute_attention_unit_budget(plan, hk_base, qt);
+    tpc_ops += b.tpc_ops;
+    mme_acts += b.mme_acts;
   }
 }
 
@@ -196,14 +218,21 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
                              AddrRef gather_indices,
                              uint32_t max_slots,
                              AddrRef out,
-                             bool check_capture_budget = true) {
+                             bool check_capture_budget = true,
+                             uint32_t unit_begin = 0u,
+                             uint32_t unit_end = std::numeric_limits<uint32_t>::max()) {
   const auto& cfg = plan.cfg;
   if (!has_addr(q) || !has_addr(k_or_kcache) || !has_addr(v_or_vcache) || !has_addr(out)) {
     throw std::invalid_argument("SRAM Attention: null device address");
   }
+  const uint32_t total_units = attention_total_work_units(plan);
+  const uint32_t u_end = std::min(unit_end, total_units);
+  if (unit_begin >= u_end) {
+    throw std::invalid_argument("SRAM Attention: empty work unit range");
+  }
   if (check_capture_budget && stream.is_capturing()) {
     size_t need_tpc = 0u, need_mme = 0u;
-    accumulate_sram_attention_hw_budget(plan, need_tpc, need_mme);
+    accumulate_sram_attention_hw_budget(plan, need_tpc, need_mme, unit_begin, u_end);
     check_capture_attention_budget(
         stream, need_tpc, need_mme,
         is_paged ? "paged_attention_sram" : "flash_attention_sram");
@@ -285,13 +314,16 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   }
 
   const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
+  const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
 
-  for (uint32_t hk_base = 0u; hk_base < cfg.num_kv_heads; hk_base += max_kv_g) {
+  for (uint32_t u = unit_begin; u < u_end; ++u) {
+    const uint32_t hk_base = (u / num_q) * max_kv_g;
+    const uint32_t qt = u % num_q;
     const uint32_t cur_kv_heads = std::min(max_kv_g, cfg.num_kv_heads - hk_base);
     const uint32_t cur_q_heads = cur_kv_heads * G;
     const uint32_t hq_base = hk_base * G;
 
-    for (uint32_t qt = 0u; qt < plan.q_tiles.size(); ++qt) {
+    {
       const auto& qr = plan.q_tiles[qt];
       const uint32_t cur_q = qr.len;
       const auto kv_win = plan.active_kv_tile_range(qt);
@@ -1201,6 +1233,221 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                             out_packed + q_off_bytes,
                             /*check_capture_budget=*/false);
   }
+}
+
+namespace {
+
+std::vector<std::pair<uint32_t, uint32_t>> partition_attention_work_units(
+    const AttentionPlan& plan) {
+  const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
+  const uint32_t total_units = attention_total_work_units(plan);
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  uint32_t seg_begin = 0u;
+  while (seg_begin < total_units) {
+    size_t seg_tpc = 0u;
+    size_t seg_mme = 0u;
+    uint32_t seg_end = seg_begin;
+    while (seg_end < total_units) {
+      const uint32_t hk_base = (seg_end / num_q) * plan.head_groups_per_pass;
+      const uint32_t qt = seg_end % num_q;
+      const auto ub = compute_attention_unit_budget(plan, hk_base, qt);
+      if (ub.tpc_ops > kMaxGraphTpcOps || ub.mme_acts > kMaxGraphMmeOps) {
+        std::ostringstream oss;
+        oss << "CompiledAttention: single Q-tile unit u=" << seg_end
+            << " exceeds per-GraphExec Virtual SOB limit (tpc=" << ub.tpc_ops
+            << "/" << kMaxGraphTpcOps << ", mme_acts=" << ub.mme_acts
+            << "/" << kMaxGraphMmeOps << "); increase tile_k";
+        throw std::runtime_error(oss.str());
+      }
+      if (seg_end > seg_begin &&
+          (seg_tpc + ub.tpc_ops > kMaxGraphTpcOps || seg_mme + ub.mme_acts > kMaxGraphMmeOps)) {
+        break;
+      }
+      seg_tpc += ub.tpc_ops;
+      seg_mme += ub.mme_acts;
+      ++seg_end;
+    }
+    ranges.emplace_back(seg_begin, seg_end);
+    seg_begin = seg_end;
+  }
+  return ranges;
+}
+
+}  // namespace
+
+CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& cache,
+                                                   SramArena& sram, const AttentionPlan& plan) {
+  if (stream.is_capturing()) {
+    throw std::runtime_error(
+        "CompiledAttention::compile_flash cannot be called while Stream is capturing");
+  }
+  if (sram.remaining() < plan.sram_bytes_required) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_flash: insufficient remaining SRAM for AttentionPlan");
+  }
+  const auto ranges = partition_attention_work_units(plan);
+  // Preload AOT kernels before begin_capture() so missing ELFs fail without leaving
+  // Stream in capture mode.
+  (void)cache.load_aot("attention/sram_pack_tile_bf16");
+  (void)cache.load_aot(plan.cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
+                                               : "attention/sram_online_softmax_bf16");
+  (void)cache.load_aot("attention/sram_online_merge_f32");
+  (void)cache.load_aot("attention/sram_online_finalize_bf16");
+  CompiledAttention out;
+  out.is_paged_ = false;
+  out.segments_.reserve(ranges.size());
+  for (const auto& [u_begin, u_end] : ranges) {
+    stream.begin_capture();
+    AddrRef pq = stream.param_addr(0);
+    AddrRef pk = stream.param_addr(0);
+    AddrRef pv = stream.param_addr(0);
+    AddrRef po = stream.param_addr(0);
+    run_sram_attention_core(stream, cache, sram, plan, pq,
+                            /*is_paged=*/false, pk, pv, AddrRef{}, 0u, po,
+                            /*check_capture_budget=*/true, u_begin, u_end);
+    Segment seg{};
+    seg.exec = stream.end_capture();
+    seg.p_q = pq.slot();
+    seg.p_k = pk.slot();
+    seg.p_v = pv.slot();
+    seg.p_out = po.slot();
+    out.segments_.push_back(std::move(seg));
+  }
+  return out;
+}
+
+CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& cache,
+                                                   SramArena& sram, const AttentionPlan& plan,
+                                                   uint32_t max_slots) {
+  if (stream.is_capturing()) {
+    throw std::runtime_error(
+        "CompiledAttention::compile_paged cannot be called while Stream is capturing");
+  }
+  const auto& cfg = plan.cfg;
+  if (cfg.head_dim != 64u && cfg.head_dim != 128u && cfg.head_dim != 256u) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_paged: head_dim must be in {64, 128, 256}");
+  }
+  if (max_slots == 0u) {
+    throw std::invalid_argument("CompiledAttention::compile_paged: max_slots must be > 0");
+  }
+  check_tpc_dim_i32(static_cast<uint64_t>(max_slots) * cfg.num_kv_heads,
+                    "CompiledAttention::compile_paged", "max_slots * num_kv_heads");
+  if (sram.remaining() < plan.sram_bytes_required) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_paged: insufficient remaining SRAM for AttentionPlan");
+  }
+  const auto ranges = partition_attention_work_units(plan);
+  (void)cache.load_aot("attention/sram_pack_tile_bf16");
+  (void)cache.load_aot(plan.cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
+                                               : "attention/sram_online_softmax_bf16");
+  (void)cache.load_aot("attention/sram_online_merge_f32");
+  (void)cache.load_aot("attention/sram_online_finalize_bf16");
+  (void)cache.load_aot("attention/kv_gather_3d_bf16");
+  CompiledAttention out;
+  out.is_paged_ = true;
+  out.segments_.reserve(ranges.size());
+  for (const auto& [u_begin, u_end] : ranges) {
+    stream.begin_capture();
+    AddrRef pq = stream.param_addr(0);
+    AddrRef pk = stream.param_addr(0);
+    AddrRef pv = stream.param_addr(0);
+    AddrRef pg = stream.param_addr(0);
+    AddrRef po = stream.param_addr(0);
+    run_sram_attention_core(stream, cache, sram, plan, pq,
+                            /*is_paged=*/true, pk, pv, pg, max_slots, po,
+                            /*check_capture_budget=*/true, u_begin, u_end);
+    Segment seg{};
+    seg.exec = stream.end_capture();
+    seg.p_q = pq.slot();
+    seg.p_k = pk.slot();
+    seg.p_v = pv.slot();
+    seg.p_gather = pg.slot();
+    seg.p_out = po.slot();
+    out.segments_.push_back(std::move(seg));
+  }
+  return out;
+}
+
+void CompiledAttention::launch(Stream& stream, uint64_t q, uint64_t k, uint64_t v, uint64_t out) {
+  if (segments_.empty()) {
+    throw std::logic_error("CompiledAttention::launch: empty CompiledAttention");
+  }
+  if (is_paged_) {
+    throw std::logic_error("CompiledAttention::launch: use launch_paged() for paged attention");
+  }
+  if (stream.is_capturing()) {
+    throw std::runtime_error(
+        "CompiledAttention::launch() cannot run inside Stream Capture "
+        "(use flash_attention_sram() directly for single-graph layer capture)");
+  }
+  if (q == 0ull || k == 0ull || v == 0ull || out == 0ull) {
+    throw std::invalid_argument("CompiledAttention::launch: null device address");
+  }
+  for (auto& seg : segments_) {
+    seg.exec.set_addr(seg.p_q, q);
+    seg.exec.set_addr(seg.p_k, k);
+    seg.exec.set_addr(seg.p_v, v);
+    seg.exec.set_addr(seg.p_out, out);
+    stream.launch(seg.exec);
+  }
+}
+
+void CompiledAttention::launch_paged(Stream& stream, uint64_t q,
+                                     uint64_t k_cache, uint64_t v_cache,
+                                     uint64_t gather_indices, uint64_t out) {
+  if (segments_.empty()) {
+    throw std::logic_error("CompiledAttention::launch_paged: empty CompiledAttention");
+  }
+  if (!is_paged_) {
+    throw std::logic_error("CompiledAttention::launch_paged: use launch() for dense attention");
+  }
+  if (stream.is_capturing()) {
+    throw std::runtime_error(
+        "CompiledAttention::launch_paged() cannot run inside Stream Capture "
+        "(use paged_attention_sram() directly for single-graph layer capture)");
+  }
+  if (q == 0ull || k_cache == 0ull || v_cache == 0ull || gather_indices == 0ull || out == 0ull) {
+    throw std::invalid_argument("CompiledAttention::launch_paged: null device address");
+  }
+  for (auto& seg : segments_) {
+    seg.exec.set_addr(seg.p_q, q);
+    seg.exec.set_addr(seg.p_k, k_cache);
+    seg.exec.set_addr(seg.p_v, v_cache);
+    seg.exec.set_addr(seg.p_gather, gather_indices);
+    seg.exec.set_addr(seg.p_out, out);
+    stream.launch(seg.exec);
+  }
+}
+
+size_t CompiledAttention::total_mme_ops() const {
+  size_t s = 0u;
+  for (const auto& seg : segments_) s += seg.exec.num_mme_ops();
+  return s;
+}
+
+size_t CompiledAttention::total_tpc_ops() const {
+  size_t s = 0u;
+  for (const auto& seg : segments_) s += seg.exec.num_tpc_ops();
+  return s;
+}
+
+size_t CompiledAttention::total_virtual_sob_waits() const {
+  size_t s = 0u;
+  for (const auto& seg : segments_) s += seg.exec.num_virtual_sob_waits();
+  return s;
+}
+
+size_t CompiledAttention::total_immutable_blob_bytes() const {
+  size_t s = 0u;
+  for (const auto& seg : segments_) s += seg.exec.immutable_blob_bytes();
+  return s;
+}
+
+size_t CompiledAttention::total_patched_blob_bytes() const {
+  size_t s = 0u;
+  for (const auto& seg : segments_) s += seg.exec.patched_blob_bytes();
+  return s;
 }
 
 void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,

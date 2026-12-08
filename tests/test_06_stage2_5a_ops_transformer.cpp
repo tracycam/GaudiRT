@@ -1758,6 +1758,22 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
     const auto ref = attention_ref_f64(cfg, qq, qk, qv);
     verify_vec_close("3d. FlashInfer PagedAttn (shuffled pages)", from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
+
+    // 3d-compiled: verify CompiledAttention::compile_paged + launch_paged bit-exact parity
+    {
+      auto cp = CompiledAttention::compile_paged(stream, cache, sram, plan, max_slots);
+      auto dout_cp = dev.alloc_hbm(hq.size() * 2u);
+      cp.launch_paged(stream, dq.addr(), dkc.addr(), dvc.addr(), dgidx.addr(), dout_cp.addr());
+      stream.sync();
+      std::vector<uint16_t> ho_cp(hq.size());
+      dev.copy_d2h(ho_cp.data(), dout_cp.addr(), ho_cp.size() * 2u);
+      if (cp.is_paged() && cp.num_segments() == 1u && ho_cp == ho) {
+        std::printf("  [PASS] %-44s (segs=1, bit-exact vs paged_attention_sram)\n",
+                    "3d-compiled. CompiledAttention::paged");
+      } else {
+        fail_msg("3d-compiled. CompiledAttention::paged", "mismatch vs paged_attention_sram");
+      }
+    }
   }
 
   // 3e: Split-Head SRAM Pass (force head_groups_per_pass = 2 < H_kv = 4)
@@ -2095,6 +2111,193 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
         const double flops = 2.0 * Hq * static_cast<double>(S) * S * D;  // causal 0.5 * 4 * Hq * S^2 * D
         std::printf("  [PERF] 8K Causal FlashAttn (512x512, 1 GraphExec): steady_amortized=%.2f ms (%.1f TFLOPS)\n",
+                    ms, flops / (ms * 1e9));
+
+        // 3h-compiled: verify 8K CompiledAttention produces 1 segment, bit-exact output vs direct
+        // GraphExec, preserves steady-state latency, and rejects nested launch inside capture!
+        {
+          auto c8k = CompiledAttention::compile_flash(stream, cache, sram, p512);
+          auto dout_c = dev.alloc_hbm(q_elems * 2u);
+          c8k.launch(stream, dq.addr(), dk.addr(), dv.addr(), dout_c.addr());
+          stream.sync();
+          std::vector<uint16_t> hoc(q_elems);
+          dev.copy_d2h(hoc.data(), dout_c.addr(), q_elems * 2u);
+
+          bool threw_capture = false;
+          stream.begin_capture();
+          try {
+            c8k.launch(stream, dq.addr(), dk.addr(), dv.addr(), dout_c.addr());
+          } catch (const std::runtime_error&) {
+            threw_capture = true;
+          }
+          residual_add(stream, cache, dq.addr(), dq.addr(), dout_c.addr(), 1u, 128u, DType::BF16);
+          (void)stream.end_capture();
+
+          for (int i = 0; i < 2; ++i) c8k.launch(stream, dq.addr(), dk.addr(), dv.addr(), dout_c.addr());
+          stream.sync();
+          auto ct0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < kIters; ++i) c8k.launch(stream, dq.addr(), dk.addr(), dv.addr(), dout_c.addr());
+          stream.sync();
+          auto ct1 = std::chrono::steady_clock::now();
+          const double cms = std::chrono::duration<double, std::milli>(ct1 - ct0).count() / kIters;
+
+          if (c8k.num_segments() == 1u && c8k.total_tpc_ops() == 575u &&
+              c8k.total_mme_ops() == 272u && hoc == ho && threw_capture) {
+            std::printf("  [PASS] %-44s (segs=1, bit-exact, %.2f ms, capture-guard OK)\n",
+                        "3h-compiled. 8K CompiledAttention", cms);
+          } else {
+            fail_msg("3h-compiled. 8K CompiledAttention",
+                     "segment count, bit-exactness, or capture-guard failed");
+          }
+        }
+      }
+    }
+  }
+
+  // 3i. 16K Causal Prefill (Hq=16, Hkv=4, D=128, 512x512 -> 3 GraphExec segments):
+  //     Verifies (a) 3-segment budget split (2175 TPC / 1056 MME acts),
+  //              (b) full-buffer finiteness + FP64 accuracy right across segment boundaries
+  //                  (rows 0, 10751|10752 [Seg0|Seg1], 15359|15360 [Seg1|Seg2], 16383),
+  //              (c) 2x consecutive unsynced hot-patched replays with swapped distinct buffers!
+  {
+    constexpr uint32_t S = 16384u, Hq = 16u, Hkv = 4u, D = 128u;
+    const size_t q_elems = static_cast<size_t>(S) * Hq * D;
+    const size_t kv_elems = static_cast<size_t>(S) * Hkv * D;
+
+    std::vector<uint16_t> hq_a(q_elems), hk_a(kv_elems), hv_a(kv_elems);
+    std::vector<uint16_t> hq_b(q_elems), hk_b(kv_elems), hv_b(kv_elems);
+    for (size_t i = 0; i < q_elems; ++i) {
+      hq_a[i] = f32_to_bf16(det_val(500000 + i, 0.35f));
+      hq_b[i] = f32_to_bf16(det_val(900000 + i, 0.35f));
+    }
+    for (size_t i = 0; i < kv_elems; ++i) {
+      hk_a[i] = f32_to_bf16(det_val(600000 + i, 0.35f));
+      hv_a[i] = f32_to_bf16(det_val(700000 + i, 0.35f));
+      hk_b[i] = f32_to_bf16(det_val(1000000 + i, 0.35f));
+      hv_b[i] = f32_to_bf16(det_val(1100000 + i, 0.35f));
+    }
+
+    auto dq_a = dev.alloc_hbm(q_elems * 2u);
+    auto dk_a = dev.alloc_hbm(kv_elems * 2u);
+    auto dv_a = dev.alloc_hbm(kv_elems * 2u);
+    auto do_a = dev.alloc_hbm(q_elems * 2u);
+    auto dq_b = dev.alloc_hbm(q_elems * 2u);
+    auto dk_b = dev.alloc_hbm(kv_elems * 2u);
+    auto dv_b = dev.alloc_hbm(kv_elems * 2u);
+    auto do_b = dev.alloc_hbm(q_elems * 2u);
+
+    dev.copy_h2d(dq_a.addr(), hq_a.data(), q_elems * 2u);
+    dev.copy_h2d(dk_a.addr(), hk_a.data(), kv_elems * 2u);
+    dev.copy_h2d(dv_a.addr(), hv_a.data(), kv_elems * 2u);
+    dev.copy_h2d(dq_b.addr(), hq_b.data(), q_elems * 2u);
+    dev.copy_h2d(dk_b.addr(), hk_b.data(), kv_elems * 2u);
+    dev.copy_h2d(dv_b.addr(), hv_b.data(), kv_elems * 2u);
+
+    AttentionConfig cfg16k{};
+    cfg16k.num_q_heads = Hq; cfg16k.num_kv_heads = Hkv; cfg16k.head_dim = D;
+    cfg16k.q_len = S; cfg16k.kv_len = S;
+    cfg16k.tile_q = 512; cfg16k.tile_k = 512;
+    cfg16k.causal = true;
+    cfg16k.q_layout = cfg16k.kv_layout = cfg16k.out_layout = KvLayout::NHD;
+    const auto p16k = AttentionPlan::plan(cfg16k);
+
+    auto tc0 = std::chrono::steady_clock::now();
+    auto c16k = CompiledAttention::compile_flash(stream, cache, sram, p16k);
+    auto tc1 = std::chrono::steady_clock::now();
+    const double compile_ms = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+
+    std::printf("  [INFO] 3i. 16K Causal Prefill (512x512): segs=%zu, SRAM=%.3f MiB, "
+                "MME=%zu, TPC=%zu, VSOB=%zu, imm=%.1f KiB, patched=%.1f KiB, compile=%.1f ms\n",
+                c16k.num_segments(), p16k.sram_bytes_required / (1024.0 * 1024.0),
+                c16k.total_mme_ops(), c16k.total_tpc_ops(), c16k.total_virtual_sob_waits(),
+                c16k.total_immutable_blob_bytes() / 1024.0,
+                c16k.total_patched_blob_bytes() / 1024.0, compile_ms);
+
+    if (c16k.num_segments() != 3u || c16k.total_tpc_ops() != 2175u || c16k.total_mme_ops() != 1056u) {
+      fail_msg("3i. 16K Causal Prefill segment split",
+               "expected 3 segments, 2175 TPC ops, 1056 MME acts");
+    } else {
+      // Back-to-back UNSYNCED hot-patched launches with swapped distinct buffers A then B!
+      c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
+      c16k.launch(stream, dq_b.addr(), dk_b.addr(), dv_b.addr(), do_b.addr());
+      stream.sync();
+
+      std::vector<uint16_t> ho_a(q_elems), ho_b(q_elems);
+      dev.copy_d2h(ho_a.data(), do_a.addr(), q_elems * 2u);
+      dev.copy_d2h(ho_b.data(), do_b.addr(), q_elems * 2u);
+
+      size_t bad_a = 0, bad_b = 0;
+      const bool fin_a = check_all_finite_bf16(ho_a.data(), ho_a.size(), &bad_a);
+      const bool fin_b = check_all_finite_bf16(ho_b.data(), ho_b.size(), &bad_b);
+      if (!fin_a || !fin_b || ho_a == ho_b) {
+        fail_msg("3i. 16K 2x HotPatch Replay finiteness/distinctness",
+                 "non-finite output or identical outputs across distinct inputs");
+      } else {
+        // Exact FP64 check right across segment boundaries:
+        // Seg0=[0..10751], Seg1=[10752..15359], Seg2=[15360..16383]
+        const std::vector<uint32_t> bnd_rows = {0u, 10751u, 10752u, 15359u, 15360u, 16383u};
+        const uint32_t G = Hq / Hkv;
+        const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(D));
+        auto check_16k_ref = [&](const char* label,
+                                 const std::vector<uint16_t>& hq_v,
+                                 const std::vector<uint16_t>& hk_v,
+                                 const std::vector<uint16_t>& hv_v,
+                                 const std::vector<uint16_t>& ho_v) {
+          std::vector<float> got_s;
+          std::vector<double> ref_s;
+          got_s.reserve(bnd_rows.size() * Hq * D);
+          ref_s.reserve(bnd_rows.size() * Hq * D);
+          std::vector<double> scores(S);
+          for (uint32_t qi : bnd_rows) {
+            for (uint32_t h = 0; h < Hq; ++h) {
+              const uint32_t hk_idx = h / G;
+              double mx = -std::numeric_limits<double>::infinity();
+              for (uint32_t ki = 0; ki <= qi; ++ki) {
+                double dot = 0.0;
+                const size_t qb = (static_cast<size_t>(qi) * Hq + h) * D;
+                const size_t kb = (static_cast<size_t>(ki) * Hkv + hk_idx) * D;
+                for (uint32_t d = 0; d < D; ++d) {
+                  dot += static_cast<double>(bf16_to_f32(hq_v[qb + d])) *
+                         static_cast<double>(bf16_to_f32(hk_v[kb + d]));
+                }
+                scores[ki] = dot * inv_sqrt_d;
+                if (scores[ki] > mx) mx = scores[ki];
+              }
+              double sum = 0.0;
+              for (uint32_t ki = 0; ki <= qi; ++ki) {
+                scores[ki] = std::exp(scores[ki] - mx);
+                sum += scores[ki];
+              }
+              const size_t ob = (static_cast<size_t>(qi) * Hq + h) * D;
+              for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t ki = 0; ki <= qi; ++ki) {
+                  const size_t vb = (static_cast<size_t>(ki) * Hkv + hk_idx) * D;
+                  acc += (scores[ki] / sum) * static_cast<double>(bf16_to_f32(hv_v[vb + d]));
+                }
+                got_s.push_back(bf16_to_f32(ho_v[ob + d]));
+                ref_s.push_back(acc);
+              }
+            }
+          }
+          verify_vec_close(label, got_s, ref_s, 2.5e-2, 2.5e-2);
+        };
+        check_16k_ref("3i. 16K 3-Seg Replay #A (boundaries)", hq_a, hk_a, hv_a, ho_a);
+        check_16k_ref("3i. 16K 3-Seg Replay #B (swapped)",    hq_b, hk_b, hv_b, ho_b);
+
+        // Steady-state throughput benchmark on Mod 2
+        c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
+        stream.sync();
+        constexpr int kIters16k = 3;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters16k; ++i) {
+          c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
+        }
+        stream.sync();
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters16k;
+        const double flops = 2.0 * Hq * static_cast<double>(S) * S * D;
+        std::printf("  [PERF] 16K Causal FlashAttn (512x512, 3 GraphExecs): steady_amortized=%.2f ms (%.1f TFLOPS)\n",
                     ms, flops / (ms * 1e9));
       }
     }
