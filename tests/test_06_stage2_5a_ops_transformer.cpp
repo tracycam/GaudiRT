@@ -2055,6 +2055,195 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
                     r, reqs[r].q_len, reqs[r].kv_len);
       verify_vec_close(lbl, got_slice, ref, 2.5e-2, 2.5e-2);
     }
+
+    // 3g-hnd: HND kv_store_inplace + CompiledAttention::compile_batch_paged (HND) +
+    //         2x unsynced multi-layer hot-patch replay + exact bit parity vs 3g NHD!
+    {
+      AttentionConfig shared_hnd = shared;
+      shared_hnd.kv_layout = KvLayout::HND;
+      const auto bplan_hnd = BatchAttentionPlan::plan(shared_hnd, reqs, page_size, max_slots);
+      std::vector<int32_t> h_slots_hnd;
+      h_slots_hnd.reserve(h_slots_scatter.size());
+      for (int32_t slot : h_slots_scatter) {
+        const int32_t page = slot / static_cast<int32_t>(page_size);
+        const int32_t off = slot % static_cast<int32_t>(page_size);
+        h_slots_hnd.push_back(page * static_cast<int32_t>(shared.num_kv_heads * page_size) + off);
+      }
+
+      auto dslots_hnd = dev.alloc_hbm(h_slots_hnd.size() * 4u);
+      auto dkc_hnd = dev.alloc_hbm(dkc.size);
+      auto dvc_hnd = dev.alloc_hbm(dvc.size);
+      auto dgidx_hnd = dev.alloc_hbm(bplan_hnd.flat_gather_indices.size() * 4u);
+      auto dout_a = dev.alloc_hbm(h_q_packed.size() * 2u);
+      // Distinct second layer (negated Q & V) to verify unsynced multi-layer hot-patch replay!
+      std::vector<uint16_t> h_q2(h_q_packed.size());
+      for (size_t i = 0; i < h_q_packed.size(); ++i) h_q2[i] = static_cast<uint16_t>(h_q_packed[i] ^ 0x8000u);
+      std::vector<uint16_t> h_v2(h_v_scatter.size());
+      for (size_t i = 0; i < h_v_scatter.size(); ++i) h_v2[i] = static_cast<uint16_t>(h_v_scatter[i] ^ 0x8000u);
+      auto dq2 = dev.alloc_hbm(h_q2.size() * 2u);
+      auto dv2 = dev.alloc_hbm(h_v2.size() * 2u);
+      auto dkc_hnd2 = dev.alloc_hbm(dkc.size);
+      auto dvc_hnd2 = dev.alloc_hbm(dvc.size);
+      auto dout_b = dev.alloc_hbm(h_q2.size() * 2u);
+
+      dev.memset_u32(dkc_hnd.addr(), 0, dkc_hnd.size);
+      dev.memset_u32(dvc_hnd.addr(), 0, dvc_hnd.size);
+      dev.memset_u32(dkc_hnd2.addr(), 0, dkc_hnd2.size);
+      dev.memset_u32(dvc_hnd2.addr(), 0, dvc_hnd2.size);
+      dev.memset_u32(dout_a.addr(), 0x7FC17FC1u, dout_a.size);
+      dev.memset_u32(dout_b.addr(), 0x7FC27FC2u, dout_b.size);
+      dev.copy_h2d(dslots_hnd.addr(), h_slots_hnd.data(), h_slots_hnd.size() * 4u);
+      dev.copy_h2d(dgidx_hnd.addr(), bplan_hnd.flat_gather_indices.data(),
+                   bplan_hnd.flat_gather_indices.size() * 4u);
+      dev.copy_h2d(dq2.addr(), h_q2.data(), h_q2.size() * 2u);
+      dev.copy_h2d(dv2.addr(), h_v2.data(), h_v2.size() * 2u);
+
+      kv_store_inplace(stream, cache, dk.addr(), dv.addr(), dslots_hnd.addr(),
+                       dkc_hnd.addr(), dvc_hnd.addr(), total_kv_tokens,
+                       shared.num_kv_heads, shared.head_dim, max_slots,
+                       KvLayout::HND, page_size);
+      kv_store_inplace(stream, cache, dk.addr(), dv2.addr(), dslots_hnd.addr(),
+                       dkc_hnd2.addr(), dvc_hnd2.addr(), total_kv_tokens,
+                       shared.num_kv_heads, shared.head_dim, max_slots,
+                       KvLayout::HND, page_size);
+      auto compiled = CompiledAttention::compile_batch_paged(
+          stream, cache, sram, bplan_hnd, max_slots);
+      // Launch Layer A and Layer B back-to-back WITHOUT sync between them!
+      compiled.launch_paged(stream, dq.addr(), dkc_hnd.addr(), dvc_hnd.addr(),
+                            dgidx_hnd.addr(), dout_a.addr());
+      compiled.launch_paged(stream, dq2.addr(), dkc_hnd2.addr(), dvc_hnd2.addr(),
+                            dgidx_hnd.addr(), dout_b.addr());
+      stream.sync();
+
+      std::vector<uint16_t> h_out_a(h_q_packed.size()), h_out_b(h_q2.size());
+      dev.copy_d2h(h_out_a.data(), dout_a.addr(), h_out_a.size() * 2u);
+      dev.copy_d2h(h_out_b.data(), dout_b.addr(), h_out_b.size() * 2u);
+      size_t hnd_diffs = 0u;
+      for (size_t i = 0; i < h_out_a.size(); ++i) {
+        if (h_out_a[i] != h_out_packed[i]) ++hnd_diffs;
+      }
+      if (hnd_diffs == 0u && compiled.num_segments() == 1u) {
+        std::printf("  [PASS] 3g-hnd. HND kv_store + CompiledBatchPaged parity (0/%zu diffs, segs=%zu)\n",
+                    h_out_a.size(), compiled.num_segments());
+      } else {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "diffs=%zu/%zu segs=%zu",
+                      hnd_diffs, h_out_a.size(), compiled.num_segments());
+        fail_msg("3g-hnd. HND kv_store + CompiledBatchPaged parity", buf);
+      }
+      const auto got_b = from_bf16_vec(h_out_b);
+      for (size_t r = 0; r < reqs.size(); ++r) {
+        const size_t q_stride = static_cast<size_t>(shared.num_q_heads) * shared.head_dim;
+        const size_t off = static_cast<size_t>(bplan_hnd.q_token_offsets[r]) * q_stride;
+        const size_t cnt = static_cast<size_t>(reqs[r].q_len) * q_stride;
+        std::vector<float> got_slice(got_b.begin() + off, got_b.begin() + off + cnt);
+        std::vector<float> q2_f(req_qq[r].size()), v2_f(req_qv[r].size());
+        for (size_t i = 0; i < q2_f.size(); ++i) q2_f[i] = -req_qq[r][i];
+        for (size_t i = 0; i < v2_f.size(); ++i) v2_f[i] = -req_qv[r][i];
+        const auto ref2 = attention_ref_f64(bplan.requests[r].cfg, q2_f, req_qk[r], v2_f);
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "3g-hnd-layerB. CompiledBatchPaged req#%zu", r);
+        verify_vec_close(lbl, got_slice, ref2, 2.5e-2, 2.5e-2);
+      }
+    }
+
+    // 3g-multiseg: Multi-segment CompiledAttention::compile_batch_paged (exceeding 1023 TPC ops)
+    //              using tile_k=128 over 4 ragged requests -> verifies automatic 2-segment split!
+    {
+      AttentionConfig ms_cfg{};
+      ms_cfg.num_q_heads = 16; ms_cfg.num_kv_heads = 4; ms_cfg.head_dim = 128;
+      ms_cfg.tile_q = 64; ms_cfg.tile_k = 128;
+      ms_cfg.causal = true;
+      ms_cfg.q_layout = ms_cfg.kv_layout = ms_cfg.out_layout = KvLayout::NHD;
+
+      constexpr uint32_t ms_ps = 16u, ms_pages = 512u, ms_max_slots = ms_ps * ms_pages;
+      // 4 requests each kv_len=2048 (16 KV tiles), q_len=256..320 -> 18 Q-tiles * 66 = 1,188 TPC ops > 1023 -> 2 segments!
+      std::vector<BatchAttentionRequest> ms_reqs(4);
+      uint32_t pcur = 0u;
+      const uint32_t ms_qlens[4] = {320u, 256u, 320u, 256u};
+      for (size_t r = 0; r < 4; ++r) {
+        ms_reqs[r].q_len = ms_qlens[r];
+        ms_reqs[r].kv_len = 2048u;
+        ms_reqs[r].q_start_offset = 2048u - ms_qlens[r];
+        for (uint32_t p = 0; p < 128u; ++p) {
+          ms_reqs[r].page_table.push_back(static_cast<int32_t>((pcur++ * 53u + 7u) % ms_pages));
+        }
+      }
+      const auto ms_plan = BatchAttentionPlan::plan(ms_cfg, ms_reqs, ms_ps, ms_max_slots);
+      const size_t q_elems = static_cast<size_t>(ms_plan.total_q_tokens) * ms_cfg.num_q_heads * ms_cfg.head_dim;
+      const size_t kv_elems = static_cast<size_t>(ms_max_slots) * ms_cfg.num_kv_heads * ms_cfg.head_dim;
+      // Analytic Q/K-sensitive pattern: K channel 0 alternates +1/-1, V alternates 1.0/5.0, Q channel 0 = +4.0
+      std::vector<uint16_t> hq(q_elems, 0u), hkc(kv_elems, 0u), hvc(kv_elems, 0u);
+      const uint16_t q_pos_bf = f32_to_bf16(4.0f);
+      const uint16_t k_pos_bf = f32_to_bf16(1.0f), k_neg_bf = f32_to_bf16(-1.0f);
+      const uint16_t v_lo_bf = f32_to_bf16(1.0f), v_hi_bf = f32_to_bf16(5.0f);
+      for (uint32_t t = 0; t < ms_plan.total_q_tokens; ++t) {
+        for (uint32_t h = 0; h < ms_cfg.num_q_heads; ++h) {
+          hq[(static_cast<size_t>(t) * ms_cfg.num_q_heads + h) * ms_cfg.head_dim + 0u] = q_pos_bf;
+        }
+      }
+      for (size_t r = 0; r < ms_reqs.size(); ++r) {
+        for (uint32_t k = 0; k < ms_reqs[r].kv_len; ++k) {
+          const uint32_t slot = static_cast<uint32_t>(ms_reqs[r].page_table[k / ms_ps]) * ms_ps + (k % ms_ps);
+          const bool even = ((k & 1u) == 0u);
+          for (uint32_t h = 0; h < ms_cfg.num_kv_heads; ++h) {
+            const size_t base = (static_cast<size_t>(slot) * ms_cfg.num_kv_heads + h) * ms_cfg.head_dim;
+            hkc[base + 0u] = even ? k_pos_bf : k_neg_bf;
+            for (uint32_t d = 0; d < ms_cfg.head_dim; ++d) hvc[base + d] = even ? v_lo_bf : v_hi_bf;
+          }
+        }
+      }
+      auto dq_m = dev.alloc_hbm(hq.size() * 2u);
+      auto dkc_m = dev.alloc_hbm(hkc.size() * 2u);
+      auto dvc_m = dev.alloc_hbm(hvc.size() * 2u);
+      auto dg_m = dev.alloc_hbm(ms_plan.flat_gather_indices.size() * 4u);
+      auto do_m = dev.alloc_hbm(hq.size() * 2u);
+      dev.copy_h2d(dq_m.addr(), hq.data(), hq.size() * 2u);
+      dev.copy_h2d(dkc_m.addr(), hkc.data(), hkc.size() * 2u);
+      dev.copy_h2d(dvc_m.addr(), hvc.data(), hvc.size() * 2u);
+      dev.copy_h2d(dg_m.addr(), ms_plan.flat_gather_indices.data(), ms_plan.flat_gather_indices.size() * 4u);
+      dev.memset_u32(do_m.addr(), 0x7FC07FC0u, do_m.size);
+
+      auto ms_compiled = CompiledAttention::compile_batch_paged(
+          stream, cache, sram, ms_plan, ms_max_slots);
+      ms_compiled.launch_paged(stream, dq_m.addr(), dkc_m.addr(), dvc_m.addr(), dg_m.addr(), do_m.addr());
+      stream.sync();
+
+      std::vector<uint16_t> ho_m(hq.size());
+      dev.copy_d2h(ho_m.data(), do_m.addr(), ho_m.size() * 2u);
+      const double sc = 1.0 / std::sqrt(static_cast<double>(ms_cfg.head_dim));
+      const double w_even = std::exp(4.0 * 1.0 * sc);
+      const double w_odd = std::exp(4.0 * -1.0 * sc);
+      double max_err = 0.0;
+      size_t non_fin = 0u;
+      for (size_t r = 0; r < ms_reqs.size(); ++r) {
+        for (uint32_t qi = 0; qi < ms_reqs[r].q_len; ++qi) {
+          const uint32_t L = ms_reqs[r].q_start_offset + qi + 1u;
+          const double n_even = static_cast<double>((L + 1u) / 2u);
+          const double n_odd = static_cast<double>(L / 2u);
+          const double expected = (n_even * w_even * 1.0 + n_odd * w_odd * 5.0) /
+                                  (n_even * w_even + n_odd * w_odd);
+          const uint32_t tok = ms_plan.q_token_offsets[r] + qi;
+          for (uint32_t h = 0; h < ms_cfg.num_q_heads; ++h) {
+            const size_t base = (static_cast<size_t>(tok) * ms_cfg.num_q_heads + h) * ms_cfg.head_dim;
+            for (uint32_t d = 0; d < ms_cfg.head_dim; ++d) {
+              const float v = bf16_to_f32(ho_m[base + d]);
+              if (!std::isfinite(v)) { ++non_fin; continue; }
+              max_err = std::max(max_err, std::abs(static_cast<double>(v) - expected));
+            }
+          }
+        }
+      }
+      if (ms_compiled.num_segments() >= 2u && non_fin == 0u && max_err <= 2.5e-2) {
+        std::printf("  [PASS] 3g-multiseg. CompiledBatchPaged (4 reqs, segs=%zu, tpc=%zu, max_abs=%.4g)\n",
+                    ms_compiled.num_segments(), ms_compiled.total_tpc_ops(), max_err);
+      } else {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "segs=%zu non_fin=%zu max_err=%.4g",
+                      ms_compiled.num_segments(), non_fin, max_err);
+        fail_msg("3g-multiseg. CompiledBatchPaged", buf);
+      }
+    }
   }
 
   // 3h: 8K Causal Prefill in ONE GraphExec (512x512 tiles, 35.125 MiB SRAM, 575 TPC / 272 GQA-folded MME)

@@ -100,7 +100,9 @@ struct AttentionPlan {
   //   [num_kv_tiles, num_kv_heads, tile_k]
   size_t paged_gather_index_count() const;
 
-  // Build flat paged KV gather indices for NHD paged KV cache [max_slots, num_kv_heads, head_dim].
+  // Build flat paged KV gather indices according to `cfg.kv_layout`:
+  //   NHD: [num_pages, page_size, num_kv_heads, head_dim] (equiv. [max_slots, num_kv_heads, head_dim])
+  //   HND: [num_pages, num_kv_heads, page_size, head_dim] (requires max_slots % page_size == 0)
   // `page_table` maps logical page `p` -> physical page id (slot = page * page_size + off).
   // Padding slots beyond `kv_len` safely alias logical slot 0 (masked out in softmax).
   std::vector<int32_t> build_paged_gather_indices(

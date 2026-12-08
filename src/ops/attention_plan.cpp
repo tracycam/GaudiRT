@@ -208,6 +208,11 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
   if (page_size == 0) {
     throw std::invalid_argument("build_paged_gather_indices: page_size must be > 0");
   }
+  const bool kv_is_hnd = (cfg.kv_layout == KvLayout::HND);
+  if (kv_is_hnd && (max_slots % page_size) != 0u) {
+    throw std::invalid_argument(
+        "build_paged_gather_indices: HND layout requires max_slots to be a multiple of page_size");
+  }
   const uint32_t needed_pages = div_ceil_u32(cfg.kv_len, page_size);
   if (page_table.size() < needed_pages) {
     throw std::invalid_argument("build_paged_gather_indices: page_table too short for kv_len");
@@ -216,7 +221,7 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
       static_cast<uint64_t>(page_table[0]) * page_size >= max_slots) {
     throw std::invalid_argument("build_paged_gather_indices: page_table[0] out of range");
   }
-  const uint32_t safe_slot0 = static_cast<uint32_t>(page_table[0]) * page_size;
+  const uint32_t safe_page0 = static_cast<uint32_t>(page_table[0]);
 
   std::vector<int32_t> out(paged_gather_index_count(), 0);
   const uint32_t n_kv_heads = cfg.num_kv_heads;
@@ -224,21 +229,26 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
     const auto& tr = kv_tiles[kt];
     const size_t tile_base = kt * n_kv_heads * tile_k;
     for (uint32_t j = 0; j < tile_k; ++j) {
-      uint32_t slot = safe_slot0;
+      uint32_t page = safe_page0;
+      uint32_t off = 0u;
       if (j < tr.len) {
         const uint32_t k_pos = tr.start + j;
-        const int32_t page = page_table[k_pos / page_size];
-        if (page < 0) {
+        const int32_t page_i32 = page_table[k_pos / page_size];
+        if (page_i32 < 0) {
           throw std::invalid_argument("build_paged_gather_indices: negative physical page id");
         }
-        const uint64_t s64 = static_cast<uint64_t>(page) * page_size + (k_pos % page_size);
+        page = static_cast<uint32_t>(page_i32);
+        off = k_pos % page_size;
+        const uint64_t s64 = static_cast<uint64_t>(page) * page_size + off;
         if (s64 >= max_slots) {
           throw std::invalid_argument("build_paged_gather_indices: resolved slot >= max_slots");
         }
-        slot = static_cast<uint32_t>(s64);
       }
+      const uint64_t slot = static_cast<uint64_t>(page) * page_size + off;
       for (uint32_t h = 0; h < n_kv_heads; ++h) {
-        const uint64_t flat = static_cast<uint64_t>(slot) * n_kv_heads + h;
+        const uint64_t flat = kv_is_hnd
+            ? ((static_cast<uint64_t>(page) * n_kv_heads + h) * page_size + off)
+            : (slot * n_kv_heads + h);
         if (flat > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
           throw std::invalid_argument("build_paged_gather_indices: flat index exceeds INT32_MAX");
         }
@@ -288,7 +298,7 @@ BatchAttentionPlan BatchAttentionPlan::plan(
     rcfg.kv_len = r.kv_len;
     rcfg.q_start_offset = r.q_start_offset;
     rcfg.q_layout = KvLayout::NHD;
-    rcfg.kv_layout = KvLayout::NHD;
+    rcfg.kv_layout = shared_cfg.kv_layout;
     rcfg.out_layout = KvLayout::NHD;
 
     AttentionPlan rp = AttentionPlan::plan(rcfg, sram_capacity_bytes);

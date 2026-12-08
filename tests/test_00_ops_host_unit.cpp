@@ -502,6 +502,28 @@ void test_attention_and_argmax_plan() {
     };
     CHECK(expect_throws([&] { (void)BatchAttentionPlan::plan(shared, bad_pos, 16u, 512u); }),
           "Reject q_start_offset + q_len > INT32_MAX");
+
+    // HND paged KV gather layout: [num_pages, num_kv_heads, page_size, head_dim]
+    AttentionConfig shared_hnd = shared;
+    shared_hnd.kv_layout = KvLayout::HND;
+    const auto bp_hnd = BatchAttentionPlan::plan(shared_hnd, reqs, /*page_size=*/16u, /*max_slots=*/512u);
+    CHECK(bp_hnd.requests[0].cfg.kv_layout == KvLayout::HND &&
+              bp_hnd.requests[1].cfg.kv_layout == KvLayout::HND,
+          "BatchAttentionPlan preserves HND kv_layout across all requests");
+    // Request 0 page_table = {5, 1, 9, 3}, page_size=16, num_kv_heads=4, tile_k=128:
+    // k_pos=0 -> page=5, off=0 -> HND row(h) = (5*4 + h)*16 + 0 = 320 + 16*h
+    // k_pos=17 -> page=1, off=1 -> HND row(h) = (1*4 + h)*16 + 1 = 65 + 16*h
+    // k_pos=64 (padding >= kv_len) -> aliases page_table[0]=5, off=0 -> 320 + 16*h
+    const auto& g0 = bp_hnd.flat_gather_indices;
+    bool hnd_ok = true;
+    for (uint32_t h = 0; h < 4u; ++h) {
+      if (g0[h * 128u + 0u] != static_cast<int32_t>((5u * 4u + h) * 16u + 0u)) hnd_ok = false;
+      if (g0[h * 128u + 17u] != static_cast<int32_t>((1u * 4u + h) * 16u + 1u)) hnd_ok = false;
+      if (g0[h * 128u + 64u] != static_cast<int32_t>((5u * 4u + h) * 16u + 0u)) hnd_ok = false;
+    }
+    CHECK(hnd_ok, "HND paged gather indices match (page * num_kv_heads + h) * page_size + off");
+    CHECK(expect_throws([&] { (void)BatchAttentionPlan::plan(shared_hnd, reqs, 16u, 500u); }),
+          "HND paged gather rejects max_slots not divisible by page_size");
   }
 
   // Overflow-free plan_argmax + INT32_MAX sentinel boundary tests!

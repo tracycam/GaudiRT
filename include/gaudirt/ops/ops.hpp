@@ -188,14 +188,20 @@ void rotary_pos(Stream& stream, KernelCache& cache,
                 bool is_neox = true);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
-//   key, value       : [num_tokens, num_kv_heads, head_dim] BF16
-//   slots            : [num_tokens] INT32 (negative slots skipped cleanly)
-//   k_cache, v_cache : [max_slots, num_kv_heads, head_dim] BF16 (ReadWrite)
+//   key, value : [num_tokens, num_kv_heads, head_dim] BF16
+//   slots      : [num_tokens] INT32 (negative slots skipped cleanly):
+//                  - NHD: slot = page * page_size + off (< max_slots)
+//                  - HND: row_base = page * num_kv_heads * page_size + off
+//                         (requires page_size > 0 && max_slots % page_size == 0)
+//   k_cache, v_cache : NHD [max_slots, num_kv_heads, head_dim] or
+//                      HND [num_pages, num_kv_heads, page_size, head_dim] BF16 (ReadWrite)
 void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,
                       uint32_t num_tokens, uint32_t num_kv_heads,
-                      uint32_t head_dim, uint32_t max_slots);
+                      uint32_t head_dim, uint32_t max_slots,
+                      KvLayout kv_layout = KvLayout::NHD,
+                      uint32_t page_size = 0);
 
 // 3D Head-major KV gather: pool[capacity, head_dim] + indices[batch, kv_len] -> out[batch, kv_len, head_dim].
 // `kv_len` must be a multiple of 64; `head_dim` in {64, 128, 256}.
@@ -290,6 +296,9 @@ class CompiledAttention {
   static CompiledAttention compile_paged(Stream& stream, KernelCache& cache,
                                          SramArena& sram, const AttentionPlan& plan,
                                          uint32_t max_slots);
+  static CompiledAttention compile_batch_paged(Stream& stream, KernelCache& cache,
+                                               SramArena& sram, const BatchAttentionPlan& plan,
+                                               uint32_t max_slots);
 
   void launch(Stream& stream, uint64_t q, uint64_t k, uint64_t v, uint64_t out);
   void launch_paged(Stream& stream, uint64_t q, uint64_t k_cache, uint64_t v_cache,

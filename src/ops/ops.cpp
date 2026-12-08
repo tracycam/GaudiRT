@@ -1039,19 +1039,38 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,
                       uint32_t num_tokens, uint32_t num_kv_heads,
-                      uint32_t head_dim, uint32_t max_slots) {
+                      uint32_t head_dim, uint32_t max_slots,
+                      KvLayout kv_layout, uint32_t page_size) {
   check_tpc_dim_i32(num_tokens, "kv_store_inplace", "num_tokens");
   check_tpc_dim_i32(num_kv_heads, "kv_store_inplace", "num_kv_heads");
   check_tpc_dim_i32(head_dim, "kv_store_inplace", "head_dim");
   check_tpc_dim_i32(max_slots, "kv_store_inplace", "max_slots");
+  const bool is_hnd = (kv_layout == KvLayout::HND);
+  uint32_t hnd_cap = 0u;
+  if (is_hnd) {
+    if (page_size == 0u || (max_slots % page_size) != 0u) {
+      throw std::invalid_argument(
+          "kv_store_inplace: HND layout requires page_size > 0 and max_slots % page_size == 0");
+    }
+    const uint64_t cap64 = static_cast<uint64_t>(max_slots) * num_kv_heads;
+    check_tpc_dim_i32(cap64, "kv_store_inplace", "max_slots * num_kv_heads");
+    hnd_cap = static_cast<uint32_t>(cap64);
+  }
   const TpcKernel& kern = cache.load_aot("attention/kv_store_inplace_bf16");
   TpcLaunchParams lp = make_2d_tile_launch(num_kv_heads, num_tokens);
+  lp.srfs = {SrfArg(is_hnd ? page_size : 0u)};
+  const TensorDesc k_desc = is_hnd
+      ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, hnd_cap})
+      : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots});
+  const TensorDesc v_desc = is_hnd
+      ? TensorDesc::read_write(v_cache, DType::BF16, {head_dim, hnd_cap})
+      : TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots});
   stream.tpc(kern,
              {TensorDesc::read(key, DType::BF16, {head_dim, num_kv_heads, num_tokens}),
               TensorDesc::read(value, DType::BF16, {head_dim, num_kv_heads, num_tokens}),
               TensorDesc::read(slots, DType::INT32, {num_tokens}),
-              TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}),
-              TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots})},
+              k_desc,
+              v_desc},
              lp);
 }
 
@@ -1369,6 +1388,132 @@ CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& 
     run_sram_attention_core(stream, cache, sram, plan, pq,
                             /*is_paged=*/true, pk, pv, pg, max_slots, po,
                             /*check_capture_budget=*/true, u_begin, u_end);
+    Segment seg{};
+    seg.exec = stream.end_capture();
+    guard.active = false;
+    seg.p_q = pq.slot();
+    seg.p_k = pk.slot();
+    seg.p_v = pv.slot();
+    seg.p_gather = pg.slot();
+    seg.p_out = po.slot();
+    out.segments_.push_back(std::move(seg));
+  }
+  return out;
+}
+
+CompiledAttention CompiledAttention::compile_batch_paged(Stream& stream, KernelCache& cache,
+                                                         SramArena& sram,
+                                                         const BatchAttentionPlan& plan,
+                                                         uint32_t max_slots) {
+  if (stream.is_capturing()) {
+    throw std::runtime_error(
+        "CompiledAttention::compile_batch_paged cannot be called while Stream is capturing");
+  }
+  if (plan.requests.empty()) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_batch_paged: empty BatchAttentionPlan");
+  }
+  const auto& scfg = plan.shared_cfg;
+  if (scfg.head_dim != 64u && scfg.head_dim != 128u && scfg.head_dim != 256u) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_batch_paged: head_dim must be in {64, 128, 256}");
+  }
+  if (max_slots == 0u) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_batch_paged: max_slots must be > 0");
+  }
+  check_tpc_dim_i32(static_cast<uint64_t>(max_slots) * scfg.num_kv_heads,
+                    "CompiledAttention::compile_batch_paged", "max_slots * num_kv_heads");
+  if (sram.remaining() < plan.max_sram_bytes_required) {
+    throw std::invalid_argument(
+        "CompiledAttention::compile_batch_paged: insufficient remaining SRAM for BatchAttentionPlan");
+  }
+
+  // Greedily pack (request_idx, work_unit) across all requests into 1..N GraphExec segments
+  // obeying BOTH Gaudi2 per-GraphExec Virtual SOB limits (kMaxGraphTpcOps, kMaxGraphMmeOps).
+  struct BatchUnitSpan {
+    size_t req_idx = 0;
+    uint32_t u_begin = 0;
+    uint32_t u_end = 0;
+  };
+  std::vector<std::vector<BatchUnitSpan>> seg_spans;
+  size_t seg_tpc = 0u;
+  size_t seg_mme = 0u;
+  auto push_unit = [&](size_t ri, uint32_t u, size_t u_tpc, size_t u_mme) {
+    if (u_tpc > kMaxGraphTpcOps || u_mme > kMaxGraphMmeOps) {
+      std::ostringstream oss;
+      oss << "CompiledAttention::compile_batch_paged: req=" << ri << " unit=" << u
+          << " exceeds per-GraphExec Virtual SOB limit (tpc=" << u_tpc
+          << "/" << kMaxGraphTpcOps << ", mme_acts=" << u_mme
+          << "/" << kMaxGraphMmeOps << "); increase tile_k";
+      throw std::runtime_error(oss.str());
+    }
+    if (seg_spans.empty() ||
+        seg_tpc + u_tpc > kMaxGraphTpcOps || seg_mme + u_mme > kMaxGraphMmeOps) {
+      seg_spans.emplace_back();
+      seg_tpc = 0u;
+      seg_mme = 0u;
+    }
+    auto& cur = seg_spans.back();
+    if (!cur.empty() && cur.back().req_idx == ri && cur.back().u_end == u) {
+      cur.back().u_end = u + 1u;
+    } else {
+      cur.push_back(BatchUnitSpan{ri, u, u + 1u});
+    }
+    seg_tpc += u_tpc;
+    seg_mme += u_mme;
+  };
+
+  for (size_t ri = 0; ri < plan.requests.size(); ++ri) {
+    const auto& rp = plan.requests[ri];
+    const uint32_t num_q = static_cast<uint32_t>(rp.q_tiles.size());
+    const uint32_t total_u = attention_total_work_units(rp);
+    for (uint32_t u = 0; u < total_u; ++u) {
+      const uint32_t hk_base = (u / num_q) * rp.head_groups_per_pass;
+      const uint32_t qt = u % num_q;
+      const auto ub = compute_attention_unit_budget(rp, hk_base, qt);
+      push_unit(ri, u, ub.tpc_ops, ub.mme_acts);
+    }
+  }
+
+  // Preload AOT kernels before begin_capture() so missing ELFs fail without leaving
+  // Stream in capture mode.
+  (void)cache.load_aot("attention/sram_pack_tile_bf16");
+  (void)cache.load_aot(scfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
+                                           : "attention/sram_online_softmax_bf16");
+  (void)cache.load_aot("attention/sram_online_merge_f32");
+  (void)cache.load_aot("attention/sram_online_finalize_bf16");
+  (void)cache.load_aot("attention/kv_gather_3d_bf16");
+
+  const int64_t q_tok_bytes =
+      static_cast<int64_t>(scfg.num_q_heads) * scfg.head_dim * 2ll;
+
+  CompiledAttention out;
+  out.is_paged_ = true;
+  out.segments_.reserve(seg_spans.size());
+  for (const auto& spans : seg_spans) {
+    stream.begin_capture();
+    CaptureRollbackGuard guard{stream};
+    AddrRef pq = stream.param_addr(0);
+    AddrRef pk = stream.param_addr(0);
+    AddrRef pv = stream.param_addr(0);
+    AddrRef pg = stream.param_addr(0);
+    AddrRef po = stream.param_addr(0);
+    for (const auto& sp : spans) {
+      const int64_t q_off_bytes = static_cast<int64_t>(plan.q_token_offsets[sp.req_idx]) * q_tok_bytes;
+      const int64_t g_off_bytes =
+          static_cast<int64_t>(plan.gather_index_offsets[sp.req_idx]) *
+          static_cast<int64_t>(sizeof(int32_t));
+      run_sram_attention_core(stream, cache, sram, plan.requests[sp.req_idx],
+                              pq + q_off_bytes,
+                              /*is_paged=*/true,
+                              pk, pv,
+                              pg + g_off_bytes,
+                              max_slots,
+                              po + q_off_bytes,
+                              /*check_capture_budget=*/true,
+                              sp.u_begin, sp.u_end);
+    }
     Segment seg{};
     seg.exec = stream.end_capture();
     guard.active = false;
