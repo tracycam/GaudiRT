@@ -2014,12 +2014,9 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
       }
       const size_t polluted_tpc = stream.captured_tpc_ops();
       const size_t polluted_mme = stream.captured_mme_ops();
-      // Abort empty capture cleanly by recording 1 valid op or discarding via fresh scope:
-      // Record 1 tiny residual_add so end_capture() cleanly closes capture state without error.
-      residual_add(stream, cache, dq.addr(), dq.addr(), dout.addr(), 1u, 128u, DType::BF16);
-      (void)stream.end_capture();
+      stream.abort_capture();
 
-      if (threw_budget && polluted_tpc == 0u && polluted_mme == 0u) {
+      if (threw_budget && polluted_tpc == 0u && polluted_mme == 0u && !stream.is_capturing()) {
         std::printf("  [PASS] %-44s (256x256 8K rejected pre-record, 0 polluted ops)\n",
                     "3h-budget. Capture SOB pre-flight guard");
       } else {
@@ -2130,8 +2127,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
           } catch (const std::runtime_error&) {
             threw_capture = true;
           }
-          residual_add(stream, cache, dq.addr(), dq.addr(), dout_c.addr(), 1u, 128u, DType::BF16);
-          (void)stream.end_capture();
+          stream.abort_capture();
 
           for (int i = 0; i < 2; ++i) c8k.launch(stream, dq.addr(), dk.addr(), dv.addr(), dout_c.addr());
           stream.sync();

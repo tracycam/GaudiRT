@@ -771,6 +771,12 @@ GraphExec Stream::end_capture() {
   return g->compile(s.dev);
 }
 
+void Stream::abort_capture() noexcept {
+  if (impl_) {
+    impl_->capture_graph.reset();
+  }
+}
+
 void Stream::gemm(const GemmParams& params) {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {

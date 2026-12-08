@@ -56,6 +56,9 @@ class Stream {
   SrfArg param_srf(uint32_t initial_val = 0);
   SrfArg param_srf_f32(float initial_val = 0.0f);
   GraphExec end_capture();
+  // Discard an active capture without compiling and restore Eager mode.
+  // Idempotent no-op when not capturing (noexcept, safe in RAII unwind).
+  void abort_capture() noexcept;
   bool is_capturing() const;
   // Current hardware op/activation counts already recorded in the active capture
   // (0 when not capturing). Use against kMaxGraph{Mme,Tpc,Edma}Ops for pre-flight checks.

@@ -1273,6 +1273,14 @@ std::vector<std::pair<uint32_t, uint32_t>> partition_attention_work_units(
   return ranges;
 }
 
+struct CaptureRollbackGuard {
+  Stream& stream;
+  bool active = true;
+  ~CaptureRollbackGuard() {
+    if (active) stream.abort_capture();
+  }
+};
+
 }  // namespace
 
 CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& cache,
@@ -1298,6 +1306,7 @@ CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& 
   out.segments_.reserve(ranges.size());
   for (const auto& [u_begin, u_end] : ranges) {
     stream.begin_capture();
+    CaptureRollbackGuard guard{stream};
     AddrRef pq = stream.param_addr(0);
     AddrRef pk = stream.param_addr(0);
     AddrRef pv = stream.param_addr(0);
@@ -1307,6 +1316,7 @@ CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& 
                             /*check_capture_budget=*/true, u_begin, u_end);
     Segment seg{};
     seg.exec = stream.end_capture();
+    guard.active = false;
     seg.p_q = pq.slot();
     seg.p_k = pk.slot();
     seg.p_v = pv.slot();
@@ -1349,6 +1359,7 @@ CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& 
   out.segments_.reserve(ranges.size());
   for (const auto& [u_begin, u_end] : ranges) {
     stream.begin_capture();
+    CaptureRollbackGuard guard{stream};
     AddrRef pq = stream.param_addr(0);
     AddrRef pk = stream.param_addr(0);
     AddrRef pv = stream.param_addr(0);
@@ -1359,6 +1370,7 @@ CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& 
                             /*check_capture_budget=*/true, u_begin, u_end);
     Segment seg{};
     seg.exec = stream.end_capture();
+    guard.active = false;
     seg.p_q = pq.slot();
     seg.p_k = pk.slot();
     seg.p_v = pv.slot();
