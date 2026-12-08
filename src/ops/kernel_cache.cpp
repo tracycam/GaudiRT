@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -94,8 +95,41 @@ void set_nonblocking(int fd) {
   if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-// Deadlock-free fork/exec with simultaneous non-blocking stdin feed and separated
-// stdout / stderr capture (essential when feeding >64 KiB preprocessed C streams).
+// Library-safe pipe write: blocks SIGPIPE on the calling thread only (never mutates
+// process-wide signal handlers) and consumes any synchronous SIGPIPE queued by EPIPE.
+ssize_t write_nosigpipe(int fd, const void* data, size_t len) {
+  sigset_t pipe_mask{};
+  sigemptyset(&pipe_mask);
+  sigaddset(&pipe_mask, SIGPIPE);
+
+  sigset_t old_mask{};
+  const bool masked = (pthread_sigmask(SIG_BLOCK, &pipe_mask, &old_mask) == 0);
+
+  bool had_pending = false;
+  if (masked) {
+    sigset_t pending_before{};
+    if (sigpending(&pending_before) == 0 && sigismember(&pending_before, SIGPIPE) > 0) {
+      had_pending = true;
+    }
+  }
+
+  const ssize_t n = write(fd, data, len);
+  const int saved_errno = errno;
+
+  if (masked) {
+    if (n < 0 && saved_errno == EPIPE && !had_pending) {
+      struct timespec zero_ts{0, 0};
+      while (sigtimedwait(&pipe_mask, nullptr, &zero_ts) < 0 && errno == EINTR) {}
+    }
+    pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+  }
+
+  errno = saved_errno;
+  return n;
+}
+
+// Deadlock-free fork/exec with atomic O_CLOEXEC pipes, thread-local SIGPIPE/EPIPE
+// protection, simultaneous non-blocking stdin feed, and separated stdout/stderr capture.
 ProcIoResult run_process_io(const std::string& bin,
                             const std::vector<std::string>& args,
                             std::string_view stdin_bytes = {}) {
@@ -107,9 +141,13 @@ ProcIoResult run_process_io(const std::string& bin,
       if (fd >= 0) close(fd);
     }
   };
-  if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+  // Atomic O_CLOEXEC prevents concurrent threads from inheriting each other's pipe
+  // write ends across fork/exec (which would otherwise cause circular EOF deadlocks).
+  if (pipe2(in_pipe, O_CLOEXEC) != 0 ||
+      pipe2(out_pipe, O_CLOEXEC) != 0 ||
+      pipe2(err_pipe, O_CLOEXEC) != 0) {
     close_all();
-    throw std::runtime_error("KernelCache: pipe() failed before spawning " + bin);
+    throw std::runtime_error("KernelCache: pipe2(O_CLOEXEC) failed before spawning " + bin);
   }
 
   std::vector<char*> argv;
@@ -124,16 +162,31 @@ ProcIoResult run_process_io(const std::string& bin,
     throw std::runtime_error("KernelCache: fork() failed before spawning " + bin);
   }
   if (pid == 0) {
-    close(in_pipe[1]);
-    close(out_pipe[0]);
-    close(err_pipe[0]);
-    dup2(in_pipe[0], STDIN_FILENO);
-    dup2(out_pipe[1], STDOUT_FILENO);
-    dup2(err_pipe[1], STDERR_FILENO);
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
+    // Relocate target child ends strictly above STDERR_FILENO so dup2(old, target)
+    // never collides with 0/1/2 and always clears FD_CLOEXEC on 0/1/2. All other pipe
+    // descriptors (including from concurrent threads) carry O_CLOEXEC and close on exec.
+    auto move_above_stdio = [](int& fd) {
+      while (fd >= 0 && fd <= STDERR_FILENO) {
+        const int duped = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (duped < 0) _exit(126);
+        fd = duped;
+      }
+    };
+    int child_in = in_pipe[0];
+    int child_out = out_pipe[1];
+    int child_err = err_pipe[1];
+    move_above_stdio(child_in);
+    move_above_stdio(child_out);
+    move_above_stdio(child_err);
+    if (dup2(child_in, STDIN_FILENO) < 0 ||
+        dup2(child_out, STDOUT_FILENO) < 0 ||
+        dup2(child_err, STDERR_FILENO) < 0) {
+      _exit(126);
+    }
     execvp(bin.c_str(), argv.data());
+    static constexpr char kExecErr[] = "KernelCache: execvp failed to launch compiler\n";
+    const ssize_t ignored = write(STDERR_FILENO, kExecErr, sizeof(kExecErr) - 1);
+    (void)ignored;
     _exit(127);
   }
 
@@ -179,24 +232,33 @@ ProcIoResult run_process_io(const std::string& bin,
       break;
     }
 
-    if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP))) {
-      const ssize_t n = write(in_fd, stdin_bytes.data() + in_off, stdin_bytes.size() - in_off);
-      if (n > 0) {
-        in_off += static_cast<size_t>(n);
-        if (in_off >= stdin_bytes.size()) {
+    if (idx_in >= 0) {
+      const short rev = pfds[idx_in].revents;
+      if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+        // Child closed stdin / exited early: close write end without triggering SIGPIPE.
+        close(in_fd);
+        in_fd = -1;
+      } else if (rev & POLLOUT) {
+        const ssize_t n = write_nosigpipe(
+            in_fd, stdin_bytes.data() + in_off, stdin_bytes.size() - in_off);
+        if (n > 0) {
+          in_off += static_cast<size_t>(n);
+          if (in_off >= stdin_bytes.size()) {
+            close(in_fd);
+            in_fd = -1;
+          }
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+          // retry on next poll
+        } else {
+          // EPIPE or fatal write error: stop feeding stdin, continue draining stdout/stderr.
           close(in_fd);
           in_fd = -1;
         }
-      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        // retry on next poll
-      } else {
-        close(in_fd);
-        in_fd = -1;
       }
     }
 
     auto drain_read = [&](int& fd, std::string& dst, int idx) {
-      if (idx < 0 || !(pfds[idx].revents & (POLLIN | POLLHUP | POLLERR))) return;
+      if (idx < 0 || !(pfds[idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
       while (true) {
         const ssize_t n = read(fd, buf, sizeof(buf));
         if (n > 0) {
@@ -230,6 +292,8 @@ ProcIoResult run_process_io(const std::string& bin,
   }
   if (WIFEXITED(status)) {
     res.exit_code = WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
+    res.exit_code = 128 + WTERMSIG(status);
   }
   return res;
 }

@@ -5,13 +5,21 @@
 //   3. FlashInfer-aligned AttentionPlan (single-source SRAM layout, sliding window, BatchAttentionPlan)
 //   4. Overflow-free ArgmaxPlan boundary & sentinel guards
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <signal.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -19,6 +27,38 @@
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+
+// Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
+// the real KernelCache::compile_or_get() & run_process_io() without hl-thunk/SCAL.
+namespace gaudirt {
+
+struct Device::Impl {};
+Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Device::~Device() = default;
+std::unique_ptr<Device> Device::open(uint32_t) {
+  return std::unique_ptr<Device>(new Device(std::make_unique<Impl>()));
+}
+
+Buffer::~Buffer() = default;
+
+TpcKernel TpcKernel::load(const Device&, const std::string& elf_path) {
+  std::ifstream ifs(elf_path, std::ios::binary | std::ios::ate);
+  if (!ifs) throw std::runtime_error("stub TpcKernel::load: open failed");
+  TpcKernel k;
+  k.code_size_ = static_cast<size_t>(ifs.tellg());
+  return k;
+}
+
+TpcKernel TpcKernel::load_bytes(const Device&, const uint8_t* elf_bytes, size_t elf_size) {
+  if (!elf_bytes || elf_size == 0) {
+    throw std::runtime_error("stub TpcKernel::load_bytes: empty ELF");
+  }
+  TpcKernel k;
+  k.code_size_ = elf_size;
+  return k;
+}
+
+}  // namespace gaudirt
 
 using namespace gaudirt;
 using namespace gaudirt::ops;
@@ -361,6 +401,232 @@ void test_attention_and_argmax_plan() {
   }
 }
 
+std::string find_real_tpc_clang() {
+  if (const char* env = std::getenv("GAUDIRT_TPC_CLANG"); env && env[0] != '\0') {
+    if (access(env, X_OK) == 0) return std::string(env);
+  }
+  for (const char* cand : {"/opt/habanalabs/bin/tpc-clang", "/usr/bin/tpc-clang"}) {
+    if (access(cand, X_OK) == 0) return std::string(cand);
+  }
+  return {};
+}
+
+void test_kernel_cache_pipe_safety() {
+  std::printf("[5] KernelCache pipe2(O_CLOEXEC) concurrent cold JIT & SIGPIPE/EPIPE safety...\n");
+  namespace fs = std::filesystem;
+  struct TempDirGuard {
+    fs::path dir;
+    explicit TempDirGuard(const char* tag) {
+      dir = fs::temp_directory_path() /
+            (std::string("gaudirt_pipe_test_") + tag + "_" + std::to_string(getpid()));
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+      fs::create_directories(dir);
+    }
+    ~TempDirGuard() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  };
+
+  auto dev = Device::open(0);
+
+  // Record caller's SIGPIPE disposition before calling into KernelCache; library must
+  // handle SIGPIPE locally per-thread and never mutate process-wide signal handlers.
+  struct sigaction sa_before{};
+  CHECK(sigaction(SIGPIPE, nullptr, &sa_before) == 0, "Read initial SIGPIPE disposition");
+
+  // 1. Portable fake-compiler pipe stress (always runs even if tpc-clang is absent):
+  //    - 8 threads x 4 rounds compiling distinct keys concurrently (O_CLOEXEC deadlock test)
+  //    - >80 KiB stdin fed to a child that exits immediately without reading stdin (SIGPIPE test)
+  {
+    TempDirGuard root("portable");
+    const fs::path ok_compiler = root.dir / "fake_cc.sh";
+    const fs::path fail_compiler = root.dir / "early_exit_cc.sh";
+    {
+      std::ofstream ofs(ok_compiler);
+      ofs << "#!/bin/sh\n"
+             "out=\"\"\n"
+             "is_pp=0\n"
+             "while [ $# -gt 0 ]; do\n"
+             "  case \"$1\" in\n"
+             "    --version) echo 'fake-tpc-clang 1.0'; exit 0 ;;\n"
+             "    -E) is_pp=1 ;;\n"
+             "    -o) shift; out=\"$1\" ;;\n"
+             "  esac\n"
+             "  shift\n"
+             "done\n"
+             "if [ \"$is_pp\" = \"1\" ]; then\n"
+             "  cat\n"
+             "  exit 0\n"
+             "fi\n"
+             "cat > /dev/null\n"
+             "printf '\\177ELFfake_obj' > \"$out\"\n"
+             "exit 0\n";
+    }
+    chmod(ok_compiler.c_str(), 0755);
+
+    {
+      std::ofstream ofs(fail_compiler);
+      ofs << "#!/bin/sh\n"
+             "if [ \"$1\" = \"--version\" ]; then echo 'fake-fail 1.0'; exit 0; fi\n"
+             "echo 'DIAG_EARLY_EXIT_NO_STDIN_READ' >&2\n"
+             "exit 2\n";
+    }
+    chmod(fail_compiler.c_str(), 0755);
+
+    for (int round = 0; round < 4; ++round) {
+      KernelCacheOptions opts{};
+      opts.jit_cache_dir = (root.dir / ("cache_r" + std::to_string(round))).string();
+      opts.include_dir = root.dir.string();
+      opts.tpc_clang_bin = ok_compiler.string();
+      KernelCache cache(*dev, opts);
+
+      constexpr int kThreads = 8;
+      std::atomic<int> ok_count{0};
+      std::vector<std::thread> threads;
+      threads.reserve(kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t, round]() {
+          const std::string key = "portable_r" + std::to_string(round) + "_t" + std::to_string(t);
+          // >72 KiB source exceeds 64 KiB Linux pipe capacity to maximize fork/pipe overlap.
+          std::string src(75000, 'a');
+          src += "// key=" + key + "\n";
+          const TpcKernel& k = cache.compile_or_get(key, src);
+          if (k.code_size() > 0) ok_count.fetch_add(1, std::memory_order_relaxed);
+        });
+      }
+      for (auto& th : threads) th.join();
+      CHECK(ok_count.load() == kThreads,
+            "Portable 8-thread concurrent cold compile completed without O_CLOEXEC deadlock");
+    }
+
+    // Early-exit child with >80 KiB stdin must NOT kill host with SIGPIPE and must surface stderr.
+    KernelCacheOptions fopts{};
+    fopts.jit_cache_dir = (root.dir / "cache_fail").string();
+    fopts.include_dir = root.dir.string();
+    fopts.tpc_clang_bin = fail_compiler.string();
+    KernelCache fcache(*dev, fopts);
+    const std::string big_src(85000, 'x');
+    bool caught_early = false;
+    try {
+      (void)fcache.compile_or_get("early_exit_probe", big_src);
+    } catch (const std::runtime_error& e) {
+      const std::string msg = e.what();
+      caught_early = (msg.find("DIAG_EARLY_EXIT_NO_STDIN_READ") != std::string::npos);
+    }
+    CHECK(caught_early, "Early-exit child with >80 KiB stdin survives SIGPIPE & preserves stderr");
+  }
+
+  // 2. Nonexistent compiler path with >73 KiB stdin must survive SIGPIPE and report exit=127.
+  {
+    TempDirGuard root("missing_bin");
+    KernelCacheOptions opts{};
+    opts.jit_cache_dir = (root.dir / "cache").string();
+    opts.include_dir = root.dir.string();
+    opts.tpc_clang_bin = "/nonexistent/gaudirt_missing_tpc_clang_binary";
+    KernelCache cache(*dev, opts);
+
+    std::string big_src = "/* ";
+    big_src.append(75000, 'p');
+    big_src += " */\nvoid main(tensor a, tensor b) {}\n";
+
+    bool caught_missing = false;
+    try {
+      (void)cache.compile_or_get("missing_bin_probe", big_src);
+    } catch (const std::runtime_error& e) {
+      const std::string msg = e.what();
+      caught_missing = (msg.find("exit=127") != std::string::npos);
+    }
+    CHECK(caught_missing, "Missing compiler path with >73 KiB source survives SIGPIPE (exit=127)");
+  }
+
+  // 3. Real tpc-clang verification (when installed):
+  //    - 3 rounds x 8 concurrent threads compiling distinct valid kernels via KernelCache::compile_or_get
+  //    - >73 KiB valid TPC-C kernel compiles cleanly, then fails gracefully (no SIGPIPE) on invalid flag
+  const std::string real_cc = find_real_tpc_clang();
+  if (!real_cc.empty()) {
+    TempDirGuard root("real_tpc_clang");
+
+    for (int round = 0; round < 3; ++round) {
+      KernelCacheOptions opts{};
+      opts.jit_cache_dir = (root.dir / ("real_cache_r" + std::to_string(round))).string();
+      opts.tpc_clang_bin = real_cc;
+      KernelCache cache(*dev, opts);
+
+      constexpr int kThreads = 8;
+      std::atomic<int> ok_count{0};
+      std::mutex err_mu;
+      std::string first_err;
+      std::vector<std::thread> threads;
+      threads.reserve(kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t, round]() {
+          try {
+            const int c_val = round * 16 + t + 1;
+            const std::string src =
+                "void main(tensor x, tensor y) {\n"
+                "  int5 p = {0, 0, 0, 0, 0};\n"
+                "  float64 v = v_f32_ld_tnsr_b(p, x) + (float64)(" +
+                std::to_string(c_val) + ".0f);\n"
+                "  v_f32_st_tnsr(p, y, v);\n"
+                "}\n";
+            const TpcKernel& k = cache.compile_or_get(
+                "real_conc_r" + std::to_string(round) + "_t" + std::to_string(t), src);
+            if (k.code_size() > 0) ok_count.fetch_add(1, std::memory_order_relaxed);
+          } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (first_err.empty()) first_err = e.what();
+          }
+        });
+      }
+      for (auto& th : threads) th.join();
+      if (!first_err.empty()) {
+        std::printf("  Real tpc-clang concurrent error: %s\n", first_err.c_str());
+      }
+      CHECK(ok_count.load() == kThreads,
+            "Real tpc-clang 8-thread concurrent cold compile completed without deadlock");
+    }
+
+    // >73 KiB valid TPC-C source: succeeds with valid flags, survives SIGPIPE with invalid flag.
+    KernelCacheOptions opts{};
+    opts.jit_cache_dir = (root.dir / "real_big_src").string();
+    opts.tpc_clang_bin = real_cc;
+    KernelCache cache(*dev, opts);
+
+    std::string big_valid = "/* ";
+    big_valid.append(74000, 'z');
+    big_valid += " */\n"
+                 "void main(tensor x, tensor y) {\n"
+                 "  int5 p = {0, 0, 0, 0, 0};\n"
+                 "  v_f32_st_tnsr(p, y, v_f32_ld_tnsr_b(p, x));\n"
+                 "}\n";
+    CHECK(big_valid.size() > 73317u, "Big valid TPC-C source exceeds 73,317 bytes");
+
+    const TpcKernel& ok_k = cache.compile_or_get("big_valid_ok", big_valid);
+    CHECK(ok_k.code_size() > 0, "Real tpc-clang compiles >73 KiB valid TPC-C source");
+
+    bool caught_bad_flag = false;
+    try {
+      (void)cache.compile_or_get("big_valid_bad_flag", big_valid, {"--gaudirt-invalid-flag-xyz"});
+    } catch (const std::runtime_error& e) {
+      const std::string msg = e.what();
+      caught_bad_flag = (msg.find("gaudirt-invalid-flag-xyz") != std::string::npos ||
+                         msg.find("unknown") != std::string::npos ||
+                         msg.find("unsupported") != std::string::npos ||
+                         msg.find("error:") != std::string::npos);
+    }
+    CHECK(caught_bad_flag,
+          "Real tpc-clang invalid flag on >73 KiB source survives SIGPIPE & surfaces diagnostic");
+  }
+
+  struct sigaction sa_after{};
+  CHECK(sigaction(SIGPIPE, nullptr, &sa_after) == 0 &&
+            sa_after.sa_handler == sa_before.sa_handler &&
+            sa_after.sa_flags == sa_before.sa_flags,
+        "KernelCache never mutates process-wide SIGPIPE signal disposition");
+}
+
 }  // namespace
 
 int main() {
@@ -369,6 +635,7 @@ int main() {
   test_pointwise_codegen();
   test_row_reduce_codegen();
   test_attention_and_argmax_plan();
+  test_kernel_cache_pipe_safety();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

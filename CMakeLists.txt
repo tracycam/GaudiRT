@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(GAUDIRT_BUILD_DEVICE "Build Gaudi2 device runtime and silicon tests (requires hl-thunk/scal)" ON)
 
 enable_testing()
+find_package(Threads REQUIRED)
 
 # Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops) must NEVER leak vendor/HW/Synapse headers.
 add_test(
@@ -33,22 +34,27 @@ target_include_directories(test_00_host_unit PRIVATE
 target_compile_options(test_00_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
 
-# Guard 2b (host-only): L2 pure-host SHA-256 + TPC-C Codegen IR/emitter + FlashInfer AttentionPlan unit tests.
+# Guard 2b (host-only): L2 pure-host SHA-256 + TPC-C Codegen IR/emitter + FlashInfer AttentionPlan + KernelCache pipe tests.
 add_executable(test_00_ops_host_unit
   tests/test_00_ops_host_unit.cpp
   src/ops/sha256.cpp
   src/ops/codegen.cpp
   src/ops/attention_plan.cpp
+  src/ops/kernel_cache.cpp
 )
 target_include_directories(test_00_ops_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
+target_link_libraries(test_00_ops_host_unit PRIVATE Threads::Threads)
+target_compile_definitions(test_00_ops_host_unit PRIVATE
+  GAUDIRT_DEFAULT_AOT_KERNEL_DIR="${CMAKE_CURRENT_BINARY_DIR}/aot_kernels"
+  GAUDIRT_DEFAULT_KERNEL_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/kernels/common"
+)
 target_compile_options(test_00_ops_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_ops_host_unit COMMAND test_00_ops_host_unit)
 
 if(GAUDIRT_BUILD_DEVICE)
-  find_package(Threads REQUIRED)
 
   find_path(HLTHUNK_INCLUDE_DIR
     NAMES hlthunk.h
