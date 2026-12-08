@@ -11,7 +11,7 @@ option(GAUDIRT_BUILD_DEVICE "Build Gaudi2 device runtime and silicon tests (requ
 
 enable_testing()
 
-# Guard 1 (host-only): Public include/gaudirt/ headers must NEVER leak vendor/HW/Synapse headers.
+# Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops) must NEVER leak vendor/HW/Synapse headers.
 add_test(
   NAME test_00_clean_public_headers
   COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
@@ -26,6 +26,20 @@ target_include_directories(test_00_host_unit PRIVATE
 )
 target_compile_options(test_00_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
+
+# Guard 2b (host-only): L2 pure-host SHA-256 + TPC-C Codegen IR/emitter + FlashInfer AttentionPlan unit tests.
+add_executable(test_00_ops_host_unit
+  tests/test_00_ops_host_unit.cpp
+  src/ops/sha256.cpp
+  src/ops/codegen.cpp
+  src/ops/attention_plan.cpp
+)
+target_include_directories(test_00_ops_host_unit PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+target_compile_options(test_00_ops_host_unit PRIVATE -Wall -Wextra)
+add_test(NAME test_00_ops_host_unit COMMAND test_00_ops_host_unit)
 
 if(GAUDIRT_BUILD_DEVICE)
   find_package(Threads REQUIRED)
@@ -77,10 +91,30 @@ if(GAUDIRT_BUILD_DEVICE)
 
   target_compile_options(gaudirt PRIVATE -Wall -Wextra)
 
-  # Guard 3: libgaudirt.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
+  # L2 Operator Library + TPC-C Fusion Codegen + KernelCache.
+  # Strict architectural boundary: links ONLY public `gaudirt` (zero src/ internals, zero scal/hlthunk).
+  add_library(gaudirt_ops SHARED
+    src/ops/sha256.cpp
+    src/ops/codegen.cpp
+    src/ops/attention_plan.cpp
+    src/ops/kernel_cache.cpp
+    src/ops/ops.cpp
+  )
+  target_link_libraries(gaudirt_ops PUBLIC gaudirt)
+  target_compile_definitions(gaudirt_ops PRIVATE
+    GAUDIRT_DEFAULT_AOT_KERNEL_DIR="${CMAKE_CURRENT_BINARY_DIR}/aot_kernels"
+    GAUDIRT_DEFAULT_KERNEL_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/kernels/common"
+  )
+  target_compile_options(gaudirt_ops PRIVATE -Wall -Wextra)
+
+  # Guard 3: libgaudirt.so and libgaudirt_ops.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
   add_test(
     NAME test_00_ldd_zero_synapse
     COMMAND sh -c "out=\$(ldd $<TARGET_FILE:gaudirt>); echo \"\$out\"; ! echo \"\$out\" | grep -iE 'libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch'"
+  )
+  add_test(
+    NAME test_00_ldd_ops_zero_synapse
+    COMMAND sh -c "out=\$(ldd $<TARGET_FILE:gaudirt_ops>); echo \"\$out\"; ! echo \"\$out\" | grep -iE 'libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch' && dir=\$(readelf -d $<TARGET_FILE:gaudirt_ops> | grep NEEDED); echo \"Direct NEEDED:\n\$dir\"; ! echo \"\$dir\" | grep -iE 'libscal|libhl-thunk'"
   )
 
   set(GAUDIRT_TEST_MODULE_ID "2" CACHE STRING "Gaudi2 module_id used by CTest hardware tests")
@@ -90,17 +124,29 @@ if(GAUDIRT_BUILD_DEVICE)
   target_compile_options(test_01_device_pdma PRIVATE -Wall -Wextra)
   add_test(NAME test_01_device_pdma COMMAND test_01_device_pdma ${GAUDIRT_TEST_MODULE_ID})
 
-  # Compile bare-metal TPC-C test kernels with tpc-clang when available
+  # Compile bare-metal TPC-C kernels with tpc-clang when available
   find_program(TPC_CLANG_BIN NAMES tpc-clang PATHS /opt/habanalabs/bin)
 
-  function(gaudirt_add_tpc_kernel target_var src_rel out_name)
+  set(GAUDIRT_TPC_COMMON_HEADERS
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_math_safe.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
+  )
+
+  function(gaudirt_add_tpc_kernel target_var src_rel out_rel)
     set(src_abs "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
-    set(obj_abs "${CMAKE_CURRENT_BINARY_DIR}/${out_name}")
+    set(obj_abs "${CMAKE_CURRENT_BINARY_DIR}/${out_rel}")
+    get_filename_component(obj_dir "${obj_abs}" DIRECTORY)
+    set(extra_flags ${ARGN})
     add_custom_command(
       OUTPUT "${obj_abs}"
-      COMMAND ${TPC_CLANG_BIN} -O2 -ffp-contract=off -mcpu=gaudi2 -c "${src_abs}" -o "${obj_abs}"
-      DEPENDS "${src_abs}"
-      COMMENT "Compiling Gaudi2 TPC-C kernel ${src_rel}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${obj_dir}"
+      COMMAND ${TPC_CLANG_BIN} -O2 -ffp-contract=off -mcpu=gaudi2
+              -I"${CMAKE_CURRENT_SOURCE_DIR}/kernels/common"
+              ${extra_flags}
+              -c "${src_abs}" -o "${obj_abs}"
+      DEPENDS "${src_abs}" ${GAUDIRT_TPC_COMMON_HEADERS}
+      COMMENT "Compiling Gaudi2 TPC-C kernel ${src_rel} -> ${out_rel}"
     )
     set(${target_var} "${obj_abs}" PARENT_SCOPE)
   endfunction()
@@ -125,13 +171,51 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_05_stage2_mme_edma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_05_stage2_mme_edma PRIVATE -Wall -Wextra)
 
+  add_executable(test_06_stage2_5a_ops_transformer tests/test_06_stage2_5a_ops_transformer.cpp)
+  target_link_libraries(test_06_stage2_5a_ops_transformer PRIVATE gaudirt_ops)
+  target_include_directories(test_06_stage2_5a_ops_transformer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_06_stage2_5a_ops_transformer PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
+    # L0/L1 test kernels
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
     gaudirt_add_tpc_kernel(VEC_SCALE_OBJ tests/kernels/vec_scale_f32.c vec_scale_f32.o)
     gaudirt_add_tpc_kernel(BF16_EPILOGUE_OBJ tests/kernels/bf16_scale_bias.c bf16_scale_bias.o)
     add_custom_target(gaudirt_test_kernels ALL
       DEPENDS "${VEC_ADD_OBJ}" "${VEC_SCALE_OBJ}" "${BF16_EPILOGUE_OBJ}"
     )
+
+    # L2 Curated Tier-1 AOT Gaudi2 Kernels
+    set(AOT_OBJS "")
+    macro(gaudirt_aot_kernel src_rel out_sub)
+      set(_obj "")
+      gaudirt_add_tpc_kernel(_obj "${src_rel}" "aot_kernels/${out_sub}" ${ARGN})
+      list(APPEND AOT_OBJS "${_obj}")
+    endmacro()
+
+    gaudirt_aot_kernel(kernels/norm/rms_norm_bf16.c                 norm/rms_norm_bf16.o)
+    gaudirt_aot_kernel(kernels/norm/fused_add_rms_norm_bf16.c       norm/fused_add_rms_norm_bf16.o)
+    gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16.o)
+    gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16_wf32.o -DRMS_NORM_W_F32)
+    gaudirt_aot_kernel(kernels/quant/fp8_row_quant_bf16.c           quant/fp8_row_quant_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/rotary_pos_bf16.c          attention/rotary_pos_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/kv_store_inplace_bf16.c    attention/kv_store_inplace_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/kv_gather_3d_bf16.c        attention/kv_gather_3d_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/sram_pack_tile_bf16.c      attention/sram_pack_tile_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/sram_online_softmax_bf16.c attention/sram_online_softmax_bf16.o)
+    gaudirt_aot_kernel(kernels/attention/sram_online_merge_f32.c    attention/sram_online_merge_f32.o)
+    gaudirt_aot_kernel(kernels/attention/sram_online_finalize_bf16.c attention/sram_online_finalize_bf16.o)
+    gaudirt_aot_kernel(kernels/sampling/argmax_parts_bf16.c         sampling/argmax_parts_bf16.o)
+    gaudirt_aot_kernel(kernels/sampling/argmax_parts_f32.c          sampling/argmax_parts_f32.o)
+    gaudirt_aot_kernel(kernels/sampling/argmax_finish_i32.c         sampling/argmax_finish_i32.o)
+    gaudirt_aot_kernel(kernels/sampling/apply_vocab_bitmask.c       sampling/apply_vocab_bitmask_f32.o)
+    gaudirt_aot_kernel(kernels/sampling/apply_vocab_bitmask.c       sampling/apply_vocab_bitmask_bf16.o -DBITMASK_BF16)
+    gaudirt_aot_kernel(kernels/sampling/sample_vocab.c              sampling/sample_vocab_bf16.o -DSAMPLE_BF16)
+    gaudirt_aot_kernel(kernels/sampling/sample_vocab.c              sampling/sample_vocab_f32.o)
+
+    add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
+    add_dependencies(gaudirt_ops gaudirt_aot_kernels)
+
     add_test(NAME test_02_tpc_kernel
       COMMAND test_02_tpc_kernel "${VEC_ADD_OBJ}" "${VEC_SCALE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
     )
@@ -143,6 +227,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_05_stage2_mme_edma
       COMMAND test_05_stage2_mme_edma "${BF16_EPILOGUE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_06_stage2_5a_ops_transformer
+      COMMAND test_06_stage2_5a_ops_transformer ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()

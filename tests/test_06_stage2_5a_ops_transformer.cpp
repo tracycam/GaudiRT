@@ -1,0 +1,1473 @@
+// SPDX-License-Identifier: Apache-2.0
+// Stage 2.5a Silicon Gate on Gaudi2:
+//   Section 1: L2 TPC-C Fusion Codegen (Pointwise + 1/2-stage RowReduce) + KernelCache
+//   Section 2: Curated Tier-1 AOT Kernels (Norm, FP8 Quant, RoPE, KV-Store, Sampling)
+//   Section 3: 48 MiB SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+//   Section 4: Full Single-Card Transformer Layer (BF16 + FP8 MLP) in ONE GraphExec
+//              with 3x unsynced PatchSlot hot-patched launches & latency benchmark.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "gaudirt/gaudirt.hpp"
+#include "gaudirt/ops.hpp"
+#include "numeric_check.hpp"
+
+using namespace gaudirt;
+using namespace gaudirt::ops;
+using namespace gaudirt::test;
+
+namespace {
+
+int g_failures = 0;
+
+void fail_msg(const char* name, const std::string& detail) {
+  std::printf("  [FAIL] %s: %s\n", name, detail.c_str());
+  std::fflush(stdout);
+  ++g_failures;
+}
+
+float det_val(uint64_t seed, float scale = 1.0f) {
+  uint64_t x = seed * 6364136223846793005ull + 1442695040888963407ull;
+  x ^= (x >> 33);
+  x *= 0xff51afd7ed558ccdull;
+  x ^= (x >> 33);
+  const double u = static_cast<double>(x & 0xFFFFFFull) / static_cast<double>(0x1000000ull);
+  return static_cast<float>((u * 2.0 - 1.0) * scale);
+}
+
+std::vector<uint16_t> to_bf16_vec(const std::vector<float>& src, std::vector<float>* q_f32 = nullptr) {
+  std::vector<uint16_t> out(src.size());
+  if (q_f32) q_f32->resize(src.size());
+  for (size_t i = 0; i < src.size(); ++i) {
+    out[i] = f32_to_bf16(src[i]);
+    if (q_f32) (*q_f32)[i] = bf16_to_f32(out[i]);
+  }
+  return out;
+}
+
+std::vector<float> from_bf16_vec(const std::vector<uint16_t>& src) {
+  std::vector<float> out(src.size());
+  for (size_t i = 0; i < src.size(); ++i) out[i] = bf16_to_f32(src[i]);
+  return out;
+}
+
+bool verify_vec_close(const char* name, const std::vector<float>& got,
+                      const std::vector<double>& ref, double atol, double rtol) {
+  if (got.size() != ref.size()) {
+    fail_msg(name, "size mismatch");
+    return false;
+  }
+  NumericCheckResult res{};
+  for (size_t i = 0; i < got.size(); ++i) {
+    check_point_close(static_cast<double>(got[i]), ref[i], atol, rtol, res, i);
+  }
+  if (!res.ok) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "idx=%zu got=%.6g ref=%.6g max_abs=%.3g max_rel=%.3g non_finite=%zu",
+                  res.first_bad_idx, res.first_bad_got, res.first_bad_ref,
+                  res.max_abs, res.max_rel, res.non_finite_count);
+    fail_msg(name, buf);
+    return false;
+  }
+  std::printf("  [PASS] %-44s (n=%zu, max_abs=%.3e, max_rel=%.3e)\n",
+              name, got.size(), res.max_abs, res.max_rel);
+  std::fflush(stdout);
+  return true;
+}
+
+double silu_f64(double x) { return x / (1.0 + std::exp(-x)); }
+double gelu_tanh_f64(double x) {
+  const double c = std::sqrt(2.0 / 3.14159265358979323846);
+  return 0.5 * x * (1.0 + std::tanh(c * (x + 0.044715 * x * x * x)));
+}
+double gelu_erf_f64(double x) {
+  return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
+}
+
+// Quantize BF16 weight matrix [N, K] per-row to Gaudi2 FP8_143 (bias 7, max 240).
+void quantize_fp8_rows_host(const std::vector<float>& src, uint32_t rows, uint32_t cols,
+                            std::vector<uint8_t>& out_fp8, std::vector<float>& out_scale,
+                            std::vector<float>& out_dequant) {
+  out_fp8.resize(static_cast<size_t>(rows) * cols);
+  out_scale.resize(rows);
+  out_dequant.resize(static_cast<size_t>(rows) * cols);
+  for (uint32_t r = 0; r < rows; ++r) {
+    float amax = 0.0f;
+    for (uint32_t c = 0; c < cols; ++c) {
+      amax = std::max(amax, std::fabs(src[static_cast<size_t>(r) * cols + c]));
+    }
+    const float sc = std::max(amax / 240.0f, 1.0e-30f);
+    out_scale[r] = sc;
+    for (uint32_t c = 0; c < cols; ++c) {
+      const float z = std::clamp(src[static_cast<size_t>(r) * cols + c] / sc, -240.0f, 240.0f);
+      // Nearest FP8_143 encoding via exhaustive search over finite positive codes [0x00..0x77].
+      const bool neg = std::signbit(z);
+      const float az = std::fabs(z);
+      uint8_t best_code = 0;
+      float best_err = std::numeric_limits<float>::infinity();
+      for (uint32_t code = 0; code <= 0x77u; ++code) {
+        const float v = fp8_143_to_f32(static_cast<uint8_t>(code), 7);
+        const float e = std::fabs(v - az);
+        if (e < best_err) {
+          best_err = e;
+          best_code = static_cast<uint8_t>(code);
+        }
+      }
+      const uint8_t enc = (best_code == 0u) ? 0u : static_cast<uint8_t>(best_code | (neg ? 0x80u : 0u));
+      out_fp8[static_cast<size_t>(r) * cols + c] = enc;
+      out_dequant[static_cast<size_t>(r) * cols + c] = fp8_143_to_f32(enc, 7) * sc;
+    }
+  }
+}
+
+// Exact FP64 Attention reference supporting HND/NHD, GQA, causal mask, q_start_offset, softcap.
+std::vector<double> attention_ref_f64(
+    const AttentionConfig& cfg,
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v) {
+  const uint32_t Hq = cfg.num_q_heads;
+  const uint32_t Hkv = cfg.num_kv_heads;
+  const uint32_t G = Hq / Hkv;
+  const uint32_t D = cfg.head_dim;
+  const double scale = (cfg.scale > 0.0f)
+                           ? static_cast<double>(cfg.scale)
+                           : (1.0 / std::sqrt(static_cast<double>(D)));
+  const double cap = static_cast<double>(cfg.softcap);
+
+  auto q_at = [&](uint32_t h, uint32_t s, uint32_t d) -> double {
+    const size_t idx = (cfg.q_layout == KvLayout::NHD)
+                           ? ((static_cast<size_t>(s) * Hq + h) * D + d)
+                           : ((static_cast<size_t>(h) * cfg.q_len + s) * D + d);
+    return static_cast<double>(q[idx]);
+  };
+  auto kv_at = [&](const std::vector<float>& buf, uint32_t hk, uint32_t s, uint32_t d) -> double {
+    const size_t idx = (cfg.kv_layout == KvLayout::NHD)
+                           ? ((static_cast<size_t>(s) * Hkv + hk) * D + d)
+                           : ((static_cast<size_t>(hk) * cfg.kv_len + s) * D + d);
+    return static_cast<double>(buf[idx]);
+  };
+
+  std::vector<double> out(static_cast<size_t>(Hq) * cfg.q_len * D, 0.0);
+  std::vector<double> scores(cfg.kv_len);
+  for (uint32_t h = 0; h < Hq; ++h) {
+    const uint32_t hk = h / G;
+    for (uint32_t qi = 0; qi < cfg.q_len; ++qi) {
+      const uint32_t limit = cfg.causal
+                                 ? std::min(cfg.kv_len, cfg.q_start_offset + qi + 1u)
+                                 : cfg.kv_len;
+      double mx = -std::numeric_limits<double>::infinity();
+      for (uint32_t ki = 0; ki < limit; ++ki) {
+        double dot = 0.0;
+        for (uint32_t d = 0; d < D; ++d) dot += q_at(h, qi, d) * kv_at(k, hk, ki, d);
+        double s = dot * scale;
+        if (cap > 0.0) s = cap * std::tanh(s / cap);
+        scores[ki] = s;
+        if (s > mx) mx = s;
+      }
+      double sum = 0.0;
+      for (uint32_t ki = 0; ki < limit; ++ki) {
+        scores[ki] = std::exp(scores[ki] - mx);
+        sum += scores[ki];
+      }
+      for (uint32_t d = 0; d < D; ++d) {
+        double acc = 0.0;
+        if (limit > 0 && sum > 0.0) {
+          for (uint32_t ki = 0; ki < limit; ++ki) {
+            acc += (scores[ki] / sum) * kv_at(v, hk, ki, d);
+          }
+        }
+        const size_t oidx = (cfg.out_layout == KvLayout::NHD)
+                                ? ((static_cast<size_t>(qi) * Hq + h) * D + d)
+                                : ((static_cast<size_t>(h) * cfg.q_len + qi) * D + d);
+        out[oidx] = acc;
+      }
+    }
+  }
+  return out;
+}
+
+// =============================================================================
+// Section 1: Codegen JIT Ops + Cache Hit Check
+// =============================================================================
+void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 1: L2 TPC-C Fusion Codegen + KernelCache ---\n");
+
+  // 1a. SwiGLU on non-128-multiple width (inter=300) + warm cache hit check
+  {
+    const uint32_t rows = 128, inter = 300;
+    std::vector<float> raw(static_cast<size_t>(rows) * inter * 2u), q_in;
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = det_val(100 + i, 2.0f);
+    auto h_in = to_bf16_vec(raw, &q_in);
+    auto d_in = dev.alloc_hbm(h_in.size() * 2u);
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(rows) * inter * 2u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), h_in.size() * 2u);
+
+    swiglu(stream, cache, d_in.addr(), d_out.addr(), rows, inter, DType::BF16);
+    const size_t cached_after_first = cache.memory_cache_size();
+    swiglu(stream, cache, d_in.addr(), d_out.addr(), rows, inter, DType::BF16);
+    stream.sync();
+    if (cache.memory_cache_size() != cached_after_first) {
+      fail_msg("swiglu cache hit", "memory_cache_size grew on repeat launch");
+    }
+
+    std::vector<uint16_t> h_out(static_cast<size_t>(rows) * inter);
+    dev.copy_d2h(h_out.data(), d_out.addr(), h_out.size() * 2u);
+    std::vector<double> ref(h_out.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < inter; ++c) {
+        const double g = q_in[static_cast<size_t>(r) * (2u * inter) + c];
+        const double u = q_in[static_cast<size_t>(r) * (2u * inter) + inter + c];
+        ref[static_cast<size_t>(r) * inter + c] = silu_f64(g) * u;
+      }
+    }
+    verify_vec_close("Codegen SwiGLU BF16 (inter=300 tail)", from_bf16_vec(h_out), ref, 2e-2, 2e-2);
+  }
+
+  // 1b. GeGLU (tanh & erf) + SwiGLU-OAI
+  {
+    const uint32_t rows = 64, inter = 512;
+    std::vector<float> raw(static_cast<size_t>(rows) * inter * 2u), q_in;
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = det_val(2000 + i, 3.0f);
+    auto h_in = to_bf16_vec(raw, &q_in);
+    auto d_in = dev.alloc_hbm(h_in.size() * 2u);
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(rows) * inter * 2u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), h_in.size() * 2u);
+
+    for (bool approx : {true, false}) {
+      geglu(stream, cache, d_in.addr(), d_out.addr(), rows, inter, DType::BF16, approx);
+      stream.sync();
+      std::vector<uint16_t> h_out(static_cast<size_t>(rows) * inter);
+      dev.copy_d2h(h_out.data(), d_out.addr(), h_out.size() * 2u);
+      std::vector<double> ref(h_out.size());
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < inter; ++c) {
+          const double g = q_in[static_cast<size_t>(r) * (2u * inter) + c];
+          const double u = q_in[static_cast<size_t>(r) * (2u * inter) + inter + c];
+          ref[static_cast<size_t>(r) * inter + c] =
+              (approx ? gelu_tanh_f64(g) : gelu_erf_f64(g)) * u;
+        }
+      }
+      verify_vec_close(approx ? "Codegen GeGLU tanh BF16" : "Codegen GeGLU erf BF16",
+                       from_bf16_vec(h_out), ref, 3e-2, 2e-2);
+    }
+
+    const float alpha = 1.702f, limit = 7.0f;
+    swiglu_oai(stream, cache, d_in.addr(), d_out.addr(), rows, inter, alpha, limit, DType::BF16);
+    stream.sync();
+    std::vector<uint16_t> h_out(static_cast<size_t>(rows) * inter);
+    dev.copy_d2h(h_out.data(), d_out.addr(), h_out.size() * 2u);
+    std::vector<double> ref(h_out.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < inter; ++c) {
+        const double g = std::min(static_cast<double>(q_in[static_cast<size_t>(r) * (2u * inter) + c]),
+                                  static_cast<double>(limit));
+        const double u = std::clamp(static_cast<double>(q_in[static_cast<size_t>(r) * (2u * inter) + inter + c]),
+                                    -static_cast<double>(limit), static_cast<double>(limit));
+        ref[static_cast<size_t>(r) * inter + c] = (g / (1.0 + std::exp(-alpha * g))) * (u + 1.0);
+      }
+    }
+    verify_vec_close("Codegen SwiGLU-OAI BF16", from_bf16_vec(h_out), ref, 3e-2, 2e-2);
+  }
+
+  // 1c. Bias + RowScale + ColScale + Residual Epilogue (FP32 -> BF16)
+  {
+    const uint32_t rows = 64, cols = 384;
+    std::vector<float> x(rows * cols), rs(rows), cs(cols), bias_raw(cols), res_raw(rows * cols);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = det_val(5000 + i, 10.0f);
+    for (size_t i = 0; i < rs.size(); ++i) rs[i] = 0.05f + std::fabs(det_val(6000 + i, 0.2f));
+    for (size_t i = 0; i < cs.size(); ++i) cs[i] = 0.05f + std::fabs(det_val(7000 + i, 0.2f));
+    for (size_t i = 0; i < bias_raw.size(); ++i) bias_raw[i] = det_val(8000 + i, 0.5f);
+    for (size_t i = 0; i < res_raw.size(); ++i) res_raw[i] = det_val(9000 + i, 1.0f);
+
+    std::vector<float> bias_q, res_q;
+    auto h_bias = to_bf16_vec(bias_raw, &bias_q);
+    auto h_res = to_bf16_vec(res_raw, &res_q);
+
+    auto d_x = dev.alloc_hbm(x.size() * 4u);
+    auto d_rs = dev.alloc_hbm(rs.size() * 4u);
+    auto d_cs = dev.alloc_hbm(cs.size() * 4u);
+    auto d_bias = dev.alloc_hbm(h_bias.size() * 2u);
+    auto d_res = dev.alloc_hbm(h_res.size() * 2u);
+    auto d_out = dev.alloc_hbm(rows * cols * 2u);
+
+    dev.copy_h2d(d_x.addr(), x.data(), x.size() * 4u);
+    dev.copy_h2d(d_rs.addr(), rs.data(), rs.size() * 4u);
+    dev.copy_h2d(d_cs.addr(), cs.data(), cs.size() * 4u);
+    dev.copy_h2d(d_bias.addr(), h_bias.data(), h_bias.size() * 2u);
+    dev.copy_h2d(d_res.addr(), h_res.data(), h_res.size() * 2u);
+
+    bias_scale_residual_epilogue(stream, cache, d_x.addr(), d_rs.addr(), d_cs.addr(),
+                                 d_bias.addr(), d_res.addr(), d_out.addr(),
+                                 rows, cols, DType::FP32, DType::BF16, DType::BF16);
+    stream.sync();
+
+    std::vector<uint16_t> h_out(rows * cols);
+    dev.copy_d2h(h_out.data(), d_out.addr(), h_out.size() * 2u);
+    std::vector<double> ref(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = static_cast<size_t>(r) * cols + c;
+        ref[i] = static_cast<double>(x[i]) * rs[r] * cs[c] + bias_q[c] + res_q[i];
+      }
+    }
+    verify_vec_close("Codegen Epilogue (RS+CS+Bias+Res)", from_bf16_vec(h_out), ref, 2e-2, 2e-2);
+  }
+
+  // 1d. 2-stage RowReduce: RowSoftmax (non-128-multiple cols=300)
+  {
+    const uint32_t rows = 64, cols = 300;
+    std::vector<float> raw(rows * cols), q_in;
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = det_val(11000 + i, 4.0f);
+    auto h_in = to_bf16_vec(raw, &q_in);
+    auto d_in = dev.alloc_hbm(h_in.size() * 2u);
+    auto d_out = dev.alloc_hbm(rows * cols * 4u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), h_in.size() * 2u);
+
+    row_softmax(stream, cache, d_in.addr(), d_out.addr(), rows, cols, DType::BF16, DType::FP32);
+    stream.sync();
+
+    std::vector<float> h_out(rows * cols);
+    dev.copy_d2h(h_out.data(), d_out.addr(), h_out.size() * 4u);
+    std::vector<double> ref(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      double mx = -1e30;
+      for (uint32_t c = 0; c < cols; ++c) mx = std::max(mx, static_cast<double>(q_in[r * cols + c]));
+      double sum = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        ref[r * cols + c] = std::exp(static_cast<double>(q_in[r * cols + c]) - mx);
+        sum += ref[r * cols + c];
+      }
+      for (uint32_t c = 0; c < cols; ++c) ref[r * cols + c] /= sum;
+    }
+    verify_vec_close("Codegen RowSoftmax (cols=300 tail)", h_out, ref, 1e-5, 1e-4);
+  }
+
+  // 1e. Single-kernel 2-stage RowReduce: Fused RMSNorm + Dynamic FP8 Row Quantize
+  {
+    const uint32_t rows = 64, cols = 512;
+    const float eps = 1e-6f, fp8_max = 240.0f;
+    std::vector<float> raw(rows * cols), g_raw(cols), q_x, q_g;
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = det_val(12000 + i, 2.5f);
+    for (uint32_t c = 0; c < cols; ++c) raw[c] = 0.0f;  // Row 0 all zeros -> 0-NaN guard!
+    for (size_t i = 0; i < g_raw.size(); ++i) g_raw[i] = 1.0f + det_val(13000 + i, 0.3f);
+
+    auto h_x = to_bf16_vec(raw, &q_x);
+    auto h_g = to_bf16_vec(g_raw, &q_g);
+    auto d_x = dev.alloc_hbm(h_x.size() * 2u);
+    auto d_g = dev.alloc_hbm(h_g.size() * 2u);
+    auto d_q = dev.alloc_hbm(rows * cols);
+    auto d_sc = dev.alloc_hbm(rows * 4u);
+    dev.copy_h2d(d_x.addr(), h_x.data(), h_x.size() * 2u);
+    dev.copy_h2d(d_g.addr(), h_g.data(), h_g.size() * 2u);
+
+    rms_norm_fp8_quant(stream, cache, d_x.addr(), d_g.addr(), d_q.addr(), d_sc.addr(),
+                       rows, cols, eps, 0.0f, fp8_max);
+    stream.sync();
+
+    std::vector<uint8_t> h_q(rows * cols);
+    std::vector<float> h_sc(rows);
+    dev.copy_d2h(h_q.data(), d_q.addr(), h_q.size());
+    dev.copy_d2h(h_sc.data(), d_sc.addr(), h_sc.size() * 4u);
+
+    std::vector<float> got_dequant(rows * cols);
+    std::vector<double> ref_norm(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      double ss = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const double xv = q_x[r * cols + c];
+        ss += xv * xv;
+      }
+      const double inv = 1.0 / std::sqrt(ss / cols + eps);
+      for (uint32_t c = 0; c < cols; ++c) {
+        ref_norm[r * cols + c] = q_x[r * cols + c] * inv * q_g[c];
+        got_dequant[r * cols + c] = fp8_143_to_f32(h_q[r * cols + c], 7) * h_sc[r];
+      }
+    }
+    verify_vec_close("Codegen Fused RMSNorm+FP8RowQuant", got_dequant, ref_norm, 0.12, 0.10);
+  }
+}
+
+// =============================================================================
+// Section 2: Curated Gaudi2 AOT Operators
+// =============================================================================
+void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 2: Curated Tier-1 Gaudi2 AOT Operators ---\n");
+
+  // 2a. RMSNorm: cols=128 (8-row fast path), cols=4096 (VLM), cols=10240 (Codegen fallback > 8192)
+  for (auto [rows, cols, label] : std::vector<std::tuple<uint32_t, uint32_t, const char*>>{
+           {256u, 128u, "AOT RMSNorm cols=128 (8-row fast path)"},
+           {32u, 4096u, "AOT RMSNorm cols=4096 (VLM single-pass)"},
+           {16u, 10240u, "RMSNorm cols=10240 (Codegen fallback)"}}) {
+    const float eps = 1e-6f, woff = 0.125f;
+    std::vector<float> raw(static_cast<size_t>(rows) * cols), g_raw(cols), q_x, q_g;
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = det_val(20000 + i, 2.0f);
+    for (size_t i = 0; i < g_raw.size(); ++i) g_raw[i] = 1.0f + det_val(21000 + i, 0.25f);
+    auto h_x = to_bf16_vec(raw, &q_x);
+    auto h_g = to_bf16_vec(g_raw, &q_g);
+    auto d_x = dev.alloc_hbm(h_x.size() * 2u);
+    auto d_g = dev.alloc_hbm(h_g.size() * 2u);
+    auto d_o = dev.alloc_hbm(h_x.size() * 2u);
+    dev.copy_h2d(d_x.addr(), h_x.data(), h_x.size() * 2u);
+    dev.copy_h2d(d_g.addr(), h_g.data(), h_g.size() * 2u);
+
+    rms_norm(stream, cache, d_x.addr(), d_g.addr(), d_o.addr(), rows, cols, eps, woff);
+    stream.sync();
+
+    std::vector<uint16_t> h_o(h_x.size());
+    dev.copy_d2h(h_o.data(), d_o.addr(), h_o.size() * 2u);
+    std::vector<double> ref(h_x.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+      double ss = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const double v = q_x[static_cast<size_t>(r) * cols + c];
+        ss += v * v;
+      }
+      const double inv = 1.0 / std::sqrt(ss / cols + eps);
+      for (uint32_t c = 0; c < cols; ++c) {
+        ref[static_cast<size_t>(r) * cols + c] =
+            q_x[static_cast<size_t>(r) * cols + c] * inv * (q_g[c] + woff);
+      }
+    }
+    verify_vec_close(label, from_bf16_vec(h_o), ref, 2e-2, 2e-2);
+  }
+
+  // 2b. FusedAdd + RMSNorm (in-place residual_out == residual)
+  {
+    const uint32_t rows = 64, cols = 2048;
+    const float eps = 1e-5f;
+    std::vector<float> rx(rows * cols), rr(rows * cols), rg(cols), qx, qr, qg;
+    for (size_t i = 0; i < rx.size(); ++i) {
+      rx[i] = det_val(22000 + i, 1.5f);
+      rr[i] = det_val(23000 + i, 1.5f);
+    }
+    for (size_t i = 0; i < rg.size(); ++i) rg[i] = 1.0f + det_val(24000 + i, 0.2f);
+    auto hx = to_bf16_vec(rx, &qx);
+    auto hr = to_bf16_vec(rr, &qr);
+    auto hg = to_bf16_vec(rg, &qg);
+
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dr = dev.alloc_hbm(hr.size() * 2u);
+    auto dg = dev.alloc_hbm(hg.size() * 2u);
+    auto dn = dev.alloc_hbm(hx.size() * 2u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(dr.addr(), hr.data(), hr.size() * 2u);
+    dev.copy_h2d(dg.addr(), hg.data(), hg.size() * 2u);
+
+    fused_add_rms_norm(stream, cache, dx.addr(), dr.addr(), dg.addr(),
+                       dr.addr(), dn.addr(), rows, cols, eps, 0.0f);
+    stream.sync();
+
+    std::vector<uint16_t> h_res(hx.size()), h_norm(hx.size());
+    dev.copy_d2h(h_res.data(), dr.addr(), h_res.size() * 2u);
+    dev.copy_d2h(h_norm.data(), dn.addr(), h_norm.size() * 2u);
+
+    std::vector<double> ref_res(hx.size()), ref_norm(hx.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+      double ss = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = static_cast<size_t>(r) * cols + c;
+        const float s = bf16_to_f32(f32_to_bf16(qx[i] + qr[i]));
+        ref_res[i] = s;
+        ss += static_cast<double>(s) * s;
+      }
+      const double inv = 1.0 / std::sqrt(ss / cols + eps);
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = static_cast<size_t>(r) * cols + c;
+        ref_norm[i] = ref_res[i] * inv * qg[c];
+      }
+    }
+    verify_vec_close("AOT FusedAddRMSNorm residual (in-place)", from_bf16_vec(h_res), ref_res, 2e-2, 2e-2);
+    verify_vec_close("AOT FusedAddRMSNorm norm_out", from_bf16_vec(h_norm), ref_norm, 2e-2, 2e-2);
+  }
+
+  // 2c. Gated RMSNorm (SiLU + BF16 gamma, and Sigmoid + FP32 gamma + norm_after_gate)
+  {
+    const uint32_t rows = 32, cols = 512;
+    const float eps = 1e-6f;
+    std::vector<float> rx(rows * cols), rgt(rows * cols), rg(cols), qx, qgt, qg_bf;
+    for (size_t i = 0; i < rx.size(); ++i) {
+      rx[i] = det_val(25000 + i, 1.5f);
+      rgt[i] = det_val(26000 + i, 2.0f);
+    }
+    for (size_t i = 0; i < rg.size(); ++i) rg[i] = 1.0f + det_val(27000 + i, 0.2f);
+    auto hx = to_bf16_vec(rx, &qx);
+    auto hgt = to_bf16_vec(rgt, &qgt);
+    auto hg_bf = to_bf16_vec(rg, &qg_bf);
+
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dgt = dev.alloc_hbm(hgt.size() * 2u);
+    auto dg_bf = dev.alloc_hbm(hg_bf.size() * 2u);
+    auto dg_f32 = dev.alloc_hbm(rg.size() * 4u);
+    auto dout = dev.alloc_hbm(hx.size() * 2u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(dgt.addr(), hgt.data(), hgt.size() * 2u);
+    dev.copy_h2d(dg_bf.addr(), hg_bf.data(), hg_bf.size() * 2u);
+    dev.copy_h2d(dg_f32.addr(), rg.data(), rg.size() * 4u);
+
+    for (int mode = 0; mode < 2; ++mode) {
+      const bool sig = (mode == 1);
+      const bool before = (mode == 0);
+      const bool wf32 = (mode == 1);
+      rms_norm_gated(stream, cache, dx.addr(), dgt.addr(),
+                     wf32 ? dg_f32.addr() : dg_bf.addr(), dout.addr(),
+                     rows, cols, eps, sig, before, wf32);
+      stream.sync();
+      std::vector<uint16_t> ho(hx.size());
+      dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+      std::vector<double> ref(hx.size());
+      for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = r * cols + c;
+          const double g = sig ? (1.0 / (1.0 + std::exp(-qgt[i]))) : silu_f64(qgt[i]);
+          const double v = before ? static_cast<double>(qx[i]) : (qx[i] * g);
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / cols + eps);
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = r * cols + c;
+          const double g = sig ? (1.0 / (1.0 + std::exp(-qgt[i]))) : silu_f64(qgt[i]);
+          const double w = wf32 ? rg[c] : qg_bf[c];
+          ref[i] = (qx[i] * inv) * w * g;
+        }
+      }
+      verify_vec_close(mode == 0 ? "AOT RMSNormGated (SiLU, before, BF16w)"
+                                 : "AOT RMSNormGated (Sigmoid, after, FP32w)",
+                       from_bf16_vec(ho), ref, 2e-2, 2e-2);
+    }
+  }
+
+  // 2d. AOT FP8 Row Quantize (including all-zero row)
+  {
+    const uint32_t rows = 64, cols = 1024;
+    std::vector<float> rx(rows * cols), qx;
+    for (size_t i = 0; i < rx.size(); ++i) rx[i] = det_val(28000 + i, 5.0f);
+    for (uint32_t c = 0; c < cols; ++c) rx[c] = 0.0f;  // row 0 = zeros
+    auto hx = to_bf16_vec(rx, &qx);
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dq = dev.alloc_hbm(rows * cols);
+    auto dsc = dev.alloc_hbm(rows * 4u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+
+    fp8_row_quant(stream, cache, dx.addr(), dq.addr(), dsc.addr(), rows, cols, 240.0f);
+    stream.sync();
+
+    std::vector<uint8_t> hq(rows * cols);
+    std::vector<float> hsc(rows);
+    dev.copy_d2h(hq.data(), dq.addr(), hq.size());
+    dev.copy_d2h(hsc.data(), dsc.addr(), hsc.size() * 4u);
+
+    std::vector<float> got(rows * cols);
+    std::vector<double> ref(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = r * cols + c;
+        got[i] = fp8_143_to_f32(hq[i], 7) * hsc[r];
+        ref[i] = qx[i];
+      }
+    }
+    verify_vec_close("AOT FP8RowQuant BF16->FP8_143", got, ref, 0.25, 0.10);
+  }
+
+  // 2e. RoPE (in-place NeoX rd=128, partial rd=64, Interleaved rd=128)
+  for (auto [rd, neox, label] : std::vector<std::tuple<uint32_t, bool, const char*>>{
+           {128u, true, "AOT RoPE in-place NeoX (hd=128, rd=128)"},
+           {64u, true, "AOT RoPE in-place NeoX (hd=128, rd=64)"},
+           {128u, false, "AOT RoPE in-place Interleaved (hd=128)"}}) {
+    const uint32_t S = 64, Hq = 8, Hkv = 2, D = 128, max_pos = 512;
+    std::vector<float> rq(S * Hq * D), rk(S * Hkv * D), rcs(max_pos * rd), qq, qk, qcs;
+    for (size_t i = 0; i < rq.size(); ++i) rq[i] = det_val(30000 + i, 2.0f);
+    for (size_t i = 0; i < rk.size(); ++i) rk[i] = det_val(31000 + i, 2.0f);
+    for (uint32_t p = 0; p < max_pos; ++p) {
+      for (uint32_t d = 0; d < rd / 2u; ++d) {
+        const double inv_freq = std::pow(10000.0, -2.0 * d / rd);
+        const double ang = p * inv_freq;
+        rcs[p * rd + d] = static_cast<float>(std::cos(ang));
+        rcs[p * rd + rd / 2u + d] = static_cast<float>(std::sin(ang));
+      }
+    }
+    std::vector<int32_t> pos(S);
+    for (uint32_t i = 0; i < S; ++i) pos[i] = static_cast<int32_t>((i * 7u + 3u) % max_pos);
+
+    auto hq = to_bf16_vec(rq, &qq);
+    auto hk = to_bf16_vec(rk, &qk);
+    auto hcs = to_bf16_vec(rcs, &qcs);
+    auto dq = dev.alloc_hbm(hq.size() * 2u);
+    auto dk = dev.alloc_hbm(hk.size() * 2u);
+    auto dp = dev.alloc_hbm(pos.size() * 4u);
+    auto dcs = dev.alloc_hbm(hcs.size() * 2u);
+    dev.copy_h2d(dq.addr(), hq.data(), hq.size() * 2u);
+    dev.copy_h2d(dk.addr(), hk.data(), hk.size() * 2u);
+    dev.copy_h2d(dp.addr(), pos.data(), pos.size() * 4u);
+    dev.copy_h2d(dcs.addr(), hcs.data(), hcs.size() * 2u);
+
+    rotary_pos(stream, cache, dq.addr(), dk.addr(), dp.addr(), dcs.addr(),
+               dq.addr(), dk.addr(), S, Hq, Hkv, D, rd, max_pos, neox);
+    stream.sync();
+
+    std::vector<uint16_t> out_q(hq.size()), out_k(hk.size());
+    dev.copy_d2h(out_q.data(), dq.addr(), out_q.size() * 2u);
+    dev.copy_d2h(out_k.data(), dk.addr(), out_k.size() * 2u);
+
+    auto ref_rope = [&](const std::vector<float>& src, uint32_t heads) {
+      std::vector<double> out(src.size());
+      const uint32_t half = rd / 2u;
+      for (uint32_t t = 0; t < S; ++t) {
+        const uint32_t p = static_cast<uint32_t>(pos[t]);
+        for (uint32_t h = 0; h < heads; ++h) {
+          const size_t base = (static_cast<size_t>(t) * heads + h) * D;
+          for (uint32_t d = 0; d < half; ++d) {
+            const double c = qcs[p * rd + d];
+            const double s = qcs[p * rd + half + d];
+            if (neox) {
+              const double x0 = src[base + d];
+              const double x1 = src[base + half + d];
+              out[base + d] = x0 * c - x1 * s;
+              out[base + half + d] = x1 * c + x0 * s;
+            } else {
+              const double x0 = src[base + 2u * d];
+              const double x1 = src[base + 2u * d + 1u];
+              out[base + 2u * d] = x0 * c - x1 * s;
+              out[base + 2u * d + 1u] = x1 * c + x0 * s;
+            }
+          }
+          for (uint32_t d = rd; d < D; ++d) out[base + d] = src[base + d];
+        }
+      }
+      return out;
+    };
+    verify_vec_close(label, from_bf16_vec(out_q), ref_rope(qq, Hq), 2e-2, 2e-2);
+    verify_vec_close("  (RoPE K check)", from_bf16_vec(out_k), ref_rope(qk, Hkv), 2e-2, 2e-2);
+  }
+
+  // 2f. True in-place KV-Store (with negative padding slot -1 skipped!)
+  {
+    const uint32_t T = 8, Hkv = 4, D = 128, max_slots = 32;
+    std::vector<float> rk(T * Hkv * D), rv(T * Hkv * D);
+    for (size_t i = 0; i < rk.size(); ++i) {
+      rk[i] = det_val(35000 + i, 2.0f);
+      rv[i] = det_val(36000 + i, 2.0f);
+    }
+    auto hk = to_bf16_vec(rk);
+    auto hv = to_bf16_vec(rv);
+    const std::vector<int32_t> slots = {3, -1, 17, 0, -1, 29, 8, 12};
+    const uint16_t sentinel = f32_to_bf16(-7.5f);
+    std::vector<uint16_t> init_kc(max_slots * Hkv * D, sentinel);
+    std::vector<uint16_t> init_vc(max_slots * Hkv * D, sentinel);
+
+    auto dk = dev.alloc_hbm(hk.size() * 2u);
+    auto dv = dev.alloc_hbm(hv.size() * 2u);
+    auto ds = dev.alloc_hbm(slots.size() * 4u);
+    auto dkc = dev.alloc_hbm(init_kc.size() * 2u);
+    auto dvc = dev.alloc_hbm(init_vc.size() * 2u);
+    dev.copy_h2d(dk.addr(), hk.data(), hk.size() * 2u);
+    dev.copy_h2d(dv.addr(), hv.data(), hv.size() * 2u);
+    dev.copy_h2d(ds.addr(), slots.data(), slots.size() * 4u);
+    dev.copy_h2d(dkc.addr(), init_kc.data(), init_kc.size() * 2u);
+    dev.copy_h2d(dvc.addr(), init_vc.data(), init_vc.size() * 2u);
+
+    kv_store_inplace(stream, cache, dk.addr(), dv.addr(), ds.addr(),
+                     dkc.addr(), dvc.addr(), T, Hkv, D, max_slots);
+    stream.sync();
+
+    std::vector<uint16_t> got_kc(init_kc.size()), got_vc(init_vc.size());
+    dev.copy_d2h(got_kc.data(), dkc.addr(), got_kc.size() * 2u);
+    dev.copy_d2h(got_vc.data(), dvc.addr(), got_vc.size() * 2u);
+
+    auto ref_kc = init_kc, ref_vc = init_vc;
+    for (uint32_t t = 0; t < T; ++t) {
+      if (slots[t] < 0) continue;
+      const size_t src_off = static_cast<size_t>(t) * Hkv * D;
+      const size_t dst_off = static_cast<size_t>(slots[t]) * Hkv * D;
+      std::copy_n(hk.data() + src_off, Hkv * D, ref_kc.data() + dst_off);
+      std::copy_n(hv.data() + src_off, Hkv * D, ref_vc.data() + dst_off);
+    }
+    if (got_kc == ref_kc && got_vc == ref_vc) {
+      std::printf("  [PASS] %-44s (bit-exact, neg slots skipped)\n", "AOT KVStoreInplace BF16");
+    } else {
+      fail_msg("AOT KVStoreInplace BF16", "cache content mismatch");
+    }
+  }
+
+  // 2g. Argmax (BF16 & FP32: normal + first-tie + first-NaN)
+  for (DType dt : {DType::BF16, DType::FP32}) {
+    const uint32_t rows = 4, cols = 8192;
+    std::vector<float> logits(rows * cols, -1.0f);
+    for (size_t i = 0; i < logits.size(); ++i) logits[i] = det_val(40000 + i, 5.0f);
+    // Row 0: unique max at col 4321
+    logits[0 * cols + 4321] = 12.0f;
+    // Row 1: exact tie at 777 and 5555 -> must return 777
+    logits[1 * cols + 777] = 15.0f;
+    logits[1 * cols + 5555] = 15.0f;
+    // Row 2: NaN at 1234 and 4000 -> must return first NaN = 1234
+    logits[2 * cols + 1234] = std::numeric_limits<float>::quiet_NaN();
+    logits[2 * cols + 4000] = std::numeric_limits<float>::quiet_NaN();
+    logits[2 * cols + 50] = 100.0f;
+    // Row 3: unique max at last column (cols - 1)
+    logits[3 * cols + (cols - 1)] = 20.0f;
+
+    const std::vector<int32_t> expected = {4321, 777, 1234, static_cast<int32_t>(cols - 1)};
+    const size_t elem_sz = dtype_size(dt);
+    auto d_in = dev.alloc_hbm(static_cast<size_t>(rows) * cols * elem_sz);
+    auto d_ws = dev.alloc_hbm(argmax_workspace_bytes(rows, cols));
+    auto d_out = dev.alloc_hbm(rows * 4u);
+    if (dt == DType::BF16) {
+      std::vector<uint16_t> h_bf(logits.size());
+      for (size_t i = 0; i < logits.size(); ++i) {
+        h_bf[i] = std::isnan(logits[i]) ? 0x7FC0u : f32_to_bf16(logits[i]);
+      }
+      dev.copy_h2d(d_in.addr(), h_bf.data(), h_bf.size() * 2u);
+    } else {
+      dev.copy_h2d(d_in.addr(), logits.data(), logits.size() * 4u);
+    }
+
+    argmax(stream, cache, d_in.addr(), d_ws.addr(), d_out.addr(), rows, cols, dt);
+    stream.sync();
+
+    std::vector<int32_t> got(rows, -1);
+    dev.copy_d2h(got.data(), d_out.addr(), rows * 4u);
+    if (got == expected) {
+      std::printf("  [PASS] %-44s (normal + first-tie + first-NaN)\n",
+                  dt == DType::BF16 ? "AOT Argmax BF16" : "AOT Argmax FP32");
+    } else {
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "got=[%d,%d,%d,%d] expected=[%d,%d,%d,%d]",
+                    got[0], got[1], got[2], got[3],
+                    expected[0], expected[1], expected[2], expected[3]);
+      fail_msg(dt == DType::BF16 ? "AOT Argmax BF16" : "AOT Argmax FP32", buf);
+    }
+  }
+
+  // 2h. ApplyVocabBitmask (FP32 & BF16, in-place)
+  for (DType dt : {DType::FP32, DType::BF16}) {
+    const uint32_t rows = 4, vocab = 512, active = 300, mask_words = (active + 31u) / 32u;
+    std::vector<float> logits(rows * vocab);
+    for (size_t i = 0; i < logits.size(); ++i) logits[i] = 1.0f + static_cast<float>(i % 17);
+    std::vector<int32_t> mask(rows * mask_words);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t w = 0; w < mask_words; ++w) {
+        mask[r * mask_words + w] = static_cast<int32_t>(0xA55A5AA5u ^ (r * 0x11111111u) ^ w);
+      }
+    }
+
+    auto d_l = dev.alloc_hbm(static_cast<size_t>(rows) * vocab * dtype_size(dt));
+    auto d_m = dev.alloc_hbm(mask.size() * 4u);
+    dev.copy_h2d(d_m.addr(), mask.data(), mask.size() * 4u);
+    std::vector<float> q_in = logits;
+    if (dt == DType::BF16) {
+      auto h_bf = to_bf16_vec(logits, &q_in);
+      dev.copy_h2d(d_l.addr(), h_bf.data(), h_bf.size() * 2u);
+    } else {
+      dev.copy_h2d(d_l.addr(), logits.data(), logits.size() * 4u);
+    }
+
+    apply_vocab_bitmask(stream, cache, d_l.addr(), d_m.addr(), d_l.addr(),
+                        rows, vocab, mask_words, active, /*mask_tail=*/true, dt);
+    stream.sync();
+
+    std::vector<float> got(rows * vocab);
+    if (dt == DType::BF16) {
+      std::vector<uint16_t> h_bf(rows * vocab);
+      dev.copy_d2h(h_bf.data(), d_l.addr(), h_bf.size() * 2u);
+      got = from_bf16_vec(h_bf);
+    } else {
+      dev.copy_d2h(got.data(), d_l.addr(), got.size() * 4u);
+    }
+
+    bool ok = true;
+    for (uint32_t r = 0; r < rows && ok; ++r) {
+      for (uint32_t c = 0; c < vocab; ++c) {
+        const bool allowed = (c < active) &&
+                             (((static_cast<uint32_t>(mask[r * mask_words + (c >> 5)]) >> (c & 31u)) & 1u) != 0u);
+        const float v = got[r * vocab + c];
+        if (allowed) {
+          if (v != q_in[r * vocab + c]) { ok = false; break; }
+        } else {
+          if (!(std::isinf(v) && v < 0.0f)) { ok = false; break; }
+        }
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (in-place + tail mask exact)\n",
+                  dt == DType::BF16 ? "AOT ApplyVocabBitmask BF16" : "AOT ApplyVocabBitmask FP32");
+    } else {
+      fail_msg("AOT ApplyVocabBitmask", "bitmask mismatch");
+    }
+  }
+
+  // 2i. SampleVocab (BF16 & FP32: greedy temp=0, top_k=1, deterministic stochastic top-k/top-p)
+  for (DType dt : {DType::BF16, DType::FP32}) {
+    const uint32_t rows = 4, vocab = 4096;
+    std::vector<float> logits(rows * vocab, -5.0f);
+    for (size_t i = 0; i < logits.size(); ++i) logits[i] = det_val(45000 + i, 2.0f);
+    logits[0 * vocab + 1337] = 10.0f;  // greedy winner
+    logits[1 * vocab + 2025] = 9.5f;   // top_k=1 winner
+    // Row 2 & 3: top-5 cluster at indices {100..104}
+    for (uint32_t r : {2u, 3u}) {
+      for (uint32_t k = 0; k < 5u; ++k) logits[r * vocab + 100u + k] = 8.0f + 0.1f * k;
+    }
+
+    const std::vector<float> temps = {0.0f, 1.0f, 0.8f, 0.8f};
+    const std::vector<float> top_ps = {1.0f, 1.0f, 0.9f, 0.9f};
+    const std::vector<int32_t> top_ks = {-1, 1, 5, 5};
+    const std::vector<float> min_ps = {0.0f, 0.0f, 0.05f, 0.05f};
+    const std::vector<int32_t> seeds = {11, 22, 33, 44, 55, 66, 55, 66};
+
+    auto d_l = dev.alloc_hbm(static_cast<size_t>(rows) * vocab * dtype_size(dt));
+    auto d_t = dev.alloc_hbm(rows * 4u);
+    auto d_p = dev.alloc_hbm(rows * 4u);
+    auto d_k = dev.alloc_hbm(rows * 4u);
+    auto d_mp = dev.alloc_hbm(rows * 4u);
+    auto d_s = dev.alloc_hbm(rows * 2u * 4u);
+    auto d_o1 = dev.alloc_hbm(rows * 4u);
+    auto d_o2 = dev.alloc_hbm(rows * 4u);
+
+    if (dt == DType::BF16) {
+      auto h_bf = to_bf16_vec(logits);
+      dev.copy_h2d(d_l.addr(), h_bf.data(), h_bf.size() * 2u);
+    } else {
+      dev.copy_h2d(d_l.addr(), logits.data(), logits.size() * 4u);
+    }
+    dev.copy_h2d(d_t.addr(), temps.data(), rows * 4u);
+    dev.copy_h2d(d_p.addr(), top_ps.data(), rows * 4u);
+    dev.copy_h2d(d_k.addr(), top_ks.data(), rows * 4u);
+    dev.copy_h2d(d_mp.addr(), min_ps.data(), rows * 4u);
+    dev.copy_h2d(d_s.addr(), seeds.data(), seeds.size() * 4u);
+
+    sample_vocab(stream, cache, d_l.addr(), d_t.addr(), d_p.addr(), d_k.addr(),
+                 d_mp.addr(), d_s.addr(), d_o1.addr(), rows, vocab, dt, true);
+    sample_vocab(stream, cache, d_l.addr(), d_t.addr(), d_p.addr(), d_k.addr(),
+                 d_mp.addr(), d_s.addr(), d_o2.addr(), rows, vocab, dt, true);
+    stream.sync();
+
+    std::vector<int32_t> o1(rows), o2(rows);
+    dev.copy_d2h(o1.data(), d_o1.addr(), rows * 4u);
+    dev.copy_d2h(o2.data(), d_o2.addr(), rows * 4u);
+
+    const bool ok = (o1 == o2) && (o1[0] == 1337) && (o1[1] == 2025) &&
+                    (o1[2] >= 100 && o1[2] <= 104) && (o1[2] == o1[3]);
+    if (ok) {
+      std::printf("  [PASS] %-44s (greedy=%d, topk1=%d, philox=%d deterministic)\n",
+                  dt == DType::BF16 ? "AOT SampleVocab BF16" : "AOT SampleVocab FP32",
+                  o1[0], o1[1], o1[2]);
+    } else {
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "o1=[%d,%d,%d,%d] o2=[%d,%d,%d,%d]",
+                    o1[0], o1[1], o1[2], o1[3], o2[0], o2[1], o2[2], o2[3]);
+      fail_msg("AOT SampleVocab", buf);
+    }
+  }
+}
+
+// =============================================================================
+// Section 3: 48 MiB SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+// =============================================================================
+void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 3: 48 MiB SRAM FlashAttention & Paged Attention ---\n");
+  auto sram = dev.sram_arena();
+
+  auto run_dense_attn_case = [&](const char* label, const AttentionConfig& cfg,
+                                 size_t sram_cap = 48ull * 1024 * 1024) {
+    const auto plan = AttentionPlan::plan(cfg, sram_cap);
+    std::vector<float> rq(static_cast<size_t>(cfg.num_q_heads) * cfg.q_len * cfg.head_dim);
+    std::vector<float> rk(static_cast<size_t>(cfg.num_kv_heads) * cfg.kv_len * cfg.head_dim);
+    std::vector<float> rv(rk.size());
+    for (size_t i = 0; i < rq.size(); ++i) rq[i] = det_val(50000 + i, 0.8f);
+    for (size_t i = 0; i < rk.size(); ++i) rk[i] = det_val(60000 + i, 0.8f);
+    for (size_t i = 0; i < rv.size(); ++i) rv[i] = det_val(70000 + i, 0.8f);
+
+    std::vector<float> qq, qk, qv;
+    auto hq = to_bf16_vec(rq, &qq);
+    auto hk = to_bf16_vec(rk, &qk);
+    auto hv = to_bf16_vec(rv, &qv);
+
+    auto dq = dev.alloc_hbm(hq.size() * 2u);
+    auto dk = dev.alloc_hbm(hk.size() * 2u);
+    auto dv = dev.alloc_hbm(hv.size() * 2u);
+    auto dout = dev.alloc_hbm(hq.size() * 2u);
+    dev.copy_h2d(dq.addr(), hq.data(), hq.size() * 2u);
+    dev.copy_h2d(dk.addr(), hk.data(), hk.size() * 2u);
+    dev.copy_h2d(dv.addr(), hv.data(), hv.size() * 2u);
+
+    stream.begin_capture();
+    flash_attention_sram(stream, cache, sram, plan, dq.addr(), dk.addr(), dv.addr(), dout.addr());
+    auto exec = stream.end_capture();
+    stream.launch(exec);
+    stream.sync();
+
+    std::vector<uint16_t> ho(hq.size());
+    dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+    const auto ref = attention_ref_f64(cfg, qq, qk, qv);
+    std::printf("  [INFO] %s: SRAM=%.2f MiB, head_groups/pass=%u/%u, MME=%zu, TPC=%zu, VSOB=%zu\n",
+                label, plan.sram_bytes_required / (1024.0 * 1024.0),
+                plan.head_groups_per_pass, cfg.num_kv_heads,
+                exec.num_mme_ops(), exec.num_tpc_ops(), exec.num_virtual_sob_waits());
+    verify_vec_close(label, from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
+  };
+
+  // 3a: Multi-tile GQA Causal Prefill (HND)
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 512; cfg.kv_len = 512;
+    cfg.tile_q = 256; cfg.tile_k = 256;
+    cfg.causal = true;
+    run_dense_attn_case("3a. SRAM FlashAttn GQA Causal HND 512x512", cfg);
+  }
+
+  // 3b: Multi-tile GQA Causal + Softcap + Non-Multiple NHD 300x300
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 8; cfg.num_kv_heads = 2; cfg.head_dim = 128;
+    cfg.q_len = 300; cfg.kv_len = 300;
+    cfg.tile_q = 128; cfg.tile_k = 256;
+    cfg.softcap = 30.0f;
+    cfg.causal = true;
+    cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
+    run_dense_attn_case("3b. SRAM FlashAttn Softcap NHD 300x300", cfg);
+  }
+
+  // 3c: Decode Attention (S_q=16, S_kv=1024, NHD)
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 16; cfg.kv_len = 1024;
+    cfg.tile_q = 16; cfg.tile_k = 256;
+    cfg.causal = true;
+    cfg.q_start_offset = 1008;
+    cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
+    run_dense_attn_case("3c. SRAM FlashAttn Decode NHD 16x1024", cfg);
+  }
+
+  // 3d: FlashInfer-Aligned Paged Attention with Shuffled Physical Pages
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 16; cfg.kv_len = 300;
+    cfg.tile_q = 16; cfg.tile_k = 256;
+    cfg.causal = true;
+    cfg.q_start_offset = 284;
+    cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
+
+    const uint32_t page_size = 16, num_pages = 32, max_slots = page_size * num_pages;
+    const std::vector<int32_t> page_table = {
+        19, 3, 27, 8, 1, 14, 30, 5, 22, 11, 0, 25, 16, 7, 29, 4, 18, 9, 24};  // 19 pages >= ceil(300/16)
+
+    const auto plan = AttentionPlan::plan(cfg);
+    const auto gather_idx = plan.build_paged_gather_indices(page_table, page_size, max_slots);
+
+    std::vector<float> rq(cfg.q_len * cfg.num_q_heads * cfg.head_dim);
+    std::vector<float> rk(cfg.kv_len * cfg.num_kv_heads * cfg.head_dim);
+    std::vector<float> rv(rk.size());
+    for (size_t i = 0; i < rq.size(); ++i) rq[i] = det_val(80000 + i, 0.8f);
+    for (size_t i = 0; i < rk.size(); ++i) rk[i] = det_val(85000 + i, 0.8f);
+    for (size_t i = 0; i < rv.size(); ++i) rv[i] = det_val(90000 + i, 0.8f);
+
+    std::vector<float> qq, qk, qv;
+    auto hq = to_bf16_vec(rq, &qq);
+    auto hk = to_bf16_vec(rk, &qk);
+    auto hv = to_bf16_vec(rv, &qv);
+
+    std::vector<int32_t> slots(cfg.kv_len);
+    for (uint32_t t = 0; t < cfg.kv_len; ++t) {
+      slots[t] = page_table[t / page_size] * static_cast<int32_t>(page_size) +
+                 static_cast<int32_t>(t % page_size);
+    }
+
+    auto dq = dev.alloc_hbm(hq.size() * 2u);
+    auto dk = dev.alloc_hbm(hk.size() * 2u);
+    auto dv = dev.alloc_hbm(hv.size() * 2u);
+    auto dslots = dev.alloc_hbm(slots.size() * 4u);
+    auto dkc = dev.alloc_hbm(static_cast<size_t>(max_slots) * cfg.num_kv_heads * cfg.head_dim * 2u);
+    auto dvc = dev.alloc_hbm(static_cast<size_t>(max_slots) * cfg.num_kv_heads * cfg.head_dim * 2u);
+    auto dgidx = dev.alloc_hbm(gather_idx.size() * 4u);
+    auto dout = dev.alloc_hbm(hq.size() * 2u);
+
+    dev.memset_u32(dkc.addr(), 0, dkc.size);
+    dev.memset_u32(dvc.addr(), 0, dvc.size);
+    dev.copy_h2d(dq.addr(), hq.data(), hq.size() * 2u);
+    dev.copy_h2d(dk.addr(), hk.data(), hk.size() * 2u);
+    dev.copy_h2d(dv.addr(), hv.data(), hv.size() * 2u);
+    dev.copy_h2d(dslots.addr(), slots.data(), slots.size() * 4u);
+    dev.copy_h2d(dgidx.addr(), gather_idx.data(), gather_idx.size() * 4u);
+
+    // Scatter K/V into shuffled physical pages using kv_store_inplace, then run paged_attention_sram!
+    stream.begin_capture();
+    kv_store_inplace(stream, cache, dk.addr(), dv.addr(), dslots.addr(),
+                     dkc.addr(), dvc.addr(), cfg.kv_len, cfg.num_kv_heads, cfg.head_dim, max_slots);
+    paged_attention_sram(stream, cache, sram, plan, dq.addr(), dkc.addr(), dvc.addr(),
+                         dgidx.addr(), max_slots, dout.addr());
+    auto exec = stream.end_capture();
+    stream.launch(exec);
+    stream.sync();
+
+    std::vector<uint16_t> ho(hq.size());
+    dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+    const auto ref = attention_ref_f64(cfg, qq, qk, qv);
+    verify_vec_close("3d. FlashInfer PagedAttn (shuffled pages)", from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
+  }
+
+  // 3e: Split-Head SRAM Pass (force head_groups_per_pass = 2 < H_kv = 4)
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 256; cfg.kv_len = 512;
+    cfg.tile_q = 256; cfg.tile_k = 256;
+    cfg.causal = true;
+    cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
+    // 1 KV group = ~2.9 MiB, 2 KV groups = ~5.8 MiB -> cap at 7 MiB forces head_groups_per_pass = 2!
+    run_dense_attn_case("3e. SRAM FlashAttn Split-Head Pass (2/4)", cfg, 7ull * 1024 * 1024);
+  }
+}
+
+// =============================================================================
+// Section 4: Full Single-Card Transformer Layer (BF16 + FP8 MLP) in ONE GraphExec
+// =============================================================================
+void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 4: Full Single-Card Transformer Layer (GraphExec + Hot Patching) ---\n");
+  auto sram = dev.sram_arena();
+
+  // 4a. Complete BF16 Decoder Layer (S=256, D=2048, H_q=16, H_kv=4, head_dim=128, inter=4096)
+  //     Captured into ONE GraphExec with PatchSlot hot-patching + 3x unsynced launches!
+  {
+    constexpr uint32_t S = 256, D = 2048, Hq = 16, Hkv = 4, HD = 128, Inter = 4096;
+    constexpr uint32_t Q_dim = Hq * HD, KV_dim = Hkv * HD, max_pos = 1024, max_slots = 1024;
+    constexpr float eps = 1e-6f;
+
+    auto mk_weight = [](uint64_t seed, size_t n, float scale, std::vector<float>& q_out) {
+      std::vector<float> raw(n);
+      for (size_t i = 0; i < n; ++i) raw[i] = det_val(seed + i, scale);
+      return to_bf16_vec(raw, &q_out);
+    };
+
+    const float w_scale = 0.04f;
+    std::vector<float> q_g1, q_g2, q_wq, q_wk, q_wv, q_wo, q_wgu, q_wd, q_cs;
+    std::vector<float> raw_g1(D), raw_g2(D), raw_cs(max_pos * HD);
+    for (uint32_t i = 0; i < D; ++i) {
+      raw_g1[i] = 1.0f + det_val(100000 + i, 0.1f);
+      raw_g2[i] = 1.0f + det_val(101000 + i, 0.1f);
+    }
+    for (uint32_t p = 0; p < max_pos; ++p) {
+      for (uint32_t d = 0; d < HD / 2u; ++d) {
+        const double ang = p * std::pow(10000.0, -2.0 * d / HD);
+        raw_cs[p * HD + d] = static_cast<float>(std::cos(ang));
+        raw_cs[p * HD + HD / 2u + d] = static_cast<float>(std::sin(ang));
+      }
+    }
+
+    auto h_g1 = to_bf16_vec(raw_g1, &q_g1);
+    auto h_g2 = to_bf16_vec(raw_g2, &q_g2);
+    auto h_cs = to_bf16_vec(raw_cs, &q_cs);
+    auto h_wq = mk_weight(110000, static_cast<size_t>(Q_dim) * D, w_scale, q_wq);
+    auto h_wk = mk_weight(120000, static_cast<size_t>(KV_dim) * D, w_scale, q_wk);
+    auto h_wv = mk_weight(130000, static_cast<size_t>(KV_dim) * D, w_scale, q_wv);
+    auto h_wo = mk_weight(140000, static_cast<size_t>(D) * Q_dim, w_scale, q_wo);
+    auto h_wgu = mk_weight(150000, static_cast<size_t>(2u * Inter) * D, w_scale, q_wgu);
+    auto h_wd = mk_weight(160000, static_cast<size_t>(D) * Inter, w_scale, q_wd);
+
+    // Upload static weights & scratch activations
+    auto upload_bf16 = [&](const std::vector<uint16_t>& v) {
+      auto b = dev.alloc_hbm(v.size() * 2u);
+      dev.copy_h2d(b.addr(), v.data(), v.size() * 2u);
+      return b;
+    };
+    auto d_g1 = upload_bf16(h_g1), d_g2 = upload_bf16(h_g2), d_cs = upload_bf16(h_cs);
+    auto d_wq = upload_bf16(h_wq), d_wk = upload_bf16(h_wk), d_wv = upload_bf16(h_wv);
+    auto d_wo = upload_bf16(h_wo), d_wgu = upload_bf16(h_wgu), d_wd = upload_bf16(h_wd);
+
+    auto d_norm1 = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+    auto d_q = dev.alloc_hbm(static_cast<size_t>(S) * Q_dim * 2u);
+    auto d_k = dev.alloc_hbm(static_cast<size_t>(S) * KV_dim * 2u);
+    auto d_v = dev.alloc_hbm(static_cast<size_t>(S) * KV_dim * 2u);
+    auto d_kc = dev.alloc_hbm(static_cast<size_t>(max_slots) * KV_dim * 2u);
+    auto d_vc = dev.alloc_hbm(static_cast<size_t>(max_slots) * KV_dim * 2u);
+    auto d_attn = dev.alloc_hbm(static_cast<size_t>(S) * Q_dim * 2u);
+    auto d_oproj = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+    auto d_norm2 = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+    auto d_gu = dev.alloc_hbm(static_cast<size_t>(S) * 2u * Inter * 2u);
+    auto d_act = dev.alloc_hbm(static_cast<size_t>(S) * Inter * 2u);
+
+    // 3 distinct (x_in, positions, slots, out_final) sets for 3x unsynced hot-patched launches!
+    Buffer d_x[3], d_pos[3], d_slots[3], d_out[3];
+    std::vector<float> q_x[3];
+    std::vector<int32_t> h_pos[3], h_slots[3];
+    for (int k = 0; k < 3; ++k) {
+      auto hx = mk_weight(200000 + k * 50000, static_cast<size_t>(S) * D, 0.5f, q_x[k]);
+      d_x[k] = upload_bf16(hx);
+      d_out[k] = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+      h_pos[k].resize(S);
+      h_slots[k].resize(S);
+      for (uint32_t t = 0; t < S; ++t) {
+        h_pos[k][t] = static_cast<int32_t>(t + k * 32u);
+        h_slots[k][t] = static_cast<int32_t>(t + k * S);
+      }
+      d_pos[k] = dev.alloc_hbm(S * 4u);
+      d_slots[k] = dev.alloc_hbm(S * 4u);
+      dev.copy_h2d(d_pos[k].addr(), h_pos[k].data(), S * 4u);
+      dev.copy_h2d(d_slots[k].addr(), h_slots[k].data(), S * 4u);
+    }
+
+    AttentionConfig acfg{};
+    acfg.num_q_heads = Hq; acfg.num_kv_heads = Hkv; acfg.head_dim = HD;
+    acfg.q_len = S; acfg.kv_len = S;
+    acfg.tile_q = 256; acfg.tile_k = 256;
+    acfg.causal = true;
+    acfg.q_layout = acfg.kv_layout = acfg.out_layout = KvLayout::NHD;
+    const auto aplan = AttentionPlan::plan(acfg);
+
+    // Capture the ENTIRE Transformer Layer into ONE hot-patchable GraphExec!
+    stream.begin_capture();
+    AddrRef p_x = stream.param_addr(d_x[0].addr());
+    AddrRef p_pos = stream.param_addr(d_pos[0].addr());
+    AddrRef p_slots = stream.param_addr(d_slots[0].addr());
+    AddrRef p_out = stream.param_addr(d_out[0].addr());
+
+    // 1. Pre-Attention RMSNorm
+    rms_norm(stream, cache, p_x, d_g1.addr(), d_norm1.addr(), S, D, eps);
+
+    // 2. Q / K / V Projections (2xMME, disjoint outputs -> auto-pipelined with zero barrier)
+    auto add_linear = [&](AddrRef a, uint64_t w, AddrRef c, uint32_t m, uint32_t n, uint32_t k,
+                          bool accum = false) {
+      GemmParams gp{};
+      gp.addr_a = a; gp.addr_b = w; gp.addr_c = c;
+      gp.M = m; gp.N = n; gp.K = k;
+      gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16;
+      gp.trans_b = true;
+      gp.accumulate = accum;
+      stream.gemm(gp);
+    };
+    add_linear(d_norm1.addr(), d_wq.addr(), d_q.addr(), S, Q_dim, D);
+    add_linear(d_norm1.addr(), d_wk.addr(), d_k.addr(), S, KV_dim, D);
+    add_linear(d_norm1.addr(), d_wv.addr(), d_v.addr(), S, KV_dim, D);
+
+    // 3. In-place RoPE on Q & K + True In-place KV-Cache Store
+    rotary_pos(stream, cache, d_q.addr(), d_k.addr(), p_pos, d_cs.addr(),
+               d_q.addr(), d_k.addr(), S, Hq, Hkv, HD, HD, max_pos, /*is_neox=*/true);
+    kv_store_inplace(stream, cache, d_k.addr(), d_v.addr(), p_slots,
+                     d_kc.addr(), d_vc.addr(), S, Hkv, HD, max_slots);
+
+    // 4. 48 MiB SRAM FlashAttention (NHD -> NHD, zero HBM intermediate spills)
+    flash_attention_sram(stream, cache, sram, aplan,
+                         d_q.addr(), d_k.addr(), d_v.addr(), d_attn.addr());
+
+    // 5. O-Proj + FusedAdd-RMSNorm (writes res1 directly into p_out!)
+    add_linear(d_attn.addr(), d_wo.addr(), d_oproj.addr(), S, D, Q_dim);
+    fused_add_rms_norm(stream, cache, d_oproj.addr(), p_x, d_g2.addr(),
+                       p_out, d_norm2.addr(), S, D, eps);
+
+    // 6. MLP: GateUp GEMM -> Codegen SwiGLU -> Down-Proj with Hardware MME AXI RMW Residual into p_out!
+    add_linear(d_norm2.addr(), d_wgu.addr(), d_gu.addr(), S, 2u * Inter, D);
+    swiglu(stream, cache, d_gu.addr(), d_act.addr(), S, Inter, DType::BF16);
+    add_linear(d_act.addr(), d_wd.addr(), p_out, S, D, Inter, /*accum=*/true);
+
+    auto layer_exec = stream.end_capture();
+
+    std::printf("  [INFO] BF16 Transformer Layer GraphExec (S=%u, D=%u, Hq=%u, Hkv=%u, Inter=%u):\n"
+                "         MME=%zu, TPC=%zu, VSOB=%zu, immutable=%zu B, patched=%zu B\n",
+                S, D, Hq, Hkv, Inter,
+                layer_exec.num_mme_ops(), layer_exec.num_tpc_ops(),
+                layer_exec.num_virtual_sob_waits(),
+                layer_exec.immutable_blob_bytes(), layer_exec.patched_blob_bytes());
+
+    // Fire 3x back-to-back UNSYNCED hot-patched launches!
+    for (int k = 0; k < 3; ++k) {
+      layer_exec.set_addr(p_x, d_x[k].addr());
+      layer_exec.set_addr(p_pos, d_pos[k].addr());
+      layer_exec.set_addr(p_slots, d_slots[k].addr());
+      layer_exec.set_addr(p_out, d_out[k].addr());
+      stream.launch(layer_exec);
+    }
+    stream.sync();
+
+    // Verify ALL 3 unsynced outputs: full-buffer finiteness + exact FP64 layer reference on sampled tokens!
+    auto matmul_f64 = [](const std::vector<float>& a, const std::vector<float>& b,
+                         uint32_t m, uint32_t n, uint32_t k, bool bf16_round = true) {
+      std::vector<float> c(static_cast<size_t>(m) * n);
+      for (uint32_t r = 0; r < m; ++r) {
+        for (uint32_t col = 0; col < n; ++col) {
+          double acc = 0.0;
+          const float* ar = a.data() + static_cast<size_t>(r) * k;
+          const float* br = b.data() + static_cast<size_t>(col) * k;
+          for (uint32_t kk = 0; kk < k; ++kk) acc += static_cast<double>(ar[kk]) * br[kk];
+          c[static_cast<size_t>(r) * n + col] =
+              bf16_round ? bf16_to_f32(f32_to_bf16(static_cast<float>(acc)))
+                         : static_cast<float>(acc);
+        }
+      }
+      return c;
+    };
+
+    const std::vector<uint32_t> check_rows = {0u, 17u, 127u, 128u, 255u};
+    for (int k = 0; k < 3; ++k) {
+      std::vector<uint16_t> h_out_bf(static_cast<size_t>(S) * D);
+      dev.copy_d2h(h_out_bf.data(), d_out[k].addr(), h_out_bf.size() * 2u);
+      size_t bad_fin = 0;
+      if (!check_all_finite_bf16(h_out_bf.data(), h_out_bf.size(), &bad_fin)) {
+        fail_msg("BF16 Transformer Layer finiteness", "non-finite output detected");
+        continue;
+      }
+      const auto got_all = from_bf16_vec(h_out_bf);
+
+      // Compute exact FP64 full-layer reference across all S rows for attention + sampled rows for MLP!
+      std::vector<float> norm1(static_cast<size_t>(S) * D);
+      for (uint32_t r = 0; r < S; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < D; ++c) ss += static_cast<double>(q_x[k][r * D + c]) * q_x[k][r * D + c];
+        const double inv = 1.0 / std::sqrt(ss / D + eps);
+        for (uint32_t c = 0; c < D; ++c) {
+          norm1[r * D + c] = bf16_to_f32(f32_to_bf16(static_cast<float>(q_x[k][r * D + c] * inv * q_g1[c])));
+        }
+      }
+      auto ref_q = matmul_f64(norm1, q_wq, S, Q_dim, D);
+      auto ref_k = matmul_f64(norm1, q_wk, S, KV_dim, D);
+      auto ref_v = matmul_f64(norm1, q_wv, S, KV_dim, D);
+      // In-place RoPE
+      auto apply_rope_host = [&](std::vector<float>& t, uint32_t heads) {
+        for (uint32_t s = 0; s < S; ++s) {
+          const uint32_t p = static_cast<uint32_t>(h_pos[k][s]);
+          for (uint32_t h = 0; h < heads; ++h) {
+            const size_t base = (static_cast<size_t>(s) * heads + h) * HD;
+            for (uint32_t d = 0; d < HD / 2u; ++d) {
+              const double c = q_cs[p * HD + d];
+              const double sn = q_cs[p * HD + HD / 2u + d];
+              const double x0 = t[base + d], x1 = t[base + HD / 2u + d];
+              t[base + d] = bf16_to_f32(f32_to_bf16(static_cast<float>(x0 * c - x1 * sn)));
+              t[base + HD / 2u + d] = bf16_to_f32(f32_to_bf16(static_cast<float>(x1 * c + x0 * sn)));
+            }
+          }
+        }
+      };
+      apply_rope_host(ref_q, Hq);
+      apply_rope_host(ref_k, Hkv);
+      const auto ref_attn_d = attention_ref_f64(acfg, ref_q, ref_k, ref_v);
+
+      // Evaluate exact O-Proj + FusedAddRMSNorm + GateUp + SwiGLU + DownProj+RMW on check_rows
+      std::vector<float> got_sample;
+      std::vector<double> ref_sample;
+      got_sample.reserve(check_rows.size() * D);
+      ref_sample.reserve(check_rows.size() * D);
+      for (uint32_t r : check_rows) {
+        std::vector<float> a_row(Q_dim);
+        for (uint32_t c = 0; c < Q_dim; ++c) {
+          a_row[c] = bf16_to_f32(f32_to_bf16(static_cast<float>(ref_attn_d[static_cast<size_t>(r) * Q_dim + c])));
+        }
+        auto o_row = matmul_f64(a_row, q_wo, 1u, D, Q_dim);
+        std::vector<float> res1(D), norm2(D);
+        double ss = 0.0;
+        for (uint32_t c = 0; c < D; ++c) {
+          res1[c] = bf16_to_f32(f32_to_bf16(o_row[c] + q_x[k][static_cast<size_t>(r) * D + c]));
+          ss += static_cast<double>(res1[c]) * res1[c];
+        }
+        const double inv = 1.0 / std::sqrt(ss / D + eps);
+        for (uint32_t c = 0; c < D; ++c) {
+          norm2[c] = bf16_to_f32(f32_to_bf16(static_cast<float>(res1[c] * inv * q_g2[c])));
+        }
+        auto gu_row = matmul_f64(norm2, q_wgu, 1u, 2u * Inter, D);
+        std::vector<float> act_row(Inter);
+        for (uint32_t c = 0; c < Inter; ++c) {
+          act_row[c] = bf16_to_f32(f32_to_bf16(static_cast<float>(silu_f64(gu_row[c]) * gu_row[Inter + c])));
+        }
+        auto down_row = matmul_f64(act_row, q_wd, 1u, D, Inter, /*bf16_round=*/false);
+        for (uint32_t c = 0; c < D; ++c) {
+          got_sample.push_back(got_all[static_cast<size_t>(r) * D + c]);
+          ref_sample.push_back(static_cast<double>(down_row[c]) + res1[c]);
+        }
+      }
+      char name[64];
+      std::snprintf(name, sizeof(name), "4a. BF16 Transformer Layer HotPatch #%d", k);
+      verify_vec_close(name, got_sample, ref_sample, 8e-2, 4e-2);
+    }
+
+    // Benchmark steady-state submit & end-to-end latency on Mod 2
+    constexpr int kWarmup = 5, kIters = 20;
+    for (int i = 0; i < kWarmup; ++i) stream.launch(layer_exec);
+    stream.sync();
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+      layer_exec.set_addr(p_x, d_x[i % 3].addr());
+      layer_exec.set_addr(p_out, d_out[i % 3].addr());
+      stream.launch(layer_exec);
+    }
+    auto t_sub = std::chrono::steady_clock::now();
+    stream.sync();
+    auto t_end = std::chrono::steady_clock::now();
+
+    const double submit_us =
+        std::chrono::duration<double, std::micro>(t_sub - t0).count() / kIters;
+    const double e2e_us =
+        std::chrono::duration<double, std::micro>(t_end - t0).count() / kIters;
+    // GEMM + Attention FLOPs per layer:
+    //   2 * S * (Q*D + 2*KV*D + D*Q + 2*Inter*D + D*Inter) + 4 * Hq * S^2 * HD / 2 (causal)
+    const double gemm_flops = 2.0 * S *
+        (static_cast<double>(Q_dim) * D + 2.0 * KV_dim * D + static_cast<double>(D) * Q_dim +
+         3.0 * Inter * D);
+    const double attn_flops = 2.0 * Hq * S * S * HD;  // causal 0.5 * 4 * Hq * S^2 * HD
+    const double tflops = (gemm_flops + attn_flops) / (e2e_us * 1e6);
+    std::printf("  [PERF] BF16 Transformer Layer (S=%u, D=%u, Inter=%u): "
+                "set+launch=%.1f us, e2e=%.1f us (%.1f TFLOPS effective)\n",
+                S, D, Inter, submit_us, e2e_us, tflops);
+  }
+
+  // 4b. FP8 Transformer MLP Block in ONE GraphExec:
+  //     rms_norm_fp8_quant -> FP8 GateUp GEMM -> Codegen Epilogue -> Codegen SwiGLU
+  //     -> fp8_row_quant -> FP8 Down GEMM -> Codegen Residual Epilogue
+  {
+    constexpr uint32_t S = 256, D = 2048, Inter = 4096;
+    constexpr float eps = 1e-6f;
+
+    std::vector<float> rx(S * D), rg(D), rw_gu(2u * Inter * D), rw_d(D * Inter);
+    for (size_t i = 0; i < rx.size(); ++i) rx[i] = det_val(300000 + i, 0.8f);
+    for (size_t i = 0; i < rg.size(); ++i) rg[i] = 1.0f + det_val(310000 + i, 0.1f);
+    for (size_t i = 0; i < rw_gu.size(); ++i) rw_gu[i] = det_val(320000 + i, 0.04f);
+    for (size_t i = 0; i < rw_d.size(); ++i) rw_d[i] = det_val(330000 + i, 0.04f);
+
+    std::vector<float> qx, qg, wgu_dq, wd_dq, wgu_sc, wd_sc;
+    std::vector<uint8_t> wgu_fp8, wd_fp8;
+    auto hx = to_bf16_vec(rx, &qx);
+    auto hg = to_bf16_vec(rg, &qg);
+    quantize_fp8_rows_host(rw_gu, 2u * Inter, D, wgu_fp8, wgu_sc, wgu_dq);
+    quantize_fp8_rows_host(rw_d, D, Inter, wd_fp8, wd_sc, wd_dq);
+
+    auto d_x = dev.alloc_hbm(hx.size() * 2u);
+    auto d_g = dev.alloc_hbm(hg.size() * 2u);
+    auto d_x_fp8 = dev.alloc_hbm(S * D);
+    auto d_x_sc = dev.alloc_hbm(S * 4u);
+    auto d_wgu_fp8 = dev.alloc_hbm(wgu_fp8.size());
+    auto d_wgu_sc = dev.alloc_hbm(wgu_sc.size() * 4u);
+    auto d_gu_f32 = dev.alloc_hbm(static_cast<size_t>(S) * 2u * Inter * 4u);
+    auto d_gu_bf16 = dev.alloc_hbm(static_cast<size_t>(S) * 2u * Inter * 2u);
+    auto d_act_bf16 = dev.alloc_hbm(static_cast<size_t>(S) * Inter * 2u);
+    auto d_act_fp8 = dev.alloc_hbm(static_cast<size_t>(S) * Inter);
+    auto d_act_sc = dev.alloc_hbm(S * 4u);
+    auto d_wd_fp8 = dev.alloc_hbm(wd_fp8.size());
+    auto d_wd_sc = dev.alloc_hbm(wd_sc.size() * 4u);
+    auto d_down_f32 = dev.alloc_hbm(static_cast<size_t>(S) * D * 4u);
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+
+    dev.copy_h2d(d_x.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(d_g.addr(), hg.data(), hg.size() * 2u);
+    dev.copy_h2d(d_wgu_fp8.addr(), wgu_fp8.data(), wgu_fp8.size());
+    dev.copy_h2d(d_wgu_sc.addr(), wgu_sc.data(), wgu_sc.size() * 4u);
+    dev.copy_h2d(d_wd_fp8.addr(), wd_fp8.data(), wd_fp8.size());
+    dev.copy_h2d(d_wd_sc.addr(), wd_sc.data(), wd_sc.size() * 4u);
+
+    stream.begin_capture();
+    rms_norm_fp8_quant(stream, cache, d_x.addr(), d_g.addr(), d_x_fp8.addr(), d_x_sc.addr(),
+                       S, D, eps, 0.0f, 240.0f);
+    {
+      GemmParams gp{};
+      gp.addr_a = d_x_fp8.addr(); gp.addr_b = d_wgu_fp8.addr(); gp.addr_c = d_gu_f32.addr();
+      gp.M = S; gp.N = 2u * Inter; gp.K = D;
+      gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32;
+      gp.trans_b = true;
+      stream.gemm(gp);
+    }
+    bias_scale_residual_epilogue(stream, cache, d_gu_f32.addr(), d_x_sc.addr(), d_wgu_sc.addr(),
+                                 AddrRef{}, AddrRef{}, d_gu_bf16.addr(),
+                                 S, 2u * Inter, DType::FP32, DType::BF16);
+    swiglu(stream, cache, d_gu_bf16.addr(), d_act_bf16.addr(), S, Inter, DType::BF16);
+    fp8_row_quant(stream, cache, d_act_bf16.addr(), d_act_fp8.addr(), d_act_sc.addr(),
+                  S, Inter, 240.0f);
+    {
+      GemmParams gp{};
+      gp.addr_a = d_act_fp8.addr(); gp.addr_b = d_wd_fp8.addr(); gp.addr_c = d_down_f32.addr();
+      gp.M = S; gp.N = D; gp.K = Inter;
+      gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32;
+      gp.trans_b = true;
+      stream.gemm(gp);
+    }
+    bias_scale_residual_epilogue(stream, cache, d_down_f32.addr(), d_act_sc.addr(), d_wd_sc.addr(),
+                                 AddrRef{}, d_x.addr(), d_out.addr(),
+                                 S, D, DType::FP32, DType::BF16);
+    auto fp8_exec = stream.end_capture();
+
+    stream.launch(fp8_exec);
+    stream.sync();
+
+    std::vector<uint16_t> h_out_bf(S * D);
+    dev.copy_d2h(h_out_bf.data(), d_out.addr(), h_out_bf.size() * 2u);
+    size_t bad_fin = 0;
+    if (!check_all_finite_bf16(h_out_bf.data(), h_out_bf.size(), &bad_fin)) {
+      fail_msg("4b. FP8 Transformer MLP finiteness", "non-finite output detected");
+    } else {
+      const auto got_all = from_bf16_vec(h_out_bf);
+      const std::vector<uint32_t> check_rows = {0u, 63u, 128u, 255u};
+      std::vector<float> got_s;
+      std::vector<double> ref_s;
+      for (uint32_t r : check_rows) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < D; ++c) ss += static_cast<double>(qx[r * D + c]) * qx[r * D + c];
+        const double inv = 1.0 / std::sqrt(ss / D + eps);
+        std::vector<double> n1(D);
+        for (uint32_t c = 0; c < D; ++c) n1[c] = qx[r * D + c] * inv * qg[c];
+        std::vector<double> gu(2u * Inter, 0.0);
+        for (uint32_t col = 0; col < 2u * Inter; ++col) {
+          double acc = 0.0;
+          for (uint32_t kk = 0; kk < D; ++kk) acc += n1[kk] * wgu_dq[static_cast<size_t>(col) * D + kk];
+          gu[col] = acc;
+        }
+        std::vector<double> act(Inter);
+        for (uint32_t c = 0; c < Inter; ++c) act[c] = silu_f64(gu[c]) * gu[Inter + c];
+        for (uint32_t col = 0; col < D; ++col) {
+          double acc = 0.0;
+          for (uint32_t kk = 0; kk < Inter; ++kk) acc += act[kk] * wd_dq[static_cast<size_t>(col) * Inter + kk];
+          got_s.push_back(got_all[static_cast<size_t>(r) * D + col]);
+          ref_s.push_back(acc + qx[static_cast<size_t>(r) * D + col]);
+        }
+      }
+      verify_vec_close("4b. FP8 Transformer MLP GraphExec", got_s, ref_s, 0.15, 0.12);
+    }
+
+    constexpr int kWarmup = 5, kIters = 20;
+    for (int i = 0; i < kWarmup; ++i) stream.launch(fp8_exec);
+    stream.sync();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) stream.launch(fp8_exec);
+    stream.sync();
+    auto t1 = std::chrono::steady_clock::now();
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+    const double flops = 2.0 * S * 3.0 * Inter * D;
+    std::printf("  [PERF] FP8 Transformer MLP (S=%u, D=%u, Inter=%u): e2e=%.1f us (%.1f TFLOPS effective)\n",
+                S, D, Inter, us, flops / (us * 1e6));
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const uint32_t mod_id = (argc > 1) ? static_cast<uint32_t>(std::atoi(argv[1])) : 2u;
+  std::printf("=== Test 06: Stage 2.5a L2 Ops + Codegen + SRAM FlashAttn + Transformer Layer (mod=%u) ===\n",
+              mod_id);
+
+  auto dev = Device::open(mod_id);
+  auto stream = dev->create_stream(StreamKind::Compute);
+
+  KernelCacheOptions kopts{};
+  kopts.jit_cache_dir = "/tmp/gaudirt_test06_jit_cache";
+  KernelCache cache(*dev, kopts);
+
+  run_section1_codegen(*dev, stream, cache);
+  run_section2_curated_aot(*dev, stream, cache);
+  run_section3_sram_attention(*dev, stream, cache);
+  run_section4_transformer_layer(*dev, stream, cache);
+
+  if (g_failures == 0) {
+    std::printf("\n=== Test 06: ALL STAGE 2.5a SILICON GATES PASSED ===\n");
+    return 0;
+  }
+  std::printf("\n=== Test 06: FAILED (%d failures) ===\n", g_failures);
+  return 1;
+}

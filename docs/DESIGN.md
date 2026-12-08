@@ -26,15 +26,17 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ L3  Upper Ecosystems (physically separate; NEVER leak into L0/L1)       │
+│ L3  Upper Ecosystems (physically separate; NEVER leak into L0/L1/L2)    │
 │     • Pure C++ inference engine (minimal latency)                       │
+│     • FlashInferGaudi (~500 LOC thin Python FlashInfer API over L2)     │
 │     • Thin torch-gaudirt (PrivateUse1 Eager + Graph Capture + compile)  │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ Pure C++20 public headers (zero HW/SCAL leak)
 ┌───────────────────────────────┴─────────────────────────────────────────┐
-│ L2  Programmable Compute Layer (eliminates 100+ hand-written kernels)   │
-│     • Minimal TPC-C fusion codegen (elementwise/reduction -> 1 ELF)     │
-│     • Curated ~5–8 algorithmic kernels (Attention / MoE / RoPE / TopK)  │
+│ L2  Programmable Compute & Serving Ops: libgaudirt_ops.so               │
+│     • KernelCache (AOT curated ELFs + multi-process SHA-256 JIT cache)  │
+│     • Minimal TPC-C Fusion Codegen (~500 LOC: Pointwise + RowReduce)    │
+│     • Curated Gaudi2 VPU/SRAM kernels (FlashInfer plan()/run() contract)│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ L1  Fixed-Function Silicon Primitives (Gaudi2 cuBLASLt + NCCL)          │
 │     • MME descriptor engine (named bitfields · full geometries · SB)    │
@@ -91,17 +93,21 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
      - Extends `Graph`'s deterministic interval hazard + transitive-reduction engine to all 3 compute engines (`EDMA`, `MME`, `TPC`) via `VIRTUAL_SOB_INDEX_EDMA`, enabling zero-HBM-spill **5×EDMA ↔ 2×MME ↔ 24×TPC** double-buffered SRAM streaming with zero manual syncs.
 3. **Scale-Up RDMA (`Comm`, zero `libhcl.so`)**: Direct `libibverbs` / `libhbldv` + NIC ARC queues + EDMA reduction synchronized via hardware Sync Manager SOBs — collectives live inside the same `Stream` / `Graph` without splitting graphs or bouncing to the CPU.
 
-### L2 — Programmable TPC-C Compute Layer
-- **Minimal TPC-C Fusion Codegen (~500 LOC)**: Compiles arbitrary contiguous elementwise / broadcast / cast / quant-dequant / row-reduction chains into a single vectorized `tpc-clang` ELF (content-hash cached, keeping intermediates in 256B VRF + 80 KB VLM), permanently eliminating proliferation of one-off hand-written elementwise kernels.
-- **Curated Algorithmic Kernels (~5–8 kernels)**: Hand-tuned silicon-roofline TPC-C kernels only where algorithms require non-trivial tiling/scheduling (Paged/Flash Attention, MXFP4/FP8 MoE stream, TopK router, RoPE/Recurrence).
+### L2 — Programmable Compute & FlashInfer-Aligned Serving Ops (`libgaudirt_ops.so`)
+- **Strict Separation**: Built as a standalone shared library (`libgaudirt_ops.so`) linking **only** `libgaudirt.so` via public `include/gaudirt/*.hpp` headers (zero `src/internal.hpp`, zero `scal.h`, zero `libtorch`, zero Python). Public headers live under `include/gaudirt/ops/`.
+- **`KernelCache` (AOT + Multi-Process Safe JIT)**: Curated kernels under `kernels/` are AOT-compiled by CMake (`tpc-clang -O2 -ffp-contract=off -mcpu=gaudi2`); Codegen-emitted kernels are SHA-256 hashed, cached per-`Device` in memory and atomically on disk (`tmp.<pid>.<tid>` → `rename()`).
+- **Minimal TPC-C Fusion Codegen (~500 LOC)**: Two composable vector-loop templates in FP32 VRF (`float64` × 2 = `bfloat128`):
+  1. `PointwiseGraph`: arbitrary N-in / M-out DAG with `Full2D` / `RowVec` / `ColVec` / `SplitHalf` (`gate_up`) broadcast + hot-patchable `SrfArg` scalars (covers `SwiGLU`, `GeGLU`, `SwiGLU-OAI/Clamp`, `Bias+RowScale+ColScale+Cast`, `ResidualAdd`, `AdaLN`, etc.).
+  2. `RowReduceGraph`: 64-lane dual-group row reduction (`Sum` / `SumSq` / `Max` / `AbsMax`) fused with an arbitrary pointwise epilogue (covers `RMSNorm+FP8RowQuant`, `RowSoftmax`, `LayerNorm`, etc.).
+- **Curated Gaudi2 VPU/SRAM Kernels & FlashInfer `plan()`/`run()` Contract**:
+  - Migrates the high-value, VPU/VLM-tuned kernels from `archive/v1.2-synapse` while stripping Synapse artifacts (`old_pool`/`state_in` dummy inputs, `tile_tag` hacks, `block_fp8_framework`, and duplicate variants).
+  - Every op takes `(Stream&, KernelCache&, ...)` with `AddrRef` + `SrfArg` + explicit workspace/SRAM slices — working identically in Eager, Graph Capture, and zero-recompile `PatchSlot` hot patching.
+  - Variable-length / Paged-KV Attention & MoE adopt FlashInfer's two-phase `plan()` / `run()` contract with explicit 48 MiB SRAM pipelines (`MME QK^T → SRAM → TPC Online Softmax → SRAM → MME PV`), enabling zero-duplication exposure in L3 `FlashInferGaudi`.
 
-### L3 — Thin PyTorch Binding (`torch-gaudirt`, Separate Package)
-- Physically isolated from `libgaudirt.so` (zero `libtorch` in `runtimes/GaudiRT`).
-- Maps PyTorch `PrivateUse1` directly onto L0/L1/L2 following the `torch.cuda` model:
-  - `CachingAllocator` → `Device::alloc_hbm` (tracking capture-local alloc/free lifetimes for automatic whole-tensor 48 MiB SRAM promotion of non-escaping intermediates);
-  - Eager ATen dispatch (~30–40 core LLM/MoE/DiT ops, fail-fast on unsupported ops, zero CPU fallback);
-  - `with torch.gaudi.graph(g):` → `Stream::begin_capture()` / `end_capture()` (`< 0.5 µs` replay, directly compatible with SGLang / vLLM `CudaGraphRunner`);
-  - Minimal `torch.compile` backend invoking L2 TPC-C fusion codegen + MME-Epilogue SRAM ping-pong lowering into `GraphExec` (zero `.recipe` files, zero Synapse).
+### L3 — Thin Python Ecosystems (`FlashInferGaudi` & `torch-gaudirt`, Separate Packages)
+- Physically isolated from `libgaudirt.so` and `libgaudirt_ops.so` (zero `libtorch` in `runtimes/GaudiRT`).
+- **`FlashInferGaudi`**: ~500 LOC thin Python binding exposing `libgaudirt_ops.so` under standard `flashinfer` APIs (`BatchPrefillWithPagedKVCacheWrapper`, `BatchDecodeWithPagedKVCacheWrapper`, `rmsnorm`, `fused_add_rmsnorm`, `silu_and_mul`, `apply_rope_with_cos_sin_cache_inplace`, `sampling`, `moe`), enabling SGLang / vLLM to run directly on bare-metal Gaudi2 with zero custom Synapse glue.
+- **`torch-gaudirt`**: Thin PyTorch `PrivateUse1` backend (`CachingAllocator` → `Device::alloc_hbm`, Eager ATen dispatch, `with torch.gaudi.graph(g):` → `Stream::begin_capture()/end_capture()`, minimal `torch.compile` lowering to L2 Codegen + SRAM ping-pong `GraphExec`).
 
 ---
 
@@ -111,9 +117,11 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
 | :--- | :--- | :--- | :---: |
 | **Stage 0** | Purge Synapse/HCL/PrivateUse1; prove bare-metal Device, PDMA, 24×TPC, MME BF16/FP8, 48 MiB SRAM Virtual SOB ping-pong | `ldd` zero-Synapse guard; 4/4 CTest PASS; 323.9T BF16 / 735.9T FP8; `0.45 µs` launch | **Done** (`664031f`) |
 | **Stage 1** | **L0 Finalization & Hardening**: Private `src/hw/`, clean CUDA-like `Device`/`Stream`/`Event`, Eager + Capture unified API, deterministic automatic RAW/WAR Virtual SOB engine with transitive reduction & runtime alias guard, race-free `base[0]/base[1]` hot parameter patching, end-to-end RAII ownership to completion, exclusive physical queue ownership, move-safe `Event`, strict full-buffer numerical verification, host-only CI (`-DGAUDIRT_BUILD_DEVICE=OFF`) | 2/2 pure-host CI + 7/7 Mod 2 CTests PASS (0 warnings); zero HW headers in `include/gaudirt/`; 6-tile SRAM ping-pong exact `10` auto-SOBs (`0.479 µs` submit, `22.69 µs` HW); `326.1T` BF16 / `738.0T` FP8; unsynced hot-patch `1.643 µs/run` (small 3.6 KiB) & `1.028 µs/run` (256-act graph: `375 KiB` static `base[0]` + `1.47 KiB` ring `base[1]`) | **Done** |
-| **Stage 2** | **L1 Single-Card Full Silicon**: Named MME bitfields (`src/hw/mme_regs.hpp`), table-driven 3 geometries (`4w×1h` / `2w×2h` / `1w×4h`) + Roofline/SB-port auto-picker, symmetric A/B-SB reuse, K-chunked on-chip EU FP32 accumulation (`K=5120`), 3D BMM (`OUTER_LOOP`), hardware AXI RMW `accumulate` / Split-K; 5×EDMA (`edma_copy` / `edma_copy_2d`) integrated into `Stream` & `Graph` 3-engine auto-SOB | 2/2 pure-host CI + 8/8 Mod 2 CTests PASS (0 warnings); all 13 geometry×dtype×layout + B-SB/A-SB K-chunk + RMW Split-K + 3D BMM verified under strict full-buffer `numeric_check`; `N=K=5120` Roofline: BF16 **374.8 TFLOPS** (86.8% peak) / FP8 **784.9 TFLOPS** (90.7% peak) / Decode **1.78–2.03 TB/s** (`4w1h` 2.3× faster than `1w4h`); 5×EDMA 1D & 2D bit-exact at **881–949 GB/s** HBM↔SRAM; 6-tile **5×EDMA ↔ 2×MME ↔ 24×TPC** SRAM ping-pong (26 auto-SOBs, 2.0 MiB SRAM, zero manual syncs) PASS | **Done** |
-| **Stage 3** | **L1 Multi-Card `Comm` (Zero `libhcl.so`)**: Bare-metal Scale-Up RDMA over `ibverbs`/`hbldv` + NIC ARC + EDMA reduction synchronized inside `Stream`/`Graph` | 4-card / 8-card AllReduce, ReduceScatter, AllGather, AllToAll bit-exact + BW & small-message latency benchmarks | Planned |
-| **Stage 4** | **L2 TPC-C Fusion Codegen + L3 `torch-gaudirt` & End-to-End Model Validation**: ~500 LOC pointwise/reduction codegen + thin `PrivateUse1` (Eager + Graph Capture + light compile) + real multi-card LLM/MoE validation | Bit-exact codegen vs FP32 ref; multi-card real LLM end-to-end TTFT, TPOT, and high-concurrency throughput | Planned |
+| **Stage 2** | **L1 Single-Card Full Silicon + Hardening**: Named MME bitfields (`src/hw/mme_regs.hpp`), table-driven 3 geometries (`4w×1h` / `2w×2h` / `1w×4h`) + Roofline/SB-port auto-picker, symmetric A/B-SB reuse, K-chunked on-chip EU FP32 accumulation (`K=5120`), alignment-safe `!trans_b` B-SB, 3D BMM (`OUTER_LOOP`), hardware AXI RMW `accumulate` / Split-K; 5×EDMA (`edma_copy` / `edma_copy_2d`) integrated into 3-engine auto-SOB; per-engine-group `UPDATE_RECIPE_BASE_V2`; persistent per-queue CCB/`PI`; zero-alloc drain quarantine | 2/2 pure-host CI + 8/8 Mod 2 CTests PASS (0 warnings); `N=K=5120` Roofline: BF16 **374.8 TFLOPS** (86.8% peak) / FP8 **784.9 TFLOPS** (90.7% peak) / Decode **1.78–2.03 TB/s**; 5×EDMA **881–949 GB/s**; Static-EDMA + Dynamic-MME/TPC **3.5 µs** submit / **8.0–12.2 µs** e2e (12–18× faster); dual `UpdateBase3Cmd` + host/HBM ring wraps PASS | **Done** (`8decc61`) |
+| **Stage 2.5a** | **L2 Core (`libgaudirt_ops.so`) + Fusion Codegen + Dense/Attention/Sampling Ops**: `KernelCache` (AOT + multi-process SHA-256 JIT), ~500 LOC Pointwise & 1/2-stage RowReduce TPC-C Codegen, 19 de-Synapsed 0-LUT Tier-1 AOT kernels (`norm`, `fp8_row_quant`, true in-place `rotary_pos`/`kv_store_inplace`, `kv_gather_3d`, SRAM-native `sram_pack_tile`/`sram_online_{softmax,merge,finalize}`, `argmax`/`sample_vocab`/`apply_vocab_bitmask`), FlashInfer-aligned `AttentionPlan::plan()` + 48 MiB SRAM `flash_attention_sram` / `paged_attention_sram` | 3/3 pure-host CI + 11/11 Mod 2 CTests PASS (0 warnings); `readelf -d libgaudirt_ops.so` proves zero direct `libscal`/`libhl-thunk`/`libSynapse` deps; 19/19 AOT kernels audited 0-LUT; 7/7 Codegen ops + all Tier-1 AOT ops + 5/5 SRAM FlashAttn/PagedAttn cases PASS FP64; **Full BF16 Transformer Layer** (`S=256, D=2048, Hq=16, Hkv=4, Inter=4096`) in ONE hot-patchable `GraphExec` (`MME=15, TPC=10, VSOB=13`): 3× unsynced hot-patch PASS, **`3.2 µs` set+launch, `234.7 µs` e2e (`78.9 TFLOPS`)**; **FP8 Transformer MLP `GraphExec`**: PASS, **`140.5 µs` e2e (`91.7 TFLOPS`)** | **Done** |
+| **Stage 2.5b** | **L2 MoE/MXFP4 + Linear Attention/SSM Tier-2 Migration**: `moe_router_topk`, `moe_stream_up/down` (+MXFP4 LUT), `mxfp4_dequant*`, `dequant_fp8_g32`, cleaned MoE prefill tables/quant; `gdn_recurrent`, `kda_recurrent`, `gdn_wy_*`, true in-place `causal_conv1d_fn/update`, `mamba_slot_op` | Mod 2 FP64 accuracy + Roofline for MoE Block (Decode VPU-stream & Prefill MME) + GDN/Conv1d Block | Planned |
+| **Stage 3** | **L1 Multi-Card `Comm` (Zero `libhcl.so`) + Device-Side Cross-Stream SOB**: Bare-metal Scale-Up RDMA over `ibverbs`/`hbldv` + NIC ARC + EDMA reduction synchronized inside `Stream`/`Graph` | 4-card / 8-card AllReduce, ReduceScatter, AllGather, AllToAll bit-exact + BW & small-message latency + comm/compute overlap benchmarks | Planned |
+| **Stage 4** | **L3 `FlashInferGaudi` + `torch-gaudirt` & End-to-End Multi-Card Model Validation**: Thin Python `flashinfer` drop-in over `libgaudirt_ops.so` + thin `PrivateUse1` (Eager + Graph Capture + light compile) + real multi-card LLM/MoE serving | Multi-card real LLM end-to-end TTFT, TPOT, and high-concurrency throughput vs baseline | Planned |
 
 ---
 

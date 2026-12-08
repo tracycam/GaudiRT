@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "gaudirt/device.hpp"
+#include "gaudirt/graph.hpp"
+#include "gaudirt/stream.hpp"
+#include "gaudirt/types.hpp"
+#include "gaudirt/ops/attention_plan.hpp"
+#include "gaudirt/ops/codegen.hpp"
+#include "gaudirt/ops/kernel_cache.hpp"
+
+namespace gaudirt::ops {
+
+// =============================================================================
+// Generic Codegen Kernel Launchers (work identically in Eager & Stream Capture)
+// =============================================================================
+void launch_pointwise(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs = {});
+
+void launch_row_reduce(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    uint32_t rows,
+    const std::vector<SrfArg>& srfs = {});
+
+// =============================================================================
+// Codegen-Powered Fused Operators (compiled & cached via KernelCache)
+// =============================================================================
+void swiglu(Stream& stream, KernelCache& cache,
+            AddrRef gate_up, AddrRef out,
+            uint32_t rows, uint32_t inter_dim,
+            DType dtype = DType::BF16);
+
+void geglu(Stream& stream, KernelCache& cache,
+           AddrRef gate_up, AddrRef out,
+           uint32_t rows, uint32_t inter_dim,
+           DType dtype = DType::BF16,
+           bool approx_tanh = true);
+
+void swiglu_oai(Stream& stream, KernelCache& cache,
+                AddrRef gate_up, AddrRef out,
+                uint32_t rows, uint32_t inter_dim,
+                float alpha = 1.702f, float limit = 7.0f,
+                DType dtype = DType::BF16);
+
+void residual_add(Stream& stream, KernelCache& cache,
+                  AddrRef a, AddrRef b, AddrRef out,
+                  uint32_t rows, uint32_t cols,
+                  DType dtype = DType::BF16);
+
+// Fused FP8 GEMM dequant / epilogue:
+//   out = x * [row_scale] * [col_scale] + [bias] + [residual]
+// Pass AddrRef{0} for any unused optional operand; Codegen specializes the DAG.
+// `row_scale` is FP32 {1, rows}; `col_scale` is FP32 {cols}; `bias` is `bias_dtype` {cols};
+// `residual` is `out_dtype` {cols, rows}.
+void bias_scale_residual_epilogue(
+    Stream& stream, KernelCache& cache,
+    AddrRef x,
+    AddrRef row_scale,
+    AddrRef col_scale,
+    AddrRef bias,
+    AddrRef residual,
+    AddrRef out,
+    uint32_t rows, uint32_t cols,
+    DType in_dtype = DType::FP32,
+    DType out_dtype = DType::BF16,
+    DType bias_dtype = DType::BF16);
+
+void row_softmax(Stream& stream, KernelCache& cache,
+                 AddrRef in, AddrRef out,
+                 uint32_t rows, uint32_t cols,
+                 DType in_dtype = DType::BF16,
+                 DType out_dtype = DType::BF16);
+
+// Single-kernel 2-stage fused RMSNorm + Dynamic Per-Row FP8_143 Quantize:
+//   norm = (x / sqrt(mean(x^2) + eps)) * (gamma + weight_offset)
+//   row_scale = max(max(|norm|) / fp8_max, 1e-30)
+//   out_fp8 = fp8_143(clamp(norm / row_scale, -fp8_max, fp8_max))
+void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
+                        AddrRef x, AddrRef gamma,
+                        AddrRef out_fp8, AddrRef out_row_scale,
+                        uint32_t rows, uint32_t cols,
+                        float eps = 1e-6f,
+                        float weight_offset = 0.0f,
+                        float fp8_max = 240.0f);
+
+// =============================================================================
+// Curated Gaudi2 AOT Operators (zero Synapse; VLM / SIMD-handcrafted)
+// =============================================================================
+
+// BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
+void rms_norm(Stream& stream, KernelCache& cache,
+              AddrRef x, AddrRef gamma, AddrRef out,
+              uint32_t rows, uint32_t cols,
+              float eps = 1e-6f, float weight_offset = 0.0f);
+
+// BF16 Fused Residual-Add + RMSNorm:
+//   residual_out = bf16(x + residual), norm_out = rms_norm(residual_out, gamma)
+// Supports in-place when residual_out == residual. AOT for cols <= 8192; Codegen fallback for > 8192.
+void fused_add_rms_norm(Stream& stream, KernelCache& cache,
+                        AddrRef x, AddrRef residual, AddrRef gamma,
+                        AddrRef residual_out, AddrRef norm_out,
+                        uint32_t rows, uint32_t cols,
+                        float eps = 1e-6f, float weight_offset = 0.0f);
+
+// BF16 Gated RMSNorm (SiLU or Sigmoid gate, norm_before_gate true/false, BF16 or FP32 gamma).
+void rms_norm_gated(Stream& stream, KernelCache& cache,
+                    AddrRef x, AddrRef gate, AddrRef gamma, AddrRef out,
+                    uint32_t rows, uint32_t cols,
+                    float eps = 1e-6f,
+                    bool sigmoid_gate = false,
+                    bool norm_before_gate = true,
+                    bool gamma_f32 = false);
+
+// Fast per-row dynamic FP8_143 quantization (32 KiB VLM 1-pass for cols <= 16384).
+void fp8_row_quant(Stream& stream, KernelCache& cache,
+                   AddrRef x_bf16, AddrRef out_fp8, AddrRef out_row_scale,
+                   uint32_t rows, uint32_t cols,
+                   float fp8_max = 240.0f);
+
+// Fused Q+K Rotary Position Embedding (supports true in-place when q_out == q / k_out == k).
+//   query/query_out : [num_tokens, num_q_heads * head_dim] BF16
+//   key/key_out     : [num_tokens, num_kv_heads * head_dim] BF16
+//   positions       : [num_tokens] INT32
+//   cos_sin_cache   : [max_pos, rotary_dim] BF16 ([cos[0..half-1], sin[0..half-1]])
+void rotary_pos(Stream& stream, KernelCache& cache,
+                AddrRef query, AddrRef key,
+                AddrRef positions, AddrRef cos_sin_cache,
+                AddrRef query_out, AddrRef key_out,
+                uint32_t num_tokens,
+                uint32_t num_q_heads, uint32_t num_kv_heads,
+                uint32_t head_dim, uint32_t rotary_dim,
+                uint32_t max_pos,
+                bool is_neox = true);
+
+// True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
+//   key, value       : [num_tokens, num_kv_heads, head_dim] BF16
+//   slots            : [num_tokens] INT32 (negative slots skipped cleanly)
+//   k_cache, v_cache : [max_slots, num_kv_heads, head_dim] BF16 (ReadWrite)
+void kv_store_inplace(Stream& stream, KernelCache& cache,
+                      AddrRef key, AddrRef value, AddrRef slots,
+                      AddrRef k_cache, AddrRef v_cache,
+                      uint32_t num_tokens, uint32_t num_kv_heads,
+                      uint32_t head_dim, uint32_t max_slots);
+
+// 3D Head-major KV gather: pool[capacity, head_dim] + indices[batch, kv_len] -> out[batch, kv_len, head_dim].
+// `kv_len` must be a multiple of 64; `head_dim` in {64, 128, 256}.
+void kv_gather_3d(Stream& stream, KernelCache& cache,
+                  AddrRef pool, AddrRef indices, AddrRef out,
+                  uint32_t head_dim, uint32_t capacity,
+                  uint32_t kv_len, uint32_t batch);
+
+// Two-stage exact Argmax (PyTorch first-tie and first-NaN semantics).
+// `workspace` must hold at least `argmax_workspace_bytes(rows, cols)` bytes.
+void argmax(Stream& stream, KernelCache& cache,
+            AddrRef logits, AddrRef workspace, AddrRef out_indices,
+            uint32_t rows, uint32_t cols,
+            DType dtype = DType::BF16);
+
+// Packed INT32 vocabulary bitmask (bit=1 allowed, bit=0 -> -inf). Supports in-place.
+void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
+                         AddrRef logits_in, AddrRef bitmask, AddrRef logits_out,
+                         uint32_t rows, uint32_t vocab_size,
+                         uint32_t mask_words, uint32_t active_cols,
+                         bool mask_tail = true,
+                         DType dtype = DType::FP32);
+
+// Pure-VPU fused Top-K + Top-P + Min-P + Temperature + deterministic Philox-4x32-10 sampler.
+//   logits       : [rows, vocab_size] (BF16 or FP32)
+//   temperatures : [rows] FP32
+//   top_ps       : [rows] FP32
+//   top_ks       : [rows] INT32
+//   min_ps       : [rows] FP32
+//   seeds        : [rows, 2] INT32 (seed0, seed1)
+//   out_ids      : [rows] INT32
+void sample_vocab(Stream& stream, KernelCache& cache,
+                  AddrRef logits, AddrRef temperatures, AddrRef top_ps,
+                  AddrRef top_ks, AddrRef min_ps, AddrRef seeds,
+                  AddrRef out_ids,
+                  uint32_t rows, uint32_t vocab_size,
+                  DType dtype = DType::BF16,
+                  bool nan_to_neg_inf = true);
+
+// =============================================================================
+// 48 MiB On-Chip SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+// =============================================================================
+// All intermediates (Q/K/V tiles, FP32 scores, BF16 probs, FP32 PV, running max/sum/acc)
+// stay strictly inside 48 MiB on-chip SRAM with ZERO HBM spills; SramArena mark is
+// cleanly restored on return. Uses hardware MME 3D BMM stride_b=0 GQA broadcast.
+void flash_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                          const AttentionPlan& plan,
+                          AddrRef q, AddrRef k, AddrRef v, AddrRef out);
+
+// FlashInfer-aligned Paged Attention: gathers paged NHD KV cache
+// `[max_slots, num_kv_heads, head_dim]` straight into 48 MiB SRAM via `kv_gather_3d_bf16`
+// using pre-planned `gather_indices` (`[num_kv_tiles, num_kv_heads, tile_k]` INT32).
+void paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                          const AttentionPlan& plan,
+                          AddrRef q,
+                          AddrRef k_cache, AddrRef v_cache,
+                          AddrRef gather_indices, uint32_t max_slots,
+                          AddrRef out);
+
+}  // namespace gaudirt::ops

@@ -65,7 +65,19 @@ ParsedElf parse_elf_typed(const uint8_t* data, size_t size) {
     } else if ((std::strcmp(name, ".tpc_metadata") == 0 ||
                 std::strcmp(name, ".tpc_metadata_g2") == 0) &&
                s.sh_offset + s.sh_size <= size && s.sh_size >= 16) {
-      out.small_vlm = (data[s.sh_offset + 12] != 0);
+      // TPCMetadataSection (v20): offset 0..3 = version, offset 4 = specialFunctionUsed.
+      // Bare-metal libscal.so does NOT upload Synapse SFU lookup tables into
+      // TPC LUT_FUNC*_BASE_ADDR (they remain 0x0), so executing lookup_1c/lookup_2c
+      // causes an immediate MMU page fault on Gaudi2. Reject SFU-LUT ELFs up front;
+      // use pure-VPU math (tpc_math_safe.h + v_*_reduce_nolut_*) instead.
+      const bool sfu_used = (data[s.sh_offset + 4] != 0);
+      if (sfu_used) {
+        throw std::runtime_error(
+            "TPC ELF uses Gaudi2 SFU lookup tables (specialFunctionUsed=1), which are "
+            "unmapped in zero-Synapse SCAL mode; compile with pure-VPU math "
+            "(tpc_math_safe.h / v_*_reduce_nolut_*) so specialFunctionUsed=0");
+      }
+      out.small_vlm = false;
     }
   }
 

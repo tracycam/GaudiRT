@@ -880,12 +880,32 @@ PackedGraph pack_single_gemm(const GemmParams& params) {
   return pack_ops(mme_ops, {}, {});
 }
 
+void validate_tpc_launch_grid(const TpcLaunchParams& params) {
+  uint64_t total_boxes = 1u;
+  for (int d = 0; d < 5; ++d) {
+    if (params.grid[d] == 0u || params.box[d] == 0u) {
+      throw std::invalid_argument(
+          "TpcLaunchParams: grid and box dimensions must all be > 0");
+    }
+    const uint64_t boxes_d =
+        (static_cast<uint64_t>(params.grid[d]) + params.box[d] - 1ull) /
+        params.box[d];
+    total_boxes *= boxes_d;
+    if (total_boxes > 24ull) {
+      throw std::invalid_argument(
+          "TpcLaunchParams: total index-space boxes exceed 24 Gaudi2 TPC cores "
+          "(each TPC core executes at most 1 box per WD_FENCE_AND_EXE; increase box[d])");
+    }
+  }
+}
+
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
                             const TpcLaunchParams& params) {
   if (!kernel) throw std::invalid_argument("Invalid TpcKernel");
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
+  validate_tpc_launch_grid(params);
   for (const auto& t : tensors) {
     if (t.addr.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
@@ -1086,6 +1106,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
   if (!kernel) throw std::invalid_argument("Invalid TpcKernel");
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
+  validate_tpc_launch_grid(params);
   if (impl_->tpc_ops.size() >= 1023u) {
     throw std::runtime_error("Graph exceeds 1023 TPC virtual SOB limit");
   }

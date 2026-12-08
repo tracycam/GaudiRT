@@ -139,5 +139,26 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 - **Hard Rule**: Bind each physical SCAL queue's 128 KiB `ccb_buf` **once** for the lifetime of `Device::Impl` (`PhysicalQueueState`) and persist its monotonic `pi`, `expected_target`, and `completed_target` across `Stream` create/destroy cycles. Never free or rebind a physical stream's CCB until `Device::~Device()`.
 - **Verification**: [src/internal.hpp](../src/internal.hpp), [src/stream.cpp](../src/stream.cpp), [src/device.cpp](../src/device.cpp), verified by `test_01_device_pdma` (5× consecutive `DmaH2D(0)` destroy/re-acquire cycles with asymmetric `memset_u32`).
 
+---
+
+## 14. Gaudi2 TPC ARC `WD_FENCE_AND_EXE` Dispatches At Most 24 Index-Space Boxes (1 Box/Core)
+
+- **Symptom**: A TPC kernel launched with `prod_d(ceil(grid[d] / box[d])) > 24` (e.g., `rows = 128, box = 3` → 43 boxes) completes with exit status 0, produces exact numerical output on the first 24 boxes (`rows 0..71`), and **silently skips all boxes `>= 24`** (`rows 72..127` untouched).
+- **Root Cause**: Gaudi2 TPC ARC work-distribution firmware (`tpc_wd_ctxt_t::ist`) uses static 1-box-per-core assignment (`box_id = (tpc_id - shuffle_index) mod 24`) across the 24 compute TPC cores rather than looping over excess boxes.
+- **Hard Rule**: Always enforce `grid[d] > 0`, `box[d] > 0`, and `prod_{d=0..4}(ceil(grid[d] / box[d])) <= 24` at TPC op validation time (`validate_tpc_launch_grid` in `Graph::add_tpc` and `pack_single_tpc`), rejecting oversized grids before submission instead of silently dropping work.
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/ops/ops.cpp](../src/ops/ops.cpp), verified across all 24×TPC Codegen, AOT, and SRAM Attention kernels in `test_06_stage2_5a_ops_transformer`.
+
+---
+
+## 15. Bare-Metal `libscal.so` Leaves TPC SFU `LUT_FUNC*_BASE_ADDR` Unmapped (`0x0`) & `.tpc_metadata` Offset 4 vs 12
+
+- **Symptom**: Launching any TPC ELF that executes Gaudi2 SFU lookup instructions (`lookup_1c` / `lookup_2c`, emitted by `v_rsqrt_f32`, `v_f32_reduce_add`, `v_f32_reduce_max`, `v_i32_reduce_min`, etc.) triggers an immediate MMU page fault and card reset (`scal_completion_group_wait failed (rc=-1)`). Separately, reading `.tpc_metadata` offset 12 reads `scalarNum` (SRF count) instead of `specialFunctionUsed` (offset 4), wrongly setting `kernel_config.small_vlm = 1` (16 KiB VLM cap) on 0-LUT 32 KiB VLM kernels.
+- **Root Cause**:
+  1. In Synapse, `libSynapse.so` uploads the SFU lookup tables into HBM and programs `TPC_CFG_LUT_FUNC{32,64,128,256}_BASE{,2}_ADDR_LO/HI`. Bare-metal `libscal.so` leaves those registers at `0x0`, so any hardware `lookup_*` instruction faults at HBM address `0`.
+  2. In `TPCMetadataSection` v20 (`0x14`), byte offset `0..3` is `version`, byte offset `4` is `specialFunctionUsed`, bytes `8..11` are `march = 4` (Gaudi2), and byte offset `12` is `scalarNum`.
+- **Hard Rule**: Keep all bare-metal GaudiRT TPC kernels 100% SFU-LUT-free (`specialFunctionUsed == 0`) using pure-VPU math (`kernels/common/tpc_math_safe.h` and `v_*_reduce_nolut_*`), which also unlocks the full 64 KiB VLM (`small_vlm = 0`) and eliminates SFU LUT discontinuities. Fail fast in `TpcKernel::load_bytes()` if `.tpc_metadata` byte 4 (`specialFunctionUsed`) is non-zero.
+- **Verification**: [src/tpc_elf.cpp](../src/tpc_elf.cpp), [kernels/common/norm_math.h](../kernels/common/norm_math.h), [kernels/norm/rms_norm_bf16.c](../kernels/norm/rms_norm_bf16.c), [kernels/sampling/argmax_parts.h](../kernels/sampling/argmax_parts.h); all 19 AOT kernels audited `specialFunctionUsed == 0` and verified on Mod 2 in `test_06_stage2_5a_ops_transformer`.
+
+
 
 
