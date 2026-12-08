@@ -1203,4 +1203,209 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   }
 }
 
+void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                  AddrRef x, AddrRef gamma,
+                  AddrRef w_gate_up_fp8, AddrRef w_gate_up_scale,
+                  AddrRef w_down_fp8, AddrRef w_down_scale,
+                  AddrRef residual, AddrRef out,
+                  uint32_t rows, uint32_t hidden_dim, uint32_t inter_dim,
+                  float eps, float weight_offset, float fp8_max) {
+  check_tpc_dim_i32(rows, "fp8_mlp_sram", "rows");
+  check_tpc_dim_i32(hidden_dim, "fp8_mlp_sram", "hidden_dim");
+  check_tpc_dim_i32(static_cast<uint64_t>(inter_dim) * 2ull, "fp8_mlp_sram", "2 * inter_dim");
+  if (!has_addr(x) || !has_addr(gamma) || !has_addr(w_gate_up_fp8) ||
+      !has_addr(w_gate_up_scale) || !has_addr(w_down_fp8) ||
+      !has_addr(w_down_scale) || !has_addr(out)) {
+    throw std::invalid_argument("fp8_mlp_sram: null device address");
+  }
+  if (fp8_max <= 0.0f || fp8_max > 240.0f || !std::isfinite(fp8_max)) {
+    throw std::invalid_argument("fp8_mlp_sram: fp8_max must be finite in (0, 240]");
+  }
+
+  auto align_up = [](size_t n, size_t a) -> size_t { return (n + a - 1u) & ~(a - 1u); };
+  struct MlpSlot {
+    AddrRef gu_f32, x_fp8, act_bf16, act_fp8, down_f32, x_sc, act_sc;
+  };
+  auto slot_bytes_for = [&](uint32_t m) -> size_t {
+    const size_t gu_bytes = static_cast<size_t>(m) * 2u * inter_dim * 4u;
+    const size_t x_fp8_bytes = static_cast<size_t>(m) * hidden_dim;
+    const size_t act_bf16_bytes = static_cast<size_t>(m) * inter_dim * 2u;
+    const size_t act_fp8_bytes = static_cast<size_t>(m) * inter_dim;
+    const size_t down_f32_bytes = static_cast<size_t>(m) * hidden_dim * 4u;
+    const size_t region0 = std::max(gu_bytes, align_up(act_fp8_bytes, 256u) + down_f32_bytes);
+    const size_t region1 = std::max(x_fp8_bytes, act_bf16_bytes);
+    const size_t sc_bytes = align_up(static_cast<size_t>(m) * 4u, 256u);
+    return align_up(align_up(region0, 256u) + align_up(region1, 256u) + 2u * sc_bytes, 256u);
+  };
+  auto build_slot = [&](AddrRef base, uint32_t m) -> MlpSlot {
+    const size_t gu_bytes = static_cast<size_t>(m) * 2u * inter_dim * 4u;
+    const size_t x_fp8_bytes = static_cast<size_t>(m) * hidden_dim;
+    const size_t act_bf16_bytes = static_cast<size_t>(m) * inter_dim * 2u;
+    const size_t act_fp8_bytes = static_cast<size_t>(m) * inter_dim;
+    const size_t down_f32_bytes = static_cast<size_t>(m) * hidden_dim * 4u;
+    const size_t region0 = std::max(gu_bytes, align_up(act_fp8_bytes, 256u) + down_f32_bytes);
+    const size_t region1 = std::max(x_fp8_bytes, act_bf16_bytes);
+    const size_t sc_bytes = align_up(static_cast<size_t>(m) * 4u, 256u);
+
+    const size_t off_region1 = align_up(region0, 256u);
+    const size_t off_down = align_up(act_fp8_bytes, 256u);
+    const size_t off_x_sc = align_up(off_region1 + region1, 256u);
+    const size_t off_act_sc = off_x_sc + sc_bytes;
+
+    MlpSlot sl{};
+    sl.gu_f32   = base;
+    sl.act_fp8  = base;                                          // dead gu_f32 reused after dequant_swiglu
+    sl.down_f32 = base + static_cast<int64_t>(off_down);         // disjoint from act_fp8 inside region0
+    sl.x_fp8    = base + static_cast<int64_t>(off_region1);      // dead after GateUp GEMM
+    sl.act_bf16 = base + static_cast<int64_t>(off_region1);      // reuses dead x_fp8 after GateUp GEMM
+    sl.x_sc     = base + static_cast<int64_t>(off_x_sc);
+    sl.act_sc   = base + static_cast<int64_t>(off_act_sc);
+    return sl;
+  };
+
+  // Pick tile_m & slot count based on rows and available 48 MiB SRAM:
+  //   - rows <= 256: prefer 1-slot whole-batch in SRAM (avoids small-M tiling overhead)
+  //   - rows >  256: prefer 2-slot Ping-Pong with largest tile_m <= min(512, ceil(rows/2))
+  //                  that fits 2 disjoint slots in sram.remaining(); falls back to 1-slot tiled
+  //                  only if 2 slots cannot fit even at tile_m=64.
+  const size_t avail = sram.remaining();
+  uint32_t tile_m = 0u;
+  bool use_ping_pong = false;
+
+  if (rows > 256u) {
+    const uint32_t max_pp_m = std::min<uint32_t>(512u, div_ceil(rows, 2u));
+    // Try preferred power-of-2 / aligned tile sizes down to 64.
+    const uint32_t cands[] = {max_pp_m, 512u, 384u, 256u, 192u, 128u, 64u};
+    for (uint32_t cand : cands) {
+      if (cand == 0u || cand > max_pp_m) continue;
+      if (div_ceil(rows, cand) < 2u) continue;
+      if (2u * slot_bytes_for(cand) <= avail) {
+        tile_m = cand;
+        use_ping_pong = true;
+        break;
+      }
+    }
+  }
+  if (!use_ping_pong) {
+    const uint32_t cands[] = {rows, 512u, 384u, 256u, 192u, 128u, 64u, 32u, 16u, 1u};
+    for (uint32_t cand : cands) {
+      if (cand == 0u || cand > rows) continue;
+      if (slot_bytes_for(cand) <= avail) {
+        tile_m = cand;
+        break;
+      }
+    }
+  }
+  if (tile_m == 0u) {
+    throw std::invalid_argument(
+        "fp8_mlp_sram: insufficient remaining SRAM even for 1 single-row slot");
+  }
+
+  std::vector<uint32_t> offs, lens;
+  for (uint32_t r = 0u; r < rows; r += tile_m) {
+    offs.push_back(r);
+    lens.push_back(std::min(tile_m, rows - r));
+  }
+  const uint32_t num_tiles = static_cast<uint32_t>(offs.size());
+
+  // Pre-flight capture Virtual SOB check so budget overflows fail before polluting Stream.
+  if (stream.is_capturing()) {
+    const size_t need_tpc = static_cast<size_t>(num_tiles) * 4u;
+    size_t need_mme = 0u;
+    for (uint32_t t = 0u; t < num_tiles; ++t) {
+      GemmParams g1{};
+      g1.addr_a = 0x100000ull; g1.addr_b = 0x200000ull; g1.addr_c = 0x300000ull;
+      g1.M = lens[t]; g1.N = 2u * inter_dim; g1.K = hidden_dim;
+      g1.dtype_in = DType::FP8_143; g1.dtype_out = DType::FP32; g1.trans_b = true;
+      GemmParams g2{};
+      g2.addr_a = 0x100000ull; g2.addr_b = 0x200000ull; g2.addr_c = 0x300000ull;
+      g2.M = lens[t]; g2.N = hidden_dim; g2.K = inter_dim;
+      g2.dtype_in = DType::FP8_143; g2.dtype_out = DType::FP32; g2.trans_b = true;
+      need_mme += count_gemm_activations(g1) + count_gemm_activations(g2);
+    }
+    check_capture_attention_budget(stream, need_tpc, need_mme, "fp8_mlp_sram");
+  }
+
+  const size_t sram_mark = sram.mark();
+  struct SramGuard {
+    SramArena& arena;
+    size_t mark;
+    ~SramGuard() { arena.restore(mark); }
+  } guard{sram, sram_mark};
+
+  const size_t sb = slot_bytes_for(tile_m);
+  const MlpSlot s0 = build_slot(AddrRef(sram.alloc(sb, 256u)), tile_m);
+  const MlpSlot s1 = use_ping_pong ? build_slot(AddrRef(sram.alloc(sb, 256u)), tile_m) : s0;
+  const bool use_res = has_addr(residual);
+  const int64_t row_bf16_bytes = static_cast<int64_t>(hidden_dim) * 2ll;
+
+  auto emit_stageA = [&](uint32_t tok_off, uint32_t m, const MlpSlot& sl) {
+    const AddrRef x_tile = x + static_cast<int64_t>(tok_off) * row_bf16_bytes;
+    rms_norm_fp8_quant(stream, cache, x_tile, gamma, sl.x_fp8, sl.x_sc,
+                       m, hidden_dim, eps, weight_offset, fp8_max);
+    GemmParams gp{};
+    gp.addr_a = sl.x_fp8;
+    gp.addr_b = w_gate_up_fp8;
+    gp.addr_c = sl.gu_f32;
+    gp.M = m;
+    gp.N = 2u * inter_dim;
+    gp.K = hidden_dim;
+    gp.dtype_in = DType::FP8_143;
+    gp.dtype_out = DType::FP32;
+    gp.trans_b = true;
+    stream.gemm(gp);
+  };
+
+  auto emit_stageB = [&](uint32_t m, const MlpSlot& sl) {
+    dequant_swiglu(stream, cache, sl.gu_f32, sl.x_sc, w_gate_up_scale,
+                   sl.act_bf16, m, inter_dim, DType::FP32, DType::BF16);
+    fp8_row_quant(stream, cache, sl.act_bf16, sl.act_fp8, sl.act_sc,
+                  m, inter_dim, fp8_max);
+    GemmParams gp{};
+    gp.addr_a = sl.act_fp8;
+    gp.addr_b = w_down_fp8;
+    gp.addr_c = sl.down_f32;
+    gp.M = m;
+    gp.N = hidden_dim;
+    gp.K = inter_dim;
+    gp.dtype_in = DType::FP8_143;
+    gp.dtype_out = DType::FP32;
+    gp.trans_b = true;
+    stream.gemm(gp);
+  };
+
+  auto emit_stageC = [&](uint32_t tok_off, uint32_t m, const MlpSlot& sl) {
+    const AddrRef res_tile = use_res
+        ? (residual + static_cast<int64_t>(tok_off) * row_bf16_bytes)
+        : AddrRef{};
+    const AddrRef out_tile = out + static_cast<int64_t>(tok_off) * row_bf16_bytes;
+    bias_scale_residual_epilogue(stream, cache, sl.down_f32, sl.act_sc, w_down_scale,
+                                 AddrRef{}, res_tile, out_tile,
+                                 m, hidden_dim, DType::FP32, DType::BF16);
+  };
+
+  if (!use_ping_pong || num_tiles < 2u) {
+    for (uint32_t t = 0u; t < num_tiles; ++t) {
+      emit_stageA(offs[t], lens[t], s0);
+      emit_stageB(lens[t], s0);
+      emit_stageC(offs[t], lens[t], s0);
+    }
+    return;
+  }
+
+  // Bubble-free 2-slot software-pipelined schedule: keeps independent TPC work
+  // ahead of every MME-dependent TPC consumer so 2xMME overlaps 24xTPC across tiles.
+  auto slot_for = [&](uint32_t t) -> const MlpSlot& { return (t & 1u) ? s1 : s0; };
+  emit_stageA(offs[0], lens[0], slot_for(0));
+  emit_stageA(offs[1], lens[1], slot_for(1));
+  for (uint32_t p = 0u; p < num_tiles; p += 2u) {
+    emit_stageB(lens[p], slot_for(p));
+    if (p + 1u < num_tiles) emit_stageB(lens[p + 1u], slot_for(p + 1u));
+    emit_stageC(offs[p], lens[p], slot_for(p));
+    if (p + 2u < num_tiles) emit_stageA(offs[p + 2u], lens[p + 2u], slot_for(p + 2u));
+    if (p + 1u < num_tiles) emit_stageC(offs[p + 1u], lens[p + 1u], slot_for(p + 1u));
+    if (p + 3u < num_tiles) emit_stageA(offs[p + 3u], lens[p + 3u], slot_for(p + 3u));
+  }
+}
+
 }  // namespace gaudirt::ops

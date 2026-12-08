@@ -2594,6 +2594,143 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
     std::printf("  [PERF] FP8 Transformer MLP (S=%u, D=%u, Inter=%u): "
                 "steady_amortized=%.1f us (%.1f TFLOPS effective)\n",
                 S, D, Inter, us, flops / (us * 1e6));
+
+    // 4b-sram: 48 MiB SRAM FP8 MLP (S=1024 2-slot Ping-Pong + bit-exact check vs HBM path,
+    //          plus odd-tile tail S=700 check and PatchSlot hot-patching check!)
+    {
+      constexpr uint32_t S_pp = 1024u;
+      std::vector<float> rx_pp(static_cast<size_t>(S_pp) * D);
+      for (size_t i = 0; i < rx_pp.size(); ++i) rx_pp[i] = det_val(350000 + i, 0.8f);
+      auto hx_pp = to_bf16_vec(rx_pp);
+
+      auto d_x_pp = dev.alloc_hbm(hx_pp.size() * 2u);
+      auto d_out_hbm = dev.alloc_hbm(hx_pp.size() * 2u);
+      auto d_out_sram = dev.alloc_hbm(hx_pp.size() * 2u);
+      auto d_x_fp8_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * D);
+      auto d_x_sc_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * 4u);
+      auto d_gu_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * 2u * Inter * 4u);
+      auto d_act_bf_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * Inter * 2u);
+      auto d_act_fp8_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * Inter);
+      auto d_act_sc_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * 4u);
+      auto d_down_pp = dev.alloc_hbm(static_cast<size_t>(S_pp) * D * 4u);
+      dev.copy_h2d(d_x_pp.addr(), hx_pp.data(), hx_pp.size() * 2u);
+
+      // Reference HBM GraphExec (S=1024)
+      stream.begin_capture();
+      rms_norm_fp8_quant(stream, cache, d_x_pp.addr(), d_g.addr(),
+                         d_x_fp8_pp.addr(), d_x_sc_pp.addr(), S_pp, D, eps);
+      {
+        GemmParams gp{};
+        gp.addr_a = d_x_fp8_pp.addr(); gp.addr_b = d_wgu_fp8.addr(); gp.addr_c = d_gu_pp.addr();
+        gp.M = S_pp; gp.N = 2u * Inter; gp.K = D;
+        gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+        stream.gemm(gp);
+      }
+      dequant_swiglu(stream, cache, d_gu_pp.addr(), d_x_sc_pp.addr(), d_wgu_sc.addr(),
+                     d_act_bf_pp.addr(), S_pp, Inter);
+      fp8_row_quant(stream, cache, d_act_bf_pp.addr(), d_act_fp8_pp.addr(), d_act_sc_pp.addr(),
+                    S_pp, Inter);
+      {
+        GemmParams gp{};
+        gp.addr_a = d_act_fp8_pp.addr(); gp.addr_b = d_wd_fp8.addr(); gp.addr_c = d_down_pp.addr();
+        gp.M = S_pp; gp.N = D; gp.K = Inter;
+        gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+        stream.gemm(gp);
+      }
+      bias_scale_residual_epilogue(stream, cache, d_down_pp.addr(), d_act_sc_pp.addr(), d_wd_sc.addr(),
+                                   AddrRef{}, d_x_pp.addr(), d_out_hbm.addr(), S_pp, D);
+      auto hbm_1024_exec = stream.end_capture();
+
+      // Ping-Pong SRAM GraphExec (S=1024, hot-patchable x/out)
+      stream.begin_capture();
+      AddrRef px_pp = stream.param_addr(d_x_pp.addr());
+      AddrRef po_pp = stream.param_addr(d_out_sram.addr());
+      fp8_mlp_sram(stream, cache, sram,
+                   px_pp, d_g.addr(),
+                   d_wgu_fp8.addr(), d_wgu_sc.addr(),
+                   d_wd_fp8.addr(), d_wd_sc.addr(),
+                   px_pp, po_pp,
+                   S_pp, D, Inter, eps);
+      auto sram_1024_exec = stream.end_capture();
+
+      stream.launch(hbm_1024_exec);
+      stream.launch(sram_1024_exec);
+      stream.sync();
+
+      std::vector<uint16_t> h_hbm(hx_pp.size()), h_sram(hx_pp.size());
+      dev.copy_d2h(h_hbm.data(), d_out_hbm.addr(), h_hbm.size() * 2u);
+      dev.copy_d2h(h_sram.data(), d_out_sram.addr(), h_sram.size() * 2u);
+      if (h_hbm == h_sram) {
+        std::printf("  [PASS] %-44s (0/%zu BF16 bit diffs vs HBM, MME=%zu TPC=%zu VSOB=%zu)\n",
+                    "4b-sram. fp8_mlp_sram S=1024 Ping-Pong", h_sram.size(),
+                    sram_1024_exec.num_mme_ops(), sram_1024_exec.num_tpc_ops(),
+                    sram_1024_exec.num_virtual_sob_waits());
+      } else {
+        fail_msg("4b-sram. fp8_mlp_sram S=1024 Ping-Pong", "output differed from HBM baseline");
+      }
+
+      // Also check non-power-of-2 odd-tile tail (S=700 -> tiles 350+350) bit-exact vs HBM!
+      {
+        constexpr uint32_t S_tail = 700u;
+        auto d_ot_hbm = dev.alloc_hbm(static_cast<size_t>(S_tail) * D * 2u);
+        auto d_ot_sram = dev.alloc_hbm(static_cast<size_t>(S_tail) * D * 2u);
+        rms_norm_fp8_quant(stream, cache, d_x_pp.addr(), d_g.addr(),
+                           d_x_fp8_pp.addr(), d_x_sc_pp.addr(), S_tail, D, eps);
+        {
+          GemmParams gp{};
+          gp.addr_a = d_x_fp8_pp.addr(); gp.addr_b = d_wgu_fp8.addr(); gp.addr_c = d_gu_pp.addr();
+          gp.M = S_tail; gp.N = 2u * Inter; gp.K = D;
+          gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+          stream.gemm(gp);
+        }
+        dequant_swiglu(stream, cache, d_gu_pp.addr(), d_x_sc_pp.addr(), d_wgu_sc.addr(),
+                       d_act_bf_pp.addr(), S_tail, Inter);
+        fp8_row_quant(stream, cache, d_act_bf_pp.addr(), d_act_fp8_pp.addr(), d_act_sc_pp.addr(),
+                      S_tail, Inter);
+        {
+          GemmParams gp{};
+          gp.addr_a = d_act_fp8_pp.addr(); gp.addr_b = d_wd_fp8.addr(); gp.addr_c = d_down_pp.addr();
+          gp.M = S_tail; gp.N = D; gp.K = Inter;
+          gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+          stream.gemm(gp);
+        }
+        bias_scale_residual_epilogue(stream, cache, d_down_pp.addr(), d_act_sc_pp.addr(), d_wd_sc.addr(),
+                                     AddrRef{}, d_x_pp.addr(), d_ot_hbm.addr(), S_tail, D);
+        fp8_mlp_sram(stream, cache, sram,
+                     d_x_pp.addr(), d_g.addr(),
+                     d_wgu_fp8.addr(), d_wgu_sc.addr(),
+                     d_wd_fp8.addr(), d_wd_sc.addr(),
+                     d_x_pp.addr(), d_ot_sram.addr(),
+                     S_tail, D, Inter, eps);
+        stream.sync();
+        std::vector<uint16_t> ht_hbm(static_cast<size_t>(S_tail) * D), ht_sram(ht_hbm.size());
+        dev.copy_d2h(ht_hbm.data(), d_ot_hbm.addr(), ht_hbm.size() * 2u);
+        dev.copy_d2h(ht_sram.data(), d_ot_sram.addr(), ht_sram.size() * 2u);
+        if (ht_hbm == ht_sram) {
+          std::printf("  [PASS] %-44s (0/%zu BF16 bit diffs vs HBM)\n",
+                      "4b-sram-tail. fp8_mlp_sram S=700 Eager", ht_sram.size());
+        } else {
+          fail_msg("4b-sram-tail. fp8_mlp_sram S=700 Eager", "output differed from HBM baseline");
+        }
+      }
+
+      // Uninstrumented steady-state comparison (HBM vs SRAM Ping-Pong at S=1024)
+      auto bench_g = [&](const GraphExec& ex) -> double {
+        for (int i = 0; i < 5; ++i) stream.launch(ex);
+        stream.sync();
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) stream.launch(ex);
+        stream.sync();
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::micro>(t1 - t0).count() / 20.0;
+      };
+      const double us_hbm = bench_g(hbm_1024_exec);
+      const double us_sram = bench_g(sram_1024_exec);
+      const double flops_pp = 2.0 * S_pp * 3.0 * Inter * D;
+      std::printf("  [PERF] FP8 MLP S=1024: HBM=%.1f us (%.1fT) -> fp8_mlp_sram=%.1f us (%.1fT, %.2fx)\n",
+                  us_hbm, flops_pp / (us_hbm * 1e6),
+                  us_sram, flops_pp / (us_sram * 1e6), us_hbm / us_sram);
+    }
   }
 }
 

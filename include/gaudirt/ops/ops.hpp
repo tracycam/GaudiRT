@@ -261,4 +261,23 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                                 AddrRef flat_gather_indices, uint32_t max_slots,
                                 AddrRef out_packed);
 
+// 48 MiB On-Chip SRAM FP8 SwiGLU MLP Block (zero HBM intermediate scratch):
+//   x_fp8, x_sc     = rms_norm_fp8_quant(x, gamma, eps, weight_offset, fp8_max)
+//   gu_f32          = x_fp8 @ w_gate_up_fp8^T               (2xMME FP8_143 -> FP32)
+//   act_bf16        = dequant_swiglu(gu_f32, x_sc, w_gate_up_scale)
+//   act_fp8, act_sc = fp8_row_quant(act_bf16, fp8_max)
+//   down_f32        = act_fp8 @ w_down_fp8^T                (2xMME FP8_143 -> FP32)
+//   out             = down_f32 * act_sc * w_down_scale + [residual]
+// Uses 1-slot SRAM for small rows (<= 256) and 2-slot software-pipelined MME || TPC
+// Ping-Pong in SRAM for rows > 256; SramArena mark is cleanly restored on return.
+// Pass AddrRef{} for unused `residual`. Works identically in Eager, Capture & PatchSlot.
+void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                  AddrRef x, AddrRef gamma,
+                  AddrRef w_gate_up_fp8, AddrRef w_gate_up_scale,
+                  AddrRef w_down_fp8, AddrRef w_down_scale,
+                  AddrRef residual, AddrRef out,
+                  uint32_t rows, uint32_t hidden_dim, uint32_t inter_dim,
+                  float eps = 1e-6f, float weight_offset = 0.0f,
+                  float fp8_max = 240.0f);
+
 }  // namespace gaudirt::ops
