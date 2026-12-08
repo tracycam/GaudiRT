@@ -11,6 +11,7 @@
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+#include "gaudirt/ops/moe_plan.hpp"
 
 namespace gaudirt::ops {
 
@@ -334,5 +335,55 @@ void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                   uint32_t rows, uint32_t hidden_dim, uint32_t inter_dim,
                   float eps = 1e-6f, float weight_offset = 0.0f,
                   float fp8_max = 240.0f);
+
+// =============================================================================
+// Stage 2.5b: Mixture-of-Experts (MoE) Router + SRAM-First VPU Streaming Block
+// =============================================================================
+// Pure-VPU 0-LUT MoE Router Top-K (Softmax / Sigmoid / SqrtSoftplus + optional bias).
+//   logits          : [rows, num_experts] (FP32 or BF16)
+//   correction_bias : [num_experts] FP32 (pass AddrRef{} if unused)
+//   out_weights     : [rows, top_k] FP32
+//   out_ids         : [rows, top_k] INT32
+void moe_router_topk(Stream& stream, KernelCache& cache,
+                     AddrRef logits, AddrRef correction_bias,
+                     AddrRef out_weights, AddrRef out_ids,
+                     uint32_t rows, uint32_t num_experts, uint32_t top_k,
+                     MoeScoringMode scoring_mode = MoeScoringMode::Softmax,
+                     bool renormalize = true,
+                     float routed_scale = 1.0f,
+                     DType logits_dtype = DType::FP32);
+
+// Routed Experts (group_pairs -> stream_up_act -> stream_down_acc -> group_acc):
+// Uses 48 MiB on-chip SRAM automatically when `plan.workspace_bytes` fits in remaining
+// SRAM (restoring SramArena mark on return), otherwise requires explicit `hbm_workspace`
+// (>= plan.workspace_bytes) with zero silent hidden HBM allocations.
+// Canonical weight layouts (FCD-first):
+//   w13       : {2*I, H, E_local} (BF16 or FP8_143)
+//   w13_scale : {ceil(2*I/128), ceil(H/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
+//   w2        : {H, I, E_local} (BF16 or FP8_143)
+//   w2_scale  : {ceil(H/128), ceil(I/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
+void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
+                        const MoePlan& plan,
+                        AddrRef x_bf16,
+                        AddrRef topk_ids, AddrRef topk_weights,
+                        AddrRef w13, AddrRef w13_scale,
+                        AddrRef w2, AddrRef w2_scale,
+                        AddrRef out,
+                        AddrRef hbm_workspace = AddrRef{});
+
+// Full End-to-End MoE Block (Router GEMM -> moe_router_topk -> moe_routed_experts
+// -> optional residual_add), recorded cleanly into ONE Stream / GraphExec with
+// PatchSlot hot-patching and 48 MiB SRAM intermediate residency.
+//   w_router_bf16   : [num_experts, hidden_dim] BF16 (row-major, trans_b=true)
+//   correction_bias : [num_experts] FP32 (pass AddrRef{} if unused)
+//   residual        : [num_tokens, hidden_dim] plan.cfg.out_dtype (pass AddrRef{} if unused)
+void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
+               const MoePlan& plan,
+               AddrRef x_bf16,
+               AddrRef w_router_bf16, AddrRef correction_bias,
+               AddrRef w13, AddrRef w13_scale,
+               AddrRef w2, AddrRef w2_scale,
+               AddrRef residual, AddrRef out,
+               AddrRef hbm_workspace = AddrRef{});
 
 }  // namespace gaudirt::ops

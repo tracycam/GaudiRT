@@ -27,6 +27,7 @@
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+#include "gaudirt/ops/moe_plan.hpp"
 
 // Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
 // the real KernelCache::compile_or_get() & run_process_io() without hl-thunk/SCAL.
@@ -517,6 +518,71 @@ void test_attention_and_argmax_plan() {
           "Reject INT32_MAX (collides with device sentinel 2147483647)");
     CHECK(expect_throws([] { (void)plan_argmax(std::numeric_limits<uint32_t>::max(), 128u); }),
           "Reject rows > INT32_MAX");
+  }
+
+  // Stage 2.5b pure-host MoePlan validation (Qwen3-30B-A3B SRAM fit, lifetime reuse, EP, guards)
+  {
+    MoeConfig cfg{};
+    cfg.num_tokens = 256; cfg.hidden_dim = 2048; cfg.inter_dim = 768;
+    cfg.num_experts = 128; cfg.top_k = 8;
+    cfg.quant_mode = MoeQuantMode::BlockFP8_128;
+    // VpuStreaming explicit tests (Region C reuse + SLM vs fallback scratch)
+    cfg.exec_mode = MoeExecMode::VpuStreaming;
+    const auto p256 = MoePlan::plan(cfg);
+    CHECK(p256.resolved_mode == MoeExecMode::VpuStreaming &&
+              p256.local_experts == 128u && p256.max_pairs == 2048u && p256.uses_slm_grouping &&
+              p256.fits_in_sram && p256.workspace_bytes < 25ull * 1024 * 1024,
+          "Qwen3-30B-A3B VPU T=256 fits in <25 MiB SRAM with SLM grouping");
+    CHECK(p256.layout.pair_out_off == p256.layout.x_f32_off &&
+              p256.layout.logits_off >= p256.layout.x_f32_off + 256ull * 2048u * 4u,
+          "Region C shares pair_out with dead pre-down {x_f32, logits, scratch}");
+
+    // T=512 (4096 pairs -> exceeds SLM 2048 pairs, uses fallback scratch, still <= 48 MiB SRAM!)
+    cfg.num_tokens = 512;
+    const auto p512 = MoePlan::plan(cfg);
+    CHECK(!p512.uses_slm_grouping && p512.scratch_elems == 128u + 3u * 4096u &&
+              p512.fits_in_sram && p512.workspace_bytes <= 48ull * 1024 * 1024,
+          "Qwen3-30B-A3B VPU T=512 fits in <= 48 MiB SRAM with fallback scratch");
+
+    // Auto crossover & HybridMme SRAM layout checks (Qwen3-30B-A3B)
+    cfg.exec_mode = MoeExecMode::Auto;
+    cfg.num_tokens = 1;
+    CHECK(MoePlan::plan(cfg).resolved_mode == MoeExecMode::VpuStreaming,
+          "Auto selects VpuStreaming for decode T=1");
+    cfg.num_tokens = 8;
+    CHECK(MoePlan::plan(cfg).resolved_mode == MoeExecMode::VpuStreaming,
+          "Auto selects VpuStreaming for small batch T=8");
+    cfg.num_tokens = 256;
+    const auto h256_fp8 = MoePlan::plan(cfg);
+    CHECK(h256_fp8.resolved_mode == MoeExecMode::HybridMme &&
+              h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 16u &&
+              h256_fp8.mme_fp8_w13_grp == 2u && h256_fp8.mme_fp8_w2_grp == 4u &&
+              h256_fp8.fits_in_sram && h256_fp8.workspace_bytes <= 48ull * 1024 * 1024,
+          "Auto selects HybridMme FP8-128 at T=256 (16-exp chunk, 2/4 ping-pong, <=48 MiB SRAM)");
+    cfg.num_tokens = 512;
+    const auto h512_fp8 = MoePlan::plan(cfg);
+    CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
+              h512_fp8.mme_cap == 64u && h512_fp8.fits_in_sram &&
+              h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
+          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, 100% <= 48 MiB SRAM)");
+
+    // T=1024 exceeds 48 MiB SRAM -> fits_in_sram == false (requires explicit hbm_workspace)
+    cfg.num_tokens = 1024;
+    const auto p1024 = MoePlan::plan(cfg);
+    CHECK(!p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
+          "Qwen3-30B-A3B T=1024 cleanly signals fits_in_sram == false");
+
+    // Fail-fast guards: BlockFP8_128 inter_dim%64!=0, EP out-of-range, top_k>num_experts
+    MoeConfig bad = cfg;
+    bad.num_tokens = 16; bad.inter_dim = 700;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
+          "Reject BlockFP8_128 with inter_dim % 64 != 0");
+    bad.quant_mode = MoeQuantMode::BF16;
+    const auto p_bf_odd = MoePlan::plan(bad);
+    CHECK(p_bf_odd.i_pad == 704u, "BF16 supports arbitrary inter_dim with 64-elem i_pad");
+    bad.local_begin = 96; bad.local_experts = 64;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
+          "Reject EP [local_begin, local_begin+local_experts) > num_experts");
   }
 }
 

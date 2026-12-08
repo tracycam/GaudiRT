@@ -40,6 +40,7 @@ add_executable(test_00_ops_host_unit
   src/ops/sha256.cpp
   src/ops/codegen.cpp
   src/ops/attention_plan.cpp
+  src/ops/moe_plan.cpp
   src/ops/kernel_cache.cpp
 )
 target_include_directories(test_00_ops_host_unit PRIVATE
@@ -109,6 +110,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/sha256.cpp
     src/ops/codegen.cpp
     src/ops/attention_plan.cpp
+    src/ops/moe_plan.cpp
     src/ops/kernel_cache.cpp
     src/ops/ops.cpp
   )
@@ -151,6 +153,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_math_safe.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
   )
 
   function(gaudirt_add_tpc_kernel target_var src_rel out_rel)
@@ -196,6 +199,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_06_stage2_5a_ops_transformer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_06_stage2_5a_ops_transformer PRIVATE -Wall -Wextra)
 
+  add_executable(test_07_stage2_5b_moe tests/test_07_stage2_5b_moe.cpp)
+  target_link_libraries(test_07_stage2_5b_moe PRIVATE gaudirt_ops)
+  target_include_directories(test_07_stage2_5b_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_07_stage2_5b_moe PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
@@ -233,6 +241,26 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/sampling/apply_vocab_bitmask.c       sampling/apply_vocab_bitmask_bf16.o -DBITMASK_BF16)
     gaudirt_aot_kernel(kernels/sampling/sample_vocab.c              sampling/sample_vocab_bf16.o -DSAMPLE_BF16)
     gaudirt_aot_kernel(kernels/sampling/sample_vocab.c              sampling/sample_vocab_f32.o)
+    # L2 Curated Stage 2.5b MoE AOT Gaudi2 Kernels (all 0-LUT)
+    gaudirt_aot_kernel(kernels/moe/moe_router_topk.c                moe/moe_router_topk_f32.o)
+    gaudirt_aot_kernel(kernels/moe/moe_router_topk.c                moe/moe_router_topk_bf16.o -DMOE_TOPK_BF16)
+    gaudirt_aot_kernel(kernels/moe/moe_group_pairs_i32.c            moe/moe_group_pairs_i32.o)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_up_act.c              moe/moe_stream_up_act_bf16.o -DMOE_QUANT_MODE=0)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_up_act.c              moe/moe_stream_up_act_fp8.o -DMOE_QUANT_MODE=1)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_down_acc.c            moe/moe_stream_down_acc_bf16.o -DMOE_QUANT_MODE=0)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_down_acc.c            moe/moe_stream_down_acc_fp8.o -DMOE_QUANT_MODE=1)
+    gaudirt_aot_kernel(kernels/moe/moe_group_acc.c                  moe/moe_group_acc_bf16.o)
+    gaudirt_aot_kernel(kernels/moe/moe_group_acc.c                  moe/moe_group_acc_f32.o -DMOE_ACC_F32)
+    gaudirt_aot_kernel(kernels/moe/moe_hybrid_route_exp_i32.c       moe/moe_hybrid_route_exp_i32.o)
+    gaudirt_aot_kernel(kernels/moe/moe_hybrid_pair_map_i32.c        moe/moe_hybrid_pair_map_i32.o)
+    gaudirt_aot_kernel(kernels/moe/moe_hybrid_ovf_pack_i32.c        moe/moe_hybrid_ovf_pack_i32.o)
+    gaudirt_aot_kernel(kernels/moe/moe_mme_gather_bf16.c            moe/moe_mme_gather_bf16.o)
+    gaudirt_aot_kernel(kernels/moe/moe_mme_act_f32_to_bf16.c        moe/moe_mme_act_f32_to_bf16.o)
+    gaudirt_aot_kernel(kernels/moe/moe_mme_scatter_acc.c            moe/moe_mme_scatter_acc_f32.o -DMOE_SCATTER_MODE=0)
+    gaudirt_aot_kernel(kernels/moe/moe_mme_scatter_acc.c            moe/moe_mme_scatter_final_bf16.o -DMOE_SCATTER_MODE=1)
+    gaudirt_aot_kernel(kernels/moe/moe_mme_scatter_acc.c            moe/moe_mme_scatter_final_f32.o -DMOE_SCATTER_MODE=2)
+    gaudirt_aot_kernel(kernels/moe/moe_dequant_fp8_to_bf16.c        moe/moe_dequant_fp8_to_bf16.o)
+    gaudirt_aot_kernel(kernels/moe/moe_cast_bf16_to_f32_ovf.c       moe/moe_cast_bf16_to_f32_ovf.o)
 
     add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
     add_dependencies(gaudirt_ops gaudirt_aot_kernels)
@@ -251,6 +279,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_06_stage2_5a_ops_transformer
       COMMAND test_06_stage2_5a_ops_transformer ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_07_stage2_5b_moe
+      COMMAND test_07_stage2_5b_moe ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()
