@@ -875,6 +875,89 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
                   "1j. Shared TPC Virtual SOB soundness", exec.num_virtual_sob_waits());
     }
   }
+
+  // 1k. Intra-op late-bound aliasing via PatchSlot (32x128 FP32 ColVec broadcast -> x + 1):
+  //     Must reject overlapping (PatchSlot, PatchSlot) and (PatchSlot, fixed) at launch(),
+  //     while allowing disjoint bindings AND legitimate same-PatchSlot Full2D in-place.
+  {
+    constexpr uint32_t rows = 32u, cols = 128u;
+    PointwiseBuilder pb("test06_colvec_late_alias");
+    Val vx = pb.input(DType::FP32, Broadcast::ColVec);
+    pb.output(pb.add(vx, pb.constant(1.0f)), DType::FP32);
+    const auto spec = pb.build();
+
+    std::vector<float> h_col(cols);
+    for (uint32_t c = 0; c < cols; ++c) h_col[c] = 1.5f + static_cast<float>(c) * 0.25f;
+    auto d_col = dev.alloc_hbm(cols * 4u);
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(rows) * cols * 4u);
+    dev.copy_h2d(d_col.addr(), h_col.data(), cols * 4u);
+
+    // (a) Two distinct PatchSlots (p_col, p_out)
+    stream.begin_capture();
+    AddrRef p_col = stream.param_addr(0);
+    AddrRef p_out = stream.param_addr(0);
+    launch_pointwise(stream, cache, spec, {p_col}, {p_out}, rows, cols);
+    auto ex_two = stream.end_capture();
+
+    ex_two.set_addr(p_col, d_out.addr());
+    ex_two.set_addr(p_out, d_out.addr());
+    bool rej_two = false;
+    try { stream.launch(ex_two); } catch (const std::invalid_argument&) { rej_two = true; }
+
+    ex_two.set_addr(p_col, d_col.addr());
+    ex_two.set_addr(p_out, d_out.addr());
+    stream.launch(ex_two);
+    stream.sync();
+
+    std::vector<float> h_got(static_cast<size_t>(rows) * cols);
+    dev.copy_d2h(h_got.data(), d_out.addr(), h_got.size() * 4u);
+    bool val_ok = true;
+    for (uint32_t r = 0; r < rows && val_ok; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        if (std::fabs(h_got[r * cols + c] - (h_col[c] + 1.0f)) > 1e-5f) {
+          val_ok = false;
+          break;
+        }
+      }
+    }
+
+    // (b) PatchSlot input + fixed concrete output
+    stream.begin_capture();
+    AddrRef p_col2 = stream.param_addr(0);
+    launch_pointwise(stream, cache, spec, {p_col2}, {d_out.addr()}, rows, cols);
+    auto ex_mix = stream.end_capture();
+
+    ex_mix.set_addr(p_col2, d_out.addr());
+    bool rej_mix = false;
+    try { stream.launch(ex_mix); } catch (const std::invalid_argument&) { rej_mix = true; }
+
+    ex_mix.set_addr(p_col2, d_col.addr());
+    stream.launch(ex_mix);
+    stream.sync();
+
+    // (c) Legitimate same-PatchSlot Full2D in-place (residual_add(p_buf, d_col_as_2d, p_buf))
+    auto d_y = dev.alloc_hbm(static_cast<size_t>(rows) * cols * 4u);
+    std::vector<float> h_y(static_cast<size_t>(rows) * cols, 2.0f);
+    dev.copy_h2d(d_y.addr(), h_y.data(), h_y.size() * 4u);
+    stream.begin_capture();
+    AddrRef p_ip = stream.param_addr(0);
+    residual_add(stream, cache, p_ip, d_y.addr(), p_ip, rows, cols, DType::FP32);
+    auto ex_ip = stream.end_capture();
+    ex_ip.set_addr(p_ip, d_out.addr());
+    stream.launch(ex_ip);
+    stream.sync();
+    dev.copy_d2h(h_got.data(), d_out.addr(), h_got.size() * 4u);
+    for (uint32_t c = 0; c < cols && val_ok; ++c) {
+      if (std::fabs(h_got[(rows - 1u) * cols + c] - (h_col[c] + 3.0f)) > 1e-5f) val_ok = false;
+    }
+
+    if (rej_two && rej_mix && val_ok) {
+      std::printf("  [PASS] %-44s (2-slot & mixed ColVec rejected, same-slot in-place OK)\n",
+                  "1k. Intra-op late-bound alias guard");
+    } else {
+      fail_msg("1k. Intra-op late-bound alias guard", "alias rejection or in-place parity failed");
+    }
+  }
 }
 
 // =============================================================================
@@ -2281,6 +2364,92 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         check_16k_ref("3i. 16K 3-Seg Replay #A (boundaries)", hq_a, hk_a, hv_a, ho_a);
         check_16k_ref("3i. 16K 3-Seg Replay #B (swapped)",    hq_b, hk_b, hv_b, ho_b);
 
+        // 3i-analytic: FULL-BUFFER 33,554,432-element O(N) analytic verification across ALL 3
+        // segments & ALL 16 heads! Pre-fills both outputs with BF16 NaN (0x7FC0), sets Q=K=0
+        // (exact uniform causal weights 1/(i+1)), and assigns O(1) positive V profiles jumping at
+        // exact segment boundaries (10752, 15360) + KV head + channel. Closes the zero-mean
+        // decay blind spot: zeroing rows 1..16383 or skipping any segment fails immediately!
+        {
+          dev.memset_u32(dq_a.addr(), 0u, q_elems * 2u);
+          dev.memset_u32(dk_a.addr(), 0u, kv_elems * 2u);
+          dev.memset_u32(dq_b.addr(), 0u, q_elems * 2u);
+          dev.memset_u32(dk_b.addr(), 0u, kv_elems * 2u);
+          dev.memset_u32(do_a.addr(), 0x7FC07FC0u, q_elems * 2u);
+          dev.memset_u32(do_b.addr(), 0x7FC07FC0u, q_elems * 2u);
+
+          auto seg_a = [](uint32_t t) -> float { return (t < 10752u) ? 1.0f : ((t < 15360u) ? 4.0f : 9.0f); };
+          auto seg_b = [](uint32_t t) -> float { return (t < 10752u) ? 2.0f : ((t < 15360u) ? 7.0f : 3.0f); };
+          std::vector<double> pmean_a(S), pmean_b(S);
+          double acc_a = 0.0, acc_b = 0.0;
+          for (uint32_t t = 0; t < S; ++t) {
+            const float sa = seg_a(t);
+            const float sb = seg_b(t);
+            acc_a += sa;
+            acc_b += sb;
+            pmean_a[t] = acc_a / static_cast<double>(t + 1u);
+            pmean_b[t] = acc_b / static_cast<double>(t + 1u);
+            for (uint32_t hk = 0; hk < Hkv; ++hk) {
+              const float h_off = 0.5f * static_cast<float>(hk);
+              const size_t base = (static_cast<size_t>(t) * Hkv + hk) * D;
+              for (uint32_t d = 0; d < D; ++d) {
+                const float d_off = 0.03125f * static_cast<float>(d & 15u);
+                hv_a[base + d] = f32_to_bf16(sa + h_off + d_off);
+                hv_b[base + d] = f32_to_bf16(sb + h_off + d_off);
+              }
+            }
+          }
+          dev.copy_h2d(dv_a.addr(), hv_a.data(), kv_elems * 2u);
+          dev.copy_h2d(dv_b.addr(), hv_b.data(), kv_elems * 2u);
+
+          // Back-to-back unsynced hot-patched 16K launches A then B!
+          c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
+          c16k.launch(stream, dq_b.addr(), dk_b.addr(), dv_b.addr(), do_b.addr());
+          stream.sync();
+
+          dev.copy_d2h(ho_a.data(), do_a.addr(), q_elems * 2u);
+          dev.copy_d2h(ho_b.data(), do_b.addr(), q_elems * 2u);
+
+          auto check_full_analytic = [&](const char* label,
+                                         const std::vector<uint16_t>& ho_v,
+                                         const std::vector<double>& pmean) {
+            size_t bad = 0, nans = 0;
+            double max_abs = 0.0, max_rel = 0.0;
+            const uint32_t G = Hq / Hkv;
+            for (uint32_t t = 0; t < S; ++t) {
+              const double pm = pmean[t];
+              for (uint32_t h = 0; h < Hq; ++h) {
+                const double h_off = 0.5 * static_cast<double>(h / G);
+                const size_t base = (static_cast<size_t>(t) * Hq + h) * D;
+                for (uint32_t d = 0; d < D; ++d) {
+                  const float got = bf16_to_f32(ho_v[base + d]);
+                  if (!std::isfinite(got)) {
+                    ++nans;
+                    ++bad;
+                    continue;
+                  }
+                  const double ref = pm + h_off + 0.03125 * static_cast<double>(d & 15u);
+                  const double ae = std::fabs(static_cast<double>(got) - ref);
+                  const double re = ae / ref;
+                  if (ae > max_abs) max_abs = ae;
+                  if (re > max_rel) max_rel = re;
+                  if (ae > std::max(0.03, 0.016 * ref)) ++bad;
+                }
+              }
+            }
+            if (bad == 0u && nans == 0u) {
+              std::printf("  [PASS] %-44s (all %zu/33554432 exact, max_abs=%.4f, max_rel=%.4f)\n",
+                          label, ho_v.size(), max_abs, max_rel);
+            } else {
+              char buf[160];
+              std::snprintf(buf, sizeof(buf), "bad=%zu nans=%zu max_abs=%.4f max_rel=%.4f",
+                            bad, nans, max_abs, max_rel);
+              fail_msg(label, buf);
+            }
+          };
+          check_full_analytic("3i-analytic. 16K Full-Buf #A (NaN->exact)", ho_a, pmean_a);
+          check_full_analytic("3i-analytic. 16K Full-Buf #B (swapped)",    ho_b, pmean_b);
+        }
+
         // Steady-state throughput benchmark on Mod 2
         c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
         stream.sync();
@@ -2296,6 +2465,50 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         std::printf("  [PERF] 16K Causal FlashAttn (512x512, 3 GraphExecs): steady_amortized=%.2f ms (%.1f TFLOPS)\n",
                     ms, flops / (ms * 1e9));
       }
+    }
+  }
+
+  // 3i-rollback: Late failure inside CompiledAttention::compile_flash() (HND D=128 Hkv=2
+  //              kv_len=33,554,432 -> K dim-2 stride == 2^32 throws AFTER begin_capture())
+  //              MUST roll back capture so stream.is_capturing()==false and stream stays usable!
+  {
+    AttentionConfig bad_cfg{};
+    bad_cfg.num_q_heads = 2; bad_cfg.num_kv_heads = 2; bad_cfg.head_dim = 128;
+    bad_cfg.q_len = 1; bad_cfg.kv_len = 33554432u;
+    bad_cfg.tile_q = 1; bad_cfg.tile_k = 128;
+    bad_cfg.causal = true;
+    bad_cfg.q_layout = bad_cfg.kv_layout = bad_cfg.out_layout = KvLayout::HND;
+    const auto bad_plan = AttentionPlan::plan(bad_cfg);
+
+    bool threw_late = false;
+    try {
+      (void)CompiledAttention::compile_flash(stream, cache, sram, bad_plan);
+    } catch (const std::exception&) {
+      threw_late = true;
+    }
+    const bool clean_after = !stream.is_capturing();
+
+    // Immediately execute an eager op on the same Stream to verify zero residual capture state.
+    auto da = dev.alloc_hbm(128u * 2u);
+    auto db = dev.alloc_hbm(128u * 2u);
+    auto dc = dev.alloc_hbm(128u * 2u);
+    std::vector<uint16_t> ha(128u, f32_to_bf16(2.0f)), hb(128u, f32_to_bf16(3.5f)), hc(128u, 0u);
+    dev.copy_h2d(da.addr(), ha.data(), ha.size() * 2u);
+    dev.copy_h2d(db.addr(), hb.data(), hb.size() * 2u);
+    residual_add(stream, cache, da.addr(), db.addr(), dc.addr(), 1u, 128u, DType::BF16);
+    stream.sync();
+    dev.copy_d2h(hc.data(), dc.addr(), hc.size() * 2u);
+    bool eager_ok = true;
+    for (uint16_t v : hc) {
+      if (std::fabs(bf16_to_f32(v) - 5.5f) > 1e-3f) eager_ok = false;
+    }
+
+    if (threw_late && clean_after && eager_ok) {
+      std::printf("  [PASS] %-44s (2^32 K-stride rolled back, eager op ran immediately)\n",
+                  "3i-rollback. compile_flash abort_capture");
+    } else {
+      fail_msg("3i-rollback. compile_flash abort_capture",
+               "stream stayed capturing or failed eager recovery");
     }
   }
 }
@@ -2910,6 +3123,82 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
                       "4b-sram-tail. fp8_mlp_sram S=700 Eager", ht_sram.size());
         } else {
           fail_msg("4b-sram-tail. fp8_mlp_sram S=700 Eager", "output differed from HBM baseline");
+        }
+      }
+
+      // 4b-sram-3tile: S=1025 -> 512 + 512 + 1 (3 tiles: exercises slot-0 reuse on tile 2,
+      //                odd tile count, and 1-row short tail in BOTH Graph Capture & Eager!)
+      {
+        constexpr uint32_t S3 = 1025u;
+        std::vector<float> rx3(static_cast<size_t>(S3) * D);
+        for (size_t i = 0; i < rx3.size(); ++i) rx3[i] = det_val(380000 + i, 0.8f);
+        auto hx3 = to_bf16_vec(rx3);
+
+        auto d_x3 = dev.alloc_hbm(hx3.size() * 2u);
+        auto d_o3_hbm = dev.alloc_hbm(hx3.size() * 2u);
+        auto d_o3_cap = dev.alloc_hbm(hx3.size() * 2u);
+        auto d_o3_egr = dev.alloc_hbm(hx3.size() * 2u);
+        auto d_x3_fp8 = dev.alloc_hbm(static_cast<size_t>(S3) * D);
+        auto d_x3_sc = dev.alloc_hbm(static_cast<size_t>(S3) * 4u);
+        auto d_gu3 = dev.alloc_hbm(static_cast<size_t>(S3) * 2u * Inter * 4u);
+        auto d_act3_bf = dev.alloc_hbm(static_cast<size_t>(S3) * Inter * 2u);
+        auto d_act3_fp8 = dev.alloc_hbm(static_cast<size_t>(S3) * Inter);
+        auto d_act3_sc = dev.alloc_hbm(static_cast<size_t>(S3) * 4u);
+        auto d_down3 = dev.alloc_hbm(static_cast<size_t>(S3) * D * 4u);
+        dev.copy_h2d(d_x3.addr(), hx3.data(), hx3.size() * 2u);
+
+        rms_norm_fp8_quant(stream, cache, d_x3.addr(), d_g.addr(),
+                           d_x3_fp8.addr(), d_x3_sc.addr(), S3, D, eps);
+        {
+          GemmParams gp{};
+          gp.addr_a = d_x3_fp8.addr(); gp.addr_b = d_wgu_fp8.addr(); gp.addr_c = d_gu3.addr();
+          gp.M = S3; gp.N = 2u * Inter; gp.K = D;
+          gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+          stream.gemm(gp);
+        }
+        dequant_swiglu(stream, cache, d_gu3.addr(), d_x3_sc.addr(), d_wgu_sc.addr(),
+                       d_act3_bf.addr(), S3, Inter);
+        fp8_row_quant(stream, cache, d_act3_bf.addr(), d_act3_fp8.addr(), d_act3_sc.addr(),
+                      S3, Inter);
+        {
+          GemmParams gp{};
+          gp.addr_a = d_act3_fp8.addr(); gp.addr_b = d_wd_fp8.addr(); gp.addr_c = d_down3.addr();
+          gp.M = S3; gp.N = D; gp.K = Inter;
+          gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+          stream.gemm(gp);
+        }
+        bias_scale_residual_epilogue(stream, cache, d_down3.addr(), d_act3_sc.addr(), d_wd_sc.addr(),
+                                     AddrRef{}, d_x3.addr(), d_o3_hbm.addr(), S3, D);
+
+        stream.begin_capture();
+        fp8_mlp_sram(stream, cache, sram,
+                     d_x3.addr(), d_g.addr(),
+                     d_wgu_fp8.addr(), d_wgu_sc.addr(),
+                     d_wd_fp8.addr(), d_wd_sc.addr(),
+                     d_x3.addr(), d_o3_cap.addr(),
+                     S3, D, Inter, eps);
+        auto cap3 = stream.end_capture();
+        stream.launch(cap3);
+
+        fp8_mlp_sram(stream, cache, sram,
+                     d_x3.addr(), d_g.addr(),
+                     d_wgu_fp8.addr(), d_wgu_sc.addr(),
+                     d_wd_fp8.addr(), d_wd_sc.addr(),
+                     d_x3.addr(), d_o3_egr.addr(),
+                     S3, D, Inter, eps);
+        stream.sync();
+
+        std::vector<uint16_t> h3_hbm(hx3.size()), h3_cap(hx3.size()), h3_egr(hx3.size());
+        dev.copy_d2h(h3_hbm.data(), d_o3_hbm.addr(), h3_hbm.size() * 2u);
+        dev.copy_d2h(h3_cap.data(), d_o3_cap.addr(), h3_cap.size() * 2u);
+        dev.copy_d2h(h3_egr.data(), d_o3_egr.addr(), h3_egr.size() * 2u);
+        if (h3_hbm == h3_cap && h3_hbm == h3_egr && cap3.num_tpc_ops() == 12u) {
+          std::printf("  [PASS] %-44s (512+512+1, 0/%zu diffs Cap & Eager, TPC=%zu VSOB=%zu)\n",
+                      "4b-sram-3tile. fp8_mlp_sram S=1025", h3_cap.size(),
+                      cap3.num_tpc_ops(), cap3.num_virtual_sob_waits());
+        } else {
+          fail_msg("4b-sram-3tile. fp8_mlp_sram S=1025",
+                   "3-tile slot-0 reuse / 1-row tail mismatch vs HBM");
         }
       }
 

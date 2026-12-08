@@ -126,6 +126,8 @@ void row_softmax(Stream& stream, KernelCache& cache,
 //   norm = (x / sqrt(mean(x^2) + eps)) * (gamma + weight_offset)
 //   row_scale = max(max(|norm|) / fp8_max, 1e-30)
 //   out_fp8 = fp8_143(clamp(norm / row_scale, -fp8_max, fp8_max))
+// FP32 accumulation domain: per-row sum_i(x_i^2) must remain finite in FP32 (<= FLT_MAX;
+// e.g. for cols=4096, |x| <= ~2.8e17; larger inputs overflow sum_sq -> inv_rms=0).
 void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
                         AddrRef x, AddrRef gamma,
                         AddrRef out_fp8, AddrRef out_row_scale,
@@ -139,6 +141,7 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 // =============================================================================
 
 // BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
+// FP32 accumulation domain: per-row sum_i(x_i^2) <= FLT_MAX (same across all rms_norm* ops).
 void rms_norm(Stream& stream, KernelCache& cache,
               AddrRef x, AddrRef gamma, AddrRef out,
               uint32_t rows, uint32_t cols,
@@ -267,10 +270,12 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
 // reusing the same 48 MiB SRAM workspace sequentially on a single Compute Stream.
 //
 // Logical Q/K/V/Out bindings are unified across segments while each GraphExec owns
-// its own physical PatchSlots. Because Stream::launch() forbids nested launches
-// during Stream Capture, CompiledAttention serves standalone (especially >=16K)
-// Attention; whole-layer capture continues to call flash_attention_sram() /
-// paged_attention_sram() directly.
+// its own physical PatchSlots. Segments require zero caller-side sync between them;
+// when a single launch exceeds Stream's 32 in-flight completion targets (e.g. 64K /
+// 38 segments), Stream::launch() automatically applies host backpressure. Because
+// Stream::launch() forbids nested launches during Stream Capture, CompiledAttention
+// serves standalone (especially >=16K) Attention; whole-layer capture continues to
+// call flash_attention_sram() / paged_attention_sram() directly.
 class CompiledAttention {
  public:
   CompiledAttention() = default;
