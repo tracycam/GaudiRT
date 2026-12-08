@@ -87,6 +87,12 @@ struct EdmaCopy2DParams {
 // PatchSlots are snapshotted per launch into the Stream's ring, keeping in-flight
 // executions race-free without sync().
 //
+// Aliasing contract across distinct address domains (PatchSlots / fixed addresses):
+//   Bounding byte intervals of a Write and any other Read/Write in a distinct domain
+//   (both across unordered ops and between operands of the same op) must be disjoint
+//   at launch(). For intentional in-place ops or interleaved strided layouts whose
+//   bounding spans overlap (e.g. 2D EDMA), share ONE PatchSlot via `slot + offset`.
+//
 // Thread-safety contract (identical to cudaGraphExec_t):
 //   A single GraphExec instance is NOT safe for concurrent set_addr()/set_srf()/
 //   launch() calls from multiple host threads without external synchronization.

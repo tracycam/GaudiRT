@@ -259,6 +259,29 @@ int main() {
                  {Interval::make(p_out, kMatBytes)});
       const auto fg4 = he4.finalize_graph();
       CHECK(fg4.alias_pairs.empty());
+
+      // (e) Strided 2D EDMA interleaved layout (256B rows, 2 rows, stride 512B -> 768B span):
+      //     Distinct PatchSlots with overlapping bounding spans [base, base+768) vs
+      //     [base+256, base+1024) are REJECTED; sharing ONE PatchSlot via slot+256 PASSES!
+      {
+        constexpr size_t kEdmaSpan = 768u;
+        HazardEngine he_two;
+        const AddrRef p_src(0, 1, 1, 0), p_dst(0, 1, 2, 0);
+        he_two.add_op(EngineKind::Edma, 1, {Interval::make(p_src, kEdmaSpan)},
+                      {Interval::make(p_dst, kEdmaSpan)});
+        const auto fg_two = he_two.finalize_graph();
+        CHECK(fg_two.alias_pairs.size() == 1u);
+        CHECK(throws_inv([&] {
+          HazardEngine::validate_runtime_aliases(
+              fg_two.alias_pairs, {0ull, 0x100000ull, 0x100000ull + 256ull});
+        }));
+
+        HazardEngine he_one;
+        he_one.add_op(EngineKind::Edma, 1, {Interval::make(p_src, kEdmaSpan)},
+                      {Interval::make(p_src + 256ll, kEdmaSpan)});
+        const auto fg_one = he_one.finalize_graph();
+        CHECK(fg_one.alias_pairs.empty());
+      }
     }
 
     // 2g. 6-tile double-buffered SRAM ping-pong -> exact minimal 10 waits (6 RAW + 4 WAR)

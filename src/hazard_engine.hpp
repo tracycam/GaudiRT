@@ -422,9 +422,10 @@ class HazardEngine {
       if (!p.b.resolve(patch_bases, b_lo, b_hi)) continue;
       if (a_lo < b_hi && b_lo < a_hi) {
         throw std::invalid_argument(
-            "Aliasing violation at GraphExec::launch(): unordered patched/fixed "
-            "accesses overlap in memory (share one PatchSlot via slot+offset or "
-            "insert barrier() between conflicting ops)");
+            "Aliasing violation at GraphExec::launch(): overlapping patched/fixed "
+            "bounding intervals across distinct address domains (share one PatchSlot "
+            "via slot+offset for intentional in-place or interleaved layouts, or "
+            "insert barrier() between distinct ops)");
       }
     }
   }

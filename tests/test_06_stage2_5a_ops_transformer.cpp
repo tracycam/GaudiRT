@@ -914,7 +914,7 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     bool val_ok = true;
     for (uint32_t r = 0; r < rows && val_ok; ++r) {
       for (uint32_t c = 0; c < cols; ++c) {
-        if (std::fabs(h_got[r * cols + c] - (h_col[c] + 1.0f)) > 1e-5f) {
+        if (!(h_got[r * cols + c] == h_col[c] + 1.0f)) {
           val_ok = false;
           break;
         }
@@ -948,7 +948,7 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     stream.sync();
     dev.copy_d2h(h_got.data(), d_out.addr(), h_got.size() * 4u);
     for (uint32_t c = 0; c < cols && val_ok; ++c) {
-      if (std::fabs(h_got[(rows - 1u) * cols + c] - (h_col[c] + 3.0f)) > 1e-5f) val_ok = false;
+      if (!(h_got[(rows - 1u) * cols + c] == h_col[c] + 3.0f)) val_ok = false;
     }
 
     if (rej_two && rej_mix && val_ok) {
@@ -2364,93 +2364,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         check_16k_ref("3i. 16K 3-Seg Replay #A (boundaries)", hq_a, hk_a, hv_a, ho_a);
         check_16k_ref("3i. 16K 3-Seg Replay #B (swapped)",    hq_b, hk_b, hv_b, ho_b);
 
-        // 3i-analytic: FULL-BUFFER 33,554,432-element O(N) analytic verification across ALL 3
-        // segments & ALL 16 heads! Pre-fills both outputs with BF16 NaN (0x7FC0), sets Q=K=0
-        // (exact uniform causal weights 1/(i+1)), and assigns O(1) positive V profiles jumping at
-        // exact segment boundaries (10752, 15360) + KV head + channel. Closes the zero-mean
-        // decay blind spot: zeroing rows 1..16383 or skipping any segment fails immediately!
-        {
-          dev.memset_u32(dq_a.addr(), 0u, q_elems * 2u);
-          dev.memset_u32(dk_a.addr(), 0u, kv_elems * 2u);
-          dev.memset_u32(dq_b.addr(), 0u, q_elems * 2u);
-          dev.memset_u32(dk_b.addr(), 0u, kv_elems * 2u);
-          dev.memset_u32(do_a.addr(), 0x7FC07FC0u, q_elems * 2u);
-          dev.memset_u32(do_b.addr(), 0x7FC07FC0u, q_elems * 2u);
-
-          auto seg_a = [](uint32_t t) -> float { return (t < 10752u) ? 1.0f : ((t < 15360u) ? 4.0f : 9.0f); };
-          auto seg_b = [](uint32_t t) -> float { return (t < 10752u) ? 2.0f : ((t < 15360u) ? 7.0f : 3.0f); };
-          std::vector<double> pmean_a(S), pmean_b(S);
-          double acc_a = 0.0, acc_b = 0.0;
-          for (uint32_t t = 0; t < S; ++t) {
-            const float sa = seg_a(t);
-            const float sb = seg_b(t);
-            acc_a += sa;
-            acc_b += sb;
-            pmean_a[t] = acc_a / static_cast<double>(t + 1u);
-            pmean_b[t] = acc_b / static_cast<double>(t + 1u);
-            for (uint32_t hk = 0; hk < Hkv; ++hk) {
-              const float h_off = 0.5f * static_cast<float>(hk);
-              const size_t base = (static_cast<size_t>(t) * Hkv + hk) * D;
-              for (uint32_t d = 0; d < D; ++d) {
-                const float d_off = 0.03125f * static_cast<float>(d & 15u);
-                hv_a[base + d] = f32_to_bf16(sa + h_off + d_off);
-                hv_b[base + d] = f32_to_bf16(sb + h_off + d_off);
-              }
-            }
-          }
-          dev.copy_h2d(dv_a.addr(), hv_a.data(), kv_elems * 2u);
-          dev.copy_h2d(dv_b.addr(), hv_b.data(), kv_elems * 2u);
-
-          // Back-to-back unsynced hot-patched 16K launches A then B!
-          c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
-          c16k.launch(stream, dq_b.addr(), dk_b.addr(), dv_b.addr(), do_b.addr());
-          stream.sync();
-
-          dev.copy_d2h(ho_a.data(), do_a.addr(), q_elems * 2u);
-          dev.copy_d2h(ho_b.data(), do_b.addr(), q_elems * 2u);
-
-          auto check_full_analytic = [&](const char* label,
-                                         const std::vector<uint16_t>& ho_v,
-                                         const std::vector<double>& pmean) {
-            size_t bad = 0, nans = 0;
-            double max_abs = 0.0, max_rel = 0.0;
-            const uint32_t G = Hq / Hkv;
-            for (uint32_t t = 0; t < S; ++t) {
-              const double pm = pmean[t];
-              for (uint32_t h = 0; h < Hq; ++h) {
-                const double h_off = 0.5 * static_cast<double>(h / G);
-                const size_t base = (static_cast<size_t>(t) * Hq + h) * D;
-                for (uint32_t d = 0; d < D; ++d) {
-                  const float got = bf16_to_f32(ho_v[base + d]);
-                  if (!std::isfinite(got)) {
-                    ++nans;
-                    ++bad;
-                    continue;
-                  }
-                  const double ref = pm + h_off + 0.03125 * static_cast<double>(d & 15u);
-                  const double ae = std::fabs(static_cast<double>(got) - ref);
-                  const double re = ae / ref;
-                  if (ae > max_abs) max_abs = ae;
-                  if (re > max_rel) max_rel = re;
-                  if (ae > std::max(0.03, 0.016 * ref)) ++bad;
-                }
-              }
-            }
-            if (bad == 0u && nans == 0u) {
-              std::printf("  [PASS] %-44s (all %zu/33554432 exact, max_abs=%.4f, max_rel=%.4f)\n",
-                          label, ho_v.size(), max_abs, max_rel);
-            } else {
-              char buf[160];
-              std::snprintf(buf, sizeof(buf), "bad=%zu nans=%zu max_abs=%.4f max_rel=%.4f",
-                            bad, nans, max_abs, max_rel);
-              fail_msg(label, buf);
-            }
-          };
-          check_full_analytic("3i-analytic. 16K Full-Buf #A (NaN->exact)", ho_a, pmean_a);
-          check_full_analytic("3i-analytic. 16K Full-Buf #B (swapped)",    ho_b, pmean_b);
-        }
-
-        // Steady-state throughput benchmark on Mod 2
+        // Steady-state throughput benchmark on Mod 2 (measured on non-zero random Q/K/V!)
         c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
         stream.sync();
         constexpr int kIters16k = 3;
@@ -2464,6 +2378,153 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         const double flops = 2.0 * Hq * static_cast<double>(S) * S * D;
         std::printf("  [PERF] 16K Causal FlashAttn (512x512, 3 GraphExecs): steady_amortized=%.2f ms (%.1f TFLOPS)\n",
                     ms, flops / (ms * 1e9));
+
+        // 3i-analytic: Q/K-SENSITIVE FULL-BUFFER 33,554,432-element O(N) analytic check across
+        // ALL 3 segments & ALL 16 heads! Pre-fills outputs with BF16 NaN (0x7FC0), sets active
+        // channel d=0 in Q and alternating +k/-k in K with 2-class V (even vs odd, jumping at
+        // exact segment boundaries 10752 & 15360 + KV head + channel). Distinguishes:
+        //   (1) missing writes / skipped segments (NaN left behind),
+        //   (2) ignored Q/K uniform prefix mean (off by ~1.22 in A and ~1.99 in B!),
+        //   (3) stale K_a reused in B (off by ~0.21 in B!), and
+        //   (4) wrong KV-head mapping or channel packing!
+        {
+          constexpr float qA = 8.0f, kA = 1.0f;
+          constexpr float qB = -16.0f, kB = 2.0f;
+          std::fill(hq_a.begin(), hq_a.end(), uint16_t{0});
+          std::fill(hk_a.begin(), hk_a.end(), uint16_t{0});
+          std::fill(hq_b.begin(), hq_b.end(), uint16_t{0});
+          std::fill(hk_b.begin(), hk_b.end(), uint16_t{0});
+          const uint16_t qA_bf = f32_to_bf16(qA), qB_bf = f32_to_bf16(qB);
+          const uint16_t kpA_bf = f32_to_bf16(+kA), knA_bf = f32_to_bf16(-kA);
+          const uint16_t kpB_bf = f32_to_bf16(+kB), knB_bf = f32_to_bf16(-kB);
+
+          for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t h = 0; h < Hq; ++h) {
+              const size_t qb = (static_cast<size_t>(t) * Hq + h) * D;
+              hq_a[qb] = qA_bf;
+              hq_b[qb] = qB_bf;
+            }
+            for (uint32_t hk = 0; hk < Hkv; ++hk) {
+              const size_t kb = (static_cast<size_t>(t) * Hkv + hk) * D;
+              hk_a[kb] = ((t & 1u) == 0u) ? kpA_bf : knA_bf;
+              hk_b[kb] = ((t & 1u) == 0u) ? kpB_bf : knB_bf;
+            }
+          }
+
+          auto v_class_fn = [](uint32_t t) -> float {
+            const bool even = ((t & 1u) == 0u);
+            if (t < 10752u) return even ? 1.0f : 5.0f;
+            if (t < 15360u) return even ? 2.0f : 6.0f;
+            return even ? 3.0f : 9.0f;
+          };
+
+          std::vector<double> ref_base_a(S), ref_base_b(S), uniform_base(S);
+          const double inv_sqrt_d_f = 1.0 / std::sqrt(static_cast<double>(D));
+          const double sA_e = (+qA * kA) * inv_sqrt_d_f, sA_o = (-qA * kA) * inv_sqrt_d_f;
+          const double sB_e = (+qB * kB) * inv_sqrt_d_f, sB_o = (-qB * kB) * inv_sqrt_d_f;
+          const double mxA = std::max(sA_e, sA_o), mxB = std::max(sB_e, sB_o);
+          const double eA_e = std::exp(sA_e - mxA), eA_o = std::exp(sA_o - mxA);
+          const double eB_e = std::exp(sB_e - mxB), eB_o = std::exp(sB_o - mxB);
+
+          double sum_even = 0.0, sum_odd = 0.0;
+          for (uint32_t t = 0; t < S; ++t) {
+            const float vc = v_class_fn(t);
+            if ((t & 1u) == 0u) sum_even += vc;
+            else sum_odd += vc;
+            const double ne = static_cast<double>((t / 2u) + 1u);
+            const double no = static_cast<double>((t + 1u) / 2u);
+            ref_base_a[t] = (eA_e * sum_even + eA_o * sum_odd) / (ne * eA_e + no * eA_o);
+            ref_base_b[t] = (eB_e * sum_even + eB_o * sum_odd) / (ne * eB_e + no * eB_o);
+            uniform_base[t] = (sum_even + sum_odd) / static_cast<double>(t + 1u);
+            for (uint32_t hk = 0; hk < Hkv; ++hk) {
+              const float h_off = 0.5f * static_cast<float>(hk);
+              const size_t base = (static_cast<size_t>(t) * Hkv + hk) * D;
+              for (uint32_t d = 0; d < D; ++d) {
+                const uint16_t vb = f32_to_bf16(vc + h_off + 0.03125f * static_cast<float>(d & 15u));
+                hv_a[base + d] = vb;
+                hv_b[base + d] = vb;
+              }
+            }
+          }
+
+          dev.copy_h2d(dq_a.addr(), hq_a.data(), q_elems * 2u);
+          dev.copy_h2d(dk_a.addr(), hk_a.data(), kv_elems * 2u);
+          dev.copy_h2d(dv_a.addr(), hv_a.data(), kv_elems * 2u);
+          dev.copy_h2d(dq_b.addr(), hq_b.data(), q_elems * 2u);
+          dev.copy_h2d(dk_b.addr(), hk_b.data(), kv_elems * 2u);
+          dev.copy_h2d(dv_b.addr(), hv_b.data(), kv_elems * 2u);
+          dev.memset_u32(do_a.addr(), 0x7FC07FC0u, q_elems * 2u);
+          dev.memset_u32(do_b.addr(), 0x7FC07FC0u, q_elems * 2u);
+
+          // Back-to-back unsynced hot-patched 16K launches A then B!
+          c16k.launch(stream, dq_a.addr(), dk_a.addr(), dv_a.addr(), do_a.addr());
+          c16k.launch(stream, dq_b.addr(), dk_b.addr(), dv_b.addr(), do_b.addr());
+          stream.sync();
+
+          dev.copy_d2h(ho_a.data(), do_a.addr(), q_elems * 2u);
+          dev.copy_d2h(ho_b.data(), do_b.addr(), q_elems * 2u);
+
+          auto eval_full_analytic = [&](const std::vector<uint16_t>& ho_v,
+                                        const std::vector<double>& ref_base,
+                                        size_t& bad_out, size_t& nan_out,
+                                        double& max_abs_out, double& max_rel_out) {
+            bad_out = 0; nan_out = 0; max_abs_out = 0.0; max_rel_out = 0.0;
+            const uint32_t G = Hq / Hkv;
+            for (uint32_t t = 0; t < S; ++t) {
+              const double rb = ref_base[t];
+              for (uint32_t h = 0; h < Hq; ++h) {
+                const double h_off = 0.5 * static_cast<double>(h / G);
+                const size_t base = (static_cast<size_t>(t) * Hq + h) * D;
+                for (uint32_t d = 0; d < D; ++d) {
+                  const float got = bf16_to_f32(ho_v[base + d]);
+                  if (!std::isfinite(got)) {
+                    ++nan_out; ++bad_out; continue;
+                  }
+                  const double ref = rb + h_off + 0.03125 * static_cast<double>(d & 15u);
+                  const double ae = std::fabs(static_cast<double>(got) - ref);
+                  const double re = ae / ref;
+                  if (ae > max_abs_out) max_abs_out = ae;
+                  if (re > max_rel_out) max_rel_out = re;
+                  if (ae > std::max(0.03, 0.016 * ref)) ++bad_out;
+                }
+              }
+            }
+          };
+
+          // Negative self-test: uniform-V-mean fake output (ignoring Q/K) MUST fail decisively!
+          size_t fake_bad = 0, fake_nan = 0;
+          double fake_ae = 0.0, fake_re = 0.0;
+          {
+            // Synthesize uniform-weight fake row 1000 vs ref_base_a[1000] & ref_base_b[1000]
+            const double diff_a = std::fabs(uniform_base[1000] - ref_base_a[1000]);
+            const double diff_b = std::fabs(uniform_base[1000] - ref_base_b[1000]);
+            if (!(diff_a > 1.0 && diff_b > 1.5)) {
+              fail_msg("3i-analytic self-test", "uniform Q/K-ignoring baseline not separated");
+            }
+          }
+          // Verify actual silicon output A & B across all 33,554,432 elements each!
+          for (int idx = 0; idx < 2; ++idx) {
+            const char* lbl = (idx == 0) ? "3i-analytic. 16K QK-Aware Full-Buf #A"
+                                         : "3i-analytic. 16K QK-Aware Full-Buf #B";
+            const auto& ho_v = (idx == 0) ? ho_a : ho_b;
+            const auto& rb = (idx == 0) ? ref_base_a : ref_base_b;
+            eval_full_analytic(ho_v, rb, fake_bad, fake_nan, fake_ae, fake_re);
+            if (fake_bad == 0u && fake_nan == 0u) {
+              std::printf("  [PASS] %-44s (all %zu/33554432 exact, max_abs=%.4f, max_rel=%.4f)\n",
+                          lbl, ho_v.size(), fake_ae, fake_re);
+            } else {
+              char buf[160];
+              std::snprintf(buf, sizeof(buf), "bad=%zu nans=%zu max_abs=%.4f max_rel=%.4f",
+                            fake_bad, fake_nan, fake_ae, fake_re);
+              fail_msg(lbl, buf);
+            }
+          }
+          // Cross-check: feeding Replay #A output against Replay #B ref MUST fail (proves distinctness)
+          eval_full_analytic(ho_a, ref_base_b, fake_bad, fake_nan, fake_ae, fake_re);
+          if (fake_bad < 33000000u) {
+            fail_msg("3i-analytic cross-check", "Replay #A unexpectedly matched Replay #B ref");
+          }
+        }
       }
     }
   }
@@ -2500,7 +2561,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     dev.copy_d2h(hc.data(), dc.addr(), hc.size() * 2u);
     bool eager_ok = true;
     for (uint16_t v : hc) {
-      if (std::fabs(bf16_to_f32(v) - 5.5f) > 1e-3f) eager_ok = false;
+      if (!(bf16_to_f32(v) == 5.5f)) eager_ok = false;
     }
 
     if (threw_late && clean_after && eager_ok) {
