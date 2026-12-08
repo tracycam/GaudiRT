@@ -44,6 +44,20 @@ void swiglu(Stream& stream, KernelCache& cache,
             uint32_t rows, uint32_t inter_dim,
             DType dtype = DType::BF16);
 
+// Fused FP8 GateUp GEMM dequant + SwiGLU (eliminates [rows, 2*inter_dim] intermediate):
+//   gate = cast(gate_raw * [row_scale] * [col_scale[0:inter_dim]], out_dtype)
+//   up   = cast(up_raw   * [row_scale] * [col_scale[inter_dim:2*inter_dim]], out_dtype)
+//   out  = silu(gate) * up
+// Pass AddrRef{} for unused optional scales; bit-exact with epilogue + swiglu().
+void dequant_swiglu(Stream& stream, KernelCache& cache,
+                    AddrRef gate_up_raw,
+                    AddrRef row_scale,
+                    AddrRef col_scale,
+                    AddrRef out,
+                    uint32_t rows, uint32_t inter_dim,
+                    DType in_dtype = DType::FP32,
+                    DType out_dtype = DType::BF16);
+
 void geglu(Stream& stream, KernelCache& cache,
            AddrRef gate_up, AddrRef out,
            uint32_t rows, uint32_t inter_dim,

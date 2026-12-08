@@ -2421,10 +2421,8 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
       gp.trans_b = true;
       stream.gemm(gp);
     }
-    bias_scale_residual_epilogue(stream, cache, d_gu_f32.addr(), d_x_sc.addr(), d_wgu_sc.addr(),
-                                 AddrRef{}, AddrRef{}, d_gu_bf16.addr(),
-                                 S, 2u * Inter, DType::FP32, DType::BF16);
-    swiglu(stream, cache, d_gu_bf16.addr(), d_act_bf16.addr(), S, Inter, DType::BF16);
+    dequant_swiglu(stream, cache, d_gu_f32.addr(), d_x_sc.addr(), d_wgu_sc.addr(),
+                   d_act_bf16.addr(), S, Inter, DType::FP32, DType::BF16);
     fp8_row_quant(stream, cache, d_act_bf16.addr(), d_act_fp8.addr(), d_act_sc.addr(),
                   S, Inter, 240.0f);
     {
@@ -2442,6 +2440,26 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
 
     stream.launch(fp8_exec);
     stream.sync();
+
+    // Bit-exact parity check: fused dequant_swiglu == separate epilogue + swiglu on d_gu_f32!
+    {
+      auto d_act_ref = dev.alloc_hbm(static_cast<size_t>(S) * Inter * 2u);
+      bias_scale_residual_epilogue(stream, cache, d_gu_f32.addr(), d_x_sc.addr(), d_wgu_sc.addr(),
+                                   AddrRef{}, AddrRef{}, d_gu_bf16.addr(),
+                                   S, 2u * Inter, DType::FP32, DType::BF16);
+      swiglu(stream, cache, d_gu_bf16.addr(), d_act_ref.addr(), S, Inter, DType::BF16);
+      stream.sync();
+      std::vector<uint16_t> h_fused(static_cast<size_t>(S) * Inter);
+      std::vector<uint16_t> h_sep(h_fused.size());
+      dev.copy_d2h(h_fused.data(), d_act_bf16.addr(), h_fused.size() * 2u);
+      dev.copy_d2h(h_sep.data(), d_act_ref.addr(), h_sep.size() * 2u);
+      if (h_fused == h_sep) {
+        std::printf("  [PASS] %-44s (0/%zu BF16 bit diffs vs epilogue+swiglu)\n",
+                    "4b-parity. dequant_swiglu bit-exact", h_fused.size());
+      } else {
+        fail_msg("4b-parity. dequant_swiglu bit-exact", "fused output differed from epilogue+swiglu");
+      }
+    }
 
     std::vector<uint16_t> h_out_bf(S * D);
     dev.copy_d2h(h_out_bf.data(), d_out.addr(), h_out_bf.size() * 2u);

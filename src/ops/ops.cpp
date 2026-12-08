@@ -541,6 +541,60 @@ void swiglu(Stream& stream, KernelCache& cache,
       rows, inter_dim);
 }
 
+void dequant_swiglu(Stream& stream, KernelCache& cache,
+                    AddrRef gate_up_raw,
+                    AddrRef row_scale,
+                    AddrRef col_scale,
+                    AddrRef out,
+                    uint32_t rows, uint32_t inter_dim,
+                    DType in_dtype,
+                    DType out_dtype) {
+  check_tpc_dim_i32(rows, "dequant_swiglu", "rows");
+  check_tpc_dim_i32(static_cast<uint64_t>(inter_dim) * 2ull, "dequant_swiglu", "2 * inter_dim");
+  const bool use_rs = has_addr(row_scale);
+  const bool use_cs = has_addr(col_scale);
+
+  const std::string key =
+      "dequant_swiglu_" + dtype_tag(in_dtype) + "_to_" + dtype_tag(out_dtype) +
+      "_rs" + (use_rs ? "1" : "0") + "_cs" + (use_cs ? "1" : "0");
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    auto [gate, up] = b.input_split_pair(in_dtype);
+    if (use_rs) {
+      Val rs = b.input(DType::FP32, Broadcast::RowVec);
+      gate = b.mul(gate, rs);
+      up = b.mul(up, rs);
+    }
+    if (use_cs) {
+      Val cs_g = b.input(DType::FP32, Broadcast::ColVec);
+      Val cs_u = b.input(DType::FP32, Broadcast::ColVec);
+      gate = b.mul(gate, cs_g);
+      up = b.mul(up, cs_u);
+    }
+    if (out_dtype != DType::FP32) {
+      gate = b.cast(gate, out_dtype);
+      up = b.cast(up, out_dtype);
+    }
+    b.output(b.mul(b.silu(gate), up), out_dtype);
+    return b.build();
+  });
+
+  std::vector<TensorDesc> inputs;
+  inputs.reserve(4);
+  inputs.push_back(TensorDesc::read(gate_up_raw, in_dtype, {inter_dim * 2u, rows}));
+  if (use_rs) inputs.push_back(TensorDesc::read(row_scale, DType::FP32, {1u, rows}));
+  if (use_cs) {
+    inputs.push_back(TensorDesc::read(col_scale, DType::FP32, {inter_dim}));
+    inputs.push_back(TensorDesc::read(
+        col_scale + static_cast<int64_t>(inter_dim) * 4ll, DType::FP32, {inter_dim}));
+  }
+
+  launch_pointwise(
+      stream, cache, spec, inputs,
+      {TensorDesc::write(out, out_dtype, {inter_dim, rows})},
+      rows, inter_dim);
+}
+
 void geglu(Stream& stream, KernelCache& cache,
            AddrRef gate_up, AddrRef out,
            uint32_t rows, uint32_t inter_dim,
