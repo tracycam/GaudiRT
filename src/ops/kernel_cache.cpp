@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/kernel_cache.hpp"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gaudirt::ops {
@@ -79,15 +83,32 @@ std::vector<uint8_t> read_binary_file(const fs::path& p) {
   return buf;
 }
 
-struct ProcResult {
+struct ProcIoResult {
   int exit_code = -1;
-  std::string output;
+  std::string stdout_str;
+  std::string stderr_str;
 };
 
-ProcResult run_process_capture(const std::string& bin,
-                               const std::vector<std::string>& args) {
-  int pipefd[2]{-1, -1};
-  if (pipe(pipefd) != 0) {
+void set_nonblocking(int fd) {
+  const int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+// Deadlock-free fork/exec with simultaneous non-blocking stdin feed and separated
+// stdout / stderr capture (essential when feeding >64 KiB preprocessed C streams).
+ProcIoResult run_process_io(const std::string& bin,
+                            const std::vector<std::string>& args,
+                            std::string_view stdin_bytes = {}) {
+  int in_pipe[2]{-1, -1};
+  int out_pipe[2]{-1, -1};
+  int err_pipe[2]{-1, -1};
+  auto close_all = [&]() {
+    for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
+      if (fd >= 0) close(fd);
+    }
+  };
+  if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    close_all();
     throw std::runtime_error("KernelCache: pipe() failed before spawning " + bin);
   }
 
@@ -99,67 +120,138 @@ ProcResult run_process_capture(const std::string& bin,
 
   const pid_t pid = fork();
   if (pid < 0) {
-    close(pipefd[0]);
-    close(pipefd[1]);
+    close_all();
     throw std::runtime_error("KernelCache: fork() failed before spawning " + bin);
   }
   if (pid == 0) {
-    close(pipefd[0]);
-    dup2(pipefd[1], STDOUT_FILENO);
-    dup2(pipefd[1], STDERR_FILENO);
-    close(pipefd[1]);
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    dup2(in_pipe[0], STDIN_FILENO);
+    dup2(out_pipe[1], STDOUT_FILENO);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
     execvp(bin.c_str(), argv.data());
     _exit(127);
   }
 
-  close(pipefd[1]);
-  ProcResult res{};
-  char buf[512];
-  ssize_t n = 0;
-  while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-    res.output.append(buf, static_cast<size_t>(n));
+  close(in_pipe[0]);
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+
+  int in_fd = in_pipe[1];
+  int out_fd = out_pipe[0];
+  int err_fd = err_pipe[0];
+  set_nonblocking(in_fd);
+  set_nonblocking(out_fd);
+  set_nonblocking(err_fd);
+
+  size_t in_off = 0;
+  if (stdin_bytes.empty()) {
+    close(in_fd);
+    in_fd = -1;
   }
-  close(pipefd[0]);
+
+  ProcIoResult res{};
+  char buf[4096];
+  while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
+    struct pollfd pfds[3]{};
+    nfds_t nfds = 0;
+    int idx_in = -1, idx_out = -1, idx_err = -1;
+    if (in_fd >= 0) {
+      idx_in = static_cast<int>(nfds);
+      pfds[nfds++] = {in_fd, POLLOUT, 0};
+    }
+    if (out_fd >= 0) {
+      idx_out = static_cast<int>(nfds);
+      pfds[nfds++] = {out_fd, POLLIN, 0};
+    }
+    if (err_fd >= 0) {
+      idx_err = static_cast<int>(nfds);
+      pfds[nfds++] = {err_fd, POLLIN, 0};
+    }
+
+    const int rc = poll(pfds, nfds, -1);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+
+    if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP))) {
+      const ssize_t n = write(in_fd, stdin_bytes.data() + in_off, stdin_bytes.size() - in_off);
+      if (n > 0) {
+        in_off += static_cast<size_t>(n);
+        if (in_off >= stdin_bytes.size()) {
+          close(in_fd);
+          in_fd = -1;
+        }
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        // retry on next poll
+      } else {
+        close(in_fd);
+        in_fd = -1;
+      }
+    }
+
+    auto drain_read = [&](int& fd, std::string& dst, int idx) {
+      if (idx < 0 || !(pfds[idx].revents & (POLLIN | POLLHUP | POLLERR))) return;
+      while (true) {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+          dst.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+          close(fd);
+          fd = -1;
+          break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        } else if (errno == EINTR) {
+          continue;
+        } else {
+          close(fd);
+          fd = -1;
+          break;
+        }
+      }
+    };
+    drain_read(out_fd, res.stdout_str, idx_out);
+    drain_read(err_fd, res.stderr_str, idx_err);
+  }
+
+  if (in_fd >= 0) close(in_fd);
+  if (out_fd >= 0) close(out_fd);
+  if (err_fd >= 0) close(err_fd);
 
   int status = 0;
   while (waitpid(pid, &status, 0) < 0) {
     if (errno != EINTR) break;
   }
-  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  if (WIFEXITED(status)) {
+    res.exit_code = WEXITSTATUS(status);
+  }
   return res;
 }
 
-void run_tpc_clang_checked(const std::string& bin,
-                           const std::vector<std::string>& args) {
-  const ProcResult res = run_process_capture(bin, args);
-  if (res.exit_code != 0) {
-    std::ostringstream oss;
-    oss << "KernelCache: tpc-clang (" << bin << ") failed (exit=" << res.exit_code << ")";
-    if (!res.output.empty()) oss << ":\n" << res.output;
-    throw std::runtime_error(oss.str());
-  }
-}
-
-std::string probe_compiler_identity(const std::string& bin) {
-  std::ostringstream id;
-  id << "bin=" << bin;
+std::string probe_compiler_identity(const std::string& tpc_clang_bin) {
+  std::ostringstream oss;
+  oss << "bin=" << tpc_clang_bin << '\n';
   struct stat st{};
-  if (::stat(bin.c_str(), &st) == 0) {
-    id << "|sz=" << static_cast<long long>(st.st_size)
-       << "|mt=" << static_cast<long long>(st.st_mtime);
+  if (stat(tpc_clang_bin.c_str(), &st) == 0) {
+    oss << "size=" << static_cast<uint64_t>(st.st_size)
+        << ",mtime=" << static_cast<int64_t>(st.st_mtime) << '\n';
   }
-  try {
-    const ProcResult ver = run_process_capture(bin, {"--version"});
-    if (ver.exit_code == 0 && !ver.output.empty()) {
-      id << "|ver=" << ver.output;
-    }
-  } catch (...) {
-    // Allow KernelCache construction even when tpc-clang is unavailable (AOT-only runs).
+  const ProcIoResult pr = run_process_io(tpc_clang_bin, {"--version"});
+  if (pr.exit_code == 0 && !pr.stdout_str.empty()) {
+    oss << pr.stdout_str;
+  } else {
+    oss << "version_unavailable(rc=" << pr.exit_code << ")";
   }
-  return sha256_hex(id.str());
+  return oss.str();
 }
 
-// Single source of truth for effective compilation flags (hashed AND passed to tpc-clang).
+// Single source of truth for effective compilation flags.
 std::vector<std::string> build_effective_flags(const std::vector<std::string>& extra_flags) {
   std::vector<std::string> flags = {
       "-O2",
@@ -170,28 +262,111 @@ std::vector<std::string> build_effective_flags(const std::vector<std::string>& e
   return flags;
 }
 
+struct PreparedUnit {
+  std::string artifact_hash;
+  std::string preprocessed_source;
+  std::vector<std::string> eff_flags;
+};
+
+// Stage 1: preprocess into a self-contained immutable C stream (`tpc-clang -E -P -x c -`),
+// expanding include_dir, any extra -I/-D/-include flags, and implicit tpc-defs.h.
+// Content-addressing the expanded stream makes TOCTOU header drift impossible.
+PreparedUnit prepare_unit(const std::string& tpc_clang_bin,
+                          const std::string& compiler_id,
+                          const std::string& include_dir,
+                          const std::string& source_code,
+                          const std::vector<std::string>& extra_flags) {
+  PreparedUnit unit{};
+  unit.eff_flags = build_effective_flags(extra_flags);
+
+  std::vector<std::string> pp_args = unit.eff_flags;
+  if (!include_dir.empty()) {
+    pp_args.push_back("-I" + include_dir);
+  }
+  pp_args.push_back("-E");
+  pp_args.push_back("-P");
+  pp_args.push_back("-x");
+  pp_args.push_back("c");
+  pp_args.push_back("-");
+
+  const ProcIoResult pp = run_process_io(tpc_clang_bin, pp_args, source_code);
+  if (pp.exit_code != 0) {
+    throw std::runtime_error(
+        "KernelCache: tpc-clang preprocess (-E -P) failed (exit=" +
+        std::to_string(pp.exit_code) + "):\n" + pp.stderr_str + pp.stdout_str);
+  }
+
+  unit.preprocessed_source = std::move(pp.stdout_str);
+  // Key depends ONLY on compiler identity, effective flags, and the exact immutable
+  // preprocessed byte stream consumed by Stage 2 (pure content-addressed cache).
+  unit.artifact_hash = compute_hermetic_kernel_hash(
+      "pp_v1", unit.preprocessed_source, compiler_id, "", unit.eff_flags);
+  return unit;
+}
+
+// Stage 2: compile the EXACT immutable preprocessed stream with `-no-tpc-defs -x cpp-output`
+// (zero disk header reads, bit-exact .text & .tpc_metadata vs direct compilation).
+void compile_prepared_unit(const std::string& tpc_clang_bin,
+                           const PreparedUnit& unit,
+                           const fs::path& out_obj) {
+  std::vector<std::string> args = unit.eff_flags;
+  args.push_back("-no-tpc-defs");
+  args.push_back("-Qunused-arguments");
+  args.push_back("-x");
+  args.push_back("cpp-output");
+  args.push_back("-c");
+  args.push_back("-");
+  args.push_back("-o");
+  args.push_back(out_obj.string());
+
+  const ProcIoResult res = run_process_io(tpc_clang_bin, args, unit.preprocessed_source);
+  if (res.exit_code != 0) {
+    throw std::runtime_error(
+        "KernelCache: tpc-clang compile (-x cpp-output) failed (exit=" +
+        std::to_string(res.exit_code) + "):\n" + res.stderr_str + res.stdout_str);
+  }
+}
+
+struct SingleFlightGuard {
+  std::mutex& mu;
+  std::condition_variable& cv;
+  std::unordered_set<std::string>& set;
+  std::string key;
+  bool active = false;
+
+  void release() {
+    if (!active) return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      set.erase(key);
+    }
+    active = false;
+    cv.notify_all();
+  }
+  ~SingleFlightGuard() { release(); }
+};
+
 }  // namespace
 
 KernelCache::KernelCache(const Device& dev, KernelCacheOptions opts)
     : dev_(dev),
       opts_(resolve_options(std::move(opts))),
-      compiler_id_(probe_compiler_identity(opts_.tpc_clang_bin)),
-      headers_hash_(hash_include_directory(opts_.include_dir)) {}
+      compiler_id_(probe_compiler_identity(opts_.tpc_clang_bin)) {}
 
 std::string KernelCache::compute_hash(
-    const std::string& cache_key,
+    const std::string& /*cache_key*/,
     const std::string& source_code,
     const std::vector<std::string>& extra_flags) const {
-  return compute_hermetic_kernel_hash(
-      cache_key, source_code, compiler_id_, headers_hash_,
-      build_effective_flags(extra_flags));
+  return prepare_unit(opts_.tpc_clang_bin, compiler_id_, opts_.include_dir,
+                      source_code, extra_flags)
+      .artifact_hash;
 }
 
 const TpcKernel& KernelCache::load_aot(const std::string& rel_name) {
   const std::string mem_key = "aot:" + rel_name;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (auto it = cache_.find(mem_key); it != cache_.end()) {
+    if (auto it = mem_cache_.find(mem_key); it != mem_cache_.end()) {
       return *it->second;
     }
   }
@@ -209,9 +384,9 @@ const TpcKernel& KernelCache::load_aot(const std::string& rel_name) {
     }
   }
 
-  auto loaded = std::make_unique<TpcKernel>(TpcKernel::load(dev_, elf_path.string()));
+  auto loaded = std::make_shared<TpcKernel>(TpcKernel::load(dev_, elf_path.string()));
   std::lock_guard<std::mutex> lk(mu_);
-  auto [it, inserted] = cache_.emplace(mem_key, std::move(loaded));
+  auto [it, inserted] = mem_cache_.emplace(mem_key, std::move(loaded));
   return *it->second;
 }
 
@@ -220,80 +395,74 @@ const TpcKernel& KernelCache::compile_or_get(
     const std::string& source_code,
     const std::vector<std::string>& extra_flags) {
   const std::vector<std::string> eff_flags = build_effective_flags(extra_flags);
-  const std::string hash = compute_hermetic_kernel_hash(
-      cache_key, source_code, compiler_id_, headers_hash_, eff_flags);
-  const std::string mem_key = "jit:" + hash;
+  const std::string mem_key =
+      "jit:" + compute_hermetic_kernel_hash(cache_key, source_code, compiler_id_, "", eff_flags);
 
-  // In-process single-flight: wait if another thread is compiling the exact same key.
+  // 1. Hot path (zero filesystem / subprocess I/O): reuse already-prepared kernel
+  //    in this KernelCache instance; deduplicate concurrent identical cold requests.
+  SingleFlightGuard mem_guard{mu_, cv_, in_flight_mem_, mem_key, false};
   {
     std::unique_lock<std::mutex> lk(mu_);
     while (true) {
-      if (auto it = cache_.find(mem_key); it != cache_.end()) {
+      if (auto it = mem_cache_.find(mem_key); it != mem_cache_.end()) {
         return *it->second;
       }
-      if (in_flight_.find(mem_key) == in_flight_.end()) {
-        in_flight_.insert(mem_key);
+      if (in_flight_mem_.find(mem_key) == in_flight_mem_.end()) {
+        in_flight_mem_.insert(mem_key);
+        mem_guard.active = true;
         break;
       }
       cv_.wait(lk);
     }
   }
 
-  struct FlightGuard {
-    std::mutex& mu;
-    std::condition_variable& cv;
-    std::unordered_set<std::string>& set;
-    const std::string& key;
-    ~FlightGuard() {
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        set.erase(key);
-      }
-      cv.notify_all();
-    }
-  } flight_guard{mu_, cv_, in_flight_, mem_key};
+  // 2. Cold preparation: expand preprocessed source once and derive the immutable
+  //    content-addressed artifact key consumed identically by disk lookup and Stage 2.
+  const PreparedUnit unit = prepare_unit(
+      opts_.tpc_clang_bin, compiler_id_, opts_.include_dir,
+      source_code, extra_flags);
 
+  SingleFlightGuard art_guard{mu_, cv_, in_flight_artifact_, unit.artifact_hash, false};
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+      if (auto it = artifact_cache_.find(unit.artifact_hash); it != artifact_cache_.end()) {
+        auto ptr = it->second;
+        mem_cache_.emplace(mem_key, ptr);
+        return *ptr;
+      }
+      if (in_flight_artifact_.find(unit.artifact_hash) == in_flight_artifact_.end()) {
+        in_flight_artifact_.insert(unit.artifact_hash);
+        art_guard.active = true;
+        break;
+      }
+      cv_.wait(lk);
+    }
+  }
+
+  // 3. Content-addressed disk lookup / Stage 2 compilation from the exact same `unit`.
   const fs::path cache_dir(opts_.jit_cache_dir);
   fs::create_directories(cache_dir);
-  const fs::path final_obj = cache_dir / (hash + ".o");
+  const fs::path final_obj = cache_dir / (unit.artifact_hash + ".o");
 
   std::vector<uint8_t> elf_bytes = read_binary_file(final_obj);
   if (elf_bytes.empty()) {
     const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     const std::string tag =
-        hash.substr(0, 16) + "." + std::to_string(getpid()) + "." + std::to_string(seq);
-    const fs::path tmp_src = cache_dir / ("tmp_" + tag + ".c");
+        unit.artifact_hash.substr(0, 16) + "." + std::to_string(getpid()) + "." + std::to_string(seq);
     const fs::path tmp_obj = cache_dir / ("tmp_" + tag + ".o");
 
     struct ScopedCleanup {
-      fs::path src;
       fs::path obj;
       ~ScopedCleanup() {
-        std::error_code ec;
-        if (!src.empty()) fs::remove(src, ec);
-        if (!obj.empty()) fs::remove(obj, ec);
+        if (!obj.empty()) {
+          std::error_code ec;
+          fs::remove(obj, ec);
+        }
       }
-    } cleanup{tmp_src, tmp_obj};
+    } cleanup{tmp_obj};
 
-    {
-      std::ofstream ofs(tmp_src, std::ios::binary | std::ios::trunc);
-      if (!ofs) {
-        throw std::runtime_error("KernelCache: failed to write temp TPC-C source: " +
-                                 tmp_src.string());
-      }
-      ofs.write(source_code.data(), static_cast<std::streamsize>(source_code.size()));
-    }
-
-    std::vector<std::string> args = eff_flags;
-    if (!opts_.include_dir.empty()) {
-      args.push_back("-I" + opts_.include_dir);
-    }
-    args.push_back("-c");
-    args.push_back(tmp_src.string());
-    args.push_back("-o");
-    args.push_back(tmp_obj.string());
-
-    run_tpc_clang_checked(opts_.tpc_clang_bin, args);
+    compile_prepared_unit(opts_.tpc_clang_bin, unit, tmp_obj);
 
     // Atomic publish so concurrent ranks on multi-card systems never read partial ELFs.
     std::error_code ec;
@@ -307,16 +476,17 @@ const TpcKernel& KernelCache::compile_or_get(
     }
   }
 
-  auto loaded = std::make_unique<TpcKernel>(
+  auto loaded = std::make_shared<TpcKernel>(
       TpcKernel::load_bytes(dev_, elf_bytes.data(), elf_bytes.size()));
   std::lock_guard<std::mutex> lk(mu_);
-  auto [it, inserted] = cache_.emplace(mem_key, std::move(loaded));
-  return *it->second;
+  auto [ait, ains] = artifact_cache_.emplace(unit.artifact_hash, loaded);
+  auto [mit, mins] = mem_cache_.emplace(mem_key, ait->second);
+  return *mit->second;
 }
 
 size_t KernelCache::memory_cache_size() const {
   std::lock_guard<std::mutex> lk(mu_);
-  return cache_.size();
+  return mem_cache_.size();
 }
 
 }  // namespace gaudirt::ops

@@ -70,4 +70,8 @@ struct GemmParams {
 // hardware geometry G_4w1h / G_2w2h / G_1w4h; explicit choices pass through unchanged).
 MmeGeometry select_mme_geometry(const GemmParams& params);
 
+// Exact count of hardware MME activation pairs generated for `params` (single source
+// of truth shared by Graph SOB budgeting and L2 capture pre-flight checks).
+size_t count_gemm_activations(const GemmParams& params);
+
 }  // namespace gaudirt

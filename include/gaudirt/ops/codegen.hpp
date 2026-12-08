@@ -113,6 +113,10 @@ struct IrNode {
 class PointwiseBuilder {
  public:
   explicit PointwiseBuilder(std::string name);
+  PointwiseBuilder(const PointwiseBuilder&) = delete;
+  PointwiseBuilder& operator=(const PointwiseBuilder&) = delete;
+  PointwiseBuilder(PointwiseBuilder&&) = delete;
+  PointwiseBuilder& operator=(PointwiseBuilder&&) = delete;
 
   Val input(DType dtype, Broadcast bcast = Broadcast::Full2D);
   // Declare a [rows, 2*cols] split-half input tensor; returns {half0, half1}.
@@ -125,6 +129,9 @@ class PointwiseBuilder {
   Val add(Val a, Val b);
   Val sub(Val a, Val b);
   Val mul(Val a, Val b);
+  // Approximate division `a * rcp(b)`: `rcp` is full-range 0-LUT <= 1 ULP
+  // (including subnormals & IEEE +/-0/Inf/NaN), while the product is subject to
+  // Gaudi2 VPU DAZ/FTZ on subnormal operands.
   Val div(Val a, Val b);
   Val neg(Val a);
   Val abs(Val a);
@@ -165,6 +172,10 @@ class PointwiseBuilder {
 class RowReduceBuilder {
  public:
   explicit RowReduceBuilder(std::string name);
+  RowReduceBuilder(const RowReduceBuilder&) = delete;
+  RowReduceBuilder& operator=(const RowReduceBuilder&) = delete;
+  RowReduceBuilder(RowReduceBuilder&&) = delete;
+  RowReduceBuilder& operator=(RowReduceBuilder&&) = delete;
 
   Val input(DType dtype, Broadcast bcast = Broadcast::Full2D);
   std::pair<Val, Val> input_split_pair(DType dtype);
@@ -177,6 +188,9 @@ class RowReduceBuilder {
   Val add(Val a, Val b);
   Val sub(Val a, Val b);
   Val mul(Val a, Val b);
+  // Approximate division `a * rcp(b)`: `rcp` is full-range 0-LUT <= 1 ULP
+  // (including subnormals & IEEE +/-0/Inf/NaN), while the product is subject to
+  // Gaudi2 VPU DAZ/FTZ on subnormal operands.
   Val div(Val a, Val b);
   Val neg(Val a);
   Val abs(Val a);

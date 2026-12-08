@@ -34,7 +34,9 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
 
       const int q_pos = q_start + r;
       int row_hi = s_i32_min(valid_keys, tile_k);
-      if (causal != 0) {
+      // Intersection of causal mask (<= q_pos) and sliding window [q_pos - window + 1, q_pos]:
+      // either flag bounds the right end at q_pos; window_size > 0 also bounds the left end.
+      if (causal != 0 || window_size > 0) {
         row_hi = s_i32_min(row_hi, q_pos - k_start + 1);
       }
       int row_lo = 0;

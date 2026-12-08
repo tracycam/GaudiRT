@@ -48,12 +48,17 @@ struct KernelCacheOptions {
   std::string tpc_clang_bin;
 };
 
-// Thread-safe, multi-process-safe, hermetic AOT + JIT TPC kernel cache bound to one Device.
+// Thread-safe, multi-process-safe, content-addressed AOT + JIT TPC kernel cache bound to one Device.
 //   - load_aot(name): loads a CMake-precompiled ELF from `aot_kernel_dir` once.
-//   - compile_or_get(key, src, flags): computes hermetic SHA-256 over
-//     (compiler --version + sorted include_dir headers + effective flags + key + src),
-//     deduplicates concurrent in-process cold compiles (single-flight), falls back to
-//     atomic disk cache (tmp -> rename), and invokes `tpc-clang` via fork/exec only on miss.
+//   - compile_or_get(key, src, flags):
+//       * Hot path (same instance, already prepared): zero-I/O in-memory lookup returning
+//         the immutable loaded TpcKernel.
+//       * Cold path: Stage 1 preprocesses via `tpc-clang -E -P -x c -` (expanding all
+//         headers, include_dir, extra -I/-D flags, and implicit tpc-defs.h) into an
+//         immutable preprocessed byte stream `pp_src`, hashes `(compiler_id, eff_flags,
+//         pp_src)` as the content-addressed artifact key, checks disk cache, and on miss
+//         compiles THAT EXACT `pp_src` via Stage 2 `tpc-clang -no-tpc-defs -x cpp-output -c -`
+//         and publishes atomically (`tmp -> rename`). Eliminates header TOCTOU completely.
 // Returned `const TpcKernel&` references remain valid for the lifetime of KernelCache.
 class KernelCache {
  public:
@@ -72,8 +77,8 @@ class KernelCache {
       const std::string& source_code,
       const std::vector<std::string>& extra_flags = {});
 
-  // Compute the exact hermetic SHA-256 digest used for this KernelCache's compiler,
-  // include headers, and effective compilation flags.
+  // Compute the exact content-addressed SHA-256 artifact key used for disk caching
+  // by running Stage 1 preprocessing with this KernelCache's compiler & include_dir.
   std::string compute_hash(
       const std::string& cache_key,
       const std::string& source_code,
@@ -81,18 +86,18 @@ class KernelCache {
 
   const KernelCacheOptions& options() const { return opts_; }
   const std::string& compiler_id() const { return compiler_id_; }
-  const std::string& headers_hash() const { return headers_hash_; }
   size_t memory_cache_size() const;
 
  private:
   const Device& dev_;
   KernelCacheOptions opts_;
   std::string compiler_id_;
-  std::string headers_hash_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
-  std::unordered_set<std::string> in_flight_;
-  std::unordered_map<std::string, std::unique_ptr<TpcKernel>> cache_;
+  std::unordered_set<std::string> in_flight_mem_;
+  std::unordered_set<std::string> in_flight_artifact_;
+  std::unordered_map<std::string, std::shared_ptr<TpcKernel>> mem_cache_;
+  std::unordered_map<std::string, std::shared_ptr<TpcKernel>> artifact_cache_;
 };
 
 }  // namespace gaudirt::ops

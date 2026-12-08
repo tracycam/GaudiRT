@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -272,23 +273,46 @@ void test_attention_and_argmax_plan() {
     CHECK(p.estimated_mme_ops == (1u + 2u) * 8u, "Exact MME op count estimate");
   }
 
-  // Sliding Window Attention early-skip (skips BOTH past out-of-window and future KV tiles!)
-  {
+  // Compile-time guarantee: Builders are non-copyable & non-movable (no builder_id_ cloning).
+  static_assert(!std::is_copy_constructible_v<PointwiseBuilder>);
+  static_assert(!std::is_copy_assignable_v<PointwiseBuilder>);
+  static_assert(!std::is_move_constructible_v<PointwiseBuilder>);
+  static_assert(!std::is_move_assignable_v<PointwiseBuilder>);
+  static_assert(!std::is_copy_constructible_v<RowReduceBuilder>);
+  static_assert(!std::is_copy_assignable_v<RowReduceBuilder>);
+  static_assert(!std::is_move_constructible_v<RowReduceBuilder>);
+  static_assert(!std::is_move_assignable_v<RowReduceBuilder>);
+
+  // Sliding Window Attention early-skip (intersection contract: both causal=true and causal=false
+  // enforce window [q - window + 1, q], skipping both past out-of-window and future KV tiles!)
+  for (bool causal : {true, false}) {
     AttentionConfig cfg{};
     cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
     cfg.q_len = 1024; cfg.kv_len = 1024;
     cfg.tile_q = 256; cfg.tile_k = 256;
-    cfg.causal = true;
-    cfg.window_size = 128;  // Q-tile 3 ([768..1023]) attends min key 768-127=641 -> KV tiles [2, 4)!
+    cfg.causal = causal;
+    cfg.window_size = 128;  // Q-tile 0 -> [0, 1); Q-tile 3 ([768..1023]) -> [2, 4)!
 
     const auto p = AttentionPlan::plan(cfg);
     const auto w0 = p.active_kv_tile_range(0);
     const auto w3 = p.active_kv_tile_range(3);
-    CHECK(w0.first == 0u && w0.end == 1u, "Sliding window qt=0 -> [0, 1)");
+    CHECK(w0.first == 0u && w0.end == 1u, "Sliding window qt=0 bounds right end -> [0, 1)");
     CHECK(w3.first == 2u && w3.end == 4u, "Sliding window qt=3 skips KV tiles 0,1 -> [2, 4)");
   }
 
-  // Heterogeneous Ragged BatchAttentionPlan
+  // 8K causal prefill capacity check: 512x512 fits comfortably in single GraphExec (<=1023 TPC ops)
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 8192; cfg.kv_len = 8192;
+    cfg.tile_q = 512; cfg.tile_k = 512;
+    cfg.causal = true;
+    const auto p = AttentionPlan::plan(cfg);
+    CHECK(p.estimated_tpc_ops == 575u && p.sram_bytes_required < 48ull * 1024 * 1024,
+          "8K causal prefill with 512x512 tiles fits in single GraphExec + 48 MiB SRAM");
+  }
+
+  // Heterogeneous Ragged BatchAttentionPlan (automatic prefix packing -> disjoint contiguous slices)
   {
     AttentionConfig shared{};
     shared.num_q_heads = 16; shared.num_kv_heads = 4; shared.head_dim = 128;
@@ -297,17 +321,26 @@ void test_attention_and_argmax_plan() {
     shared.q_layout = shared.kv_layout = shared.out_layout = KvLayout::NHD;
 
     std::vector<BatchAttentionRequest> reqs = {
-        {0u, 1u, 64u, 63u, {5, 1, 9, 3}},
-        {1u, 16u, 192u, 176u, {2, 7, 4, 8, 0, 6, 10, 11, 12, 13, 14, 15}},
+        {1u, 64u, 63u, {5, 1, 9, 3}},
+        {16u, 192u, 176u, {2, 7, 4, 8, 0, 6, 10, 11, 12, 13, 14, 15}},
     };
     const auto bp = BatchAttentionPlan::plan(shared, reqs, /*page_size=*/16u, /*max_slots=*/512u);
     CHECK(bp.requests.size() == 2u && bp.total_q_tokens == 17u, "Batch request count & total Q");
+    CHECK(bp.q_token_offsets.size() == 2u && bp.q_token_offsets[0] == 0u && bp.q_token_offsets[1] == 1u,
+          "Automatic prefix-sum q_token_offsets are disjoint and contiguous");
     CHECK(bp.gather_index_offsets[0] == 0u &&
               bp.gather_index_offsets[1] == bp.requests[0].paged_gather_index_count(),
           "Packed gather index offsets");
     CHECK(bp.flat_gather_indices.size() ==
               bp.requests[0].paged_gather_index_count() + bp.requests[1].paged_gather_index_count(),
           "Flat gather buffer exact size");
+
+    // Reject logical q_start_offset + q_len overflow (> INT32_MAX)
+    std::vector<BatchAttentionRequest> bad_pos = {
+        {2u, 64u, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()), {0, 1, 2, 3}},
+    };
+    CHECK(expect_throws([&] { (void)BatchAttentionPlan::plan(shared, bad_pos, 16u, 512u); }),
+          "Reject q_start_offset + q_len > INT32_MAX");
   }
 
   // Overflow-free plan_argmax + INT32_MAX sentinel boundary tests!

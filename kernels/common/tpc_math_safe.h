@@ -102,15 +102,55 @@ static inline float64 tpc_rcp_nonneg_f32(float64 x) {
   return v_f32_sel_grt_f32_b(x, 0.0f, y, 0.0f);
 }
 
-// Pure-VPU signed FP32 reciprocal (0 LUTs): propagates NaN, maps +/-Inf and 0 -> 0.0f.
+// Pure-VPU full-range 0-LUT IEEE-754 FP32 reciprocal (<= 1 ULP across all finite
+// subnormals & normals, exact powers of 2, exact +/-0 -> +/-Inf, +/-Inf -> +/-0,
+// NaN -> NaN, 2^-127 -> 2^127, 2^127 -> 2^-127 subnormal).
+// Splits exponent/mantissa in integer registers so Gaudi2 VPU DAZ/FTZ never flushes
+// subnormal inputs or outputs, and Newton-Raphson always runs on normalized [1.0, 2.0).
 static inline float64 tpc_rcp_f32_safe(float64 x) {
   uint64 xbits = (uint64)x;
   uint64 sign = xbits & 0x80000000u;
   uint64 xabs = xbits & 0x7fffffffu;
-  float64 ax = (float64)xabs;
-  float64 r = tpc_rcp_nonneg_f32(ax);
-  r = v_f32_sel_eq_u32_b(xabs, 0x7f800000u, 0.0f, r);
-  float64 res = (float64)(sign | (uint64)r);
+
+  // Subnormals (0 < xabs < 0x00800000): convert raw 23-bit mantissa to exact
+  // normal FP32 = |x| * 2^149 (biased exp sb in [127..149], true e = sb - 276).
+  // Normals (xabs >= 0x00800000): eb = xabs >> 23, true e = eb - 127.
+  int64 is_sub = (int64)v_u32_sel_less_u32_b(xabs, 0x00800000u, 1u, 0u);
+  uint64 sub_safe = v_u32_sel_eq_u32_b(xabs, 0u, 1u, xabs);
+  uint64 sub_f_bits = (uint64)v_convert_i32_to_f32_b((int64)sub_safe, SW_RHNE);
+
+  uint64 norm_bits = v_u32_sel_less_u32_b(xabs, 0x00800000u, sub_f_bits, xabs);
+  int64 norm_eb = (int64)(norm_bits >> 23);
+  int64 true_e = v_i32_sel_eq_i32_b(is_sub, 1, norm_eb - 276, norm_eb - 127);
+
+  // Normalized mantissa m in [1.0, 2.0) -> Newton-Raphson rcp(m) in (0.5, 1.0].
+  float64 m = (float64)((norm_bits & 0x007fffffu) | 0x3f800000u);
+  float64 rm = (float64)v_i32_sub_b((int64)0x7EF127EA, (int64)m);
+  rm = v_f32_mac_b(rm, 1.0f - m * rm, rm, 0);
+  rm = v_f32_mac_b(rm, 1.0f - m * rm, rm, 0);
+  rm = v_f32_mac_b(rm, 1.0f - m * rm, rm, 0);
+
+  uint64 rm_bits = (uint64)rm;
+  int64 rm_eb = (int64)(rm_bits >> 23);   // 126 or 127
+  uint64 rm_mant = rm_bits & 0x007fffffu;
+  int64 out_eb = rm_eb - true_e;
+
+  // Assemble normal (1..254), overflow (>=255 -> +Inf), or subnormal (0 -> >>1, -1 -> >>2).
+  uint64 sig = rm_mant | 0x00800000u;
+  int64 sub_sh1 = (int64)((sig + ((sig >> 1) & 1u)) >> 1);
+  int64 sub_sh2 = (int64)((sig + 1u + ((sig >> 2) & 1u)) >> 2);
+  int64 sub_out = v_i32_sel_eq_i32_b(out_eb, 0, sub_sh1, sub_sh2);
+  sub_out = v_i32_sel_less_i32_b(out_eb, -1, 0, sub_out);
+
+  int64 normal_out = (int64)(((uint64)out_eb << 23) | rm_mant);
+  int64 mag_i = v_i32_sel_less_i32_b(out_eb, 1, sub_out, normal_out);
+  mag_i = v_i32_sel_geq_i32_b(out_eb, 255, (int64)0x7f800000u, mag_i);
+  uint64 mag_out = (uint64)mag_i;
+
+  // Exact IEEE special cases by raw bit pattern: +/-0 -> +/-Inf, +/-Inf -> +/-0, NaN -> NaN.
+  mag_out = v_u32_sel_eq_u32_b(xabs, 0u, 0x7f800000u, mag_out);
+  mag_out = v_u32_sel_eq_u32_b(xabs, 0x7f800000u, 0u, mag_out);
+  float64 res = (float64)(sign | mag_out);
   return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, x, res);
 }
 

@@ -193,7 +193,7 @@ std::vector<double> attention_ref_f64(
     const uint32_t hk = h / G;
     for (uint32_t qi = 0; qi < cfg.q_len; ++qi) {
       const uint32_t q_pos = cfg.q_start_offset + qi;
-      const uint32_t limit = cfg.causal
+      const uint32_t limit = (cfg.causal || cfg.window_size > 0)
                                  ? std::min(cfg.kv_len, q_pos + 1u)
                                  : cfg.kv_len;
       const uint32_t k_start =
@@ -493,58 +493,98 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     }
   }
 
-  // 1g. Codegen IEEE sqrt & rcp semantics (sqrt(-1)=NaN, sqrt(+Inf)=+Inf, rcp(NaN)=NaN)
+  // 1g. Codegen sqrt, full-range bit-level rcp (incl. +/-0, subnormal 2^-127, 2^127, Inf, NaN)
+  //     and approximate div special-value semantics on Mod 2.
   {
-    PointwiseBuilder pb("test06_ieee_sqrt_rcp");
+    PointwiseBuilder pb("test06_sqrt_rcp_div");
+    Val a = pb.input(DType::FP32);
     Val x = pb.input(DType::FP32);
     pb.output(pb.sqrt(x), DType::FP32);
     pb.output(pb.rcp(x), DType::FP32);
+    pb.output(pb.div(a, x), DType::FP32);
     const auto spec = pb.build();
 
-    constexpr uint32_t cols = 128;
-    std::vector<float> h_in(cols, 1.0f);
-    h_in[0] = -1.0f;
-    h_in[1] = -0.001f;
-    h_in[2] = 0.0f;
-    h_in[3] = 4.0f;
-    h_in[4] = std::numeric_limits<float>::infinity();
-    h_in[5] = std::numeric_limits<float>::quiet_NaN();
-    h_in[6] = -2.0f;
+    auto u2f = [](uint32_t u) { float f = 0.0f; std::memcpy(&f, &u, 4); return f; };
+    auto f2u = [](float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; };
 
+    constexpr uint32_t cols = 128;
+    std::vector<float> h_a(cols, 1.0f);
+    std::vector<float> h_in(cols, 1.0f);
+    h_in[0]  = -1.0f;                                        // sqrt=NaN
+    h_in[1]  = -0.001f;                                      // sqrt=NaN
+    h_in[2]  = +0.0f;          h_a[2] = 0.0f;                // sqrt=+0, rcp=+Inf, div(0,0)=NaN
+    h_in[3]  = -0.0f;          h_a[3] = 1.0f;                // rcp=-Inf, div(1,-0)=-Inf
+    h_in[4]  = 4.0f;           h_a[4] = 1.0f;                // sqrt=2, rcp=0.25, div=0.25
+    h_in[5]  = std::numeric_limits<float>::infinity();       // sqrt=+Inf, rcp=+0.0
+    h_in[6]  = -std::numeric_limits<float>::infinity();      // rcp=-0.0
+    h_in[7]  = std::numeric_limits<float>::quiet_NaN();      // sqrt=NaN, rcp=NaN, div=NaN
+    h_in[8]  = -2.0f;          h_a[8] = 6.0f;                // rcp=-0.5, div=-3.0
+    h_in[9]  = u2f(0x00400000u);                             // 2^-127 (subnormal) -> rcp = 2^127 (0x7F000000) exact!
+    h_in[10] = u2f(0x00200000u);                             // 2^-128 (subnormal) -> rcp = +Inf exact!
+    h_in[11] = u2f(0x00300000u);                             // 1.5 * 2^-128 (subnormal) -> rcp = (2/3)*2^128 finite!
+    h_in[12] = u2f(0x7F000000u);                             // 2^127 -> rcp = 2^-127 (0x00400000) subnormal exact!
+    h_in[13] = +0.0f;          h_a[13] = 1.0f;               // div(1,+0)=+Inf
+
+    auto d_a  = dev.alloc_hbm(cols * 4u);
     auto d_in = dev.alloc_hbm(cols * 4u);
     auto d_sq = dev.alloc_hbm(cols * 4u);
     auto d_rc = dev.alloc_hbm(cols * 4u);
+    auto d_dv = dev.alloc_hbm(cols * 4u);
+    dev.copy_h2d(d_a.addr(), h_a.data(), cols * 4u);
     dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
 
     launch_pointwise(stream, cache, spec,
-                     {TensorDesc::read(d_in.addr(), DType::FP32, {cols, 1u})},
+                     {TensorDesc::read(d_a.addr(), DType::FP32, {cols, 1u}),
+                      TensorDesc::read(d_in.addr(), DType::FP32, {cols, 1u})},
                      {TensorDesc::write(d_sq.addr(), DType::FP32, {cols, 1u}),
-                      TensorDesc::write(d_rc.addr(), DType::FP32, {cols, 1u})},
+                      TensorDesc::write(d_rc.addr(), DType::FP32, {cols, 1u}),
+                      TensorDesc::write(d_dv.addr(), DType::FP32, {cols, 1u})},
                      1u, cols);
     stream.sync();
 
-    std::vector<float> sq(cols), rc(cols);
+    std::vector<float> sq(cols), rc(cols), dv(cols);
     dev.copy_d2h(sq.data(), d_sq.addr(), cols * 4u);
     dev.copy_d2h(rc.data(), d_rc.addr(), cols * 4u);
+    dev.copy_d2h(dv.data(), d_dv.addr(), cols * 4u);
 
-    const bool ok = std::isnan(sq[0]) && std::isnan(sq[1]) && (sq[2] == 0.0f) &&
-                    (std::fabs(sq[3] - 2.0f) < 1e-5f) &&
-                    (std::isinf(sq[4]) && sq[4] > 0.0f) && std::isnan(sq[5]) &&
-                    (std::fabs(rc[3] - 0.25f) < 1e-5f) && (rc[4] == 0.0f) &&
-                    std::isnan(rc[5]) && (std::fabs(rc[6] - (-0.5f)) < 1e-5f);
+    const double ref_sub11 = 1.0 / static_cast<double>(u2f(0x00300000u));
+    const bool ok =
+        std::isnan(sq[0]) && std::isnan(sq[1]) && (sq[2] == 0.0f) &&
+        (std::fabs(sq[4] - 2.0f) < 1e-5f) &&
+        (std::isinf(sq[5]) && sq[5] > 0.0f) && std::isnan(sq[7]) &&
+        (f2u(rc[2]) == 0x7f800000u) &&                       // rcp(+0.0) == +Inf
+        (f2u(rc[3]) == 0xff800000u) &&                       // rcp(-0.0) == -Inf
+        (std::fabs(rc[4] - 0.25f) < 1e-6f) &&
+        (f2u(rc[5]) == 0x00000000u) &&                       // rcp(+Inf) == +0.0
+        (f2u(rc[6]) == 0x80000000u) &&                       // rcp(-Inf) == -0.0
+        std::isnan(rc[7]) &&
+        (std::fabs(rc[8] - (-0.5f)) < 1e-6f) &&
+        (f2u(rc[9]) == 0x7F000000u) &&                       // rcp(2^-127) == 2^127 bit-exact
+        (f2u(rc[10]) == 0x7F800000u) &&                      // rcp(2^-128) == +Inf bit-exact
+        (std::isfinite(rc[11]) && std::fabs(rc[11] - ref_sub11) / ref_sub11 < 1e-6) &&
+        (f2u(rc[12]) == 0x00400000u) &&                      // rcp(2^127) == 2^-127 subnormal bit-exact
+        std::isnan(dv[2]) &&                                 // div(0, 0) == NaN
+        (std::isinf(dv[3]) && dv[3] < 0.0f) &&               // div(1, -0) == -Inf
+        (std::isinf(dv[13]) && dv[13] > 0.0f) &&             // div(1, +0) == +Inf
+        (std::fabs(dv[8] - (-3.0f)) < 1e-5f);
     if (ok) {
-      std::printf("  [PASS] %-44s (sqrt(-1)=NaN, sqrt(+Inf)=+Inf, rcp(NaN)=NaN)\n",
-                  "1g. Codegen IEEE sqrt & rcp edge cases");
+      std::printf("  [PASS] %-44s (+/-0->Inf, 2^-127<->2^127 exact, 0/0=NaN)\n",
+                  "1g. Codegen sqrt & full-range rcp/div");
     } else {
-      char buf[256];
+      char buf[320];
       std::snprintf(buf, sizeof(buf),
-                    "sq=[%g,%g,%g,%g,%g,%g] rc[3..6]=[%g,%g,%g,%g]",
-                    sq[0], sq[1], sq[2], sq[3], sq[4], sq[5], rc[3], rc[4], rc[5], rc[6]);
-      fail_msg("1g. Codegen IEEE sqrt & rcp edge cases", buf);
+                    "rc[2]=0x%08x rc[3]=0x%08x rc[9]=0x%08x rc[10]=0x%08x rc[11]=%g rc[12]=0x%08x dv[2]=%g dv[3]=%g dv[13]=%g",
+                    f2u(rc[2]), f2u(rc[3]), f2u(rc[9]), f2u(rc[10]), rc[11], f2u(rc[12]),
+                    dv[2], dv[3], dv[13]);
+      fail_msg("1g. Codegen sqrt & full-range rcp/div", buf);
     }
   }
 
-  // 1h. Hermetic JIT header invalidation on Mod 2 (same source & disk cache, mutated header -> new ELF)
+  // 1h. Content-addressed JIT TOCTOU anti-poisoning & hot-path immutability on Mod 2:
+  //     Construct c1 while header=2.0 -> mutate header=3.5 BEFORE cold compile -> c1 publishes
+  //     under hash(3.5) and returns 3.5x -> restore header=2.0 -> fresh c2 sharing SAME disk
+  //     cache dir MUST compile/return 2.0x (NOT poisoned 3.5x!) -> mutate to 5.0 AFTER c2 loaded
+  //     -> c2 hot path reuses immutable loaded 2.0x with zero recompile!
   {
     ScopedTempDir jit_dir("gaudirt_test06_hermetic_jit");
     ScopedTempDir hdr_dir("gaudirt_test06_hermetic_hdr");
@@ -581,14 +621,7 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     auto d_out = dev.alloc_hbm(cols * 4u);
     dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
 
-    auto run_probe = [&](float factor, std::string& hash_out) -> std::vector<float> {
-      write_test_header(factor);
-      KernelCacheOptions ko = cache.options();
-      ko.jit_cache_dir = jit_dir.path;
-      ko.include_dir = hdr_dir.path;
-      KernelCache kc(dev, ko);
-      hash_out = kc.compute_hash("hermetic_probe", kProbeSrc);
-      const TpcKernel& kern = kc.compile_or_get("hermetic_probe", kProbeSrc);
+    auto run_kern = [&](const TpcKernel& kern) -> std::vector<float> {
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
@@ -602,21 +635,42 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
       return got;
     };
 
-    std::string h1, h2;
-    const auto y1 = run_probe(2.0f, h1);
-    const auto y2 = run_probe(3.5f, h2);
+    KernelCacheOptions ko = cache.options();
+    ko.jit_cache_dir = jit_dir.path;
+    ko.include_dir = hdr_dir.path;
 
-    std::vector<double> r1(cols), r2(cols);
+    // Step 1: Construct c1 with header=2.0, then mutate disk header=3.5 BEFORE first compile!
+    write_test_header(2.0f);
+    KernelCache c1(dev, ko);
+    write_test_header(3.5f);
+    const std::string h_35 = c1.compute_hash("toctou_probe", kProbeSrc);
+    const auto y_c1 = run_kern(c1.compile_or_get("toctou_probe", kProbeSrc));
+
+    // Step 2: Restore disk header=2.0 and construct fresh c2 sharing the SAME jit_cache_dir!
+    write_test_header(2.0f);
+    KernelCache c2(dev, ko);
+    const std::string h_20 = c2.compute_hash("toctou_probe", kProbeSrc);
+    const auto y_c2 = run_kern(c2.compile_or_get("toctou_probe", kProbeSrc));
+
+    // Step 3: Mutate header=5.0 AFTER c2 loaded; hot memory hit on c2 MUST remain immutable 2.0x!
+    const size_t sz_before = c2.memory_cache_size();
+    write_test_header(5.0f);
+    const auto y_c2_hot = run_kern(c2.compile_or_get("toctou_probe", kProbeSrc));
+
+    std::vector<double> r20(cols), r35(cols);
     for (uint32_t i = 0; i < cols; ++i) {
-      r1[i] = static_cast<double>(h_in[i]) * 2.0;
-      r2[i] = static_cast<double>(h_in[i]) * 3.5;
+      r20[i] = static_cast<double>(h_in[i]) * 2.0;
+      r35[i] = static_cast<double>(h_in[i]) * 3.5;
     }
-    if (h1 == h2) {
-      fail_msg("1h. Hermetic JIT header invalidation", "hash did not change after header edit");
-    } else if (verify_vec_close("1h. Hermetic JIT header v1 (2.0x)", y1, r1, 1e-5, 1e-5) &&
-               verify_vec_close("1h. Hermetic JIT header v2 (3.5x)", y2, r2, 1e-5, 1e-5)) {
-      std::printf("  [PASS] %-44s (h1=%.10s != h2=%.10s)\n",
-                  "1h. Hermetic JIT header invalidation", h1.c_str(), h2.c_str());
+    if (h_20 == h_35) {
+      fail_msg("1h. Content-addressed JIT TOCTOU guard", "hash did not change after header edit");
+    } else if (c2.memory_cache_size() != sz_before) {
+      fail_msg("1h. Content-addressed JIT TOCTOU guard", "hot path grew memory cache");
+    } else if (verify_vec_close("1h. TOCTOU c1 post-ctor edit (3.5x)", y_c1, r35, 1e-5, 1e-5) &&
+               verify_vec_close("1h. TOCTOU c2 restored disk (2.0x)", y_c2, r20, 1e-5, 1e-5) &&
+               verify_vec_close("1h. Hot-path immutable hit (2.0x)", y_c2_hot, r20, 1e-5, 1e-5)) {
+      std::printf("  [PASS] %-44s (h_20=%.10s != h_35=%.10s, 0 cache poison)\n",
+                  "1h. Content-addressed JIT TOCTOU guard", h_20.c_str(), h_35.c_str());
     }
   }
 
@@ -1506,11 +1560,14 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
 
     std::vector<uint16_t> ho(hq.size());
     dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+    const std::string out_sha = sha256_hex(
+        reinterpret_cast<const uint8_t*>(ho.data()), ho.size() * sizeof(uint16_t));
     const auto ref = attention_ref_f64(cfg, qq, qk, qv);
-    std::printf("  [INFO] %s: SRAM=%.2f MiB, head_groups/pass=%u/%u, MME=%zu, TPC=%zu, VSOB=%zu\n",
+    std::printf("  [INFO] %s: SRAM=%.2f MiB, head_groups/pass=%u/%u, MME=%zu, TPC=%zu, VSOB=%zu, sha256=%s\n",
                 label, plan.sram_bytes_required / (1024.0 * 1024.0),
                 plan.head_groups_per_pass, cfg.num_kv_heads,
-                exec.num_mme_ops(), exec.num_tpc_ops(), exec.num_virtual_sob_waits());
+                exec.num_mme_ops(), exec.num_tpc_ops(), exec.num_virtual_sob_waits(),
+                out_sha.c_str());
     verify_vec_close(label, from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
   };
 
@@ -1646,6 +1703,60 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
       fail_msg("3f. Sliding Window tile skip", "window_size=128 did not skip any KV tiles");
     }
     run_dense_attn_case("3f. SRAM FlashAttn SlidingWindow w=128", cfg);
+
+    // 3f-noncausal: Hardcoded exact counterexample (Q=K=0, V=[2,6], window_size=1, causal=false -> [2,6])
+    // Tests public window contract [q - window + 1, q] independently of attention_ref_f64!
+    {
+      AttentionConfig wcfg{};
+      wcfg.num_q_heads = 2; wcfg.num_kv_heads = 2; wcfg.head_dim = 64;
+      wcfg.q_len = 2; wcfg.kv_len = 2;
+      wcfg.tile_q = 2; wcfg.tile_k = 128;
+      wcfg.causal = false;
+      wcfg.window_size = 1;
+      wcfg.q_layout = wcfg.kv_layout = wcfg.out_layout = KvLayout::NHD;
+
+      const auto wplan = AttentionPlan::plan(wcfg);
+      const size_t n = static_cast<size_t>(2u) * 2u * 64u;
+      std::vector<uint16_t> hq(n, 0u), hk(n, 0u), hv(n, 0u);
+      const uint16_t bf2 = f32_to_bf16(2.0f), bf6 = f32_to_bf16(6.0f);
+      for (size_t i = 0; i < 2u * 64u; ++i) hv[i] = bf2;
+      for (size_t i = 2u * 64u; i < n; ++i) hv[i] = bf6;
+
+      auto dq = dev.alloc_hbm(n * 2u), dk = dev.alloc_hbm(n * 2u),
+           dv = dev.alloc_hbm(n * 2u), dout = dev.alloc_hbm(n * 2u);
+      dev.copy_h2d(dq.addr(), hq.data(), n * 2u);
+      dev.copy_h2d(dk.addr(), hk.data(), n * 2u);
+      dev.copy_h2d(dv.addr(), hv.data(), n * 2u);
+
+      stream.begin_capture();
+      flash_attention_sram(stream, cache, sram, wplan, dq.addr(), dk.addr(), dv.addr(), dout.addr());
+      auto exec = stream.end_capture();
+      stream.launch(exec);
+      stream.sync();
+
+      std::vector<uint16_t> ho(n);
+      dev.copy_d2h(ho.data(), dout.addr(), n * 2u);
+      bool exact_26 = true;
+      for (size_t i = 0; i < 2u * 64u; ++i) {
+        if (ho[i] != bf2) { exact_26 = false; break; }
+      }
+      for (size_t i = 2u * 64u; i < n && exact_26; ++i) {
+        if (ho[i] != bf6) { exact_26 = false; break; }
+      }
+      if (exact_26) {
+        std::printf("  [PASS] %-44s (Q=K=0, V=[2,6], w=1, causal=false -> [2,6] exact)\n",
+                    "3f-noncausal. SlidingWindow hardcoded [2,6]");
+      } else {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "tok0=%g tok1=%g (expected [2, 6])",
+                      bf16_to_f32(ho[0]), bf16_to_f32(ho[2u * 64u]));
+        fail_msg("3f-noncausal. SlidingWindow hardcoded [2,6]", buf);
+      }
+    }
+
+    // Also verify larger non-causal sliding window (causal=false, window_size=128)
+    cfg.causal = false;
+    run_dense_attn_case("3f-nc. SRAM FlashAttn NonCausal w=128", cfg);
   }
 
   // 3g: FlashInfer-Aligned Heterogeneous Ragged-Batch Paged Attention
@@ -1680,20 +1791,17 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     std::vector<uint16_t> h_k_scatter, h_v_scatter;
     std::vector<int32_t> h_slots_scatter;
 
-    uint32_t q_cursor = 0;
     uint32_t page_cursor = 0;
     for (size_t r = 0; r < specs.size(); ++r) {
       const uint32_t ql = specs[r].q_len;
       const uint32_t kvl = specs[r].kv_len;
       const uint32_t need_pages = (kvl + page_size - 1u) / page_size;
       BatchAttentionRequest req{};
-      req.q_offset = q_cursor;
       req.q_len = ql;
       req.kv_len = kvl;
       req.q_start_offset = specs[r].q_start;
       req.page_table.assign(perm.begin() + page_cursor, perm.begin() + page_cursor + need_pages);
       reqs.push_back(req);
-      q_cursor += ql;
       page_cursor += need_pages;
 
       std::vector<float> rq(static_cast<size_t>(ql) * shared.num_q_heads * shared.head_dim);
@@ -1752,7 +1860,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
                 exec.num_virtual_sob_waits());
     for (size_t r = 0; r < reqs.size(); ++r) {
       const size_t q_stride = static_cast<size_t>(shared.num_q_heads) * shared.head_dim;
-      const size_t off = static_cast<size_t>(reqs[r].q_offset) * q_stride;
+      const size_t off = static_cast<size_t>(bplan.q_token_offsets[r]) * q_stride;
       const size_t cnt = static_cast<size_t>(reqs[r].q_len) * q_stride;
       std::vector<float> got_slice(got_packed.begin() + off, got_packed.begin() + off + cnt);
       const auto ref = attention_ref_f64(bplan.requests[r].cfg, req_qq[r], req_qk[r], req_qv[r]);
@@ -1760,6 +1868,148 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
       std::snprintf(lbl, sizeof(lbl), "3g. BatchPagedAttn req#%zu (q=%u,kv=%u)",
                     r, reqs[r].q_len, reqs[r].kv_len);
       verify_vec_close(lbl, got_slice, ref, 2.5e-2, 2.5e-2);
+    }
+  }
+
+  // 3h: 8K Causal Prefill in ONE GraphExec (512x512 tiles, 35.125 MiB SRAM, 575 TPC / 1088 MME)
+  //     + Pre-flight capture budget fail-fast on 256x256 (2175 TPC > 1023) with zero capture pollution!
+  {
+    constexpr uint32_t S = 8192, Hq = 16, Hkv = 4, D = 128;
+    const size_t q_elems = static_cast<size_t>(S) * Hq * D;
+    const size_t kv_elems = static_cast<size_t>(S) * Hkv * D;
+    std::vector<uint16_t> hq(q_elems), hk(kv_elems), hv(kv_elems);
+    for (size_t i = 0; i < q_elems; ++i) hq[i] = f32_to_bf16(det_val(170000 + i, 0.5f));
+    for (size_t i = 0; i < kv_elems; ++i) {
+      hk[i] = f32_to_bf16(det_val(180000 + i, 0.5f));
+      hv[i] = f32_to_bf16(det_val(190000 + i, 0.5f));
+    }
+
+    auto dq = dev.alloc_hbm(q_elems * 2u);
+    auto dk = dev.alloc_hbm(kv_elems * 2u);
+    auto dv = dev.alloc_hbm(kv_elems * 2u);
+    auto dout = dev.alloc_hbm(q_elems * 2u);
+    dev.copy_h2d(dq.addr(), hq.data(), q_elems * 2u);
+    dev.copy_h2d(dk.addr(), hk.data(), kv_elems * 2u);
+    dev.copy_h2d(dv.addr(), hv.data(), kv_elems * 2u);
+
+    // 3h-budget: 256x256 requires 2175 TPC ops > 1023 -> MUST throw BEFORE recording ANY op!
+    {
+      AttentionConfig cfg256{};
+      cfg256.num_q_heads = Hq; cfg256.num_kv_heads = Hkv; cfg256.head_dim = D;
+      cfg256.q_len = S; cfg256.kv_len = S;
+      cfg256.tile_q = 256; cfg256.tile_k = 256;
+      cfg256.causal = true;
+      cfg256.q_layout = cfg256.kv_layout = cfg256.out_layout = KvLayout::NHD;
+      const auto p256 = AttentionPlan::plan(cfg256);
+
+      stream.begin_capture();
+      bool threw_budget = false;
+      try {
+        flash_attention_sram(stream, cache, sram, p256, dq.addr(), dk.addr(), dv.addr(), dout.addr());
+      } catch (const std::runtime_error& e) {
+        if (std::string(e.what()).find("budget") != std::string::npos) threw_budget = true;
+      }
+      const size_t polluted_tpc = stream.captured_tpc_ops();
+      const size_t polluted_mme = stream.captured_mme_ops();
+      // Abort empty capture cleanly by recording 1 valid op or discarding via fresh scope:
+      // Record 1 tiny residual_add so end_capture() cleanly closes capture state without error.
+      residual_add(stream, cache, dq.addr(), dq.addr(), dout.addr(), 1u, 128u, DType::BF16);
+      (void)stream.end_capture();
+
+      if (threw_budget && polluted_tpc == 0u && polluted_mme == 0u) {
+        std::printf("  [PASS] %-44s (256x256 8K rejected pre-record, 0 polluted ops)\n",
+                    "3h-budget. Capture SOB pre-flight guard");
+      } else {
+        fail_msg("3h-budget. Capture SOB pre-flight guard",
+                 "expected budget rejection with 0 ops recorded");
+      }
+    }
+
+    // 3h-8k: 512x512 single GraphExec on Mod 2 silicon!
+    {
+      AttentionConfig cfg512{};
+      cfg512.num_q_heads = Hq; cfg512.num_kv_heads = Hkv; cfg512.head_dim = D;
+      cfg512.q_len = S; cfg512.kv_len = S;
+      cfg512.tile_q = 512; cfg512.tile_k = 512;
+      cfg512.causal = true;
+      cfg512.q_layout = cfg512.kv_layout = cfg512.out_layout = KvLayout::NHD;
+      const auto p512 = AttentionPlan::plan(cfg512);
+
+      stream.begin_capture();
+      flash_attention_sram(stream, cache, sram, p512, dq.addr(), dk.addr(), dv.addr(), dout.addr());
+      auto exec8k = stream.end_capture();
+      stream.launch(exec8k);
+      stream.sync();
+
+      std::vector<uint16_t> ho(q_elems);
+      dev.copy_d2h(ho.data(), dout.addr(), q_elems * 2u);
+      size_t bad_fin = 0;
+      if (!check_all_finite_bf16(ho.data(), ho.size(), &bad_fin)) {
+        fail_msg("3h. 8K Causal Prefill (512x512) finiteness", "non-finite output detected");
+      } else {
+        // Exact FP64 check on 6 boundary tokens across all 16 heads (0, 1, 511, 512, 4095, 8191)
+        const std::vector<uint32_t> sample_rows = {0u, 1u, 511u, 512u, 4095u, 8191u};
+        const uint32_t G = Hq / Hkv;
+        const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(D));
+        std::vector<float> got_s;
+        std::vector<double> ref_s;
+        got_s.reserve(sample_rows.size() * Hq * D);
+        ref_s.reserve(sample_rows.size() * Hq * D);
+        std::vector<double> scores(S);
+        for (uint32_t qi : sample_rows) {
+          for (uint32_t h = 0; h < Hq; ++h) {
+            const uint32_t hk_idx = h / G;
+            double mx = -std::numeric_limits<double>::infinity();
+            for (uint32_t ki = 0; ki <= qi; ++ki) {
+              double dot = 0.0;
+              const size_t qb = (static_cast<size_t>(qi) * Hq + h) * D;
+              const size_t kb = (static_cast<size_t>(ki) * Hkv + hk_idx) * D;
+              for (uint32_t d = 0; d < D; ++d) {
+                dot += static_cast<double>(bf16_to_f32(hq[qb + d])) *
+                       static_cast<double>(bf16_to_f32(hk[kb + d]));
+              }
+              scores[ki] = dot * inv_sqrt_d;
+              if (scores[ki] > mx) mx = scores[ki];
+            }
+            double sum = 0.0;
+            for (uint32_t ki = 0; ki <= qi; ++ki) {
+              scores[ki] = std::exp(scores[ki] - mx);
+              sum += scores[ki];
+            }
+            const size_t ob = (static_cast<size_t>(qi) * Hq + h) * D;
+            for (uint32_t d = 0; d < D; ++d) {
+              double acc = 0.0;
+              for (uint32_t ki = 0; ki <= qi; ++ki) {
+                const size_t vb = (static_cast<size_t>(ki) * Hkv + hk_idx) * D;
+                acc += (scores[ki] / sum) * static_cast<double>(bf16_to_f32(hv[vb + d]));
+              }
+              got_s.push_back(bf16_to_f32(ho[ob + d]));
+              ref_s.push_back(acc);
+            }
+          }
+        }
+        std::printf("  [INFO] 3h. 8K Causal Prefill (512x512): SRAM=%.3f MiB, MME=%zu, TPC=%zu, VSOB=%zu\n",
+                    p512.sram_bytes_required / (1024.0 * 1024.0),
+                    exec8k.num_mme_ops(), exec8k.num_tpc_ops(), exec8k.num_virtual_sob_waits());
+        if (exec8k.num_tpc_ops() != 575u || exec8k.num_mme_ops() != 1088u) {
+          fail_msg("3h. 8K Causal Prefill op counts", "unexpected TPC/MME activation counts");
+        } else {
+          verify_vec_close("3h. 8K Causal Prefill (512x512, 1 Graph)", got_s, ref_s, 2.5e-2, 2.5e-2);
+        }
+
+        // Steady-state throughput benchmark on Mod 2
+        for (int i = 0; i < 2; ++i) stream.launch(exec8k);
+        stream.sync();
+        constexpr int kIters = 5;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) stream.launch(exec8k);
+        stream.sync();
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
+        const double flops = 2.0 * Hq * static_cast<double>(S) * S * D;  // causal 0.5 * 4 * Hq * S^2 * D
+        std::printf("  [PERF] 8K Causal FlashAttn (512x512, 1 GraphExec): steady_amortized=%.2f ms (%.1f TFLOPS)\n",
+                    ms, flops / (ms * 1e9));
+      }
     }
   }
 }
@@ -2049,7 +2299,7 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
     const double attn_flops = 2.0 * Hq * S * S * HD;  // causal 0.5 * 4 * Hq * S^2 * HD
     const double tflops = (gemm_flops + attn_flops) / (e2e_us * 1e6);
     std::printf("  [PERF] BF16 Transformer Layer (S=%u, D=%u, Inter=%u): "
-                "set+launch=%.1f us, e2e=%.1f us (%.1f TFLOPS effective)\n",
+                "set+launch=%.1f us, steady_amortized=%.1f us (%.1f TFLOPS effective)\n",
                 S, D, Inter, submit_us, e2e_us, tflops);
 
     // 4a-multi. Verify 2 consecutive BF16 Transformer layers in ONE GraphExec reusing SramArena!
@@ -2236,7 +2486,8 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
     auto t1 = std::chrono::steady_clock::now();
     const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
     const double flops = 2.0 * S * 3.0 * Inter * D;
-    std::printf("  [PERF] FP8 Transformer MLP (S=%u, D=%u, Inter=%u): e2e=%.1f us (%.1f TFLOPS effective)\n",
+    std::printf("  [PERF] FP8 Transformer MLP (S=%u, D=%u, Inter=%u): "
+                "steady_amortized=%.1f us (%.1f TFLOPS effective)\n",
                 S, D, Inter, us, flops / (us * 1e6));
   }
 }

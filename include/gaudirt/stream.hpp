@@ -57,6 +57,11 @@ class Stream {
   SrfArg param_srf_f32(float initial_val = 0.0f);
   GraphExec end_capture();
   bool is_capturing() const;
+  // Current hardware op/activation counts already recorded in the active capture
+  // (0 when not capturing). Use against kMaxGraph{Mme,Tpc,Edma}Ops for pre-flight checks.
+  size_t captured_mme_ops() const;
+  size_t captured_tpc_ops() const;
+  size_t captured_edma_ops() const;
 
   // --- Direct Async DMA operations (StreamKind::DmaH2D / DmaD2H) ---
   void copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes);

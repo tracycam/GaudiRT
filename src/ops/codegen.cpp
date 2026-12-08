@@ -466,9 +466,18 @@ Val PointwiseBuilder::constant(float v) {
 PW_BINARY(add, Add)
 PW_BINARY(sub, Sub)
 PW_BINARY(mul, Mul)
-PW_BINARY(div, Div)
 PW_BINARY(min, Min)
 PW_BINARY(max, Max)
+
+Val PointwiseBuilder::div(Val a, Val b) {
+  check_val(a); check_val(b);
+  // Hoist row-uniform reciprocal out of the inner column loop (bit-identical to a * rcp(b)).
+  if (nodes_[a.id].is_vec && !nodes_[b.id].is_vec) {
+    return mul(a, rcp(b));
+  }
+  return push_node(IrNode{IrOp::Div, a.id, b.id, 0, 0.0f, 0,
+                          nodes_[a.id].is_vec || nodes_[b.id].is_vec});
+}
 PW_UNARY(neg, Neg)
 PW_UNARY(abs, Abs)
 PW_UNARY(exp, Exp)
@@ -644,9 +653,19 @@ Val RowReduceBuilder::inv_cols() {
 RR_BINARY(add, Add)
 RR_BINARY(sub, Sub)
 RR_BINARY(mul, Mul)
-RR_BINARY(div, Div)
 RR_BINARY(min, Min)
 RR_BINARY(max, Max)
+
+Val RowReduceBuilder::div(Val a, Val b) {
+  check_val(a); check_val(b);
+  // Hoist row-uniform reciprocal out of the inner column loop (bit-identical to a * rcp(b)).
+  if (nodes_[a.id].is_vec && !nodes_[b.id].is_vec) {
+    return mul(a, rcp(b));
+  }
+  const uint8_t st = std::max(nodes_[a.id].stage, nodes_[b.id].stage);
+  return push_node(IrNode{IrOp::Div, a.id, b.id, 0, 0.0f, st,
+                          nodes_[a.id].is_vec || nodes_[b.id].is_vec});
+}
 RR_UNARY(neg, Neg)
 RR_UNARY(abs, Abs)
 RR_UNARY(exp, Exp)

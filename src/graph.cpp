@@ -15,6 +15,7 @@
 #include "hw/tpc_regs.h"
 #include "internal.hpp"
 #include "tpc_launch_validate.hpp"
+#include "tpc_tensor_validate.hpp"
 
 namespace gaudirt {
 
@@ -834,37 +835,15 @@ std::vector<EdmaOpRec> build_edma_2d_ops(const EdmaCopy2DParams& p,
 }  // namespace
 
 // -----------------------------------------------------------------------------
-// TensorDesc
+// TensorDesc (validated via pure-host tpc_tensor_validate.hpp)
 // -----------------------------------------------------------------------------
 TensorDesc TensorDesc::contiguous(AddrRef addr, DType dt, Access access,
                                   std::initializer_list<uint32_t> shape) {
-  if (shape.size() == 0 || shape.size() > 5) {
-    throw std::invalid_argument("TensorDesc rank must be in [1, 5]");
-  }
-  TensorDesc td;
-  td.addr = addr;
-  td.dtype = dt;
-  td.access = access;
-  td.ndims = static_cast<uint32_t>(shape.size());
-  uint32_t stride = 1;
-  size_t i = 0;
-  for (uint32_t d : shape) {
-    td.dims[i] = d;
-    td.strides[i] = stride;
-    stride *= d;
-    ++i;
-  }
-  return td;
+  return detail::make_contiguous_tensor_desc(addr, dt, access, shape);
 }
 
 size_t TensorDesc::byte_span() const {
-  const uint32_t nd = std::clamp<uint32_t>(ndims, 1u, 5u);
-  size_t max_elem = 0;
-  for (uint32_t i = 0; i < nd; ++i) {
-    if (dims[i] == 0) return 0;
-    max_elem += static_cast<size_t>(dims[i] - 1u) * strides[i];
-  }
-  return (max_elem + 1u) * dtype_size(dtype);
+  return detail::validate_tpc_tensor_desc(*this);
 }
 
 // -----------------------------------------------------------------------------
@@ -898,6 +877,7 @@ PackedGraph pack_single_tpc(const TpcKernel& kernel,
     if (t.addr.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
+    (void)detail::validate_tpc_tensor_desc(t);
   }
   for (const auto& s : params.srfs) {
     if (s.is_patched()) {
@@ -1002,6 +982,10 @@ bool Graph::empty() const {
   return impl_->mme_ops.empty() && impl_->tpc_ops.empty() && impl_->edma_ops.empty();
 }
 
+size_t Graph::num_mme_ops() const { return impl_->mme_ops.size(); }
+size_t Graph::num_tpc_ops() const { return impl_->tpc_ops.size(); }
+size_t Graph::num_edma_ops() const { return impl_->edma_ops.size(); }
+
 AddrRef Graph::param_addr(uint64_t initial_addr) {
   const uint32_t pid = impl_->next_patch_id++;
   impl_->slot_kinds.push_back(PatchSlotKind::Addr);
@@ -1105,7 +1089,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
   std::vector<detail::Interval> reads;
   std::vector<detail::Interval> writes;
   for (const auto& t : tensors) {
-    const detail::Interval iv = detail::Interval::make(t.addr, t.byte_span());
+    const size_t span = detail::validate_tpc_tensor_desc(t);
+    const detail::Interval iv = detail::Interval::make(t.addr, span);
     if (t.access == Access::Read || t.access == Access::ReadWrite) {
       reads.push_back(iv);
     }
@@ -1182,18 +1167,12 @@ GraphExec Graph::compile(const Device& dev) const {
     throw std::invalid_argument("Cannot compile an empty Graph");
   }
 
-  // Apply exact Gaudi2 shared-TPC-SOB barrier pass (Pitfall #16) before packing
-  // ECB/WD descriptors so fast TPC cores can never forge an earlier waited-on op's SOB.
+  // Finalize the op DAG in HazardEngine (single source of truth for Pitfall #16
+  // shared-TPC-SOB edges AND final completion-before-start alias pair filtering).
+  detail::FinalizedGraph finalized = impl_->hazard.finalize_graph();
   std::vector<TpcOpRec> tpc_ops_final = impl_->tpc_ops;
-  if (tpc_ops_final.size() >= 2u) {
-    std::vector<detail::OpStamp> tpc_waits(tpc_ops_final.size());
-    for (size_t i = 0; i < tpc_ops_final.size(); ++i) tpc_waits[i] = tpc_ops_final[i].wait;
-    std::vector<detail::OpStamp> mme_waits(impl_->mme_ops.size());
-    for (size_t i = 0; i < impl_->mme_ops.size(); ++i) mme_waits[i] = impl_->mme_ops[i].wait;
-    std::vector<detail::OpStamp> edma_waits(impl_->edma_ops.size());
-    for (size_t i = 0; i < impl_->edma_ops.size(); ++i) edma_waits[i] = impl_->edma_ops[i].wait;
-    impl_->hazard.enforce_shared_tpc_sob_barriers(tpc_waits, mme_waits, edma_waits);
-    for (size_t i = 0; i < tpc_ops_final.size(); ++i) tpc_ops_final[i].wait = tpc_waits[i];
+  for (size_t i = 0; i < tpc_ops_final.size(); ++i) {
+    tpc_ops_final[i].wait = finalized.tpc_waits[i];
   }
   PackedGraph packed = pack_ops(impl_->mme_ops, tpc_ops_final, impl_->edma_ops);
 
@@ -1224,7 +1203,7 @@ GraphExec Graph::compile(const Device& dev) const {
   ex->patch_required = impl_->patch_required;
   ex->patch_bound = impl_->patch_initially_bound;
   ex->patch_bases = impl_->patch_initial_bases;
-  ex->alias_pairs = impl_->hazard.unique_alias_pairs();
+  ex->alias_pairs = std::move(finalized.alias_pairs);
   ex->addr_dirty = !ex->alias_pairs.empty();
 
   const bool has_compute_patched = !ex->patched_blobs_cpu.empty();

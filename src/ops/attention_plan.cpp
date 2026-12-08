@@ -74,6 +74,9 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   if (cfg.q_len == 0 || cfg.kv_len == 0 || cfg.q_len > kMaxI32 || cfg.kv_len > kMaxI32) {
     throw std::invalid_argument("AttentionPlan: q_len and kv_len must be in [1, INT32_MAX]");
   }
+  if (static_cast<uint64_t>(cfg.q_start_offset) + cfg.q_len > static_cast<uint64_t>(kMaxI32)) {
+    throw std::invalid_argument("AttentionPlan: q_start_offset + q_len exceeds INT32_MAX");
+  }
   if (cfg.tile_q == 0 || cfg.tile_q > kMaxI32) {
     throw std::invalid_argument("AttentionPlan: tile_q must be in [1, INT32_MAX]");
   }
@@ -165,7 +168,7 @@ AttentionKvTileWindow AttentionPlan::active_kv_tile_range(uint32_t qt) const {
   const uint64_t min_q_pos = static_cast<uint64_t>(cfg.q_start_offset) + q_tiles[qt].start;
   const uint64_t max_q_pos = min_q_pos + q_tiles[qt].len - 1ull;
 
-  if (cfg.causal) {
+  if (cfg.causal || cfg.window_size > 0) {
     end = 0u;
     for (uint32_t kt = 0u; kt < n_kv; ++kt) {
       if (static_cast<uint64_t>(kv_tiles[kt].start) <= max_q_pos) {
@@ -266,8 +269,20 @@ BatchAttentionPlan BatchAttentionPlan::plan(
   bp.q_token_offsets.reserve(reqs.size());
   bp.gather_index_offsets.reserve(reqs.size());
 
-  uint64_t max_q_end = 0;
+  constexpr uint64_t kMaxI32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+  uint64_t prefix_q = 0u;
   for (const auto& r : reqs) {
+    if (r.q_len == 0u || r.kv_len == 0u) {
+      throw std::invalid_argument("BatchAttentionPlan::plan: q_len and kv_len must be > 0");
+    }
+    if (static_cast<uint64_t>(r.q_start_offset) + r.q_len > kMaxI32) {
+      throw std::invalid_argument(
+          "BatchAttentionPlan::plan: request q_start_offset + q_len exceeds INT32_MAX");
+    }
+    if (prefix_q > kMaxI32 - r.q_len) {
+      throw std::invalid_argument("BatchAttentionPlan: total_q_tokens exceeds INT32_MAX");
+    }
+
     AttentionConfig rcfg = shared_cfg;
     rcfg.q_len = r.q_len;
     rcfg.kv_len = r.kv_len;
@@ -281,17 +296,20 @@ BatchAttentionPlan BatchAttentionPlan::plan(
 
     bp.gather_index_offsets.push_back(bp.flat_gather_indices.size());
     bp.flat_gather_indices.insert(bp.flat_gather_indices.end(), gidx.begin(), gidx.end());
-    bp.q_token_offsets.push_back(r.q_offset);
+    bp.q_token_offsets.push_back(static_cast<uint32_t>(prefix_q));
     bp.max_sram_bytes_required = std::max(bp.max_sram_bytes_required, rp.sram_bytes_required);
     bp.total_estimated_mme_ops += rp.estimated_mme_ops;
     bp.total_estimated_tpc_ops += rp.estimated_tpc_ops;
-    max_q_end = std::max(max_q_end, static_cast<uint64_t>(r.q_offset) + r.q_len);
+    prefix_q += r.q_len;
     bp.requests.push_back(std::move(rp));
   }
-  if (max_q_end > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-    throw std::invalid_argument("BatchAttentionPlan: total_q_tokens exceeds INT32_MAX");
+  const uint64_t q_tok_elems =
+      static_cast<uint64_t>(shared_cfg.num_q_heads) * shared_cfg.head_dim;
+  if (q_tok_elems > 0u &&
+      prefix_q > (std::numeric_limits<size_t>::max() / 2u) / q_tok_elems) {
+    throw std::invalid_argument("BatchAttentionPlan: packed Q/Out byte size overflows size_t");
   }
-  bp.total_q_tokens = static_cast<uint32_t>(max_q_end);
+  bp.total_q_tokens = static_cast<uint32_t>(prefix_q);
   return bp;
 }
 

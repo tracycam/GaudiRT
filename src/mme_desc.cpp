@@ -1164,4 +1164,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
   return acts;
 }
 
+size_t count_gemm_activations(const GemmParams& params) {
+  return build_gemm_activations(params).size();
+}
+
 }  // namespace gaudirt

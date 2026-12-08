@@ -17,6 +17,11 @@ namespace gaudirt {
 
 class Stream;
 
+// Gaudi2 hardware per-GraphExec Virtual SOB limits (13-bit MME, 10-bit TPC, 10-bit EDMA).
+inline constexpr size_t kMaxGraphMmeOps = 8191u;
+inline constexpr size_t kMaxGraphTpcOps = 1023u;
+inline constexpr size_t kMaxGraphEdmaOps = 1023u;
+
 // Hardware-level TPC tensor descriptor (points to HBM, explicit 48 MiB SRAM, or PatchSlot).
 // Explicit Access (Read / Write / ReadWrite) drives deterministic RAW/WAR/WAW Virtual SOBs.
 struct TensorDesc {
@@ -162,6 +167,9 @@ class Graph {
   GraphExec compile(const Device& dev) const;
 
   bool empty() const;
+  size_t num_mme_ops() const;
+  size_t num_tpc_ops() const;
+  size_t num_edma_ops() const;
 
  private:
   struct Impl;

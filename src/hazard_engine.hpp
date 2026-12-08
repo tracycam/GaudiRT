@@ -123,9 +123,30 @@ struct UnorderedAliasPair {
 struct AccessRec {
   Interval region;
   EngineKind engine = EngineKind::Mme;
-  uint16_t seq = 0;      // 1-based op index on `engine`
-  OpStamp stamp;         // Direct stamp emitted by this op
+  size_t op_idx = 0;     // Index into HazardEngine::ops_
+  uint16_t seq = 0;      // 1-based end_seq on `engine`
+  OpStamp stamp;         // Direct completion stamp emitted by this op
   bool is_write = false;
+};
+
+struct RecordedOp {
+  EngineKind engine = EngineKind::Mme;
+  uint16_t start_seq = 0;  // 1-based first step on `engine` (carries `wait`)
+  uint16_t end_seq = 0;    // 1-based last step on `engine` (completion signal)
+  OpStamp wait{};          // Explicit wait stamp attached to start_seq
+};
+
+struct CandidateAliasPair {
+  size_t earlier_op = 0;
+  size_t later_op = 0;
+  Interval a;
+  Interval b;
+};
+
+struct FinalizedGraph {
+  std::vector<OpStamp> tpc_waits;
+  std::vector<UnorderedAliasPair> alias_pairs;
+  size_t shared_tpc_barriers_added = 0;
 };
 
 // Deterministic RAW/WAR/WAW interval hazard engine with transitive reduction and
@@ -181,9 +202,12 @@ class HazardEngine {
       if (covered) wait.edma = 0;
     }
 
-    // 3. Record cross-domain unordered read/write pairs (for runtime alias validation)
+    // 3. Record cross-domain unordered read/write pairs (for runtime alias validation).
     //    Any prior record already subsumed by `full_wait` is strictly ordered before
-    //    this op (e.g. via barrier() or an intervening Virtual SOB chain) and needs no check.
+    //    this op's start. Remaining candidates carry (earlier_op, later_op) so
+    //    finalize_graph() can re-filter them against the final wait DAG (including
+    //    Pitfall #16 shared-TPC-SOB edges) using exact completion-before-start order.
+    const size_t cur_op_idx = ops_.size();
     auto check_cross_domain = [&](const Interval& iv, bool cur_is_write) {
       if (iv.empty()) return;
       for (const auto& rec : history_) {
@@ -192,16 +216,18 @@ class HazardEngine {
         if (rec.region.domain == iv.domain) continue;  // Same-domain already handled above
         if (rec.region.domain == 0 && iv.domain == 0) continue;
         if (full_wait.subsumes(rec.engine, rec.seq)) continue;  // Already strictly ordered!
-        unordered_pairs_.push_back(UnorderedAliasPair{rec.region, iv});
+        candidates_.push_back(CandidateAliasPair{rec.op_idx, cur_op_idx, rec.region, iv});
       }
     };
     for (const auto& r : reads) check_cross_domain(r, false);
     for (const auto& w : writes) check_cross_domain(w, true);
 
     // 4. Advance engine counters & transitive closure tables
+    uint16_t start_seq = 0;
     uint16_t end_seq = 0;
     OpStamp done{};
     auto advance = [&](std::vector<OpStamp>& trans_vec, uint16_t& field) {
+      start_seq = static_cast<uint16_t>(trans_vec.size());
       for (uint16_t s = 0; s < num_steps; ++s) {
         end_seq = static_cast<uint16_t>(trans_vec.size());
         OpStamp t = full_wait;
@@ -219,6 +245,7 @@ class HazardEngine {
       case EngineKind::Tpc:  advance(tpc_trans_, done.tpc); break;
       case EngineKind::Edma: advance(edma_trans_, done.edma); break;
     }
+    ops_.push_back(RecordedOp{engine, start_seq, end_seq, wait});
 
     // 5. Update access history (prune superseded exact-same-region records on write)
     for (const auto& w : writes) {
@@ -226,10 +253,10 @@ class HazardEngine {
           std::remove_if(history_.begin(), history_.end(),
                          [&](const AccessRec& r) { return r.region.exact_same(w); }),
           history_.end());
-      history_.push_back(AccessRec{w, engine, end_seq, done, true});
+      history_.push_back(AccessRec{w, engine, cur_op_idx, end_seq, done, true});
     }
     for (const auto& r : reads) {
-      history_.push_back(AccessRec{r, engine, end_seq, done, false});
+      history_.push_back(AccessRec{r, engine, cur_op_idx, end_seq, done, false});
     }
 
     return wait;
@@ -242,72 +269,127 @@ class HazardEngine {
     history_.clear();
   }
 
-  // Gaudi2 hardware Pitfall #16: All 24 TPC cores increment ONE shared Virtual SOB
-  // (+9 from TPC 0 + 23 x +1 from TPC 1..23 = +32/op), unlike MME (2 per-engine SOBs)
-  // and EDMA (5 per-engine SOBs). Whenever any op (MME, EDMA, or TPC) waits on TPC
-  // op `k` (1-based), TPC op `k+1` MUST NOT start on fast cores before all 24 cores
-  // finish op `k`, otherwise fast cores executing op `k+1` push early increments into
-  // the shared SOB and forge completion of op `k`.
-  //
-  // This exact minimal pass strengthens `tpc_waits[k]` (op `k+1`, 0-based) with
-  // `wait.tpc = max(wait.tpc, k)` ONLY when `k` is waited on AND op `k+1` does not
-  // already transitively wait on `k` (e.g. through an intervening MME/EDMA wait).
-  // Independent TPC ops not individually waited on (e.g. pack(Q)+pack(K) before MME)
-  // keep full core-level overlap with zero extra barriers.
-  size_t enforce_shared_tpc_sob_barriers(
-      std::vector<OpStamp>& tpc_waits,
-      const std::vector<OpStamp>& mme_waits,
-      const std::vector<OpStamp>& edma_waits) const {
-    const size_t n_tpc = tpc_waits.size();
-    if (n_tpc < 2u) return 0u;
-    std::vector<uint8_t> waited(n_tpc + 1u, 0u);
-    auto mark = [&](const OpStamp& w) {
-      if (w.tpc > 0u && w.tpc < n_tpc) waited[w.tpc] = 1u;
-    };
-    for (const auto& w : mme_waits) mark(w);
-    for (const auto& w : edma_waits) mark(w);
-    for (const auto& w : tpc_waits) mark(w);
+  // Finalize the op DAG into the exact hardware wait schedule + consistent alias pairs:
+  //   1. Gaudi2 Pitfall #16: All 24 TPC cores increment ONE shared Virtual SOB (+32/op).
+  //      Whenever any op waits on TPC op `k` (`1 <= k < n_tpc`), TPC op `k+1` MUST wait
+  //      on `k` unless its start already transitively waits on `k` via explicit waits.
+  //   2. Recompute exact start/end transitive closures across ALL recorded ops strictly
+  //      from explicit wait edges (never treating adjacent independent TPC submission
+  //      order as cross-core completion order; preserving multi-step MME/EDMA start wait
+  //      vs end_seq completion).
+  //   3. Filter cross-domain alias candidates by exact completion-before-start order:
+  //      keep (earlier, later) iff !start_closure[later].subsumes(earlier.engine, earlier.end_seq).
+  FinalizedGraph finalize_graph() const {
+    FinalizedGraph out{};
+    std::vector<RecordedOp> final_ops = ops_;
 
-    size_t added = 0u;
-    for (size_t k = 1u; k < n_tpc; ++k) {
-      if (!waited[k]) continue;
-      const OpStamp fw = transitive_closure(tpc_waits[k]);
-      if (fw.tpc < k) {
-        tpc_waits[k].tpc = static_cast<uint16_t>(std::max<size_t>(tpc_waits[k].tpc, k));
-        ++added;
+    // Map 1-based TPC op seq -> index in final_ops.
+    std::vector<size_t> tpc_op_idx;
+    tpc_op_idx.push_back(0u);  // unused 0 slot
+    for (size_t i = 0; i < final_ops.size(); ++i) {
+      if (final_ops[i].engine == EngineKind::Tpc) {
+        tpc_op_idx.push_back(i);
       }
     }
-    return added;
-  }
+    const size_t n_tpc = tpc_op_idx.size() - 1u;
 
-  const std::vector<UnorderedAliasPair>& unordered_alias_pairs() const {
-    return unordered_pairs_;
-  }
+    // Step 1: Identify waited TPC op indices and enforce Pitfall #16 barriers.
+    if (n_tpc >= 2u) {
+      std::vector<uint8_t> waited(n_tpc + 1u, 0u);
+      for (const auto& op : final_ops) {
+        if (op.wait.tpc > 0u && op.wait.tpc < n_tpc) {
+          waited[op.wait.tpc] = 1u;
+        }
+      }
+      for (size_t k = 1u; k < n_tpc; ++k) {
+        if (!waited[k]) continue;
+        const size_t next_idx = tpc_op_idx[k + 1u];
+        const OpStamp fw = transitive_closure(final_ops[next_idx].wait);
+        if (fw.tpc < k) {
+          final_ops[next_idx].wait.tpc =
+              static_cast<uint16_t>(std::max<size_t>(final_ops[next_idx].wait.tpc, k));
+          ++out.shared_tpc_barriers_added;
+        }
+      }
+    }
 
-  // Return a canonical, deduplicated copy of unordered cross-domain alias pairs.
-  std::vector<UnorderedAliasPair> unique_alias_pairs() const {
-    std::vector<UnorderedAliasPair> out;
-    out.reserve(unordered_pairs_.size());
-    for (const auto& p : unordered_pairs_) {
-      if (p.b.key() < p.a.key()) {
-        out.push_back(UnorderedAliasPair{p.b, p.a});
+    // Export finalized per-TPC-op waits in program order.
+    out.tpc_waits.reserve(n_tpc);
+    for (size_t k = 1u; k <= n_tpc; ++k) {
+      out.tpc_waits.push_back(final_ops[tpc_op_idx[k]].wait);
+    }
+
+    // Step 2: Recompute exact start/end transitive closures across ALL ops strictly
+    // from explicit wait edges (zero implicit same-engine completion assumption).
+    std::vector<OpStamp> mme_end(mme_trans_.size(), OpStamp{});
+    std::vector<OpStamp> tpc_end(tpc_trans_.size(), OpStamp{});
+    std::vector<OpStamp> edma_end(edma_trans_.size(), OpStamp{});
+    std::vector<OpStamp> op_start(final_ops.size(), OpStamp{});
+
+    for (size_t i = 0; i < final_ops.size(); ++i) {
+      const auto& op = final_ops[i];
+      OpStamp sc = op.wait;
+      if (op.wait.mme > 0u) sc.merge(mme_end[op.wait.mme]);
+      if (op.wait.tpc > 0u) sc.merge(tpc_end[op.wait.tpc]);
+      if (op.wait.edma > 0u) sc.merge(edma_end[op.wait.edma]);
+      op_start[i] = sc;
+
+      for (uint16_t s = op.start_seq; s <= op.end_seq; ++s) {
+        OpStamp ec = sc;
+        switch (op.engine) {
+          case EngineKind::Mme:
+            ec.mme = std::max(ec.mme, s);
+            mme_end[s] = ec;
+            break;
+          case EngineKind::Tpc:
+            ec.tpc = std::max(ec.tpc, s);
+            tpc_end[s] = ec;
+            break;
+          case EngineKind::Edma:
+            ec.edma = std::max(ec.edma, s);
+            edma_end[s] = ec;
+            break;
+        }
+      }
+    }
+
+    // Step 3: Filter cross-domain alias pairs using exact completion-before-start order.
+    out.alias_pairs.reserve(candidates_.size());
+    for (const auto& c : candidates_) {
+      const auto& earlier = final_ops[c.earlier_op];
+      if (op_start[c.later_op].subsumes(earlier.engine, earlier.end_seq)) {
+        continue;  // Earlier completion strictly precedes later start!
+      }
+      if (c.b.key() < c.a.key()) {
+        out.alias_pairs.push_back(UnorderedAliasPair{c.b, c.a});
       } else {
-        out.push_back(p);
+        out.alias_pairs.push_back(UnorderedAliasPair{c.a, c.b});
       }
     }
-    std::sort(out.begin(), out.end(),
+
+    std::sort(out.alias_pairs.begin(), out.alias_pairs.end(),
               [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
                 return std::tie(x.a.domain, x.a.u_lo, x.a.u_hi, x.a.s_lo, x.a.s_hi,
                                 x.b.domain, x.b.u_lo, x.b.u_hi, x.b.s_lo, x.b.s_hi) <
                        std::tie(y.a.domain, y.a.u_lo, y.a.u_hi, y.a.s_lo, y.a.s_hi,
                                 y.b.domain, y.b.u_lo, y.b.u_hi, y.b.s_lo, y.b.s_hi);
               });
-    out.erase(std::unique(out.begin(), out.end(),
-                          [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-                            return x.a.exact_same(y.a) && x.b.exact_same(y.b);
-                          }),
-              out.end());
+    out.alias_pairs.erase(
+        std::unique(out.alias_pairs.begin(), out.alias_pairs.end(),
+                    [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
+                      return x.a.exact_same(y.a) && x.b.exact_same(y.b);
+                    }),
+        out.alias_pairs.end());
     return out;
+  }
+
+  // Return canonical, deduplicated unordered cross-domain alias pairs under the
+  // finalized wait graph (including Pitfall #16 shared-TPC-SOB edges).
+  std::vector<UnorderedAliasPair> unique_alias_pairs() const {
+    return finalize_graph().alias_pairs;
+  }
+  std::vector<UnorderedAliasPair> unordered_alias_pairs() const {
+    return unique_alias_pairs();
   }
 
   // Validate all unordered cross-domain pairs against final bound PatchSlot addresses.
@@ -329,11 +411,12 @@ class HazardEngine {
 
  private:
   std::vector<AccessRec> history_;
+  std::vector<RecordedOp> ops_;
   std::vector<OpStamp> mme_trans_{OpStamp{}};
   std::vector<OpStamp> tpc_trans_{OpStamp{}};
   std::vector<OpStamp> edma_trans_{OpStamp{}};
   OpStamp barrier_stamp_{};
-  std::vector<UnorderedAliasPair> unordered_pairs_;
+  std::vector<CandidateAliasPair> candidates_;
 };
 
 }  // namespace gaudirt::detail

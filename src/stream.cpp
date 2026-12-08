@@ -712,6 +712,21 @@ bool Stream::is_capturing() const {
   return require_live(impl_).capture_graph != nullptr;
 }
 
+size_t Stream::captured_mme_ops() const {
+  const auto& s = require_live(impl_);
+  return s.capture_graph ? s.capture_graph->num_mme_ops() : 0u;
+}
+
+size_t Stream::captured_tpc_ops() const {
+  const auto& s = require_live(impl_);
+  return s.capture_graph ? s.capture_graph->num_tpc_ops() : 0u;
+}
+
+size_t Stream::captured_edma_ops() const {
+  const auto& s = require_live(impl_);
+  return s.capture_graph ? s.capture_graph->num_edma_ops() : 0u;
+}
+
 void Stream::begin_capture() {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {

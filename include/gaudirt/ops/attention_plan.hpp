@@ -29,7 +29,7 @@ struct AttentionConfig {
   float scale = 0.0f;       // <= 0 => auto 1.0f / sqrt(head_dim)
   float softcap = 0.0f;     // <= 0 => disabled (softcap * tanh(s / softcap))
   bool causal = true;
-  int32_t window_size = 0;  // <= 0 => disabled; > 0 => sliding window attends [q - window + 1 .. q]
+  int32_t window_size = 0;  // <= 0 => disabled; > 0 => attends [q - window + 1 .. q] (intersected with causal)
   uint32_t q_start_offset = 0;  // Global token index of query[0] (e.g. kv_len - q_len in decode)
 
   KvLayout q_layout = KvLayout::HND;
@@ -110,8 +110,10 @@ struct AttentionPlan {
 };
 
 // FlashInfer-aligned heterogeneous ragged-batch request descriptor (NHD packed Q/Out).
+// Token offsets in the packed Q/Out buffer are computed automatically as exact prefix sums
+// of `q_len` in request order (making overlapping output slices unrepresentable).
+// `q_start_offset` is the request's logical sequence position (independent of packed offset).
 struct BatchAttentionRequest {
-  uint32_t q_offset = 0;        // Token offset in packed ragged Q/Out [total_q, H_q, D]
   uint32_t q_len = 0;
   uint32_t kv_len = 0;
   uint32_t q_start_offset = 0;  // Global token position of request's query[0]

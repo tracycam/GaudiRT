@@ -25,13 +25,14 @@
 #include "runtime_guards.hpp"
 #include "tpc_elf_parse.hpp"
 #include "tpc_launch_validate.hpp"
+#include "tpc_tensor_validate.hpp"
 
 namespace {
 thread_local bool g_fail_host_allocs = false;
 thread_local size_t g_host_alloc_count = 0;
 }  // namespace
 
-void* operator new(std::size_t sz) {
+__attribute__((noinline)) void* operator new(std::size_t sz) {
   ++g_host_alloc_count;
   if (g_fail_host_allocs) {
     throw std::bad_alloc();
@@ -41,8 +42,8 @@ void* operator new(std::size_t sz) {
   return p;
 }
 
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace gaudirt;
 using namespace gaudirt::detail;
@@ -878,38 +879,75 @@ int main() {
     const auto elf_sfu = make_synthetic_elf(/*sfu_used=*/1, /*scalar_num=*/0);
     CHECK(throws_runtime([&] { (void)parse_tpc_elf_bytes(elf_sfu.data(), elf_sfu.size()); }));
 
-    // 7d. Shared TPC Virtual SOB barrier pass (Gaudi2 Pitfall #16):
-    //     Case 1: T1(writes A), T2(writes B, indep), MME1(reads A -> waits T1)
-    //             => T2 MUST be strengthened to wait on T1 so fast cores on T2 cannot forge T1's SOB.
+    // 7d. Shared TPC Virtual SOB finalization + exact completion-before-start alias filtering
+    //     Case 1: T1 writes PatchSlot A & fixed F; T2 writes PatchSlot B; MME1 reads F (waits T1).
+    //             => finalize_graph() strengthens T2.wait.tpc = 1 AND filters (A, B) out of alias_pairs,
+    //                so binding A and B to the same buffer is ALLOWED!
     {
       HazardEngine he;
-      const Interval ivA = Interval::make(AddrRef(0x100000), 4096);
-      const Interval ivB = Interval::make(AddrRef(0x200000), 4096);
+      const AddrRef slotA(0, 1, 1, 0);
+      const AddrRef slotB(0, 1, 2, 0);
+      const Interval ivA = Interval::make(slotA, 4096);
+      const Interval ivB = Interval::make(slotB, 4096);
+      const Interval ivF = Interval::make(AddrRef(0x100000), 4096);
       const Interval ivC = Interval::make(AddrRef(0x300000), 4096);
-      std::vector<OpStamp> tpc_w, mme_w, edma_w;
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivA}));       // T1
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivB}));       // T2 (indep)
-      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivA}, {ivC}));    // MME1 waits T1
-      CHECK(tpc_w[1].tpc == 0 && mme_w[0].tpc == 1);
-      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
-      CHECK(added == 1u && tpc_w[0].tpc == 0 && tpc_w[1].tpc == 1);
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {ivA, ivF});          // T1
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {ivB});               // T2 (initially unordered vs T1)
+      (void)he.add_op(EngineKind::Mme, 1, {ivF}, {ivC});            // MME1 waits T1
+      const auto fg = he.finalize_graph();
+      CHECK(fg.shared_tpc_barriers_added == 1u);
+      CHECK(fg.tpc_waits.size() == 2u && fg.tpc_waits[0].tpc == 0 && fg.tpc_waits[1].tpc == 1);
+      // (slotA, slotB) is ordered by T2.wait(T1), so reusing 0x500000 for BOTH A & B MUST PASS!
+      HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x500000ull, 0x500000ull});
+      // Meanwhile T2(slotB) and MME1(reads F=0x100000) run concurrently after T1, so
+      // binding slotB to F (0x100000) MUST still be rejected!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x500000ull, 0x100000ull});
+      }));
     }
-    //     Case 2: T1(writes A) -> MME1(reads A, writes B) -> T2(reads B, writes C)
-    //             => T2 ALREADY transitively waits on T1 via MME1 -> 0 extra TPC waits!
+    //     Case 2: T1 writes PatchSlot A; T2 writes PatchSlot B (NO op waits on T1).
+    //             => Adjacent independent TPC submission order is NOT full-core completion order!
+    //                T2.wait.tpc stays 0, (A, B) MUST remain in alias_pairs, and A == B MUST THROW!
     {
       HazardEngine he;
-      const Interval ivA = Interval::make(AddrRef(0x100000), 4096);
-      const Interval ivB = Interval::make(AddrRef(0x200000), 4096);
-      const Interval ivC = Interval::make(AddrRef(0x300000), 4096);
-      std::vector<OpStamp> tpc_w, mme_w, edma_w;
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivA}));       // T1
-      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivA}, {ivB}));    // MME1 waits T1
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {ivB}, {ivC}));    // T2 waits MME1
-      CHECK(tpc_w[1].mme == 1 && tpc_w[1].tpc == 0);
-      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
-      CHECK(added == 0u && tpc_w[1].tpc == 0);
+      const AddrRef slotA(0, 1, 1, 0);
+      const AddrRef slotB(0, 1, 2, 0);
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {Interval::make(slotA, 4096)});
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {Interval::make(slotB, 4096)});
+      const auto fg = he.finalize_graph();
+      CHECK(fg.shared_tpc_barriers_added == 0u && fg.tpc_waits[1].tpc == 0);
+      CHECK(!fg.alias_pairs.empty());
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(fg.alias_pairs, {0ull, 0x500000ull, 0x500000ull});
+      }));
     }
-    //     Case 3: T1(pack Q), T2(pack K), MME1(reads Q & K -> waits T2), T3(pack V, indep)
+    //     Case 3: Multi-step MME (4 activations): T1(A, F) -> MME1(4 steps: F -> G) -> T2(G -> B)
+    //             => T2 already transitively waits on T1 via MME1 (0 extra TPC waits) AND
+    //                (A, B) is ordered via MME1's start_seq wait -> end_seq completion!
+    //             Meanwhile two independent multi-step MME ops writing A & B stay UNORDERED!
+    {
+      HazardEngine he;
+      const AddrRef slotA(0, 1, 1, 0);
+      const AddrRef slotB(0, 1, 2, 0);
+      const Interval ivF = Interval::make(AddrRef(0x100000), 4096);
+      const Interval ivG = Interval::make(AddrRef(0x200000), 4096);
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {Interval::make(slotA, 4096), ivF});
+      (void)he.add_op(EngineKind::Mme, 4, {ivF}, {ivG});
+      (void)he.add_op(EngineKind::Tpc, 1, {ivG}, {Interval::make(slotB, 4096)});
+      const auto fg = he.finalize_graph();
+      CHECK(fg.shared_tpc_barriers_added == 0u && fg.tpc_waits[1].tpc == 0);
+      CHECK(fg.alias_pairs.empty());
+
+      HazardEngine he2;
+      (void)he2.add_op(EngineKind::Mme, 4, {}, {Interval::make(slotA, 4096)});
+      (void)he2.add_op(EngineKind::Mme, 4, {}, {Interval::make(slotB, 4096)});
+      const auto fg2 = he2.finalize_graph();
+      CHECK(!fg2.alias_pairs.empty());
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(fg2.alias_pairs, {0ull, 0x500000ull, 0x500000ull});
+      }));
+    }
+    //     Case 4: T1(pack Q), T2(pack K), MME1(reads Q & K -> waits T2), T3(pack V, indep)
     //             => T1 and T2 STAY overlapped (T2.wait.tpc == 0), while T3 gets wait.tpc == 2!
     {
       HazardEngine he;
@@ -917,14 +955,52 @@ int main() {
       const Interval ivK = Interval::make(AddrRef(0x200000), 4096);
       const Interval ivV = Interval::make(AddrRef(0x300000), 4096);
       const Interval ivS = Interval::make(AddrRef(0x400000), 4096);
-      std::vector<OpStamp> tpc_w, mme_w, edma_w;
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivQ}));           // T1
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivK}));           // T2
-      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivQ, ivK}, {ivS}));   // MME1 waits T2
-      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivV}));           // T3 (indep)
-      CHECK(tpc_w[1].tpc == 0 && tpc_w[2].tpc == 0 && mme_w[0].tpc == 2);
-      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
-      CHECK(added == 1u && tpc_w[1].tpc == 0 && tpc_w[2].tpc == 2);
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {ivQ});
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {ivK});
+      (void)he.add_op(EngineKind::Mme, 1, {ivQ, ivK}, {ivS});
+      (void)he.add_op(EngineKind::Tpc, 1, {}, {ivV});
+      const auto fg = he.finalize_graph();
+      CHECK(fg.shared_tpc_barriers_added == 1u);
+      CHECK(fg.tpc_waits[0].tpc == 0 && fg.tpc_waits[1].tpc == 0 && fg.tpc_waits[2].tpc == 2);
+    }
+
+    // 7e. Unified TensorDesc 64-bit stride & byte_span validation (tpc_tensor_validate.hpp)
+    {
+      // Audit counterexample: 3D BF16 {128, 33554432, 2} wraps dim2 stride to 0 in uint32 -> MUST reject!
+      CHECK(throws_invalid([&] {
+        (void)make_contiguous_tensor_desc(AddrRef(0x100000), DType::BF16, Access::Write,
+                                          {128u, 33554432u, 2u});
+      }));
+      // 2D BF16 {128, 33554432}: total elements = 2^32 (> UINT32_MAX) AFTER final dim,
+      // but actual HW strides {1, 128} fit in uint32 and byte_span = 8 GiB fits in size_t -> ALLOWED!
+      const TensorDesc td_8gib = make_contiguous_tensor_desc(
+          AddrRef(0x100000), DType::BF16, Access::Write, {128u, 33554432u});
+      CHECK(td_8gib.strides[0] == 1u && td_8gib.strides[1] == 128u);
+      CHECK(validate_tpc_tensor_desc(td_8gib) == (8ull * 1024ull * 1024ull * 1024ull));
+
+      // Hand-constructed invalid TensorDescs MUST be rejected by validate_tpc_tensor_desc:
+      TensorDesc bad_rank{};
+      bad_rank.ndims = 0u;
+      CHECK(throws_invalid([&] { (void)validate_tpc_tensor_desc(bad_rank); }));
+      bad_rank.ndims = 6u;
+      CHECK(throws_invalid([&] { (void)validate_tpc_tensor_desc(bad_rank); }));
+
+      TensorDesc bad_zero_dim{};
+      bad_zero_dim.ndims = 2u;
+      bad_zero_dim.dims = {128u, 0u, 1u, 1u, 1u};
+      CHECK(throws_invalid([&] { (void)validate_tpc_tensor_desc(bad_zero_dim); }));
+    }
+
+    // 7f. Exact hardware activation count matches build_gemm_activations()
+    {
+      GemmParams qk{};
+      qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
+      qk.M = 512u; qk.N = 512u; qk.K = 128u;
+      qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
+      qk.trans_b = true; qk.batch = 4u;
+      qk.stride_a = 512ll * 128ll; qk.stride_b = 0; qk.stride_c = 512ll * 512ll;
+      CHECK(count_gemm_activations(qk) == build_gemm_activations(qk).size());
+      CHECK(count_gemm_activations(qk) == 1u);
     }
   }
 
