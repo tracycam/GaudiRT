@@ -102,6 +102,36 @@ static inline float64 tpc_rcp_nonneg_f32(float64 x) {
   return v_f32_sel_grt_f32_b(x, 0.0f, y, 0.0f);
 }
 
+// Pure-VPU signed FP32 reciprocal (0 LUTs): propagates NaN, maps +/-Inf and 0 -> 0.0f.
+static inline float64 tpc_rcp_f32_safe(float64 x) {
+  uint64 xbits = (uint64)x;
+  uint64 sign = xbits & 0x80000000u;
+  uint64 xabs = xbits & 0x7fffffffu;
+  float64 ax = (float64)xabs;
+  float64 r = tpc_rcp_nonneg_f32(ax);
+  r = v_f32_sel_eq_u32_b(xabs, 0x7f800000u, 0.0f, r);
+  float64 res = (float64)(sign | (uint64)r);
+  return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, x, res);
+}
+
+// Pure-VPU single-rounding IEEE FP32 -> E4M3 (Gaudi2 IEEE-143 bias 7, max_val <= 240.0,
+// subnormal step 2^-9, ties-to-even). Because every E4M3 value is an exact subset of BF16,
+// downstream f32 -> bf16 -> fp8_143 has zero double-rounding error.
+// Canonicalizes +/-0.0f (and underflow-to-zero) to +0.0f (0x00) and propagates NaN -> NaN (0x7F).
+static inline float64 tpc_round_f32_to_e4m3(float64 z, float max_val) {
+  uint64 zbits = (uint64)z;
+  uint64 sign = zbits & 0x80000000u;
+  uint64 xabs = zbits & 0x7fffffffu;
+  float64 mag = v_f32_min_b((float64)xabs, max_val);
+  uint64 bits = (uint64)mag;
+  float64 normal = (float64)((bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u);
+  float64 sub = v_f32_sub_b(v_f32_add_b(mag, 16384.0f), 16384.0f);
+  float64 val = v_f32_sel_less_f32_b(mag, 0.015625f, sub, normal);
+  float64 signed_val = (float64)(sign | (uint64)val);
+  float64 res = v_f32_sel_eq_f32_b(val, 0.0f, 0.0f, signed_val);
+  return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, z, res);
+}
+
 // Pure-VPU sigmoid(x) (0 LUTs, handles +/-Inf without overflow/cancellation,
 // propagates NaN).
 static inline float64 tpc_sigmoid_f32_safe(float64 x) {

@@ -26,9 +26,10 @@ struct AttentionConfig {
   uint32_t tile_q = 256;
   uint32_t tile_k = 256;
 
-  float scale = 0.0f;    // <= 0 => auto 1.0f / sqrt(head_dim)
-  float softcap = 0.0f;  // <= 0 => disabled (Gemma2 / Grok softcap: softcap * tanh(s / softcap))
+  float scale = 0.0f;       // <= 0 => auto 1.0f / sqrt(head_dim)
+  float softcap = 0.0f;     // <= 0 => disabled (softcap * tanh(s / softcap))
   bool causal = true;
+  int32_t window_size = 0;  // <= 0 => disabled; > 0 => sliding window attends [q - window + 1 .. q]
   uint32_t q_start_offset = 0;  // Global token index of query[0] (e.g. kv_len - q_len in decode)
 
   KvLayout q_layout = KvLayout::HND;
@@ -41,9 +42,33 @@ struct AttentionTileRange {
   uint32_t len = 0;
 };
 
+struct AttentionKvTileWindow {
+  uint32_t first = 0;
+  uint32_t end = 0;  // exclusive
+  constexpr uint32_t count() const { return end - first; }
+};
+
+// Single source of truth for 48 MiB SRAM workspace offsets inside AttentionPlan.
+// Both AttentionPlan::plan() and run_sram_attention_core() consume these exact offsets.
+struct AttentionSramLayout {
+  size_t q_off = 0;
+  size_t k_off = 0;
+  size_t v_off = 0;
+  size_t scores_off = 0;
+  size_t probs_off = 0;
+  size_t tile_pv_off = 0;
+  size_t tile_max_off = 0;
+  size_t tile_sum_off = 0;
+  size_t run_acc_off = 0;
+  size_t run_max_off = 0;
+  size_t run_sum_off = 0;
+  bool has_running_state = false;
+  size_t total_bytes = 0;
+};
+
 // Pure-host FlashInfer-aligned SRAM Attention execution plan.
-// Computes exact Q/KV tiles, causal skip bounds, KV head-group batching,
-// exact 48 MiB SRAM budget, and flat paged KV gather index buffers.
+// Computes exact Q/KV tiles, causal + sliding-window skip bounds, KV head-group batching,
+// exact 48 MiB SRAM offset layout, op counts, and flat paged KV gather index buffers.
 struct AttentionPlan {
   AttentionConfig cfg{};
   uint32_t gqa_group_size = 1;
@@ -54,14 +79,22 @@ struct AttentionPlan {
 
   std::vector<AttentionTileRange> q_tiles;
   std::vector<AttentionTileRange> kv_tiles;
+  AttentionSramLayout sram_layout{};
   size_t sram_bytes_required = 0;
+  uint32_t estimated_mme_ops = 0;
+  uint32_t estimated_tpc_ops = 0;
 
   // Compute an SRAM-safe execution plan; fails fast if even 1 KV head group exceeds SRAM.
   static AttentionPlan plan(const AttentionConfig& cfg,
                             size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
 
-  // Number of active KV tiles for Q-tile index `qt` (applies causal early-skip).
-  uint32_t active_kv_tiles_for_q_tile(uint32_t qt) const;
+  // Active KV tile range [first, end) for Q-tile `qt` after causal + sliding-window early skip.
+  AttentionKvTileWindow active_kv_tile_range(uint32_t qt) const;
+
+  // Convenience count of active KV tiles for Q-tile `qt`.
+  uint32_t active_kv_tiles_for_q_tile(uint32_t qt) const {
+    return active_kv_tile_range(qt).count();
+  }
 
   // Total int32 elements in the paged KV gather index buffer:
   //   [num_kv_tiles, num_kv_heads, tile_k]
@@ -74,6 +107,34 @@ struct AttentionPlan {
       const std::vector<int32_t>& page_table,
       uint32_t page_size,
       uint32_t max_slots) const;
+};
+
+// FlashInfer-aligned heterogeneous ragged-batch request descriptor (NHD packed Q/Out).
+struct BatchAttentionRequest {
+  uint32_t q_offset = 0;        // Token offset in packed ragged Q/Out [total_q, H_q, D]
+  uint32_t q_len = 0;
+  uint32_t kv_len = 0;
+  uint32_t q_start_offset = 0;  // Global token position of request's query[0]
+  std::vector<int32_t> page_table;
+};
+
+struct BatchAttentionPlan {
+  AttentionConfig shared_cfg{};
+  std::vector<AttentionPlan> requests;
+  std::vector<uint32_t> q_token_offsets;
+  std::vector<size_t> gather_index_offsets;  // Element offset per request in flat_gather_indices
+  std::vector<int32_t> flat_gather_indices;  // Single packed H2D gather index buffer
+  size_t max_sram_bytes_required = 0;
+  uint32_t total_q_tokens = 0;
+  uint32_t total_estimated_mme_ops = 0;
+  uint32_t total_estimated_tpc_ops = 0;
+
+  static BatchAttentionPlan plan(
+      const AttentionConfig& shared_cfg,
+      const std::vector<BatchAttentionRequest>& reqs,
+      uint32_t page_size,
+      uint32_t max_slots,
+      size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
 };
 
 // Exact device workspace size in bytes required by ops::argmax(rows, cols).

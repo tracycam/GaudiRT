@@ -11,24 +11,6 @@
 //   latency to saturate HBM bandwidth on large DiT/VLM/LLM sequences.
 #include "tpc_math_safe.h"
 
-static inline float64 reduce_max_f32_nolut(float64 x) {
-  const uint64 lane_in_g = read_lane_id_4b_b() & 7u;
-  const uchar256 m4 = (uchar256)((128u + (lane_in_g ^ 4u)) * 0x01010101u);
-  const uchar256 m2 = (uchar256)((128u + (lane_in_g ^ 2u)) * 0x01010101u);
-  const uchar256 m1 = (uchar256)((128u + (lane_in_g ^ 1u)) * 0x01010101u);
-  x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
-  x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
-  x = v_f32_max_b(x, v_f32_mov_group_b(x, 0xffffffff,
-                                       SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
-                                           SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN |
-                                           SW_DUAL_GROUP3_EN,
-                                       0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m4, 0, 0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m2, 0, 0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m1, 0, 0));
-  return x;
-}
-
 // Bit-exact IEEE FP32 division num / max_val via FMA remainder correction (P-NUM-39).
 static inline float64 exact_div_const_f32(float64 num, float max_val, float inv_max) {
   float64 q = num * inv_max;
@@ -43,20 +25,13 @@ static inline float64 exact_rcp_nonneg_f32(float64 s) {
 }
 
 // Bit-exact IEEE FP32 division x / scale via FMA remainder correction (0 / 0 -> 0 when r == 0),
-// followed by single-rounding FP32 -> E4M3 (bias 7, max max_val <= 240.0, subnormal step 2^-9).
-// Because every E4M3 value is an exact subset of BF16, downstream f32->bf16->f8_143 has zero
-// double-rounding error.
+// followed by canonical single-rounding FP32 -> E4M3 (tpc_round_f32_to_e4m3).
 static inline float64 exact_div_round_e4m3(float64 x, float64 scale, float64 inv_scale,
                                            float max_val) {
   float64 q = x * inv_scale;
   float64 rem = v_f32_mac_b(-q, scale, x, 0);
   float64 z = v_f32_mac_b(rem, inv_scale, q, 0);
-  float64 mag = v_f32_min_b((float64)((uint64)z & 0x7fffffffu), max_val);
-  uint64 bits = (uint64)mag;
-  float64 normal = (float64)((bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u);
-  float64 sub = v_f32_sub_b(v_f32_add_b(mag, 16384.0f), 16384.0f);
-  float64 val = v_f32_sel_less_f32_b(mag, 0.015625f, sub, normal);
-  return (float64)(((uint64)val) | ((uint64)z & 0x80000000u));
+  return tpc_round_f32_to_e4m3(z, max_val);
 }
 
 static inline void quant_store_512(tensor x_fp8, int col, int row,
@@ -110,17 +85,18 @@ static inline void quant_store_256(tensor x_fp8, int col, int row,
                    (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
 }
 
-static inline void quant_store_128(tensor x_fp8, int col, int row,
-                                   bfloat128 b0, float64 scale, float64 inv_scale, float max_val) {
+static inline void quant_store_tail(tensor x_fp8, int col, int row, int width,
+                                    bfloat128 b0, float64 scale, float64 inv_scale, float max_val) {
   float128 f0 = v_convert_bf16_to_f32_all_b(b0);
   bfloat128 q0 = convert_float128_to_bfloat128(
       (float128){exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
                  exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
       SW_RHNE);
+  const char cnt = (char)(s_i32_min(128, width - col) - 1);
   v_f8_st_tnsr_partial((int5){col, row, 0, 0, 0}, x_fp8,
                        convert_bfloat256_to_minifloat256(
                            (bfloat256){q0, (bfloat128)0}, SW_LINEAR | SW_RHNE | SW_CLIP_FP),
-                       127, 0);
+                       cnt, 0);
 }
 
 void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float inv_max) {
@@ -162,7 +138,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
       }
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
       float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
-      const float64 row_max = reduce_max_f32_nolut(v_f32_max_b(vf.v1, vf.v2));
+      const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float64 exact_sc = exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
           row_max, 0.0f, v_f32_max_b(exact_sc, 1.0e-30f), 0.0f);
@@ -181,8 +157,10 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
         rem_c += 256;
         q += 2;
       }
-      if (rem_c < width) {
-        quant_store_128(x_fp8, rem_c, r, x_buf[q], scale, inv_scale, max_val);
+      while (rem_c < width) {
+        quant_store_tail(x_fp8, rem_c, r, width, x_buf[q], scale, inv_scale, max_val);
+        rem_c += 128;
+        q += 1;
       }
     } else {
       for (int c = 0; c < width_512; c += 512) {
@@ -201,7 +179,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
       }
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
       float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
-      const float64 row_max = reduce_max_f32_nolut(v_f32_max_b(vf.v1, vf.v2));
+      const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float64 exact_sc = exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
           row_max, 0.0f, v_f32_max_b(exact_sc, 1.0e-30f), 0.0f);
@@ -222,9 +200,10 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
         quant_store_256(x_fp8, rem_c, r, b0, b1, scale, inv_scale, max_val);
         rem_c += 256;
       }
-      if (rem_c < width) {
+      while (rem_c < width) {
         bfloat128 b0 = v_bf16_ld_tnsr_b((int5){rem_c, r, 0, 0, 0}, x_bf16);
-        quant_store_128(x_fp8, rem_c, r, b0, scale, inv_scale, max_val);
+        quant_store_tail(x_fp8, rem_c, r, width, b0, scale, inv_scale, max_val);
+        rem_c += 128;
       }
     }
   }

@@ -17,6 +17,12 @@ add_test(
   COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
 )
 
+# Guard 1b (host-only): Negative/positive self-test of ELF dependency guard script.
+add_test(
+  NAME test_00_elf_dep_guard_selftest
+  COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh" --self-test
+)
+
 # Guard 2 (host-only): Numerical verifier + HazardEngine + MME descriptor unit tests (zero SDK required).
 add_executable(test_00_host_unit tests/test_00_host_unit.cpp src/mme_desc.cpp)
 target_include_directories(test_00_host_unit PRIVATE
@@ -108,13 +114,21 @@ if(GAUDIRT_BUILD_DEVICE)
   target_compile_options(gaudirt_ops PRIVATE -Wall -Wextra)
 
   # Guard 3: libgaudirt.so and libgaudirt_ops.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
+  # Additionally, libgaudirt_ops.so must directly require libgaudirt.so and NEVER directly link libscal/libhl-thunk.
   add_test(
     NAME test_00_ldd_zero_synapse
-    COMMAND sh -c "out=\$(ldd $<TARGET_FILE:gaudirt>); echo \"\$out\"; ! echo \"\$out\" | grep -iE 'libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch'"
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
+      $<TARGET_FILE:gaudirt>
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
   )
   add_test(
     NAME test_00_ldd_ops_zero_synapse
-    COMMAND sh -c "out=\$(ldd $<TARGET_FILE:gaudirt_ops>); echo \"\$out\"; ! echo \"\$out\" | grep -iE 'libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch' && dir=\$(readelf -d $<TARGET_FILE:gaudirt_ops> | grep NEEDED); echo \"Direct NEEDED:\n\$dir\"; ! echo \"\$dir\" | grep -iE 'libscal|libhl-thunk'"
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
+      $<TARGET_FILE:gaudirt_ops>
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libscal|libhl-thunk"
+      --require-needed "libgaudirt\\.so"
   )
 
   set(GAUDIRT_TEST_MODULE_ID "2" CACHE STRING "Gaudi2 module_id used by CTest hardware tests")

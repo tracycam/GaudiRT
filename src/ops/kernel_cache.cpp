@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/kernel_cache.hpp"
 
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -69,24 +70,25 @@ KernelCacheOptions resolve_options(KernelCacheOptions opts) {
 
 std::vector<uint8_t> read_binary_file(const fs::path& p) {
   std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-  if (!ifs) {
-    return {};
-  }
+  if (!ifs) return {};
   const std::streamsize sz = ifs.tellg();
   if (sz <= 0) return {};
   std::vector<uint8_t> buf(static_cast<size_t>(sz));
   ifs.seekg(0, std::ios::beg);
-  if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
-    return {};
-  }
+  if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
   return buf;
 }
 
-void run_tpc_clang_checked(const std::string& bin,
-                           const std::vector<std::string>& args) {
+struct ProcResult {
+  int exit_code = -1;
+  std::string output;
+};
+
+ProcResult run_process_capture(const std::string& bin,
+                               const std::vector<std::string>& args) {
   int pipefd[2]{-1, -1};
   if (pipe(pipefd) != 0) {
-    throw std::runtime_error("KernelCache: pipe() failed before spawning tpc-clang");
+    throw std::runtime_error("KernelCache: pipe() failed before spawning " + bin);
   }
 
   std::vector<char*> argv;
@@ -99,7 +101,7 @@ void run_tpc_clang_checked(const std::string& bin,
   if (pid < 0) {
     close(pipefd[0]);
     close(pipefd[1]);
-    throw std::runtime_error("KernelCache: fork() failed before spawning tpc-clang");
+    throw std::runtime_error("KernelCache: fork() failed before spawning " + bin);
   }
   if (pid == 0) {
     close(pipefd[0]);
@@ -111,11 +113,11 @@ void run_tpc_clang_checked(const std::string& bin,
   }
 
   close(pipefd[1]);
-  std::string diag;
+  ProcResult res{};
   char buf[512];
   ssize_t n = 0;
   while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-    diag.append(buf, static_cast<size_t>(n));
+    res.output.append(buf, static_cast<size_t>(n));
   }
   close(pipefd[0]);
 
@@ -123,36 +125,66 @@ void run_tpc_clang_checked(const std::string& bin,
   while (waitpid(pid, &status, 0) < 0) {
     if (errno != EINTR) break;
   }
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return res;
+}
+
+void run_tpc_clang_checked(const std::string& bin,
+                           const std::vector<std::string>& args) {
+  const ProcResult res = run_process_capture(bin, args);
+  if (res.exit_code != 0) {
     std::ostringstream oss;
-    oss << "KernelCache: tpc-clang (" << bin << ") failed (exit="
-        << (WIFEXITED(status) ? WEXITSTATUS(status) : -1) << ")";
-    if (!diag.empty()) oss << ":\n" << diag;
+    oss << "KernelCache: tpc-clang (" << bin << ") failed (exit=" << res.exit_code << ")";
+    if (!res.output.empty()) oss << ":\n" << res.output;
     throw std::runtime_error(oss.str());
   }
+}
+
+std::string probe_compiler_identity(const std::string& bin) {
+  std::ostringstream id;
+  id << "bin=" << bin;
+  struct stat st{};
+  if (::stat(bin.c_str(), &st) == 0) {
+    id << "|sz=" << static_cast<long long>(st.st_size)
+       << "|mt=" << static_cast<long long>(st.st_mtime);
+  }
+  try {
+    const ProcResult ver = run_process_capture(bin, {"--version"});
+    if (ver.exit_code == 0 && !ver.output.empty()) {
+      id << "|ver=" << ver.output;
+    }
+  } catch (...) {
+    // Allow KernelCache construction even when tpc-clang is unavailable (AOT-only runs).
+  }
+  return sha256_hex(id.str());
+}
+
+// Single source of truth for effective compilation flags (hashed AND passed to tpc-clang).
+std::vector<std::string> build_effective_flags(const std::vector<std::string>& extra_flags) {
+  std::vector<std::string> flags = {
+      "-O2",
+      "-ffp-contract=off",
+      "-mcpu=gaudi2",
+  };
+  flags.insert(flags.end(), extra_flags.begin(), extra_flags.end());
+  return flags;
 }
 
 }  // namespace
 
 KernelCache::KernelCache(const Device& dev, KernelCacheOptions opts)
-    : dev_(dev), opts_(resolve_options(std::move(opts))) {}
+    : dev_(dev),
+      opts_(resolve_options(std::move(opts))),
+      compiler_id_(probe_compiler_identity(opts_.tpc_clang_bin)),
+      headers_hash_(hash_include_directory(opts_.include_dir)) {}
 
 std::string KernelCache::compute_hash(
     const std::string& cache_key,
     const std::string& source_code,
-    const std::vector<std::string>& extra_flags) {
-  std::string payload;
-  payload.reserve(cache_key.size() + source_code.size() + 128);
-  payload += "gaudirt_tpc_v1\n";
-  payload += cache_key;
-  payload += "\nflags:";
-  for (const auto& f : extra_flags) {
-    payload += ' ';
-    payload += f;
-  }
-  payload += "\n---\n";
-  payload += source_code;
-  return sha256_hex(payload);
+    const std::vector<std::string>& extra_flags) const {
+  return compute_hermetic_kernel_hash(
+      cache_key, source_code, compiler_id_, headers_hash_,
+      build_effective_flags(extra_flags));
 }
 
 const TpcKernel& KernelCache::load_aot(const std::string& rel_name) {
@@ -166,7 +198,6 @@ const TpcKernel& KernelCache::load_aot(const std::string& rel_name) {
 
   fs::path elf_path = fs::path(opts_.aot_kernel_dir) / (rel_name + ".o");
   if (!fs::exists(elf_path)) {
-    // Also allow passing flat filename or explicit .o path.
     fs::path alt = fs::path(opts_.aot_kernel_dir) / rel_name;
     if (fs::exists(alt)) {
       elf_path = alt;
@@ -188,14 +219,39 @@ const TpcKernel& KernelCache::compile_or_get(
     const std::string& cache_key,
     const std::string& source_code,
     const std::vector<std::string>& extra_flags) {
-  const std::string hash = compute_hash(cache_key, source_code, extra_flags);
+  const std::vector<std::string> eff_flags = build_effective_flags(extra_flags);
+  const std::string hash = compute_hermetic_kernel_hash(
+      cache_key, source_code, compiler_id_, headers_hash_, eff_flags);
   const std::string mem_key = "jit:" + hash;
+
+  // In-process single-flight: wait if another thread is compiling the exact same key.
   {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (auto it = cache_.find(mem_key); it != cache_.end()) {
-      return *it->second;
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+      if (auto it = cache_.find(mem_key); it != cache_.end()) {
+        return *it->second;
+      }
+      if (in_flight_.find(mem_key) == in_flight_.end()) {
+        in_flight_.insert(mem_key);
+        break;
+      }
+      cv_.wait(lk);
     }
   }
+
+  struct FlightGuard {
+    std::mutex& mu;
+    std::condition_variable& cv;
+    std::unordered_set<std::string>& set;
+    const std::string& key;
+    ~FlightGuard() {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        set.erase(key);
+      }
+      cv.notify_all();
+    }
+  } flight_guard{mu_, cv_, in_flight_, mem_key};
 
   const fs::path cache_dir(opts_.jit_cache_dir);
   fs::create_directories(cache_dir);
@@ -228,15 +284,10 @@ const TpcKernel& KernelCache::compile_or_get(
       ofs.write(source_code.data(), static_cast<std::streamsize>(source_code.size()));
     }
 
-    std::vector<std::string> args = {
-        "-O2",
-        "-ffp-contract=off",
-        "-mcpu=gaudi2",
-    };
+    std::vector<std::string> args = eff_flags;
     if (!opts_.include_dir.empty()) {
       args.push_back("-I" + opts_.include_dir);
     }
-    for (const auto& f : extra_flags) args.push_back(f);
     args.push_back("-c");
     args.push_back(tmp_src.string());
     args.push_back("-o");

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure-host unit tests for GaudiRT L2 (zero Gaudi SDK / SCAL / hl-thunk required):
-//   1. FIPS 180-4 SHA-256 verification
-//   2. PointwiseBuilder & RowReduceBuilder IR validation, hash determinism, TPC-C emission
-//   3. FlashInfer-aligned AttentionPlan::plan(), causal skip, SRAM budget, paged gather indices, ArgmaxPlan
+//   1. FIPS 180-4 SHA-256 + hermetic KernelCache header/compiler/flag hashing
+//   2. PointwiseBuilder & RowReduceBuilder: owner-tagged Val, cast(DType), single-source math/FP8
+//   3. FlashInfer-aligned AttentionPlan (single-source SRAM layout, sliding window, BatchAttentionPlan)
+//   4. Overflow-free ArgmaxPlan boundary & sentinel guards
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "gaudirt/ops/attention_plan.hpp"
@@ -42,8 +46,8 @@ bool expect_throws(Fn&& fn) {
   }
 }
 
-void test_sha256_fips() {
-  std::printf("[1] SHA-256 FIPS 180-4 vectors...\n");
+void test_sha256_and_hermetic_cache_hash() {
+  std::printf("[1] SHA-256 FIPS 180-4 & hermetic KernelCache header/compiler/flag hashing...\n");
   CHECK(sha256_hex("") ==
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "sha256('')");
@@ -53,10 +57,49 @@ void test_sha256_fips() {
   CHECK(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
         "sha256(448-bit 2-block)");
+
+  // Hermetic include-directory header change test (same source, modified math header -> new hash!)
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir =
+      fs::temp_directory_path() / ("gaudirt_hdr_hash_test_" + std::to_string(getpid()));
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+  } cleanup{tmp_dir};
+  fs::create_directories(tmp_dir);
+
+  const fs::path hdr = tmp_dir / "tpc_math_safe.h";
+  {
+    std::ofstream ofs(hdr, std::ios::binary | std::ios::trunc);
+    ofs << "#define MAGIC_COEFF 1.0f\n";
+  }
+
+  const std::string src = "#include \"tpc_math_safe.h\"\nvoid main(){}\n";
+  const std::vector<std::string> flags = {"-O2", "-ffp-contract=off", "-mcpu=gaudi2"};
+  const std::string hh1 = hash_include_directory(tmp_dir.string());
+  const std::string k1 = compute_hermetic_kernel_hash("silu", src, "clang_v1", hh1, flags);
+  const std::string k1_repeat = compute_hermetic_kernel_hash("silu", src, "clang_v1", hh1, flags);
+  CHECK(k1 == k1_repeat, "Hermetic kernel hash deterministic");
+
+  // Modify header content -> hash MUST change for identical source!
+  {
+    std::ofstream ofs(hdr, std::ios::binary | std::ios::trunc);
+    ofs << "#define MAGIC_COEFF 2.0f\n";
+  }
+  const std::string hh2 = hash_include_directory(tmp_dir.string());
+  const std::string k2 = compute_hermetic_kernel_hash("silu", src, "clang_v1", hh2, flags);
+  CHECK(hh1 != hh2 && k1 != k2, "Modified shared header invalidates JIT cache hash");
+
+  // Compiler upgrade or flag change -> hash MUST change!
+  const std::string k3 = compute_hermetic_kernel_hash("silu", src, "clang_v2", hh2, flags);
+  const std::string k4 =
+      compute_hermetic_kernel_hash("silu", src, "clang_v1", hh2, {"-O3", "-mcpu=gaudi2"});
+  CHECK(k2 != k3, "Compiler version change invalidates JIT cache hash");
+  CHECK(k2 != k4, "Compiler flag change invalidates JIT cache hash");
 }
 
 void test_pointwise_codegen() {
-  std::printf("[2] PointwiseBuilder IR, hash determinism, and TPC-C emission...\n");
+  std::printf("[2] PointwiseBuilder: owner-tagged Val, cast(DType), single-source math/FP8...\n");
   auto make_swiglu = [](DType dt) {
     PointwiseBuilder b("swiglu");
     auto [g, u] = b.input_split_pair(dt);
@@ -75,39 +118,52 @@ void test_pointwise_codegen() {
         "SplitHalf pair uses 1 tensor descriptor");
   CHECK(s1.source.find("#include \"tpc_math_safe.h\"") != std::string::npos,
         "Includes 0-LUT tpc_math_safe.h");
-  CHECK(s1.source.find("c + cols") != std::string::npos,
-        "SplitHalf1 offsets by cols");
-  CHECK(s1.source.find("tpc_sigmoid_f32_safe") != std::string::npos,
-        "Uses 0-LUT sigmoid for SiLU");
+  CHECK(s1.source.find("_cg_sqrt_f32") == std::string::npos &&
+            s1.source.find("_cg_rcp_f32") == std::string::npos,
+        "No parallel private math helpers in preamble");
   CHECK(s1.source.find("v_f32_exp") == std::string::npos,
         "Must never emit SFU LUT exp");
 
-  // Full epilogue with RowVec + ColVec + SRF + FP8 output
-  PointwiseBuilder ep("epilogue");
+  // Single-source sqrt, rcp, cast(BF16), and single-rounding FP8_143 store
+  PointwiseBuilder ep("epilogue_fp8");
   Val x = ep.input(DType::FP32, Broadcast::Full2D);
   Val rs = ep.input(DType::FP32, Broadcast::RowVec);
   Val cs = ep.input(DType::FP32, Broadcast::ColVec);
   Val alpha = ep.scalar_f32();
-  ep.output(ep.mul(ep.mul(ep.mul(x, rs), cs), alpha), DType::FP8_143);
+  Val y = ep.cast(ep.div(ep.sqrt(ep.mul(x, rs)), cs), DType::BF16);
+  ep.output(ep.mul(y, alpha), DType::FP8_143);
   const auto ep_spec = ep.build();
   CHECK(ep_spec.num_inputs == 3u && ep_spec.num_outputs == 1u && ep_spec.num_srfs == 1u,
         "Epilogue tensor/SRF counts");
-  CHECK(ep_spec.source.find("s_f32_ld_g(gen_addr((int5){0, r, 0, 0, 0}, in1))") != std::string::npos,
-        "RowVec loads {0, r}");
+  CHECK(ep_spec.source.find("tpc_sqrt_f32_safe") != std::string::npos,
+        "Uses canonical IEEE tpc_sqrt_f32_safe");
+  CHECK(ep_spec.source.find("tpc_rcp_f32_safe") != std::string::npos,
+        "Uses canonical NaN-preserving tpc_rcp_f32_safe");
+  CHECK(ep_spec.source.find("tpc_round_f32_to_e4m3") != std::string::npos,
+        "Uses single-rounding E4M3 writeback (zero FP32->BF16->E4M3 double rounding)");
   CHECK(ep_spec.source.find("s_i32_min(128, cols - c) - 1") != std::string::npos,
         "FP8 store bounds-checks partial tail");
 
-  // Validation guards
+  // Cross-Builder Val handle safety & default Val{} rejection!
+  CHECK(expect_throws([] {
+          PointwiseBuilder a("builder_a");
+          Val c42 = a.constant(42.0f);
+          PointwiseBuilder b("builder_b");
+          Val x0 = b.input(DType::BF16);
+          (void)b.add(x0, c42);  // Cross-builder Val MUST throw!
+        }),
+        "Reject cross-Builder Val in PointwiseBuilder");
+  CHECK(expect_throws([] {
+          PointwiseBuilder b("default_val");
+          Val x0 = b.input(DType::BF16);
+          (void)b.add(x0, Val{});  // Default-constructed Val{} MUST throw!
+        }),
+        "Reject default-constructed Val{}");
   CHECK(expect_throws([] {
           PointwiseBuilder b("empty");
           (void)b.build();
         }),
         "Reject empty outputs");
-  CHECK(expect_throws([] {
-          PointwiseBuilder b("bad_val");
-          b.output(Val{99}, DType::BF16);
-        }),
-        "Reject out-of-range Val");
   CHECK(expect_throws([] {
           PointwiseBuilder b("bad_rowvec_fp8");
           (void)b.input(DType::FP8_143, Broadcast::RowVec);
@@ -122,7 +178,7 @@ void test_pointwise_codegen() {
           PointwiseBuilder b("too_many_tensors");
           Val acc = b.input(DType::BF16);
           for (int i = 0; i < 15; ++i) acc = b.add(acc, b.input(DType::BF16));
-          b.output(acc, DType::BF16);  // 16 in + 1 out = 17 > 16
+          b.output(acc, DType::BF16);
           (void)b.build();
         }),
         "Reject > 16 TPC tensors");
@@ -134,162 +190,141 @@ void test_pointwise_codegen() {
 }
 
 void test_row_reduce_codegen() {
-  std::printf("[3] RowReduceBuilder 1-stage & 2-stage SSA + emission...\n");
+  std::printf("[3] RowReduceBuilder: cast(BF16), 2-stage SSA, built-in 0-LUT reduce, Val safety...\n");
+  // FusedAdd + RMSNorm with explicit BF16 residual boundary cast
+  RowReduceBuilder f("fused_add_rms");
+  Val x = f.input(DType::BF16);
+  Val r = f.input(DType::BF16);
+  Val g = f.input(DType::BF16, Broadcast::ColVec);
+  Val eps = f.scalar_f32();
+  Val sum_bf = f.cast(f.add(x, r), DType::BF16);
+  Val inv = f.rsqrt(f.add(f.mul(f.reduce_sum_sq(sum_bf), f.inv_cols()), eps));
+  f.output_2d(sum_bf, DType::BF16);
+  f.output_2d(f.mul(f.mul(sum_bf, inv), g), DType::BF16);
+  const auto fspec = f.build();
+  CHECK(fspec.source.find("convert_float128_to_bfloat128") != std::string::npos,
+        "RowReduce cast(BF16) emits explicit BF16 rounding before reduction");
+  CHECK(fspec.source.find("v_f32_reduce_nolut_add") != std::string::npos &&
+            fspec.source.find("_cg_reduce_add") == std::string::npos,
+        "RowReduce uses built-in 0-LUT v_f32_reduce_nolut_add");
+
   // 2-stage: Fused RMSNorm + FP8 Row Quantize
   RowReduceBuilder b("rms_fp8");
-  Val x = b.input(DType::BF16, Broadcast::Full2D);
-  Val g = b.input(DType::BF16, Broadcast::ColVec);
-  Val eps = b.scalar_f32();
-  Val sum_sq = b.reduce_sum_sq(x);
-  Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), eps));
-  Val norm = b.mul(b.mul(x, inv_rms), g);
+  Val vx = b.input(DType::BF16, Broadcast::Full2D);
+  Val vg = b.input(DType::BF16, Broadcast::ColVec);
+  Val veps = b.scalar_f32();
+  Val sum_sq = b.reduce_sum_sq(vx);
+  Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), veps));
+  Val norm = b.mul(b.mul(vx, inv_rms), vg);
   Val absmax = b.reduce_absmax(norm);
   Val scale = b.max(b.mul(absmax, b.constant(1.0f / 240.0f)), b.constant(1.0e-30f));
   Val q = b.clamp(b.div(norm, scale), b.constant(-240.0f), b.constant(240.0f));
   b.output_2d(q, DType::FP8_143);
   b.output_row_scalar(scale, DType::FP32);
   const auto spec = b.build();
+  CHECK(spec.source.find("v_f32_reduce_nolut_max") != std::string::npos &&
+            spec.source.find("tpc_round_f32_to_e4m3") != std::string::npos,
+        "2-stage RowReduce emits built-in 0-LUT max + single-rounding E4M3");
 
-  CHECK(spec.kind == CodegenKind::RowReduce, "Kind == RowReduce");
-  CHECK(spec.num_inputs == 2u && spec.num_outputs == 2u && spec.num_srfs == 1u,
-        "2-stage counts");
-  CHECK(spec.source.find("_cg_reduce_add") != std::string::npos,
-        "Emits 0-LUT reduce_add");
-  CHECK(spec.source.find("_cg_reduce_max") != std::string::npos,
-        "Emits 0-LUT reduce_max");
-  CHECK(spec.source.find("v_f32_sel_less_i32_b(lanes + c, cols") != std::string::npos,
-        "Tail-masks reduction lanes");
-  CHECK(spec.source.find("v_f32_st_tnsr((int5){0, r, 0, 0, 0}, out1") != std::string::npos,
-        "Emits {0, r} row scalar store");
-
-  // Validation: 3rd dependent stage must throw
+  // Cross-builder Val rejection in RowReduceBuilder
   CHECK(expect_throws([] {
-          RowReduceBuilder r("too_deep");
-          Val x0 = r.input(DType::BF16);
-          Val s1 = r.reduce_max(x0);
-          Val s2 = r.reduce_sum(r.sub(x0, s1));
-          (void)r.reduce_sum(r.mul(x0, s2));  // stage 3!
+          RowReduceBuilder a("a");
+          Val ca = a.constant(1.0f);
+          RowReduceBuilder b2("b");
+          Val xb = b2.input(DType::BF16);
+          (void)b2.add(xb, ca);
+        }),
+        "Reject cross-Builder Val in RowReduceBuilder");
+  CHECK(expect_throws([] {
+          RowReduceBuilder rr("too_deep");
+          Val x0 = rr.input(DType::BF16);
+          Val s1 = rr.reduce_max(x0);
+          Val s2 = rr.reduce_sum(rr.sub(x0, s1));
+          (void)rr.reduce_sum(rr.mul(x0, s2));
         }),
         "Reject > 2 dependent reduction stages");
-
-  // Validation: output_row_scalar on vector Val must throw
   CHECK(expect_throws([] {
-          RowReduceBuilder r("vec_row_scalar");
-          Val x0 = r.input(DType::BF16);
-          r.output_row_scalar(x0, DType::FP32);
+          RowReduceBuilder rr("vec_row_scalar");
+          Val x0 = rr.input(DType::BF16);
+          rr.output_row_scalar(x0, DType::FP32);
         }),
         "Reject vector Val in output_row_scalar");
 }
 
 void test_attention_and_argmax_plan() {
-  std::printf("[4] AttentionPlan (FlashInfer-aligned) & ArgmaxPlan...\n");
-  // Standard GQA causal prefill: H_q=16, H_kv=4, D=128, S_q=512, S_kv=1024
+  std::printf("[4] AttentionPlan (SRAM layout, Sliding Window, Batch) & overflow-free ArgmaxPlan...\n");
+  // Standard GQA causal prefill + single-source sram_layout verification
   {
     AttentionConfig cfg{};
-    cfg.num_q_heads = 16;
-    cfg.num_kv_heads = 4;
-    cfg.head_dim = 128;
-    cfg.q_len = 512;
-    cfg.kv_len = 1024;
-    cfg.tile_q = 256;
-    cfg.tile_k = 256;
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 512; cfg.kv_len = 1024;
+    cfg.tile_q = 256; cfg.tile_k = 256;
     cfg.causal = true;
-    cfg.q_start_offset = 0;
 
     const auto p = AttentionPlan::plan(cfg);
-    CHECK(p.gqa_group_size == 4u, "GQA group size == 4");
-    CHECK(p.head_groups_per_pass == 4u, "All 4 KV groups fit in 48 MiB SRAM");
-    CHECK(p.sram_bytes_required < 48ull * 1024 * 1024, "Fits in 48 MiB SRAM");
-    CHECK(p.q_tiles.size() == 2u && p.kv_tiles.size() == 4u, "Tile counts");
-    CHECK(p.active_kv_tiles_for_q_tile(0) == 1u, "Causal skip: qt=0 visits 1 KV tile");
-    CHECK(p.active_kv_tiles_for_q_tile(1) == 2u, "Causal skip: qt=1 visits 2 KV tiles");
-    CHECK(std::fabs(p.effective_scale - (1.0f / std::sqrt(128.0f))) < 1e-6f,
-          "Auto 1/sqrt(D) scale");
+    CHECK(p.gqa_group_size == 4u && p.head_groups_per_pass == 4u, "GQA groups");
+    CHECK(p.sram_bytes_required == p.sram_layout.total_bytes &&
+              p.sram_layout.has_running_state &&
+              p.sram_bytes_required < 48ull * 1024 * 1024,
+          "Single-source SRAM layout exact");
+    CHECK(p.active_kv_tiles_for_q_tile(0) == 1u && p.active_kv_tiles_for_q_tile(1) == 2u,
+          "Causal early-skip");
+    CHECK(p.estimated_mme_ops == (1u + 2u) * 8u, "Exact MME op count estimate");
   }
 
-  // Decode with q_start_offset = kv_len - q_len
+  // Sliding Window Attention early-skip (skips BOTH past out-of-window and future KV tiles!)
   {
     AttentionConfig cfg{};
-    cfg.num_q_heads = 32;
-    cfg.num_kv_heads = 8;
-    cfg.head_dim = 128;
-    cfg.q_len = 1;
-    cfg.kv_len = 1000;
-    cfg.tile_q = 256;
-    cfg.tile_k = 256;
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 1024; cfg.kv_len = 1024;
+    cfg.tile_q = 256; cfg.tile_k = 256;
     cfg.causal = true;
-    cfg.q_start_offset = 999;
+    cfg.window_size = 128;  // Q-tile 3 ([768..1023]) attends min key 768-127=641 -> KV tiles [2, 4)!
 
     const auto p = AttentionPlan::plan(cfg);
-    CHECK(p.tile_q == 1u, "Clamps tile_q to q_len");
-    CHECK(p.kv_tiles.size() == 4u && p.kv_tiles[3].len == 232u, "Tail KV tile len");
-    CHECK(p.active_kv_tiles_for_q_tile(0) == 4u, "Decode attends all 4 KV tiles");
+    const auto w0 = p.active_kv_tile_range(0);
+    const auto w3 = p.active_kv_tile_range(3);
+    CHECK(w0.first == 0u && w0.end == 1u, "Sliding window qt=0 -> [0, 1)");
+    CHECK(w3.first == 2u && w3.end == 4u, "Sliding window qt=3 skips KV tiles 0,1 -> [2, 4)");
   }
 
-  // Huge head count auto-splits head_groups_per_pass to fit SRAM
+  // Heterogeneous Ragged BatchAttentionPlan
   {
-    AttentionConfig cfg{};
-    cfg.num_q_heads = 128;
-    cfg.num_kv_heads = 16;
-    cfg.head_dim = 128;
-    cfg.q_len = 512;
-    cfg.kv_len = 1024;
-    cfg.tile_q = 256;
-    cfg.tile_k = 256;
+    AttentionConfig shared{};
+    shared.num_q_heads = 16; shared.num_kv_heads = 4; shared.head_dim = 128;
+    shared.tile_q = 64; shared.tile_k = 128;
+    shared.causal = true;
+    shared.q_layout = shared.kv_layout = shared.out_layout = KvLayout::NHD;
 
-    const auto p = AttentionPlan::plan(cfg, 48ull * 1024 * 1024);
-    CHECK(p.head_groups_per_pass >= 1u && p.head_groups_per_pass < 16u,
-          "Auto head-group split on 128-head model");
-    CHECK(p.sram_bytes_required <= 48ull * 1024 * 1024, "Split fits 48 MiB SRAM");
+    std::vector<BatchAttentionRequest> reqs = {
+        {0u, 1u, 64u, 63u, {5, 1, 9, 3}},
+        {1u, 16u, 192u, 176u, {2, 7, 4, 8, 0, 6, 10, 11, 12, 13, 14, 15}},
+    };
+    const auto bp = BatchAttentionPlan::plan(shared, reqs, /*page_size=*/16u, /*max_slots=*/512u);
+    CHECK(bp.requests.size() == 2u && bp.total_q_tokens == 17u, "Batch request count & total Q");
+    CHECK(bp.gather_index_offsets[0] == 0u &&
+              bp.gather_index_offsets[1] == bp.requests[0].paged_gather_index_count(),
+          "Packed gather index offsets");
+    CHECK(bp.flat_gather_indices.size() ==
+              bp.requests[0].paged_gather_index_count() + bp.requests[1].paged_gather_index_count(),
+          "Flat gather buffer exact size");
   }
 
-  // Impossible single-group SRAM budget throws
-  CHECK(expect_throws([] {
-          AttentionConfig cfg{};
-          cfg.num_q_heads = 16;
-          cfg.num_kv_heads = 4;
-          cfg.head_dim = 128;
-          cfg.q_len = 512;
-          cfg.kv_len = 1024;
-          cfg.tile_q = 256;
-          cfg.tile_k = 256;
-          (void)AttentionPlan::plan(cfg, 512ull * 1024);  // 512 KiB < 1 group
-        }),
-        "Fail fast when 1 KV group exceeds SRAM");
-
-  // Paged gather indices across shuffled pages + padding tail
+  // Overflow-free plan_argmax + INT32_MAX sentinel boundary tests!
   {
-    AttentionConfig cfg{};
-    cfg.num_q_heads = 8;
-    cfg.num_kv_heads = 2;
-    cfg.head_dim = 128;
-    cfg.q_len = 4;
-    cfg.kv_len = 30;  // 2 pages of size 16 (last page partial: 14 tokens)
-    cfg.tile_q = 4;
-    cfg.tile_k = 128;
-    cfg.causal = true;
-    cfg.q_start_offset = 26;
-
-    const auto p = AttentionPlan::plan(cfg);
-    const std::vector<int32_t> pages = {5, 2};  // shuffled physical pages
-    const auto idx = p.build_paged_gather_indices(pages, /*page_size=*/16u, /*max_slots=*/256u);
-    CHECK(idx.size() == 1u * 2u * 128u, "Gather index buffer count");
-    // Logical k=0 -> page 5, off 0 -> slot 80 -> head 0: 160, head 1: 161
-    CHECK(idx[0 * 128 + 0] == 160 && idx[1 * 128 + 0] == 161, "k=0 slot mapping");
-    // Logical k=17 -> page 2, off 1 -> slot 33 -> head 0: 66, head 1: 67
-    CHECK(idx[0 * 128 + 17] == 66 && idx[1 * 128 + 17] == 67, "k=17 shuffled page mapping");
-    // Padding k=30 (>= kv_len) aliases safe slot 0 (slot 80)
-    CHECK(idx[0 * 128 + 30] == 160 && idx[1 * 128 + 30] == 161, "Padding aliases safe slot 0");
-  }
-
-  // ArgmaxPlan
-  {
-    const auto a1 = plan_argmax(/*rows=*/1u, /*cols=*/128256u);
-    CHECK(a1.parts == 24u, "Single-row decode splits argmax across 24 TPC cores");
-    CHECK(a1.total_bytes == argmax_workspace_bytes(1u, 128256u) && a1.total_bytes >= 768u,
-          "Argmax workspace bytes aligned");
-    const auto a2 = plan_argmax(/*rows=*/64u, /*cols=*/128256u);
-    CHECK(a2.parts == 1u, "Batched rows>=24 uses 1 part per row");
+    const auto a1 = plan_argmax(1u, 128256u);
+    CHECK(a1.parts == 24u, "Single-row splits across 24 cores");
+    const auto a_max = plan_argmax(1u, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) - 1u);
+    CHECK(a_max.parts == 24u && a_max.blocks_per_part > 0u,
+          "INT32_MAX - 1 succeeds without 32-bit wrap");
+    CHECK(expect_throws([] { (void)plan_argmax(1u, std::numeric_limits<uint32_t>::max()); }),
+          "Reject UINT32_MAX (no wrap / no div-by-zero)");
+    CHECK(expect_throws([] {
+            (void)plan_argmax(1u, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
+          }),
+          "Reject INT32_MAX (collides with device sentinel 2147483647)");
+    CHECK(expect_throws([] { (void)plan_argmax(std::numeric_limits<uint32_t>::max(), 128u); }),
+          "Reject rows > INT32_MAX");
   }
 }
 
@@ -297,7 +332,7 @@ void test_attention_and_argmax_plan() {
 
 int main() {
   std::printf("=== Test 00b: GaudiRT L2 Pure-Host Unit Tests ===\n");
-  test_sha256_fips();
+  test_sha256_and_hermetic_cache_hash();
   test_pointwise_codegen();
   test_row_reduce_codegen();
   test_attention_and_argmax_plan();

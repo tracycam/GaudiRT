@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/kernel_cache.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
 
 namespace gaudirt::ops {
 
@@ -96,6 +101,77 @@ std::string sha256_hex(const uint8_t* data, size_t size) {
 
 std::string sha256_hex(std::string_view text) {
   return sha256_hex(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+
+std::string hash_include_directory(const std::string& include_dir) {
+  namespace fs = std::filesystem;
+  if (include_dir.empty()) {
+    return sha256_hex("inc_empty_v1");
+  }
+  std::error_code ec;
+  const fs::path root(include_dir);
+  if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+    return sha256_hex("inc_missing_v1:" + include_dir);
+  }
+
+  std::vector<fs::path> headers;
+  for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string ext = it->path().extension().string();
+    if (ext == ".h" || ext == ".hpp" || ext == ".inc" || ext == ".cuh") {
+      headers.push_back(it->path());
+    }
+  }
+  std::sort(headers.begin(), headers.end(), [&](const fs::path& a, const fs::path& b) {
+    return fs::relative(a, root, ec).generic_string() <
+           fs::relative(b, root, ec).generic_string();
+  });
+
+  std::string acc = "inc_tree_v1\n";
+  for (const auto& h : headers) {
+    const std::string rel = fs::relative(h, root, ec).generic_string();
+    std::ifstream ifs(h, std::ios::binary | std::ios::ate);
+    if (!ifs) continue;
+    const std::streamsize sz = ifs.tellg();
+    std::string body;
+    if (sz > 0) {
+      body.resize(static_cast<size_t>(sz));
+      ifs.seekg(0, std::ios::beg);
+      ifs.read(body.data(), sz);
+    }
+    acc += rel;
+    acc += ':';
+    acc += std::to_string(body.size());
+    acc += ':';
+    acc += sha256_hex(body);
+    acc += '\n';
+  }
+  return sha256_hex(acc);
+}
+
+std::string compute_hermetic_kernel_hash(
+    const std::string& cache_key,
+    const std::string& source_code,
+    const std::string& compiler_id,
+    const std::string& headers_hash,
+    const std::vector<std::string>& effective_flags) {
+  std::string payload;
+  payload.reserve(cache_key.size() + source_code.size() + compiler_id.size() +
+                  headers_hash.size() + 256);
+  payload += "gaudirt_tpc_hermetic_v2\ncompiler:";
+  payload += compiler_id;
+  payload += "\nheaders:";
+  payload += headers_hash;
+  payload += "\nkey:";
+  payload += cache_key;
+  payload += "\nflags:";
+  for (const auto& f : effective_flags) {
+    payload += '\0';
+    payload += f;
+  }
+  payload += "\n---\n";
+  payload += source_code;
+  return sha256_hex(payload);
 }
 
 }  // namespace gaudirt::ops

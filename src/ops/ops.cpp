@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace gaudirt::ops {
@@ -12,6 +16,8 @@ namespace gaudirt::ops {
 namespace {
 
 constexpr uint32_t kNumTpcCores = 24u;
+constexpr uint32_t kMaxTpcDimI32 =
+    static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
 
 bool has_addr(const AddrRef& r) {
   return r.addr != 0ull || r.is_patched();
@@ -31,10 +37,47 @@ uint32_t div_ceil(uint32_t a, uint32_t b) {
   return (a == 0u) ? 0u : (1u + (a - 1u) / b);
 }
 
+void check_tpc_dim_i32(uint64_t val, const char* where, const char* dim_name) {
+  if (val == 0ull || val > static_cast<uint64_t>(kMaxTpcDimI32)) {
+    throw std::invalid_argument(std::string(where) + ": " + dim_name +
+                                " must be in [1, INT32_MAX]");
+  }
+}
+
+// Process-wide cache of prebuilt CodegenKernelSpecs so hot Eager calls never
+// rebuild IR strings or re-run canonical SHA-256 hashing.
+template <typename BuilderFn>
+const CodegenKernelSpec& get_cached_spec(std::string_view spec_key, BuilderFn&& build_fn) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, CodegenKernelSpec> table;
+  const std::string key_str(spec_key);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = table.find(key_str); it != table.end()) {
+      return it->second;
+    }
+  }
+  CodegenKernelSpec built = build_fn();
+  std::lock_guard<std::mutex> lk(mu);
+  auto [it, inserted] = table.emplace(key_str, std::move(built));
+  return it->second;
+}
+
 TpcLaunchParams make_row_launch(uint32_t rows, uint32_t prefer_mult = 1u) {
   TpcLaunchParams lp{};
   lp.grid = {rows, 1u, 1u, 1u, 1u};
   // Gaudi2 TPC ARC firmware dispatches at most 1 box per TPC core (24 boxes max).
+  // Use hardware enable_two_boxes when rows > 24 and not divisible by 24 so all 24
+  // TPC cores stay 100% balanced (rem cores get q+1 rows, 24-rem cores get q rows).
+  if (prefer_mult == 1u && rows > kNumTpcCores && (rows % kNumTpcCores) != 0u) {
+    const uint32_t q = rows / kNumTpcCores;
+    const uint32_t rem = rows % kNumTpcCores;
+    lp.box = {q + 1u, 1u, 1u, 1u, 1u};
+    lp.enable_two_boxes = true;
+    lp.two_box_dim = 0u;
+    lp.two_box_tpc_idx = static_cast<uint8_t>(rem);
+    return lp;
+  }
   uint32_t box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
   if (prefer_mult > 1u && rows >= prefer_mult * kNumTpcCores) {
     box_r = div_ceil(box_r, prefer_mult) * prefer_mult;
@@ -46,9 +89,18 @@ TpcLaunchParams make_row_launch(uint32_t rows, uint32_t prefer_mult = 1u) {
 TpcLaunchParams make_2d_tile_launch(uint32_t dim0, uint32_t dim1) {
   TpcLaunchParams lp{};
   lp.grid = {dim0, dim1, 1u, 1u, 1u};
-  // Strictly guarantee ceil(dim0 / box0) * ceil(dim1 / box1) <= 24 Gaudi2 TPC cores.
+  // Strictly guarantee total boxes <= 24 Gaudi2 TPC cores, with two-box balancing on dim1 > 24.
   if (dim1 >= kNumTpcCores) {
-    lp.box = {dim0, div_ceil(dim1, kNumTpcCores), 1u, 1u, 1u};
+    if ((dim1 % kNumTpcCores) != 0u) {
+      const uint32_t q = dim1 / kNumTpcCores;
+      const uint32_t rem = dim1 % kNumTpcCores;
+      lp.box = {dim0, q + 1u, 1u, 1u, 1u};
+      lp.enable_two_boxes = true;
+      lp.two_box_dim = 1u;
+      lp.two_box_tpc_idx = static_cast<uint8_t>(rem);
+    } else {
+      lp.box = {dim0, dim1 / kNumTpcCores, 1u, 1u, 1u};
+    }
   } else {
     const uint32_t max_d0_boxes = std::max(1u, kNumTpcCores / dim1);
     lp.box = {std::max(1u, div_ceil(dim0, max_d0_boxes)), 1u, 1u, 1u, 1u};
@@ -108,29 +160,23 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
   const uint32_t d = cfg.head_dim;
   const uint32_t tk = plan.tile_k;
-  const uint32_t max_tq = plan.tile_q;
   const uint32_t G = plan.gqa_group_size;
   const uint32_t max_kv_g = plan.head_groups_per_pass;
-  const uint32_t max_qh = max_kv_g * G;
-  const bool need_running = (plan.kv_tiles.size() > 1u);
 
-  const SramSlice q_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * d * 2u, 256u);
-  const SramSlice k_sram = sram.alloc(static_cast<size_t>(max_kv_g) * tk * d * 2u, 256u);
-  const SramSlice v_sram = sram.alloc(static_cast<size_t>(max_kv_g) * tk * d * 2u, 256u);
-  const SramSlice scores_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * tk * 4u, 256u);
-  const SramSlice probs_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * tk * 2u, 256u);
-  const SramSlice tile_pv_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * d * 4u, 256u);
-  const SramSlice tile_max_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * 4u, 256u);
-  const SramSlice tile_sum_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * 4u, 256u);
-
-  SramSlice run_acc_sram{};
-  SramSlice run_max_sram{};
-  SramSlice run_sum_sram{};
-  if (need_running) {
-    run_acc_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * d * 4u, 256u);
-    run_max_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * 4u, 256u);
-    run_sum_sram = sram.alloc(static_cast<size_t>(max_qh) * max_tq * 4u, 256u);
-  }
+  // Single source of truth: allocate ONE contiguous SRAM block from plan.sram_layout.
+  const auto& lay = plan.sram_layout;
+  const SramSlice sram_base = sram.alloc(lay.total_bytes, 256u);
+  const AddrRef q_sram        = AddrRef(sram_base) + static_cast<int64_t>(lay.q_off);
+  const AddrRef k_sram        = AddrRef(sram_base) + static_cast<int64_t>(lay.k_off);
+  const AddrRef v_sram        = AddrRef(sram_base) + static_cast<int64_t>(lay.v_off);
+  const AddrRef scores_sram   = AddrRef(sram_base) + static_cast<int64_t>(lay.scores_off);
+  const AddrRef probs_sram    = AddrRef(sram_base) + static_cast<int64_t>(lay.probs_off);
+  const AddrRef tile_pv_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.tile_pv_off);
+  const AddrRef tile_max_sram = AddrRef(sram_base) + static_cast<int64_t>(lay.tile_max_off);
+  const AddrRef tile_sum_sram = AddrRef(sram_base) + static_cast<int64_t>(lay.tile_sum_off);
+  const AddrRef run_acc_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_acc_off);
+  const AddrRef run_max_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_max_off);
+  const AddrRef run_sum_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_sum_off);
 
   const bool q_is_nhd = (cfg.q_layout == KvLayout::NHD);
   const bool kv_is_nhd = (cfg.kv_layout == KvLayout::NHD);
@@ -147,9 +193,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   TensorDesc v_src_desc{};
   if (is_paged) {
     const uint64_t cap64 = static_cast<uint64_t>(max_slots) * cfg.num_kv_heads;
-    if (cap64 > UINT32_MAX) {
-      throw std::invalid_argument("paged_attention_sram: max_slots * num_kv_heads exceeds u32");
-    }
+    check_tpc_dim_i32(cap64, "paged_attention_sram", "max_slots * num_kv_heads");
     const uint32_t cap = static_cast<uint32_t>(cap64);
     k_src_desc = TensorDesc::read(k_or_kcache, DType::BF16, {d, cap});
     v_src_desc = TensorDesc::read(v_or_vcache, DType::BF16, {d, cap});
@@ -162,6 +206,8 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         : TensorDesc::read(v_or_vcache, DType::BF16, {d, cfg.kv_len, cfg.num_kv_heads});
   }
 
+  const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
+
   for (uint32_t hk_base = 0u; hk_base < cfg.num_kv_heads; hk_base += max_kv_g) {
     const uint32_t cur_kv_heads = std::min(max_kv_g, cfg.num_kv_heads - hk_base);
     const uint32_t cur_q_heads = cur_kv_heads * G;
@@ -170,7 +216,8 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
     for (uint32_t qt = 0u; qt < plan.q_tiles.size(); ++qt) {
       const auto& qr = plan.q_tiles[qt];
       const uint32_t cur_q = qr.len;
-      const uint32_t active_kv_tiles = plan.active_kv_tiles_for_q_tile(qt);
+      const auto kv_win = plan.active_kv_tile_range(qt);
+      const bool multi_kv_tile = (kv_win.count() > 1u);
 
       // 1. Stage Q tile into 48 MiB SRAM [D, cur_q, cur_q_heads] (reused across all KV tiles).
       {
@@ -187,8 +234,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
                    lp);
       }
 
-      for (uint32_t kt = 0u; kt < active_kv_tiles; ++kt) {
+      for (uint32_t kt = kv_win.first; kt < kv_win.end; ++kt) {
         const auto& kr = plan.kv_tiles[kt];
+        const bool is_first_tile = (kt == kv_win.first);
 
         // 2. Stage/Gather K_tile and V_tile into 48 MiB SRAM [D, tile_k, cur_kv_heads].
         if (is_paged) {
@@ -225,7 +273,6 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         }
 
         // 3. MME 3D BMM in 48 MiB SRAM: scores = Q_sram @ K_sram^T (BF16 -> FP32).
-        //    GQA uses hardware stride_b = 0 broadcast per KV head with zero K duplication.
         if (G == 1u) {
           GemmParams gp{};
           gp.addr_a = q_sram;
@@ -248,9 +295,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
             const int64_t k_off = static_cast<int64_t>(g) * tk * d * 2ll;
             const int64_t s_off = static_cast<int64_t>(g) * G * cur_q * tk * 4ll;
             GemmParams gp{};
-            gp.addr_a = AddrRef(q_sram) + q_off;
-            gp.addr_b = AddrRef(k_sram) + k_off;
-            gp.addr_c = AddrRef(scores_sram) + s_off;
+            gp.addr_a = q_sram + q_off;
+            gp.addr_b = k_sram + k_off;
+            gp.addr_c = scores_sram + s_off;
             gp.M = cur_q;
             gp.N = tk;
             gp.K = d;
@@ -265,7 +312,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           }
         }
 
-        // 4. 24xTPC Online Softmax in SRAM: FP32 scores -> BF16 probs + tile_max + tile_sum.
+        // 4. 24xTPC Online Softmax in SRAM (with causal + sliding window + optional softcap).
         {
           TpcLaunchParams lp = make_2d_tile_launch(cur_q, cur_q_heads);
           lp.srfs = {
@@ -275,6 +322,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
               SrfArg(kr.start),
               SrfArg(kr.len),
               SrfArg(cfg.causal ? 1u : 0u),
+              SrfArg(win_srf),
           };
           stream.tpc(k_softmax,
                      {TensorDesc::read(scores_sram, DType::FP32, {tk, cur_q, cur_q_heads}),
@@ -307,9 +355,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
             const int64_t v_off = static_cast<int64_t>(g) * tk * d * 2ll;
             const int64_t pv_off = static_cast<int64_t>(g) * G * cur_q * d * 4ll;
             GemmParams gp{};
-            gp.addr_a = AddrRef(probs_sram) + p_off;
-            gp.addr_b = AddrRef(v_sram) + v_off;
-            gp.addr_c = AddrRef(tile_pv_sram) + pv_off;
+            gp.addr_a = probs_sram + p_off;
+            gp.addr_b = v_sram + v_off;
+            gp.addr_c = tile_pv_sram + pv_off;
             gp.M = cur_q;
             gp.N = d;
             gp.K = tk;
@@ -318,17 +366,17 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
             gp.trans_b = false;
             gp.batch = G;
             gp.stride_a = static_cast<int64_t>(cur_q) * tk;
-            gp.stride_b = 0;  // Hardware GQA broadcast across G query heads
+            gp.stride_b = 0;
             gp.stride_c = static_cast<int64_t>(cur_q) * d;
             stream.gemm(gp);
           }
         }
 
         // 6. 24xTPC Online Merge in SRAM (skipped when only 1 KV tile is active!).
-        if (active_kv_tiles > 1u) {
-          const Access run_acc_mode = (kt == 0u) ? Access::Write : Access::ReadWrite;
+        if (multi_kv_tile) {
+          const Access run_acc_mode = is_first_tile ? Access::Write : Access::ReadWrite;
           TpcLaunchParams lp = make_2d_tile_launch(div_ceil(cur_q, 64u), cur_q_heads);
-          lp.srfs = {SrfArg(kt == 0u ? 1u : 0u)};
+          lp.srfs = {SrfArg(is_first_tile ? 1u : 0u)};
           stream.tpc(k_merge,
                      {TensorDesc::contiguous(run_max_sram, DType::FP32, run_acc_mode, {cur_q, cur_q_heads}),
                       TensorDesc::contiguous(run_sum_sram, DType::FP32, run_acc_mode, {cur_q, cur_q_heads}),
@@ -342,8 +390,8 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
       // 7. 24xTPC Finalize directly from SRAM to HBM `out` in HND or NHD layout.
       {
-        const SramSlice final_sum = (active_kv_tiles > 1u) ? run_sum_sram : tile_sum_sram;
-        const SramSlice final_acc = (active_kv_tiles > 1u) ? run_acc_sram : tile_pv_sram;
+        const AddrRef final_sum = multi_kv_tile ? run_sum_sram : tile_sum_sram;
+        const AddrRef final_acc = multi_kv_tile ? run_acc_sram : tile_pv_sram;
         TpcLaunchParams lp = make_2d_tile_launch(div_ceil(cur_q, 64u), cur_q_heads);
         lp.srfs = {
             SrfArg(qr.start),
@@ -377,9 +425,8 @@ void launch_pointwise(
   if (spec.kind != CodegenKind::Pointwise) {
     throw std::invalid_argument("launch_pointwise: spec is not CodegenKind::Pointwise");
   }
-  if (rows == 0u || cols == 0u) {
-    throw std::invalid_argument("launch_pointwise: rows and cols must be > 0");
-  }
+  check_tpc_dim_i32(rows, "launch_pointwise", "rows");
+  check_tpc_dim_i32(cols, "launch_pointwise", "cols");
   if (inputs.size() != spec.num_inputs || outputs.size() != spec.num_outputs ||
       srfs.size() != spec.num_srfs) {
     throw std::invalid_argument("launch_pointwise: argument count mismatch with CodegenKernelSpec");
@@ -408,9 +455,7 @@ void launch_row_reduce(
   if (spec.kind != CodegenKind::RowReduce) {
     throw std::invalid_argument("launch_row_reduce: spec is not CodegenKind::RowReduce");
   }
-  if (rows == 0u) {
-    throw std::invalid_argument("launch_row_reduce: rows must be > 0");
-  }
+  check_tpc_dim_i32(rows, "launch_row_reduce", "rows");
   if (inputs.size() != spec.num_inputs || outputs.size() != spec.num_outputs ||
       srfs.size() != spec.num_srfs) {
     throw std::invalid_argument("launch_row_reduce: argument count mismatch with CodegenKernelSpec");
@@ -428,16 +473,21 @@ void launch_row_reduce(
 }
 
 // =============================================================================
-// Codegen-Powered Fused Operators
+// Codegen-Powered Fused Operators (Prebuilt Specs Cached Process-Wide)
 // =============================================================================
 void swiglu(Stream& stream, KernelCache& cache,
             AddrRef gate_up, AddrRef out,
             uint32_t rows, uint32_t inter_dim,
             DType dtype) {
-  PointwiseBuilder b("swiglu_" + dtype_tag(dtype));
-  auto [gate, up] = b.input_split_pair(dtype);
-  b.output(b.mul(b.silu(gate), up), dtype);
-  const auto spec = b.build();
+  check_tpc_dim_i32(rows, "swiglu", "rows");
+  check_tpc_dim_i32(static_cast<uint64_t>(inter_dim) * 2ull, "swiglu", "2 * inter_dim");
+  const std::string key = "swiglu_" + dtype_tag(dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    auto [gate, up] = b.input_split_pair(dtype);
+    b.output(b.mul(b.silu(gate), up), dtype);
+    return b.build();
+  });
 
   launch_pointwise(
       stream, cache, spec,
@@ -450,11 +500,17 @@ void geglu(Stream& stream, KernelCache& cache,
            AddrRef gate_up, AddrRef out,
            uint32_t rows, uint32_t inter_dim,
            DType dtype, bool approx_tanh) {
-  PointwiseBuilder b(std::string("geglu_") + (approx_tanh ? "tanh_" : "erf_") + dtype_tag(dtype));
-  auto [gate, up] = b.input_split_pair(dtype);
-  Val g = approx_tanh ? b.gelu_tanh(gate) : b.gelu_erf(gate);
-  b.output(b.mul(g, up), dtype);
-  const auto spec = b.build();
+  check_tpc_dim_i32(rows, "geglu", "rows");
+  check_tpc_dim_i32(static_cast<uint64_t>(inter_dim) * 2ull, "geglu", "2 * inter_dim");
+  const std::string key =
+      std::string("geglu_") + (approx_tanh ? "tanh_" : "erf_") + dtype_tag(dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    auto [gate, up] = b.input_split_pair(dtype);
+    Val g = approx_tanh ? b.gelu_tanh(gate) : b.gelu_erf(gate);
+    b.output(b.mul(g, up), dtype);
+    return b.build();
+  });
 
   launch_pointwise(
       stream, cache, spec,
@@ -467,15 +523,20 @@ void swiglu_oai(Stream& stream, KernelCache& cache,
                 AddrRef gate_up, AddrRef out,
                 uint32_t rows, uint32_t inter_dim,
                 float alpha, float limit, DType dtype) {
-  PointwiseBuilder b("swiglu_oai_" + dtype_tag(dtype));
-  auto [gate, up] = b.input_split_pair(dtype);
-  Val s_alpha = b.scalar_f32();
-  Val s_limit = b.scalar_f32();
-  Val g = b.min(gate, s_limit);
-  Val u = b.clamp(up, b.neg(s_limit), s_limit);
-  Val y = b.mul(b.mul(g, b.sigmoid(b.mul(g, s_alpha))), b.add(u, b.constant(1.0f)));
-  b.output(y, dtype);
-  const auto spec = b.build();
+  check_tpc_dim_i32(rows, "swiglu_oai", "rows");
+  check_tpc_dim_i32(static_cast<uint64_t>(inter_dim) * 2ull, "swiglu_oai", "2 * inter_dim");
+  const std::string key = "swiglu_oai_" + dtype_tag(dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    auto [gate, up] = b.input_split_pair(dtype);
+    Val s_alpha = b.scalar_f32();
+    Val s_limit = b.scalar_f32();
+    Val g = b.min(gate, s_limit);
+    Val u = b.clamp(up, b.neg(s_limit), s_limit);
+    Val y = b.mul(b.mul(g, b.sigmoid(b.mul(g, s_alpha))), b.add(u, b.constant(1.0f)));
+    b.output(y, dtype);
+    return b.build();
+  });
 
   launch_pointwise(
       stream, cache, spec,
@@ -488,11 +549,16 @@ void swiglu_oai(Stream& stream, KernelCache& cache,
 void residual_add(Stream& stream, KernelCache& cache,
                   AddrRef a, AddrRef b_in, AddrRef out,
                   uint32_t rows, uint32_t cols, DType dtype) {
-  PointwiseBuilder b("residual_add_" + dtype_tag(dtype));
-  Val va = b.input(dtype);
-  Val vb = b.input(dtype);
-  b.output(b.add(va, vb), dtype);
-  const auto spec = b.build();
+  check_tpc_dim_i32(rows, "residual_add", "rows");
+  check_tpc_dim_i32(cols, "residual_add", "cols");
+  const std::string key = "residual_add_" + dtype_tag(dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    Val va = b.input(dtype);
+    Val vb = b.input(dtype);
+    b.output(b.add(va, vb), dtype);
+    return b.build();
+  });
 
   const Access out_access =
       (same_addr(out, a) || same_addr(out, b_in)) ? Access::ReadWrite : Access::Write;
@@ -514,44 +580,37 @@ void bias_scale_residual_epilogue(
     AddrRef out,
     uint32_t rows, uint32_t cols,
     DType in_dtype, DType out_dtype, DType bias_dtype) {
+  check_tpc_dim_i32(rows, "bias_scale_residual_epilogue", "rows");
+  check_tpc_dim_i32(cols, "bias_scale_residual_epilogue", "cols");
   const bool use_rs = has_addr(row_scale);
   const bool use_cs = has_addr(col_scale);
   const bool use_bias = has_addr(bias);
   const bool use_res = has_addr(residual);
 
-  std::string name = "epilogue_" + dtype_tag(in_dtype) + "_to_" + dtype_tag(out_dtype);
-  if (use_rs) name += "_rs";
-  if (use_cs) name += "_cs";
-  if (use_bias) name += "_b_" + dtype_tag(bias_dtype);
-  if (use_res) name += "_res";
+  std::string key = "epilogue_" + dtype_tag(in_dtype) + "_to_" + dtype_tag(out_dtype);
+  if (use_rs) key += "_rs";
+  if (use_cs) key += "_cs";
+  if (use_bias) key += "_b_" + dtype_tag(bias_dtype);
+  if (use_res) key += "_res";
 
-  PointwiseBuilder b(name);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    Val acc = b.input(in_dtype, Broadcast::Full2D);
+    if (use_rs) acc = b.mul(acc, b.input(DType::FP32, Broadcast::RowVec));
+    if (use_cs) acc = b.mul(acc, b.input(DType::FP32, Broadcast::ColVec));
+    if (use_bias) acc = b.add(acc, b.input(bias_dtype, Broadcast::ColVec));
+    if (use_res) acc = b.add(acc, b.input(out_dtype, Broadcast::Full2D));
+    b.output(acc, out_dtype);
+    return b.build();
+  });
+
   std::vector<TensorDesc> inputs;
-  Val acc = b.input(in_dtype, Broadcast::Full2D);
+  inputs.reserve(5);
   inputs.push_back(TensorDesc::read(x, in_dtype, {cols, rows}));
-
-  if (use_rs) {
-    Val rs = b.input(DType::FP32, Broadcast::RowVec);
-    acc = b.mul(acc, rs);
-    inputs.push_back(TensorDesc::read(row_scale, DType::FP32, {1u, rows}));
-  }
-  if (use_cs) {
-    Val cs = b.input(DType::FP32, Broadcast::ColVec);
-    acc = b.mul(acc, cs);
-    inputs.push_back(TensorDesc::read(col_scale, DType::FP32, {cols}));
-  }
-  if (use_bias) {
-    Val vb = b.input(bias_dtype, Broadcast::ColVec);
-    acc = b.add(acc, vb);
-    inputs.push_back(TensorDesc::read(bias, bias_dtype, {cols}));
-  }
-  if (use_res) {
-    Val vr = b.input(out_dtype, Broadcast::Full2D);
-    acc = b.add(acc, vr);
-    inputs.push_back(TensorDesc::read(residual, out_dtype, {cols, rows}));
-  }
-  b.output(acc, out_dtype);
-  const auto spec = b.build();
+  if (use_rs) inputs.push_back(TensorDesc::read(row_scale, DType::FP32, {1u, rows}));
+  if (use_cs) inputs.push_back(TensorDesc::read(col_scale, DType::FP32, {cols}));
+  if (use_bias) inputs.push_back(TensorDesc::read(bias, bias_dtype, {cols}));
+  if (use_res) inputs.push_back(TensorDesc::read(residual, out_dtype, {cols, rows}));
 
   const Access out_access =
       (same_addr(out, x) || (use_res && same_addr(out, residual))) ? Access::ReadWrite
@@ -566,13 +625,19 @@ void row_softmax(Stream& stream, KernelCache& cache,
                  AddrRef in, AddrRef out,
                  uint32_t rows, uint32_t cols,
                  DType in_dtype, DType out_dtype) {
-  RowReduceBuilder b("row_softmax_" + dtype_tag(in_dtype) + "_to_" + dtype_tag(out_dtype));
-  Val x = b.input(in_dtype);
-  Val m = b.reduce_max(x);
-  Val ex = b.exp(b.sub(x, m));
-  Val s = b.reduce_sum(ex);
-  b.output_2d(b.mul(ex, b.rcp(s)), out_dtype);
-  const auto spec = b.build();
+  check_tpc_dim_i32(rows, "row_softmax", "rows");
+  check_tpc_dim_i32(cols, "row_softmax", "cols");
+  const std::string key =
+      "row_softmax_" + dtype_tag(in_dtype) + "_to_" + dtype_tag(out_dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    RowReduceBuilder b(key);
+    Val x = b.input(in_dtype);
+    Val m = b.reduce_max(x);
+    Val ex = b.exp(b.sub(x, m));
+    Val s = b.reduce_sum(ex);
+    b.output_2d(b.mul(ex, b.rcp(s)), out_dtype);
+    return b.build();
+  });
 
   const Access out_access = same_addr(out, in) ? Access::ReadWrite : Access::Write;
   launch_row_reduce(
@@ -587,28 +652,32 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
                         AddrRef out_fp8, AddrRef out_row_scale,
                         uint32_t rows, uint32_t cols,
                         float eps, float weight_offset, float fp8_max) {
-  if (fp8_max <= 0.0f || !std::isfinite(fp8_max)) {
-    throw std::invalid_argument("rms_norm_fp8_quant: fp8_max must be finite and > 0");
+  check_tpc_dim_i32(rows, "rms_norm_fp8_quant", "rows");
+  check_tpc_dim_i32(cols, "rms_norm_fp8_quant", "cols");
+  if (fp8_max <= 0.0f || fp8_max > 240.0f || !std::isfinite(fp8_max)) {
+    throw std::invalid_argument("rms_norm_fp8_quant: fp8_max must be finite in (0, 240]");
   }
-  RowReduceBuilder b("rms_norm_fp8_quant_bf16");
-  Val vx = b.input(DType::BF16, Broadcast::Full2D);
-  Val vg = b.input(DType::BF16, Broadcast::ColVec);
-  Val s_eps = b.scalar_f32();
-  Val s_woff = b.scalar_f32();
-  Val s_fp8_max = b.scalar_f32();
-  Val s_inv_fp8_max = b.scalar_f32();
+  const auto& spec = get_cached_spec("rms_norm_fp8_quant_bf16", [&]() {
+    RowReduceBuilder b("rms_norm_fp8_quant_bf16");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(DType::BF16, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val s_woff = b.scalar_f32();
+    Val s_fp8_max = b.scalar_f32();
+    Val s_inv_fp8_max = b.scalar_f32();
 
-  Val sum_sq = b.reduce_sum_sq(vx);
-  Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), s_eps));
-  Val norm = b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff));
+    Val sum_sq = b.reduce_sum_sq(vx);
+    Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), s_eps));
+    Val norm = b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff));
 
-  Val absmax = b.reduce_absmax(norm);
-  Val scale = b.max(b.mul(absmax, s_inv_fp8_max), b.constant(1.0e-30f));
-  Val q = b.clamp(b.div(norm, scale), b.neg(s_fp8_max), s_fp8_max);
+    Val absmax = b.reduce_absmax(norm);
+    Val scale = b.max(b.mul(absmax, s_inv_fp8_max), b.constant(1.0e-30f));
+    Val q = b.clamp(b.div(norm, scale), b.neg(s_fp8_max), s_fp8_max);
 
-  b.output_2d(q, DType::FP8_143);
-  b.output_row_scalar(scale, DType::FP32);
-  const auto spec = b.build();
+    b.output_2d(q, DType::FP8_143);
+    b.output_row_scalar(scale, DType::FP32);
+    return b.build();
+  });
 
   launch_row_reduce(
       stream, cache, spec,
@@ -628,9 +697,8 @@ void rms_norm(Stream& stream, KernelCache& cache,
               AddrRef x, AddrRef gamma, AddrRef out,
               uint32_t rows, uint32_t cols,
               float eps, float weight_offset) {
-  if (rows == 0u || cols == 0u) {
-    throw std::invalid_argument("rms_norm: rows and cols must be > 0");
-  }
+  check_tpc_dim_i32(rows, "rms_norm", "rows");
+  check_tpc_dim_i32(cols, "rms_norm", "cols");
   const Access out_access = same_addr(out, x) ? Access::ReadWrite : Access::Write;
   if (cols <= 8192u) {
     const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
@@ -644,15 +712,16 @@ void rms_norm(Stream& stream, KernelCache& cache,
     return;
   }
 
-  // Fallback to pure-VPU RowReduceBuilder Codegen for ultra-wide rows (cols > 8192).
-  RowReduceBuilder b("rms_norm_wide_bf16");
-  Val vx = b.input(DType::BF16, Broadcast::Full2D);
-  Val vg = b.input(DType::BF16, Broadcast::ColVec);
-  Val s_eps = b.scalar_f32();
-  Val s_woff = b.scalar_f32();
-  Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(vx), b.inv_cols()), s_eps));
-  b.output_2d(b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff)), DType::BF16);
-  const auto spec = b.build();
+  const auto& spec = get_cached_spec("rms_norm_wide_bf16", [&]() {
+    RowReduceBuilder b("rms_norm_wide_bf16");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(DType::BF16, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val s_woff = b.scalar_f32();
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(vx), b.inv_cols()), s_eps));
+    b.output_2d(b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff)), DType::BF16);
+    return b.build();
+  });
 
   launch_row_reduce(
       stream, cache, spec,
@@ -668,9 +737,8 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
                         AddrRef residual_out, AddrRef norm_out,
                         uint32_t rows, uint32_t cols,
                         float eps, float weight_offset) {
-  if (rows == 0u || cols == 0u) {
-    throw std::invalid_argument("fused_add_rms_norm: rows and cols must be > 0");
-  }
+  check_tpc_dim_i32(rows, "fused_add_rms_norm", "rows");
+  check_tpc_dim_i32(cols, "fused_add_rms_norm", "cols");
   const Access res_access =
       (same_addr(residual_out, residual) || same_addr(residual_out, x)) ? Access::ReadWrite
                                                                         : Access::Write;
@@ -692,17 +760,20 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
     return;
   }
 
-  RowReduceBuilder b("fused_add_rms_norm_wide_bf16");
-  Val vx = b.input(DType::BF16, Broadcast::Full2D);
-  Val vr = b.input(DType::BF16, Broadcast::Full2D);
-  Val vg = b.input(DType::BF16, Broadcast::ColVec);
-  Val s_eps = b.scalar_f32();
-  Val s_woff = b.scalar_f32();
-  Val sum = b.add(vx, vr);
-  Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(sum), b.inv_cols()), s_eps));
-  b.output_2d(sum, DType::BF16);
-  b.output_2d(b.mul(b.mul(sum, inv_rms), b.add(vg, s_woff)), DType::BF16);
-  const auto spec = b.build();
+  // Exact contract parity with AOT: explicitly round sum to BF16 before sum_sq and norm!
+  const auto& spec = get_cached_spec("fused_add_rms_norm_wide_bf16", [&]() {
+    RowReduceBuilder b("fused_add_rms_norm_wide_bf16");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vr = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(DType::BF16, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val s_woff = b.scalar_f32();
+    Val sum_bf16 = b.cast(b.add(vx, vr), DType::BF16);
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(sum_bf16), b.inv_cols()), s_eps));
+    b.output_2d(sum_bf16, DType::BF16);
+    b.output_2d(b.mul(b.mul(sum_bf16, inv_rms), b.add(vg, s_woff)), DType::BF16);
+    return b.build();
+  });
 
   launch_row_reduce(
       stream, cache, spec,
@@ -720,35 +791,65 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
                     uint32_t rows, uint32_t cols,
                     float eps, bool sigmoid_gate,
                     bool norm_before_gate, bool gamma_f32) {
-  if (rows == 0u || cols == 0u) {
-    throw std::invalid_argument("rms_norm_gated: rows and cols must be > 0");
-  }
-  if (cols > 8192u) {
-    throw std::invalid_argument("rms_norm_gated: AOT kernel supports cols <= 8192");
-  }
-  const TpcKernel& kern = cache.load_aot(
-      gamma_f32 ? "norm/rms_norm_gated_bf16_wf32" : "norm/rms_norm_gated_bf16");
+  check_tpc_dim_i32(rows, "rms_norm_gated", "rows");
+  check_tpc_dim_i32(cols, "rms_norm_gated", "cols");
   const Access out_access =
       (same_addr(out, x) || same_addr(out, gate)) ? Access::ReadWrite : Access::Write;
-  TpcLaunchParams lp = make_row_launch(rows);
-  lp.srfs = {
-      SrfArg::f32(eps),
-      SrfArg(sigmoid_gate ? 1u : 0u),
-      SrfArg(norm_before_gate ? 1u : 0u),
-  };
-  stream.tpc(kern,
-             {TensorDesc::read(x, DType::BF16, {cols, rows}),
-              TensorDesc::read(gate, DType::BF16, {cols, rows}),
-              TensorDesc::read(gamma, gamma_f32 ? DType::FP32 : DType::BF16, {cols}),
-              TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
-             lp);
+  const DType gamma_dt = gamma_f32 ? DType::FP32 : DType::BF16;
+
+  if (cols <= 8192u) {
+    const TpcKernel& kern = cache.load_aot(
+        gamma_f32 ? "norm/rms_norm_gated_bf16_wf32" : "norm/rms_norm_gated_bf16");
+    TpcLaunchParams lp = make_row_launch(rows);
+    lp.srfs = {
+        SrfArg::f32(eps),
+        SrfArg(sigmoid_gate ? 1u : 0u),
+        SrfArg(norm_before_gate ? 1u : 0u),
+    };
+    stream.tpc(kern,
+               {TensorDesc::read(x, DType::BF16, {cols, rows}),
+                TensorDesc::read(gate, DType::BF16, {cols, rows}),
+                TensorDesc::read(gamma, gamma_dt, {cols}),
+                TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
+               lp);
+    return;
+  }
+
+  // Seamless wide fallback (cols > 8192) via RowReduceBuilder Codegen.
+  const std::string key = std::string("rms_norm_gated_wide_") +
+                          (sigmoid_gate ? "sig_" : "silu_") +
+                          (norm_before_gate ? "before_" : "after_") +
+                          (gamma_f32 ? "wf32" : "wbf16");
+  const auto& spec = get_cached_spec(key, [&]() {
+    RowReduceBuilder b(key);
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vgt = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(gamma_dt, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val act = sigmoid_gate ? b.sigmoid(vgt) : b.silu(vgt);
+    Val src_for_rms = norm_before_gate ? vx : b.mul(vx, act);
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(src_for_rms), b.inv_cols()), s_eps));
+    b.output_2d(b.mul(b.mul(b.mul(vx, inv_rms), vg), act), DType::BF16);
+    return b.build();
+  });
+
+  launch_row_reduce(
+      stream, cache, spec,
+      {TensorDesc::read(x, DType::BF16, {cols, rows}),
+       TensorDesc::read(gate, DType::BF16, {cols, rows}),
+       TensorDesc::read(gamma, gamma_dt, {cols})},
+      {TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
+      rows,
+      {SrfArg::f32(eps)});
 }
 
 void fp8_row_quant(Stream& stream, KernelCache& cache,
                    AddrRef x_bf16, AddrRef out_fp8, AddrRef out_row_scale,
                    uint32_t rows, uint32_t cols, float fp8_max) {
-  if (rows == 0u || cols == 0u || fp8_max <= 0.0f || !std::isfinite(fp8_max)) {
-    throw std::invalid_argument("fp8_row_quant: invalid dimensions or fp8_max");
+  check_tpc_dim_i32(rows, "fp8_row_quant", "rows");
+  check_tpc_dim_i32(cols, "fp8_row_quant", "cols");
+  if (fp8_max <= 0.0f || fp8_max > 240.0f || !std::isfinite(fp8_max)) {
+    throw std::invalid_argument("fp8_row_quant: fp8_max must be finite in (0, 240]");
   }
   const TpcKernel& kern = cache.load_aot("quant/fp8_row_quant_bf16");
   TpcLaunchParams lp = make_row_launch(rows);
@@ -768,14 +869,20 @@ void rotary_pos(Stream& stream, KernelCache& cache,
                 uint32_t num_q_heads, uint32_t num_kv_heads,
                 uint32_t head_dim, uint32_t rotary_dim,
                 uint32_t max_pos, bool is_neox) {
-  if (num_tokens == 0u || num_q_heads == 0u || num_kv_heads == 0u ||
-      head_dim == 0u || rotary_dim == 0u || (rotary_dim % 2u) != 0u ||
-      rotary_dim > head_dim || max_pos == 0u) {
-    throw std::invalid_argument("rotary_pos: invalid dimensions");
+  check_tpc_dim_i32(num_tokens, "rotary_pos", "num_tokens");
+  check_tpc_dim_i32(max_pos, "rotary_pos", "max_pos");
+  if (num_q_heads == 0u || num_kv_heads == 0u || head_dim == 0u ||
+      rotary_dim == 0u || (rotary_dim % 2u) != 0u || rotary_dim > head_dim) {
+    throw std::invalid_argument("rotary_pos: invalid head/rotary dimensions");
   }
+  const uint64_t q_width64 = static_cast<uint64_t>(num_q_heads) * head_dim;
+  const uint64_t k_width64 = static_cast<uint64_t>(num_kv_heads) * head_dim;
+  check_tpc_dim_i32(q_width64, "rotary_pos", "num_q_heads * head_dim");
+  check_tpc_dim_i32(k_width64, "rotary_pos", "num_kv_heads * head_dim");
+
   const TpcKernel& kern = cache.load_aot("attention/rotary_pos_bf16");
-  const uint32_t q_width = num_q_heads * head_dim;
-  const uint32_t k_width = num_kv_heads * head_dim;
+  const uint32_t q_width = static_cast<uint32_t>(q_width64);
+  const uint32_t k_width = static_cast<uint32_t>(k_width64);
   const Access q_out_access = same_addr(query_out, query) ? Access::ReadWrite : Access::Write;
   const Access k_out_access = same_addr(key_out, key) ? Access::ReadWrite : Access::Write;
 
@@ -796,9 +903,10 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef k_cache, AddrRef v_cache,
                       uint32_t num_tokens, uint32_t num_kv_heads,
                       uint32_t head_dim, uint32_t max_slots) {
-  if (num_tokens == 0u || num_kv_heads == 0u || head_dim == 0u || max_slots == 0u) {
-    throw std::invalid_argument("kv_store_inplace: invalid dimensions");
-  }
+  check_tpc_dim_i32(num_tokens, "kv_store_inplace", "num_tokens");
+  check_tpc_dim_i32(num_kv_heads, "kv_store_inplace", "num_kv_heads");
+  check_tpc_dim_i32(head_dim, "kv_store_inplace", "head_dim");
+  check_tpc_dim_i32(max_slots, "kv_store_inplace", "max_slots");
   const TpcKernel& kern = cache.load_aot("attention/kv_store_inplace_bf16");
   TpcLaunchParams lp = make_2d_tile_launch(num_kv_heads, num_tokens);
   stream.tpc(kern,
@@ -817,8 +925,11 @@ void kv_gather_3d(Stream& stream, KernelCache& cache,
   if (head_dim != 64u && head_dim != 128u && head_dim != 256u) {
     throw std::invalid_argument("kv_gather_3d: head_dim must be 64, 128, or 256");
   }
-  if (capacity == 0u || kv_len == 0u || (kv_len % 64u) != 0u || batch == 0u) {
-    throw std::invalid_argument("kv_gather_3d: invalid dimensions (kv_len must be multiple of 64)");
+  check_tpc_dim_i32(capacity, "kv_gather_3d", "capacity");
+  check_tpc_dim_i32(kv_len, "kv_gather_3d", "kv_len");
+  check_tpc_dim_i32(batch, "kv_gather_3d", "batch");
+  if ((kv_len % 64u) != 0u) {
+    throw std::invalid_argument("kv_gather_3d: kv_len must be a multiple of 64");
   }
   const TpcKernel& kern = cache.load_aot("attention/kv_gather_3d_bf16");
   TpcLaunchParams lp = make_2d_tile_launch(kv_len / 64u, batch);
@@ -874,15 +985,22 @@ void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
   if (dtype != DType::FP32 && dtype != DType::BF16) {
     throw std::invalid_argument("apply_vocab_bitmask: supports DType::FP32 or DType::BF16");
   }
-  if (rows == 0u || vocab_size == 0u || mask_words == 0u) {
-    throw std::invalid_argument("apply_vocab_bitmask: invalid dimensions");
+  check_tpc_dim_i32(rows, "apply_vocab_bitmask", "rows");
+  check_tpc_dim_i32(vocab_size, "apply_vocab_bitmask", "vocab_size");
+  check_tpc_dim_i32(mask_words, "apply_vocab_bitmask", "mask_words");
+  if (active_cols > kMaxTpcDimI32) {
+    throw std::invalid_argument("apply_vocab_bitmask: active_cols exceeds INT32_MAX");
   }
   const TpcKernel& kern = cache.load_aot(
       dtype == DType::BF16 ? "sampling/apply_vocab_bitmask_bf16"
                            : "sampling/apply_vocab_bitmask_f32");
   const uint32_t step = (dtype == DType::BF16) ? 128u : 64u;
-  const uint32_t total_chunks = rows * div_ceil(vocab_size, step);
-  const uint32_t num_workers = std::max(1u, std::min(kNumTpcCores, total_chunks));
+  const uint64_t total_chunks = static_cast<uint64_t>(rows) * div_ceil(vocab_size, step);
+  if (total_chunks > static_cast<uint64_t>(kMaxTpcDimI32)) {
+    throw std::invalid_argument("apply_vocab_bitmask: rows * chunks exceeds signed int32");
+  }
+  const uint32_t num_workers = static_cast<uint32_t>(
+      std::max<uint64_t>(1ull, std::min<uint64_t>(kNumTpcCores, total_chunks)));
   const Access out_access =
       same_addr(logits_out, logits_in) ? Access::ReadWrite : Access::Write;
 
@@ -910,9 +1028,8 @@ void sample_vocab(Stream& stream, KernelCache& cache,
   if (dtype != DType::BF16 && dtype != DType::FP32) {
     throw std::invalid_argument("sample_vocab: supports DType::BF16 or DType::FP32");
   }
-  if (rows == 0u || vocab_size == 0u) {
-    throw std::invalid_argument("sample_vocab: rows and vocab_size must be > 0");
-  }
+  check_tpc_dim_i32(rows, "sample_vocab", "rows");
+  check_tpc_dim_i32(vocab_size, "sample_vocab", "vocab_size");
   const TpcKernel& kern = cache.load_aot(
       dtype == DType::BF16 ? "sampling/sample_vocab_bf16" : "sampling/sample_vocab_f32");
   TpcLaunchParams lp = make_row_launch(rows);
@@ -947,6 +1064,31 @@ void paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
   run_sram_attention_core(stream, cache, sram, plan, q,
                           /*is_paged=*/true, k_cache, v_cache,
                           gather_indices, max_slots, out);
+}
+
+void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                                const BatchAttentionPlan& plan,
+                                AddrRef q_packed,
+                                AddrRef k_cache, AddrRef v_cache,
+                                AddrRef flat_gather_indices, uint32_t max_slots,
+                                AddrRef out_packed) {
+  if (plan.requests.empty()) {
+    throw std::invalid_argument("batch_paged_attention_sram: empty BatchAttentionPlan");
+  }
+  const int64_t q_tok_bytes =
+      static_cast<int64_t>(plan.shared_cfg.num_q_heads) * plan.shared_cfg.head_dim * 2ll;
+  for (size_t i = 0; i < plan.requests.size(); ++i) {
+    const int64_t q_off_bytes = static_cast<int64_t>(plan.q_token_offsets[i]) * q_tok_bytes;
+    const int64_t g_off_bytes =
+        static_cast<int64_t>(plan.gather_index_offsets[i]) * static_cast<int64_t>(sizeof(int32_t));
+    run_sram_attention_core(stream, cache, sram, plan.requests[i],
+                            q_packed + q_off_bytes,
+                            /*is_paged=*/true,
+                            k_cache, v_cache,
+                            flat_gather_indices + g_off_bytes,
+                            max_slots,
+                            out_packed + q_off_bytes);
+  }
 }
 
 }  // namespace gaudirt::ops

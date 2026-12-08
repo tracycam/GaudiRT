@@ -157,7 +157,26 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   1. In Synapse, `libSynapse.so` uploads the SFU lookup tables into HBM and programs `TPC_CFG_LUT_FUNC{32,64,128,256}_BASE{,2}_ADDR_LO/HI`. Bare-metal `libscal.so` leaves those registers at `0x0`, so any hardware `lookup_*` instruction faults at HBM address `0`.
   2. In `TPCMetadataSection` v20 (`0x14`), byte offset `0..3` is `version`, byte offset `4` is `specialFunctionUsed`, bytes `8..11` are `march = 4` (Gaudi2), and byte offset `12` is `scalarNum`.
 - **Hard Rule**: Keep all bare-metal GaudiRT TPC kernels 100% SFU-LUT-free (`specialFunctionUsed == 0`) using pure-VPU math (`kernels/common/tpc_math_safe.h` and `v_*_reduce_nolut_*`), which also unlocks the full 64 KiB VLM (`small_vlm = 0`) and eliminates SFU LUT discontinuities. Fail fast in `TpcKernel::load_bytes()` if `.tpc_metadata` byte 4 (`specialFunctionUsed`) is non-zero.
-- **Verification**: [src/tpc_elf.cpp](../src/tpc_elf.cpp), [kernels/common/norm_math.h](../kernels/common/norm_math.h), [kernels/norm/rms_norm_bf16.c](../kernels/norm/rms_norm_bf16.c), [kernels/sampling/argmax_parts.h](../kernels/sampling/argmax_parts.h); all 19 AOT kernels audited `specialFunctionUsed == 0` and verified on Mod 2 in `test_06_stage2_5a_ops_transformer`.
+- **Verification**: [src/tpc_elf.cpp](../src/tpc_elf.cpp), [src/tpc_elf_parse.hpp](../src/tpc_elf_parse.hpp), [kernels/common/norm_math.h](../kernels/common/norm_math.h), [kernels/norm/rms_norm_bf16.c](../kernels/norm/rms_norm_bf16.c), [kernels/sampling/argmax_parts.h](../kernels/sampling/argmax_parts.h); all 19 AOT kernels audited `specialFunctionUsed == 0` and verified on Mod 2 in `test_06_stage2_5a_ops_transformer`.
+
+---
+
+## 16. Shared TPC Virtual SOB Counter Forging Across 24 Cores
+
+- **Symptom**: In a multi-op `GraphExec` where TPC op `k` is waited on by another engine (e.g. MME reading SRAM written by `TPC_k`, or `MME` WAR-waiting on `TPC_k`) and a subsequent disjoint `TPC_{k+1}` has no wait on `TPC_k`, fast TPC cores finish `TPC_k` and immediately execute `TPC_{k+1}` before slower TPC cores finish `TPC_k`. Reproducing with an asymmetric slow Core 1 on `TPC_1` + fast disjoint `TPC_2` + MME reading `TPC_1`'s output reads `0.0` instead of `1.0`; on real 48 MiB SRAM FlashAttention (`3b`, 300×300 softcap), cold I-cache skew across cores caused non-deterministic output drift (`max_abs = 2.62e-3` vs `4.27e-3` vs `5.82e-3`).
+- **Root Cause**: Unlike MME (`2` dedicated per-engine SOBs monitored as a pair) and EDMA (`5` dedicated per-engine SOBs monitored as a 5-tuple), all 24 TPC cores increment **one single shared Virtual SOB** (`+9` from TPC 0 + `23 × +1` from TPC 1..23 = `+32` per op; see `tpc_virt_sob_id_t` in `gaudi2_arc_eng_packets.h`). If any fast core completes `TPC_{k+1}` before all 24 cores complete `TPC_k`, its extra `+9` or `+1` increment pushes the shared SOB to `>= 32 * k` prematurely, forging completion of `TPC_k`.
+- **Hard Rule**: In `Graph::compile()`, run `HazardEngine::enforce_shared_tpc_sob_barriers()` before packing ECB/WD descriptors: for every TPC op `k` (`1 <= k < N_tpc`) waited on by ANY op (MME, EDMA, or TPC), ensure `TPC_{k+1}` waits on `TPC_k` (`wait.tpc = max(wait.tpc, k)`) whenever `TPC_{k+1}` does not already transitively wait on `TPC_k` (e.g. via an intervening MME/EDMA wait). This is mathematically necessary and sufficient: every core completes `<= k` ops before `S_tpc` reaches `32 * k`, so `S_tpc == 32 * k` iff all 24 cores finished `TPC_1..TPC_k`, while independent TPC ops not individually waited on (e.g. `pack(Q)` + `pack(K)` before `MME`) retain full overlap.
+- **Verification**: [src/hazard_engine.hpp](../src/hazard_engine.hpp), [src/graph.cpp](../src/graph.cpp), verified by pure-host `test_00_host_unit` (`7d`), `test_03_mme_sram_fused` (14 exact VSOBs), and Mod 2 silicon `test_06_stage2_5a_ops_transformer` (`1j` slow-Core-1 regression + 6/6 cold runs of `3b` bit-exact `max_abs = 2.624e-3`).
+
+---
+
+## 17. Gaudi2 IEEE-143 (`FP8_143`, Bias 7) NaN Encoding & Double-Rounding Prevention
+
+- **Symptom**: Converting FP32 directly via `FP32 -> BF16 -> FP8_143` causes double-rounding errors at E4M3 midpoints (e.g., exact FP32 `1.064453125f` > midpoint `1.0625f` rounds down to `1.0f` / `0x38` via BF16 instead of `1.125f` / `0x39`). Additionally, confusing Gaudi2's default **IEEE-143 (bias 7)** format with FNUZ (`bias 8`, where `0x80` is NaN) causes wrong NaN assertions.
+- **Root Cause**: Gaudi2 TPC & MME default `FP8_143` uses **IEEE-143 (bias 7)**: `0x00`/`0x80` are `+0.0`/`-0.0`, max finite is `240.0` (`0x77`/`0xF7`, `exp = 14`), and `exp = 15` encodes Inf/NaN (`0x78` = `+Inf`, canonical `qNaN = 0x7F` verified on Mod 2 silicon).
+- **Hard Rule**: Both AOT (`fp8_row_quant_bf16`) and Codegen FP8 writebacks MUST share the single canonical pure-VPU single-rounding helper `tpc_round_f32_to_e4m3()` in `kernels/common/tpc_math_safe.h` (RHNE ties-to-even in normal & subnormal `2^-9` ranges, canonicalizing `-0.0f -> +0.0f` and preserving `NaN -> 0x7F`), so the downstream hardware `FP32 -> BF16 -> FP8_143` cast is exact with zero double rounding.
+- **Verification**: [kernels/common/tpc_math_safe.h](../kernels/common/tpc_math_safe.h), [src/ops/codegen.cpp](../src/ops/codegen.cpp), verified byte-exact on 16/16 midpoint/subnormal/clamp/NaN codes (`1f`) on Mod 2 in `test_06_stage2_5a_ops_transformer`.
+
 
 
 

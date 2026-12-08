@@ -13,10 +13,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
+
+#include <unistd.h>
 
 #include "gaudirt/gaudirt.hpp"
 #include "gaudirt/ops.hpp"
@@ -27,6 +33,28 @@ using namespace gaudirt::ops;
 using namespace gaudirt::test;
 
 namespace {
+
+struct ScopedTempDir {
+  std::string path;
+  explicit ScopedTempDir(const char* prefix) {
+    std::string tmpl = std::string("/tmp/") + prefix + "_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* res = ::mkdtemp(buf.data());
+    if (!res) {
+      throw std::runtime_error("mkdtemp failed for " + tmpl);
+    }
+    path = res;
+  }
+  ~ScopedTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+  ScopedTempDir(const ScopedTempDir&) = delete;
+  ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
 
 int g_failures = 0;
 
@@ -164,11 +192,16 @@ std::vector<double> attention_ref_f64(
   for (uint32_t h = 0; h < Hq; ++h) {
     const uint32_t hk = h / G;
     for (uint32_t qi = 0; qi < cfg.q_len; ++qi) {
+      const uint32_t q_pos = cfg.q_start_offset + qi;
       const uint32_t limit = cfg.causal
-                                 ? std::min(cfg.kv_len, cfg.q_start_offset + qi + 1u)
+                                 ? std::min(cfg.kv_len, q_pos + 1u)
                                  : cfg.kv_len;
+      const uint32_t k_start =
+          (cfg.window_size > 0 && q_pos + 1u > static_cast<uint32_t>(cfg.window_size))
+              ? (q_pos + 1u - static_cast<uint32_t>(cfg.window_size))
+              : 0u;
       double mx = -std::numeric_limits<double>::infinity();
-      for (uint32_t ki = 0; ki < limit; ++ki) {
+      for (uint32_t ki = k_start; ki < limit; ++ki) {
         double dot = 0.0;
         for (uint32_t d = 0; d < D; ++d) dot += q_at(h, qi, d) * kv_at(k, hk, ki, d);
         double s = dot * scale;
@@ -177,14 +210,14 @@ std::vector<double> attention_ref_f64(
         if (s > mx) mx = s;
       }
       double sum = 0.0;
-      for (uint32_t ki = 0; ki < limit; ++ki) {
+      for (uint32_t ki = k_start; ki < limit; ++ki) {
         scores[ki] = std::exp(scores[ki] - mx);
         sum += scores[ki];
       }
       for (uint32_t d = 0; d < D; ++d) {
         double acc = 0.0;
-        if (limit > 0 && sum > 0.0) {
-          for (uint32_t ki = 0; ki < limit; ++ki) {
+        if (k_start < limit && sum > 0.0) {
+          for (uint32_t ki = k_start; ki < limit; ++ki) {
             acc += (scores[ki] / sum) * kv_at(v, hk, ki, d);
           }
         }
@@ -397,6 +430,310 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     }
     verify_vec_close("Codegen Fused RMSNorm+FP8RowQuant", got_dequant, ref_norm, 0.12, 0.10);
   }
+
+  // 1f. Byte-exact FP8_143 single-rounding check (no FP32->BF16->FP8 double rounding!)
+  {
+    PointwiseBuilder pb("test06_fp8_single_round");
+    Val x = pb.input(DType::FP32);
+    pb.output(x, DType::FP8_143);
+    const auto spec = pb.build();
+
+    struct Fp8Case {
+      float input;
+      uint8_t expected;
+      const char* desc;
+    };
+    const std::vector<Fp8Case> cases = {
+        {1.064453125f, 0x39u, "1.064453125 -> 1.125 (single-round, NOT 1.0)"},
+        {1.0625f, 0x38u, "1.0625 -> 1.0 (RHNE tie to even)"},
+        {1.1875f, 0x3au, "1.1875 -> 1.25 (RHNE tie to even)"},
+        {1.185546875f, 0x39u, "1.185546875 -> 1.125"},
+        {-1.064453125f, 0xb9u, "-1.064453125 -> -1.125"},
+        {0.0f, 0x00u, "+0.0 -> 0x00"},
+        {-0.0f, 0x00u, "-0.0 -> 0x00 (canonical, NOT 0x80 NaN)"},
+        {0.0009765625f, 0x00u, "0.5*2^-9 -> 0x00 (subnormal tie to even)"},
+        {0.0029296875f, 0x02u, "1.5*2^-9 -> 0x02 (subnormal tie to even)"},
+        {0.0146484375f, 0x08u, "7.5*2^-9 -> 0x08 (subnormal->normal tie)"},
+        {232.0f, 0x76u, "232.0 -> 224.0 (RHNE tie to even)"},
+        {232.0625f, 0x77u, "232.0625 -> 240.0"},
+        {240.0f, 0x77u, "240.0 -> 0x77 (max finite)"},
+        {300.0f, 0x77u, "300.0 -> 0x77 (clamped)"},
+        {-300.0f, 0xf7u, "-300.0 -> 0xf7 (clamped neg)"},
+        {std::numeric_limits<float>::quiet_NaN(), 0x7fu, "NaN -> 0x7f (Gaudi2 IEEE-143 qNaN)"},
+    };
+
+    constexpr uint32_t cols = 128;
+    std::vector<float> h_in(cols, 0.0f);
+    for (size_t i = 0; i < cases.size(); ++i) h_in[i] = cases[i].input;
+    auto d_in = dev.alloc_hbm(cols * 4u);
+    auto d_out = dev.alloc_hbm(cols);
+    dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
+
+    launch_pointwise(stream, cache, spec,
+                     {TensorDesc::read(d_in.addr(), DType::FP32, {cols, 1u})},
+                     {TensorDesc::write(d_out.addr(), DType::FP8_143, {cols, 1u})},
+                     1u, cols);
+    stream.sync();
+
+    std::vector<uint8_t> h_out(cols, 0);
+    dev.copy_d2h(h_out.data(), d_out.addr(), cols);
+    bool all_exact = true;
+    for (size_t i = 0; i < cases.size(); ++i) {
+      if (h_out[i] != cases[i].expected) {
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "case[%zu] (%s): got=0x%02x expected=0x%02x",
+                      i, cases[i].desc, h_out[i], cases[i].expected);
+        fail_msg("1f. Codegen FP8_143 byte-exact rounding", buf);
+        all_exact = false;
+      }
+    }
+    if (all_exact) {
+      std::printf("  [PASS] %-44s (%zu/16 midpoint/subnormal/NaN codes exact)\n",
+                  "1f. Codegen FP8_143 byte-exact rounding", cases.size());
+    }
+  }
+
+  // 1g. Codegen IEEE sqrt & rcp semantics (sqrt(-1)=NaN, sqrt(+Inf)=+Inf, rcp(NaN)=NaN)
+  {
+    PointwiseBuilder pb("test06_ieee_sqrt_rcp");
+    Val x = pb.input(DType::FP32);
+    pb.output(pb.sqrt(x), DType::FP32);
+    pb.output(pb.rcp(x), DType::FP32);
+    const auto spec = pb.build();
+
+    constexpr uint32_t cols = 128;
+    std::vector<float> h_in(cols, 1.0f);
+    h_in[0] = -1.0f;
+    h_in[1] = -0.001f;
+    h_in[2] = 0.0f;
+    h_in[3] = 4.0f;
+    h_in[4] = std::numeric_limits<float>::infinity();
+    h_in[5] = std::numeric_limits<float>::quiet_NaN();
+    h_in[6] = -2.0f;
+
+    auto d_in = dev.alloc_hbm(cols * 4u);
+    auto d_sq = dev.alloc_hbm(cols * 4u);
+    auto d_rc = dev.alloc_hbm(cols * 4u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
+
+    launch_pointwise(stream, cache, spec,
+                     {TensorDesc::read(d_in.addr(), DType::FP32, {cols, 1u})},
+                     {TensorDesc::write(d_sq.addr(), DType::FP32, {cols, 1u}),
+                      TensorDesc::write(d_rc.addr(), DType::FP32, {cols, 1u})},
+                     1u, cols);
+    stream.sync();
+
+    std::vector<float> sq(cols), rc(cols);
+    dev.copy_d2h(sq.data(), d_sq.addr(), cols * 4u);
+    dev.copy_d2h(rc.data(), d_rc.addr(), cols * 4u);
+
+    const bool ok = std::isnan(sq[0]) && std::isnan(sq[1]) && (sq[2] == 0.0f) &&
+                    (std::fabs(sq[3] - 2.0f) < 1e-5f) &&
+                    (std::isinf(sq[4]) && sq[4] > 0.0f) && std::isnan(sq[5]) &&
+                    (std::fabs(rc[3] - 0.25f) < 1e-5f) && (rc[4] == 0.0f) &&
+                    std::isnan(rc[5]) && (std::fabs(rc[6] - (-0.5f)) < 1e-5f);
+    if (ok) {
+      std::printf("  [PASS] %-44s (sqrt(-1)=NaN, sqrt(+Inf)=+Inf, rcp(NaN)=NaN)\n",
+                  "1g. Codegen IEEE sqrt & rcp edge cases");
+    } else {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf),
+                    "sq=[%g,%g,%g,%g,%g,%g] rc[3..6]=[%g,%g,%g,%g]",
+                    sq[0], sq[1], sq[2], sq[3], sq[4], sq[5], rc[3], rc[4], rc[5], rc[6]);
+      fail_msg("1g. Codegen IEEE sqrt & rcp edge cases", buf);
+    }
+  }
+
+  // 1h. Hermetic JIT header invalidation on Mod 2 (same source & disk cache, mutated header -> new ELF)
+  {
+    ScopedTempDir jit_dir("gaudirt_test06_hermetic_jit");
+    ScopedTempDir hdr_dir("gaudirt_test06_hermetic_hdr");
+    namespace fs = std::filesystem;
+    const fs::path src_inc = cache.options().include_dir;
+    for (const auto& entry : fs::directory_iterator(src_inc)) {
+      if (entry.is_regular_file()) {
+        fs::copy_file(entry.path(), fs::path(hdr_dir.path) / entry.path().filename(),
+                      fs::copy_options::overwrite_existing);
+      }
+    }
+
+    auto write_test_header = [&](float factor) {
+      char line[96];
+      std::snprintf(line, sizeof(line), "#define GAUDIRT_HERMETIC_FACTOR %.6ff\n", factor);
+      std::ofstream ofs(fs::path(hdr_dir.path) / "hermetic_probe.h");
+      ofs << line;
+    };
+
+    const std::string kProbeSrc =
+        "#include \"tpc_math_safe.h\"\n"
+        "#include \"hermetic_probe.h\"\n"
+        "void main(tensor in0, tensor out0) {\n"
+        "  int5 coord = {0, 0, 0, 0, 0};\n"
+        "  float64 x = v_f32_ld_tnsr_b(coord, in0);\n"
+        "  float64 y = x * GAUDIRT_HERMETIC_FACTOR;\n"
+        "  v_f32_st_tnsr(coord, out0, y);\n"
+        "}\n";
+
+    constexpr uint32_t cols = 64;
+    std::vector<float> h_in(cols);
+    for (uint32_t i = 0; i < cols; ++i) h_in[i] = 1.0f + 0.25f * static_cast<float>(i);
+    auto d_in = dev.alloc_hbm(cols * 4u);
+    auto d_out = dev.alloc_hbm(cols * 4u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
+
+    auto run_probe = [&](float factor, std::string& hash_out) -> std::vector<float> {
+      write_test_header(factor);
+      KernelCacheOptions ko = cache.options();
+      ko.jit_cache_dir = jit_dir.path;
+      ko.include_dir = hdr_dir.path;
+      KernelCache kc(dev, ko);
+      hash_out = kc.compute_hash("hermetic_probe", kProbeSrc);
+      const TpcKernel& kern = kc.compile_or_get("hermetic_probe", kProbeSrc);
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      stream.tpc(kern,
+                 {TensorDesc::read(d_in.addr(), DType::FP32, {cols}),
+                  TensorDesc::write(d_out.addr(), DType::FP32, {cols})},
+                 lp);
+      stream.sync();
+      std::vector<float> got(cols);
+      dev.copy_d2h(got.data(), d_out.addr(), cols * 4u);
+      return got;
+    };
+
+    std::string h1, h2;
+    const auto y1 = run_probe(2.0f, h1);
+    const auto y2 = run_probe(3.5f, h2);
+
+    std::vector<double> r1(cols), r2(cols);
+    for (uint32_t i = 0; i < cols; ++i) {
+      r1[i] = static_cast<double>(h_in[i]) * 2.0;
+      r2[i] = static_cast<double>(h_in[i]) * 3.5;
+    }
+    if (h1 == h2) {
+      fail_msg("1h. Hermetic JIT header invalidation", "hash did not change after header edit");
+    } else if (verify_vec_close("1h. Hermetic JIT header v1 (2.0x)", y1, r1, 1e-5, 1e-5) &&
+               verify_vec_close("1h. Hermetic JIT header v2 (3.5x)", y2, r2, 1e-5, 1e-5)) {
+      std::printf("  [PASS] %-44s (h1=%.10s != h2=%.10s)\n",
+                  "1h. Hermetic JIT header invalidation", h1.c_str(), h2.c_str());
+    }
+  }
+
+  // 1i. Gaudi2 hardware TPC enable_two_boxes load-balancing sweep across non-24-multiple row counts
+  {
+    const std::vector<uint32_t> row_cases = {1u, 24u, 25u, 30u, 47u, 48u, 64u, 100u, 128u, 256u};
+    constexpr uint32_t cols = 300;
+    bool all_ok = true;
+    for (uint32_t rows : row_cases) {
+      std::vector<float> ra(static_cast<size_t>(rows) * cols), rb(ra.size()), qa, qb;
+      for (size_t i = 0; i < ra.size(); ++i) {
+        ra[i] = det_val(15000 + rows * 1000ull + i, 2.0f);
+        rb[i] = det_val(16000 + rows * 1000ull + i, 2.0f);
+      }
+      auto ha = to_bf16_vec(ra, &qa);
+      auto hb = to_bf16_vec(rb, &qb);
+      auto da = dev.alloc_hbm(ha.size() * 2u);
+      auto db = dev.alloc_hbm(hb.size() * 2u);
+      auto dout = dev.alloc_hbm(ha.size() * 2u);
+      dev.copy_h2d(da.addr(), ha.data(), ha.size() * 2u);
+      dev.copy_h2d(db.addr(), hb.data(), hb.size() * 2u);
+
+      residual_add(stream, cache, da.addr(), db.addr(), dout.addr(), rows, cols, DType::BF16);
+      stream.sync();
+
+      std::vector<uint16_t> ho(ha.size());
+      dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+      for (size_t i = 0; i < ho.size(); ++i) {
+        const uint16_t exp_bf = f32_to_bf16(qa[i] + qb[i]);
+        if (ho[i] != exp_bf) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "rows=%u idx=%zu (r=%zu,c=%zu) got=0x%04x exp=0x%04x",
+                        rows, i, i / cols, i % cols, ho[i], exp_bf);
+          fail_msg("1i. TPC enable_two_boxes row sweep", buf);
+          all_ok = false;
+          break;
+        }
+      }
+      if (!all_ok) break;
+    }
+    if (all_ok) {
+      std::printf("  [PASS] %-44s (10 row counts 1..256, cols=300 bit-exact)\n",
+                  "1i. TPC enable_two_boxes row sweep");
+    }
+  }
+
+  // 1j. Gaudi2 shared TPC Virtual SOB soundness (Pitfall #16):
+  //     TPC1 has slow Core 1 (50k loop) writing bufA; TPC2 is fast writing disjoint bufB;
+  //     MME reads bufA (waits TPC1). Without shared-SOB barrier on TPC2, fast Core 0/2..23
+  //     executing TPC2 forge TPC1's SOB and MME reads 0.0 instead of 1.0 on row 1!
+  {
+    const std::string kSlowCore1 =
+        "void main(tensor out0) {\n"
+        "  const int5 begin = get_index_space_offset();\n"
+        "  const int r = begin[0];\n"
+        "  float64 val = (float64)1.0f;\n"
+        "  if (r == 1) {\n"
+        "    float64 acc = (float64)0.0f;\n"
+        "    for (int i = 0; i < 50000; ++i) { acc = acc + (float64)0.00001f; }\n"
+        "    val = (acc > (float64)0.1f) ? (float64)1.0f : (float64)2.0f;\n"
+        "  }\n"
+        "  v_bf16_st_tnsr((int5){0, r, 0, 0, 0}, out0,\n"
+        "                 convert_float128_to_bfloat128((float128){val, val}, SW_LINEAR | SW_RHNE));\n"
+        "}\n";
+    const std::string kFastDisjoint =
+        "void main(tensor out0) {\n"
+        "  const int5 begin = get_index_space_offset();\n"
+        "  v_bf16_st_tnsr((int5){0, begin[0], 0, 0, 0}, out0, (bfloat128)0);\n"
+        "}\n";
+    const TpcKernel& k1 = cache.compile_or_get("test06_vsob_slow1", kSlowCore1);
+    const TpcKernel& k2 = cache.compile_or_get("test06_vsob_fast2", kFastDisjoint);
+
+    auto dA = dev.alloc_hbm(24u * 128u * 2u);
+    auto dB = dev.alloc_hbm(24u * 128u * 2u);
+    auto dEye = dev.alloc_hbm(128u * 128u * 2u);
+    auto dC = dev.alloc_hbm(24u * 128u * 4u);
+    std::vector<uint16_t> eye(128u * 128u, 0u);
+    for (uint32_t i = 0; i < 128u; ++i) eye[i * 128u + i] = f32_to_bf16(1.0f);
+    dev.copy_h2d(dEye.addr(), eye.data(), eye.size() * 2u);
+    dev.memset_u32(dA.addr(), 0u, dA.size);
+    dev.memset_u32(dC.addr(), 0u, dC.size);
+
+    stream.begin_capture();
+    TpcLaunchParams lp{};
+    lp.grid = {24u, 1u, 1u, 1u, 1u};
+    lp.box = {1u, 1u, 1u, 1u, 1u};
+    stream.tpc(k1, {TensorDesc::write(dA.addr(), DType::BF16, {128u, 24u})}, lp);
+    stream.tpc(k2, {TensorDesc::write(dB.addr(), DType::BF16, {128u, 24u})}, lp);
+    GemmParams gp{};
+    gp.addr_a = dA.addr(); gp.addr_b = dEye.addr(); gp.addr_c = dC.addr();
+    gp.M = 24u; gp.N = 128u; gp.K = 128u;
+    gp.dtype_in = DType::BF16; gp.dtype_out = DType::FP32;
+    gp.trans_b = true;
+    stream.gemm(gp);
+    auto exec = stream.end_capture();
+
+    stream.launch(exec);
+    stream.sync();
+
+    std::vector<float> hC(24u * 128u);
+    dev.copy_d2h(hC.data(), dC.addr(), hC.size() * 4u);
+    bool all_one = true;
+    for (size_t i = 0; i < hC.size(); ++i) {
+      if (hC[i] != 1.0f) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "idx=%zu (row=%zu,col=%zu) got=%g expected=1.0",
+                      i, i / 128u, i % 128u, hC[i]);
+        fail_msg("1j. Shared TPC Virtual SOB soundness", buf);
+        all_one = false;
+        break;
+      }
+    }
+    if (all_one) {
+      std::printf("  [PASS] %-44s (asymmetric slow core 1 + disjoint TPC2 -> MME exact, VSOB=%zu)\n",
+                  "1j. Shared TPC Virtual SOB soundness", exec.num_virtual_sob_waits());
+    }
+  }
 }
 
 // =============================================================================
@@ -492,6 +829,126 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
     verify_vec_close("AOT FusedAddRMSNorm norm_out", from_bf16_vec(h_norm), ref_norm, 2e-2, 2e-2);
   }
 
+  // 2b-wide. FusedAdd + RMSNorm contract parity across 8192 (AOT) vs 8448 (Codegen wide fallback)
+  //          with alternating half-ULP inputs where unrounded fp32(x+r) produces WRONG BF16 codes
+  //          (0x3f7f/0x3f80 instead of exact contract 0x3f7e/0x3f81), plus in-place residual_out==residual.
+  {
+    std::vector<uint16_t> norm_pattern_8192;
+    for (uint32_t cols : {8192u, 8448u}) {
+      constexpr uint32_t rows = 4;
+      constexpr float eps = 1e-6f;
+      std::vector<float> rx(static_cast<size_t>(rows) * cols), rr(rx.size()), rg(cols, 1.0f);
+      // Row 0: deterministic alternating rounding row (even rounds DOWN 1.00389->1.0, odd rounds UP 1.01172->1.015625)
+      for (uint32_t c = 0; c < cols; ++c) {
+        if ((c & 1u) == 0u) {
+          rx[c] = 1.0f;
+          rr[c] = bf16_to_f32(0x3b7fu);  // 0.0038909912f (< 2^-8): bf16(1.0 + r) = 1.0
+        } else {
+          rx[c] = 1.0078125f;            // 0x3f81 (odd mantissa)
+          rr[c] = 0.00390625f;           // 0x3b80 (exact 2^-8): bf16(x + r) = 1.015625 (ties to even)
+        }
+      }
+      // Rows 1..3: periodic 256-col random pattern (identical mean(s^2) for 8192 and 8448!)
+      for (uint32_t r = 1; r < rows; ++r) {
+        for (uint32_t c = 0; c < cols; ++c) {
+          const uint32_t p = c & 255u;
+          rx[static_cast<size_t>(r) * cols + c] = det_val(24500 + r * 1000ull + p, 2.0f);
+          rr[static_cast<size_t>(r) * cols + c] = det_val(24600 + r * 1000ull + p, 2.0f);
+        }
+      }
+
+      std::vector<float> qx, qr, qg;
+      auto hx = to_bf16_vec(rx, &qx);
+      auto hr = to_bf16_vec(rr, &qr);
+      auto hg = to_bf16_vec(rg, &qg);
+
+      auto dx = dev.alloc_hbm(hx.size() * 2u);
+      auto dr = dev.alloc_hbm(hr.size() * 2u);
+      auto dg = dev.alloc_hbm(hg.size() * 2u);
+      auto dn = dev.alloc_hbm(hx.size() * 2u);
+      dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+      dev.copy_h2d(dr.addr(), hr.data(), hr.size() * 2u);
+      dev.copy_h2d(dg.addr(), hg.data(), hg.size() * 2u);
+
+      fused_add_rms_norm(stream, cache, dx.addr(), dr.addr(), dg.addr(),
+                         dr.addr(), dn.addr(), rows, cols, eps, 0.0f);
+      stream.sync();
+
+      std::vector<uint16_t> h_res(hx.size()), h_norm(hx.size());
+      dev.copy_d2h(h_res.data(), dr.addr(), h_res.size() * 2u);
+      dev.copy_d2h(h_norm.data(), dn.addr(), h_norm.size() * 2u);
+
+      // 1) residual_out must be bit-exact bf16(qx + qr)
+      bool res_exact = true;
+      for (size_t i = 0; i < h_res.size(); ++i) {
+        const uint16_t exp_r = f32_to_bf16(qx[i] + qr[i]);
+        if (h_res[i] != exp_r) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "cols=%u idx=%zu got=0x%04x exp=0x%04x",
+                        cols, i, h_res[i], exp_r);
+          fail_msg("2b-wide. FusedAddRMSNorm residual exact", buf);
+          res_exact = false;
+          break;
+        }
+      }
+
+      // 2) Row 0 alternating contract check: bf16(x+r) yields 0x3f7e / 0x3f81 (NOT 0x3f7f / 0x3f80!)
+      bool row0_contract_ok = true;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const uint16_t exp_n = ((c & 1u) == 0u) ? 0x3f7eu : 0x3f81u;
+        if (h_norm[c] != exp_n) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "cols=%u row0 col=%u got=0x%04x exp=0x%04x",
+                        cols, c, h_norm[c], exp_n);
+          fail_msg("2b-wide. FusedAddRMSNorm BF16-sum contract", buf);
+          row0_contract_ok = false;
+          break;
+        }
+      }
+
+      // 3) Full 4-row FP64 reference check
+      std::vector<double> ref_norm(hx.size());
+      for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = static_cast<size_t>(r) * cols + c;
+          const double s = bf16_to_f32(f32_to_bf16(qx[i] + qr[i]));
+          ss += s * s;
+        }
+        const double inv = 1.0 / std::sqrt(ss / cols + eps);
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = static_cast<size_t>(r) * cols + c;
+          const double s = bf16_to_f32(f32_to_bf16(qx[i] + qr[i]));
+          ref_norm[i] = s * inv * qg[c];
+        }
+      }
+      char label[96];
+      std::snprintf(label, sizeof(label), "2b-wide. FusedAddRMSNorm cols=%u (%s)",
+                    cols, cols <= 8192u ? "AOT" : "Codegen");
+      if (res_exact && row0_contract_ok) {
+        verify_vec_close(label, from_bf16_vec(h_norm), ref_norm, 2e-2, 2e-2);
+      }
+      if (cols == 8192u) {
+        norm_pattern_8192.assign(h_norm.begin() + cols, h_norm.begin() + cols + 256);
+      } else if (!norm_pattern_8192.empty()) {
+        // Row 1 pattern [0..255] must match AOT 8192 closely (<= 1 BF16 ULP)
+        uint32_t max_ulp = 0;
+        for (uint32_t c = 0; c < 256; ++c) {
+          const uint16_t a = norm_pattern_8192[c];
+          const uint16_t b = h_norm[cols + c];
+          const uint32_t d = (a > b) ? (a - b) : (b - a);
+          max_ulp = std::max(max_ulp, d);
+        }
+        if (max_ulp <= 1u) {
+          std::printf("  [PASS] %-44s (8192 AOT vs 8448 Codegen max_ulp=%u)\n",
+                      "2b-wide. AOT/Codegen parity", max_ulp);
+        } else {
+          fail_msg("2b-wide. AOT/Codegen parity", "ULP drift > 1 between 8192 and 8448");
+        }
+      }
+    }
+  }
+
   // 2c. Gated RMSNorm (SiLU + BF16 gamma, and Sigmoid + FP32 gamma + norm_after_gate)
   {
     const uint32_t rows = 32, cols = 512;
@@ -549,6 +1006,63 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
     }
   }
 
+  // 2c-wide. Gated RMSNorm wide fallback (cols=8448 > 8192 -> Codegen RowReduce)
+  {
+    const uint32_t rows = 8, cols = 8448;
+    const float eps = 1e-6f;
+    std::vector<float> rx(rows * cols), rgt(rows * cols), rg(cols), qx, qgt, qg_bf;
+    for (size_t i = 0; i < rx.size(); ++i) {
+      rx[i] = det_val(27500 + i, 1.5f);
+      rgt[i] = det_val(27600 + i, 2.0f);
+    }
+    for (size_t i = 0; i < rg.size(); ++i) rg[i] = 1.0f + det_val(27700 + i, 0.2f);
+    auto hx = to_bf16_vec(rx, &qx);
+    auto hgt = to_bf16_vec(rgt, &qgt);
+    auto hg_bf = to_bf16_vec(rg, &qg_bf);
+
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dgt = dev.alloc_hbm(hgt.size() * 2u);
+    auto dg_bf = dev.alloc_hbm(hg_bf.size() * 2u);
+    auto dg_f32 = dev.alloc_hbm(rg.size() * 4u);
+    auto dout = dev.alloc_hbm(hx.size() * 2u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(dgt.addr(), hgt.data(), hgt.size() * 2u);
+    dev.copy_h2d(dg_bf.addr(), hg_bf.data(), hg_bf.size() * 2u);
+    dev.copy_h2d(dg_f32.addr(), rg.data(), rg.size() * 4u);
+
+    for (int mode = 0; mode < 2; ++mode) {
+      const bool sig = (mode == 1);
+      const bool before = (mode == 0);
+      const bool wf32 = (mode == 1);
+      rms_norm_gated(stream, cache, dx.addr(), dgt.addr(),
+                     wf32 ? dg_f32.addr() : dg_bf.addr(), dout.addr(),
+                     rows, cols, eps, sig, before, wf32);
+      stream.sync();
+      std::vector<uint16_t> ho(hx.size());
+      dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
+      std::vector<double> ref(hx.size());
+      for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = static_cast<size_t>(r) * cols + c;
+          const double g = sig ? (1.0 / (1.0 + std::exp(-qgt[i]))) : silu_f64(qgt[i]);
+          const double v = before ? static_cast<double>(qx[i]) : (qx[i] * g);
+          ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / cols + eps);
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = static_cast<size_t>(r) * cols + c;
+          const double g = sig ? (1.0 / (1.0 + std::exp(-qgt[i]))) : silu_f64(qgt[i]);
+          const double w = wf32 ? rg[c] : qg_bf[c];
+          ref[i] = (qx[i] * inv) * w * g;
+        }
+      }
+      verify_vec_close(mode == 0 ? "2c-wide. RMSNormGated 8448 (SiLU, BF16w)"
+                                 : "2c-wide. RMSNormGated 8448 (Sig, FP32w)",
+                       from_bf16_vec(ho), ref, 2e-2, 2e-2);
+    }
+  }
+
   // 2d. AOT FP8 Row Quantize (including all-zero row)
   {
     const uint32_t rows = 64, cols = 1024;
@@ -579,6 +1093,40 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       }
     }
     verify_vec_close("AOT FP8RowQuant BF16->FP8_143", got, ref, 0.25, 0.10);
+  }
+
+  // 2d-edge. AOT FP8 Row Quantize tail widths (cols=200 in %512=[129,255], cols=300, wide 2-pass cols=17408)
+  for (auto [rows, cols, label] : std::vector<std::tuple<uint32_t, uint32_t, const char*>>{
+           {32u, 200u, "2d-edge. FP8RowQuant cols=200 (tail bug)"},
+           {32u, 300u, "2d-edge. FP8RowQuant cols=300 (tail)"},
+           {4u, 17408u, "2d-edge. FP8RowQuant cols=17408 (2-pass)"}}) {
+    std::vector<float> rx(static_cast<size_t>(rows) * cols), qx;
+    for (size_t i = 0; i < rx.size(); ++i) rx[i] = det_val(29000 + cols * 100ull + i, 5.0f);
+    auto hx = to_bf16_vec(rx, &qx);
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dq = dev.alloc_hbm(static_cast<size_t>(rows) * cols);
+    auto dsc = dev.alloc_hbm(rows * 4u);
+    dev.memset_u32(dq.addr(), 0x7F7F7F7Fu, dq.size);  // Poison with IEEE-143 NaN to catch skipped tails!
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+
+    fp8_row_quant(stream, cache, dx.addr(), dq.addr(), dsc.addr(), rows, cols, 240.0f);
+    stream.sync();
+
+    std::vector<uint8_t> hq(static_cast<size_t>(rows) * cols);
+    std::vector<float> hsc(rows);
+    dev.copy_d2h(hq.data(), dq.addr(), hq.size());
+    dev.copy_d2h(hsc.data(), dsc.addr(), hsc.size() * 4u);
+
+    std::vector<float> got(hq.size());
+    std::vector<double> ref(hq.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = static_cast<size_t>(r) * cols + c;
+        got[i] = fp8_143_to_f32(hq[i], 7) * hsc[r];
+        ref[i] = qx[i];
+      }
+    }
+    verify_vec_close(label, got, ref, 0.25, 0.10);
   }
 
   // 2e. RoPE (in-place NeoX rd=128, partial rd=64, Interleaved rd=128)
@@ -869,6 +1417,55 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       fail_msg("AOT SampleVocab", buf);
     }
   }
+
+  // 2j. Hardware-safety fail-fast negative checks (SFU LUT ELF & >24 TPC boxes rejected cleanly)
+  {
+    const std::string kLutSrc =
+        "void main(tensor in0, tensor out0) {\n"
+        "  int5 coord = {0, 0, 0, 0, 0};\n"
+        "  float64 x = v_f32_ld_tnsr_b(coord, in0);\n"
+        "  float64 s = v_f32_reduce_add(x);\n"
+        "  v_f32_st_tnsr(coord, out0, s);\n"
+        "}\n";
+    bool lut_rejected = false;
+    try {
+      (void)cache.compile_or_get("test06_neg_sfu_lut", kLutSrc);
+    } catch (const std::exception& e) {
+      const std::string msg = e.what();
+      if (msg.find("SFU LUT") != std::string::npos ||
+          msg.find("specialFunctionUsed") != std::string::npos) {
+        lut_rejected = true;
+      }
+    }
+    if (lut_rejected) {
+      std::printf("  [PASS] %-44s (specialFunctionUsed!=0 rejected pre-load)\n",
+                  "2j. SFU-LUT ELF fail-fast guard");
+    } else {
+      fail_msg("2j. SFU-LUT ELF fail-fast guard", "expected exception rejecting SFU LUT kernel");
+    }
+
+    const TpcKernel& dummy_k = cache.load_aot("norm/rms_norm_bf16");
+    auto d_dummy = dev.alloc_hbm(4096);
+    TpcLaunchParams bad_lp{};
+    bad_lp.grid = {1u, 25u, 1u, 1u, 1u};
+    bad_lp.box = {1u, 1u, 1u, 1u, 1u};
+    bool grid_rejected = false;
+    try {
+      stream.tpc(dummy_k,
+                 {TensorDesc::read(d_dummy.addr(), DType::BF16, {128u, 25u}),
+                  TensorDesc::read(d_dummy.addr(), DType::BF16, {128u}),
+                  TensorDesc::write(d_dummy.addr(), DType::BF16, {128u, 25u})},
+                 bad_lp);
+    } catch (const std::invalid_argument&) {
+      grid_rejected = true;
+    }
+    if (grid_rejected) {
+      std::printf("  [PASS] %-44s (25 boxes rejected pre-dispatch)\n",
+                  "2j. TPC >24-box fail-fast guard");
+    } else {
+      fail_msg("2j. TPC >24-box fail-fast guard", "expected invalid_argument for 25 TPC boxes");
+    }
+  }
 }
 
 // =============================================================================
@@ -1029,6 +1626,141 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
     // 1 KV group = ~2.9 MiB, 2 KV groups = ~5.8 MiB -> cap at 7 MiB forces head_groups_per_pass = 2!
     run_dense_attn_case("3e. SRAM FlashAttn Split-Head Pass (2/4)", cfg, 7ull * 1024 * 1024);
+  }
+
+  // 3f: Sliding Window SRAM FlashAttention (window_size = 128, early KV tile skipping)
+  {
+    AttentionConfig cfg{};
+    cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
+    cfg.q_len = 512; cfg.kv_len = 512;
+    cfg.tile_q = 128; cfg.tile_k = 128;
+    cfg.causal = true;
+    cfg.window_size = 128;
+    cfg.q_layout = cfg.kv_layout = cfg.out_layout = KvLayout::NHD;
+
+    AttentionConfig full_cfg = cfg;
+    full_cfg.window_size = 0;
+    const auto win_plan = AttentionPlan::plan(cfg);
+    const auto full_plan = AttentionPlan::plan(full_cfg);
+    if (win_plan.estimated_mme_ops >= full_plan.estimated_mme_ops) {
+      fail_msg("3f. Sliding Window tile skip", "window_size=128 did not skip any KV tiles");
+    }
+    run_dense_attn_case("3f. SRAM FlashAttn SlidingWindow w=128", cfg);
+  }
+
+  // 3g: FlashInfer-Aligned Heterogeneous Ragged-Batch Paged Attention
+  //     4 mixed requests (2 decode + 1 chunked prefill + 1 prefill) sharing ONE shuffled KV pool!
+  {
+    AttentionConfig shared{};
+    shared.num_q_heads = 16; shared.num_kv_heads = 4; shared.head_dim = 128;
+    shared.tile_q = 128; shared.tile_k = 256;
+    shared.causal = true;
+    shared.q_layout = shared.kv_layout = shared.out_layout = KvLayout::NHD;
+
+    constexpr uint32_t page_size = 16, num_pages = 80, max_slots = page_size * num_pages;
+    // Build a deterministic permutation of [0..79] so every request owns disjoint physical pages
+    std::vector<int32_t> perm(num_pages);
+    for (uint32_t i = 0; i < num_pages; ++i) perm[i] = static_cast<int32_t>((i * 37u + 11u) % num_pages);
+
+    struct ReqSpec {
+      uint32_t q_len;
+      uint32_t kv_len;
+      uint32_t q_start;
+    };
+    const std::vector<ReqSpec> specs = {
+        {1u, 64u, 63u},    // decode short
+        {1u, 300u, 299u},  // decode multi-tile
+        {16u, 192u, 176u}, // chunked prefill
+        {32u, 320u, 288u}, // prefill multi-tile
+    };
+
+    std::vector<BatchAttentionRequest> reqs;
+    std::vector<std::vector<float>> req_qq(specs.size()), req_qk(specs.size()), req_qv(specs.size());
+    std::vector<uint16_t> h_q_packed;
+    std::vector<uint16_t> h_k_scatter, h_v_scatter;
+    std::vector<int32_t> h_slots_scatter;
+
+    uint32_t q_cursor = 0;
+    uint32_t page_cursor = 0;
+    for (size_t r = 0; r < specs.size(); ++r) {
+      const uint32_t ql = specs[r].q_len;
+      const uint32_t kvl = specs[r].kv_len;
+      const uint32_t need_pages = (kvl + page_size - 1u) / page_size;
+      BatchAttentionRequest req{};
+      req.q_offset = q_cursor;
+      req.q_len = ql;
+      req.kv_len = kvl;
+      req.q_start_offset = specs[r].q_start;
+      req.page_table.assign(perm.begin() + page_cursor, perm.begin() + page_cursor + need_pages);
+      reqs.push_back(req);
+      q_cursor += ql;
+      page_cursor += need_pages;
+
+      std::vector<float> rq(static_cast<size_t>(ql) * shared.num_q_heads * shared.head_dim);
+      std::vector<float> rk(static_cast<size_t>(kvl) * shared.num_kv_heads * shared.head_dim);
+      std::vector<float> rv(rk.size());
+      for (size_t i = 0; i < rq.size(); ++i) rq[i] = det_val(91000 + r * 50000ull + i, 0.8f);
+      for (size_t i = 0; i < rk.size(); ++i) rk[i] = det_val(92000 + r * 50000ull + i, 0.8f);
+      for (size_t i = 0; i < rv.size(); ++i) rv[i] = det_val(93000 + r * 50000ull + i, 0.8f);
+      auto hq = to_bf16_vec(rq, &req_qq[r]);
+      auto hk = to_bf16_vec(rk, &req_qk[r]);
+      auto hv = to_bf16_vec(rv, &req_qv[r]);
+      h_q_packed.insert(h_q_packed.end(), hq.begin(), hq.end());
+      h_k_scatter.insert(h_k_scatter.end(), hk.begin(), hk.end());
+      h_v_scatter.insert(h_v_scatter.end(), hv.begin(), hv.end());
+      for (uint32_t t = 0; t < kvl; ++t) {
+        h_slots_scatter.push_back(req.page_table[t / page_size] * static_cast<int32_t>(page_size) +
+                                  static_cast<int32_t>(t % page_size));
+      }
+    }
+
+    const auto bplan = BatchAttentionPlan::plan(shared, reqs, page_size, max_slots);
+    const uint32_t total_kv_tokens = static_cast<uint32_t>(h_slots_scatter.size());
+
+    auto dq = dev.alloc_hbm(h_q_packed.size() * 2u);
+    auto dk = dev.alloc_hbm(h_k_scatter.size() * 2u);
+    auto dv = dev.alloc_hbm(h_v_scatter.size() * 2u);
+    auto dslots = dev.alloc_hbm(h_slots_scatter.size() * 4u);
+    auto dkc = dev.alloc_hbm(static_cast<size_t>(max_slots) * shared.num_kv_heads * shared.head_dim * 2u);
+    auto dvc = dev.alloc_hbm(static_cast<size_t>(max_slots) * shared.num_kv_heads * shared.head_dim * 2u);
+    auto dgidx = dev.alloc_hbm(bplan.flat_gather_indices.size() * 4u);
+    auto dout = dev.alloc_hbm(h_q_packed.size() * 2u);
+
+    dev.memset_u32(dkc.addr(), 0, dkc.size);
+    dev.memset_u32(dvc.addr(), 0, dvc.size);
+    dev.copy_h2d(dq.addr(), h_q_packed.data(), h_q_packed.size() * 2u);
+    dev.copy_h2d(dk.addr(), h_k_scatter.data(), h_k_scatter.size() * 2u);
+    dev.copy_h2d(dv.addr(), h_v_scatter.data(), h_v_scatter.size() * 2u);
+    dev.copy_h2d(dslots.addr(), h_slots_scatter.data(), h_slots_scatter.size() * 4u);
+    dev.copy_h2d(dgidx.addr(), bplan.flat_gather_indices.data(), bplan.flat_gather_indices.size() * 4u);
+
+    stream.begin_capture();
+    kv_store_inplace(stream, cache, dk.addr(), dv.addr(), dslots.addr(),
+                     dkc.addr(), dvc.addr(), total_kv_tokens, shared.num_kv_heads, shared.head_dim, max_slots);
+    batch_paged_attention_sram(stream, cache, sram, bplan, dq.addr(), dkc.addr(), dvc.addr(),
+                               dgidx.addr(), max_slots, dout.addr());
+    auto exec = stream.end_capture();
+    stream.launch(exec);
+    stream.sync();
+
+    std::vector<uint16_t> h_out_packed(h_q_packed.size());
+    dev.copy_d2h(h_out_packed.data(), dout.addr(), h_out_packed.size() * 2u);
+    const auto got_packed = from_bf16_vec(h_out_packed);
+
+    std::printf("  [INFO] 3g. BatchPagedAttn (4 mixed reqs, total_q=%u): MME=%zu, TPC=%zu, VSOB=%zu\n",
+                bplan.total_q_tokens, exec.num_mme_ops(), exec.num_tpc_ops(),
+                exec.num_virtual_sob_waits());
+    for (size_t r = 0; r < reqs.size(); ++r) {
+      const size_t q_stride = static_cast<size_t>(shared.num_q_heads) * shared.head_dim;
+      const size_t off = static_cast<size_t>(reqs[r].q_offset) * q_stride;
+      const size_t cnt = static_cast<size_t>(reqs[r].q_len) * q_stride;
+      std::vector<float> got_slice(got_packed.begin() + off, got_packed.begin() + off + cnt);
+      const auto ref = attention_ref_f64(bplan.requests[r].cfg, req_qq[r], req_qk[r], req_qv[r]);
+      char lbl[80];
+      std::snprintf(lbl, sizeof(lbl), "3g. BatchPagedAttn req#%zu (q=%u,kv=%u)",
+                    r, reqs[r].q_len, reqs[r].kv_len);
+      verify_vec_close(lbl, got_slice, ref, 2.5e-2, 2.5e-2);
+    }
   }
 }
 
@@ -1319,6 +2051,70 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
     std::printf("  [PERF] BF16 Transformer Layer (S=%u, D=%u, Inter=%u): "
                 "set+launch=%.1f us, e2e=%.1f us (%.1f TFLOPS effective)\n",
                 S, D, Inter, submit_us, e2e_us, tflops);
+
+    // 4a-multi. Verify 2 consecutive BF16 Transformer layers in ONE GraphExec reusing SramArena!
+    {
+      auto d_mid = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+      auto d_out2 = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+      auto d_mid_ref = dev.alloc_hbm(static_cast<size_t>(S) * D * 2u);
+
+      // Run 2 separate launches of single-layer GraphExec as exact reference: out_ref = L(L(x[0]))
+      layer_exec.set_addr(p_x, d_x[0].addr());
+      layer_exec.set_addr(p_pos, d_pos[0].addr());
+      layer_exec.set_addr(p_slots, d_slots[0].addr());
+      layer_exec.set_addr(p_out, d_mid_ref.addr());
+      stream.launch(layer_exec);
+      layer_exec.set_addr(p_x, d_mid_ref.addr());
+      layer_exec.set_addr(p_pos, d_pos[1].addr());
+      layer_exec.set_addr(p_slots, d_slots[1].addr());
+      layer_exec.set_addr(p_out, d_out[2].addr());
+      stream.launch(layer_exec);
+      stream.sync();
+
+      std::vector<uint16_t> h_ref2(static_cast<size_t>(S) * D);
+      dev.copy_d2h(h_ref2.data(), d_out[2].addr(), h_ref2.size() * 2u);
+
+      // Now capture BOTH layers into ONE GraphExec sharing the same SramArena!
+      stream.begin_capture();
+      for (int layer = 0; layer < 2; ++layer) {
+        const uint64_t xin = (layer == 0) ? d_x[0].addr() : d_mid.addr();
+        const uint64_t xout = (layer == 0) ? d_mid.addr() : d_out2.addr();
+        const uint64_t pos_a = d_pos[layer].addr();
+        const uint64_t slt_a = d_slots[layer].addr();
+
+        rms_norm(stream, cache, xin, d_g1.addr(), d_norm1.addr(), S, D, eps);
+        add_linear(d_norm1.addr(), d_wq.addr(), d_q.addr(), S, Q_dim, D);
+        add_linear(d_norm1.addr(), d_wk.addr(), d_k.addr(), S, KV_dim, D);
+        add_linear(d_norm1.addr(), d_wv.addr(), d_v.addr(), S, KV_dim, D);
+        rotary_pos(stream, cache, d_q.addr(), d_k.addr(), pos_a, d_cs.addr(),
+                   d_q.addr(), d_k.addr(), S, Hq, Hkv, HD, HD, max_pos, true);
+        kv_store_inplace(stream, cache, d_k.addr(), d_v.addr(), slt_a,
+                         d_kc.addr(), d_vc.addr(), S, Hkv, HD, max_slots);
+        flash_attention_sram(stream, cache, sram, aplan,
+                             d_q.addr(), d_k.addr(), d_v.addr(), d_attn.addr());
+        add_linear(d_attn.addr(), d_wo.addr(), d_oproj.addr(), S, D, Q_dim);
+        fused_add_rms_norm(stream, cache, d_oproj.addr(), xin, d_g2.addr(),
+                           xout, d_norm2.addr(), S, D, eps);
+        add_linear(d_norm2.addr(), d_wgu.addr(), d_gu.addr(), S, 2u * Inter, D);
+        swiglu(stream, cache, d_gu.addr(), d_act.addr(), S, Inter, DType::BF16);
+        add_linear(d_act.addr(), d_wd.addr(), xout, S, D, Inter, /*accum=*/true);
+      }
+      auto two_layer_exec = stream.end_capture();
+      stream.launch(two_layer_exec);
+      stream.sync();
+
+      std::vector<uint16_t> h_got2(static_cast<size_t>(S) * D);
+      dev.copy_d2h(h_got2.data(), d_out2.addr(), h_got2.size() * 2u);
+      if (h_got2 == h_ref2) {
+        std::printf("  [PASS] %-44s (bit-exact across 2 layers, MME=%zu, TPC=%zu, VSOB=%zu)\n",
+                    "4a-multi. 2-Layer GraphExec SRAM reuse",
+                    two_layer_exec.num_mme_ops(), two_layer_exec.num_tpc_ops(),
+                    two_layer_exec.num_virtual_sob_waits());
+      } else {
+        fail_msg("4a-multi. 2-Layer GraphExec SRAM reuse",
+                 "2-layer fused GraphExec output differed from sequential 2x 1-layer launches");
+      }
+    }
   }
 
   // 4b. FP8 Transformer MLP Block in ONE GraphExec:
@@ -1455,8 +2251,9 @@ int main(int argc, char** argv) {
   auto dev = Device::open(mod_id);
   auto stream = dev->create_stream(StreamKind::Compute);
 
+  ScopedTempDir jit_dir("gaudirt_test06_jit");
   KernelCacheOptions kopts{};
-  kopts.jit_cache_dir = "/tmp/gaudirt_test06_jit_cache";
+  kopts.jit_cache_dir = jit_dir.path;
   KernelCache cache(*dev, kopts);
 
   run_section1_codegen(*dev, stream, cache);

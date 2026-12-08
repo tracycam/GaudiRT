@@ -242,6 +242,44 @@ class HazardEngine {
     history_.clear();
   }
 
+  // Gaudi2 hardware Pitfall #16: All 24 TPC cores increment ONE shared Virtual SOB
+  // (+9 from TPC 0 + 23 x +1 from TPC 1..23 = +32/op), unlike MME (2 per-engine SOBs)
+  // and EDMA (5 per-engine SOBs). Whenever any op (MME, EDMA, or TPC) waits on TPC
+  // op `k` (1-based), TPC op `k+1` MUST NOT start on fast cores before all 24 cores
+  // finish op `k`, otherwise fast cores executing op `k+1` push early increments into
+  // the shared SOB and forge completion of op `k`.
+  //
+  // This exact minimal pass strengthens `tpc_waits[k]` (op `k+1`, 0-based) with
+  // `wait.tpc = max(wait.tpc, k)` ONLY when `k` is waited on AND op `k+1` does not
+  // already transitively wait on `k` (e.g. through an intervening MME/EDMA wait).
+  // Independent TPC ops not individually waited on (e.g. pack(Q)+pack(K) before MME)
+  // keep full core-level overlap with zero extra barriers.
+  size_t enforce_shared_tpc_sob_barriers(
+      std::vector<OpStamp>& tpc_waits,
+      const std::vector<OpStamp>& mme_waits,
+      const std::vector<OpStamp>& edma_waits) const {
+    const size_t n_tpc = tpc_waits.size();
+    if (n_tpc < 2u) return 0u;
+    std::vector<uint8_t> waited(n_tpc + 1u, 0u);
+    auto mark = [&](const OpStamp& w) {
+      if (w.tpc > 0u && w.tpc < n_tpc) waited[w.tpc] = 1u;
+    };
+    for (const auto& w : mme_waits) mark(w);
+    for (const auto& w : edma_waits) mark(w);
+    for (const auto& w : tpc_waits) mark(w);
+
+    size_t added = 0u;
+    for (size_t k = 1u; k < n_tpc; ++k) {
+      if (!waited[k]) continue;
+      const OpStamp fw = transitive_closure(tpc_waits[k]);
+      if (fw.tpc < k) {
+        tpc_waits[k].tpc = static_cast<uint16_t>(std::max<size_t>(tpc_waits[k].tpc, k));
+        ++added;
+      }
+    }
+    return added;
+  }
+
   const std::vector<UnorderedAliasPair>& unordered_alias_pairs() const {
     return unordered_pairs_;
   }

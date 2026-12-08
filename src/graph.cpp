@@ -14,6 +14,7 @@
 #include "hw/gaudi2_packets.h"
 #include "hw/tpc_regs.h"
 #include "internal.hpp"
+#include "tpc_launch_validate.hpp"
 
 namespace gaudirt {
 
@@ -537,6 +538,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
         gaudi2::tpc::reg_tpc_cmd tcmd{};
         tcmd._raw = 0;
         tcmd.icache_invalidate = 1u;
+        tcmd.dcache_invalidate = 1u;
         tcmd.lcache_invalidate = 1u;
         tcmd.tcache_invalidate = 1u;
         emit_wreg32(op_qman, kTpcCmdOff, tcmd._raw);
@@ -569,6 +571,11 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
       }
       wd.shuffle_index = 0;
       wd.switch_bit = 1;
+      if (op.params.enable_two_boxes) {
+        wd.enable_two_boxes = 1;
+        wd.two_box_dim_index = op.params.two_box_dim;
+        wd.two_box_tpc_index = op.params.two_box_tpc_idx;
+      }
       wd.sig_inc_value = 32;
       uint8_t vbm = 0;
       out.num_virtual_sob_waits +=
@@ -880,32 +887,13 @@ PackedGraph pack_single_gemm(const GemmParams& params) {
   return pack_ops(mme_ops, {}, {});
 }
 
-void validate_tpc_launch_grid(const TpcLaunchParams& params) {
-  uint64_t total_boxes = 1u;
-  for (int d = 0; d < 5; ++d) {
-    if (params.grid[d] == 0u || params.box[d] == 0u) {
-      throw std::invalid_argument(
-          "TpcLaunchParams: grid and box dimensions must all be > 0");
-    }
-    const uint64_t boxes_d =
-        (static_cast<uint64_t>(params.grid[d]) + params.box[d] - 1ull) /
-        params.box[d];
-    total_boxes *= boxes_d;
-    if (total_boxes > 24ull) {
-      throw std::invalid_argument(
-          "TpcLaunchParams: total index-space boxes exceed 24 Gaudi2 TPC cores "
-          "(each TPC core executes at most 1 box per WD_FENCE_AND_EXE; increase box[d])");
-    }
-  }
-}
-
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
                             const TpcLaunchParams& params) {
   if (!kernel) throw std::invalid_argument("Invalid TpcKernel");
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
-  validate_tpc_launch_grid(params);
+  detail::validate_tpc_launch_grid(params);
   for (const auto& t : tensors) {
     if (t.addr.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
@@ -1106,7 +1094,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
   if (!kernel) throw std::invalid_argument("Invalid TpcKernel");
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
-  validate_tpc_launch_grid(params);
+  detail::validate_tpc_launch_grid(params);
   if (impl_->tpc_ops.size() >= 1023u) {
     throw std::runtime_error("Graph exceeds 1023 TPC virtual SOB limit");
   }
@@ -1194,7 +1182,20 @@ GraphExec Graph::compile(const Device& dev) const {
     throw std::invalid_argument("Cannot compile an empty Graph");
   }
 
-  PackedGraph packed = pack_ops(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops);
+  // Apply exact Gaudi2 shared-TPC-SOB barrier pass (Pitfall #16) before packing
+  // ECB/WD descriptors so fast TPC cores can never forge an earlier waited-on op's SOB.
+  std::vector<TpcOpRec> tpc_ops_final = impl_->tpc_ops;
+  if (tpc_ops_final.size() >= 2u) {
+    std::vector<detail::OpStamp> tpc_waits(tpc_ops_final.size());
+    for (size_t i = 0; i < tpc_ops_final.size(); ++i) tpc_waits[i] = tpc_ops_final[i].wait;
+    std::vector<detail::OpStamp> mme_waits(impl_->mme_ops.size());
+    for (size_t i = 0; i < impl_->mme_ops.size(); ++i) mme_waits[i] = impl_->mme_ops[i].wait;
+    std::vector<detail::OpStamp> edma_waits(impl_->edma_ops.size());
+    for (size_t i = 0; i < impl_->edma_ops.size(); ++i) edma_waits[i] = impl_->edma_ops[i].wait;
+    impl_->hazard.enforce_shared_tpc_sob_barriers(tpc_waits, mme_waits, edma_waits);
+    for (size_t i = 0; i < tpc_ops_final.size(); ++i) tpc_ops_final[i].wait = tpc_waits[i];
+  }
+  PackedGraph packed = pack_ops(impl_->mme_ops, tpc_ops_final, impl_->edma_ops);
 
   const size_t c_imm_raw_sz = packed.immutable_blobs.size();
   const size_t c_imm_sz =

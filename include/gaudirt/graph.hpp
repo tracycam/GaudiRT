@@ -55,6 +55,11 @@ struct TpcLaunchParams {
   std::vector<SrfArg> srfs;  // up to 32 scalar registers (fixed or patchable)
   bool small_vlm = false;
   bool invalidate_caches = true;
+  // Optional Gaudi2 TPC ARC two-box load balancing: cores [0..two_box_tpc_idx-1]
+  // get box[two_box_dim], and cores [two_box_tpc_idx..23] get box[two_box_dim] - 1.
+  bool enable_two_boxes = false;
+  uint8_t two_box_dim = 0;
+  uint8_t two_box_tpc_idx = 0;
 };
 
 // 2D strided copy descriptor for 5xEDMA compute engines (HBM <-> SRAM, HBM <-> HBM, SRAM <-> SRAM).

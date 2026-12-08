@@ -214,4 +214,14 @@ void paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                           AddrRef gather_indices, uint32_t max_slots,
                           AddrRef out);
 
+// FlashInfer-aligned Heterogeneous Ragged-Batch Paged Attention:
+// executes all variable-length requests in `plan` over packed NHD `q_packed` / `out_packed`
+// (`[total_q_tokens, num_q_heads, head_dim]`) sharing a common paged KV pool (`k_cache`, `v_cache`).
+void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                                const BatchAttentionPlan& plan,
+                                AddrRef q_packed,
+                                AddrRef k_cache, AddrRef v_cache,
+                                AddrRef flat_gather_indices, uint32_t max_slots,
+                                AddrRef out_packed);
+
 }  // namespace gaudirt::ops

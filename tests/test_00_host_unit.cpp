@@ -23,6 +23,8 @@
 #include "mme_internal.hpp"
 #include "numeric_check.hpp"
 #include "runtime_guards.hpp"
+#include "tpc_elf_parse.hpp"
+#include "tpc_launch_validate.hpp"
 
 namespace {
 thread_local bool g_fail_host_allocs = false;
@@ -770,6 +772,162 @@ int main() {
     CHECK(threw_dual && comp_blob == comp_snap && edma_blob == edma_snap);
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2 Hardening) ===\n");
+  // 7. Stage 2.5a L0/L1 TPC Guards: 24-box limit, enable_two_boxes, and SFU-LUT ELF rejection
+  {
+    auto throws_invalid = [](auto&& fn) {
+      try { fn(); return false; } catch (const std::invalid_argument&) { return true; }
+    };
+    auto throws_runtime = [](auto&& fn) {
+      try { fn(); return false; } catch (const std::runtime_error&) { return true; }
+    };
+
+    // 7a. Standard 24-box limit
+    TpcLaunchParams ok24{};
+    ok24.grid = {24, 1, 1, 1, 1};
+    ok24.box = {1, 1, 1, 1, 1};
+    validate_tpc_launch_grid(ok24);
+
+    TpcLaunchParams bad25{};
+    bad25.grid = {25, 1, 1, 1, 1};
+    bad25.box = {1, 1, 1, 1, 1};
+    CHECK(throws_invalid([&] { validate_tpc_launch_grid(bad25); }));
+
+    TpcLaunchParams bad2d{};
+    bad2d.grid = {5, 5, 1, 1, 1};
+    bad2d.box = {1, 1, 1, 1, 1};
+    CHECK(throws_invalid([&] { validate_tpc_launch_grid(bad2d); }));
+
+    // 7b. Hardware enable_two_boxes validation (rows=25: 1 core * 2 + 23 cores * 1 = 25)
+    TpcLaunchParams tb_ok{};
+    tb_ok.grid = {25, 1, 1, 1, 1};
+    tb_ok.box = {2, 1, 1, 1, 1};
+    tb_ok.enable_two_boxes = true;
+    tb_ok.two_box_dim = 0;
+    tb_ok.two_box_tpc_idx = 1;
+    validate_tpc_launch_grid(tb_ok);
+
+    TpcLaunchParams tb_under = tb_ok;
+    tb_under.grid = {26, 1, 1, 1, 1};  // 1*2 + 23*1 = 25 < 26
+    CHECK(throws_invalid([&] { validate_tpc_launch_grid(tb_under); }));
+
+    TpcLaunchParams tb_multidim = tb_ok;
+    tb_multidim.grid = {25, 2, 1, 1, 1};  // dim1 not single-box
+    CHECK(throws_invalid([&] { validate_tpc_launch_grid(tb_multidim); }));
+
+    TpcLaunchParams tb_bad_idx = tb_ok;
+    tb_bad_idx.two_box_tpc_idx = 0;
+    CHECK(throws_invalid([&] { validate_tpc_launch_grid(tb_bad_idx); }));
+
+    // 7c. Synthetic ELF32 parser: offset 4 = specialFunctionUsed, offset 12 = scalarNum
+    auto make_synthetic_elf = [](uint8_t sfu_used, uint8_t scalar_num) {
+      std::vector<uint8_t> buf;
+      const char shstrtab[] = "\0.text\0.tpc_metadata\0.shstrtab\0";
+      const uint32_t text_off = sizeof(Elf32_Ehdr);
+      const uint8_t text_bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+      const uint32_t meta_off = text_off + sizeof(text_bytes);
+      uint8_t meta_bytes[32]{};
+      meta_bytes[0] = 20;  // version 20
+      meta_bytes[4] = sfu_used;
+      meta_bytes[8] = 4;   // march = gaudi2
+      meta_bytes[12] = scalar_num;
+      const uint32_t str_off = meta_off + sizeof(meta_bytes);
+      const uint32_t sh_off = str_off + sizeof(shstrtab);
+
+      Elf32_Ehdr eh{};
+      std::memcpy(eh.e_ident, ELFMAG, SELFMAG);
+      eh.e_ident[EI_CLASS] = ELFCLASS32;
+      eh.e_ident[EI_DATA] = ELFDATA2LSB;
+      eh.e_ident[EI_VERSION] = EV_CURRENT;
+      eh.e_shoff = sh_off;
+      eh.e_shentsize = sizeof(Elf32_Shdr);
+      eh.e_shnum = 4;
+      eh.e_shstrndx = 3;
+
+      Elf32_Shdr sh[4]{};
+      sh[1].sh_name = 1;  // ".text"
+      sh[1].sh_type = SHT_PROGBITS;
+      sh[1].sh_offset = text_off;
+      sh[1].sh_size = sizeof(text_bytes);
+      sh[2].sh_name = 7;  // ".tpc_metadata"
+      sh[2].sh_type = SHT_PROGBITS;
+      sh[2].sh_offset = meta_off;
+      sh[2].sh_size = sizeof(meta_bytes);
+      sh[3].sh_name = 21;  // ".shstrtab"
+      sh[3].sh_type = SHT_STRTAB;
+      sh[3].sh_offset = str_off;
+      sh[3].sh_size = sizeof(shstrtab);
+
+      auto append = [&](const void* p, size_t n) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+      };
+      append(&eh, sizeof(eh));
+      append(text_bytes, sizeof(text_bytes));
+      append(meta_bytes, sizeof(meta_bytes));
+      append(shstrtab, sizeof(shstrtab));
+      append(sh, sizeof(sh));
+      return buf;
+    };
+
+    // 0-LUT ELF with 5 SRFs (offset 12 = 5) MUST succeed with small_vlm = false
+    const auto elf_ok = make_synthetic_elf(/*sfu_used=*/0, /*scalar_num=*/5);
+    const auto parsed_ok = parse_tpc_elf_bytes(elf_ok.data(), elf_ok.size());
+    CHECK(parsed_ok.text.size() == 16u && !parsed_ok.small_vlm && parsed_ok.scalar_num == 5u);
+
+    // SFU-LUT ELF (offset 4 = 1) MUST throw before touching Gaudi2 hardware
+    const auto elf_sfu = make_synthetic_elf(/*sfu_used=*/1, /*scalar_num=*/0);
+    CHECK(throws_runtime([&] { (void)parse_tpc_elf_bytes(elf_sfu.data(), elf_sfu.size()); }));
+
+    // 7d. Shared TPC Virtual SOB barrier pass (Gaudi2 Pitfall #16):
+    //     Case 1: T1(writes A), T2(writes B, indep), MME1(reads A -> waits T1)
+    //             => T2 MUST be strengthened to wait on T1 so fast cores on T2 cannot forge T1's SOB.
+    {
+      HazardEngine he;
+      const Interval ivA = Interval::make(AddrRef(0x100000), 4096);
+      const Interval ivB = Interval::make(AddrRef(0x200000), 4096);
+      const Interval ivC = Interval::make(AddrRef(0x300000), 4096);
+      std::vector<OpStamp> tpc_w, mme_w, edma_w;
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivA}));       // T1
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivB}));       // T2 (indep)
+      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivA}, {ivC}));    // MME1 waits T1
+      CHECK(tpc_w[1].tpc == 0 && mme_w[0].tpc == 1);
+      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
+      CHECK(added == 1u && tpc_w[0].tpc == 0 && tpc_w[1].tpc == 1);
+    }
+    //     Case 2: T1(writes A) -> MME1(reads A, writes B) -> T2(reads B, writes C)
+    //             => T2 ALREADY transitively waits on T1 via MME1 -> 0 extra TPC waits!
+    {
+      HazardEngine he;
+      const Interval ivA = Interval::make(AddrRef(0x100000), 4096);
+      const Interval ivB = Interval::make(AddrRef(0x200000), 4096);
+      const Interval ivC = Interval::make(AddrRef(0x300000), 4096);
+      std::vector<OpStamp> tpc_w, mme_w, edma_w;
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivA}));       // T1
+      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivA}, {ivB}));    // MME1 waits T1
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {ivB}, {ivC}));    // T2 waits MME1
+      CHECK(tpc_w[1].mme == 1 && tpc_w[1].tpc == 0);
+      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
+      CHECK(added == 0u && tpc_w[1].tpc == 0);
+    }
+    //     Case 3: T1(pack Q), T2(pack K), MME1(reads Q & K -> waits T2), T3(pack V, indep)
+    //             => T1 and T2 STAY overlapped (T2.wait.tpc == 0), while T3 gets wait.tpc == 2!
+    {
+      HazardEngine he;
+      const Interval ivQ = Interval::make(AddrRef(0x100000), 4096);
+      const Interval ivK = Interval::make(AddrRef(0x200000), 4096);
+      const Interval ivV = Interval::make(AddrRef(0x300000), 4096);
+      const Interval ivS = Interval::make(AddrRef(0x400000), 4096);
+      std::vector<OpStamp> tpc_w, mme_w, edma_w;
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivQ}));           // T1
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivK}));           // T2
+      mme_w.push_back(he.add_op(EngineKind::Mme, 1, {ivQ, ivK}, {ivS}));   // MME1 waits T2
+      tpc_w.push_back(he.add_op(EngineKind::Tpc, 1, {}, {ivV}));           // T3 (indep)
+      CHECK(tpc_w[1].tpc == 0 && tpc_w[2].tpc == 0 && mme_w[0].tpc == 2);
+      const size_t added = he.enforce_shared_tpc_sob_barriers(tpc_w, mme_w, edma_w);
+      CHECK(added == 1u && tpc_w[1].tpc == 0 && tpc_w[2].tpc == 2);
+    }
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a Hardening) ===\n");
   return 0;
 }

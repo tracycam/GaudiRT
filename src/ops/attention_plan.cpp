@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -16,53 +17,67 @@ size_t align_up(size_t n, size_t align) {
   return (n + align - 1u) & ~(align - 1u);
 }
 
-// Compute exact aligned SRAM byte requirement for `kv_groups` KV head groups
-// (`q_heads = kv_groups * gqa_group_size`) running concurrently in SRAM.
-size_t compute_sram_bytes(uint32_t kv_groups, uint32_t gqa_group_size,
-                          uint32_t head_dim, uint32_t tile_q, uint32_t tile_k,
-                          bool need_running_state) {
+uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
+  return (a == 0u) ? 0u : (1u + (a - 1u) / b);
+}
+
+AttentionSramLayout build_sram_layout(uint32_t kv_groups, uint32_t gqa_group_size,
+                                      uint32_t head_dim, uint32_t tile_q, uint32_t tile_k,
+                                      bool need_running_state) {
   const size_t q_heads = static_cast<size_t>(kv_groups) * gqa_group_size;
   const size_t tq = tile_q;
   const size_t tk = tile_k;
   const size_t d = head_dim;
 
-  size_t total = 0;
-  total += align_up(q_heads * tq * d * 2u, kSramAlign);            // q_sram (BF16)
-  total += align_up(static_cast<size_t>(kv_groups) * tk * d * 2u, kSramAlign);  // k_sram (BF16)
-  total += align_up(static_cast<size_t>(kv_groups) * tk * d * 2u, kSramAlign);  // v_sram (BF16)
-  total += align_up(q_heads * tq * tk * 4u, kSramAlign);           // scores_sram (FP32)
-  total += align_up(q_heads * tq * tk * 2u, kSramAlign);           // probs_sram (BF16)
-  total += align_up(q_heads * tq * d * 4u, kSramAlign);            // tile_pv_sram (FP32)
-  total += align_up(q_heads * tq * 4u, kSramAlign);                // tile_max_sram (FP32)
-  total += align_up(q_heads * tq * 4u, kSramAlign);                // tile_sum_sram (FP32)
+  AttentionSramLayout lay{};
+  lay.has_running_state = need_running_state;
+  size_t cur = 0;
+  auto place = [&](size_t bytes) -> size_t {
+    cur = align_up(cur, kSramAlign);
+    const size_t off = cur;
+    cur += bytes;
+    return off;
+  };
+
+  lay.q_off        = place(q_heads * tq * d * 2u);
+  lay.k_off        = place(static_cast<size_t>(kv_groups) * tk * d * 2u);
+  lay.v_off        = place(static_cast<size_t>(kv_groups) * tk * d * 2u);
+  lay.scores_off   = place(q_heads * tq * tk * 4u);
+  lay.probs_off    = place(q_heads * tq * tk * 2u);
+  lay.tile_pv_off  = place(q_heads * tq * d * 4u);
+  lay.tile_max_off = place(q_heads * tq * 4u);
+  lay.tile_sum_off = place(q_heads * tq * 4u);
   if (need_running_state) {
-    total += align_up(q_heads * tq * d * 4u, kSramAlign);          // run_acc_sram (FP32)
-    total += align_up(q_heads * tq * 4u, kSramAlign);              // run_max_sram (FP32)
-    total += align_up(q_heads * tq * 4u, kSramAlign);              // run_sum_sram (FP32)
+    lay.run_acc_off = place(q_heads * tq * d * 4u);
+    lay.run_max_off = place(q_heads * tq * 4u);
+    lay.run_sum_off = place(q_heads * tq * 4u);
   }
-  return total;
+  lay.total_bytes = align_up(cur, kSramAlign);
+  return lay;
 }
 
 }  // namespace
 
 AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
                                   size_t sram_capacity_bytes) {
-  if (cfg.num_q_heads == 0 || cfg.num_kv_heads == 0) {
-    throw std::invalid_argument("AttentionPlan: num_q_heads and num_kv_heads must be > 0");
+  constexpr uint32_t kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  if (cfg.num_q_heads == 0 || cfg.num_kv_heads == 0 ||
+      cfg.num_q_heads > kMaxI32 || cfg.num_kv_heads > kMaxI32) {
+    throw std::invalid_argument("AttentionPlan: num_q_heads and num_kv_heads must be in [1, INT32_MAX]");
   }
   if (cfg.num_q_heads % cfg.num_kv_heads != 0) {
     throw std::invalid_argument("AttentionPlan: num_q_heads must be divisible by num_kv_heads");
   }
-  if (cfg.head_dim == 0 || (cfg.head_dim % 64u) != 0) {
+  if (cfg.head_dim == 0 || (cfg.head_dim % 64u) != 0 || cfg.head_dim > kMaxI32) {
     throw std::invalid_argument("AttentionPlan: head_dim must be a positive multiple of 64");
   }
-  if (cfg.q_len == 0 || cfg.kv_len == 0) {
-    throw std::invalid_argument("AttentionPlan: q_len and kv_len must be > 0");
+  if (cfg.q_len == 0 || cfg.kv_len == 0 || cfg.q_len > kMaxI32 || cfg.kv_len > kMaxI32) {
+    throw std::invalid_argument("AttentionPlan: q_len and kv_len must be in [1, INT32_MAX]");
   }
-  if (cfg.tile_q == 0) {
-    throw std::invalid_argument("AttentionPlan: tile_q must be > 0");
+  if (cfg.tile_q == 0 || cfg.tile_q > kMaxI32) {
+    throw std::invalid_argument("AttentionPlan: tile_q must be in [1, INT32_MAX]");
   }
-  if (cfg.tile_k == 0 || (cfg.tile_k % 128u) != 0) {
+  if (cfg.tile_k == 0 || (cfg.tile_k % 128u) != 0 || cfg.tile_k > kMaxI32) {
     throw std::invalid_argument("AttentionPlan: tile_k must be a positive multiple of 128");
   }
   if (!std::isfinite(cfg.scale) || !std::isfinite(cfg.softcap)) {
@@ -88,54 +103,95 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
     p.kv_tiles.push_back(AttentionTileRange{ks, std::min(p.tile_k, cfg.kv_len - ks)});
   }
 
-  const bool need_running_state = (p.kv_tiles.size() > 1u);
+  uint32_t max_active_kv = 1u;
+  for (uint32_t qt = 0; qt < p.q_tiles.size(); ++qt) {
+    max_active_kv = std::max(max_active_kv, p.active_kv_tile_range(qt).count());
+  }
+  const bool need_running_state = (max_active_kv > 1u);
 
-  // Choose the largest number of KV head groups (up to num_kv_heads) that fits in SRAM.
   uint32_t chosen_groups = 0;
-  size_t chosen_bytes = 0;
+  AttentionSramLayout chosen_layout{};
   for (uint32_t g = cfg.num_kv_heads; g >= 1u; --g) {
-    const size_t req = compute_sram_bytes(
+    const auto lay = build_sram_layout(
         g, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k, need_running_state);
-    if (req <= sram_capacity_bytes) {
+    if (lay.total_bytes <= sram_capacity_bytes) {
       chosen_groups = g;
-      chosen_bytes = req;
+      chosen_layout = lay;
       break;
     }
   }
   if (chosen_groups == 0) {
-    const size_t min_req = compute_sram_bytes(
+    const auto min_lay = build_sram_layout(
         1u, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k, need_running_state);
     std::ostringstream oss;
     oss << "AttentionPlan: even 1 KV head group (G=" << p.gqa_group_size
         << ", tile_q=" << p.tile_q << ", tile_k=" << p.tile_k
-        << ", D=" << cfg.head_dim << ") requires " << min_req
+        << ", D=" << cfg.head_dim << ") requires " << min_lay.total_bytes
         << " bytes > SRAM capacity " << sram_capacity_bytes
         << " bytes; reduce tile_q or tile_k";
     throw std::invalid_argument(oss.str());
   }
 
   p.head_groups_per_pass = chosen_groups;
-  p.sram_bytes_required = chosen_bytes;
+  p.sram_layout = chosen_layout;
+  p.sram_bytes_required = chosen_layout.total_bytes;
+
+  // Compute exact MME and TPC op counts for single-GraphExec SOB budgeting.
+  uint32_t total_mme = 0u;
+  uint32_t total_tpc = 0u;
+  for (uint32_t hk = 0u; hk < cfg.num_kv_heads; hk += chosen_groups) {
+    const uint32_t cur_kv = std::min(chosen_groups, cfg.num_kv_heads - hk);
+    const uint32_t mme_per_bmm = (p.gqa_group_size == 1u) ? 1u : cur_kv;
+    for (uint32_t qt = 0u; qt < p.q_tiles.size(); ++qt) {
+      const uint32_t n_kt = p.active_kv_tile_range(qt).count();
+      total_tpc += 2u;  // pack Q + finalize O
+      total_tpc += n_kt * (2u + 1u + (n_kt > 1u ? 1u : 0u));  // pack/gather K,V + softmax + merge
+      total_mme += n_kt * (2u * mme_per_bmm);  // Q@K^T + P@V
+    }
+  }
+  p.estimated_mme_ops = total_mme;
+  p.estimated_tpc_ops = total_tpc;
   return p;
 }
 
-uint32_t AttentionPlan::active_kv_tiles_for_q_tile(uint32_t qt) const {
+AttentionKvTileWindow AttentionPlan::active_kv_tile_range(uint32_t qt) const {
   if (qt >= q_tiles.size()) {
-    throw std::out_of_range("AttentionPlan::active_kv_tiles_for_q_tile: invalid q_tile index");
+    throw std::out_of_range("AttentionPlan::active_kv_tile_range: invalid q_tile index");
   }
-  if (!cfg.causal) {
-    return static_cast<uint32_t>(kv_tiles.size());
-  }
-  const uint64_t max_q_pos =
-      static_cast<uint64_t>(cfg.q_start_offset) + q_tiles[qt].start + q_tiles[qt].len - 1ull;
-  uint32_t count = 0;
-  for (const auto& kt : kv_tiles) {
-    if (static_cast<uint64_t>(kt.start) <= max_q_pos) {
-      ++count;
+  const uint32_t n_kv = static_cast<uint32_t>(kv_tiles.size());
+  uint32_t first = 0u;
+  uint32_t end = n_kv;
+
+  const uint64_t min_q_pos = static_cast<uint64_t>(cfg.q_start_offset) + q_tiles[qt].start;
+  const uint64_t max_q_pos = min_q_pos + q_tiles[qt].len - 1ull;
+
+  if (cfg.causal) {
+    end = 0u;
+    for (uint32_t kt = 0u; kt < n_kv; ++kt) {
+      if (static_cast<uint64_t>(kv_tiles[kt].start) <= max_q_pos) {
+        end = kt + 1u;
+      }
     }
   }
-  // Always run at least 1 KV tile so fully masked query rows cleanly emit finite zeros.
-  return std::max(1u, count);
+
+  if (cfg.window_size > 0) {
+    const uint64_t w = static_cast<uint64_t>(cfg.window_size);
+    const uint64_t win_lo = (min_q_pos + 1ull > w) ? (min_q_pos + 1ull - w) : 0ull;
+    first = end;
+    for (uint32_t kt = 0u; kt < end; ++kt) {
+      const uint64_t kt_last = static_cast<uint64_t>(kv_tiles[kt].start) + kv_tiles[kt].len - 1ull;
+      if (kt_last >= win_lo) {
+        first = kt;
+        break;
+      }
+    }
+  }
+
+  // Always visit at least 1 KV tile so fully masked rows emit finite zeros cleanly.
+  if (first >= end) {
+    return AttentionKvTileWindow{0u, 1u};
+  }
+  return AttentionKvTileWindow{first, end};
 }
 
 size_t AttentionPlan::paged_gather_index_count() const {
@@ -149,7 +205,7 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
   if (page_size == 0) {
     throw std::invalid_argument("build_paged_gather_indices: page_size must be > 0");
   }
-  const uint32_t needed_pages = (cfg.kv_len + page_size - 1u) / page_size;
+  const uint32_t needed_pages = div_ceil_u32(cfg.kv_len, page_size);
   if (page_table.size() < needed_pages) {
     throw std::invalid_argument("build_paged_gather_indices: page_table too short for kv_len");
   }
@@ -180,7 +236,7 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
       }
       for (uint32_t h = 0; h < n_kv_heads; ++h) {
         const uint64_t flat = static_cast<uint64_t>(slot) * n_kv_heads + h;
-        if (flat > static_cast<uint64_t>(INT32_MAX)) {
+        if (flat > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
           throw std::invalid_argument("build_paged_gather_indices: flat index exceeds INT32_MAX");
         }
         out[tile_base + static_cast<size_t>(h) * tile_k + j] = static_cast<int32_t>(flat);
@@ -190,17 +246,79 @@ std::vector<int32_t> AttentionPlan::build_paged_gather_indices(
   return out;
 }
 
+BatchAttentionPlan BatchAttentionPlan::plan(
+    const AttentionConfig& shared_cfg,
+    const std::vector<BatchAttentionRequest>& reqs,
+    uint32_t page_size,
+    uint32_t max_slots,
+    size_t sram_capacity_bytes) {
+  if (reqs.empty()) {
+    throw std::invalid_argument("BatchAttentionPlan::plan: reqs must not be empty");
+  }
+  if (shared_cfg.q_layout != KvLayout::NHD || shared_cfg.out_layout != KvLayout::NHD) {
+    throw std::invalid_argument(
+        "BatchAttentionPlan::plan: ragged packed batch requires NHD q_layout and out_layout");
+  }
+
+  BatchAttentionPlan bp{};
+  bp.shared_cfg = shared_cfg;
+  bp.requests.reserve(reqs.size());
+  bp.q_token_offsets.reserve(reqs.size());
+  bp.gather_index_offsets.reserve(reqs.size());
+
+  uint64_t max_q_end = 0;
+  for (const auto& r : reqs) {
+    AttentionConfig rcfg = shared_cfg;
+    rcfg.q_len = r.q_len;
+    rcfg.kv_len = r.kv_len;
+    rcfg.q_start_offset = r.q_start_offset;
+    rcfg.q_layout = KvLayout::NHD;
+    rcfg.kv_layout = KvLayout::NHD;
+    rcfg.out_layout = KvLayout::NHD;
+
+    AttentionPlan rp = AttentionPlan::plan(rcfg, sram_capacity_bytes);
+    const auto gidx = rp.build_paged_gather_indices(r.page_table, page_size, max_slots);
+
+    bp.gather_index_offsets.push_back(bp.flat_gather_indices.size());
+    bp.flat_gather_indices.insert(bp.flat_gather_indices.end(), gidx.begin(), gidx.end());
+    bp.q_token_offsets.push_back(r.q_offset);
+    bp.max_sram_bytes_required = std::max(bp.max_sram_bytes_required, rp.sram_bytes_required);
+    bp.total_estimated_mme_ops += rp.estimated_mme_ops;
+    bp.total_estimated_tpc_ops += rp.estimated_tpc_ops;
+    max_q_end = std::max(max_q_end, static_cast<uint64_t>(r.q_offset) + r.q_len);
+    bp.requests.push_back(std::move(rp));
+  }
+  if (max_q_end > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("BatchAttentionPlan: total_q_tokens exceeds INT32_MAX");
+  }
+  bp.total_q_tokens = static_cast<uint32_t>(max_q_end);
+  return bp;
+}
+
 ArgmaxPlan plan_argmax(uint32_t rows, uint32_t cols) {
+  // Device argmax_parts.h uses signed 32-bit int width and reserves INT32_MAX (2147483647)
+  // as its sentinel for "no valid index / no NaN".
+  constexpr uint32_t kMaxRows = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  constexpr uint32_t kMaxCols = kMaxRows - 1u;  // Strictly < INT32_MAX sentinel
   if (rows == 0 || cols == 0) {
     throw std::invalid_argument("plan_argmax: rows and cols must be > 0");
   }
-  const uint32_t num_blocks = (cols + 127u) / 128u;
+  if (rows > kMaxRows) {
+    throw std::invalid_argument("plan_argmax: rows exceeds TPC signed int32 limit");
+  }
+  if (cols > kMaxCols) {
+    throw std::invalid_argument(
+        "plan_argmax: cols must be < INT32_MAX (reserved sentinel in argmax kernel)");
+  }
+
+  const uint32_t num_blocks = div_ceil_u32(cols, 128u);
   uint32_t parts = 1u;
   if (rows < 24u) {
-    parts = std::min(num_blocks, std::max(1u, (24u + rows - 1u) / rows));
+    parts = std::min(num_blocks, std::max(1u, div_ceil_u32(24u, rows)));
   }
-  const uint32_t blocks_per_part = (num_blocks + parts - 1u) / parts;
-  const size_t array_bytes = align_up(static_cast<size_t>(rows) * parts * sizeof(uint32_t), 256u);
+  const uint32_t blocks_per_part = div_ceil_u32(num_blocks, parts);
+  const size_t array_bytes =
+      align_up(static_cast<size_t>(rows) * parts * sizeof(uint32_t), 256u);
 
   ArgmaxPlan p{};
   p.parts = parts;

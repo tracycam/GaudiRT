@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gaudirt/types.hpp"
@@ -29,9 +30,12 @@ enum class CodegenKind : uint8_t {
   RowReduce = 1,
 };
 
-// Lightweight SSA value handle inside a PointwiseBuilder or RowReduceBuilder.
+// Owner-tagged SSA value handle bound to a specific Builder instance.
+// Default-constructed Val{} has builder_id == 0 and is rejected by every Builder.
 struct Val {
+  uint64_t builder_id = 0;
   uint32_t id = 0;
+  constexpr bool valid() const { return builder_id != 0; }
 };
 
 // Pure-host compiled specification returned by PointwiseBuilder::build() or
@@ -73,6 +77,9 @@ enum class IrOp : uint8_t {
   GeluTanh,
   GeluErf,
   Relu,
+  CastBf16,
+  CastFp16,
+  CastFp8E4m3,
   ReduceSum,
   ReduceSumSq,
   ReduceMax,
@@ -135,6 +142,9 @@ class PointwiseBuilder {
   Val gelu_erf(Val a);
   Val relu(Val a);
 
+  // Explicit precision boundary cast (rounds to BF16/FP16/FP8_143 grid in FP32 VRF; FP32 is no-op).
+  Val cast(Val a, DType target_dtype);
+
   void output(Val v, DType dtype);
 
   CodegenKernelSpec build() const;
@@ -143,6 +153,7 @@ class PointwiseBuilder {
   Val push_node(detail::IrNode n);
   void check_val(Val v) const;
 
+  uint64_t builder_id_ = 0;
   std::string name_;
   uint32_t num_input_tensors_ = 0;
   uint32_t num_srfs_ = 0;
@@ -183,15 +194,17 @@ class RowReduceBuilder {
   Val gelu_erf(Val a);
   Val relu(Val a);
 
-  // Row reductions (auto-assigned to Stage 1 or Stage 2 by SSA dataflow):
-  //   - Tail lanes >= cols are strictly masked (0 for Sum/SumSq/AbsMax, -Inf for Max).
+  // Explicit precision boundary cast (e.g. bf16(x + residual) before RMSNorm).
+  Val cast(Val a, DType target_dtype);
+
+  // Row reductions across [0 .. cols) with exact tail masking (up to 2 dependent stages).
   Val reduce_sum(Val v);
   Val reduce_sum_sq(Val v);
   Val reduce_max(Val v);
   Val reduce_absmax(Val v);
 
   void output_2d(Val v, DType dtype);
-  // Per-row scalar output stored as FP32 tensor with shape {1, rows}.
+  // Per-row FP32 scalar output tensor {1, rows} (row-major [rows, 1]).
   void output_row_scalar(Val v, DType dtype = DType::FP32);
 
   CodegenKernelSpec build() const;
@@ -201,6 +214,7 @@ class RowReduceBuilder {
   Val push_reduce(detail::IrOp op, Val v);
   void check_val(Val v) const;
 
+  uint64_t builder_id_ = 0;
   std::string name_;
   uint32_t num_input_tensors_ = 0;
   uint32_t num_srfs_ = 0;

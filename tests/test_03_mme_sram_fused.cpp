@@ -258,9 +258,11 @@ int main(int argc, char** argv) {
     }
     auto graph = stream.end_capture();
 
-    // Expected exact auto-inferred Virtual SOB waits: 6 RAW (MME->TPC) + 4 WAR (TPC->MME) = 10!
-    if (graph.num_virtual_sob_waits() != 10u) {
-      printf("  Test D FAIL: expected 10 auto Virtual SOB waits, got %zu\n",
+    // Expected exact auto-inferred Virtual SOB waits:
+    //   6 RAW (MME->TPC) + 4 WAR (TPC->MME) + 4 shared-TPC-SOB fences (Pitfall #16:
+    //   prevent fast TPC cores on tile t+1 from forging WAR completion of tile t) = 14!
+    if (graph.num_virtual_sob_waits() != 14u) {
+      printf("  Test D FAIL: expected 14 auto Virtual SOB waits, got %zu\n",
              graph.num_virtual_sob_waits());
       return 1;
     }

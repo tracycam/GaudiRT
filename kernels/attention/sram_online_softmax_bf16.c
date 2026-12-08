@@ -5,48 +5,15 @@
 //   tile_max : [1, tile_q, heads]      (FP32, per-row max; -inf if row fully masked)
 //   tile_sum : [1, tile_q, heads]      (FP32, per-row sum of unnormalized exp)
 //   SRFs     : scale (f32), softcap (f32, <=0 disables), q_start (i32),
-//              k_start (i32), valid_keys (i32), causal (i32, 1=causal mask)
+//              k_start (i32), valid_keys (i32), causal (i32, 1=causal mask),
+//              window_size (i32, <=0 disables sliding window)
 // Pure-VPU (0 SFU LUTs, NaN-free on fully masked rows).
 // Index space: {tile_q, heads}.
 #include "tpc_math_safe.h"
 
-static inline float64 _sm_reduce_add(float64 x) {
-  const uint64 lane_in_g = read_lane_id_4b_b() & 7u;
-  const uchar256 m4 = (uchar256)((128u + (lane_in_g ^ 4u)) * 0x01010101u);
-  const uchar256 m2 = (uchar256)((128u + (lane_in_g ^ 2u)) * 0x01010101u);
-  const uchar256 m1 = (uchar256)((128u + (lane_in_g ^ 1u)) * 0x01010101u);
-  x = x + v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
-  x = x + v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
-  x = x + v_f32_mov_group_b(x, 0xffffffff,
-                            SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
-                                SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN |
-                                SW_DUAL_GROUP3_EN, 0);
-  x = x + v_f32_shuffle_b(x, m4, 0, 0);
-  x = x + v_f32_shuffle_b(x, m2, 0, 0);
-  x = x + v_f32_shuffle_b(x, m1, 0, 0);
-  return x;
-}
-
-static inline float64 _sm_reduce_max(float64 x) {
-  const uint64 lane_in_g = read_lane_id_4b_b() & 7u;
-  const uchar256 m4 = (uchar256)((128u + (lane_in_g ^ 4u)) * 0x01010101u);
-  const uchar256 m2 = (uchar256)((128u + (lane_in_g ^ 2u)) * 0x01010101u);
-  const uchar256 m1 = (uchar256)((128u + (lane_in_g ^ 1u)) * 0x01010101u);
-  x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0));
-  x = v_f32_max_b(x, v_f32_mov_dual_group_all_b(x, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0));
-  x = v_f32_max_b(x, v_f32_mov_group_b(x, 0xffffffff,
-                                       SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
-                                           SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN |
-                                           SW_DUAL_GROUP3_EN, 0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m4, 0, 0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m2, 0, 0));
-  x = v_f32_max_b(x, v_f32_shuffle_b(x, m1, 0, 0));
-  return x;
-}
-
 void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
           float scale, float softcap, int q_start, int k_start,
-          int valid_keys, int causal) {
+          int valid_keys, int causal, int window_size) {
   const int tile_k = get_dim_size(scores, 0);
   const int tile_q = get_dim_size(scores, 1);
   const int heads = get_dim_size(scores, 2);
@@ -65,14 +32,17 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
     for (int r = begin[0]; r < end[0]; ++r) {
       if (r >= tile_q) continue;
 
-      int row_limit = s_i32_min(valid_keys, tile_k);
+      const int q_pos = q_start + r;
+      int row_hi = s_i32_min(valid_keys, tile_k);
       if (causal != 0) {
-        const int causal_limit = (q_start + r) - k_start + 1;
-        row_limit = s_i32_min(row_limit, causal_limit);
+        row_hi = s_i32_min(row_hi, q_pos - k_start + 1);
       }
-      if (row_limit < 0) row_limit = 0;
-
-      if (row_limit == 0) {
+      int row_lo = 0;
+      if (window_size > 0) {
+        const int win_start = q_pos - window_size + 1;
+        row_lo = s_i32_max(0, win_start - k_start);
+      }
+      if (row_hi <= row_lo) {
         // Fully masked row: emit exact zeros for P, -inf for max, 0 for sum.
         for (int c = 0; c < tile_k; c += 128) {
           v_bf16_st_tnsr((int5){c, r, h, 0, 0}, probs, (bfloat128)0);
@@ -82,7 +52,7 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
         continue;
       }
 
-      // Pass 1: load, scale, optional softcap, mask >= row_limit to -inf, compute max.
+      // Pass 1: load, scale, optional softcap, mask outside [row_lo, row_hi) to -inf, compute max.
       float64 vmax0 = (float64)neg_inf, vmax1 = (float64)neg_inf;
       const int use_vlm = (tile_k <= 1024);
       int idx = 0;
@@ -93,8 +63,14 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
           a = tpc_tanh_f32_safe(a * inv_softcap) * softcap;
           b = tpc_tanh_f32_safe(b * inv_softcap) * softcap;
         }
-        a = v_f32_sel_less_i32_b(lanes + c, row_limit, a, neg_inf);
-        b = v_f32_sel_less_i32_b(lanes + (c + 64), row_limit, b, neg_inf);
+        const int64 ca = lanes + c;
+        const int64 cb = lanes + (c + 64);
+        a = v_f32_sel_less_i32_b(ca, row_hi, a, neg_inf);
+        b = v_f32_sel_less_i32_b(cb, row_hi, b, neg_inf);
+        if (row_lo > 0) {
+          a = v_f32_sel_geq_i32_b(ca, row_lo, a, neg_inf);
+          b = v_f32_sel_geq_i32_b(cb, row_lo, b, neg_inf);
+        }
         if (use_vlm) {
           s_buf[idx] = a;
           s_buf[idx + 1] = b;
@@ -103,13 +79,15 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
         vmax0 = v_f32_max_b(vmax0, a);
         vmax1 = v_f32_max_b(vmax1, b);
       }
-      const float64 row_max = _sm_reduce_max(v_f32_max_b(vmax0, vmax1));
+      const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vmax0, vmax1));
       const float64 safe_max = v_f32_sel_eq_f32_b(row_max, neg_inf, 0.0f, row_max);
 
       // Pass 2: compute unnormalized exp(s - safe_max), accumulate sum, store BF16 P.
       float64 vsum0 = (float64)0.0f, vsum1 = (float64)0.0f;
       idx = 0;
       for (int c = 0; c < tile_k; c += 128) {
+        const int64 ca = lanes + c;
+        const int64 cb = lanes + (c + 64);
         float64 a, b;
         if (use_vlm) {
           a = s_buf[idx];
@@ -122,19 +100,27 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
             a = tpc_tanh_f32_safe(a * inv_softcap) * softcap;
             b = tpc_tanh_f32_safe(b * inv_softcap) * softcap;
           }
-          a = v_f32_sel_less_i32_b(lanes + c, row_limit, a, neg_inf);
-          b = v_f32_sel_less_i32_b(lanes + (c + 64), row_limit, b, neg_inf);
+          a = v_f32_sel_less_i32_b(ca, row_hi, a, neg_inf);
+          b = v_f32_sel_less_i32_b(cb, row_hi, b, neg_inf);
+          if (row_lo > 0) {
+            a = v_f32_sel_geq_i32_b(ca, row_lo, a, neg_inf);
+            b = v_f32_sel_geq_i32_b(cb, row_lo, b, neg_inf);
+          }
         }
         float64 ea, eb;
         TPC_EXP_NEG_F32_PAIR(a - safe_max, b - safe_max, ea, eb);
-        ea = v_f32_sel_less_i32_b(lanes + c, row_limit, ea, 0.0f);
-        eb = v_f32_sel_less_i32_b(lanes + (c + 64), row_limit, eb, 0.0f);
+        ea = v_f32_sel_less_i32_b(ca, row_hi, ea, 0.0f);
+        eb = v_f32_sel_less_i32_b(cb, row_hi, eb, 0.0f);
+        if (row_lo > 0) {
+          ea = v_f32_sel_geq_i32_b(ca, row_lo, ea, 0.0f);
+          eb = v_f32_sel_geq_i32_b(cb, row_lo, eb, 0.0f);
+        }
         vsum0 += ea;
         vsum1 += eb;
         v_bf16_st_tnsr((int5){c, r, h, 0, 0}, probs,
                        convert_float128_to_bfloat128((float128){ea, eb}, SW_LINEAR | SW_RHNE));
       }
-      const float64 row_sum = _sm_reduce_add(vsum0 + vsum1);
+      const float64 row_sum = v_f32_reduce_nolut_add(vsum0 + vsum1);
       v_f32_st_tnsr((int5){0, r, h, 0, 0}, tile_max, row_max);
       v_f32_st_tnsr((int5){0, r, h, 0, 0}, tile_sum, row_sum);
     }

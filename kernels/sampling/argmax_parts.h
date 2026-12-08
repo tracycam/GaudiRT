@@ -10,7 +10,8 @@ void main(tensor input, tensor maxima, tensor indices, tensor nan_indices,
       float64 best = negative_infinity;
       int64 best_index = 2147483647, first_nan = 2147483647;
       const int first = part * blocks_per_part;
-      const int last = s_i32_min(first + blocks_per_part, (width + 127) / 128);
+      const int total_blocks = (width > 0) ? (1 + (width - 1) / 128) : 0;
+      const int last = s_i32_min(first + blocks_per_part, total_blocks);
       for (int block = first; block < last; ++block) {
         int5 position = {block * 128, row, 0, 0, 0};
 #ifdef ARGMAX_BF16
