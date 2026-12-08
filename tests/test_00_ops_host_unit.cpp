@@ -28,6 +28,7 @@
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
 #include "gaudirt/ops/moe_plan.hpp"
+#include "moe_residual.hpp"
 
 // Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
 // the real KernelCache::compile_or_get() & run_process_io() without hl-thunk/SCAL.
@@ -593,11 +594,36 @@ void test_attention_and_argmax_plan() {
             "EP=4 T=256 picks HybridMme with global-calibrated mme_cap=32 (no 4x inflation)");
     }
 
+    // Exact counterexample regression: T=2048, H=2048, I=768, E=32, K=2, BF16.
+    // B=16 pushes Phase 3 x_f32 (placed after scatter_live_end) to 50.055 MiB > 48 MiB,
+    // while B=8 fits cleanly in 46.055 MiB <= 48 MiB. Planner MUST evaluate full layout.total_bytes
+    // per candidate and pick B=8 with fits_in_sram == true for both Auto and explicit HybridMme!
+    {
+      MoeConfig c2k{};
+      c2k.num_tokens = 2048; c2k.hidden_dim = 2048; c2k.inter_dim = 768;
+      c2k.num_experts = 32; c2k.top_k = 2;
+      c2k.quant_mode = MoeQuantMode::BF16;
+      for (MoeExecMode em : {MoeExecMode::Auto, MoeExecMode::HybridMme}) {
+        c2k.exec_mode = em;
+        const auto p2k = MoePlan::plan(c2k);
+        const size_t ia_b = static_cast<size_t>(p2k.max_pairs) * p2k.i_pad * 4u;
+        const size_t dn_b = static_cast<size_t>(p2k.mme_chunk_experts) * p2k.mme_cap * 2048u * 4u;
+        CHECK(p2k.resolved_mode == MoeExecMode::HybridMme &&
+                  p2k.mme_chunk_experts == 8u &&
+                  p2k.fits_in_sram &&
+                  p2k.workspace_bytes <= 48ull * 1024 * 1024 &&
+                  p2k.layout.x_f32_off >= p2k.layout.inter_act_off + ia_b &&
+                  p2k.layout.x_f32_off >= p2k.layout.mme_chunk_dn_off + dn_b,
+              "BF16 T=2048 E=32 K=2 selects B=8 HybridMme fitting in <=48 MiB SRAM (both Auto & explicit)");
+      }
+    }
+
     // T=1024 exceeds 48 MiB SRAM -> fits_in_sram == false (requires explicit hbm_workspace)
     cfg.num_tokens = 1024;
     const auto p1024 = MoePlan::plan(cfg);
-    CHECK(!p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
-          "Qwen3-30B-A3B T=1024 cleanly signals fits_in_sram == false");
+    CHECK(p1024.resolved_mode == MoeExecMode::HybridMme &&
+              !p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
+          "Qwen3-30B-A3B T=1024 keeps HybridMme and cleanly signals fits_in_sram == false");
 
     // Fail-fast guards: BlockFP8_128 inter_dim%64!=0, MME K%8 alignment on I=700 & H=2044, EP range
     MoeConfig bad = cfg;
@@ -625,6 +651,42 @@ void test_attention_and_argmax_plan() {
     bad.hidden_dim = 2048; bad.local_begin = 96; bad.local_experts = 64;
     CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
           "Reject EP [local_begin, local_begin+local_experts) > num_experts");
+
+    // Same-slot residual/out offset check: UBSan-safe across INT64_MIN / INT64_MAX!
+    {
+      auto make_slot = [](uint32_t pid, int64_t off) {
+        AddrRef r{};
+        r.graph_id = 7u;
+        r.patch_id = pid;
+        r.patch_offset = off;
+        return r;
+      };
+      constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+      constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+      CHECK(detail::resolve_moe_residual_mode(AddrRef{}, make_slot(1u, 0), 4096u) == 0u,
+            "No residual returns mode 0");
+      CHECK(detail::resolve_moe_residual_mode(make_slot(1u, kI64Min), make_slot(1u, kI64Min), 4096u) == 1u,
+            "Exact same PatchSlot + offset returns in-place mode 1");
+      CHECK(detail::resolve_moe_residual_mode(make_slot(1u, kI64Min), make_slot(1u, 0), 4096u) == 2u,
+            "Same PatchSlot (INT64_MIN vs 0) disjoint without signed overflow UB");
+      CHECK(detail::resolve_moe_residual_mode(make_slot(1u, 0), make_slot(1u, kI64Min), 4096u) == 2u,
+            "Same PatchSlot (0 vs INT64_MIN) disjoint without signed overflow UB");
+      CHECK(detail::resolve_moe_residual_mode(make_slot(1u, kI64Min), make_slot(1u, kI64Max), 4096u) == 2u,
+            "Same PatchSlot (INT64_MIN vs INT64_MAX) disjoint without signed overflow UB");
+      CHECK(expect_throws([&] {
+              (void)detail::resolve_moe_residual_mode(make_slot(1u, kI64Min),
+                                                      make_slot(1u, kI64Min + 1024), 4096u);
+            }),
+            "Same PatchSlot partial overlap near INT64_MIN rejected without UB");
+      CHECK(detail::resolve_moe_residual_mode(make_slot(1u, 0), make_slot(2u, 0), 4096u) == 2u,
+            "Distinct PatchSlots defer aliasing check to L0 launch-time guard (mode 2)");
+      CHECK(detail::resolve_moe_residual_mode(AddrRef{0x10000ull}, AddrRef{0x10000ull}, 4096u) == 1u,
+            "Exact same fixed address returns in-place mode 1");
+      CHECK(expect_throws([&] {
+              (void)detail::resolve_moe_residual_mode(AddrRef{0x10000ull}, AddrRef{0x10800ull}, 4096u);
+            }),
+            "Partially overlapping fixed addresses rejected");
+    }
   }
 }
 

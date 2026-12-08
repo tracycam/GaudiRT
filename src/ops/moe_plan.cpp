@@ -27,46 +27,184 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
   return (a + b - 1u) / b;
 }
 
-struct HybridSchedule {
-  uint32_t chunk_experts = 1;
-  uint32_t fp8_w13_grp = 1;
-  uint32_t fp8_w2_grp = 1;
-  size_t phase2_bytes = 0;
-  uint32_t est_tpc_ops = 0;
-  uint32_t est_mme_ops = 0;
+struct VpuLayoutResult {
+  MoeWorkspaceLayout layout{};
+  uint32_t scratch_elems = 0;
+  bool uses_slm = false;
 };
 
-HybridSchedule eval_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e, uint32_t mme_cap,
-                                    uint32_t chunk_e, uint32_t w13_grp, uint32_t w2_grp) {
+VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
+                                 uint32_t max_pairs, uint32_t max_groups,
+                                 uint32_t i_pad, uint32_t h_pad) {
+  const bool uses_slm =
+      (local_e <= 512u && max_pairs <= 2048u && cfg.num_tokens <= 2048u && cfg.top_k <= 64u);
+  const uint64_t scratch_elems64 =
+      uses_slm ? 64ull : (static_cast<uint64_t>(local_e) + 3ull * max_pairs);
+  if (scratch_elems64 > kMaxI32) {
+    throw std::invalid_argument("MoePlan: grouping scratch exceeds INT32_MAX");
+  }
+
+  VpuLayoutResult res{};
+  res.scratch_elems = static_cast<uint32_t>(scratch_elems64);
+  res.uses_slm = uses_slm;
+
+  size_t cur = 0u;
+  auto place = [&](size_t bytes) -> size_t {
+    cur = align_up(cur, kAlign);
+    const size_t off = cur;
+    cur += bytes;
+    return off;
+  };
+
+  // Region A: persistent routing & grouping metadata
+  res.layout.group_meta_off   = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
+  res.layout.pair_map_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  res.layout.topk_weights_off = place(static_cast<size_t>(max_pairs) * sizeof(float));
+  res.layout.topk_ids_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+
+  // Region B: inter_act (live from up_act -> down_acc)
+  res.layout.inter_act_off = place(static_cast<size_t>(max_pairs) * i_pad * sizeof(float));
+
+  // Region C: lifetime-shared between pre-down buffers {x_f32, logits, scratch} and pair_out
+  const size_t region_c_base = align_up(cur, kAlign);
+  size_t pre_cur = region_c_base;
+  auto place_pre = [&](size_t bytes) -> size_t {
+    pre_cur = align_up(pre_cur, kAlign);
+    const size_t off = pre_cur;
+    pre_cur += bytes;
+    return off;
+  };
+  res.layout.x_f32_off         = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
+  res.layout.logits_off        = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
+  res.layout.group_scratch_off = place_pre(static_cast<size_t>(res.scratch_elems) * sizeof(int32_t));
+
+  res.layout.pair_out_off = region_c_base;
+  const size_t post_end = region_c_base + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+
+  res.layout.total_bytes = align_up(std::max(pre_cur, post_end), kAlign);
+  return res;
+}
+
+struct HybridSchedule {
+  uint32_t chunk_experts = 1;
+  uint32_t fp8_w13_grp = 0;
+  uint32_t fp8_w2_grp = 0;
+  uint32_t mme_tok_stride = 0;
+  uint32_t mme_pair_stride = 0;
+  uint32_t scratch_elems = 0;
+  uint32_t est_tpc_ops = 0;
+  uint32_t est_mme_ops = 0;
+  MoeWorkspaceLayout layout{};
+};
+
+// Single source of truth for HybridMme workspace layout & GraphExec op counts.
+// Candidate selection evaluates the EXACT final layout.total_bytes (including Phase 3
+// x_f32 placement after scatter_live_end), so planner selection and fits_in_sram never drift.
+HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
+                                     uint32_t max_pairs, uint32_t max_groups,
+                                     uint32_t i_pad, uint32_t h_pad,
+                                     uint32_t mme_cap, uint32_t chunk_e,
+                                     uint32_t w13_grp, uint32_t w2_grp) {
   const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
   const uint32_t B = std::min(chunk_e, local_e);
   const uint32_t num_chunks = div_ceil_u32(local_e, B);
   const uint32_t rows_c = B * mme_cap;
 
+  const uint64_t scratch_elems64 = static_cast<uint64_t>(local_e) + 3ull * max_pairs;
+  if (scratch_elems64 > kMaxI32) {
+    throw std::invalid_argument("MoePlan: hybrid routing scratch exceeds INT32_MAX");
+  }
+  const uint32_t mme_tok_stride = align_up_u32(mme_cap + 1u, 64u);
+  const uint32_t mme_pair_stride = 64u;  // 256B per token (top_k <= 64) for 24-core disjointness
+
+  HybridSchedule sc{};
+  sc.chunk_experts = B;
+  sc.fp8_w13_grp = is_fp8 ? w13_grp : 0u;
+  sc.fp8_w2_grp = is_fp8 ? w2_grp : 0u;
+  sc.mme_tok_stride = mme_tok_stride;
+  sc.mme_pair_stride = mme_pair_stride;
+  sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
+
   size_t cur = 0u;
-  auto bump = [&](size_t bytes) {
-    cur = align_up(cur, kAlign) + bytes;
+  auto place = [&](size_t bytes) -> size_t {
+    cur = align_up(cur, kAlign);
+    const size_t off = cur;
+    cur += bytes;
+    return off;
   };
 
+  // Region A: persistent metadata live across Phase 1 (route), Phase 2 (MME), Phase 3 (overflow)
+  sc.layout.group_meta_off    = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
+  sc.layout.pair_map_off      = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  sc.layout.topk_weights_off  = place(static_cast<size_t>(max_pairs) * sizeof(float));
+  sc.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  sc.layout.mme_tok_off       = place(static_cast<size_t>(local_e) * mme_tok_stride * sizeof(int32_t));
+  sc.layout.mme_pair_slot_off = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+
+  const size_t shared_base = align_up(cur, kAlign);
+
+  // Phase 0/1: logits + hybrid routing scratch (dead before Phase 2 starts)
+  size_t p01 = shared_base;
+  auto place_p01 = [&](size_t bytes) -> size_t {
+    p01 = align_up(p01, kAlign);
+    const size_t off = p01;
+    p01 += bytes;
+    return off;
+  };
+  sc.layout.logits_off        = place_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
+  sc.layout.group_scratch_off = place_p01(static_cast<size_t>(sc.scratch_elems) * sizeof(int32_t));
+
+  // Phase 2: HybridMme chunk + 2-slot FP8 weight ping-pong buffers (dead after final chunk writes `out`).
+  // Scatter-final live buffers {mme_out_acc, mme_chunk_dn} come FIRST at shared_base so Phase 3's
+  // conditional x_bf16->x_f32 cast (placed at max(inter_act_end, scatter_live_end)) can run BEFORE
+  // moe_mme_scatter_final writes `out`, preserving exact in-place x_bf16 == out & residual == out!
+  size_t p2 = shared_base;
+  auto place_p2 = [&](size_t bytes) -> size_t {
+    p2 = align_up(p2, kAlign);
+    const size_t off = p2;
+    p2 += bytes;
+    return off;
+  };
   if (num_chunks > 1u) {
-    bump(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
+    sc.layout.mme_out_acc_off = place_p2(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
   }
-  const size_t io_base = align_up(cur, kAlign);
-  const size_t x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
-  const size_t gu_off = align_up(io_base + x_b, kAlign);
-  const size_t gu_end = gu_off + static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
+  const size_t io_base = align_up(p2, kAlign);
+  sc.layout.mme_chunk_x_off = io_base;
+  const size_t chunk_x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
+  sc.layout.mme_chunk_gu_off = align_up(io_base + chunk_x_b, kAlign);
+  const size_t gu_end = sc.layout.mme_chunk_gu_off +
+                        static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
+  sc.layout.mme_chunk_dn_off = io_base;
   const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
-  cur = align_up(std::max(gu_end, dn_end), kAlign);
-  bump(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);  // chunk_act BF16
+  const size_t scatter_live_end = align_up(dn_end, kAlign);
+  p2 = align_up(std::max(gu_end, dn_end), kAlign);
+
+  sc.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);
   if (is_fp8) {
     const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
     const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
     const size_t slot_b = std::max(static_cast<size_t>(w13_grp) * w13_e_bf,
                                    static_cast<size_t>(w2_grp) * w2_e_bf);
-    bump(slot_b);
-    bump(slot_b);
+    sc.layout.mme_w_slot0_off = place_p2(slot_b);
+    sc.layout.mme_w_slot1_off = place_p2(slot_b);
   }
-  const size_t phase2_bytes = align_up(cur, kAlign);
+  const size_t p2_end = align_up(p2, kAlign);
+
+  // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
+  // x_f32 starts at max(inter_act_end, scatter_live_end) so it is strictly disjoint from
+  // BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
+  sc.layout.inter_act_off = shared_base;
+  const size_t inter_act_end =
+      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
+  sc.layout.x_f32_off = std::max(inter_act_end, scatter_live_end);
+  sc.layout.pair_out_off = inter_act_end;
+  const size_t x_f32_end =
+      sc.layout.x_f32_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float);
+  const size_t pair_out_end =
+      sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+  const size_t p3_end = align_up(std::max(x_f32_end, pair_out_end), kAlign);
+
+  sc.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);
 
   // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
   uint32_t deq_ops = 0u;
@@ -76,11 +214,9 @@ HybridSchedule eval_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e, uint
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
     }
   }
-  const uint32_t est_tpc = 8u + 3u * num_chunks + deq_ops;
-  const uint32_t est_mme = 1u + 2u * local_e;
-
-  return HybridSchedule{B, is_fp8 ? w13_grp : 0u, is_fp8 ? w2_grp : 0u,
-                        phase2_bytes, est_tpc, est_mme};
+  sc.est_tpc_ops = 8u + 3u * num_chunks + deq_ops;
+  sc.est_mme_ops = 1u + 2u * local_e;
+  return sc;
 }
 
 }  // namespace
@@ -162,16 +298,12 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
                    : MoeExecMode::VpuStreaming;
   }
 
-  // Compute HybridMme capacity & schedule if HybridMme is requested or auto-selected.
+  // Compute HybridMme capacity & schedule using the exact full workspace layout.
   uint32_t mme_cap = 0u;
   HybridSchedule hsched{};
   if (resolved == MoeExecMode::HybridMme) {
     if (cfg.mme_capacity > 0u) {
-      if (cfg.mme_capacity > max_pairs) {
-        mme_cap = max_pairs;
-      } else {
-        mme_cap = cfg.mme_capacity;
-      }
+      mme_cap = std::min(cfg.mme_capacity, max_pairs);
     } else {
       const uint32_t avg = div_ceil_u32(max_pairs, cfg.num_experts);
       const uint32_t target = (avg >= 64u) ? std::min<uint32_t>(128u, align_up_u32((avg * 3u) / 2u, 16u))
@@ -182,20 +314,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       throw std::invalid_argument("MoePlan: invalid mme_capacity");
     }
 
-    // Region A size needed to check SRAM headroom for Phase 2 schedule selection.
-    const uint32_t mme_tok_stride_est = align_up_u32(mme_cap + 1u, 64u);
-    const uint32_t mme_pair_stride_est = 64u;
-    size_t reg_a = 0u;
-    auto bump_a = [&](size_t b) { reg_a = align_up(reg_a, kAlign) + b; };
-    bump_a(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-    bump_a(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride_est * sizeof(int32_t));
-    bump_a(static_cast<size_t>(max_pairs) * sizeof(float));
-    bump_a(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-    bump_a(static_cast<size_t>(local_e) * mme_tok_stride_est * sizeof(int32_t));
-    bump_a(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride_est * sizeof(int32_t));
-    reg_a = align_up(reg_a, kAlign);
-
-    // Search largest high-throughput (chunk_experts, fp8_w13_grp, fp8_w2_grp) that fits SRAM
+    // Search largest high-throughput (chunk_experts, fp8_w13_grp, fp8_w2_grp) whose FULL
+    // workspace (Region A + max(Phase 0/1, Phase 2, Phase 3)) fits within sram_capacity_bytes
     // and respects Gaudi2 per-GraphExec Virtual SOB limits.
     struct Cand { uint32_t B, w13g, w2g; };
     const Cand fp8_cands[] = {
@@ -218,13 +338,14 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       const uint32_t B = std::min(c.B, local_e);
       const uint32_t w13g = is_fp8 ? std::min(c.w13g, B) : 0u;
       const uint32_t w2g = is_fp8 ? std::min(c.w2g, B) : 0u;
-      auto sc = eval_hybrid_schedule(cfg, local_e, mme_cap, B, w13g, w2g);
+      auto sc = build_hybrid_schedule(cfg, local_e, max_pairs, max_groups,
+                                      i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {
         if (!found_budget) {
           best_budget = sc;
           found_budget = true;
         }
-        if (reg_a + sc.phase2_bytes <= sram_capacity_bytes) {
+        if (sc.layout.total_bytes <= sram_capacity_bytes) {
           hsched = sc;
           found_sram = true;
           break;
@@ -233,12 +354,17 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     }
 
     if (found_sram) {
-      // Selected highest-throughput schedule fitting in SRAM!
+      // Selected highest-throughput schedule whose complete workspace fits in SRAM!
     } else if (cfg.exec_mode == MoeExecMode::Auto) {
-      // Auto mode gracefully falls back to VpuStreaming if HybridMme exceeds op budget
-      // or cannot fit its Phase 2 ping-pong slots in SRAM.
-      resolved = MoeExecMode::VpuStreaming;
-      mme_cap = 0u;
+      // If VpuStreaming fits in SRAM while HybridMme does not, keep Auto on-chip in SRAM;
+      // if neither fits in SRAM (caller must supply hbm_workspace), keep HybridMme when valid.
+      const auto vpu_probe = build_vpu_layout(cfg, local_e, max_pairs, max_groups, i_pad, h_pad);
+      if (!found_budget || vpu_probe.layout.total_bytes <= sram_capacity_bytes) {
+        resolved = MoeExecMode::VpuStreaming;
+        mme_cap = 0u;
+      } else {
+        hsched = best_budget;
+      }
     } else if (found_budget) {
       // Explicit HybridMme with insufficient SRAM (e.g. sram_capacity=0 / HBM workspace fallback):
       // keep the highest-throughput budget-valid schedule (fits_in_sram will be false).
@@ -259,147 +385,25 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.i_pad = i_pad;
   p.h_pad = h_pad;
 
-  size_t cur = 0u;
-  auto place = [&](size_t bytes) -> size_t {
-    cur = align_up(cur, kAlign);
-    const size_t off = cur;
-    cur += bytes;
-    return off;
-  };
-
   if (resolved == MoeExecMode::VpuStreaming) {
-    const bool uses_slm =
-        (local_e <= 512u && max_pairs <= 2048u && cfg.num_tokens <= 2048u && cfg.top_k <= 64u);
-    const uint64_t scratch_elems64 =
-        uses_slm ? 64ull : (static_cast<uint64_t>(local_e) + 3ull * max_pairs);
-    if (scratch_elems64 > kMaxI32) {
-      throw std::invalid_argument("MoePlan: grouping scratch exceeds INT32_MAX");
-    }
-    p.scratch_elems = static_cast<uint32_t>(scratch_elems64);
-    p.uses_slm_grouping = uses_slm;
-
-    // Region A: persistent routing & grouping metadata
-    p.layout.group_meta_off   = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-    p.layout.pair_map_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-    p.layout.topk_weights_off = place(static_cast<size_t>(max_pairs) * sizeof(float));
-    p.layout.topk_ids_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-
-    // Region B: inter_act (live from up_act -> down_acc)
-    p.layout.inter_act_off = place(static_cast<size_t>(max_pairs) * i_pad * sizeof(float));
-
-    // Region C: lifetime-shared between pre-down buffers {x_f32, logits, scratch} and pair_out
-    const size_t region_c_base = align_up(cur, kAlign);
-    size_t pre_cur = region_c_base;
-    auto place_pre = [&](size_t bytes) -> size_t {
-      pre_cur = align_up(pre_cur, kAlign);
-      const size_t off = pre_cur;
-      pre_cur += bytes;
-      return off;
-    };
-    p.layout.x_f32_off         = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
-    p.layout.logits_off        = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
-    p.layout.group_scratch_off = place_pre(static_cast<size_t>(p.scratch_elems) * sizeof(int32_t));
-
-    p.layout.pair_out_off = region_c_base;
-    const size_t post_end = region_c_base + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
-
-    p.layout.total_bytes = align_up(std::max(pre_cur, post_end), kAlign);
+    const auto vpu = build_vpu_layout(cfg, local_e, max_pairs, max_groups, i_pad, h_pad);
+    p.scratch_elems = vpu.scratch_elems;
+    p.uses_slm_grouping = vpu.uses_slm;
+    p.layout = vpu.layout;
     p.workspace_bytes = p.layout.total_bytes;
     p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);
     return p;
   }
 
-  // HybridMme layout
-  const uint64_t scratch_elems64 = static_cast<uint64_t>(local_e) + 3ull * max_pairs;
-  if (scratch_elems64 > kMaxI32) {
-    throw std::invalid_argument("MoePlan: hybrid routing scratch exceeds INT32_MAX");
-  }
-  const uint32_t mme_tok_stride = align_up_u32(mme_cap + 1u, 64u);
-  const uint32_t mme_pair_stride = 64u;  // 256B per token (top_k <= 64) for 24-core disjointness
-  p.scratch_elems = static_cast<uint32_t>(scratch_elems64);
+  p.scratch_elems = hsched.scratch_elems;
   p.uses_slm_grouping = true;
   p.mme_cap = mme_cap;
-  p.mme_tok_stride = mme_tok_stride;
-  p.mme_pair_stride = mme_pair_stride;
+  p.mme_tok_stride = hsched.mme_tok_stride;
+  p.mme_pair_stride = hsched.mme_pair_stride;
   p.mme_chunk_experts = hsched.chunk_experts;
   p.mme_fp8_w13_grp = hsched.fp8_w13_grp;
   p.mme_fp8_w2_grp = hsched.fp8_w2_grp;
-
-  // Region A: persistent metadata live across Phase 1 (route), Phase 2 (MME), Phase 3 (overflow)
-  p.layout.group_meta_off    = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-  p.layout.pair_map_off      = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
-  p.layout.topk_weights_off  = place(static_cast<size_t>(max_pairs) * sizeof(float));
-  p.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-  p.layout.mme_tok_off       = place(static_cast<size_t>(local_e) * mme_tok_stride * sizeof(int32_t));
-  p.layout.mme_pair_slot_off = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
-
-  const size_t shared_base = align_up(cur, kAlign);
-
-  // Phase 0/1: logits + hybrid routing scratch (dead before Phase 2 starts)
-  size_t p01 = shared_base;
-  auto place_p01 = [&](size_t bytes) -> size_t {
-    p01 = align_up(p01, kAlign);
-    const size_t off = p01;
-    p01 += bytes;
-    return off;
-  };
-  p.layout.logits_off        = place_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
-  p.layout.group_scratch_off = place_p01(static_cast<size_t>(p.scratch_elems) * sizeof(int32_t));
-
-  // Phase 2: HybridMme chunk + 2-slot FP8 weight ping-pong buffers (dead after final chunk writes `out`).
-  // Layout order places scatter-final live buffers {mme_out_acc, mme_chunk_dn} FIRST starting at
-  // shared_base so Phase 3's conditional x_bf16->x_f32 cast (placed at max(inter_act_end,
-  // scatter_live_end)) can run BEFORE moe_mme_scatter_final writes `out`, preserving exact
-  // x_bf16 == out & residual == out in-place semantics even when overflow fires!
-  size_t p2 = shared_base;
-  auto place_p2 = [&](size_t bytes) -> size_t {
-    p2 = align_up(p2, kAlign);
-    const size_t off = p2;
-    p2 += bytes;
-    return off;
-  };
-  const uint32_t num_chunks = div_ceil_u32(local_e, p.mme_chunk_experts);
-  const uint32_t rows_c = p.mme_chunk_experts * mme_cap;
-  if (num_chunks > 1u) {
-    p.layout.mme_out_acc_off = place_p2(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
-  }
-  const size_t io_base = align_up(p2, kAlign);
-  p.layout.mme_chunk_x_off = io_base;
-  const size_t chunk_x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
-  p.layout.mme_chunk_gu_off = align_up(io_base + chunk_x_b, kAlign);
-  const size_t gu_end = p.layout.mme_chunk_gu_off +
-                        static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
-  p.layout.mme_chunk_dn_off = io_base;
-  const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
-  const size_t scatter_live_end = align_up(dn_end, kAlign);
-  p2 = align_up(std::max(gu_end, dn_end), kAlign);
-
-  p.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);
-  if (is_fp8) {
-    const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
-    const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
-    const size_t slot_b = std::max(static_cast<size_t>(p.mme_fp8_w13_grp) * w13_e_bf,
-                                   static_cast<size_t>(p.mme_fp8_w2_grp) * w2_e_bf);
-    p.layout.mme_w_slot0_off = place_p2(slot_b);
-    p.layout.mme_w_slot1_off = place_p2(slot_b);
-  }
-  const size_t p2_end = align_up(p2, kAlign);
-
-  // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
-  // x_f32 starts at max(inter_act_end, scatter_live_end) so it is strictly disjoint from
-  // BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
-  p.layout.inter_act_off = shared_base;
-  const size_t inter_act_end =
-      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
-  p.layout.x_f32_off = std::max(inter_act_end, scatter_live_end);
-  p.layout.pair_out_off = inter_act_end;
-  const size_t x_f32_end =
-      p.layout.x_f32_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float);
-  const size_t pair_out_end =
-      p.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
-  const size_t p3_end = align_up(std::max(x_f32_end, pair_out_end), kAlign);
-
-  p.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);
+  p.layout = hsched.layout;
   p.workspace_bytes = p.layout.total_bytes;
   p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);
   return p;

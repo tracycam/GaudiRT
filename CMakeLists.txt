@@ -45,6 +45,7 @@ add_executable(test_00_ops_host_unit
 )
 target_include_directories(test_00_ops_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/ops
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
 target_link_libraries(test_00_ops_host_unit PRIVATE Threads::Threads)

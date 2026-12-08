@@ -1108,6 +1108,98 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         verify_close("2m. BF16 I=700 T=64 Auto->VPU vs FP64", got7, ref7, 2.5e-2, 2.5e-2);
       }
     }
+
+    // 2n. Full-layout candidate selection silicon regression:
+    //     BF16 T=2048, H=2048, I=768, E=32, K=2 MUST select B=8 HybridMme (46.055 MiB <= 48 MiB SRAM)
+    //     and run with ZERO hbm_workspace, zero NaNs across all 4,194,304 elements, matching FP64!
+    {
+      constexpr uint32_t T2k = 2048u, E2k = 32u, K2k = 2u;
+      MoeConfig c2k{};
+      c2k.num_tokens = T2k; c2k.hidden_dim = H; c2k.inter_dim = I;
+      c2k.num_experts = E2k; c2k.top_k = K2k;
+      c2k.quant_mode = MoeQuantMode::BF16;
+      c2k.exec_mode = MoeExecMode::Auto;
+      const auto p2k = MoePlan::plan(c2k);
+      if (p2k.resolved_mode != MoeExecMode::HybridMme ||
+          p2k.mme_chunk_experts != 8u || !p2k.fits_in_sram) {
+        fail_msg("2n. BF16 T=2048 E=32 K=2 SRAM plan", "did not select B=8 SRAM-resident HybridMme");
+      } else {
+        std::vector<uint16_t> hx2k(static_cast<size_t>(T2k) * H);
+        for (size_t i = 0; i < hx2k.size(); ++i) hx2k[i] = f32_to_bf16(rrng.uniform(0.7f));
+        auto dx2k = dev.alloc_hbm(hx2k.size() * 2u);
+        auto dout2k = dev.alloc_hbm(hx2k.size() * 2u);
+        dev.copy_h2d(dx2k.addr(), hx2k.data(), hx2k.size() * 2u);
+        dev.memset_u32(dout2k.addr(), 0x7FC07FC0u, hx2k.size() * 2u);
+
+        // Reuse first E2k=32 experts from d_w13_bf16 / d_w2_bf16 / d_wr, ZERO hbm_workspace!
+        moe_block(stream, cache, sram, p2k,
+                  dx2k.addr(), d_wr.addr(), AddrRef{},
+                  d_w13_bf16.addr(), AddrRef{},
+                  d_w2_bf16.addr(), AddrRef{},
+                  dx2k.addr(), dout2k.addr());
+        stream.sync();
+
+        std::vector<uint16_t> ho2k(hx2k.size());
+        dev.copy_d2h(ho2k.data(), dout2k.addr(), ho2k.size() * 2u);
+        size_t non_fin2k = 0u;
+        for (uint16_t b : ho2k) {
+          if (!std::isfinite(bf16_to_f32(b))) ++non_fin2k;
+        }
+        if (non_fin2k != 0u) {
+          fail_msg("2n. BF16 T=2048 E=32 K=2 SRAM-only", "non-finite / unwritten NaN detected");
+        } else {
+          const std::vector<uint32_t> chk2k = {0, 1, 511, 1024, 1535, 2047};
+          std::vector<double> logits2k(chk2k.size() * E2k, 0.0);
+          for (size_t ci = 0; ci < chk2k.size(); ++ci) {
+            const uint32_t t = chk2k[ci];
+            for (uint32_t e = 0; e < E2k; ++e) {
+              double a = 0.0;
+              for (uint32_t h = 0; h < H; ++h) {
+                a += static_cast<double>(bf16_to_f32(hx2k[static_cast<size_t>(t) * H + h])) *
+                     static_cast<double>(bf16_to_f32(h_wr[static_cast<size_t>(e) * H + h]));
+              }
+              logits2k[ci * E2k + e] = a;
+            }
+          }
+          std::vector<double> tw2k;
+          std::vector<int32_t> tid2k;
+          router_topk_ref_f64(logits2k, nullptr, static_cast<uint32_t>(chk2k.size()), E2k, K2k,
+                              MoeScoringMode::Softmax, true, 1.0f, tw2k, tid2k);
+          std::vector<double> ref2k(chk2k.size() * H, 0.0);
+          std::vector<float> got2k(chk2k.size() * H);
+          std::vector<double> g2k(I), u2k(I), a2k(I);
+          for (size_t ci = 0; ci < chk2k.size(); ++ci) {
+            const uint32_t t = chk2k[ci];
+            for (uint32_t h = 0; h < H; ++h) {
+              got2k[ci * H + h] = bf16_to_f32(ho2k[static_cast<size_t>(t) * H + h]);
+              ref2k[ci * H + h] = static_cast<double>(bf16_to_f32(hx2k[static_cast<size_t>(t) * H + h]));
+            }
+            for (uint32_t sl = 0; sl < K2k; ++sl) {
+              const int32_t eid = tid2k[ci * K2k + sl];
+              const double rw = tw2k[ci * K2k + sl];
+              std::fill(g2k.begin(), g2k.end(), 0.0);
+              std::fill(u2k.begin(), u2k.end(), 0.0);
+              const size_t e13 = static_cast<size_t>(eid) * H * N13;
+              const size_t e2  = static_cast<size_t>(eid) * I * H;
+              for (uint32_t h = 0; h < H; ++h) {
+                const double xv = static_cast<double>(bf16_to_f32(hx2k[static_cast<size_t>(t) * H + h]));
+                const uint16_t* wr = h_w13_bf16.data() + e13 + static_cast<size_t>(h) * N13;
+                for (uint32_t i = 0; i < I; ++i) {
+                  g2k[i] += xv * static_cast<double>(bf16_to_f32(wr[i]));
+                  u2k[i] += xv * static_cast<double>(bf16_to_f32(wr[I + i]));
+                }
+              }
+              for (uint32_t i = 0; i < I; ++i) a2k[i] = act_ref_f64(g2k[i], u2k[i], MoeActMode::SiLU, 0.0) * rw;
+              for (uint32_t i = 0; i < I; ++i) {
+                const uint16_t* wr = h_w2_bf16.data() + e2 + static_cast<size_t>(i) * H;
+                for (uint32_t h = 0; h < H; ++h) ref2k[ci * H + h] += a2k[i] * static_cast<double>(bf16_to_f32(wr[h]));
+              }
+            }
+          }
+          verify_close("2n. BF16 T=2048 E=32 K=2 B=8 SRAM (46.1M)", got2k, ref2k, 2.5e-2, 2.5e-2);
+        }
+      }
+    }
   }
 
   // ===========================================================================
@@ -1223,17 +1315,25 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     auto ex_1s = capture_plan(plan_1s, d_outA.addr());
     auto ex_2s = capture_plan(plan_2s, d_outB.addr());
 
-    // Bit-exactness parity between 1-slot serial and 2-slot ping-pong
-    dev.memset_u32(d_outA.addr(), 0x7FC07FC0u, static_cast<size_t>(T) * H * 2u);
-    dev.memset_u32(d_outB.addr(), 0x7FC07FC0u, static_cast<size_t>(T) * H * 2u);
+    // Bit-exactness & finiteness parity between 1-slot serial and 2-slot ping-pong
+    // Pre-fill with TWO DISTINCT NaN bit patterns so any shared missed write triggers both checks!
+    dev.memset_u32(d_outA.addr(), 0x7FC17FC1u, static_cast<size_t>(T) * H * 2u);
+    dev.memset_u32(d_outB.addr(), 0x7FC27FC2u, static_cast<size_t>(T) * H * 2u);
     stream.launch(ex_1s);
     stream.launch(ex_2s);
     stream.sync();
     std::vector<uint16_t> h1(static_cast<size_t>(T) * H), h2(static_cast<size_t>(T) * H);
     dev.copy_d2h(h1.data(), d_outA.addr(), h1.size() * 2u);
     dev.copy_d2h(h2.data(), d_outB.addr(), h2.size() * 2u);
-    if (h1 != h2) {
-      fail_msg("3-pp. 1-slot vs 2-slot FP8 bit parity", "outputs differ");
+    size_t bit_diffs = 0u, non_fin = 0u;
+    for (size_t i = 0; i < h1.size(); ++i) {
+      if (h1[i] != h2[i]) ++bit_diffs;
+      if (!std::isfinite(bf16_to_f32(h1[i])) || !std::isfinite(bf16_to_f32(h2[i]))) ++non_fin;
+    }
+    if (bit_diffs != 0u || non_fin != 0u) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "bit_diffs=%zu/%zu non_fin=%zu", bit_diffs, h1.size(), non_fin);
+      fail_msg("3-pp. 1-slot vs 2-slot FP8 bit parity", buf);
     }
 
     auto measure = [&](const GraphExec& ex) {
@@ -1251,8 +1351,10 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     const double a2 = measure(ex_1s);
     const double u_1s = 0.5 * (a1 + a2);
     const double u_2s = 0.5 * (b1 + b2);
-    std::printf("  BlockFP8 T=%3u ABBA | 1-slot serial = %7.1f us | 2-slot PP = %7.1f us | saved = %5.1f us (%.2fx) | bit_diffs=0/%zu\n",
-                T, u_1s, u_2s, u_1s - u_2s, u_1s / u_2s, h1.size());
+    std::printf("  BlockFP8 T=%3u ABBA | 1-slot serial = %7.1f us | 2-slot PP = %7.1f us | saved = %5.1f us (%.2fx) | bit_diffs=%zu/%zu non_fin=%zu [%s]\n",
+                T, u_1s, u_2s, u_1s - u_2s, u_1s / u_2s,
+                bit_diffs, h1.size(), non_fin,
+                (bit_diffs == 0u && non_fin == 0u) ? "PASS" : "FAIL");
   }
 }
 

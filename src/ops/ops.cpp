@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/ops.hpp"
+#include "moe_residual.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1732,32 +1733,7 @@ void cast_bf16_to_f32_internal(Stream& stream, KernelCache& cache,
   launch_pointwise(stream, cache, spec, {in_bf16}, {out_f32}, rows, cols);
 }
 
-uint32_t resolve_moe_residual_mode(AddrRef residual, AddrRef out, size_t out_bytes) {
-  if (!has_addr(residual)) return 0u;
-  const bool same_domain =
-      (residual.is_patched() == out.is_patched()) &&
-      (!residual.is_patched() ||
-       (residual.graph_id == out.graph_id && residual.patch_id == out.patch_id));
-  if (!same_domain) return 2u;  // Distinct domains -> L0 intra-op alias guard validates at launch().
-  if (residual.is_patched()) {
-    if (residual.patch_offset == out.patch_offset) return 1u;  // Exact in-place same PatchSlot!
-    const int64_t a0 = residual.patch_offset;
-    const int64_t b0 = out.patch_offset;
-    const int64_t diff = (a0 > b0) ? (a0 - b0) : (b0 - a0);
-    if (static_cast<uint64_t>(diff) < static_cast<uint64_t>(out_bytes)) {
-      throw std::invalid_argument(
-          "moe_block: residual and out partially overlap within the same PatchSlot");
-    }
-    return 2u;
-  }
-  if (residual.addr == out.addr) return 1u;  // Exact in-place fixed address!
-  const uint64_t diff = (residual.addr > out.addr) ? (residual.addr - out.addr)
-                                                   : (out.addr - residual.addr);
-  if (diff < static_cast<uint64_t>(out_bytes)) {
-    throw std::invalid_argument("moe_block: residual and out partially overlap");
-  }
-  return 2u;
-}
+using detail::resolve_moe_residual_mode;
 
 void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                                   const MoePlan& plan,
