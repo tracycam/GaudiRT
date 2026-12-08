@@ -1732,6 +1732,33 @@ void cast_bf16_to_f32_internal(Stream& stream, KernelCache& cache,
   launch_pointwise(stream, cache, spec, {in_bf16}, {out_f32}, rows, cols);
 }
 
+uint32_t resolve_moe_residual_mode(AddrRef residual, AddrRef out, size_t out_bytes) {
+  if (!has_addr(residual)) return 0u;
+  const bool same_domain =
+      (residual.is_patched() == out.is_patched()) &&
+      (!residual.is_patched() ||
+       (residual.graph_id == out.graph_id && residual.patch_id == out.patch_id));
+  if (!same_domain) return 2u;  // Distinct domains -> L0 intra-op alias guard validates at launch().
+  if (residual.is_patched()) {
+    if (residual.patch_offset == out.patch_offset) return 1u;  // Exact in-place same PatchSlot!
+    const int64_t a0 = residual.patch_offset;
+    const int64_t b0 = out.patch_offset;
+    const int64_t diff = (a0 > b0) ? (a0 - b0) : (b0 - a0);
+    if (static_cast<uint64_t>(diff) < static_cast<uint64_t>(out_bytes)) {
+      throw std::invalid_argument(
+          "moe_block: residual and out partially overlap within the same PatchSlot");
+    }
+    return 2u;
+  }
+  if (residual.addr == out.addr) return 1u;  // Exact in-place fixed address!
+  const uint64_t diff = (residual.addr > out.addr) ? (residual.addr - out.addr)
+                                                   : (out.addr - residual.addr);
+  if (diff < static_cast<uint64_t>(out_bytes)) {
+    throw std::invalid_argument("moe_block: residual and out partially overlap");
+  }
+  return 2u;
+}
+
 void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                                   const MoePlan& plan,
                                   AddrRef ws_base,
@@ -1739,6 +1766,7 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                                   AddrRef topk_ids, AddrRef topk_weights,
                                   AddrRef w13, AddrRef w13_scale,
                                   AddrRef w2, AddrRef w2_scale,
+                                  AddrRef residual, uint32_t res_mode,
                                   AddrRef out,
                                   bool emit_x_cast) {
   const auto& cfg = plan.cfg;
@@ -1835,17 +1863,24 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                lp);
   }
 
-  // 5. 24-core deterministic token-parallel reduction over pair_out -> out [T, H].
+  // 5. 24-core deterministic token-parallel reduction over pair_out (+ fused residual) -> out [T, H].
   {
     const uint32_t n_hb = div_ceil(H, 256u);
     const uint32_t hb_per_tile = (T >= kNumTpcCores) ? n_hb : 1u;
     const uint32_t n_hb_tiles = div_ceil(n_hb, hb_per_tile);
     TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
-    lp.srfs = {SrfArg(hb_per_tile), SrfArg(0u), SrfArg(K)};
+    lp.srfs = {SrfArg(hb_per_tile), SrfArg(res_mode), SrfArg(K)};
+    const TensorDesc res_desc = (res_mode == 2u)
+        ? TensorDesc::read(residual, cfg.out_dtype, {H, T})
+        : TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u});
+    const TensorDesc out_desc = (res_mode == 1u)
+        ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
+        : TensorDesc::write(out, cfg.out_dtype, {H, T});
     stream.tpc(k_acc,
                {TensorDesc::read(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs}),
                 TensorDesc::read(ws_pair_map, DType::INT32, {K, T}),
-                TensorDesc::write(out, cfg.out_dtype, {H, T})},
+                res_desc,
+                out_desc},
                lp);
   }
 }
@@ -1857,6 +1892,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               AddrRef topk_ids, AddrRef topk_weights,
                               AddrRef w13, AddrRef w13_scale,
                               AddrRef w2, AddrRef w2_scale,
+                              AddrRef residual, uint32_t res_mode,
                               AddrRef out) {
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
@@ -1988,6 +2024,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     }
 
     // 2b. Gate+Up MME GEMMs: ws_chunk_x[b] @ w13[e0 + b] -> ws_chunk_gu[b] (FP32)
+    const bool use_fp8_ping_pong = (lay.mme_w_slot1_off != lay.mme_w_slot0_off);
     if (!is_fp8) {
       for (uint32_t b = 0u; b < b_len; ++b) {
         GemmParams g1{};
@@ -1997,6 +2034,21 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g1.M = M_cap; g1.N = N13; g1.K = H;
         g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
         stream.gemm(g1);
+      }
+    } else if (!use_fp8_ping_pong) {
+      const uint32_t grp = plan.mme_fp8_w13_grp;
+      for (uint32_t b = 0u; b < b_len; b += grp) {
+        const uint32_t cur_cnt = std::min(grp, b_len - b);
+        emit_fp8_deq(w13, w13_scale, N13, H, ws_w_slot0, e0 + b, cur_cnt);
+        for (uint32_t j = 0u; j < cur_cnt; ++j) {
+          GemmParams g1{};
+          g1.addr_a = ws_chunk_x + static_cast<int64_t>(b + j) * x_slot_bytes;
+          g1.addr_b = ws_w_slot0 + static_cast<int64_t>(j) * w13_e_bf_bytes;
+          g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b + j) * gu_slot_bytes;
+          g1.M = M_cap; g1.N = N13; g1.K = H;
+          g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
+          stream.gemm(g1);
+        }
       }
     } else {
       const uint32_t grp = plan.mme_fp8_w13_grp;
@@ -2043,6 +2095,21 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
         stream.gemm(g2);
       }
+    } else if (!use_fp8_ping_pong) {
+      const uint32_t grp = plan.mme_fp8_w2_grp;
+      for (uint32_t b = 0u; b < b_len; b += grp) {
+        const uint32_t cur_cnt = std::min(grp, b_len - b);
+        emit_fp8_deq(w2, w2_scale, H, I, ws_w_slot0, e0 + b, cur_cnt);
+        for (uint32_t j = 0u; j < cur_cnt; ++j) {
+          GemmParams g2{};
+          g2.addr_a = ws_chunk_act + static_cast<int64_t>(b + j) * act_slot_bytes;
+          g2.addr_b = ws_w_slot0 + static_cast<int64_t>(j) * w2_e_bf_bytes;
+          g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b + j) * dn_slot_bytes;
+          g2.M = M_cap; g2.N = H; g2.K = I;
+          g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
+          stream.gemm(g2);
+        }
+      }
     } else {
       const uint32_t grp = plan.mme_fp8_w2_grp;
       emit_fp8_deq(w2, w2_scale, H, I, ws_w_slot0, e0, std::min(grp, b_len));
@@ -2069,14 +2136,14 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     // 2e. Deterministic token-parallel weighted scatter-accumulate
     const bool is_first = (e0 == 0u);
     const bool is_last  = (e0 + b_len >= E);
-    TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
-    lp.srfs = {
-        SrfArg(e0 * M_cap),
-        SrfArg((e0 + b_len) * M_cap),
-        SrfArg(is_first ? 1u : 0u),
-        SrfArg(hb_per_tile),
-    };
     if (!is_last) {
+      TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
+      lp.srfs = {
+          SrfArg(e0 * M_cap),
+          SrfArg((e0 + b_len) * M_cap),
+          SrfArg(is_first ? 1u : 0u),
+          SrfArg(hb_per_tile),
+      };
       const TensorDesc acc_desc = is_first
           ? TensorDesc::write(ws_out_acc, DType::FP32, {H, T})
           : TensorDesc::read_write(ws_out_acc, DType::FP32, {H, T});
@@ -2087,29 +2154,51 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                   acc_desc},
                  lp);
     } else {
+      // Emit conditional x_bf16 -> ws_x_f32 cast BEFORE scatter_final writes `out`!
+      // ws_x_f32 is strictly disjoint from {ws_out_acc, ws_chunk_dn}, so:
+      //   - x_bf16 == out (same fixed addr or same PatchSlot) gets an automatic WAR barrier
+      //     and reads original x_bf16 before scatter_final writes `out`;
+      //   - distinct PatchSlots (px, po) bound to overlapping memory are rejected by L0's
+      //     inter-op cross-domain alias check between cast_ovf(R(px)) and scatter_final(W(po)).
+      {
+        TpcLaunchParams lp_c = make_row_launch(T);
+        stream.tpc(k_cast_ovf,
+                   {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
+                    TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                    TensorDesc::write(ws_x_f32, DType::FP32, {H, T})},
+                   lp_c);
+      }
+
+      TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
+      lp.srfs = {
+          SrfArg(e0 * M_cap),
+          SrfArg((e0 + b_len) * M_cap),
+          SrfArg(is_first ? 1u : 0u),
+          SrfArg(hb_per_tile),
+          SrfArg(res_mode),
+      };
       const TensorDesc acc_desc = is_first
           ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u})
           : TensorDesc::read(ws_out_acc, DType::FP32, {H, T});
+      const TensorDesc res_desc = (res_mode == 2u)
+          ? TensorDesc::read(residual, cfg.out_dtype, {H, T})
+          : TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u});
+      const TensorDesc out_desc = (res_mode == 1u)
+          ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
+          : TensorDesc::write(out, cfg.out_dtype, {H, T});
       stream.tpc(k_sc_fin,
                  {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
                   TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
                   TensorDesc::read(topk_weights, DType::FP32, {K, T}),
                   acc_desc,
-                  TensorDesc::write(out, cfg.out_dtype, {H, T})},
+                  res_desc,
+                  out_desc},
                  lp);
     }
   }
 
   // Phase 3: Zero-Drop VPU Overflow Fallback (exits in ~1-2 us per stage when ovf_groups == 0).
-  // Reuses shared_base cleanly after Phase 2 flushes `out`.
-  {
-    TpcLaunchParams lp = make_row_launch(T);
-    stream.tpc(k_cast_ovf,
-               {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
-                TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::write(ws_x_f32, DType::FP32, {H, T})},
-               lp);
-  }
+  // ws_x_f32 was already populated conditionally before scatter_final wrote `out`.
   const DType w_dt = is_fp8 ? DType::FP8_143 : DType::BF16;
   const TensorDesc w13_desc = TensorDesc::read(w13, w_dt, {N13, H, E});
   const TensorDesc w13_sc_desc = is_fp8
@@ -2148,10 +2237,11 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   }
   {
     TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
-    lp.srfs = {SrfArg(hb_per_tile), SrfArg(1u), SrfArg(K)};  // add_to_out = 1 (skips non-overflow tokens)
+    lp.srfs = {SrfArg(hb_per_tile), SrfArg(1u), SrfArg(K)};  // res_mode = 1 (in-place additive overflow merge)
     stream.tpc(k_acc,
                {TensorDesc::read(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs}),
                 TensorDesc::read(ws_pair_map, DType::INT32, {pair_stride, T}),
+                TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u}),
                 TensorDesc::read_write(out, cfg.out_dtype, {H, T})},
                lp);
   }
@@ -2210,11 +2300,12 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
 
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
-                             topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, out);
+                             topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
+                             AddrRef{}, 0u, out);
   } else {
     run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
                                  topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
-                                 out, /*emit_x_cast=*/true);
+                                 AddrRef{}, 0u, out, /*emit_x_cast=*/true);
   }
 }
 
@@ -2229,7 +2320,14 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   if (!has_addr(x_bf16) || !has_addr(w_router_bf16) || !has_addr(out)) {
     throw std::invalid_argument("moe_block: null device address");
   }
+  if ((plan.cfg.hidden_dim % 8u) != 0u) {
+    throw std::invalid_argument(
+        "moe_block: hidden_dim must be a multiple of 8 for Router BF16 MME GEMM");
+  }
   validate_moe_weights(plan, w13, w13_scale, w2, w2_scale, "moe_block");
+  const size_t out_bytes = static_cast<size_t>(plan.cfg.num_tokens) * plan.cfg.hidden_dim *
+                           dtype_size(plan.cfg.out_dtype);
+  const uint32_t res_mode = resolve_moe_residual_mode(residual, out, out_bytes);
 
   const size_t sram_mark = sram.mark();
   struct SramGuard {
@@ -2271,7 +2369,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   }
 
   // 2. Overlap x_bf16 -> x_f32 cast on 24xTPC concurrently with Router GEMM in VpuStreaming
-  //    (HybridMme consumes x_bf16 directly on 2xMME and only casts conditionally on overflow).
+  //    (HybridMme consumes x_bf16 directly on 2xMME and casts conditionally right before scatter_final).
   if (plan.resolved_mode == MoeExecMode::VpuStreaming) {
     cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_f32, cfg.num_tokens, cfg.hidden_dim);
   }
@@ -2281,19 +2379,15 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                   cfg.num_tokens, cfg.num_experts, cfg.top_k,
                   cfg.scoring_mode, cfg.renormalize, cfg.routed_scale, DType::FP32);
 
-  // 4. Routed experts -> out [T, H]
+  // 4. Routed experts + fused residual writeback -> out [T, H] (no extra residual_add kernel!)
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
-                             ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale, out);
+                             ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
+                             residual, res_mode, out);
   } else {
     run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
-                                 out, /*emit_x_cast=*/false);
-  }
-
-  // 5. Optional residual add in-place on `out`
-  if (has_addr(residual)) {
-    residual_add(stream, cache, out, residual, out, cfg.num_tokens, cfg.hidden_dim, cfg.out_dtype);
+                                 residual, res_mode, out, /*emit_x_cast=*/false);
   }
 }
 

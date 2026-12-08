@@ -566,21 +566,63 @@ void test_attention_and_argmax_plan() {
               h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
           "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, 100% <= 48 MiB SRAM)");
 
+    // Verify x_f32 is strictly disjoint from BOTH inter_act and scatter-final's live chunk_dn!
+    {
+      const size_t ia_bytes = static_cast<size_t>(h512_fp8.max_pairs) * h512_fp8.i_pad * 4u;
+      const size_t dn_bytes =
+          static_cast<size_t>(h512_fp8.mme_chunk_experts) * h512_fp8.mme_cap * 2048u * 4u;
+      CHECK(h512_fp8.layout.x_f32_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
+                h512_fp8.layout.x_f32_off >= h512_fp8.layout.mme_chunk_dn_off + dn_bytes,
+            "HybridMme x_f32 is strictly disjoint from inter_act and scatter-final chunk_dn");
+    }
+
+    // EP=4 shard load estimation: expected tokens/expert is global (T*K/num_experts),
+    // invariant to local_experts so EP sharding never overestimates load or inflates mme_cap!
+    {
+      MoeConfig ep = cfg;
+      ep.quant_mode = MoeQuantMode::BF16;
+      ep.exec_mode = MoeExecMode::Auto;
+      ep.local_begin = 96;
+      ep.local_experts = 32;  // EP=4 out of E=128
+      ep.num_tokens = 16;     // T*K = 128 -> global avg = 1.0 (< 2.0) -> must stay VPU!
+      CHECK(MoePlan::plan(ep).resolved_mode == MoeExecMode::VpuStreaming,
+            "EP=4 T=16 uses global avg (1.0/exp) and stays VpuStreaming");
+      ep.num_tokens = 256;    // T*K = 2048 -> global avg = 16 -> mme_cap = 32 (not 96!)
+      const auto ep256 = MoePlan::plan(ep);
+      CHECK(ep256.resolved_mode == MoeExecMode::HybridMme && ep256.mme_cap == 32u,
+            "EP=4 T=256 picks HybridMme with global-calibrated mme_cap=32 (no 4x inflation)");
+    }
+
     // T=1024 exceeds 48 MiB SRAM -> fits_in_sram == false (requires explicit hbm_workspace)
     cfg.num_tokens = 1024;
     const auto p1024 = MoePlan::plan(cfg);
     CHECK(!p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
           "Qwen3-30B-A3B T=1024 cleanly signals fits_in_sram == false");
 
-    // Fail-fast guards: BlockFP8_128 inter_dim%64!=0, EP out-of-range, top_k>num_experts
+    // Fail-fast guards: BlockFP8_128 inter_dim%64!=0, MME K%8 alignment on I=700 & H=2044, EP range
     MoeConfig bad = cfg;
     bad.num_tokens = 16; bad.inter_dim = 700;
     CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
           "Reject BlockFP8_128 with inter_dim % 64 != 0");
     bad.quant_mode = MoeQuantMode::BF16;
-    const auto p_bf_odd = MoePlan::plan(bad);
-    CHECK(p_bf_odd.i_pad == 704u, "BF16 supports arbitrary inter_dim with 64-elem i_pad");
-    bad.local_begin = 96; bad.local_experts = 64;
+    bad.exec_mode = MoeExecMode::Auto;
+    const auto p_bf_odd16 = MoePlan::plan(bad);
+    CHECK(p_bf_odd16.resolved_mode == MoeExecMode::VpuStreaming && p_bf_odd16.i_pad == 704u,
+          "BF16 I=700 T=16 Auto selects VpuStreaming with i_pad=704");
+    bad.num_tokens = 64;  // Large batch where aligned shapes switch to HybridMme!
+    const auto p_bf_odd64 = MoePlan::plan(bad);
+    CHECK(p_bf_odd64.resolved_mode == MoeExecMode::VpuStreaming,
+          "BF16 I=700 T=64 Auto stays VpuStreaming (never selects unexecutable HybridMme K%8!=0)");
+    bad.exec_mode = MoeExecMode::HybridMme;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
+          "Explicit HybridMme rejects inter_dim=700 (not multiple of 8)");
+    bad.inter_dim = 768; bad.hidden_dim = 2044;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
+          "Explicit HybridMme rejects hidden_dim=2044 (not multiple of 8)");
+    bad.exec_mode = MoeExecMode::Auto;
+    CHECK(MoePlan::plan(bad).resolved_mode == MoeExecMode::VpuStreaming,
+          "BF16 H=2044 T=64 Auto stays VpuStreaming");
+    bad.hidden_dim = 2048; bad.local_begin = 96; bad.local_experts = 64;
     CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
           "Reject EP [local_begin, local_begin+local_experts) > num_experts");
   }

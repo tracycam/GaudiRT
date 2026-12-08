@@ -51,6 +51,13 @@ HybridSchedule eval_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e, uint
   if (num_chunks > 1u) {
     bump(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
   }
+  const size_t io_base = align_up(cur, kAlign);
+  const size_t x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
+  const size_t gu_off = align_up(io_base + x_b, kAlign);
+  const size_t gu_end = gu_off + static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
+  const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
+  cur = align_up(std::max(gu_end, dn_end), kAlign);
+  bump(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);  // chunk_act BF16
   if (is_fp8) {
     const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
     const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
@@ -59,16 +66,9 @@ HybridSchedule eval_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e, uint
     bump(slot_b);
     bump(slot_b);
   }
-  bump(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);  // chunk_act BF16
+  const size_t phase2_bytes = align_up(cur, kAlign);
 
-  const size_t io_base = align_up(cur, kAlign);
-  const size_t x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
-  const size_t gu_off = align_up(io_base + x_b, kAlign);
-  const size_t gu_end = gu_off + static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
-  const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
-  const size_t phase2_bytes = align_up(std::max(gu_end, dn_end), kAlign);
-
-  // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf + res).
+  // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
   uint32_t deq_ops = 0u;
   if (is_fp8) {
     for (uint32_t e0 = 0u; e0 < local_e; e0 += B) {
@@ -76,7 +76,7 @@ HybridSchedule eval_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e, uint
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
     }
   }
-  const uint32_t est_tpc = 9u + 3u * num_chunks + deq_ops;
+  const uint32_t est_tpc = 8u + 3u * num_chunks + deq_ops;
   const uint32_t est_mme = 1u + 2u * local_e;
 
   return HybridSchedule{B, is_fp8 ? w13_grp : 0u, is_fp8 ? w2_grp : 0u,
@@ -140,14 +140,24 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   }
 
   // Decide execution mode (VpuStreaming vs HybridMme).
+  // Gaudi2 BF16 MME requires K to be a multiple of 8 (CD granularity):
+  // GateUp uses K = hidden_dim and Down uses K = inter_dim.
   const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+  const bool mme_dims_aligned =
+      ((cfg.hidden_dim % 8u) == 0u) && ((cfg.inter_dim % 8u) == 0u);
   MoeExecMode resolved = cfg.exec_mode;
+  if (resolved == MoeExecMode::HybridMme && !mme_dims_aligned) {
+    throw std::invalid_argument(
+        "MoePlan: HybridMme requires hidden_dim and inter_dim to be multiples of 8");
+  }
   if (resolved == MoeExecMode::Auto) {
-    // Silicon-calibrated crossover on Gaudi2:
-    //   - BF16: HybridMme beats VpuStreaming once avg tokens/local_expert >= 2 (T >= 16)
-    //   - BlockFP8_128: HybridMme beats VpuStreaming once avg tokens/local_expert >= 4 (T >= 16)
-    const uint64_t thresh = is_fp8 ? (4ull * local_e) : (2ull * local_e);
-    resolved = (cfg.num_tokens >= 16u && max_pairs64 >= thresh)
+    // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
+    // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
+    //   - BF16: HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
+    //   - BlockFP8_128: HybridMme beats VpuStreaming once avg tokens/expert >= 4 (T >= 16)
+    const uint64_t thresh =
+        is_fp8 ? (4ull * cfg.num_experts) : (2ull * cfg.num_experts);
+    resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme
                    : MoeExecMode::VpuStreaming;
   }
@@ -163,7 +173,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
         mme_cap = cfg.mme_capacity;
       }
     } else {
-      const uint32_t avg = div_ceil_u32(max_pairs, local_e);
+      const uint32_t avg = div_ceil_u32(max_pairs, cfg.num_experts);
       const uint32_t target = (avg >= 64u) ? std::min<uint32_t>(128u, align_up_u32((avg * 3u) / 2u, 16u))
                                            : std::clamp(align_up_u32(std::max(avg * 2u, 16u), 16u), 16u, 64u);
       mme_cap = std::min(target, max_pairs);
@@ -336,7 +346,11 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.layout.logits_off        = place_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
   p.layout.group_scratch_off = place_p01(static_cast<size_t>(p.scratch_elems) * sizeof(int32_t));
 
-  // Phase 2: HybridMme chunk + 2-slot FP8 weight ping-pong buffers (dead after final chunk writes `out`)
+  // Phase 2: HybridMme chunk + 2-slot FP8 weight ping-pong buffers (dead after final chunk writes `out`).
+  // Layout order places scatter-final live buffers {mme_out_acc, mme_chunk_dn} FIRST starting at
+  // shared_base so Phase 3's conditional x_bf16->x_f32 cast (placed at max(inter_act_end,
+  // scatter_live_end)) can run BEFORE moe_mme_scatter_final writes `out`, preserving exact
+  // x_bf16 == out & residual == out in-place semantics even when overflow fires!
   size_t p2 = shared_base;
   auto place_p2 = [&](size_t bytes) -> size_t {
     p2 = align_up(p2, kAlign);
@@ -349,15 +363,6 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   if (num_chunks > 1u) {
     p.layout.mme_out_acc_off = place_p2(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
   }
-  if (is_fp8) {
-    const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
-    const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
-    const size_t slot_b = std::max(static_cast<size_t>(p.mme_fp8_w13_grp) * w13_e_bf,
-                                   static_cast<size_t>(p.mme_fp8_w2_grp) * w2_e_bf);
-    p.layout.mme_w_slot0_off = place_p2(slot_b);
-    p.layout.mme_w_slot1_off = place_p2(slot_b);
-  }
-  p.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);
   const size_t io_base = align_up(p2, kAlign);
   p.layout.mme_chunk_x_off = io_base;
   const size_t chunk_x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * 2u;
@@ -366,16 +371,32 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
                         static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
   p.layout.mme_chunk_dn_off = io_base;
   const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
-  const size_t p2_end = align_up(std::max(gu_end, dn_end), kAlign);
+  const size_t scatter_live_end = align_up(dn_end, kAlign);
+  p2 = align_up(std::max(gu_end, dn_end), kAlign);
 
-  // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!)
-  size_t p3 = shared_base;
-  p.layout.inter_act_off = p3;
-  p3 = align_up(p3 + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
-  p.layout.x_f32_off = p3;
-  p.layout.pair_out_off = p3;
-  const size_t x_f32_end = p3 + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float);
-  const size_t pair_out_end = p3 + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+  p.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);
+  if (is_fp8) {
+    const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
+    const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
+    const size_t slot_b = std::max(static_cast<size_t>(p.mme_fp8_w13_grp) * w13_e_bf,
+                                   static_cast<size_t>(p.mme_fp8_w2_grp) * w2_e_bf);
+    p.layout.mme_w_slot0_off = place_p2(slot_b);
+    p.layout.mme_w_slot1_off = place_p2(slot_b);
+  }
+  const size_t p2_end = align_up(p2, kAlign);
+
+  // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
+  // x_f32 starts at max(inter_act_end, scatter_live_end) so it is strictly disjoint from
+  // BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
+  p.layout.inter_act_off = shared_base;
+  const size_t inter_act_end =
+      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
+  p.layout.x_f32_off = std::max(inter_act_end, scatter_live_end);
+  p.layout.pair_out_off = inter_act_end;
+  const size_t x_f32_end =
+      p.layout.x_f32_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float);
+  const size_t pair_out_end =
+      p.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
   const size_t p3_end = align_up(std::max(x_f32_end, pair_out_end), kAlign);
 
   p.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);

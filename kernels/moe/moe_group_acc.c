@@ -2,10 +2,14 @@
 // Deterministic token-parallel accumulator for expert-grouped stream outputs -> BF16 or FP32 [hidden, num_tokens].
 // Processes 256-float blocks per inner iteration (4 parallel 64-float vector loads)
 // and amortizes pair_map scalar reads across h_blocks_per_tile blocks per tile.
-// When add_to_out != 0, operates in additive overflow-merge mode: tokens with zero
-// valid pair_map entries skip touching out_buf completely (zero extra HBM traffic or rounding).
-void main(tensor pair_out, tensor pair_map, tensor out_buf,
-          int h_blocks_per_tile, int add_to_out, int top_k) {
+//
+// res_mode:
+//   0: overwrite out_buf = sum(pair_out) (no residual)
+//   1: in-place additive out_buf += sum(pair_out) (residual == out OR HybridMme overflow merge);
+//      tokens with zero valid pair_map entries skip touching out_buf completely.
+//   2: separate residual out_buf = res_buf + sum(pair_out)
+void main(tensor pair_out, tensor pair_map, tensor res_buf, tensor out_buf,
+          int h_blocks_per_tile, int res_mode, int top_k) {
   const int hidden = get_dim_size(out_buf, 0);
   const int num_tokens = get_dim_size(out_buf, 1);
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
@@ -20,7 +24,7 @@ void main(tensor pair_out, tensor pair_map, tensor out_buf,
       pm[0] += 1;
       if (r >= 0) rows[n_hit++] = r;
     }
-    if (add_to_out != 0 && n_hit == 0) continue;
+    if (res_mode == 1 && n_hit == 0) continue;
 
     for (int hb_tile = begin[0]; hb_tile < end[0]; ++hb_tile) {
       const int b_start = hb_tile * h_blocks_per_tile;
@@ -35,7 +39,7 @@ void main(tensor pair_out, tensor pair_map, tensor out_buf,
           float64 a1 = 0.0f;
           float64 a2 = 0.0f;
           float64 a3 = 0.0f;
-          if (add_to_out != 0) {
+          if (res_mode == 1) {
 #ifdef MOE_ACC_F32
             a0 = v_f32_ld_tnsr_b((int5){h0, tok, 0, 0, 0}, out_buf);
             a1 = v_f32_ld_tnsr_b((int5){h0 + 64, tok, 0, 0, 0}, out_buf);
@@ -46,6 +50,19 @@ void main(tensor pair_out, tensor pair_map, tensor out_buf,
                 v_bf16_ld_tnsr_b((int5){h0, tok, 0, 0, 0}, out_buf), SW_LINEAR);
             float128 e1 = convert_bfloat128_to_float128(
                 v_bf16_ld_tnsr_b((int5){h0 + 128, tok, 0, 0, 0}, out_buf), SW_LINEAR);
+            a0 = e0.v1; a1 = e0.v2; a2 = e1.v1; a3 = e1.v2;
+#endif
+          } else if (res_mode == 2) {
+#ifdef MOE_ACC_F32
+            a0 = v_f32_ld_tnsr_b((int5){h0, tok, 0, 0, 0}, res_buf);
+            a1 = v_f32_ld_tnsr_b((int5){h0 + 64, tok, 0, 0, 0}, res_buf);
+            a2 = v_f32_ld_tnsr_b((int5){h0 + 128, tok, 0, 0, 0}, res_buf);
+            a3 = v_f32_ld_tnsr_b((int5){h0 + 192, tok, 0, 0, 0}, res_buf);
+#else
+            float128 e0 = convert_bfloat128_to_float128(
+                v_bf16_ld_tnsr_b((int5){h0, tok, 0, 0, 0}, res_buf), SW_LINEAR);
+            float128 e1 = convert_bfloat128_to_float128(
+                v_bf16_ld_tnsr_b((int5){h0 + 128, tok, 0, 0, 0}, res_buf), SW_LINEAR);
             a0 = e0.v1; a1 = e0.v2; a2 = e1.v1; a3 = e1.v2;
 #endif
           }
@@ -76,7 +93,7 @@ void main(tensor pair_out, tensor pair_map, tensor out_buf,
             const int rem = s_i32_min(128, valid_h - sub);
             float64 a0 = 0.0f;
             float64 a1 = 0.0f;
-            if (add_to_out != 0) {
+            if (res_mode == 1) {
 #ifdef MOE_ACC_F32
               a0 = v_f32_ld_tnsr_b((int5){col, tok, 0, 0, 0}, out_buf);
               if (rem > 64) {
@@ -85,6 +102,17 @@ void main(tensor pair_out, tensor pair_map, tensor out_buf,
 #else
               float128 e0 = convert_bfloat128_to_float128(
                   v_bf16_ld_tnsr_b((int5){col, tok, 0, 0, 0}, out_buf), SW_LINEAR);
+              a0 = e0.v1; a1 = e0.v2;
+#endif
+            } else if (res_mode == 2) {
+#ifdef MOE_ACC_F32
+              a0 = v_f32_ld_tnsr_b((int5){col, tok, 0, 0, 0}, res_buf);
+              if (rem > 64) {
+                a1 = v_f32_ld_tnsr_b((int5){col + 64, tok, 0, 0, 0}, res_buf);
+              }
+#else
+              float128 e0 = convert_bfloat128_to_float128(
+                  v_bf16_ld_tnsr_b((int5){col, tok, 0, 0, 0}, res_buf), SW_LINEAR);
               a0 = e0.v1; a1 = e0.v2;
 #endif
             }

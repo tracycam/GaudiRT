@@ -372,11 +372,15 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         AddrRef hbm_workspace = AddrRef{});
 
 // Full End-to-End MoE Block (Router GEMM -> moe_router_topk -> moe_routed_experts
-// -> optional residual_add), recorded cleanly into ONE Stream / GraphExec with
-// PatchSlot hot-patching and 48 MiB SRAM intermediate residency.
-//   w_router_bf16   : [num_experts, hidden_dim] BF16 (row-major, trans_b=true)
+// with fused optional residual writeback), recorded cleanly into ONE Stream / GraphExec
+// with PatchSlot hot-patching and 48 MiB SRAM intermediate residency.
+//   w_router_bf16   : [num_experts, hidden_dim] BF16 (row-major, trans_b=true; hidden_dim % 8 == 0)
 //   correction_bias : [num_experts] FP32 (pass AddrRef{} if unused)
-//   residual        : [num_tokens, hidden_dim] plan.cfg.out_dtype (pass AddrRef{} if unused)
+//   residual        : [num_tokens, hidden_dim] plan.cfg.out_dtype (pass AddrRef{} if unused).
+//                     In-place `residual == out` (and even `x_bf16 == residual == out`) is
+//                     supported cleanly when sharing the same fixed address or the same PatchSlot;
+//                     distinct PatchSlots bound to overlapping residual/out or x/out addresses at
+//                     launch() are rejected by L0's cross-domain alias guard.
 void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                const MoePlan& plan,
                AddrRef x_bf16,
