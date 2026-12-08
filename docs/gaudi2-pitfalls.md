@@ -54,9 +54,9 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 
 ## 6. `host_shared` (`ARC_REGION9_PCIE`) Direct Execution & PDMA Chained D2D RAW Ordering
 
-- **Verified Silicon Capability (`host_shared` Zero-PDMA Path)**:
-  - SCAL's `host_shared` pool (`128 MiB`, `core_base = 0x90000000`, `dev_addr = 0xfff0f800_90000000..`) is directly readable by **all** Gaudi2 Engine ARCs (ECB + dynamic WD contexts) and QMANs (static register blobs) over PCIe with zero PDMA upload and zero host sync.
-  - **Architecture Split**: Eager mode and per-launch hot-patch snapshots share an 8 MiB `host_shared` ring buffer per `Stream` with automatic ticket-overlap backpressure; pure-static `GraphExec` keeps descriptors in HBM (`base[0]`) for minimum HW latency; mixed patched `GraphExec` splits descriptors across static write-once `base[0]` (`host_shared`) and per-launch ring-snapshotted `base[1]` (`host_shared` ring, copying only patched ops — e.g. `1,472 B` out of `375 KiB` on a 256-activation graph!).
+- **Verified Silicon Capability (`host_shared` Zero-PDMA Path for MME & TPC)**:
+  - SCAL's `host_shared` pool (`128 MiB`, `core_base = 0x90000000`, `dev_addr = 0xfff0f800_90000000..`) is directly readable by **MME and TPC** Engine ARCs (ECB + dynamic WD contexts) and QMANs (static register blobs) over PCIe with zero PDMA upload and zero host sync (note: **EDMA** is hardware-blocked from PCIe access — see Pitfall #10).
+  - **Architecture Split**: MME/TPC Eager mode and per-launch hot-patch snapshots share an 8 MiB `host_shared` ring buffer per `Stream` with automatic ticket-overlap backpressure; EDMA Eager mode and hot-patched graphs containing EDMA use a 4 MiB `hbm_shared` ring (`0x10016001_52xxxxxx`) backed by a pre-pinned host staging buffer; pure-static `GraphExec` keeps descriptors in HBM (`base[0]`) for minimum HW latency.
 - **PDMA Chained `H2D -> D2D -> D2D` RAW Hazard**:
   - **Symptom**: Submitting back-to-back `PDMA_BATCH_TRANSFER` commands (`copy_h2d(A)` followed immediately by `copy_d2d(B, A)`) on `pdma_tx0` without draining reads stale zeros from `A`, because `PDMA_BATCH_TRANSFER` does not insert an intra-engine memory barrier across consecutive transfers.
   - **Hard Rule**: `Stream::copy_d2d()` drains any prior uncompleted transfer on the same `DmaH2D` stream before issuing the D2D transfer, preserving strict CUDA-like FIFO semantics while leaving consecutive independent `copy_h2d()` uploads fully pipelined.
@@ -73,4 +73,51 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   2. All-patched graphs (zero immutable ops) emit all patched ops directly on `base[0]` (`addr_index = 0`) pointing at the `Stream`'s `host_shared` ring snapshot so `base[0]` always programs both `CQ_PTR_HI` and `CQ_PTR_LO`.
   3. Mixed graphs (both immutable and patched ops) place write-once immutable ops (`base[0]`) in `host_shared` alongside the `Stream`'s per-launch ring snapshot (`base[1]`), guaranteeing identical upper 32 bits (`0xfff0f800`) while copying only patched ops on every `launch()`. `Stream::dispatch()` enforces `(base[0] >> 32) == (base[1] >> 32)` fail-fast.
 - **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified by `test_04_eager_capture_patch` (Test B all-patched + Test C 256-activation mixed `375,360 B` `base[0]` / `1,472 B` `base[1]`).
+
+---
+
+## 8. MME EU Accumulator Ring (`roll_accum` Half-Banks) & `MmeSyncObject` (`0xB148`) Exact Layout
+
+- **Symptom**: On-chip K-chunked MME accumulation (`K > SB`, `accum_en = 1`, `store_en0 = 0` on non-final K-chunks) either times out (`SCAL_TIMED_OUT`) or writes corrupted/shifted tiles on `steps < 4`.
+- **Root Cause**:
+  1. **`MmeSyncObject` (`0xB148`, descriptor offset `+0x140`) bit 7 is `reserved0`**: bits `[5:0]` are `signal_mask0`, bit `6` is `signal_en0`, **bit `7` is `reserved0`**, bits `[13:8]` are `signal_mask1`, bit `14` is `signal_en1`, bit `15` is `master_wait_for_slv`, bit `16` is `slave_send_less2m`, bit `17` is `slave_signal_en`. Omitting bit 7 shifts bits `8..17` down by 1 (`0x0001FFFF` instead of `0x0001BF7F`), corrupting master-wait-for-slave signaling on non-storing K-chunks.
+  2. **EU Accumulator Ring has 4 full banks (`double_accums = 1`), but `roll_accum` counts in half-banks**: Under standard GEMM (`header.double_accums = 1`), the 8 hardware half-banks pair into **4** full-size FP32 accumulator banks (`max_steps <= 4`). Hardware `header.roll_accum` advances in **half-banks**, so non-final K-chunks MUST set `roll_accum = (2 * (4 - steps)) & 0x7` (`6, 4, 2, 0` for `steps = 1, 2, 3, 4`), and the final storing chunk sets `roll_accum = 0`.
+  3. **Non-storing K-chunks must keep `brains.agu_out0/1` enabled (`0xC0`)**: Disabling `agu_out` on `store_en0 = 0` suppresses COUT0 completion signaling and deadlocks the sync object.
+- **Hard Rule**: Enforce `static_assert` and unit checks on `sync_object.ctrl == 0x0001BF7Fu`, cap K-chunked SB reuse to `kEuAccumBanks = 4`, compute `roll_accum = (2u * (4u - steps)) & 0x7u` on non-final chunks, and keep `brains.agu_out0/1` enabled on every K-chunk.
+- **Verification**: [src/hw/mme_regs.hpp](../src/hw/mme_regs.hpp), [src/mme_desc.cpp](../src/mme_desc.cpp), verified by `test_00_host_unit` and `test_05_stage2_mme_edma` (Sections `[1]`–`[5]`).
+
+---
+
+## 9. MME `1w4h` (`hx2 = 1`) Two-Half A-Layout & Hardware AXI RMW Dtype Support
+
+- **Symptom**: `1w4h` (`512×128`) GEMMs produce wrong bottom-256 rows if A is configured like `2w2h`/`4w1h`; setting `accumulate = true` on `FP8_143` outputs corrupts data.
+- **Root Cause**:
+  1. In `1w4h`, each Master MME processes 512 rows by splitting A into two 256-row halves (`header.hx2 = 1`, `agu_reads_a = 0x1E`, `agu_reads_b = 0x01`, `eus = {0x00001105, 0x00001106}`). The 4 local A-SB ports stream 64 rows each (256 rows total per half), and the hardware advances `256 * K` between half 0 and half 1.
+  2. Gaudi2's AXI RMW reduction unit (`axi_user_data`, `make_reduction_cmd`) natively supports `FP32`, `BF16`, `FP16`, and `FP8_152`, but **does not support `FP8_143`** (`E4M3`). Additionally, on K-chunked GEMMs, `axi_user_data` must ONLY be set on the final storing K-chunk (`store_en0 = 1`).
+- **Hard Rule**: Model all 3 geometries via a single `GeometrySpec` table (`4w1h`, `2w2h`, `1w4h`), fail-fast on `accumulate = true` with `DType::FP8_143`, and apply `axi_user_data` + `relu` strictly on final storing chunks.
+- **Verification**: [src/mme_desc.cpp](../src/mme_desc.cpp), verified by `test_00_host_unit` and `test_05_stage2_mme_edma` (Sections `[1]`, `[3]`).
+
+---
+
+## 10. Gaudi2 Compute EDMA Is Hardware-Blocked From Accessing PCIe (`host_shared`)
+
+- **Symptom**: Any `GraphExec` or Eager op containing a compute 5×EDMA transfer whose static QMAN descriptor blob (or ECB/WD buffer) resides in `host_shared` (`0xfff0f800_90000000`) immediately fails on silicon with `hlthunk_wait_for_interrupt_by_handle failed rc=-5 status=4096 errno=5 (EIO)` (triggering a driver card soft-reset) or times out (`SCAL_TIMED_OUT`), even though identical descriptors for MME and TPC succeed in `host_shared`.
+- **Root Cause**: On Gaudi2 silicon (also confirmed in `hl-thunk`: `"EDMA is blocked from accessing the PCIe in Gaudi2"`), compute EDMA QMANs are hardware-blocked from issuing PCIe/Host reads. Every EDMA static QMAN descriptor, dynamic WD context, and ECB list must reside in on-chip HBM (`global_hbm` or `hbm_shared`, `0x10016001_...`).
+- **Hard Rule**:
+  1. Pure-static graphs (including EDMA) keep `immutable_blobs` in `global_hbm` and `dynamic_wds`/`ecb` in `hbm_shared`.
+  2. Eager EDMA ops and hot-patched graphs with `has_edma == true` route through `Stream`'s 4 MiB `hbm_shared` ring (`0x10016001_52xxxxxx`) via a lazily allocated pre-pinned staging buffer + `sys_tx` PDMA upload.
+  3. Mixed immutable+patched graphs with `has_edma == true` place `immutable_blobs` (`base[0]`) in `hbm_shared` (never `global_hbm` or `host_shared`) so `base[0]` and `base[1]` are mathematically guaranteed to share the exact same upper 32 bits (`0x10016001`) regardless of how much user HBM is allocated.
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified by `test_05_stage2_mme_edma` (Section `[6]` Eager + Captured + Hot-Patched 5×EDMA & Section `[7]` 3-engine SRAM pipeline).
+
+---
+
+## 11. Compute 5×EDMA `dma_core_ctx` / `edma_wd_ctxt_t` Contract & PDMA 64-Bit Memset
+
+- **Symptom**: Compute 5×EDMA transfers hang (`SCAL_TIMED_OUT`) if `wr_comp_addr_hi` (`0xB8BC`) is zeroed or `commit.add_offset_0` is omitted; `Stream::memset_u32()` leaves every odd 32-bit lane zero if `src_addr` only carries a 32-bit value.
+- **Root Cause**:
+  1. Compute EDMA ARC firmware (`libeng_edma_cmpt_bfm.so`) dynamically patches `src/dst_offset_lo/hi`, `tsize`, `wr_comp_addr_lo` (`0xB8C0`), `FENCE`, and `commit` (`0xB8EC`), but **never** writes `wr_comp_addr_hi` (`0xB8BC`) or `wr_comp_wdata` (`0xB8C4`). The static QMAN blob must initialize `wr_comp_addr_hi = 0x1000007Fu` (Gaudi2 CFG/LBW upper 32 bits) and `wr_comp_wdata = 0x80000001u` (`SOB ADD +1`).
+  2. `edma_wd_ctxt_t` requires `commit.wr_comp_en = 1`, `commit.add_offset_0 = 1`, `commit.lin = 1` (for `EDMA_OP_MEMCPY_LINEAR`) or `0` (for `EDMA_OP_MEMCPY_TENSOR`), `sig_inc_value = 1`, `grid_size[1..4] = 1` / `box_size[1..4] = 1` for linear, and byte-denominated `box_offset[0..4]` for both linear and 2D tensor copies.
+  3. Gaudi2 PDMA `memset` (`SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER` with `memset = 1`) replicates the full 64-bit `src_addr` across 8-byte beats.
+- **Hard Rule**: Program `ctx.wr_comp_addr_hi = 0x1000007Fu`, `ctx.wr_comp_wdata = 0x80000001u`, and `commit.add_offset_0 = 1` for every compute EDMA op; replicate 32-bit `value` into `(uint64_t(value) << 32) | value` in `Stream::memset_u32()`.
+- **Verification**: [src/graph.cpp](../src/graph.cpp), [src/stream.cpp](../src/stream.cpp), verified bit-exact by `test_05_stage2_mme_edma` (128 B..16 MiB linear, 2D strided extract/scatter + hot patching, and 32 MiB 881–949 GB/s sweep).
 

@@ -67,15 +67,23 @@ void resolve_stream_slot_and_names(StreamKind kind, uint32_t index,
   throw std::invalid_argument("Unknown StreamKind");
 }
 
+enum class RingKind : uint8_t {
+  None = 0,
+  Host = 1,
+  Hbm = 2,
+};
+
 struct InflightTicket {
-  size_t lo = 0;  // [lo, hi) slice inside host_shared ring (lo == hi == 0 if none)
+  RingKind ring = RingKind::None;
+  size_t lo = 0;  // [lo, hi) slice inside the active ring (lo == hi == 0 if None)
   size_t hi = 0;
   uint64_t target = 0;
   std::shared_ptr<GraphExec::Impl> graph_ref;
   std::shared_ptr<Buffer> kernel_ref;
 };
 
-constexpr size_t kStreamRingBytes = 8u * 1024u * 1024u;  // 8 MiB host_shared ring
+constexpr size_t kStreamRingBytes = 8u * 1024u * 1024u;     // 8 MiB host_shared ring (MME/TPC)
+constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
 
 }  // namespace
 
@@ -102,11 +110,16 @@ struct Stream::Impl {
   uint64_t expected_target = 0;
   uint64_t completed_target = 0;
 
-  // Lazy zero-PDMA 8 MiB host_shared ring buffer shared by:
-  //   - Eager compute ops (gemm/tpc)
-  //   - Per-launch patched descriptor snapshots (base[1]) for hot-patched GraphExecs
+  // Lazy zero-PDMA 8 MiB host_shared ring buffer for MME/TPC eager & hot-patched ops.
   Buffer ring_buf;
   size_t ring_head = 0;
+
+  // Lazy 4 MiB hbm_shared ring + matching pre-pinned staging buffer for EDMA eager &
+  // hot-patched EDMA graphs (Gaudi2 hardware blocks EDMA QMANs from accessing PCIe).
+  Buffer hbm_ring_buf;
+  HostBuffer hbm_stage_buf;
+  size_t hbm_ring_head = 0;
+
   std::deque<InflightTicket> inflight_tickets;
 
   // Active capture Graph when inside begin_capture() .. end_capture().
@@ -127,6 +140,8 @@ struct Stream::Impl {
         [&]() noexcept {
           inflight_tickets.clear();
           ring_buf.reset();
+          hbm_ring_buf.reset();
+          hbm_stage_buf.reset();
           ccb_buf.reset();
           if (owned_slot >= 0) {
             dev.impl().release_stream_slot(owned_slot);
@@ -151,8 +166,9 @@ struct Stream::Impl {
               if (t.kernel_ref) kernels.push_back(std::move(t.kernel_ref));
             }
             inflight_tickets.clear();
+            hbm_stage_buf.reset();
             dev.impl().quarantine_resources(
-                std::move(ccb_buf), std::move(ring_buf),
+                std::move(ccb_buf), std::move(ring_buf), std::move(hbm_ring_buf),
                 std::move(graphs), std::move(kernels));
           } catch (...) {
           }
@@ -226,25 +242,22 @@ struct Stream::Impl {
     return expected_target;
   }
 
-  std::pair<size_t, size_t> reserve_ring_slice(size_t bytes) {
-    if (!ring_buf) {
-      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256);
-      ring_head = 0;
+  std::pair<size_t, size_t> reserve_ring_slice_impl(RingKind rk, size_t& head,
+                                                    size_t capacity, size_t bytes,
+                                                    const char* err_msg) {
+    if (bytes > capacity) {
+      throw std::runtime_error(err_msg);
     }
-    if (bytes > kStreamRingBytes) {
-      throw std::runtime_error(
-          "Payload exceeds 8 MiB Stream host_shared ring buffer");
+    if (head + bytes > capacity) {
+      head = 0;
     }
-    if (ring_head + bytes > kStreamRingBytes) {
-      ring_head = 0;
-    }
-    const size_t lo = ring_head;
+    const size_t lo = head;
     const size_t hi = lo + bytes;
 
-    // Backpressure wait ONLY if any active ring ticket overlaps [lo, hi).
+    // Backpressure wait ONLY if any active ticket on the same ring overlaps [lo, hi).
     uint64_t need_target = 0;
     for (const auto& t : inflight_tickets) {
-      if (t.lo < t.hi && t.lo < hi && lo < t.hi) {
+      if (t.ring == rk && t.lo < t.hi && t.lo < hi && lo < t.hi) {
         need_target = std::max(need_target, t.target);
       }
     }
@@ -254,9 +267,38 @@ struct Stream::Impl {
     return {lo, hi};
   }
 
+  std::pair<size_t, size_t> reserve_ring_slice(size_t bytes) {
+    if (!ring_buf) {
+      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256);
+      ring_head = 0;
+    }
+    return reserve_ring_slice_impl(
+        RingKind::Host, ring_head, kStreamRingBytes, bytes,
+        "Payload exceeds 8 MiB Stream host_shared ring buffer");
+  }
+
+  std::pair<size_t, size_t> reserve_hbm_ring_slice(size_t bytes) {
+    if (!hbm_ring_buf) {
+      hbm_ring_buf = dev.impl().alloc_hbm_shared(kStreamHbmRingBytes, 256);
+      hbm_stage_buf = dev.alloc_host_pinned(kStreamHbmRingBytes);
+      hbm_ring_head = 0;
+    }
+    return reserve_ring_slice_impl(
+        RingKind::Hbm, hbm_ring_head, kStreamHbmRingBytes, bytes,
+        "Payload exceeds 4 MiB Stream hbm_shared ring buffer");
+  }
+
+  void upload_hbm_ring_slice(size_t lo, size_t bytes) {
+    std::atomic_thread_fence(std::memory_order_release);
+    std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
+    Stream& tx = dev.impl().get_sys_tx(dev);
+    tx.copy_h2d(hbm_ring_buf.dev_addr + lo, hbm_stage_buf.dev_addr + lo, bytes);
+    tx.sync();
+  }
+
   uint64_t dispatch(const DispatchMeta& meta) {
-    if (!meta.has_mme && !meta.has_tpc) {
-      throw std::invalid_argument("DispatchMeta has neither MME nor TPC ops");
+    if (!meta.has_mme && !meta.has_tpc && !meta.has_edma) {
+      throw std::invalid_argument("DispatchMeta has no MME, TPC, or EDMA ops");
     }
     if (meta.dynamic_wd_dev_addr == 0 ||
         (meta.immutable_blobs_dev_addr == 0 && meta.patched_blobs_dev_addr == 0)) {
@@ -276,8 +318,9 @@ struct Stream::Impl {
 
     uint32_t ng = 0;
     uint8_t groups[4]{};
-    if (meta.has_mme) groups[ng++] = SCAL_MME_COMPUTE_GROUP;
-    if (meta.has_tpc) groups[ng++] = SCAL_TPC_COMPUTE_GROUP;
+    if (meta.has_mme)  groups[ng++] = SCAL_MME_COMPUTE_GROUP;
+    if (meta.has_tpc)  groups[ng++] = SCAL_TPC_COMPUTE_GROUP;
+    if (meta.has_edma) groups[ng++] = SCAL_EDMA_COMPUTE_GROUP;
 
     if (meta.immutable_blobs_dev_addr != 0 && meta.patched_blobs_dev_addr != 0) {
       if ((meta.immutable_blobs_dev_addr >> 32) !=
@@ -354,6 +397,19 @@ struct Stream::Impl {
       disp.dynamic_ecb_list_addr_256 = meta.tpc_dyn_ecb_core_addr_256;
       push_cmd(&disp, sizeof(disp));
     }
+    if (meta.has_edma) {
+      sched_arc_cmd_dispatch_compute_ecb_list_t disp{};
+      disp.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_COMPUTE_ECB_LIST_V3;
+      disp.cmpt_stream_index = index;
+      disp.use_gc_nop = 0;
+      disp.engine_group_type = SCAL_EDMA_COMPUTE_GROUP;
+      disp.single_static_chunk = meta.edma_single_static_chunk ? 1u : 0u;
+      disp.single_dynamic_chunk = meta.edma_single_dynamic_chunk ? 1u : 0u;
+      disp.static_ecb_list_offset = meta.edma_stat_ecb_offset_chunks;
+      disp.static_ecb_list_eng_offset = 0;
+      disp.dynamic_ecb_list_addr_256 = meta.edma_dyn_ecb_core_addr_256;
+      push_cmd(&disp, sizeof(disp));
+    }
 
     sched_arc_cmd_dispatch_barrier_t db{};
     db.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_BARRIER;
@@ -369,7 +425,8 @@ struct Stream::Impl {
     return target;
   }
 
-  // Zero-PDMA eager execution via pre-allocated 8 MiB host_shared ring buffer.
+  // Eager execution: zero-PDMA host_shared ring for MME/TPC, or hbm_shared ring
+  // for EDMA (Gaudi2 blocks EDMA QMANs from accessing Host PCIe memory).
   void dispatch_eager(const PackedGraph& packed,
                       std::shared_ptr<Buffer> kernel_ref) {
     const size_t stat_sz =
@@ -379,22 +436,31 @@ struct Stream::Impl {
     const size_t ecb_sz = align_up(packed.ecb.size(), 256);
     const size_t total = stat_sz + wd_sz + ecb_sz;
 
-    const auto [lo, hi] = reserve_ring_slice(total);
+    const bool use_hbm_ring = packed.has_edma;
+    const auto [lo, hi] = use_hbm_ring ? reserve_hbm_ring_slice(total)
+                                       : reserve_ring_slice(total);
 
-    auto* dst = static_cast<uint8_t*>(ring_buf.host_ptr) + lo;
+    auto* dst = static_cast<uint8_t*>(
+                    use_hbm_ring ? hbm_stage_buf.host_ptr : ring_buf.host_ptr) +
+                lo;
     std::memcpy(dst, packed.immutable_blobs.data(), packed.immutable_blobs.size());
     std::memcpy(dst + stat_sz, packed.dynamic_wds.data(), packed.dynamic_wds.size());
     std::memcpy(dst + stat_sz + wd_sz, packed.ecb.data(), packed.ecb.size());
-    std::atomic_thread_fence(std::memory_order_release);
+    if (use_hbm_ring) {
+      upload_hbm_ring_slice(lo, total);
+    } else {
+      std::atomic_thread_fence(std::memory_order_release);
+    }
 
+    const Buffer& active_ring = use_hbm_ring ? hbm_ring_buf : ring_buf;
     DispatchMeta meta{};
-    meta.immutable_blobs_dev_addr = ring_buf.dev_addr + lo;
+    meta.immutable_blobs_dev_addr = active_ring.dev_addr + lo;
     meta.patched_blobs_dev_addr = 0ull;
-    meta.dynamic_wd_dev_addr = ring_buf.dev_addr + lo + stat_sz;
+    meta.dynamic_wd_dev_addr = active_ring.dev_addr + lo + stat_sz;
     meta.barrier_target_all = dev.props().barrier_target_all;
 
     const uint32_t ecb_core_256 =
-        static_cast<uint32_t>((ring_buf.core_addr + lo + stat_sz + wd_sz) >> 8);
+        static_cast<uint32_t>((active_ring.core_addr + lo + stat_sz + wd_sz) >> 8);
     meta.has_mme = packed.has_mme;
     if (packed.has_mme) {
       meta.mme_dyn_ecb_core_addr_256 = ecb_core_256 + packed.mme_dyn_ecb_off_256;
@@ -410,11 +476,23 @@ struct Stream::Impl {
       meta.tpc_single_static_chunk = packed.tpc_single_static_chunk;
       meta.tpc_single_dynamic_chunk = packed.tpc_single_dynamic_chunk;
     }
+    meta.has_edma = packed.has_edma;
+    if (packed.has_edma) {
+      meta.edma_dyn_ecb_core_addr_256 = ecb_core_256 + packed.edma_dyn_ecb_off_256;
+      meta.edma_stat_ecb_offset_chunks = packed.edma_stat_ecb_offset_chunks;
+      meta.edma_single_static_chunk = packed.edma_single_static_chunk;
+      meta.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
+    }
 
     const uint64_t target = dispatch(meta);
-    inflight_tickets.push_back(
-        InflightTicket{lo, hi, target, {}, std::move(kernel_ref)});
-    ring_head = hi;
+    inflight_tickets.push_back(InflightTicket{
+        use_hbm_ring ? RingKind::Hbm : RingKind::Host,
+        lo, hi, target, {}, std::move(kernel_ref)});
+    if (use_hbm_ring) {
+      hbm_ring_head = hi;
+    } else {
+      ring_head = hi;
+    }
   }
 
   uint64_t submit_pdma(uint64_t src_addr, uint64_t dst_addr, size_t bytes,
@@ -668,6 +746,30 @@ void Stream::tpc(const TpcKernel& kernel,
                    TpcKernelAccess::code_buf(kernel));
 }
 
+void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("edma_copy() requires a Compute stream");
+  }
+  if (s.capture_graph) {
+    s.capture_graph->add_edma_copy(dst, src, bytes);
+    return;
+  }
+  s.dispatch_eager(pack_single_edma_copy(dst, src, bytes), {});
+}
+
+void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("edma_copy_2d() requires a Compute stream");
+  }
+  if (s.capture_graph) {
+    s.capture_graph->add_edma_copy_2d(params);
+    return;
+  }
+  s.dispatch_eager(pack_single_edma_copy_2d(params), {});
+}
+
 void Stream::barrier() {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {
@@ -712,28 +814,44 @@ void Stream::launch(const GraphExec& exec) {
     ex.addr_dirty = false;
   }
 
-  // 3. Snapshot ONLY patched ops (base[1]) into this Stream's host_shared ring
-  //    so back-to-back launches with different parameters never race in-flight HW.
+  // 3. Snapshot ONLY patched ops (base[1]) into this Stream's ring so back-to-back
+  //    launches with different parameters never race in-flight HW. Graphs containing
+  //    EDMA use the hbm_shared ring (Gaudi2 blocks EDMA QMAN access to Host PCIe);
+  //    MME/TPC graphs use the zero-PDMA host_shared ring.
   if (!ex.patched_blobs_cpu.empty()) {
     const size_t snap_sz =
         align_up(std::max<size_t>(ex.patched_blobs_cpu.size(), 256), 256);
-    const auto [lo, hi] = s.reserve_ring_slice(snap_sz);
+    const bool use_hbm_ring = ex.dispatch.has_edma;
+    const auto [lo, hi] = use_hbm_ring ? s.reserve_hbm_ring_slice(snap_sz)
+                                       : s.reserve_ring_slice(snap_sz);
 
-    auto* dst = static_cast<uint8_t*>(s.ring_buf.host_ptr) + lo;
+    auto* dst = static_cast<uint8_t*>(
+                    use_hbm_ring ? s.hbm_stage_buf.host_ptr : s.ring_buf.host_ptr) +
+                lo;
     std::memcpy(dst, ex.patched_blobs_cpu.data(), ex.patched_blobs_cpu.size());
-    std::atomic_thread_fence(std::memory_order_release);
+    if (use_hbm_ring) {
+      s.upload_hbm_ring_slice(lo, snap_sz);
+    } else {
+      std::atomic_thread_fence(std::memory_order_release);
+    }
 
     DispatchMeta meta = ex.dispatch;
-    meta.patched_blobs_dev_addr = s.ring_buf.dev_addr + lo;
+    meta.patched_blobs_dev_addr =
+        (use_hbm_ring ? s.hbm_ring_buf.dev_addr : s.ring_buf.dev_addr) + lo;
     const uint64_t target = s.dispatch(meta);
-    s.inflight_tickets.push_back(
-        InflightTicket{lo, hi, target, std::move(exec_sp), {}});
-    s.ring_head = hi;
+    s.inflight_tickets.push_back(InflightTicket{
+        use_hbm_ring ? RingKind::Hbm : RingKind::Host,
+        lo, hi, target, std::move(exec_sp), {}});
+    if (use_hbm_ring) {
+      s.hbm_ring_head = hi;
+    } else {
+      s.ring_head = hi;
+    }
   } else {
     // Pure static graph: zero ring copy, still retain GraphExec::Impl until done.
     const uint64_t target = s.dispatch(ex.dispatch);
     s.inflight_tickets.push_back(
-        InflightTicket{0, 0, target, std::move(exec_sp), {}});
+        InflightTicket{RingKind::None, 0, 0, target, std::move(exec_sp), {}});
   }
 }
 
@@ -775,7 +893,10 @@ void Stream::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) {
   if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("memset_u32() requires a StreamKind::DmaH2D stream");
   }
-  s.submit_pdma(value, dst_dev, bytes,
+  // Gaudi2 PDMA memset replicates the full 64-bit src_addr payload across 8B beats.
+  const uint64_t pattern64 =
+      (static_cast<uint64_t>(value) << 32) | static_cast<uint64_t>(value);
+  s.submit_pdma(pattern64, dst_dev, bytes,
                 PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/true);
 }
 

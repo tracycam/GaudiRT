@@ -21,7 +21,7 @@ struct StreamInternalAccess;
 
 // Unified CUDA-like Gaudi2 hardware stream:
 //   - StreamKind::Compute (index 0 or 1): direct zero-PDMA Eager execution AND
-//     Stream Capture (begin_capture / end_capture) using the same gemm()/tpc() calls.
+//     Stream Capture (begin_capture / end_capture) using the same gemm()/tpc()/edma_copy*() calls.
 //   - StreamKind::DmaH2D / DmaD2H (index 0 only; index 1 is reserved for Device's
 //     internal synchronous DMA channels): direct async PDMA transfers.
 // Each physical SCAL queue is exclusively owned by at most one live Stream per Device.
@@ -45,6 +45,8 @@ class Stream {
   void tpc(const TpcKernel& kernel,
            const std::vector<TensorDesc>& tensors,
            const TpcLaunchParams& params);
+  void edma_copy(AddrRef dst, AddrRef src, size_t bytes);
+  void edma_copy_2d(const EdmaCopy2DParams& params);
   void barrier();
   void launch(const GraphExec& exec);
 

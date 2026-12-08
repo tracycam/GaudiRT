@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "hw/dma_core_regs.h"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
 #include "hw/gaudi2_packets.h"
@@ -27,15 +28,46 @@ constexpr uint16_t kTpcQmDescOff =
 constexpr uint16_t kTpcCmdOff =
     static_cast<uint16_t>(kTpcCfgBase + offsetof(gaudi2::block_tpc, tpc_cmd));
 
+// Gaudi2 EDMA DMA_CORE_CTX LBW register offsets (relative to apb_dma_lbw_base = 0xB000).
+constexpr uint16_t kEdmaCfgBase = 0xB000u;
+constexpr uint16_t kEdmaAxuserWrRedOff =
+    static_cast<uint16_t>(kEdmaCfgBase +
+                          offsetof(gaudi2::block_dma_core, ctx_axuser) +
+                          offsetof(gaudi2::block_axuser, hb_wr_reduction));
+constexpr uint16_t kEdmaCtxOff =
+    static_cast<uint16_t>(kEdmaCfgBase + offsetof(gaudi2::block_dma_core, ctx));
+constexpr uint16_t kEdmaTeNumrowsOff =
+    static_cast<uint16_t>(kEdmaCtxOff + offsetof(gaudi2::block_dma_core_ctx, te_numrows));
+constexpr uint16_t kEdmaSrcBaseLoOff =
+    static_cast<uint16_t>(kEdmaCtxOff + offsetof(gaudi2::block_dma_core_ctx, src_base_lo));
+constexpr uint16_t kEdmaDstTsize0Off =
+    static_cast<uint16_t>(kEdmaCtxOff + offsetof(gaudi2::block_dma_core_ctx, dst_tsize_0));
+
+// Gaudi2 Sync Manager SOB ADD +1 payload & CFG/LBW upper-32b address (0x1000007F_FCxxxxxx).
+// EDMA ARC FW only patches wr_comp_addr_lo (0xB8C0); static blob must preserve wr_comp_addr_hi.
+constexpr uint32_t kGaudi2CfgAddrHi = 0x1000007Fu;
+constexpr uint32_t kGaudi2SobAdd1   = 0x80000001u;
+
 // MME_CTRL_LO_CMD commit register: agu_in=0x1F | eu=1 | ap=1 | agu_cout=0x3 | copy_and_inc=1
 constexpr uint32_t kMmeCommitRegNormal = 0x000003FFu;
 
 static_assert(kTpcQmTensor0Off == 0xB5DCu, "TPC qm_tensor_0 offset mismatch");
 static_assert(kTpcQmDescOff == 0xBAE4u, "TPC qm descriptor offset mismatch");
+static_assert(kEdmaAxuserWrRedOff == 0xB810u, "EDMA ctx_axuser.hb_wr_reduction offset mismatch");
+static_assert(kEdmaCtxOff == 0xB860u, "EDMA dma_core_ctx offset mismatch");
+static_assert(kEdmaTeNumrowsOff == 0xB868u, "EDMA te_numrows offset mismatch");
+static_assert(kEdmaSrcBaseLoOff == 0xB8D8u, "EDMA src_base_lo offset mismatch");
+static_assert(kEdmaDstTsize0Off == 0xB8E8u, "EDMA dst_tsize_0 offset mismatch");
+static_assert((kEdmaSrcBaseLoOff - kEdmaTeNumrowsOff) == 28u * 4u,
+              "EDMA static ctx window [0xB868..0xB8D8) must be 28 DWORDs (14 QWORDs)");
+static_assert(offsetof(gaudi2::block_dma_core_ctx, dst_base_hi) -
+                  offsetof(gaudi2::block_dma_core_ctx, src_base_lo) == 12u,
+              "EDMA src/dst base registers must be 4 contiguous DWORDs");
 static_assert(sizeof(gaudi2::block_tpc_tensor) == 0x50u,
               "block_tpc_tensor size mismatch");
 static_assert(sizeof(tpc_wd_ctxt_t) == 88u, "tpc_wd_ctxt_t size mismatch");
 static_assert(sizeof(mme_wd_ctxt_t) == 36u, "mme_wd_ctxt_t size mismatch");
+static_assert(sizeof(edma_wd_ctxt_t) == 196u, "edma_wd_ctxt_t size mismatch");
 
 size_t align_up(size_t v, size_t align) {
   return (v + align - 1) & ~(align - 1);
@@ -262,13 +294,25 @@ struct TpcOpRec {
   detail::OpStamp wait;
 };
 
+struct EdmaOpRec {
+  AddrRef dst;
+  AddrRef src;
+  uint32_t row_bytes = 0;   // Linear: total bytes; 2D: bytes per row
+  uint32_t rows = 1;        // Linear: 1; 2D: number of rows
+  uint32_t dst_stride = 0;  // 2D only
+  uint32_t src_stride = 0;  // 2D only
+  bool is_2d = false;
+  detail::OpStamp wait;
+};
+
 uint64_t read_desc_u64(const Gaudi2MmeDesc& d, size_t word_idx) {
   return static_cast<uint64_t>(d.words[word_idx]) |
          (static_cast<uint64_t>(d.words[word_idx + 1]) << 32);
 }
 
 PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
-                     const std::vector<TpcOpRec>& tpc_ops) {
+                     const std::vector<TpcOpRec>& tpc_ops,
+                     const std::vector<EdmaOpRec>& edma_ops) {
   PackedGraph out{};
 
   auto mme_is_patched = [](const MmeOpRec& op) {
@@ -283,6 +327,9 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
     }
     return false;
   };
+  auto edma_is_patched = [](const EdmaOpRec& op) {
+    return op.dst.is_patched() || op.src.is_patched();
+  };
 
   // Gaudi2 Engine ARC static CQ shares upper 32 bits (CQ_PTR_HI) across base[0]
   // and base[1]. When ALL ops are patched (no immutable ops), emit patched ops
@@ -296,6 +343,11 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
   if (!has_any_immutable) {
     for (const auto& op : tpc_ops) {
       if (!tpc_is_patched(op)) { has_any_immutable = true; break; }
+    }
+  }
+  if (!has_any_immutable) {
+    for (const auto& op : edma_ops) {
+      if (!edma_is_patched(op)) { has_any_immutable = true; break; }
     }
   }
   const uint8_t patched_addr_index = has_any_immutable ? 1u : 0u;
@@ -571,7 +623,256 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
         (stat_bytes.size() == STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
   }
 
+  // 3. Emit 5xEDMA ECB lists (Dynamic + Static broadcast to all 5 compute EDMAs)
+  if (!edma_ops.empty()) {
+    EcbWriter edma_stat(/*topology_start=*/true);
+    EcbWriter edma_dyn(/*topology_start=*/true);
+
+    edma_dyn.push_nop(/*switch_cq=*/true, /*yield=*/false);
+
+    detail::OpStamp edma_prev_wait{};
+    for (size_t idx = 0; idx < edma_ops.size(); ++idx) {
+      const EdmaOpRec& op = edma_ops[idx];
+      const uint32_t wd_slot = static_cast<uint32_t>(idx % WD_CTXT_COUNT);
+
+      const bool is_patched = edma_is_patched(op);
+      std::vector<uint8_t>& blob_vec =
+          is_patched ? out.patched_blobs : out.immutable_blobs;
+      const uint8_t addr_index = is_patched ? patched_addr_index : 0u;
+
+      const size_t blob_off = align_up(blob_vec.size(), 8);
+      blob_vec.resize(blob_off, 0);
+
+      // Static QMAN descriptor cleanly initializes the entire dma_core_ctx window
+      // [0xB868..0xB8E8] plus ctx_axuser.hb_asid (0xB810), leaving COMMIT (0xB8EC)
+      // untouched for EDMA ARC firmware to program dynamically with per-engine offsets,
+      // tsize, and wr_comp_addr.
+      std::vector<uint8_t> op_qman;
+      op_qman.reserve(160);
+      emit_wreg32(op_qman, kEdmaAxuserWrRedOff, 0u, /*swtc=*/false, /*mb=*/true);
+      emit_wreg32(op_qman, kEdmaDstTsize0Off, 0u, /*swtc=*/false, /*mb=*/true);
+
+      gaudi2::block_dma_core_ctx ctx{};
+      std::memset(&ctx, 0, sizeof(ctx));
+      if (op.is_2d) {
+        ctx.src_stride_1.val = op.src_stride;
+        ctx.dst_stride_1.val = op.dst_stride;
+      }
+      ctx.wr_comp_addr_hi.val = kGaudi2CfgAddrHi;
+      ctx.wr_comp_wdata.val = kGaudi2SobAdd1;
+      const auto* ctx_words = reinterpret_cast<const uint32_t*>(&ctx.te_numrows);
+      emit_wreg_bulk(op_qman, kEdmaTeNumrowsOff, ctx_words, 28u,
+                     /*swtc=*/false, /*mb=*/true, /*eb=*/false);
+
+      // 4 contiguous DWORDs: src_base_lo, src_base_hi, dst_base_lo, dst_base_hi
+      const uint32_t base_words[4] = {
+          static_cast<uint32_t>(op.src.addr & 0xFFFFFFFFull),
+          static_cast<uint32_t>(op.src.addr >> 32),
+          static_cast<uint32_t>(op.dst.addr & 0xFFFFFFFFull),
+          static_cast<uint32_t>(op.dst.addr >> 32),
+      };
+      const size_t base_payload_off = emit_wreg_bulk(
+          op_qman, kEdmaSrcBaseLoOff, base_words, 4u,
+          /*swtc=*/true, /*mb=*/true, /*eb=*/false);
+
+      if (op.src.is_patched()) {
+        out.addr_patches.push_back(AddrPatchTarget{
+            op.src.patch_id,
+            op.src.patch_offset,
+            blob_off + base_payload_off + 0u,
+            blob_off + base_payload_off + 4u,
+        });
+      }
+      if (op.dst.is_patched()) {
+        out.addr_patches.push_back(AddrPatchTarget{
+            op.dst.patch_id,
+            op.dst.patch_offset,
+            blob_off + base_payload_off + 8u,
+            blob_off + base_payload_off + 12u,
+        });
+      }
+      blob_vec.insert(blob_vec.end(), op_qman.begin(), op_qman.end());
+
+      eng_arc_cmd_static_desc_v2_t sdesc{};
+      sdesc.cmd_type = ECB_CMD_STATIC_DESC_V2;
+      sdesc.yield = 1;
+      sdesc.cpu_index = CPU_INDEX_ALL;
+      sdesc.size = static_cast<uint32_t>(op_qman.size());
+      sdesc.addr_index = addr_index;
+      sdesc.addr_offset = static_cast<uint32_t>(blob_off);
+      edma_stat.push(&sdesc, sizeof(sdesc));
+
+      const size_t wd_off = align_up(out.dynamic_wds.size(), 4);
+      out.dynamic_wds.resize(wd_off, 0);
+
+      edma_wd_ctxt_t wd{};
+      std::memset(&wd, 0, sizeof(wd));
+      gaudi2::dma_core_ctx::reg_commit commit{};
+      commit._raw = 0u;
+      commit.wr_comp_en = 1u;
+      commit.add_offset_0 = 1u;
+      if (!op.is_2d) {
+        commit.lin = 1u;
+        wd.dma_op = EDMA_OP_MEMCPY_LINEAR;
+        const uint32_t raw_chunk =
+            (op.row_bytes + ENG_EDMA_COMPUTE_COUNT - 1u) / ENG_EDMA_COMPUTE_COUNT;
+        const uint32_t chunk =
+            (op.row_bytes >= ENG_EDMA_COMPUTE_COUNT * 128u)
+                ? static_cast<uint32_t>(align_up(raw_chunk, 128u))
+                : op.row_bytes;
+        wd.src_tensor.grid_size[0] = op.row_bytes;
+        wd.src_tensor.grid_size[1] = 1u;
+        wd.src_tensor.grid_size[2] = 1u;
+        wd.src_tensor.grid_size[3] = 1u;
+        wd.src_tensor.grid_size[4] = 1u;
+        wd.src_tensor.box_size[0] = chunk;
+        wd.src_tensor.box_size[1] = 1u;
+        wd.src_tensor.box_size[2] = 1u;
+        wd.src_tensor.box_size[3] = 1u;
+        wd.src_tensor.box_size[4] = 1u;
+        wd.dst_tensor = wd.src_tensor;
+        for (uint32_t e = 0; e < ENG_EDMA_COMPUTE_COUNT; ++e) {
+          wd.src_tensor.box_offset[e] = e * chunk;
+          wd.dst_tensor.box_offset[e] = e * chunk;
+        }
+      } else {
+        commit.lin = 0u;
+        wd.dma_op = EDMA_OP_MEMCPY_TENSOR;
+        const uint32_t rows_per_eng =
+            (op.rows + ENG_EDMA_COMPUTE_COUNT - 1u) / ENG_EDMA_COMPUTE_COUNT;
+        wd.src_tensor.grid_size[0] = op.row_bytes;
+        wd.src_tensor.grid_size[1] = op.rows;
+        wd.src_tensor.grid_size[2] = 1u;
+        wd.src_tensor.grid_size[3] = 1u;
+        wd.src_tensor.grid_size[4] = 1u;
+        wd.src_tensor.box_size[0] = op.row_bytes;
+        wd.src_tensor.box_size[1] = rows_per_eng;
+        wd.src_tensor.box_size[2] = 1u;
+        wd.src_tensor.box_size[3] = 1u;
+        wd.src_tensor.box_size[4] = 1u;
+
+        wd.dst_tensor = wd.src_tensor;
+        for (uint32_t e = 0; e < ENG_EDMA_COMPUTE_COUNT; ++e) {
+          wd.src_tensor.box_offset[e] = e * rows_per_eng * op.src_stride;
+          wd.dst_tensor.box_offset[e] = e * rows_per_eng * op.dst_stride;
+        }
+      }
+      wd.dma_commit_reg = commit._raw;
+      wd.switch_bit = 1u;
+      wd.shuffle_index = 0u;
+      wd.sig_inc_value = 1u;
+
+      uint8_t vbm = 0;
+      out.num_virtual_sob_waits +=
+          encode_virtual_sobs_delta(op.wait, edma_prev_wait, vbm, wd.virt_sob_ids);
+      wd.virtual_sob_bitmap = vbm;
+
+      const auto* wdp = reinterpret_cast<const uint8_t*>(&wd);
+      out.dynamic_wds.insert(out.dynamic_wds.end(), wdp, wdp + sizeof(wd));
+
+      eng_arc_cmd_sched_dma_t sdma{};
+      sdma.cmd_type = ECB_CMD_SCHED_DMA;
+      sdma.yield = 1;
+      sdma.addr_index = 2;
+      sdma.size = sizeof(edma_wd_ctxt_t);
+      sdma.gc_ctxt_offset = static_cast<uint32_t>(wd_slot * sizeof(edma_wd_ctxt_t));
+      sdma.addr_offset = static_cast<uint32_t>(wd_off);
+      edma_dyn.push(&sdma, sizeof(sdma));
+
+      eng_arc_cmd_wd_fence_and_exec_t wfe{};
+      wfe.cmd_type = ECB_CMD_WD_FENCE_AND_EXE;
+      wfe.yield = (idx + 1 == edma_ops.size()) ? 1u : 0u;
+      wfe.dma_completion = 1;
+      wfe.wd_ctxt_id = wd_slot;
+      wfe.signal_arc = SIGNAL_TO_SYNC_SCHEME_SOB;
+      edma_dyn.push(&wfe, sizeof(wfe));
+    }
+
+    edma_stat.push_nop(/*switch_cq=*/true, /*yield=*/false);
+
+    auto stat_bytes = edma_stat.finalize();
+    auto dyn_bytes = edma_dyn.finalize();
+
+    const size_t ecb_base = out.ecb.size();
+    out.ecb.insert(out.ecb.end(), dyn_bytes.begin(), dyn_bytes.end());
+    out.ecb.insert(out.ecb.end(), stat_bytes.begin(), stat_bytes.end());
+
+    out.has_edma = true;
+    out.num_edma_ops = edma_ops.size();
+    out.edma_dyn_ecb_off_256 = static_cast<uint32_t>(ecb_base >> 8);
+    out.edma_stat_ecb_offset_chunks =
+        static_cast<uint16_t>(dyn_bytes.size() / STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+    out.edma_single_dynamic_chunk =
+        (dyn_bytes.size() == DYNAMIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+    out.edma_single_static_chunk =
+        (stat_bytes.size() == STATIC_COMPUTE_ECB_LIST_BUFF_SIZE);
+  }
+
   return out;
+}
+
+std::vector<EdmaOpRec> build_edma_linear_ops(AddrRef dst, AddrRef src, size_t bytes) {
+  if (bytes == 0) {
+    throw std::invalid_argument("edma_copy bytes must be > 0");
+  }
+  if ((!dst.is_patched() && dst.addr == 0) || (!src.is_patched() && src.addr == 0)) {
+    throw std::invalid_argument("edma_copy fixed addresses must be non-zero");
+  }
+  // Cap each linear chunk at 1 GiB so 4 * (chunk/5) box_offset stays well within uint32_t.
+  constexpr size_t kMaxLinearChunk = 1024ull * 1024ull * 1024ull;
+  std::vector<EdmaOpRec> ops;
+  for (size_t off = 0; off < bytes; off += kMaxLinearChunk) {
+    const uint32_t len = static_cast<uint32_t>(std::min(kMaxLinearChunk, bytes - off));
+    EdmaOpRec rec{};
+    rec.dst = dst + static_cast<int64_t>(off);
+    rec.src = src + static_cast<int64_t>(off);
+    rec.row_bytes = len;
+    rec.rows = 1u;
+    rec.is_2d = false;
+    ops.push_back(rec);
+  }
+  return ops;
+}
+
+std::vector<EdmaOpRec> build_edma_2d_ops(const EdmaCopy2DParams& p,
+                                         size_t& src_span_out,
+                                         size_t& dst_span_out) {
+  if (p.row_bytes == 0 || p.rows == 0) {
+    throw std::invalid_argument("edma_copy_2d row_bytes and rows must be > 0");
+  }
+  if ((!p.dst.is_patched() && p.dst.addr == 0) ||
+      (!p.src.is_patched() && p.src.addr == 0)) {
+    throw std::invalid_argument("edma_copy_2d fixed addresses must be non-zero");
+  }
+  const uint32_t src_stride = p.src_stride ? p.src_stride : p.row_bytes;
+  const uint32_t dst_stride = p.dst_stride ? p.dst_stride : p.row_bytes;
+  if (p.rows > 1u && (src_stride < p.row_bytes || dst_stride < p.row_bytes)) {
+    throw std::invalid_argument(
+        "edma_copy_2d strides must be >= row_bytes when rows > 1");
+  }
+  src_span_out = static_cast<size_t>(p.rows - 1u) * src_stride + p.row_bytes;
+  dst_span_out = static_cast<size_t>(p.rows - 1u) * dst_stride + p.row_bytes;
+
+  // Ensure box_offset[4] = 4 * rows_per_eng * max_stride fits cleanly in uint32_t.
+  const uint64_t max_stride = std::max<uint64_t>(src_stride, dst_stride);
+  constexpr uint64_t kMaxSpan = 1024ull * 1024ull * 1024ull;  // 1 GiB per op
+  const uint32_t max_rows_per_op =
+      static_cast<uint32_t>(std::max<uint64_t>(1ull, kMaxSpan / std::max<uint64_t>(1ull, max_stride)));
+
+  std::vector<EdmaOpRec> ops;
+  for (uint32_t r0 = 0; r0 < p.rows; r0 += max_rows_per_op) {
+    const uint32_t r_cnt = std::min(max_rows_per_op, p.rows - r0);
+    EdmaOpRec rec{};
+    rec.dst = p.dst + static_cast<int64_t>(static_cast<uint64_t>(r0) * dst_stride);
+    rec.src = p.src + static_cast<int64_t>(static_cast<uint64_t>(r0) * src_stride);
+    rec.row_bytes = p.row_bytes;
+    rec.rows = r_cnt;
+    rec.src_stride = src_stride;
+    rec.dst_stride = dst_stride;
+    rec.is_2d = true;
+    ops.push_back(rec);
+  }
+  return ops;
 }
 
 }  // namespace
@@ -624,7 +925,7 @@ PackedGraph pack_single_gemm(const GemmParams& params) {
   for (const auto& pair : acts) {
     mme_ops.push_back(MmeOpRec{pair, detail::OpStamp{}, params.addr_a, params.addr_b, params.addr_c});
   }
-  return pack_ops(mme_ops, {});
+  return pack_ops(mme_ops, {}, {});
 }
 
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
@@ -648,7 +949,24 @@ PackedGraph pack_single_tpc(const TpcKernel& kernel,
   op.tensors = tensors;
   op.params = params;
   op.params.small_vlm = params.small_vlm || kernel.small_vlm();
-  return pack_ops({}, {std::move(op)});
+  return pack_ops({}, {std::move(op)}, {});
+}
+
+PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
+  if (dst.is_patched() || src.is_patched()) {
+    throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+  }
+  auto ops = build_edma_linear_ops(dst, src, bytes);
+  return pack_ops({}, {}, ops);
+}
+
+PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params) {
+  if (params.dst.is_patched() || params.src.is_patched()) {
+    throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+  }
+  size_t s_span = 0, d_span = 0;
+  auto ops = build_edma_2d_ops(params, s_span, d_span);
+  return pack_ops({}, {}, ops);
 }
 
 // -----------------------------------------------------------------------------
@@ -658,6 +976,7 @@ struct Graph::Impl {
   uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
+  std::vector<EdmaOpRec> edma_ops;
   detail::HazardEngine hazard;
   std::vector<std::shared_ptr<Buffer>> kernel_refs;
 
@@ -714,7 +1033,7 @@ Graph::Graph(Graph&&) noexcept = default;
 Graph& Graph::operator=(Graph&&) noexcept = default;
 
 bool Graph::empty() const {
-  return impl_->mme_ops.empty() && impl_->tpc_ops.empty();
+  return impl_->mme_ops.empty() && impl_->tpc_ops.empty() && impl_->edma_ops.empty();
 }
 
 AddrRef Graph::param_addr(uint64_t initial_addr) {
@@ -757,13 +1076,33 @@ void Graph::add_gemm(const GemmParams& params) {
 
   const size_t in_b = dtype_size(params.dtype_in);
   const size_t out_b = dtype_size(params.dtype_out);
+  const uint64_t batch_m1 = params.batch > 1u ? static_cast<uint64_t>(params.batch - 1u) : 0ull;
+  const uint64_t sa = (params.stride_a < 0)
+                          ? (static_cast<uint64_t>(params.M) * params.K)
+                          : static_cast<uint64_t>(params.stride_a);
+  const uint64_t sb = (params.stride_b < 0)
+                          ? (static_cast<uint64_t>(params.N) * params.K)
+                          : static_cast<uint64_t>(params.stride_b);
+  const uint64_t sc = (params.stride_c < 0)
+                          ? (static_cast<uint64_t>(params.M) * params.N)
+                          : static_cast<uint64_t>(params.stride_c);
+  const size_t a_bytes = static_cast<size_t>(
+      (batch_m1 * sa + static_cast<uint64_t>(params.M) * params.K) * in_b);
+  const size_t b_bytes = static_cast<size_t>(
+      (batch_m1 * sb + static_cast<uint64_t>(params.N) * params.K) * in_b);
+  const size_t c_bytes = static_cast<size_t>(
+      (batch_m1 * sc + static_cast<uint64_t>(params.M) * params.N) * out_b);
+
+  const detail::Interval c_iv = detail::Interval::make(params.addr_c, c_bytes);
   std::vector<detail::Interval> reads = {
-      detail::Interval::make(params.addr_a, static_cast<size_t>(params.M) * params.K * in_b),
-      detail::Interval::make(params.addr_b, static_cast<size_t>(params.N) * params.K * in_b),
+      detail::Interval::make(params.addr_a, a_bytes),
+      detail::Interval::make(params.addr_b, b_bytes),
   };
-  std::vector<detail::Interval> writes = {
-      detail::Interval::make(params.addr_c, static_cast<size_t>(params.M) * params.N * out_b),
-  };
+  if (params.accumulate) {
+    // Hardware AXI RMW (C += A @ B) reads existing C before writing it.
+    reads.push_back(c_iv);
+  }
+  std::vector<detail::Interval> writes = {c_iv};
 
   const detail::OpStamp wait = impl_->hazard.add_op(
       detail::EngineKind::Mme, static_cast<uint16_t>(acts.size()), reads, writes);
@@ -824,12 +1163,59 @@ void Graph::add_tpc(const TpcKernel& kernel,
   impl_->tpc_ops.push_back(std::move(op));
 }
 
+void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
+  impl_->validate_addr_ref(dst);
+  impl_->validate_addr_ref(src);
+
+  auto ops = build_edma_linear_ops(dst, src, bytes);
+  if (impl_->edma_ops.size() + ops.size() > 1023u) {
+    throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+  }
+
+  std::vector<detail::Interval> reads = {detail::Interval::make(src, bytes)};
+  std::vector<detail::Interval> writes = {detail::Interval::make(dst, bytes)};
+  const detail::OpStamp wait = impl_->hazard.add_op(
+      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
+
+  impl_->mark_addr_used(dst);
+  impl_->mark_addr_used(src);
+
+  for (size_t i = 0; i < ops.size(); ++i) {
+    ops[i].wait = (i == 0) ? wait : detail::OpStamp{};
+    impl_->edma_ops.push_back(ops[i]);
+  }
+}
+
+void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
+  impl_->validate_addr_ref(params.dst);
+  impl_->validate_addr_ref(params.src);
+
+  size_t src_span = 0, dst_span = 0;
+  auto ops = build_edma_2d_ops(params, src_span, dst_span);
+  if (impl_->edma_ops.size() + ops.size() > 1023u) {
+    throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+  }
+
+  std::vector<detail::Interval> reads = {detail::Interval::make(params.src, src_span)};
+  std::vector<detail::Interval> writes = {detail::Interval::make(params.dst, dst_span)};
+  const detail::OpStamp wait = impl_->hazard.add_op(
+      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
+
+  impl_->mark_addr_used(params.dst);
+  impl_->mark_addr_used(params.src);
+
+  for (size_t i = 0; i < ops.size(); ++i) {
+    ops[i].wait = (i == 0) ? wait : detail::OpStamp{};
+    impl_->edma_ops.push_back(ops[i]);
+  }
+}
+
 GraphExec Graph::compile(const Device& dev) const {
   if (empty()) {
     throw std::invalid_argument("Cannot compile an empty Graph");
   }
 
-  PackedGraph packed = pack_ops(impl_->mme_ops, impl_->tpc_ops);
+  PackedGraph packed = pack_ops(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops);
 
   const size_t imm_raw_sz = packed.immutable_blobs.size();
   const size_t imm_sz = imm_raw_sz > 0 ? align_up(std::max<size_t>(imm_raw_sz, 256), 256) : 0u;
@@ -840,6 +1226,7 @@ GraphExec Graph::compile(const Device& dev) const {
   ex->graph_id = impl_->graph_id;
   ex->num_mme_ops = packed.num_mme_ops;
   ex->num_tpc_ops = packed.num_tpc_ops;
+  ex->num_edma_ops = packed.num_edma_ops;
   ex->num_virtual_sob_waits = packed.num_virtual_sob_waits;
   ex->immutable_blob_bytes = imm_raw_sz;
   ex->kernel_refs = impl_->kernel_refs;
@@ -859,11 +1246,11 @@ GraphExec Graph::compile(const Device& dev) const {
   ex->dynamic_wd_buf = dev.impl().alloc_hbm_shared(wd_sz, 256);
   ex->ecb_buf = dev.impl().alloc_hbm_shared(ecb_sz, 256);
 
-  if (imm_sz > 0 && has_patched) {
-    // Mixed graph (both immutable and patched ops): place immutable descriptors
-    // (base[0]) in host_shared so base[0] and Stream's per-launch snapshot ring
-    // (base[1]) share the exact same upper 32-bit address required by Gaudi2's
-    // Engine ARC static CQ. Written once here (zero PDMA, never copied on launch).
+  if (imm_sz > 0 && has_patched && !packed.has_edma) {
+    // Mixed MME/TPC graph (both immutable and patched ops, no EDMA): place immutable
+    // descriptors (base[0]) in host_shared so base[0] and Stream's zero-PDMA host_shared
+    // snapshot ring (base[1]) share the exact same upper 32-bit address required by
+    // Gaudi2's Engine ARC static CQ. Written once here (zero PDMA, never copied on launch).
     ex->immutable_blobs_buf = dev.impl().alloc_host_shared(imm_sz, 256);
     std::memset(ex->immutable_blobs_buf.host_ptr, 0, imm_sz);
     std::memcpy(ex->immutable_blobs_buf.host_ptr, packed.immutable_blobs.data(),
@@ -881,9 +1268,15 @@ GraphExec Graph::compile(const Device& dev) const {
     tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + wd_sz, ecb_sz);
     tx.sync();
   } else {
-    // Pure static graph (base[0] in HBM) or all-patched graph (base[0] in ring).
+    // Pure static graph (base[0] in HBM), all-patched graph (base[0] in Stream ring),
+    // or mixed graph with EDMA: Gaudi2 hardware blocks EDMA QMANs from accessing Host
+    // PCIe (host_shared), so mixed EDMA graphs place immutable base[0] in hbm_shared to
+    // guarantee the exact same upper 32-bit address as Stream's hbm_shared snapshot ring.
     if (imm_sz > 0) {
-      ex->immutable_blobs_buf = dev.alloc_hbm(imm_sz, 256);
+      ex->immutable_blobs_buf =
+          (has_patched && packed.has_edma)
+              ? dev.impl().alloc_hbm_shared(imm_sz, 256)
+              : dev.alloc_hbm(imm_sz, 256);
     }
     auto stage = dev.alloc_host_pinned(imm_sz + wd_sz + ecb_sz);
     std::memset(stage.host_ptr, 0, imm_sz + wd_sz + ecb_sz);
@@ -925,6 +1318,13 @@ GraphExec Graph::compile(const Device& dev) const {
     ex->dispatch.tpc_stat_ecb_offset_chunks = packed.tpc_stat_ecb_offset_chunks;
     ex->dispatch.tpc_single_static_chunk = packed.tpc_single_static_chunk;
     ex->dispatch.tpc_single_dynamic_chunk = packed.tpc_single_dynamic_chunk;
+  }
+  ex->dispatch.has_edma = packed.has_edma;
+  if (packed.has_edma) {
+    ex->dispatch.edma_dyn_ecb_core_addr_256 = ecb_base_256 + packed.edma_dyn_ecb_off_256;
+    ex->dispatch.edma_stat_ecb_offset_chunks = packed.edma_stat_ecb_offset_chunks;
+    ex->dispatch.edma_single_static_chunk = packed.edma_single_static_chunk;
+    ex->dispatch.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
   }
 
   return GraphExec(std::move(ex));
@@ -1003,6 +1403,7 @@ void GraphExec::launch(Stream& compute_stream) const {
 
 size_t GraphExec::num_mme_ops() const { return impl_ ? impl_->num_mme_ops : 0; }
 size_t GraphExec::num_tpc_ops() const { return impl_ ? impl_->num_tpc_ops : 0; }
+size_t GraphExec::num_edma_ops() const { return impl_ ? impl_->num_edma_ops : 0; }
 size_t GraphExec::num_virtual_sob_waits() const {
   return impl_ ? impl_->num_virtual_sob_waits : 0;
 }

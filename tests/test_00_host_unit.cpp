@@ -13,7 +13,10 @@
 #include <stdexcept>
 #include <vector>
 
+#include "gaudirt/mme_desc.hpp"
 #include "hazard_engine.hpp"
+#include "hw/mme_regs.hpp"
+#include "mme_internal.hpp"
 #include "numeric_check.hpp"
 #include "runtime_guards.hpp"
 
@@ -315,6 +318,140 @@ int main() {
     table.release_clean(1);
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards) ===\n");
+  // ---------------------------------------------------------------------------
+  // 5. Stage 2 MME Multi-Geometry, SB Reuse, K-Chunking, 3D BMM & RMW Tests
+  // ---------------------------------------------------------------------------
+  {
+    auto decode_regs = [](const Gaudi2MmeDesc& d) {
+      gaudirt::hw::MmeDescRegs r{};
+      std::memcpy(&r, d.words.data(), sizeof(r));
+      return r;
+    };
+
+    // 5a. Auto geometry selection: LLM decode -> 4w1h, prefill -> 2w2h, tall-narrow -> 1w4h
+    GemmParams p{};
+    p.addr_a = AddrRef(0x100000);
+    p.addr_b = AddrRef(0x200000);
+    p.addr_c = AddrRef(0x300000);
+    p.K = 5120;
+    p.dtype_in = DType::BF16;
+    p.dtype_out = DType::BF16;
+
+    p.M = 16; p.N = 5120;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_4w1h);
+    p.M = 128; p.N = 5120;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_4w1h);
+    p.M = 176; p.N = 5120; p.dtype_in = DType::FP8_143;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.dtype_in = DType::BF16;
+    p.M = 256; p.N = 5120;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 512; p.N = 5120;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 2048; p.N = 5120;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 256; p.N = 256;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 1024; p.N = 128;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_1w4h);
+
+    // 5b. Verify exact named hardware fields across all 3 geometries
+    p.M = 128; p.N = 1024; p.K = 256; p.geometry = MmeGeometry::G_4w1h;
+    auto a_4w = build_gemm_activations(p);
+    CHECK(a_4w.size() == 1);
+    auto r4 = decode_regs(a_4w[0].mme[0]);
+    CHECK(r4.ctrl.eus[0].raw == gaudirt::hw::kEuCtrl4w1hMaster);
+    CHECK(r4.ctrl.eus[1].raw == gaudirt::hw::kEuCtrl4w1hSlave);
+    CHECK(r4.header.agu_reads_a == 0x01u && r4.header.agu_reads_b == 0x1Eu);
+    CHECK(r4.header.hx2 == 0u);
+    CHECK(r4.sync_object.ctrl == 0x0001BF7Fu);
+
+    p.M = 512; p.N = 128; p.K = 256; p.geometry = MmeGeometry::G_1w4h;
+    auto a_1w = build_gemm_activations(p);
+    CHECK(a_1w.size() == 1);
+    auto r1 = decode_regs(a_1w[0].mme[0]);
+    CHECK(r1.ctrl.eus[0].raw == gaudirt::hw::kEuCtrl1w4hMaster);
+    CHECK(r1.ctrl.eus[1].raw == gaudirt::hw::kEuCtrl1w4hSlave);
+    CHECK(r1.header.agu_reads_a == 0x1Eu && r1.header.agu_reads_b == 0x01u);
+    CHECK(r1.header.hx2 == 1u);
+
+    // 5c. B-SB reuse (tall-M narrow-N): conv.dim[0] > 0, agu_b skips conv0, sb_repeat.b > 0
+    p.M = 2048; p.N = 256; p.K = 512; p.geometry = MmeGeometry::G_2w2h;
+    auto a_breuse = build_gemm_activations(p);
+    CHECK(a_breuse.size() == 1);
+    auto rb = decode_regs(a_breuse[0].mme[0]);
+    CHECK(rb.conv.kernel_size_minus_1[0] == 3u);  // 4 M-tiles per core
+    CHECK(rb.brains.agu_b.loop_mask == gaudirt::hw::kLoopConv0);
+    CHECK(rb.sb_repeat.repeat_b_minus_1 == 3u);
+
+    // 5d. K-chunked on-chip EU accumulation (K=5120 BF16 > single SB capacity)
+    p.M = 256; p.N = 1024; p.K = 5120; p.geometry = MmeGeometry::G_2w2h;
+    p.accumulate = true;
+    auto a_kchunk = build_gemm_activations(p);
+    CHECK(a_kchunk.size() >= 2u);
+    auto rk_first = decode_regs(a_kchunk.front().mme[0]);
+    auto rk_last  = decode_regs(a_kchunk.back().mme[0]);
+    CHECK(rk_first.header.accum_en == 0u && rk_first.header.store_en0 == 0u);
+    CHECK(rk_first.header.roll_accum == 4u);  // 2 * (4 banks - 2 N-steps) = 4 half-banks
+    CHECK(rk_first.axi_user_data.raw == 0u);  // RMW only on final storing chunk!
+    CHECK(rk_last.header.accum_en == 1u && rk_last.header.store_en0 == 1u);
+    CHECK(rk_last.header.roll_accum == 0u);
+    CHECK(rk_last.axi_user_data.first ==
+          gaudirt::hw::make_reduction_cmd(gaudirt::hw::MmeReductionOp::Add,
+                                          gaudirt::hw::MmeReductionRm::RoundNearestEven,
+                                          gaudirt::hw::MmeReductionDType::BF16));
+
+    // 5e. FP8_143 output with accumulate=true MUST throw fail-fast (unsupported by HW)
+    p.dtype_out = DType::FP8_143;
+    bool threw_fp8_rmw = false;
+    try {
+      (void)build_gemm_activations(p);
+    } catch (const std::invalid_argument&) {
+      threw_fp8_rmw = true;
+    }
+    CHECK(threw_fp8_rmw);
+
+    // 5f. Native 3D BMM via OUTER_LOOP (contiguous + broadcast stride_b=0)
+    GemmParams bmm{};
+    bmm.addr_a = AddrRef(0x100000);
+    bmm.addr_b = AddrRef(0x200000);
+    bmm.addr_c = AddrRef(0x300000);
+    bmm.M = 64; bmm.N = 256; bmm.K = 128;
+    bmm.batch = 16; bmm.stride_b = 0;  // broadcast weights
+    bmm.geometry = MmeGeometry::G_2w2h;
+    auto a_bmm = build_gemm_activations(bmm);
+    CHECK(a_bmm.size() == 1);
+    auto r_bmm = decode_regs(a_bmm[0].mme[0]);
+    CHECK(r_bmm.outer_loop.size_minus_1 == 15u);
+    CHECK(r_bmm.outer_loop.associated_dims.dim_a == 2u);
+    CHECK(r_bmm.outer_loop.associated_dims.dim_b == gaudirt::hw::kMmeUnusedDim);
+    CHECK(r_bmm.outer_loop.associated_dims.dim_out == 2u);
+
+    // 5g. 3-engine EDMA -> MME -> TPC -> EDMA transitive reduction + accumulate ReadWrite
+    HazardEngine h3;
+    const Interval hbm_a = Interval::make(AddrRef(0x10000), 4096);
+    const Interval sram_a = Interval::make(AddrRef(0x80000), 4096);
+    const Interval sram_c = Interval::make(AddrRef(0x90000), 4096);
+    const Interval sram_y = Interval::make(AddrRef(0xA0000), 4096);
+    const Interval hbm_y = Interval::make(AddrRef(0x20000), 4096);
+
+    // EDMA load HBM -> SRAM
+    auto w_edma1 = h3.add_op(EngineKind::Edma, 1, {hbm_a}, {sram_a});
+    CHECK(w_edma1.edma == 0 && w_edma1.mme == 0 && w_edma1.tpc == 0);
+    // MME reads SRAM_A, writes SRAM_C -> waits ONLY on EDMA 1
+    auto w_mme1 = h3.add_op(EngineKind::Mme, 2, {sram_a}, {sram_c});
+    CHECK(w_mme1.edma == 1 && w_mme1.mme == 0 && w_mme1.tpc == 0);
+    // MME accumulate (ReadWrite SRAM_C) -> self-engine MME wait on mme=2!
+    auto w_mme2 = h3.add_op(EngineKind::Mme, 1, {sram_a, sram_c}, {sram_c});
+    CHECK(w_mme2.mme == 2 && w_mme2.edma == 0);  // EDMA 1 transitively covered by MME 2!
+    // TPC reads SRAM_C, writes SRAM_Y -> waits ONLY on MME 3
+    auto w_tpc1 = h3.add_op(EngineKind::Tpc, 1, {sram_c}, {sram_y});
+    CHECK(w_tpc1.mme == 3 && w_tpc1.edma == 0 && w_tpc1.tpc == 0);
+    // EDMA store SRAM_Y -> HBM_Y -> waits ONLY on TPC 1 (MME & EDMA transitively covered!)
+    auto w_edma2 = h3.add_op(EngineKind::Edma, 1, {sram_y}, {hbm_y});
+    CHECK(w_edma2.tpc == 1 && w_edma2.mme == 0 && w_edma2.edma == 0);
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2 MME/EDMA) ===\n");
   return 0;
 }

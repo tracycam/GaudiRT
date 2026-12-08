@@ -57,8 +57,22 @@ struct TpcLaunchParams {
   bool invalidate_caches = true;
 };
 
+// 2D strided copy descriptor for 5xEDMA compute engines (HBM <-> SRAM, HBM <-> HBM, SRAM <-> SRAM).
+// Copies `rows` contiguous strips of `row_bytes` bytes each:
+//   dst[r * dst_stride + 0 .. row_bytes) = src[r * src_stride + 0 .. row_bytes)  for r in [0, rows).
+// When src_stride == 0, defaults to row_bytes; when dst_stride == 0, defaults to row_bytes.
+// Accepts fixed addresses, SramSlice, or hot-patchable AddrRef.
+struct EdmaCopy2DParams {
+  AddrRef dst{};
+  AddrRef src{};
+  uint32_t row_bytes = 0;
+  uint32_t rows = 1;
+  uint32_t dst_stride = 0;  // bytes between consecutive dst rows (0 => row_bytes)
+  uint32_t src_stride = 0;  // bytes between consecutive src rows (0 => row_bytes)
+};
+
 // Compiled bare-metal GraphExec (Gaudi2 analogue of cudaGraphExec_t).
-// Submits an entire multi-engine (MME + 24xTPC) 48 MiB SRAM Virtual SOB DAG.
+// Submits an entire multi-engine (5xEDMA + 2xMME + 24xTPC) 48 MiB SRAM Virtual SOB DAG.
 // Immutable op descriptors stay resident in static base[0] (HBM for pure-static
 // graphs; write-once host_shared for mixed graphs to match base[1]'s upper 32-bit
 // window); only ops referencing PatchSlots are snapshotted per launch into the
@@ -90,6 +104,7 @@ class GraphExec {
 
   size_t num_mme_ops() const;
   size_t num_tpc_ops() const;
+  size_t num_edma_ops() const;
   size_t num_virtual_sob_waits() const;
   size_t immutable_blob_bytes() const;
   size_t patched_blob_bytes() const;
@@ -127,6 +142,8 @@ class Graph {
   void add_tpc(const TpcKernel& kernel,
                const std::vector<TensorDesc>& tensors,
                const TpcLaunchParams& params);
+  void add_edma_copy(AddrRef dst, AddrRef src, size_t bytes);
+  void add_edma_copy_2d(const EdmaCopy2DParams& params);
 
   // Explicit full cross-engine hardware Virtual SOB barrier (escape hatch for indirect/aliased ops).
   void barrier();

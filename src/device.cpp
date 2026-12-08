@@ -160,13 +160,14 @@ void Device::Impl::fault_stream_slot(int slot) const noexcept {
 }
 
 void Device::Impl::quarantine_resources(
-    Buffer ccb, Buffer ring,
+    Buffer ccb, Buffer ring, Buffer hbm_ring,
     std::vector<std::shared_ptr<GraphExec::Impl>> graphs,
     std::vector<std::shared_ptr<Buffer>> kernels) const noexcept {
   try {
     std::lock_guard<std::mutex> lk(quarantine_mu);
     if (ccb) quarantined_buffers.push_back(std::move(ccb));
     if (ring) quarantined_buffers.push_back(std::move(ring));
+    if (hbm_ring) quarantined_buffers.push_back(std::move(hbm_ring));
     for (auto& g : graphs) {
       if (g) quarantined_graphs.push_back(std::move(g));
     }

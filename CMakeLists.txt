@@ -17,8 +17,8 @@ add_test(
   COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
 )
 
-# Guard 2 (host-only): Numerical verifier + HazardEngine/aliasing unit tests (zero SDK required).
-add_executable(test_00_host_unit tests/test_00_host_unit.cpp)
+# Guard 2 (host-only): Numerical verifier + HazardEngine + MME descriptor unit tests (zero SDK required).
+add_executable(test_00_host_unit tests/test_00_host_unit.cpp src/mme_desc.cpp)
 target_include_directories(test_00_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -120,6 +120,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_04_eager_capture_patch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_04_eager_capture_patch PRIVATE -Wall -Wextra)
 
+  add_executable(test_05_stage2_mme_edma tests/test_05_stage2_mme_edma.cpp)
+  target_link_libraries(test_05_stage2_mme_edma PRIVATE gaudirt)
+  target_include_directories(test_05_stage2_mme_edma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_05_stage2_mme_edma PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
     gaudirt_add_tpc_kernel(VEC_SCALE_OBJ tests/kernels/vec_scale_f32.c vec_scale_f32.o)
@@ -135,6 +140,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_04_eager_capture_patch
       COMMAND test_04_eager_capture_patch "${VEC_ADD_OBJ}" "${BF16_EPILOGUE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_05_stage2_mme_edma
+      COMMAND test_05_stage2_mme_edma "${BF16_EPILOGUE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()

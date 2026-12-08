@@ -15,28 +15,13 @@
 #include "gaudirt/tpc_elf.hpp"
 
 #include "hazard_engine.hpp"
+#include "mme_internal.hpp"
 #include "runtime_guards.hpp"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
 #include "hw/scal.h"
 
 namespace gaudirt {
-
-// Internal MME hardware descriptor block (0xB008 .. 0xB2DC = 182 DWORDs = 728 B).
-struct alignas(8) Gaudi2MmeDesc {
-  static constexpr uint16_t kBaseRegOffset = 0xB008u;
-  static constexpr size_t kNumDwords = 182;
-  static constexpr size_t kNumQwords = 91;
-
-  std::array<uint32_t, kNumDwords> words{};
-};
-static_assert(sizeof(Gaudi2MmeDesc) == 728, "Gaudi2MmeDesc must be 728 B");
-
-struct MmeActivationPair {
-  Gaudi2MmeDesc mme[2];
-};
-
-std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p);
 
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) {
@@ -95,7 +80,7 @@ struct Device::Impl {
   void release_stream_slot(int slot) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
   void quarantine_resources(
-      Buffer ccb, Buffer ring,
+      Buffer ccb, Buffer ring, Buffer hbm_ring,
       std::vector<std::shared_ptr<GraphExec::Impl>> graphs,
       std::vector<std::shared_ptr<Buffer>> kernels) const noexcept;
 
@@ -133,6 +118,13 @@ struct PackedGraph {
   bool tpc_single_dynamic_chunk = true;
   size_t num_tpc_ops = 0;
 
+  bool has_edma = false;
+  uint32_t edma_dyn_ecb_off_256 = 0;
+  uint16_t edma_stat_ecb_offset_chunks = 0;
+  bool edma_single_static_chunk = true;
+  bool edma_single_dynamic_chunk = true;
+  size_t num_edma_ops = 0;
+
   size_t num_virtual_sob_waits = 0;
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
@@ -156,6 +148,12 @@ struct DispatchMeta {
   uint16_t tpc_stat_ecb_offset_chunks = 0;
   bool tpc_single_static_chunk = true;
   bool tpc_single_dynamic_chunk = true;
+
+  bool has_edma = false;
+  uint32_t edma_dyn_ecb_core_addr_256 = 0;
+  uint16_t edma_stat_ecb_offset_chunks = 0;
+  bool edma_single_static_chunk = true;
+  bool edma_single_dynamic_chunk = true;
 };
 
 struct GraphExec::Impl {
@@ -173,6 +171,7 @@ struct GraphExec::Impl {
   DispatchMeta dispatch{};
   size_t num_mme_ops = 0;
   size_t num_tpc_ops = 0;
+  size_t num_edma_ops = 0;
   size_t num_virtual_sob_waits = 0;
   size_t immutable_blob_bytes = 0;
 
@@ -192,5 +191,7 @@ PackedGraph pack_single_gemm(const GemmParams& params);
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
                             const TpcLaunchParams& params);
+PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes);
+PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params);
 
 }  // namespace gaudirt
