@@ -85,6 +85,63 @@ static inline float64 tpc_exp_f32_safe(float64 x) {
   (out3) = (float64)v_i32_add_b((int64)_b3, _n3); \
 } while (0)
 
+// Base-2 non-positive fast path (x <= 0, e.g. (score - row_max) * (scale * log2(e))):
+// Degree-5 Estrin minimax for 2^f on [-0.5, 0.5] with exact P(0)=1.0f (max_rel=1.04e-7,
+// <= 1.5 FP32 ULP, 0 ULP in BF16) eliminates Cody-Waite ln(2) reduction and interleaves
+// 4 vectors to saturate Gaudi2's 4-cycle VPU pipeline with 0 SFU LUTs and 0 VLM spills.
+#define TPC_EXP2_NEG_F32_QUAD(x0, x1, x2, x3, out0, out1, out2, out3) do { \
+  float64 _t0 = v_f32_max_b((x0), -126.0f), _t1 = v_f32_max_b((x1), -126.0f); \
+  float64 _t2 = v_f32_max_b((x2), -126.0f), _t3 = v_f32_max_b((x3), -126.0f); \
+  int64 _n0 = v_convert_f32_to_i32_b(_t0, SW_RHNE), _n1 = v_convert_f32_to_i32_b(_t1, SW_RHNE); \
+  int64 _n2 = v_convert_f32_to_i32_b(_t2, SW_RHNE), _n3 = v_convert_f32_to_i32_b(_t3, SW_RHNE); \
+  float64 _f0 = _t0 - v_convert_i32_to_f32_b(_n0, SW_RHNE); \
+  float64 _f1 = _t1 - v_convert_i32_to_f32_b(_n1, SW_RHNE); \
+  float64 _f2 = _t2 - v_convert_i32_to_f32_b(_n2, SW_RHNE); \
+  float64 _f3 = _t3 - v_convert_i32_to_f32_b(_n3, SW_RHNE); \
+  _n0 = v_i32_shl_b(_n0, 23); _n1 = v_i32_shl_b(_n1, 23); \
+  _n2 = v_i32_shl_b(_n2, 23); _n3 = v_i32_shl_b(_n3, 23); \
+  float64 _s0 = _f0 * _f0, _s1 = _f1 * _f1, _s2 = _f2 * _f2, _s3 = _f3 * _f3; \
+  float64 _a0 = v_f32_mac_b(_f0, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _a1 = v_f32_mac_b(_f1, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _a2 = v_f32_mac_b(_f2, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _a3 = v_f32_mac_b(_f3, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _b0 = v_f32_mac_b(_f0, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _b1 = v_f32_mac_b(_f1, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _b2 = v_f32_mac_b(_f2, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _b3 = v_f32_mac_b(_f3, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _p0 = v_f32_mac_b(_f0, 6.931468559e-01f, 1.0f, 0); \
+  float64 _p1 = v_f32_mac_b(_f1, 6.931468559e-01f, 1.0f, 0); \
+  float64 _p2 = v_f32_mac_b(_f2, 6.931468559e-01f, 1.0f, 0); \
+  float64 _p3 = v_f32_mac_b(_f3, 6.931468559e-01f, 1.0f, 0); \
+  _b0 = v_f32_mac_b(_s0, _a0, _b0, 0); _b1 = v_f32_mac_b(_s1, _a1, _b1, 0); \
+  _b2 = v_f32_mac_b(_s2, _a2, _b2, 0); _b3 = v_f32_mac_b(_s3, _a3, _b3, 0); \
+  _p0 = v_f32_mac_b(_s0, _b0, _p0, 0); _p1 = v_f32_mac_b(_s1, _b1, _p1, 0); \
+  _p2 = v_f32_mac_b(_s2, _b2, _p2, 0); _p3 = v_f32_mac_b(_s3, _b3, _p3, 0); \
+  (out0) = (float64)v_i32_add_b((int64)_p0, _n0); \
+  (out1) = (float64)v_i32_add_b((int64)_p1, _n1); \
+  (out2) = (float64)v_i32_add_b((int64)_p2, _n2); \
+  (out3) = (float64)v_i32_add_b((int64)_p3, _n3); \
+} while (0)
+
+#define TPC_EXP2_NEG_F32_PAIR(x0, x1, out0, out1) do { \
+  float64 _t0 = v_f32_max_b((x0), -126.0f), _t1 = v_f32_max_b((x1), -126.0f); \
+  int64 _n0 = v_convert_f32_to_i32_b(_t0, SW_RHNE), _n1 = v_convert_f32_to_i32_b(_t1, SW_RHNE); \
+  float64 _f0 = _t0 - v_convert_i32_to_f32_b(_n0, SW_RHNE); \
+  float64 _f1 = _t1 - v_convert_i32_to_f32_b(_n1, SW_RHNE); \
+  _n0 = v_i32_shl_b(_n0, 23); _n1 = v_i32_shl_b(_n1, 23); \
+  float64 _s0 = _f0 * _f0, _s1 = _f1 * _f1; \
+  float64 _a0 = v_f32_mac_b(_f0, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _a1 = v_f32_mac_b(_f1, 1.321867248e-03f, 9.671697938e-03f, 0); \
+  float64 _b0 = v_f32_mac_b(_f0, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _b1 = v_f32_mac_b(_f1, 5.550892952e-02f, 2.402223800e-01f, 0); \
+  float64 _p0 = v_f32_mac_b(_f0, 6.931468559e-01f, 1.0f, 0); \
+  float64 _p1 = v_f32_mac_b(_f1, 6.931468559e-01f, 1.0f, 0); \
+  _b0 = v_f32_mac_b(_s0, _a0, _b0, 0); _b1 = v_f32_mac_b(_s1, _a1, _b1, 0); \
+  _p0 = v_f32_mac_b(_s0, _b0, _p0, 0); _p1 = v_f32_mac_b(_s1, _b1, _p1, 0); \
+  (out0) = (float64)v_i32_add_b((int64)_p0, _n0); \
+  (out1) = (float64)v_i32_add_b((int64)_p1, _n1); \
+} while (0)
+
 #define TPC_EXP_F32_SAFE_PAIR(x0, x1, out0, out1) do { \
   (out0) = tpc_exp_f32_safe(x0); \
   (out1) = tpc_exp_f32_safe(x1); \

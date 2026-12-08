@@ -222,7 +222,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   }
 
   const TpcKernel& k_pack = cache.load_aot("attention/sram_pack_tile_bf16");
-  const TpcKernel& k_softmax = cache.load_aot("attention/sram_online_softmax_bf16");
+  const TpcKernel& k_softmax = cache.load_aot(
+      cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
+                         : "attention/sram_online_softmax_bf16");
   const TpcKernel& k_merge = cache.load_aot("attention/sram_online_merge_f32");
   const TpcKernel& k_finalize = cache.load_aot("attention/sram_online_finalize_bf16");
   const TpcKernel* k_gather = is_paged ? &cache.load_aot("attention/kv_gather_3d_bf16") : nullptr;
@@ -370,9 +372,10 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           stream.gemm(gp);
         }
 
-        // 4. 24xTPC Online Softmax in SRAM (with causal + sliding window + optional softcap).
+        // 4. 24xTPC Online Softmax in SRAM (flat 64-row blocks -> 256B-aligned across all 24 cores).
         {
-          TpcLaunchParams lp = make_2d_tile_launch(cur_q, cur_q_heads);
+          const uint32_t total_rows = cur_q * cur_q_heads;
+          TpcLaunchParams lp = make_row_launch(div_ceil(total_rows, 64u));
           lp.srfs = {
               SrfArg::f32(plan.effective_scale),
               SrfArg::f32(cfg.softcap),
@@ -381,12 +384,13 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
               SrfArg(kr.len),
               SrfArg(cfg.causal ? 1u : 0u),
               SrfArg(win_srf),
+              SrfArg(cur_q),
           };
           stream.tpc(k_softmax,
-                     {TensorDesc::read(scores_sram, DType::FP32, {tk, cur_q, cur_q_heads}),
-                      TensorDesc::write(probs_sram, DType::BF16, {tk, cur_q, cur_q_heads}),
-                      TensorDesc::write(tile_max_sram, DType::FP32, {1u, cur_q, cur_q_heads}),
-                      TensorDesc::write(tile_sum_sram, DType::FP32, {1u, cur_q, cur_q_heads})},
+                     {TensorDesc::read(scores_sram, DType::FP32, {tk, total_rows}),
+                      TensorDesc::write(probs_sram, DType::BF16, {tk, total_rows}),
+                      TensorDesc::write(tile_max_sram, DType::FP32, {1u, total_rows}),
+                      TensorDesc::write(tile_sum_sram, DType::FP32, {1u, total_rows})},
                      lp);
         }
 
@@ -411,18 +415,20 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           stream.gemm(gp);
         }
 
-        // 6. 24xTPC Online Merge in SRAM (skipped when only 1 KV tile is active!).
+        // 6. 24xTPC Online Merge in SRAM (flat 64-row blocks -> 256B-aligned across all 24 cores;
+        //    skipped when only 1 KV tile is active!).
         if (multi_kv_tile) {
+          const uint32_t total_rows = cur_q * cur_q_heads;
           const Access run_acc_mode = is_first_tile ? Access::Write : Access::ReadWrite;
-          TpcLaunchParams lp = make_2d_tile_launch(div_ceil(cur_q, 64u), cur_q_heads);
+          TpcLaunchParams lp = make_row_launch(div_ceil(total_rows, 64u));
           lp.srfs = {SrfArg(is_first_tile ? 1u : 0u)};
           stream.tpc(k_merge,
-                     {TensorDesc::contiguous(run_max_sram, DType::FP32, run_acc_mode, {cur_q, cur_q_heads}),
-                      TensorDesc::contiguous(run_sum_sram, DType::FP32, run_acc_mode, {cur_q, cur_q_heads}),
-                      TensorDesc::contiguous(run_acc_sram, DType::FP32, run_acc_mode, {d, cur_q, cur_q_heads}),
-                      TensorDesc::read(tile_max_sram, DType::FP32, {cur_q, cur_q_heads}),
-                      TensorDesc::read(tile_sum_sram, DType::FP32, {cur_q, cur_q_heads}),
-                      TensorDesc::read(tile_pv_sram, DType::FP32, {d, cur_q, cur_q_heads})},
+                     {TensorDesc::contiguous(run_max_sram, DType::FP32, run_acc_mode, {total_rows}),
+                      TensorDesc::contiguous(run_sum_sram, DType::FP32, run_acc_mode, {total_rows}),
+                      TensorDesc::contiguous(run_acc_sram, DType::FP32, run_acc_mode, {d, total_rows}),
+                      TensorDesc::read(tile_max_sram, DType::FP32, {total_rows}),
+                      TensorDesc::read(tile_sum_sram, DType::FP32, {total_rows}),
+                      TensorDesc::read(tile_pv_sram, DType::FP32, {d, total_rows})},
                      lp);
         }
       }
