@@ -11,6 +11,7 @@ namespace gaudirt::ops {
 enum class MoeQuantMode : uint8_t {
   BF16 = 0,          // Canonical {2*I, H, E_local} & {H, I, E_local} BF16 weights
   BlockFP8_128 = 1,  // Canonical FP8_143 weights + 128x128 FP32 block scales
+  MXFP4 = 2,         // Canonical OCP MXFP4 {N, K/2, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales
 };
 
 enum class MoeScoringMode : uint8_t {
@@ -102,8 +103,8 @@ struct MoePlan {
   uint32_t mme_tok_stride = 0;    // align_up(mme_cap + 1, 64) for 256B cache-line disjointness
   uint32_t mme_pair_stride = 0;   // align_up(top_k, 64) = 64 for 256B cache-line disjointness
   uint32_t mme_chunk_experts = 0; // Experts processed per chunk (amortizes TPC gather/act/scatter)
-  uint32_t mme_fp8_w13_grp = 0;   // Experts per SRAM dequant ping-pong slot for w13 (BlockFP8 only)
-  uint32_t mme_fp8_w2_grp = 0;    // Experts per SRAM dequant ping-pong slot for w2  (BlockFP8 only)
+  uint32_t mme_fp8_w13_grp = 0;   // Experts per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
+  uint32_t mme_fp8_w2_grp = 0;    // Experts per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
 
   MoeWorkspaceLayout layout{};
   size_t workspace_bytes = 0;

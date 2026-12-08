@@ -65,7 +65,7 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
   // Region B: inter_act (live from up_act -> down_acc)
   res.layout.inter_act_off = place(static_cast<size_t>(max_pairs) * i_pad * sizeof(float));
 
-  // Region C: lifetime-shared between pre-down buffers {x_f32, logits, scratch} and pair_out
+  // Region C: lifetime-shared between pre-down buffers {x_f32 (BF16/FP8 only), logits, scratch} and pair_out
   const size_t region_c_base = align_up(cur, kAlign);
   size_t pre_cur = region_c_base;
   auto place_pre = [&](size_t bytes) -> size_t {
@@ -74,7 +74,11 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
     pre_cur += bytes;
     return off;
   };
-  res.layout.x_f32_off         = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
+  const size_t x_pre_bytes =
+      (cfg.quant_mode == MoeQuantMode::MXFP4)
+          ? 0u
+          : (static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
+  res.layout.x_f32_off         = place_pre(x_pre_bytes);
   res.layout.logits_off        = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
   res.layout.group_scratch_off = place_pre(static_cast<size_t>(res.scratch_elems) * sizeof(int32_t));
 
@@ -105,7 +109,9 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
                                      uint32_t w13_grp, uint32_t w2_grp) {
-  const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+  const bool needs_dequant =
+      (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
+  const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
   const uint32_t B = std::min(chunk_e, local_e);
   const uint32_t num_chunks = div_ceil_u32(local_e, B);
   const uint32_t rows_c = B * mme_cap;
@@ -119,8 +125,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   HybridSchedule sc{};
   sc.chunk_experts = B;
-  sc.fp8_w13_grp = is_fp8 ? w13_grp : 0u;
-  sc.fp8_w2_grp = is_fp8 ? w2_grp : 0u;
+  sc.fp8_w13_grp = needs_dequant ? w13_grp : 0u;
+  sc.fp8_w2_grp = needs_dequant ? w2_grp : 0u;
   sc.mme_tok_stride = mme_tok_stride;
   sc.mme_pair_stride = mme_pair_stride;
   sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
@@ -180,7 +186,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   p2 = align_up(std::max(gu_end, dn_end), kAlign);
 
   sc.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * 2u);
-  if (is_fp8) {
+  if (needs_dequant) {
     const size_t w13_e_bf = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * 2u;
     const size_t w2_e_bf  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * 2u;
     const size_t slot_b = std::max(static_cast<size_t>(w13_grp) * w13_e_bf,
@@ -191,15 +197,16 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const size_t p2_end = align_up(p2, kAlign);
 
   // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
-  // x_f32 starts at max(inter_act_end, scatter_live_end) so it is strictly disjoint from
-  // BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
+  // x_f32 (or saved x_bf16 for MXFP4) starts at max(inter_act_end, scatter_live_end) so it is
+  // strictly disjoint from BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
   sc.layout.inter_act_off = shared_base;
   const size_t inter_act_end =
       align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
   sc.layout.x_f32_off = std::max(inter_act_end, scatter_live_end);
   sc.layout.pair_out_off = inter_act_end;
-  const size_t x_f32_end =
-      sc.layout.x_f32_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float);
+  const size_t x_ovf_bytes =
+      static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * (is_mxfp4 ? 2u : sizeof(float));
+  const size_t x_f32_end = sc.layout.x_f32_off + x_ovf_bytes;
   const size_t pair_out_end =
       sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
   const size_t p3_end = align_up(std::max(x_f32_end, pair_out_end), kAlign);
@@ -208,7 +215,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
   uint32_t deq_ops = 0u;
-  if (is_fp8) {
+  if (needs_dequant) {
     for (uint32_t e0 = 0u; e0 < local_e; e0 += B) {
       const uint32_t bl = std::min(B, local_e - e0);
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
@@ -245,6 +252,11 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     throw std::invalid_argument(
         "MoePlan: BlockFP8_128 requires inter_dim to be a multiple of 64");
   }
+  if (cfg.quant_mode == MoeQuantMode::MXFP4 &&
+      ((cfg.hidden_dim % 32u) != 0u || (cfg.inter_dim % 32u) != 0u)) {
+    throw std::invalid_argument(
+        "MoePlan: MXFP4 requires hidden_dim and inter_dim to be multiples of 32 (OCP group-32 boundary)");
+  }
   if (cfg.out_dtype != DType::BF16 && cfg.out_dtype != DType::FP32) {
     throw std::invalid_argument("MoePlan: out_dtype must be DType::BF16 or DType::FP32");
   }
@@ -278,7 +290,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   // Decide execution mode (VpuStreaming vs HybridMme).
   // Gaudi2 BF16 MME requires K to be a multiple of 8 (CD granularity):
   // GateUp uses K = hidden_dim and Down uses K = inter_dim.
-  const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+  const bool needs_dequant =
+      (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool mme_dims_aligned =
       ((cfg.hidden_dim % 8u) == 0u) && ((cfg.inter_dim % 8u) == 0u);
   MoeExecMode resolved = cfg.exec_mode;
@@ -289,10 +302,13 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   if (resolved == MoeExecMode::Auto) {
     // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
     // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
-    //   - BF16: HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
+    //   - BF16        : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
     //   - BlockFP8_128: HybridMme beats VpuStreaming once avg tokens/expert >= 4 (T >= 16)
-    const uint64_t thresh =
-        is_fp8 ? (4ull * cfg.num_experts) : (2ull * cfg.num_experts);
+    //   - MXFP4       : HybridMme beats VpuStreaming once avg tokens/expert >= 1 (T >= 16)
+    const uint64_t thresh = (cfg.quant_mode == MoeQuantMode::MXFP4)
+                                ? (1ull * cfg.num_experts)
+                                : (needs_dequant ? (4ull * cfg.num_experts)
+                                                 : (2ull * cfg.num_experts));
     resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme
                    : MoeExecMode::VpuStreaming;
@@ -330,14 +346,14 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     bool found_budget = false;
     HybridSchedule best_budget{};
 
-    const Cand* list = is_fp8 ? fp8_cands : bf16_cands;
-    const size_t n_cands = is_fp8 ? (sizeof(fp8_cands) / sizeof(fp8_cands[0]))
-                                  : (sizeof(bf16_cands) / sizeof(bf16_cands[0]));
+    const Cand* list = needs_dequant ? fp8_cands : bf16_cands;
+    const size_t n_cands = needs_dequant ? (sizeof(fp8_cands) / sizeof(fp8_cands[0]))
+                                         : (sizeof(bf16_cands) / sizeof(bf16_cands[0]));
     for (size_t ci = 0; ci < n_cands; ++ci) {
       const auto& c = list[ci];
       const uint32_t B = std::min(c.B, local_e);
-      const uint32_t w13g = is_fp8 ? std::min(c.w13g, B) : 0u;
-      const uint32_t w2g = is_fp8 ? std::min(c.w2g, B) : 0u;
+      const uint32_t w13g = needs_dequant ? std::min(c.w13g, B) : 0u;
+      const uint32_t w2g = needs_dequant ? std::min(c.w2g, B) : 0u;
       auto sc = build_hybrid_schedule(cfg, local_e, max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {

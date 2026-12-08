@@ -367,10 +367,17 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
 // SRAM (restoring SramArena mark on return), otherwise requires explicit `hbm_workspace`
 // (>= plan.workspace_bytes) with zero silent hidden HBM allocations.
 // Canonical weight layouts (FCD-first):
-//   w13       : {2*I, H, E_local} (BF16 or FP8_143)
-//   w13_scale : {ceil(2*I/128), ceil(H/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
-//   w2        : {H, I, E_local} (BF16 or FP8_143)
-//   w2_scale  : {ceil(H/128), ceil(I/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
+//   BF16 / BlockFP8_128:
+//     w13       : {2*I, H, E_local} (BF16 or FP8_143)
+//     w13_scale : {ceil(2*I/128), ceil(H/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
+//     w2        : {H, I, E_local} (BF16 or FP8_143)
+//     w2_scale  : {ceil(H/128), ceil(I/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
+//   OCP MXFP4 (E2M1 nibbles paired along K: low nibble -> 2*kp, high nibble -> 2*kp+1;
+//              group-32 E8M0 uint8 scales along K; requires H % 32 == 0 && I % 32 == 0):
+//     w13       : {2*I, H/2,  E_local} UINT8
+//     w13_scale : {2*I, H/32, E_local} UINT8 (exact OCP E8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
+//     w2        : {H,   I/2,  E_local} UINT8
+//     w2_scale  : {H,   I/32, E_local} UINT8 (exact OCP E8M0)
 void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         const MoePlan& plan,
                         AddrRef x_bf16,

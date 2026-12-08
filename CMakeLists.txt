@@ -155,6 +155,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_mxfp4.h"
   )
 
   function(gaudirt_add_tpc_kernel target_var src_rel out_rel)
@@ -248,8 +249,10 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/moe/moe_group_pairs_i32.c            moe/moe_group_pairs_i32.o)
     gaudirt_aot_kernel(kernels/moe/moe_stream_up_act.c              moe/moe_stream_up_act_bf16.o -DMOE_QUANT_MODE=0)
     gaudirt_aot_kernel(kernels/moe/moe_stream_up_act.c              moe/moe_stream_up_act_fp8.o -DMOE_QUANT_MODE=1)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_up_act.c              moe/moe_stream_up_act_mxfp4.o -DMOE_QUANT_MODE=2 -DMOE_ACT_IS_BF16=1)
     gaudirt_aot_kernel(kernels/moe/moe_stream_down_acc.c            moe/moe_stream_down_acc_bf16.o -DMOE_QUANT_MODE=0)
     gaudirt_aot_kernel(kernels/moe/moe_stream_down_acc.c            moe/moe_stream_down_acc_fp8.o -DMOE_QUANT_MODE=1)
+    gaudirt_aot_kernel(kernels/moe/moe_stream_down_acc.c            moe/moe_stream_down_acc_mxfp4.o -DMOE_QUANT_MODE=2 -DMOE_ACT_IS_BF16=0)
     gaudirt_aot_kernel(kernels/moe/moe_group_acc.c                  moe/moe_group_acc_bf16.o)
     gaudirt_aot_kernel(kernels/moe/moe_group_acc.c                  moe/moe_group_acc_f32.o -DMOE_ACC_F32)
     gaudirt_aot_kernel(kernels/moe/moe_hybrid_route_exp_i32.c       moe/moe_hybrid_route_exp_i32.o)
@@ -261,7 +264,9 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/moe/moe_mme_scatter_acc.c            moe/moe_mme_scatter_final_bf16.o -DMOE_SCATTER_MODE=1)
     gaudirt_aot_kernel(kernels/moe/moe_mme_scatter_acc.c            moe/moe_mme_scatter_final_f32.o -DMOE_SCATTER_MODE=2)
     gaudirt_aot_kernel(kernels/moe/moe_dequant_fp8_to_bf16.c        moe/moe_dequant_fp8_to_bf16.o)
+    gaudirt_aot_kernel(kernels/moe/moe_dequant_mxfp4_to_bf16.c      moe/moe_dequant_mxfp4_to_bf16.o)
     gaudirt_aot_kernel(kernels/moe/moe_cast_bf16_to_f32_ovf.c       moe/moe_cast_bf16_to_f32_ovf.o)
+    gaudirt_aot_kernel(kernels/moe/moe_cast_bf16_to_f32_ovf.c       moe/moe_copy_bf16_ovf.o -DCOPY_BF16_ONLY)
 
     add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
     add_dependencies(gaudirt_ops gaudirt_aot_kernels)

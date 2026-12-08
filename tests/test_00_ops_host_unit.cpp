@@ -674,6 +674,66 @@ void test_attention_and_argmax_plan() {
     CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
           "Reject EP [local_begin, local_begin+local_experts) > num_experts");
 
+    // OCP MXFP4 MoePlan invariants: 32-element group alignment, zero x_f32 in VpuStreaming,
+    // 2-slot SRAM Ping-Pong in HybridMme, T=512 <= 48 MiB SRAM, EP global-load calibration.
+    {
+      MoeConfig mx = cfg;
+      mx.quant_mode = MoeQuantMode::MXFP4;
+      mx.exec_mode = MoeExecMode::Auto;
+      mx.num_tokens = 1;
+      const auto mx1 = MoePlan::plan(mx);
+      CHECK(mx1.resolved_mode == MoeExecMode::VpuStreaming && mx1.fits_in_sram &&
+                mx1.workspace_bytes < 512u * 1024u,
+            "MXFP4 Qwen3-30B-A3B T=1 Auto picks VpuStreaming with tiny SRAM workspace");
+      mx.num_tokens = 8;
+      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
+            "MXFP4 Qwen3-30B-A3B T=8 Auto stays VpuStreaming");
+      mx.num_tokens = 16;
+      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
+            "MXFP4 Qwen3-30B-A3B T=16 Auto switches to HybridMme (calibrated Mod 2 crossover)");
+
+      mx.num_tokens = 256;
+      const auto mx256 = MoePlan::plan(mx);
+      CHECK(mx256.resolved_mode == MoeExecMode::HybridMme && mx256.fits_in_sram &&
+                mx256.workspace_bytes <= 48ull * 1024 * 1024 &&
+                mx256.layout.mme_w_slot1_off > mx256.layout.mme_w_slot0_off,
+            "MXFP4 T=256 Auto picks HybridMme 2-slot SRAM Ping-Pong <= 48 MiB");
+
+      mx.num_tokens = 512;
+      const auto mx512 = MoePlan::plan(mx);
+      CHECK(mx512.resolved_mode == MoeExecMode::HybridMme && mx512.fits_in_sram &&
+                mx512.workspace_bytes <= 48ull * 1024 * 1024 &&
+                mx512.layout.mme_w_slot1_off > mx512.layout.mme_w_slot0_off,
+            "MXFP4 T=512 Auto picks HybridMme 2-slot SRAM Ping-Pong <= 48 MiB");
+
+      // Phase 3 overflow backup is BF16 (2B/elem), strictly disjoint from scatter_live_end!
+      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 4u;
+      const size_t dn512 =
+          static_cast<size_t>(mx512.mme_chunk_experts) * mx512.mme_cap * 2048u * 4u;
+      CHECK(mx512.layout.x_f32_off >= mx512.layout.inter_act_off + ia512 &&
+                mx512.layout.x_f32_off >= mx512.layout.mme_chunk_dn_off + dn512,
+            "MXFP4 HybridMme Phase 3 BF16 backup placed cleanly after scatter_live_end");
+
+      // Non-256-aligned 32-multiple shapes (H=448, I=672) must plan cleanly for both modes!
+      MoeConfig mx_tail{};
+      mx_tail.num_tokens = 64; mx_tail.hidden_dim = 448; mx_tail.inter_dim = 672;
+      mx_tail.num_experts = 8; mx_tail.top_k = 2;
+      mx_tail.quant_mode = MoeQuantMode::MXFP4;
+      mx_tail.exec_mode = MoeExecMode::VpuStreaming;
+      CHECK(MoePlan::plan(mx_tail).fits_in_sram, "MXFP4 H=448 I=672 VpuStreaming plans cleanly");
+      mx_tail.exec_mode = MoeExecMode::HybridMme;
+      CHECK(MoePlan::plan(mx_tail).fits_in_sram, "MXFP4 H=448 I=672 HybridMme plans cleanly");
+
+      // Fail-fast on H % 32 != 0 or I % 32 != 0
+      MoeConfig mx_bad = mx;
+      mx_bad.num_tokens = 16; mx_bad.hidden_dim = 2040;
+      CHECK(expect_throws([&] { (void)MoePlan::plan(mx_bad); }),
+            "Reject MXFP4 with hidden_dim % 32 != 0");
+      mx_bad.hidden_dim = 2048; mx_bad.inter_dim = 760;
+      CHECK(expect_throws([&] { (void)MoePlan::plan(mx_bad); }),
+            "Reject MXFP4 with inter_dim % 32 != 0");
+    }
+
     // Same-slot residual/out offset check: UBSan-safe across INT64_MIN / INT64_MAX!
     {
       auto make_slot = [](uint32_t pid, int64_t off) {

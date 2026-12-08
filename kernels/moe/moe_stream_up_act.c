@@ -118,8 +118,12 @@ void main(tensor x, tensor w13, tensor w13_scale, tensor group_meta, tensor inte
         const int valid_i = s_i32_min(256, inter - i0);
         const int ng = i0;
         const int nu = inter + i0;
+#if MOE_QUANT_MODE == 2
+        const int fast_full256 = (valid_i == 256);
+#else
         const int fast_full256 = (valid_i == 256) && ((inter & 127) == 0);
         const int fast_half128 = (valid_i == 128) && ((inter & 127) == 0);
+#endif
         const int n_chunks = (valid_i + 63) >> 6;
 
         #pragma clang loop unroll(disable)
@@ -138,11 +142,13 @@ void main(tensor x, tensor w13, tensor w13_scale, tensor group_meta, tensor inte
             gu_save[2] = gu.g1.v1; gu_save[3] = gu.g1.v2;
             gu_save[16] = gu.u0.v1; gu_save[17] = gu.u0.v2;
             gu_save[18] = gu.u1.v1; gu_save[19] = gu.u1.v2;
+#if MOE_QUANT_MODE == 1
           } else if (fast_half128 && cnt == 1) {
             tpc_moe_2x128_t gu = tpc_moe_fp8_proj2x128_cnt1(
                 x_f32, w13, w13_scale, le, ng, nu, H, toks[0]);
             gu_save[0] = gu.g.v1; gu_save[1] = gu.g.v2;
             gu_save[16] = gu.u.v1; gu_save[17] = gu.u.v2;
+#endif
           } else if (fast_full256 && cnt == 2) {
             tpc_moe_256x2_t pg = tpc_moe_proj1x256_cnt2(
                 x_f32, w13, w13_scale, le, ng, H, toks[0], toks[1]);

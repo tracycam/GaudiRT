@@ -76,6 +76,17 @@ struct Fp8Lut {
 };
 const Fp8Lut kFp8Lut;
 
+// Canonical OCP MXFP4 (E2M1) 16 exact values and E8M0 power-of-2 decoder.
+constexpr double kE2M1Lut[16] = {
+    +0.0, +0.5, +1.0, +1.5, +2.0, +3.0, +4.0, +6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+};
+
+inline double e8m0_to_f64(uint8_t u) {
+  if (u == 255u) return std::numeric_limits<double>::quiet_NaN();
+  return std::ldexp(1.0, static_cast<int>(u) - 127);
+}
+
 struct XorShift64 {
   uint64_t s;
   explicit XorShift64(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
@@ -318,13 +329,20 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
   const uint32_t i_blk   = (I + 127u) / 128u;
   const size_t w13_sc_elems = static_cast<size_t>(E) * h_blk * n13_blk;
   const size_t w2_sc_elems  = static_cast<size_t>(E) * i_blk * h_blk;
+  const size_t w13_mx4_bytes    = static_cast<size_t>(E) * (H / 2u) * N13;
+  const size_t w13_mx4_sc_bytes = static_cast<size_t>(E) * (H / 32u) * N13;
+  const size_t w2_mx4_bytes     = static_cast<size_t>(E) * (I / 2u) * H;
+  const size_t w2_mx4_sc_bytes  = static_cast<size_t>(E) * (I / 32u) * H;
 
   // Fast deterministic O(1) initialization:
   // Generate valid E4M3 codes (small finite magnitudes) + 128x128 block scales ->
-  // exact FP8 weights AND matching BF16 weights for all 128 experts (~1.8 GiB total HBM).
+  // exact FP8 weights, matching BF16 weights, AND OCP MXFP4 (E2M1 + group-32 E8M0) weights
+  // for all 128 experts (~2.03 GiB total HBM).
   std::vector<uint8_t> h_w13_fp8(w13_elems), h_w2_fp8(w2_elems);
   std::vector<float> h_w13_sc(w13_sc_elems), h_w2_sc(w2_sc_elems);
   std::vector<uint16_t> h_w13_bf16(w13_elems), h_w2_bf16(w2_elems);
+  std::vector<uint8_t> h_w13_mx4(w13_mx4_bytes), h_w13_mx4_sc(w13_mx4_sc_bytes);
+  std::vector<uint8_t> h_w2_mx4(w2_mx4_bytes), h_w2_mx4_sc(w2_mx4_sc_bytes);
 
   {
     // Prebuild a table of 64 clean finite E4M3 codes (exponents 4..7 -> magnitudes 0.125..1.875)
@@ -370,14 +388,36 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         }
       }
     }
+
+    // Populate OCP MXFP4 weights (all 16 E2M1 codes, independent lo/hi nibbles) +
+    // group-32 E8M0 scales in {120, 121, 122} (2^-7 .. 2^-5 -> std(W) ~ 0.04-0.08).
+    XorShift64 mx_rng(0x4d58465034ull);
+    for (size_t i = 0; i < w13_mx4_bytes; i += 8u) {
+      const uint64_t r = mx_rng.next();
+      std::memcpy(h_w13_mx4.data() + i, &r, std::min<size_t>(8u, w13_mx4_bytes - i));
+    }
+    for (size_t i = 0; i < w2_mx4_bytes; i += 8u) {
+      const uint64_t r = mx_rng.next();
+      std::memcpy(h_w2_mx4.data() + i, &r, std::min<size_t>(8u, w2_mx4_bytes - i));
+    }
+    for (size_t i = 0; i < w13_mx4_sc_bytes; ++i) {
+      h_w13_mx4_sc[i] = static_cast<uint8_t>(120u + (mx_rng.next() % 3u));
+    }
+    for (size_t i = 0; i < w2_mx4_sc_bytes; ++i) {
+      h_w2_mx4_sc[i] = static_cast<uint8_t>(120u + (mx_rng.next() % 3u));
+    }
   }
 
-  auto d_w13_bf16 = dev.alloc_hbm(w13_elems * 2u);
-  auto d_w2_bf16  = dev.alloc_hbm(w2_elems * 2u);
-  auto d_w13_fp8  = dev.alloc_hbm(w13_elems);
-  auto d_w13_sc   = dev.alloc_hbm(w13_sc_elems * 4u);
-  auto d_w2_fp8   = dev.alloc_hbm(w2_elems);
-  auto d_w2_sc    = dev.alloc_hbm(w2_sc_elems * 4u);
+  auto d_w13_bf16   = dev.alloc_hbm(w13_elems * 2u);
+  auto d_w2_bf16    = dev.alloc_hbm(w2_elems * 2u);
+  auto d_w13_fp8    = dev.alloc_hbm(w13_elems);
+  auto d_w13_sc     = dev.alloc_hbm(w13_sc_elems * 4u);
+  auto d_w2_fp8     = dev.alloc_hbm(w2_elems);
+  auto d_w2_sc      = dev.alloc_hbm(w2_sc_elems * 4u);
+  auto d_w13_mx4    = dev.alloc_hbm(w13_mx4_bytes);
+  auto d_w13_mx4_sc = dev.alloc_hbm(w13_mx4_sc_bytes);
+  auto d_w2_mx4     = dev.alloc_hbm(w2_mx4_bytes);
+  auto d_w2_mx4_sc  = dev.alloc_hbm(w2_mx4_sc_bytes);
 
   dev.copy_h2d(d_w13_bf16.addr(), h_w13_bf16.data(), w13_elems * 2u);
   dev.copy_h2d(d_w2_bf16.addr(), h_w2_bf16.data(), w2_elems * 2u);
@@ -385,6 +425,10 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
   dev.copy_h2d(d_w13_sc.addr(), h_w13_sc.data(), w13_sc_elems * 4u);
   dev.copy_h2d(d_w2_fp8.addr(), h_w2_fp8.data(), w2_elems);
   dev.copy_h2d(d_w2_sc.addr(), h_w2_sc.data(), w2_sc_elems * 4u);
+  dev.copy_h2d(d_w13_mx4.addr(), h_w13_mx4.data(), w13_mx4_bytes);
+  dev.copy_h2d(d_w13_mx4_sc.addr(), h_w13_mx4_sc.data(), w13_mx4_sc_bytes);
+  dev.copy_h2d(d_w2_mx4.addr(), h_w2_mx4.data(), w2_mx4_bytes);
+  dev.copy_h2d(d_w2_mx4_sc.addr(), h_w2_mx4_sc.data(), w2_mx4_sc_bytes);
 
   // Router weights [E, H] BF16 + Zipfian-skewed correction bias (hot experts ~8x frequency,
   // cold tail experts ~0 hits — mirrors real production MoE routing!).
@@ -427,7 +471,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     const uint32_t le_cnt = (cfg.local_experts == 0u) ? E : cfg.local_experts;
     ref_out.assign(check_toks.size() * H, 0.0);
     std::vector<double> gate(I), up(I), act(I);
-    const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+    const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+    const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
 
     for (size_t ci = 0; ci < check_toks.size(); ++ci) {
       const uint32_t t = check_toks[ci];
@@ -445,7 +490,17 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         std::fill(up.begin(), up.end(), 0.0);
         for (uint32_t h = 0; h < H; ++h) {
           const double xv = static_cast<double>(bf16_to_f32(h_x[static_cast<size_t>(t) * H + h]));
-          if (is_fp8) {
+          if (is_mxfp4) {
+            const uint8_t* wr =
+                h_w13_mx4.data() + (static_cast<size_t>(eid) * (H / 2u) + (h >> 1)) * N13;
+            const uint8_t* sr =
+                h_w13_mx4_sc.data() + (static_cast<size_t>(eid) * (H / 32u) + (h >> 5)) * N13;
+            const uint32_t sh = (h & 1u) ? 4u : 0u;
+            for (uint32_t i = 0; i < I; ++i) {
+              gate[i] += xv * kE2M1Lut[(wr[i] >> sh) & 0xFu] * e8m0_to_f64(sr[i]);
+              up[i]   += xv * kE2M1Lut[(wr[I + i] >> sh) & 0xFu] * e8m0_to_f64(sr[I + i]);
+            }
+          } else if (is_fp8) {
             const uint8_t* wr = h_w13_fp8.data() + e13_off + static_cast<size_t>(h) * N13;
             const float* sr = h_w13_sc.data() + sc13_e + static_cast<size_t>(h >> 7) * n13_blk;
             for (uint32_t i = 0; i < I; ++i) {
@@ -465,7 +520,16 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         }
         for (uint32_t i = 0; i < I; ++i) {
           const double av = act[i] * rw;
-          if (is_fp8) {
+          if (is_mxfp4) {
+            const uint8_t* wr =
+                h_w2_mx4.data() + (static_cast<size_t>(eid) * (I / 2u) + (i >> 1)) * H;
+            const uint8_t* sr =
+                h_w2_mx4_sc.data() + (static_cast<size_t>(eid) * (I / 32u) + (i >> 5)) * H;
+            const uint32_t sh = (i & 1u) ? 4u : 0u;
+            for (uint32_t h = 0; h < H; ++h) {
+              out_row[h] += av * kE2M1Lut[(wr[h] >> sh) & 0xFu] * e8m0_to_f64(sr[h]);
+            }
+          } else if (is_fp8) {
             const uint8_t* wr = h_w2_fp8.data() + e2_off + static_cast<size_t>(i) * H;
             const float* sr = h_w2_sc.data() + sc2_e + static_cast<size_t>(i >> 7) * h_blk;
             for (uint32_t h = 0; h < H; ++h) {
@@ -542,19 +606,29 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
   auto check_moe_case = [&](const char* label, const MoeConfig& cfg, bool use_bias,
                             bool add_res, const std::vector<uint32_t>& check_toks) {
     const auto plan = MoePlan::plan(cfg);
-    const bool is_fp8 = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
-    const AddrRef w13_a = is_fp8 ? AddrRef(d_w13_fp8.addr()) : AddrRef(d_w13_bf16.addr());
-    const AddrRef w13_s = is_fp8 ? AddrRef(d_w13_sc.addr())  : AddrRef{};
-    const AddrRef w2_a  = is_fp8 ? AddrRef(d_w2_fp8.addr())  : AddrRef(d_w2_bf16.addr());
-    const AddrRef w2_s  = is_fp8 ? AddrRef(d_w2_sc.addr())   : AddrRef{};
-    const int64_t ep_w13_off =
-        static_cast<int64_t>(cfg.local_begin) * H * N13 * (is_fp8 ? 1ll : 2ll);
-    const int64_t ep_w13_sc_off =
-        static_cast<int64_t>(cfg.local_begin) * h_blk * n13_blk * 4ll;
-    const int64_t ep_w2_off =
-        static_cast<int64_t>(cfg.local_begin) * I * H * (is_fp8 ? 1ll : 2ll);
-    const int64_t ep_w2_sc_off =
-        static_cast<int64_t>(cfg.local_begin) * i_blk * h_blk * 4ll;
+    const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+    const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
+    const bool has_sc   = is_fp8 || is_mxfp4;
+    const AddrRef w13_a = is_mxfp4 ? AddrRef(d_w13_mx4.addr())
+                        : (is_fp8  ? AddrRef(d_w13_fp8.addr()) : AddrRef(d_w13_bf16.addr()));
+    const AddrRef w13_s = is_mxfp4 ? AddrRef(d_w13_mx4_sc.addr())
+                        : (is_fp8  ? AddrRef(d_w13_sc.addr())  : AddrRef{});
+    const AddrRef w2_a  = is_mxfp4 ? AddrRef(d_w2_mx4.addr())
+                        : (is_fp8  ? AddrRef(d_w2_fp8.addr())  : AddrRef(d_w2_bf16.addr()));
+    const AddrRef w2_s  = is_mxfp4 ? AddrRef(d_w2_mx4_sc.addr())
+                        : (is_fp8  ? AddrRef(d_w2_sc.addr())   : AddrRef{});
+    const int64_t ep_w13_off = is_mxfp4
+        ? static_cast<int64_t>(cfg.local_begin) * (H / 2u) * N13
+        : static_cast<int64_t>(cfg.local_begin) * H * N13 * (is_fp8 ? 1ll : 2ll);
+    const int64_t ep_w13_sc_off = is_mxfp4
+        ? static_cast<int64_t>(cfg.local_begin) * (H / 32u) * N13
+        : static_cast<int64_t>(cfg.local_begin) * h_blk * n13_blk * 4ll;
+    const int64_t ep_w2_off = is_mxfp4
+        ? static_cast<int64_t>(cfg.local_begin) * (I / 2u) * H
+        : static_cast<int64_t>(cfg.local_begin) * I * H * (is_fp8 ? 1ll : 2ll);
+    const int64_t ep_w2_sc_off = is_mxfp4
+        ? static_cast<int64_t>(cfg.local_begin) * (I / 32u) * H
+        : static_cast<int64_t>(cfg.local_begin) * i_blk * h_blk * 4ll;
 
     // Pre-fill output buffer with BF16 qNaN (0x7FC0) so zero missed writes can hide!
     dev.memset_u32(d_outA.addr(), 0x7FC07FC0u, static_cast<size_t>(cfg.num_tokens) * H * 2u);
@@ -564,8 +638,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     AddrRef po = stream.param_addr(d_outA.addr());
     moe_block(stream, cache, sram, plan,
               px, d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
-              w13_a + ep_w13_off, is_fp8 ? (w13_s + ep_w13_sc_off) : AddrRef{},
-              w2_a + ep_w2_off, is_fp8 ? (w2_s + ep_w2_sc_off) : AddrRef{},
+              w13_a + ep_w13_off, has_sc ? (w13_s + ep_w13_sc_off) : AddrRef{},
+              w2_a + ep_w2_off, has_sc ? (w2_s + ep_w2_sc_off) : AddrRef{},
               add_res ? px : AddrRef{}, po);
     auto exec = stream.end_capture();
     stream.launch(exec);
@@ -1200,24 +1274,154 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         }
       }
     }
+
+    // 2o–2t. Real Qwen3-30B-A3B OCP MXFP4 MoE Block (306.0 MiB weights+scales, 0-LUT, 48 MiB SRAM)
+    {
+      MoeConfig mxc{};
+      mxc.hidden_dim = H; mxc.inter_dim = I; mxc.num_experts = E; mxc.top_k = K;
+      mxc.quant_mode = MoeQuantMode::MXFP4;
+      mxc.scoring_mode = MoeScoringMode::Softmax;
+      mxc.act_mode = MoeActMode::SiLU;
+      mxc.renormalize = true;
+
+      mxc.num_tokens = 1;
+      check_moe_case("2o. MoE MXFP4 T=1 Decode VPU (100% elems)", mxc, true, true, {0});
+
+      mxc.num_tokens = 32;
+      std::vector<uint32_t> all32(32);
+      std::iota(all32.begin(), all32.end(), 0u);
+      mxc.exec_mode = MoeExecMode::VpuStreaming;
+      check_moe_case("2p. MoE MXFP4 T=32 Skewed VPU (100% elems)", mxc, true, true, all32);
+
+      mxc.exec_mode = MoeExecMode::Auto;
+      mxc.num_tokens = 256;
+      check_moe_case("2q-256. MoE MXFP4 T=256 HybridMme SRAM", mxc, true, false,
+                     {0, 1, 17, 63, 127, 128, 200, 255});
+
+      mxc.num_tokens = 512;
+      check_moe_case("2q-512. MoE MXFP4 T=512 HybridMme SRAM", mxc, true, false,
+                     {0, 1, 127, 255, 256, 383, 510, 511});
+
+      // 2r. Forced cap=2 overflow + 3-way x == residual == out (moe_copy_bf16_ovf + Phase 3 VPU!)
+      {
+        MoeConfig mx_ovf = mxc;
+        mx_ovf.num_tokens = 64;
+        mx_ovf.exec_mode = MoeExecMode::HybridMme;
+        mx_ovf.mme_capacity = 2u;
+        const auto plan_ovf = MoePlan::plan(mx_ovf);
+        auto d_inpl = dev.alloc_hbm(static_cast<size_t>(mx_ovf.num_tokens) * H * 2u);
+        dev.copy_h2d(d_inpl.addr(), h_xA.data(), static_cast<size_t>(mx_ovf.num_tokens) * H * 2u);
+        moe_block(stream, cache, sram, plan_ovf,
+                  d_inpl.addr(), d_wr.addr(), d_bias.addr(),
+                  d_w13_mx4.addr(), d_w13_mx4_sc.addr(),
+                  d_w2_mx4.addr(), d_w2_mx4_sc.addr(),
+                  d_inpl.addr(), d_inpl.addr());
+        stream.sync();
+        std::vector<uint16_t> ho_ovf(static_cast<size_t>(mx_ovf.num_tokens) * H);
+        dev.copy_d2h(ho_ovf.data(), d_inpl.addr(), ho_ovf.size() * 2u);
+        std::vector<float> got_ovf(ho_ovf.size());
+        for (size_t i = 0; i < ho_ovf.size(); ++i) got_ovf[i] = bf16_to_f32(ho_ovf[i]);
+        std::vector<uint32_t> all64(64);
+        std::iota(all64.begin(), all64.end(), 0u);
+        std::vector<double> ref_ovf;
+        moe_block_ref_tokens(mx_ovf, h_xA, &h_skew_bias, all64, true, ref_ovf);
+        verify_close("2r. MoE MXFP4 Ovf(cap=2) 3-way x==res==out", got_ovf, ref_ovf, 2.5e-2, 2.5e-2);
+      }
+
+      // 2s. MXFP4 GeGLU & SiLU-OAI clamp (both VPU and HybridMme)
+      {
+        MoeConfig mxa = mxc;
+        mxa.num_tokens = 16;
+        std::vector<uint32_t> all16(16);
+        std::iota(all16.begin(), all16.end(), 0u);
+        mxa.act_mode = MoeActMode::GeLU_Tanh;
+        mxa.exec_mode = MoeExecMode::VpuStreaming;
+        check_moe_case("2s-geglu-vpu. MoE MXFP4 GeGLU VPU", mxa, false, false, all16);
+        mxa.exec_mode = MoeExecMode::HybridMme;
+        check_moe_case("2s-geglu-hyb. MoE MXFP4 GeGLU HybridMme", mxa, false, false, all16);
+        mxa.act_mode = MoeActMode::SiLU_OAI;
+        mxa.clamp_limit = 5.0f;
+        mxa.exec_mode = MoeExecMode::VpuStreaming;
+        check_moe_case("2s-oai-vpu.   MoE MXFP4 SiLU-OAI VPU", mxa, false, false, all16);
+        mxa.exec_mode = MoeExecMode::HybridMme;
+        check_moe_case("2s-oai-hyb.   MoE MXFP4 SiLU-OAI HybridMme", mxa, false, false, all16);
+      }
+
+      // 2t. MXFP4 EP shard [96..128) (VPU & HybridMme) + 2x unsynced PatchSlot hot-patch replay
+      {
+        MoeConfig mxep = mxc;
+        mxep.num_tokens = 32;
+        mxep.local_begin = 96;
+        mxep.local_experts = 32;
+        mxep.exec_mode = MoeExecMode::VpuStreaming;
+        check_moe_case("2t-ep-vpu. MoE MXFP4 EP [96..128) VPU", mxep, true, false, all32);
+        mxep.exec_mode = MoeExecMode::HybridMme;
+        check_moe_case("2t-ep-hyb. MoE MXFP4 EP [96..128) HybridMme", mxep, true, false, all32);
+
+        MoeConfig mxp = mxc;
+        mxp.num_tokens = 64;
+        mxp.exec_mode = MoeExecMode::HybridMme;
+        const auto plan_p = MoePlan::plan(mxp);
+        stream.begin_capture();
+        AddrRef px = stream.param_addr(d_xA.addr());
+        AddrRef po = stream.param_addr(d_outA.addr());
+        moe_block(stream, cache, sram, plan_p,
+                  px, d_wr.addr(), d_bias.addr(),
+                  d_w13_mx4.addr(), d_w13_mx4_sc.addr(),
+                  d_w2_mx4.addr(), d_w2_mx4_sc.addr(),
+                  px, po);
+        auto ex_p = stream.end_capture();
+
+        dev.memset_u32(d_outA.addr(), 0x7FC17FC1u, static_cast<size_t>(mxp.num_tokens) * H * 2u);
+        dev.memset_u32(d_outB.addr(), 0x7FC27FC2u, static_cast<size_t>(mxp.num_tokens) * H * 2u);
+        stream.launch(ex_p);
+        ex_p.set_addr(px, d_xB.addr());
+        ex_p.set_addr(po, d_outB.addr());
+        stream.launch(ex_p);
+        stream.sync();
+
+        const std::vector<uint32_t> chk = {0, 15, 31, 63};
+        std::vector<uint16_t> hoA(static_cast<size_t>(mxp.num_tokens) * H);
+        std::vector<uint16_t> hoB(static_cast<size_t>(mxp.num_tokens) * H);
+        dev.copy_d2h(hoA.data(), d_outA.addr(), hoA.size() * 2u);
+        dev.copy_d2h(hoB.data(), d_outB.addr(), hoB.size() * 2u);
+        std::vector<float> gA, gB;
+        for (uint32_t t : chk) {
+          for (uint32_t h = 0; h < H; ++h) {
+            gA.push_back(bf16_to_f32(hoA[static_cast<size_t>(t) * H + h]));
+            gB.push_back(bf16_to_f32(hoB[static_cast<size_t>(t) * H + h]));
+          }
+        }
+        std::vector<double> rA, rB;
+        moe_block_ref_tokens(mxp, h_xA, &h_skew_bias, chk, true, rA);
+        moe_block_ref_tokens(mxp, h_xB, &h_skew_bias, chk, true, rB);
+        verify_close("2t-patchA. MXFP4 HybridMme Unsynced A", gA, rA, 2.5e-2, 2.5e-2);
+        verify_close("2t-patchB. MXFP4 HybridMme Unsynced B", gB, rB, 2.5e-2, 2.5e-2);
+      }
+    }
   }
 
   // ===========================================================================
-  // Section 3: End-to-End Mod 2 Performance & Memory Watermark Report
+  // Section 3: End-to-End Mod 2 3-Way Comparison (BF16 vs Block-FP8 vs OCP MXFP4)
   // ===========================================================================
-  std::printf("\n--- Section 3: Qwen3-30B-A3B MoE Block Mod 2 Perf & Memory Watermark ---\n");
-  std::printf("  Weights HBM: BF16 = %.1f MiB | Block-FP8-128 = %.1f MiB (+ %.2f MiB scales)\n",
+  std::printf("\n--- Section 3: Qwen3-30B-A3B MoE Block Mod 2 3-Way Perf & Memory Watermark ---\n");
+  std::printf("  Weights HBM: BF16 = %.1f MiB | Block-FP8-128 = %.1f MiB (+ %.2f MiB sc) | OCP MXFP4 = %.1f MiB (%.1f + %.1f sc)\n",
               (w13_elems + w2_elems) * 2.0 / (1024.0 * 1024.0),
               (w13_elems + w2_elems) * 1.0 / (1024.0 * 1024.0),
-              (w13_sc_elems + w2_sc_elems) * 4.0 / (1024.0 * 1024.0));
+              (w13_sc_elems + w2_sc_elems) * 4.0 / (1024.0 * 1024.0),
+              (w13_mx4_bytes + w2_mx4_bytes + w13_mx4_sc_bytes + w2_mx4_sc_bytes) / (1024.0 * 1024.0),
+              (w13_mx4_bytes + w2_mx4_bytes) / (1024.0 * 1024.0),
+              (w13_mx4_sc_bytes + w2_mx4_sc_bytes) / (1024.0 * 1024.0));
 
   auto bench_row = [&](MoeQuantMode qm, MoeExecMode em, uint32_t T, bool use_bias,
                        const char* routing_tag) -> double {
-    const bool is_fp8 = (qm == MoeQuantMode::BlockFP8_128);
-    const char* qname = is_fp8 ? "BlockFP8" : "BF16";
-    const double bytes_per_expert =
-        static_cast<double>(H * N13 + I * H) * (is_fp8 ? 1.0 : 2.0) +
-        (is_fp8 ? static_cast<double>(h_blk * n13_blk + i_blk * h_blk) * 4.0 : 0.0);
+    const bool is_fp8   = (qm == MoeQuantMode::BlockFP8_128);
+    const bool is_mxfp4 = (qm == MoeQuantMode::MXFP4);
+    const char* qname = is_mxfp4 ? "MXFP4" : (is_fp8 ? "BlockFP8" : "BF16");
+    const double bytes_per_expert = is_mxfp4
+        ? static_cast<double>((H / 2u) * N13 + (H / 32u) * N13 + (I / 2u) * H + (I / 32u) * H)
+        : (static_cast<double>(H * N13 + I * H) * (is_fp8 ? 1.0 : 2.0) +
+           (is_fp8 ? static_cast<double>(h_blk * n13_blk + i_blk * h_blk) * 4.0 : 0.0));
 
     MoeConfig cfg{};
     cfg.num_tokens = T; cfg.hidden_dim = H; cfg.inter_dim = I;
@@ -1234,13 +1438,19 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     moe_block_ref_tokens(cfg, h_xA, use_bias ? &h_skew_bias : nullptr,
                          {}, false, unused_ref, &active_exp);
 
+    const AddrRef w13_a = is_mxfp4 ? AddrRef(d_w13_mx4.addr())
+                        : (is_fp8  ? AddrRef(d_w13_fp8.addr()) : AddrRef(d_w13_bf16.addr()));
+    const AddrRef w13_s = is_mxfp4 ? AddrRef(d_w13_mx4_sc.addr())
+                        : (is_fp8  ? AddrRef(d_w13_sc.addr())  : AddrRef{});
+    const AddrRef w2_a  = is_mxfp4 ? AddrRef(d_w2_mx4.addr())
+                        : (is_fp8  ? AddrRef(d_w2_fp8.addr())  : AddrRef(d_w2_bf16.addr()));
+    const AddrRef w2_s  = is_mxfp4 ? AddrRef(d_w2_mx4_sc.addr())
+                        : (is_fp8  ? AddrRef(d_w2_sc.addr())   : AddrRef{});
+
     stream.begin_capture();
     moe_block(stream, cache, sram, plan,
               d_xA.addr(), d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
-              is_fp8 ? AddrRef(d_w13_fp8.addr()) : AddrRef(d_w13_bf16.addr()),
-              is_fp8 ? AddrRef(d_w13_sc.addr()) : AddrRef{},
-              is_fp8 ? AddrRef(d_w2_fp8.addr()) : AddrRef(d_w2_bf16.addr()),
-              is_fp8 ? AddrRef(d_w2_sc.addr()) : AddrRef{},
+              w13_a, w13_s, w2_a, w2_s,
               d_xA.addr(), d_outA.addr());
     auto ex = stream.end_capture();
 
@@ -1272,89 +1482,350 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
 
   std::printf("  %-8s | %-6s | %-6s | %-4s | %-7s | %-8s | %-7s | %-10s | %-9s | %-8s\n",
               "Quant", "Engine", "Route", "T", "ActExp", "SRAM MiB", "HBM Scr", "Latency", "Eff BW", "TFLOPS");
-  for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128}) {
-    for (uint32_t T : {1u, 8u, 32u, 64u, 128u, 256u, 512u}) {
+  for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+    for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
       bench_row(qm, MoeExecMode::Auto, T, /*use_bias=*/false, "Qwen3");
     }
   }
+  std::printf("\n  --- MXFP4 Auto Crossover Calibration (VPU vs HybridMme at T=16, 32, 64) ---\n");
+  for (uint32_t T : {16u, 32u, 64u}) {
+    bench_row(MoeQuantMode::MXFP4, MoeExecMode::VpuStreaming, T, false, "Qwen3");
+    bench_row(MoeQuantMode::MXFP4, MoeExecMode::HybridMme,    T, false, "Qwen3");
+  }
   std::printf("\n  --- Same-Distribution Head-to-Head (Natural & Heavy Zipfian Skew) ---\n");
-  for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128}) {
+  for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+    const char* qname = (qm == MoeQuantMode::MXFP4) ? "MXFP4"
+                      : ((qm == MoeQuantMode::BlockFP8_128) ? "BlockFP8" : "BF16");
     for (uint32_t T : {256u, 512u}) {
       const double u_vpu_nat = bench_row(qm, MoeExecMode::VpuStreaming, T, false, "Qwen3");
       const double u_hyb_nat = bench_row(qm, MoeExecMode::HybridMme,    T, false, "Qwen3");
       const double u_vpu_skw = bench_row(qm, MoeExecMode::VpuStreaming, T, true,  "Skew");
       const double u_hyb_skw = bench_row(qm, MoeExecMode::HybridMme,    T, true,  "Skew");
       std::printf("    => %s T=%u same-route speedup: natural=%.2fx (%.1f vs %.1f us) | skew=%.2fx (%.1f vs %.1f us)\n",
-                  (qm == MoeQuantMode::BlockFP8_128) ? "BlockFP8" : "BF16",
-                  T,
+                  qname, T,
                   u_vpu_nat / u_hyb_nat, u_vpu_nat, u_hyb_nat,
                   u_vpu_skw / u_hyb_skw, u_vpu_skw, u_hyb_skw);
     }
   }
 
-  std::printf("\n  --- End-to-End Block-FP8 HybridMme 1-Slot Serial vs 2-Slot Ping-Pong (ABBA) ---\n");
-  for (uint32_t T : {256u, 512u}) {
-    MoeConfig cfg_pp{};
-    cfg_pp.num_tokens = T; cfg_pp.hidden_dim = H; cfg_pp.inter_dim = I;
-    cfg_pp.num_experts = E; cfg_pp.top_k = K;
-    cfg_pp.quant_mode = MoeQuantMode::BlockFP8_128;
-    cfg_pp.exec_mode = MoeExecMode::HybridMme;
-    const auto plan_2s = MoePlan::plan(cfg_pp);
-    auto plan_1s = plan_2s;
-    plan_1s.layout.mme_w_slot1_off = plan_1s.layout.mme_w_slot0_off;  // Force 1-slot serial!
+  std::printf("\n  --- End-to-End Dequant HybridMme 1-Slot Serial vs 2-Slot Ping-Pong (ABBA) ---\n");
+  for (MoeQuantMode qm : {MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+    const bool is_mx = (qm == MoeQuantMode::MXFP4);
+    const char* qname = is_mx ? "MXFP4" : "BlockFP8";
+    for (uint32_t T : {256u, 512u}) {
+      MoeConfig cfg_pp{};
+      cfg_pp.num_tokens = T; cfg_pp.hidden_dim = H; cfg_pp.inter_dim = I;
+      cfg_pp.num_experts = E; cfg_pp.top_k = K;
+      cfg_pp.quant_mode = qm;
+      cfg_pp.exec_mode = MoeExecMode::HybridMme;
+      const auto plan_2s = MoePlan::plan(cfg_pp);
+      auto plan_1s = plan_2s;
+      plan_1s.layout.mme_w_slot1_off = plan_1s.layout.mme_w_slot0_off;  // Force 1-slot serial!
 
-    auto capture_plan = [&](const MoePlan& pl, AddrRef out_buf) {
-      stream.begin_capture();
-      moe_block(stream, cache, sram, pl,
-                d_xA.addr(), d_wr.addr(), AddrRef{},
-                d_w13_fp8.addr(), d_w13_sc.addr(),
-                d_w2_fp8.addr(), d_w2_sc.addr(),
-                d_xA.addr(), out_buf);
-      return stream.end_capture();
-    };
-    auto ex_1s = capture_plan(plan_1s, d_outA.addr());
-    auto ex_2s = capture_plan(plan_2s, d_outB.addr());
+      auto capture_plan = [&](const MoePlan& pl, AddrRef out_buf) {
+        stream.begin_capture();
+        moe_block(stream, cache, sram, pl,
+                  d_xA.addr(), d_wr.addr(), AddrRef{},
+                  is_mx ? d_w13_mx4.addr() : d_w13_fp8.addr(),
+                  is_mx ? d_w13_mx4_sc.addr() : d_w13_sc.addr(),
+                  is_mx ? d_w2_mx4.addr() : d_w2_fp8.addr(),
+                  is_mx ? d_w2_mx4_sc.addr() : d_w2_sc.addr(),
+                  d_xA.addr(), out_buf);
+        return stream.end_capture();
+      };
+      auto ex_1s = capture_plan(plan_1s, d_outA.addr());
+      auto ex_2s = capture_plan(plan_2s, d_outB.addr());
 
-    // Bit-exactness & finiteness parity between 1-slot serial and 2-slot ping-pong
-    // Pre-fill with TWO DISTINCT NaN bit patterns so any shared missed write triggers both checks!
-    dev.memset_u32(d_outA.addr(), 0x7FC17FC1u, static_cast<size_t>(T) * H * 2u);
-    dev.memset_u32(d_outB.addr(), 0x7FC27FC2u, static_cast<size_t>(T) * H * 2u);
-    stream.launch(ex_1s);
-    stream.launch(ex_2s);
+      // Bit-exactness & finiteness parity between 1-slot serial and 2-slot ping-pong
+      // Pre-fill with TWO DISTINCT NaN bit patterns so any shared missed write triggers both checks!
+      dev.memset_u32(d_outA.addr(), 0x7FC17FC1u, static_cast<size_t>(T) * H * 2u);
+      dev.memset_u32(d_outB.addr(), 0x7FC27FC2u, static_cast<size_t>(T) * H * 2u);
+      stream.launch(ex_1s);
+      stream.launch(ex_2s);
+      stream.sync();
+      std::vector<uint16_t> h1(static_cast<size_t>(T) * H), h2(static_cast<size_t>(T) * H);
+      dev.copy_d2h(h1.data(), d_outA.addr(), h1.size() * 2u);
+      dev.copy_d2h(h2.data(), d_outB.addr(), h2.size() * 2u);
+      size_t bit_diffs = 0u, non_fin = 0u;
+      for (size_t i = 0; i < h1.size(); ++i) {
+        if (h1[i] != h2[i]) ++bit_diffs;
+        if (!std::isfinite(bf16_to_f32(h1[i])) || !std::isfinite(bf16_to_f32(h2[i]))) ++non_fin;
+      }
+      if (bit_diffs != 0u || non_fin != 0u) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "bit_diffs=%zu/%zu non_fin=%zu", bit_diffs, h1.size(), non_fin);
+        fail_msg(is_mx ? "3-pp. 1-slot vs 2-slot MXFP4 bit parity"
+                       : "3-pp. 1-slot vs 2-slot FP8 bit parity", buf);
+      }
+
+      auto measure = [&](const GraphExec& ex) {
+        for (int i = 0; i < 4; ++i) stream.launch(ex);
+        stream.sync();
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 20; ++i) stream.launch(ex);
+        stream.sync();
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::micro>(t1 - t0).count() / 20.0;
+      };
+      const double a1 = measure(ex_1s);
+      const double b1 = measure(ex_2s);
+      const double b2 = measure(ex_2s);
+      const double a2 = measure(ex_1s);
+      const double u_1s = 0.5 * (a1 + a2);
+      const double u_2s = 0.5 * (b1 + b2);
+      std::printf("  %-8s T=%3u ABBA | 1-slot serial = %7.1f us | 2-slot PP = %7.1f us | saved = %5.1f us (%.2fx) | bit_diffs=%zu/%zu non_fin=%zu [%s]\n",
+                  qname, T, u_1s, u_2s, u_1s - u_2s, u_1s / u_2s,
+                  bit_diffs, h1.size(), non_fin,
+                  (bit_diffs == 0u && non_fin == 0u) ? "PASS" : "FAIL");
+    }
+  }
+}
+
+void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 4a: OCP MXFP4 Bit-Exact Spec Audit (16 Codes, Nibbles, 32-K, u==0, Tails) ---\n");
+  auto sram = dev.sram_arena();
+
+  auto run_exact_mxfp4_check = [&](const char* label, uint32_t T, uint32_t H, uint32_t I,
+                                   uint32_t E, uint32_t K, MoeExecMode em, DType out_dt,
+                                   const std::vector<uint16_t>& hx,
+                                   const std::vector<int32_t>& hids,
+                                   const std::vector<float>& hws,
+                                   const std::vector<uint8_t>& hw13,
+                                   const std::vector<uint8_t>& hsc13,
+                                   const std::vector<uint8_t>& hw2,
+                                   const std::vector<uint8_t>& hsc2,
+                                   double atol, double rtol) {
+    MoeConfig cfg{};
+    cfg.num_tokens = T; cfg.hidden_dim = H; cfg.inter_dim = I;
+    cfg.num_experts = E; cfg.top_k = K;
+    cfg.quant_mode = MoeQuantMode::MXFP4;
+    cfg.exec_mode = em;
+    cfg.out_dtype = out_dt;
+    cfg.act_mode = MoeActMode::SiLU;
+    const auto plan = MoePlan::plan(cfg);
+
+    auto dx   = dev.alloc_hbm(hx.size() * 2u);
+    auto did  = dev.alloc_hbm(hids.size() * 4u);
+    auto dw   = dev.alloc_hbm(hws.size() * 4u);
+    auto dw13 = dev.alloc_hbm(hw13.size());
+    auto ds13 = dev.alloc_hbm(hsc13.size());
+    auto dw2  = dev.alloc_hbm(hw2.size());
+    auto ds2  = dev.alloc_hbm(hsc2.size());
+    const size_t out_elem_sz = (out_dt == DType::FP32) ? 4u : 2u;
+    auto dout = dev.alloc_hbm(static_cast<size_t>(T) * H * out_elem_sz);
+
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(did.addr(), hids.data(), hids.size() * 4u);
+    dev.copy_h2d(dw.addr(), hws.data(), hws.size() * 4u);
+    dev.copy_h2d(dw13.addr(), hw13.data(), hw13.size());
+    dev.copy_h2d(ds13.addr(), hsc13.data(), hsc13.size());
+    dev.copy_h2d(dw2.addr(), hw2.data(), hw2.size());
+    dev.copy_h2d(ds2.addr(), hsc2.data(), hsc2.size());
+    dev.memset_u32(dout.addr(), out_dt == DType::FP32 ? 0x7FC00000u : 0x7FC07FC0u,
+                   static_cast<size_t>(T) * H * out_elem_sz);
+
+    moe_routed_experts(stream, cache, sram, plan,
+                       dx.addr(), did.addr(), dw.addr(),
+                       dw13.addr(), ds13.addr(), dw2.addr(), ds2.addr(),
+                       dout.addr());
     stream.sync();
-    std::vector<uint16_t> h1(static_cast<size_t>(T) * H), h2(static_cast<size_t>(T) * H);
-    dev.copy_d2h(h1.data(), d_outA.addr(), h1.size() * 2u);
-    dev.copy_d2h(h2.data(), d_outB.addr(), h2.size() * 2u);
-    size_t bit_diffs = 0u, non_fin = 0u;
-    for (size_t i = 0; i < h1.size(); ++i) {
-      if (h1[i] != h2[i]) ++bit_diffs;
-      if (!std::isfinite(bf16_to_f32(h1[i])) || !std::isfinite(bf16_to_f32(h2[i]))) ++non_fin;
-    }
-    if (bit_diffs != 0u || non_fin != 0u) {
-      char buf[128];
-      std::snprintf(buf, sizeof(buf), "bit_diffs=%zu/%zu non_fin=%zu", bit_diffs, h1.size(), non_fin);
-      fail_msg("3-pp. 1-slot vs 2-slot FP8 bit parity", buf);
+
+    std::vector<float> got(static_cast<size_t>(T) * H);
+    if (out_dt == DType::FP32) {
+      dev.copy_d2h(got.data(), dout.addr(), got.size() * 4u);
+    } else {
+      std::vector<uint16_t> raw(got.size());
+      dev.copy_d2h(raw.data(), dout.addr(), raw.size() * 2u);
+      for (size_t i = 0; i < raw.size(); ++i) got[i] = bf16_to_f32(raw[i]);
     }
 
-    auto measure = [&](const GraphExec& ex) {
-      for (int i = 0; i < 4; ++i) stream.launch(ex);
-      stream.sync();
-      auto t0 = std::chrono::steady_clock::now();
-      for (int i = 0; i < 20; ++i) stream.launch(ex);
-      stream.sync();
-      auto t1 = std::chrono::steady_clock::now();
-      return std::chrono::duration<double, std::micro>(t1 - t0).count() / 20.0;
-    };
-    const double a1 = measure(ex_1s);
-    const double b1 = measure(ex_2s);
-    const double b2 = measure(ex_2s);
-    const double a2 = measure(ex_1s);
-    const double u_1s = 0.5 * (a1 + a2);
-    const double u_2s = 0.5 * (b1 + b2);
-    std::printf("  BlockFP8 T=%3u ABBA | 1-slot serial = %7.1f us | 2-slot PP = %7.1f us | saved = %5.1f us (%.2fx) | bit_diffs=%zu/%zu non_fin=%zu [%s]\n",
-                T, u_1s, u_2s, u_1s - u_2s, u_1s / u_2s,
-                bit_diffs, h1.size(), non_fin,
-                (bit_diffs == 0u && non_fin == 0u) ? "PASS" : "FAIL");
+    const uint32_t N13 = 2u * I;
+    std::vector<double> ref(static_cast<size_t>(T) * H, 0.0);
+    std::vector<double> gate(I), up(I), act(I);
+    for (uint32_t t = 0; t < T; ++t) {
+      for (uint32_t sl = 0; sl < K; ++sl) {
+        const uint32_t eid = static_cast<uint32_t>(hids[t * K + sl]);
+        const double rw = static_cast<double>(hws[t * K + sl]);
+        std::fill(gate.begin(), gate.end(), 0.0);
+        std::fill(up.begin(), up.end(), 0.0);
+        for (uint32_t h = 0; h < H; ++h) {
+          const double xv = static_cast<double>(bf16_to_f32(hx[t * H + h]));
+          const uint8_t* wr = hw13.data() + (static_cast<size_t>(eid) * (H / 2u) + (h >> 1)) * N13;
+          const uint8_t* sr = hsc13.data() + (static_cast<size_t>(eid) * (H / 32u) + (h >> 5)) * N13;
+          const uint32_t sh = (h & 1u) ? 4u : 0u;
+          for (uint32_t i = 0; i < I; ++i) {
+            gate[i] += xv * kE2M1Lut[(wr[i] >> sh) & 0xFu] * e8m0_to_f64(sr[i]);
+            up[i]   += xv * kE2M1Lut[(wr[I + i] >> sh) & 0xFu] * e8m0_to_f64(sr[I + i]);
+          }
+        }
+        for (uint32_t i = 0; i < I; ++i) act[i] = act_ref_f64(gate[i], up[i], MoeActMode::SiLU, 0.0) * rw;
+        for (uint32_t i = 0; i < I; ++i) {
+          const uint8_t* wr = hw2.data() + (static_cast<size_t>(eid) * (I / 2u) + (i >> 1)) * H;
+          const uint8_t* sr = hsc2.data() + (static_cast<size_t>(eid) * (I / 32u) + (i >> 5)) * H;
+          const uint32_t sh = (i & 1u) ? 4u : 0u;
+          for (uint32_t h = 0; h < H; ++h) {
+            ref[t * H + h] += act[i] * kE2M1Lut[(wr[h] >> sh) & 0xFu] * e8m0_to_f64(sr[h]);
+          }
+        }
+      }
+    }
+    verify_close(label, got, ref, atol, rtol);
+  };
+
+  // 4a-1: Exhaustive all 16 E2M1 codes x low/high nibbles x 32-K group boundary across
+  //       VPU cnt=1 (T=1), cnt=2 (T=2), cnt=4 (T=4) AND HybridMme (out=FP32)!
+  {
+    constexpr uint32_t H = 64u, I = 256u, N13 = 512u, E = 2u, K = 1u;
+    std::vector<uint8_t> hw13(static_cast<size_t>(E) * (H / 2u) * N13, 0u);
+    std::vector<uint8_t> hsc13(static_cast<size_t>(E) * (H / 32u) * N13, 127u);
+    std::vector<uint8_t> hw2(static_cast<size_t>(E) * (I / 2u) * H, 0u);
+    std::vector<uint8_t> hsc2(static_cast<size_t>(E) * (I / 32u) * H, 127u);
+
+    // Every single (lo_code, hi_code) pair in 0..15 x 0..15 appears explicitly across i=0..255!
+    // kg=0 (h=0..31) gets E8M0 scale 126..129, kg=1 (h=32..63) gets distinct 124..127.
+    for (uint32_t e = 0; e < E; ++e) {
+      for (uint32_t kp = 0; kp < H / 2u; ++kp) {
+        uint8_t* r13 = hw13.data() + (static_cast<size_t>(e) * (H / 2u) + kp) * N13;
+        for (uint32_t n = 0; n < N13; ++n) {
+          const uint8_t lo = static_cast<uint8_t>((n + kp + e * 3u) & 15u);
+          const uint8_t hi = static_cast<uint8_t>(((n >> 4) + kp * 5u + 7u + e) & 15u);
+          r13[n] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+      }
+      for (uint32_t kg = 0; kg < H / 32u; ++kg) {
+        uint8_t* s13 = hsc13.data() + (static_cast<size_t>(e) * (H / 32u) + kg) * N13;
+        for (uint32_t n = 0; n < N13; ++n) {
+          s13[n] = static_cast<uint8_t>((kg == 0u ? 122u : 120u) + ((n + e) & 3u));
+        }
+      }
+      for (uint32_t kp = 0; kp < I / 2u; ++kp) {
+        uint8_t* r2 = hw2.data() + (static_cast<size_t>(e) * (I / 2u) + kp) * H;
+        for (uint32_t h = 0; h < H; ++h) {
+          const uint8_t lo = static_cast<uint8_t>((h + kp * 3u + 1u) & 15u);
+          const uint8_t hi = static_cast<uint8_t>((h * 7u + kp + 5u) & 15u);
+          r2[h] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+      }
+      for (uint32_t kg = 0; kg < I / 32u; ++kg) {
+        uint8_t* s2 = hsc2.data() + (static_cast<size_t>(e) * (I / 32u) + kg) * H;
+        for (uint32_t h = 0; h < H; ++h) {
+          s2[h] = static_cast<uint8_t>(119u + ((h + kg + e) & 3u));
+        }
+      }
+    }
+
+    for (uint32_t T : {1u, 2u, 4u}) {
+      XorShift64 rng(0x16c0de00ull + T);
+      std::vector<uint16_t> hx(T * H);
+      for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16(rng.uniform(0.6f));
+      std::vector<int32_t> hids(T * K, 0);
+      std::vector<float> hws(T * K, 1.0f);
+      char lbl[80];
+      std::snprintf(lbl, sizeof(lbl), "4a-1. All 16 E2M1 + Nibble + 32K VPU T=%u", T);
+      run_exact_mxfp4_check(lbl, T, H, I, E, K, MoeExecMode::VpuStreaming, DType::FP32,
+                            hx, hids, hws, hw13, hsc13, hw2, hsc2, 2.0e-2, 2.0e-2);
+    }
+    {
+      constexpr uint32_t T = 8u;
+      XorShift64 rng(0x16c0de88ull);
+      std::vector<uint16_t> hx(T * H);
+      for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16(rng.uniform(0.6f));
+      std::vector<int32_t> hids(T * K);
+      for (uint32_t t = 0; t < T; ++t) hids[t] = static_cast<int32_t>(t & 1u);
+      std::vector<float> hws(T * K, 1.0f);
+      run_exact_mxfp4_check("4a-1. All 16 E2M1 + Nibble + 32K HybridMme", T, H, I, E, K,
+                            MoeExecMode::HybridMme, DType::FP32,
+                            hx, hids, hws, hw13, hsc13, hw2, hsc2, 2.0e-2, 2.0e-2);
+    }
+  }
+
+  // 4a-2: OCP E8M0 u==0 (2^-127) DAZ audit:
+  //       x = 2^+122, w13 scale u == 0 (2^-127) -> effective w*x = e2m1 * 2^-5 in [-0.1875, +0.1875]!
+  //       If hardware DAZ flushed u==0 to 0.0, output would be 0.0 instead of non-zero exact value!
+  //       Tests BOTH normal post-scale E2M1 codes (>=2.0) AND subnormal post-scale codes (0.5, 1.0, 1.5).
+  {
+    constexpr uint32_t H = 32u, I = 256u, N13 = 512u, E = 1u, K = 1u;
+    std::vector<uint8_t> hw13((H / 2u) * N13, 0u);
+    std::vector<uint8_t> hsc13((H / 32u) * N13, 0u);  // ALL E8M0 u == 0 (2^-127)!
+    std::vector<uint8_t> hw2((I / 2u) * H, 0u);
+    std::vector<uint8_t> hsc2((I / 32u) * H, 127u);   // 2^0 = 1.0
+
+    // Put codes {±2.0,±3.0,±4.0,±6.0} (all normal BF16 after *2^-127) in i=0..15 -> h=0..15,
+    // and subnormal-BF16 codes {±0.5,±1.0,±1.5} in i=32..47 -> h=16..31 (preserved by FP32 VPU T=1/2).
+    std::vector<uint8_t> hw2_norm = hw2;
+    for (uint32_t i = 0; i < 64u; ++i) {
+      const uint8_t g_code = (i < 32u)
+          ? static_cast<uint8_t>(((i & 4u) ? 8u : 0u) | (4u + (i & 3u)))
+          : static_cast<uint8_t>(((i & 4u) ? 8u : 0u) | (1u + (i % 3u)));
+      const uint8_t u_code = 7u;  // +6.0 * 2^-127 * 2^122 = +0.1875 (exact normal BF16!)
+      hw13[0u * N13 + i] = g_code;
+      hw13[0u * N13 + I + i] = u_code;
+    }
+    for (uint32_t j = 0; j < 16u; ++j) {
+      const uint32_t i0 = j;
+      const uint32_t i1 = 32u + j;
+      hw2[(i0 >> 1) * H + j] |= static_cast<uint8_t>(6u << ((i0 & 1u) ? 4u : 0u));
+      hw2[(i1 >> 1) * H + (16u + j)] |= static_cast<uint8_t>(6u << ((i1 & 1u) ? 4u : 0u));
+      hw2_norm[(i0 >> 1) * H + j] |= static_cast<uint8_t>(6u << ((i0 & 1u) ? 4u : 0u));
+    }
+
+    for (uint32_t T : {1u, 2u}) {
+      std::vector<uint16_t> hx(T * H, f32_to_bf16(0.0f));
+      for (uint32_t t = 0; t < T; ++t) hx[t * H + 0] = f32_to_bf16(std::ldexp(1.0f, 122));
+      std::vector<int32_t> hids(T, 0);
+      std::vector<float> hws(T, 1.0f);
+      char lbl[80];
+      std::snprintf(lbl, sizeof(lbl), "4a-2. E8M0 u==0 (all 16 codes) VPU T=%u", T);
+      run_exact_mxfp4_check(lbl, T, H, I, E, K, MoeExecMode::VpuStreaming, DType::FP32,
+                            hx, hids, hws, hw13, hsc13, hw2, hsc2, 1e-3, 1e-2);
+    }
+    // BF16-materialized paths (VPU cnt4 & HybridMme): verify all 8 normal-BF16 codes {±2..±6}
+    // at u==0 via dual-table lut32 (subnormal <2^-126 weights hit HW BF16 FTZ as expected).
+    {
+      constexpr uint32_t T = 4u;
+      std::vector<uint16_t> hx(T * H, f32_to_bf16(0.0f));
+      for (uint32_t t = 0; t < T; ++t) hx[t * H + 0] = f32_to_bf16(std::ldexp(1.0f, 122));
+      std::vector<int32_t> hids(T, 0);
+      std::vector<float> hws(T, 1.0f);
+      run_exact_mxfp4_check("4a-2. E8M0 u==0 (|w|>=2^-126) VPU T=4", T, H, I, E, K,
+                            MoeExecMode::VpuStreaming, DType::FP32,
+                            hx, hids, hws, hw13, hsc13, hw2_norm, hsc2, 1e-3, 1e-2);
+      run_exact_mxfp4_check("4a-2. E8M0 u==0 (|w|>=2^-126) HybridMme", T, H, I, E, K,
+                            MoeExecMode::HybridMme, DType::FP32,
+                            hx, hids, hws, hw13, hsc13, hw2_norm, hsc2, 1e-3, 1e-2);
+    }
+  }
+
+  // 4a-3: Non-256-aligned 32-multiple tail audit (H=448, I=672, E=4, K=2, T=8)
+  //       Hits ALL partial tails simultaneously: 2*I%256=64 (<128), I%256=160 (>128), H%256=192 (>128)!
+  {
+    constexpr uint32_t T = 8u, H = 448u, I = 672u, N13 = 2u * I, E = 4u, K = 2u;
+    XorShift64 rng(0x7a11448672ull);
+    std::vector<uint16_t> hx(T * H);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16(rng.uniform(0.7f));
+    std::vector<int32_t> hids(T * K);
+    std::vector<float> hws(T * K);
+    for (uint32_t t = 0; t < T; ++t) {
+      hids[t * K + 0] = static_cast<int32_t>(t % E);
+      hids[t * K + 1] = static_cast<int32_t>((t + 1u) % E);
+      hws[t * K + 0] = 0.6f;
+      hws[t * K + 1] = 0.4f;
+    }
+    std::vector<uint8_t> hw13(static_cast<size_t>(E) * (H / 2u) * N13);
+    std::vector<uint8_t> hsc13(static_cast<size_t>(E) * (H / 32u) * N13);
+    std::vector<uint8_t> hw2(static_cast<size_t>(E) * (I / 2u) * H);
+    std::vector<uint8_t> hsc2(static_cast<size_t>(E) * (I / 32u) * H);
+    for (uint8_t& b : hw13) b = static_cast<uint8_t>(rng.next() & 0xFFu);
+    for (uint8_t& b : hw2)  b = static_cast<uint8_t>(rng.next() & 0xFFu);
+    for (uint8_t& s : hsc13) s = static_cast<uint8_t>(121u + (rng.next() % 3u));
+    for (uint8_t& s : hsc2)  s = static_cast<uint8_t>(121u + (rng.next() % 3u));
+
+    run_exact_mxfp4_check("4a-3. Non-256 Tail (H=448 I=672) VPU", T, H, I, E, K,
+                          MoeExecMode::VpuStreaming, DType::BF16,
+                          hx, hids, hws, hw13, hsc13, hw2, hsc2, 2.5e-2, 2.5e-2);
+    run_exact_mxfp4_check("4a-3. Non-256 Tail (H=448 I=672) HybridMme", T, H, I, E, K,
+                          MoeExecMode::HybridMme, DType::BF16,
+                          hx, hids, hws, hw13, hsc13, hw2, hsc2, 2.5e-2, 2.5e-2);
   }
 }
 
@@ -1373,6 +1844,7 @@ int main(int argc, char** argv) {
   KernelCache cache(*dev, kopts);
 
   run_section1_router(*dev, stream, cache);
+  run_section4a_mxfp4_spec_audit(*dev, stream, cache);
   run_section2_and_3_real_moe(*dev, stream, cache);
 
   if (g_failures == 0) {

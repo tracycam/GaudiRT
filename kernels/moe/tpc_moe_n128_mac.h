@@ -94,7 +94,7 @@ static inline void tpc_moe_store_f32_256(tensor dst, int n0, int row, int valid_
   (acc).v2 = v_f32_mac_b((w128).v2, (xv), (acc).v2, 0); \
 } while (0)
 
-#if MOE_QUANT_MODE == 1
+#if MOE_QUANT_MODE == 1 || MOE_QUANT_MODE == 2
 
 static inline float64 tpc_moe_blend4_mod4(float64 v0, float64 v1, float64 v2, float64 v3,
                                           uint64 mod4) {
@@ -157,6 +157,10 @@ static inline tpc_moe_256_t tpc_moe_deinterleave_f32_256(float128 a01, float128 
   r.v1 = (float128){y2, y3};
   return r;
 }
+
+#endif  // MOE_QUANT_MODE == 1 || MOE_QUANT_MODE == 2
+
+#if MOE_QUANT_MODE == 1
 
 // De-interleave 128 elements from raw v_f8_ld_tnsr_b -> v_convert_f8_to_bf16_all_b (DG0..1 only).
 static inline float128 tpc_moe_deinterleave_f32_128_from_raw(float128 a01, float128 a23) {
@@ -986,8 +990,10 @@ static inline tpc_moe_256_t tpc_moe_proj1x256_tail_cnt1(
   return res;
 }
 
+#elif MOE_QUANT_MODE == 2
+#include "tpc_moe_mxfp4.h"
 #else
-#error "MOE_QUANT_MODE must be 0 (BF16) or 1 (FP8)"
+#error "MOE_QUANT_MODE must be 0 (BF16), 1 (FP8), or 2 (MXFP4)"
 #endif
 
 #endif  // GAUDI_KERNELS_TPC_MOE_N128_MAC_H_

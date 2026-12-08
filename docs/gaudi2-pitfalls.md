@@ -189,6 +189,22 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   3. Never fuse expensive nonlinear activations (`silu`, `gelu`) into 2-pass `RowReduce` recomputation loops — use 1-pass `Pointwise` fusion (`dequant_swiglu`) feeding the VLM-cached AOT `fp8_row_quant`.
 - **Verification**: [kernels/common/tpc_math_safe.h](../kernels/common/tpc_math_safe.h), [kernels/attention/sram_online_softmax_bf16.c](../kernels/attention/sram_online_softmax_bf16.c), [kernels/attention/sram_online_merge_f32.c](../kernels/attention/sram_online_merge_f32.c), [src/ops/codegen.cpp](../src/ops/codegen.cpp), [src/ops/ops.cpp](../src/ops/ops.cpp); Mod 2 Release ABBA (`f3cafb5` vs tuned): 8K FlashAttn `34.57 → 10.48 ms` (`3.30×`, `softmax full` `228.2 → 50.6 µs`, `97%` of VLIW cycle ceiling), BF16 Layer `241.5 → 168.9 µs` (`1.43×`), FP8 MLP `S=256` `145.0 → 102.5 µs` (`1.41×`, `0/1048576` bit diffs), `S=1024` `462.8 → 324.4 µs` (`1.43×`).
 
+---
+
+## 19. Gaudi2 TPC `shuffle` Index Geometry, `set_lut_256` `specialFunctionUsed=1`, & `mul.bf16` Subnormal DAZ (`E8M0 u==0`)
+
+- **Symptom**:
+  1. Legacy MXFP4 kernels using `set_lut_256` + `v_bf16_lookup_2c(..., SW_LUT_PTR)` emit `.tpc_metadata` `specialFunctionUsed = 1` (violating bare-metal Pitfall #15, halving VLM to 16 KiB, and requiring an extra HBM LUT tensor).
+  2. Pure-VRF `v_u8_shuffle_b` returns `0` for indices `0..15` unless bit 7 (`0x80`, hardware lane-enable) is set; when writing unpacked even bytes `[0,2,...,62]`, indices `0xA0..0xBF` (`32..63`) drop bit 5 on odd source indices (`0xA1 -> byte 1` instead of `byte 33`). `v_bf16_shuffle_b` shuffles within each 32-byte Group (**16** BF16 lanes, reading only `bits[3:0]`; bit 4 `0x10` wraps back to lanes `0..15`).
+  3. On Mod 2 silicon, `v_bf16_mul_b(6.0, 0x0040)` (`2^-127`, OCP E8M0 `u == 0`) flushes the subnormal BF16 input `0x0040` to **`0.0` (BF16 DAZ)** at runtime — even though a literal-constant probe is silently constant-folded by LLVM to `0x0140` (`1.5 * 2^-125`)!
+- **Root Cause**: (1) `set_lut_256` uses the TPC SFU lookup path (`specialFunctionUsed = 1`). (2) `shuffle.u8` uses bit 7 as valid-lane mask, `shuffle.bf16` has 16-lane Group granularity, and hardware `LD_TNSR UNPCK_8_TO_16` already unpacks 128 bytes linearly into even bytes on the Load unit at 0 VPU cycles. (3) Gaudi2 VPU `mul.bf16` flushes subnormal inputs `< 2^-126` to zero just like FP32 DAZ (Pitfall #17).
+- **Hard Rule**:
+  1. Decode 4-bit OCP E2M1 nibbles strictly in VRF via `v_u8_shuffle_b(lut_fp8_32, (nib & 15) | u0_or, 0, 0)` with indices strictly in `0x80..0x9F` (`0..31`, bit 5 == 0): lanes `0..15` hold exact IEEE-143 FP8 `E2M1[0..15]`, lanes `16..31` hold exact IEEE-143 FP8 `0.5 * E2M1[0..15]`.
+  2. For linear BF16 SRAM dequantization (`moe_dequant_mxfp4_to_bf16.c`), load 128-byte halves with `v_u8_ld_tnsr_b(..., SW_UNPACK | SW_UNPCK_8_TO_16, 0, 1)` + `v_u8_shuffle_b(lut_fp8_32, ...)` + `v_convert_f8_to_bf16_b(...)` (`0` VPU unpack ops, `0` spills).
+  3. For `E8M0 u == 0` (`2^-127`), never emit BF16 subnormal `0x0040`: in BF16 paths, select lanes `16..31` (`0.5 * E2M1`, `u0_or = 0x90`) and multiply by normal `0x0080` (`2^-126`, exact for all `|E2M1| >= 2.0`, zero extra inner-loop ops); in FP32 VPU paths (`tpc_mxfp4_scale_f32`), compute `(acc * 0.5f) * 2^-126` (exact for all 16 E2M1 codes). Always test DAZ behavior on non-constant runtime inputs.
+- **Verification**: [kernels/moe/tpc_moe_mxfp4.h](../kernels/moe/tpc_moe_mxfp4.h), [kernels/moe/moe_dequant_mxfp4_to_bf16.c](../kernels/moe/moe_dequant_mxfp4_to_bf16.c), [tests/test_07_stage2_5b_moe.cpp](../tests/test_07_stage2_5b_moe.cpp); 43/43 AOT ELFs audited `ver=20, specialFunctionUsed=0`, 0 inner-loop VRF spills, 61/61 Mod 2 silicon gates PASS (incl. `4a-1..4a-3` and Qwen3-30B-A3B `T=256/512` MXFP4 beating Block-FP8 by `132–135 µs`).
+
+
 
 
 
