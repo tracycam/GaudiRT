@@ -453,11 +453,62 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   }
 }
 
+TensorDesc binding_to_tensor_desc(const CodegenTensorBinding& b) {
+  if (b.ndims == 1u) {
+    return TensorDesc::contiguous(b.addr, b.dtype, b.access, {b.dims[0]});
+  }
+  return TensorDesc::contiguous(b.addr, b.dtype, b.access, {b.dims[0], b.dims[1]});
+}
+
 }  // namespace
 
 // =============================================================================
 // Generic Codegen Kernel Launchers
 // =============================================================================
+void launch_pointwise(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs) {
+  if (spec.kind != CodegenKind::Pointwise) {
+    throw std::invalid_argument("launch_pointwise: spec is not CodegenKind::Pointwise");
+  }
+  const auto bound = resolve_codegen_tensors(spec, inputs, outputs, rows, cols);
+  std::vector<TensorDesc> in_descs;
+  std::vector<TensorDesc> out_descs;
+  in_descs.reserve(bound.inputs.size());
+  out_descs.reserve(bound.outputs.size());
+  for (const auto& b : bound.inputs) in_descs.push_back(binding_to_tensor_desc(b));
+  for (const auto& b : bound.outputs) out_descs.push_back(binding_to_tensor_desc(b));
+  launch_pointwise(stream, cache, spec, in_descs, out_descs, rows, cols, srfs);
+}
+
+void launch_row_reduce(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs) {
+  if (spec.kind != CodegenKind::RowReduce) {
+    throw std::invalid_argument("launch_row_reduce: spec is not CodegenKind::RowReduce");
+  }
+  const auto bound = resolve_codegen_tensors(spec, inputs, outputs, rows, cols);
+  std::vector<TensorDesc> in_descs;
+  std::vector<TensorDesc> out_descs;
+  in_descs.reserve(bound.inputs.size());
+  out_descs.reserve(bound.outputs.size());
+  for (const auto& b : bound.inputs) in_descs.push_back(binding_to_tensor_desc(b));
+  for (const auto& b : bound.outputs) out_descs.push_back(binding_to_tensor_desc(b));
+  launch_row_reduce(stream, cache, spec, in_descs, out_descs, rows, srfs);
+}
+
 void launch_pointwise(
     Stream& stream,
     KernelCache& cache,
@@ -534,11 +585,7 @@ void swiglu(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  launch_pointwise(
-      stream, cache, spec,
-      {TensorDesc::read(gate_up, dtype, {inter_dim * 2u, rows})},
-      {TensorDesc::write(out, dtype, {inter_dim, rows})},
-      rows, inter_dim);
+  launch_pointwise(stream, cache, spec, {gate_up}, {out}, rows, inter_dim);
 }
 
 void dequant_swiglu(Stream& stream, KernelCache& cache,
@@ -579,20 +626,17 @@ void dequant_swiglu(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  std::vector<TensorDesc> inputs;
-  inputs.reserve(4);
-  inputs.push_back(TensorDesc::read(gate_up_raw, in_dtype, {inter_dim * 2u, rows}));
-  if (use_rs) inputs.push_back(TensorDesc::read(row_scale, DType::FP32, {1u, rows}));
+  const size_t n_in = 1u + (use_rs ? 1u : 0u) + (use_cs ? 2u : 0u);
+  std::vector<AddrRef> inputs(n_in);
+  size_t idx = 0u;
+  inputs[idx++] = gate_up_raw;
+  if (use_rs) inputs[idx++] = row_scale;
   if (use_cs) {
-    inputs.push_back(TensorDesc::read(col_scale, DType::FP32, {inter_dim}));
-    inputs.push_back(TensorDesc::read(
-        col_scale + static_cast<int64_t>(inter_dim) * 4ll, DType::FP32, {inter_dim}));
+    inputs[idx++] = col_scale;
+    inputs[idx++] = col_scale + static_cast<int64_t>(inter_dim) * 4ll;
   }
 
-  launch_pointwise(
-      stream, cache, spec, inputs,
-      {TensorDesc::write(out, out_dtype, {inter_dim, rows})},
-      rows, inter_dim);
+  launch_pointwise(stream, cache, spec, inputs, {out}, rows, inter_dim);
 }
 
 void geglu(Stream& stream, KernelCache& cache,
@@ -611,11 +655,7 @@ void geglu(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  launch_pointwise(
-      stream, cache, spec,
-      {TensorDesc::read(gate_up, dtype, {inter_dim * 2u, rows})},
-      {TensorDesc::write(out, dtype, {inter_dim, rows})},
-      rows, inter_dim);
+  launch_pointwise(stream, cache, spec, {gate_up}, {out}, rows, inter_dim);
 }
 
 void swiglu_oai(Stream& stream, KernelCache& cache,
@@ -637,12 +677,8 @@ void swiglu_oai(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  launch_pointwise(
-      stream, cache, spec,
-      {TensorDesc::read(gate_up, dtype, {inter_dim * 2u, rows})},
-      {TensorDesc::write(out, dtype, {inter_dim, rows})},
-      rows, inter_dim,
-      {SrfArg::f32(alpha), SrfArg::f32(limit)});
+  launch_pointwise(stream, cache, spec, {gate_up}, {out}, rows, inter_dim,
+                   {SrfArg::f32(alpha), SrfArg::f32(limit)});
 }
 
 void residual_add(Stream& stream, KernelCache& cache,
@@ -659,14 +695,7 @@ void residual_add(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  const Access out_access =
-      (same_addr(out, a) || same_addr(out, b_in)) ? Access::ReadWrite : Access::Write;
-  launch_pointwise(
-      stream, cache, spec,
-      {TensorDesc::read(a, dtype, {cols, rows}),
-       TensorDesc::read(b_in, dtype, {cols, rows})},
-      {TensorDesc::contiguous(out, dtype, out_access, {cols, rows})},
-      rows, cols);
+  launch_pointwise(stream, cache, spec, {a, b_in}, {out}, rows, cols);
 }
 
 void bias_scale_residual_epilogue(
@@ -703,21 +732,17 @@ void bias_scale_residual_epilogue(
     return b.build();
   });
 
-  std::vector<TensorDesc> inputs;
-  inputs.reserve(5);
-  inputs.push_back(TensorDesc::read(x, in_dtype, {cols, rows}));
-  if (use_rs) inputs.push_back(TensorDesc::read(row_scale, DType::FP32, {1u, rows}));
-  if (use_cs) inputs.push_back(TensorDesc::read(col_scale, DType::FP32, {cols}));
-  if (use_bias) inputs.push_back(TensorDesc::read(bias, bias_dtype, {cols}));
-  if (use_res) inputs.push_back(TensorDesc::read(residual, out_dtype, {cols, rows}));
+  const size_t n_in = 1u + (use_rs ? 1u : 0u) + (use_cs ? 1u : 0u) +
+                      (use_bias ? 1u : 0u) + (use_res ? 1u : 0u);
+  std::vector<AddrRef> inputs(n_in);
+  size_t idx = 0u;
+  inputs[idx++] = x;
+  if (use_rs) inputs[idx++] = row_scale;
+  if (use_cs) inputs[idx++] = col_scale;
+  if (use_bias) inputs[idx++] = bias;
+  if (use_res) inputs[idx++] = residual;
 
-  const Access out_access =
-      (same_addr(out, x) || (use_res && same_addr(out, residual))) ? Access::ReadWrite
-                                                                   : Access::Write;
-  launch_pointwise(
-      stream, cache, spec, inputs,
-      {TensorDesc::contiguous(out, out_dtype, out_access, {cols, rows})},
-      rows, cols);
+  launch_pointwise(stream, cache, spec, inputs, {out}, rows, cols);
 }
 
 void row_softmax(Stream& stream, KernelCache& cache,
@@ -738,12 +763,7 @@ void row_softmax(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  const Access out_access = same_addr(out, in) ? Access::ReadWrite : Access::Write;
-  launch_row_reduce(
-      stream, cache, spec,
-      {TensorDesc::read(in, in_dtype, {cols, rows})},
-      {TensorDesc::contiguous(out, out_dtype, out_access, {cols, rows})},
-      rows);
+  launch_row_reduce(stream, cache, spec, {in}, {out}, rows, cols);
 }
 
 void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
@@ -783,11 +803,8 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 
   launch_row_reduce(
       stream, cache, spec,
-      {TensorDesc::read(x, DType::BF16, {cols, rows}),
-       TensorDesc::read(gamma, DType::BF16, {cols})},
-      {TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
-       TensorDesc::write(out_row_scale, DType::FP32, {1u, rows})},
-      rows,
+      {x, gamma}, {out_fp8, out_row_scale},
+      rows, cols,
       {SrfArg::f32(eps), SrfArg::f32(weight_offset),
        SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)});
 }
@@ -826,11 +843,7 @@ void rms_norm(Stream& stream, KernelCache& cache,
   });
 
   launch_row_reduce(
-      stream, cache, spec,
-      {TensorDesc::read(x, DType::BF16, {cols, rows}),
-       TensorDesc::read(gamma, DType::BF16, {cols})},
-      {TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
-      rows,
+      stream, cache, spec, {x, gamma}, {out}, rows, cols,
       {SrfArg::f32(eps), SrfArg::f32(weight_offset)});
 }
 
@@ -878,13 +891,7 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
   });
 
   launch_row_reduce(
-      stream, cache, spec,
-      {TensorDesc::read(x, DType::BF16, {cols, rows}),
-       TensorDesc::read(residual, DType::BF16, {cols, rows}),
-       TensorDesc::read(gamma, DType::BF16, {cols})},
-      {TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows}),
-       TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows})},
-      rows,
+      stream, cache, spec, {x, residual, gamma}, {residual_out, norm_out}, rows, cols,
       {SrfArg::f32(eps), SrfArg::f32(weight_offset)});
 }
 
@@ -936,12 +943,7 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
   });
 
   launch_row_reduce(
-      stream, cache, spec,
-      {TensorDesc::read(x, DType::BF16, {cols, rows}),
-       TensorDesc::read(gate, DType::BF16, {cols, rows}),
-       TensorDesc::read(gamma, gamma_dt, {cols})},
-      {TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
-      rows,
+      stream, cache, spec, {x, gate, gamma}, {out}, rows, cols,
       {SrfArg::f32(eps)});
 }
 

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -392,6 +393,79 @@ IrOp cast_op_for_dtype(DType dt) {
   }
 }
 
+std::vector<CodegenInputParam> build_input_params(const std::vector<IrInput>& inputs,
+                                                  uint32_t expected_tensors) {
+  std::vector<CodegenInputParam> params;
+  params.reserve(expected_tensors);
+  for (const auto& inp : inputs) {
+    switch (inp.bcast) {
+      case Broadcast::Full2D:
+        params.push_back(CodegenInputParam{inp.dtype, CodegenInputKind::Full2D});
+        break;
+      case Broadcast::RowVec:
+        params.push_back(CodegenInputParam{inp.dtype, CodegenInputKind::RowVec});
+        break;
+      case Broadcast::ColVec:
+        params.push_back(CodegenInputParam{inp.dtype, CodegenInputKind::ColVec});
+        break;
+      case Broadcast::SplitHalf0:
+        params.push_back(CodegenInputParam{inp.dtype, CodegenInputKind::SplitPair});
+        break;
+      case Broadcast::SplitHalf1:
+        break;  // Shares physical tensor_idx with SplitHalf0
+    }
+  }
+  if (params.size() != expected_tensors) {
+    throw std::logic_error("Codegen internal error: input_params size mismatch");
+  }
+  return params;
+}
+
+std::vector<CodegenOutputParam> build_output_params(const std::vector<IrOutput>& outputs) {
+  std::vector<CodegenOutputParam> params;
+  params.reserve(outputs.size());
+  for (const auto& o : outputs) {
+    params.push_back(CodegenOutputParam{o.dtype, o.is_row_scalar});
+  }
+  return params;
+}
+
+bool addr_is_valid(const AddrRef& r) {
+  return r.addr != 0ull || r.is_patched();
+}
+
+bool addrs_comparable(const AddrRef& a, const AddrRef& b) {
+  if (a.is_patched() != b.is_patched()) return false;
+  if (a.is_patched()) {
+    return a.graph_id == b.graph_id && a.patch_id == b.patch_id;
+  }
+  return a.addr != 0ull && b.addr != 0ull;
+}
+
+bool intervals_overlap(const AddrRef& a, uint64_t len_a,
+                       const AddrRef& b, uint64_t len_b,
+                       bool& exact_same_bounds) {
+  exact_same_bounds = false;
+  if (!addrs_comparable(a, b) || len_a == 0ull || len_b == 0ull) return false;
+  if (a.is_patched()) {
+    const __int128 a0 = static_cast<__int128>(a.patch_offset);
+    const __int128 a1 = a0 + static_cast<__int128>(len_a);
+    const __int128 b0 = static_cast<__int128>(b.patch_offset);
+    const __int128 b1 = b0 + static_cast<__int128>(len_b);
+    if (a0 < b1 && b0 < a1) {
+      exact_same_bounds = (a0 == b0 && len_a == len_b);
+      return true;
+    }
+    return false;
+  }
+  const bool ov = (a.addr < b.addr) ? ((b.addr - a.addr) < len_a)
+                                    : ((a.addr - b.addr) < len_b);
+  if (ov) {
+    exact_same_bounds = (a.addr == b.addr && len_a == len_b);
+  }
+  return ov;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -572,6 +646,8 @@ CodegenKernelSpec PointwiseBuilder::build() const {
   spec.num_inputs = num_input_tensors_;
   spec.num_outputs = static_cast<uint32_t>(outputs_.size());
   spec.num_srfs = num_srfs_;
+  spec.input_params = build_input_params(inputs_, num_input_tensors_);
+  spec.output_params = build_output_params(outputs_);
   return spec;
 }
 
@@ -931,7 +1007,142 @@ CodegenKernelSpec RowReduceBuilder::build() const {
   spec.num_inputs = num_input_tensors_;
   spec.num_outputs = static_cast<uint32_t>(outputs_.size());
   spec.num_srfs = num_srfs_;
+  spec.input_params = build_input_params(inputs_, num_input_tensors_);
+  spec.output_params = build_output_params(outputs_);
   return spec;
+}
+
+CodegenBoundTensors resolve_codegen_tensors(
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols) {
+  constexpr uint64_t kMaxDim =
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+  if (rows == 0u || static_cast<uint64_t>(rows) > kMaxDim ||
+      cols == 0u || static_cast<uint64_t>(cols) > kMaxDim) {
+    throw std::invalid_argument("resolve_codegen_tensors: rows/cols must be in [1, INT32_MAX]");
+  }
+  if (spec.input_params.size() != spec.num_inputs ||
+      spec.output_params.size() != spec.num_outputs) {
+    throw std::invalid_argument(
+        "resolve_codegen_tensors: CodegenKernelSpec is missing input_params/output_params metadata");
+  }
+  if (inputs.size() != spec.num_inputs || outputs.size() != spec.num_outputs) {
+    throw std::invalid_argument(
+        "resolve_codegen_tensors: input/output address count mismatch with CodegenKernelSpec");
+  }
+
+  CodegenBoundTensors res{};
+  res.inputs.reserve(inputs.size());
+  res.outputs.reserve(outputs.size());
+  std::vector<uint64_t> in_spans;
+  std::vector<uint64_t> out_spans;
+  in_spans.reserve(inputs.size());
+  out_spans.reserve(outputs.size());
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!addr_is_valid(inputs[i])) {
+      throw std::invalid_argument("resolve_codegen_tensors: null input device address");
+    }
+    const auto& p = spec.input_params[i];
+    const uint64_t esz = static_cast<uint64_t>(dtype_size(p.dtype));
+    CodegenTensorBinding b{};
+    b.addr = inputs[i];
+    b.dtype = p.dtype;
+    b.access = Access::Read;
+    uint64_t span = 0ull;
+    switch (p.kind) {
+      case CodegenInputKind::Full2D:
+        b.ndims = 2u;
+        b.dims = {cols, rows, 1u, 1u, 1u};
+        span = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * esz;
+        break;
+      case CodegenInputKind::RowVec:
+        b.ndims = 2u;
+        b.dims = {1u, rows, 1u, 1u, 1u};
+        span = static_cast<uint64_t>(rows) * esz;
+        break;
+      case CodegenInputKind::ColVec:
+        b.ndims = 1u;
+        b.dims = {cols, 1u, 1u, 1u, 1u};
+        span = static_cast<uint64_t>(cols) * esz;
+        break;
+      case CodegenInputKind::SplitPair: {
+        const uint64_t wide_cols = static_cast<uint64_t>(cols) * 2ull;
+        if (wide_cols > kMaxDim) {
+          throw std::invalid_argument(
+              "resolve_codegen_tensors: 2 * cols exceeds INT32_MAX for SplitPair input");
+        }
+        b.ndims = 2u;
+        b.dims = {static_cast<uint32_t>(wide_cols), rows, 1u, 1u, 1u};
+        span = static_cast<uint64_t>(rows) * wide_cols * esz;
+        break;
+      }
+      default:
+        throw std::invalid_argument("resolve_codegen_tensors: unknown CodegenInputKind");
+    }
+    res.inputs.push_back(b);
+    in_spans.push_back(span);
+  }
+
+  for (size_t o = 0; o < outputs.size(); ++o) {
+    if (!addr_is_valid(outputs[o])) {
+      throw std::invalid_argument("resolve_codegen_tensors: null output device address");
+    }
+    const auto& p = spec.output_params[o];
+    const uint64_t esz = static_cast<uint64_t>(dtype_size(p.dtype));
+    CodegenTensorBinding b{};
+    b.addr = outputs[o];
+    b.dtype = p.dtype;
+    b.ndims = 2u;
+    uint64_t span = 0ull;
+    if (p.is_row_scalar) {
+      b.dims = {1u, rows, 1u, 1u, 1u};
+      span = static_cast<uint64_t>(rows) * esz;
+    } else {
+      b.dims = {cols, rows, 1u, 1u, 1u};
+      span = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * esz;
+    }
+
+    // Reject any overlap between two outputs (WAW race across cores).
+    for (size_t prev = 0; prev < o; ++prev) {
+      bool unused_exact = false;
+      if (intervals_overlap(outputs[o], span, outputs[prev], out_spans[prev], unused_exact)) {
+        throw std::invalid_argument(
+            "resolve_codegen_tensors: output buffers must not overlap each other");
+      }
+    }
+
+    // In-place ReadWrite is safe ONLY when a 2D output aliases a Full2D input
+    // with identical start address, byte span, and element size.
+    Access out_access = Access::Write;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      bool exact_same = false;
+      if (!intervals_overlap(outputs[o], span, inputs[i], in_spans[i], exact_same)) {
+        continue;
+      }
+      const auto& ip = spec.input_params[i];
+      const bool safe_inplace =
+          exact_same &&
+          !p.is_row_scalar &&
+          ip.kind == CodegenInputKind::Full2D &&
+          dtype_size(ip.dtype) == dtype_size(p.dtype);
+      if (!safe_inplace) {
+        throw std::invalid_argument(
+            "resolve_codegen_tensors: unsafe output/input aliasing "
+            "(broadcast, SplitPair, row-scalar, mismatched element size, or partial overlap)");
+      }
+      out_access = Access::ReadWrite;
+    }
+
+    b.access = out_access;
+    res.outputs.push_back(b);
+    out_spans.push_back(span);
+  }
+
+  return res;
 }
 
 }  // namespace gaudirt::ops

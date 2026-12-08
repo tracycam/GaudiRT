@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -38,6 +39,40 @@ struct Val {
   constexpr bool valid() const { return builder_id != 0; }
 };
 
+// Physical input tensor ABI exported by PointwiseBuilder / RowReduceBuilder.
+// Unlike IR-level Broadcast (where SplitHalf0/SplitHalf1 share one physical tensor),
+// each CodegenInputParam maps 1:1 to a physical kernel tensor `in0 .. in{N-1}`.
+enum class CodegenInputKind : uint8_t {
+  Full2D = 0,    // Contiguous 2D tensor: FCD-first {cols, rows} (row-major [rows, cols])
+  RowVec = 1,    // Per-row broadcast:    FCD-first {1, rows}    (row-major [rows, 1])
+  ColVec = 2,    // Per-col broadcast:    FCD-first {cols}       (row-major [cols])
+  SplitPair = 3, // Split-half 2D tensor: FCD-first {2*cols, rows} (input_split_pair())
+};
+
+struct CodegenInputParam {
+  DType dtype = DType::BF16;
+  CodegenInputKind kind = CodegenInputKind::Full2D;
+};
+
+struct CodegenOutputParam {
+  DType dtype = DType::BF16;
+  bool is_row_scalar = false;  // false: {cols, rows}; true: {1, rows}
+};
+
+// Pure-host resolved FCD-first tensor binding derived from CodegenKernelSpec + addresses.
+struct CodegenTensorBinding {
+  AddrRef addr{};
+  DType dtype = DType::BF16;
+  Access access = Access::Read;
+  uint32_t ndims = 1;
+  std::array<uint32_t, 5> dims{1, 1, 1, 1, 1};
+};
+
+struct CodegenBoundTensors {
+  std::vector<CodegenTensorBinding> inputs;
+  std::vector<CodegenTensorBinding> outputs;
+};
+
 // Pure-host compiled specification returned by PointwiseBuilder::build() or
 // RowReduceBuilder::build(). Pass directly to KernelCache::compile_or_get().
 struct CodegenKernelSpec {
@@ -48,7 +83,20 @@ struct CodegenKernelSpec {
   uint32_t num_inputs = 0;
   uint32_t num_outputs = 0;
   uint32_t num_srfs = 0;
+  std::vector<CodegenInputParam> input_params;    // length == num_inputs
+  std::vector<CodegenOutputParam> output_params;  // length == num_outputs
 };
+
+// Resolve FCD-first shapes and safe Access flags from CodegenKernelSpec metadata +
+// device addresses. Allows in-place Access::ReadWrite ONLY when a 2D output aliases
+// a same-element-size Full2D input with identical byte span; fails fast on broadcast,
+// split-pair, row-scalar, mismatched-element-size, partial-overlap, or output-output aliasing.
+CodegenBoundTensors resolve_codegen_tensors(
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols);
 
 namespace detail {
 

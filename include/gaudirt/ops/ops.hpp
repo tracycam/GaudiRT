@@ -17,6 +17,29 @@ namespace gaudirt::ops {
 // =============================================================================
 // Generic Codegen Kernel Launchers (work identically in Eager & Stream Capture)
 // =============================================================================
+// Address-only overloads derive FCD-first TensorDescs and safe in-place Access
+// flags directly from CodegenKernelSpec::input_params / output_params.
+void launch_pointwise(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs = {});
+
+void launch_row_reduce(
+    Stream& stream,
+    KernelCache& cache,
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs = {});
+
+// Explicit TensorDesc overloads (for custom strides / advanced callers).
 void launch_pointwise(
     Stream& stream,
     KernelCache& cache,

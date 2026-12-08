@@ -290,6 +290,125 @@ void test_row_reduce_codegen() {
           rr.output_row_scalar(x0, DType::FP32);
         }),
         "Reject vector Val in output_row_scalar");
+
+  // Physical ABI metadata export + address-only resolve_codegen_tensors() & strict alias safety!
+  {
+    // (a) dequant_swiglu layout: 1 SplitPair + 1 RowVec + 2 ColVecs -> 1 2D BF16 output
+    PointwiseBuilder dq("dequant_swiglu_meta");
+    auto [g, u] = dq.input_split_pair(DType::FP32);
+    Val rs = dq.input(DType::FP32, Broadcast::RowVec);
+    Val cs_g = dq.input(DType::FP32, Broadcast::ColVec);
+    Val cs_u = dq.input(DType::FP32, Broadcast::ColVec);
+    dq.output(dq.mul(dq.silu(dq.cast(dq.mul(dq.mul(g, rs), cs_g), DType::BF16)),
+                     dq.cast(dq.mul(dq.mul(u, rs), cs_u), DType::BF16)),
+              DType::BF16);
+    const auto dq_spec = dq.build();
+    CHECK(dq_spec.num_inputs == 4u && dq_spec.input_params.size() == 4u &&
+              dq_spec.input_params[0].kind == CodegenInputKind::SplitPair &&
+              dq_spec.input_params[0].dtype == DType::FP32 &&
+              dq_spec.input_params[1].kind == CodegenInputKind::RowVec &&
+              dq_spec.input_params[2].kind == CodegenInputKind::ColVec &&
+              dq_spec.input_params[3].kind == CodegenInputKind::ColVec &&
+              dq_spec.output_params.size() == 1u &&
+              dq_spec.output_params[0].dtype == DType::BF16 &&
+              !dq_spec.output_params[0].is_row_scalar,
+          "dequant_swiglu exports exact physical input_params / output_params");
+
+    const AddrRef a_gu(0x10000000ull), a_rs(0x20000000ull),
+        a_cs(0x30000000ull), a_out(0x40000000ull);
+    const auto bound = resolve_codegen_tensors(
+        dq_spec, {a_gu, a_rs, a_cs, a_cs + 4096ll * 4ll}, {a_out}, 256u, 4096u);
+    CHECK(bound.inputs.size() == 4u && bound.outputs.size() == 1u &&
+              bound.inputs[0].ndims == 2u && bound.inputs[0].dims[0] == 8192u &&
+              bound.inputs[0].dims[1] == 256u && bound.inputs[0].dtype == DType::FP32 &&
+              bound.inputs[1].ndims == 2u && bound.inputs[1].dims[0] == 1u &&
+              bound.inputs[1].dims[1] == 256u &&
+              bound.inputs[2].ndims == 1u && bound.inputs[2].dims[0] == 4096u &&
+              bound.inputs[3].ndims == 1u && bound.inputs[3].dims[0] == 4096u &&
+              bound.inputs[3].addr.addr == 0x30000000ull + 16384ull &&
+              bound.outputs[0].ndims == 2u && bound.outputs[0].dims[0] == 4096u &&
+              bound.outputs[0].dims[1] == 256u && bound.outputs[0].access == Access::Write,
+          "dequant_swiglu address-only resolver generates identical FCD-first TensorDescs");
+
+    // Reject aliasing SplitPair, RowVec, or ColVec inputs with output!
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                dq_spec, {a_gu, a_rs, a_cs, a_cs + 4096ll * 4ll}, {a_gu}, 256u, 4096u);
+          }),
+          "Reject SplitPair input aliased by output");
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                dq_spec, {a_gu, a_rs, a_cs, a_cs + 4096ll * 4ll}, {a_rs}, 256u, 4096u);
+          }),
+          "Reject RowVec broadcast input aliased by output");
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                dq_spec, {a_gu, a_rs, a_cs, a_cs + 4096ll * 4ll}, {a_cs}, 256u, 4096u);
+          }),
+          "Reject ColVec broadcast input aliased by output");
+
+    // (b) Mixed 2D + row-scalar outputs in RowReduceBuilder (rms_norm_fp8_quant)
+    CHECK(spec.input_params.size() == 2u &&
+              spec.input_params[0].kind == CodegenInputKind::Full2D &&
+              spec.input_params[1].kind == CodegenInputKind::ColVec &&
+              spec.output_params.size() == 2u &&
+              !spec.output_params[0].is_row_scalar &&
+              spec.output_params[0].dtype == DType::FP8_143 &&
+              spec.output_params[1].is_row_scalar &&
+              spec.output_params[1].dtype == DType::FP32,
+          "RowReduce exports mixed 2D + row-scalar output_params");
+    const auto rr_bound = resolve_codegen_tensors(
+        spec, {0x10000000ull, 0x20000000ull}, {0x30000000ull, 0x40000000ull}, 64u, 512u);
+    CHECK(rr_bound.outputs[0].dims[0] == 512u && rr_bound.outputs[0].dims[1] == 64u &&
+              rr_bound.outputs[1].dims[0] == 1u && rr_bound.outputs[1].dims[1] == 64u,
+          "RowReduce address-only resolver emits {cols, rows} and {1, rows}");
+    // Mismatched element-size alias (BF16 in -> FP8_143 out at same address) MUST be rejected!
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                spec, {0x10000000ull, 0x20000000ull}, {0x10000000ull, 0x40000000ull}, 64u, 512u);
+          }),
+          "Reject mismatched element-size Full2D in-place aliasing (BF16 -> FP8)");
+    // Output-output overlap MUST be rejected!
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                spec, {0x10000000ull, 0x20000000ull}, {0x30000000ull, 0x30000000ull}, 64u, 512u);
+          }),
+          "Reject overlapping outputs");
+
+    // (c) Safe exact 1:1 Full2D in-place (residual_add: BF16 -> BF16) -> Access::ReadWrite,
+    //     while partial overlap and ColVec alias (even at rows=1) are rejected!
+    PointwiseBuilder add_b("add_inplace_meta");
+    Val va = add_b.input(DType::BF16, Broadcast::Full2D);
+    Val vb = add_b.input(DType::BF16, Broadcast::ColVec);
+    add_b.output(add_b.add(va, vb), DType::BF16);
+    const auto add_spec = add_b.build();
+
+    const auto ok_ip = resolve_codegen_tensors(
+        add_spec, {0x10000000ull, 0x20000000ull}, {0x10000000ull}, 64u, 256u);
+    CHECK(ok_ip.outputs[0].access == Access::ReadWrite,
+          "Exact same-size Full2D in-place promotes to Access::ReadWrite");
+    const AddrRef p_slot(0x50000000ull, /*gid=*/7u, /*pid=*/3u, /*off=*/0);
+    const auto ok_patch_ip = resolve_codegen_tensors(
+        add_spec, {p_slot, 0x20000000ull}, {p_slot}, 64u, 256u);
+    CHECK(ok_patch_ip.outputs[0].access == Access::ReadWrite,
+          "Same-PatchSlot exact Full2D in-place promotes to Access::ReadWrite");
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                add_spec, {0x10000000ull, 0x20000000ull}, {0x10000080ull}, 64u, 256u);
+          }),
+          "Reject shifted partial overlap with Full2D input");
+    CHECK(expect_throws([&] {
+            (void)resolve_codegen_tensors(
+                add_spec, {p_slot, 0x20000000ull}, {p_slot + 128ll}, 64u, 256u);
+          }),
+          "Reject same-PatchSlot shifted partial overlap");
+    CHECK(expect_throws([&] {
+            // Even when rows == 1 (identical byte span!), ColVec broadcast alias MUST be rejected!
+            (void)resolve_codegen_tensors(
+                add_spec, {0x10000000ull, 0x20000000ull}, {0x20000000ull}, 1u, 256u);
+          }),
+          "Reject ColVec broadcast alias even when rows == 1");
+  }
 }
 
 void test_attention_and_argmax_plan() {
