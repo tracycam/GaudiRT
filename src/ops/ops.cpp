@@ -711,13 +711,18 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
     Val s_fp8_max = b.scalar_f32();
     Val s_inv_fp8_max = b.scalar_f32();
 
+    // Fuse sum_sq(x) and absmax(x * (gamma + woff)) into ONE Stage-1 reduction pass
+    // (inv_rms > 0 is row-uniform, so absmax(x * inv_rms * g) == absmax(x * g) * inv_rms),
+    // cutting HBM passes from 3 -> 2 and hoisting inv_scale = inv_rms * rcp(scale).
     Val sum_sq = b.reduce_sum_sq(vx);
-    Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), s_eps));
-    Val norm = b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff));
+    Val scaled_x = b.mul(vx, b.add(vg, s_woff));
+    Val raw_absmax = b.reduce_absmax(scaled_x);
 
-    Val absmax = b.reduce_absmax(norm);
+    Val inv_rms = b.rsqrt(b.add(b.mul(sum_sq, b.inv_cols()), s_eps));
+    Val absmax = b.mul(raw_absmax, inv_rms);
     Val scale = b.max(b.mul(absmax, s_inv_fp8_max), b.constant(1.0e-30f));
-    Val q = b.clamp(b.div(norm, scale), b.neg(s_fp8_max), s_fp8_max);
+    Val inv_scale = b.mul(inv_rms, b.rcp(scale));
+    Val q = b.clamp(b.mul(scaled_x, inv_scale), b.neg(s_fp8_max), s_fp8_max);
 
     b.output_2d(q, DType::FP8_143);
     b.output_row_scalar(scale, DType::FP32);

@@ -312,7 +312,7 @@ std::string build_canonical_key(CodegenKind kind,
                                 const std::vector<IrNode>& nodes,
                                 const std::vector<IrOutput>& outputs) {
   std::ostringstream k;
-  k << "cg_v2|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
+  k << "cg_v3|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
     << "|srf=" << n_srfs << "|in:";
   for (const auto& i : inputs) {
     k << static_cast<int>(i.dtype) << "," << static_cast<int>(i.bcast) << ","
@@ -533,9 +533,11 @@ CodegenKernelSpec PointwiseBuilder::build() const {
   os << "  const int cols = get_dim_size(out0, 0);\n"
      << "  const int rows = get_dim_size(out0, 1);\n"
      << "  const int5 start = get_index_space_offset();\n"
-     << "  const int5 end = start + get_index_space_size();\n\n"
-     << "  for (int r = start[1]; r < end[1]; ++r) {\n"
-     << "    if (r >= rows) continue;\n";
+     << "  const int5 end = start + get_index_space_size();\n"
+     << "  const int r_end = s_i32_min(end[1], rows);\n"
+     << "  const int c_begin = start[0] * 128;\n"
+     << "  const int c_end = s_i32_min(end[0] * 128, cols);\n\n"
+     << "  for (int r = start[1]; r < r_end; ++r) {\n";
 
   for (uint32_t i = 0; i < nodes_.size(); ++i) {
     if (needed[i] && !nodes_[i].is_vec) {
@@ -543,9 +545,10 @@ CodegenKernelSpec PointwiseBuilder::build() const {
     }
   }
 
-  os << "    for (int cb = start[0]; cb < end[0]; ++cb) {\n"
-     << "      const int c = cb * 128;\n"
-     << "      if (c >= cols) continue;\n";
+  // Clamped loop bounds keep the inner column loop completely branch-free so
+  // tpc-clang's VLIW software pipeliner engages; 2x unroll hides VPU FMA latency.
+  os << "    #pragma loop_unroll(2)\n"
+     << "    for (int c = c_begin; c < c_end; c += 128) {\n";
 
   for (uint32_t i = 0; i < nodes_.size(); ++i) {
     if (needed[i] && nodes_[i].is_vec) {
@@ -785,15 +788,16 @@ CodegenKernelSpec RowReduceBuilder::build() const {
   emit_signature(os, num_input_tensors_, static_cast<uint32_t>(outputs_.size()), num_srfs_);
 
   os << "  const int cols = " << cols_expr << ";\n"
+     << "  const int cols_full = cols & ~127;\n"
      << "  const int rows = " << rows_expr << ";\n"
      << "  const float cols_f = (float)cols;\n"
      << "  const float64 inv_cols_v = tpc_rcp_nonneg_f32((float64)cols_f);\n"
      << "  const int64 lanes = (int64)read_lane_id_4b_b();\n"
      << "  const float neg_inf = -1.0f / 0.0f;\n"
      << "  const int5 start = get_index_space_offset();\n"
-     << "  const int5 end = start + get_index_space_size();\n\n"
-     << "  for (int r = start[0]; r < end[0]; ++r) {\n"
-     << "    if (r >= rows) continue;\n";
+     << "  const int5 end = start + get_index_space_size();\n"
+     << "  const int r_end = s_i32_min(end[0], rows);\n\n"
+     << "  for (int r = start[0]; r < r_end; ++r) {\n";
 
   for (uint32_t i = 0; i < nodes_.size(); ++i) {
     if (needed[i] && !nodes_[i].is_vec && nodes_[i].stage == 0u) {
@@ -801,17 +805,8 @@ CodegenKernelSpec RowReduceBuilder::build() const {
     }
   }
 
-  auto emit_reduce_pass = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage) {
-    if (reds.empty()) return;
-    std::vector<uint8_t> pass_need(nodes_.size(), 0u);
-    for (uint32_t rid : reds) mark_deps(nodes_, nodes_[rid].a, pass_need);
-
-    for (uint32_t rid : reds) {
-      const char* init = (nodes_[rid].op == IrOp::ReduceMax) ? "neg_inf" : "0.0f";
-      os << "    float64 _acc" << rid << "_lo = (float64)" << init
-         << ", _acc" << rid << "_hi = (float64)" << init << ";\n";
-    }
-    os << "    for (int c = 0; c < cols; c += 128) {\n";
+  auto emit_reduce_body = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage,
+                              const std::vector<uint8_t>& pass_need, bool masked_tail) {
     for (uint32_t i = 0; i < nodes_.size(); ++i) {
       if (pass_need[i] && nodes_[i].is_vec && nodes_[i].stage <= max_vec_stage) {
         emit_vec_node(os, "      ", inputs_, nodes_, i);
@@ -822,9 +817,14 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       const std::string alo = node_ref(nodes_, rn.a, "_lo");
       const std::string ahi = node_ref(nodes_, rn.a, "_hi");
       const char* pad = (rn.op == IrOp::ReduceMax) ? "neg_inf" : "0.0f";
-      os << "      {\n"
-         << "        float64 _mlo = v_f32_sel_less_i32_b(lanes + c, cols, " << alo << ", " << pad << ");\n"
-         << "        float64 _mhi = v_f32_sel_less_i32_b(lanes + (c + 64), cols, " << ahi << ", " << pad << ");\n";
+      os << "      {\n";
+      if (masked_tail) {
+        os << "        float64 _mlo = v_f32_sel_less_i32_b(lanes + c, cols, " << alo << ", " << pad << ");\n"
+           << "        float64 _mhi = v_f32_sel_less_i32_b(lanes + (c + 64), cols, " << ahi << ", " << pad << ");\n";
+      } else {
+        os << "        float64 _mlo = " << alo << ";\n"
+           << "        float64 _mhi = " << ahi << ";\n";
+      }
       if (rn.op == IrOp::ReduceSum) {
         os << "        _acc" << rid << "_lo += _mlo;\n"
            << "        _acc" << rid << "_hi += _mhi;\n";
@@ -842,6 +842,25 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       }
       os << "      }\n";
     }
+  };
+
+  auto emit_reduce_pass = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage) {
+    if (reds.empty()) return;
+    std::vector<uint8_t> pass_need(nodes_.size(), 0u);
+    for (uint32_t rid : reds) mark_deps(nodes_, nodes_[rid].a, pass_need);
+
+    for (uint32_t rid : reds) {
+      const char* init = (nodes_[rid].op == IrOp::ReduceMax) ? "neg_inf" : "0.0f";
+      os << "    float64 _acc" << rid << "_lo = (float64)" << init
+         << ", _acc" << rid << "_hi = (float64)" << init << ";\n";
+    }
+    os << "    #pragma loop_unroll(2)\n"
+       << "    for (int c = 0; c < cols_full; c += 128) {\n";
+    emit_reduce_body(reds, max_vec_stage, pass_need, false);
+    os << "    }\n"
+       << "    if (cols_full < cols) {\n"
+       << "      const int c = cols_full;\n";
+    emit_reduce_body(reds, max_vec_stage, pass_need, true);
     os << "    }\n";
     for (uint32_t rid : reds) {
       const IrOp op = nodes_[rid].op;
@@ -884,7 +903,8 @@ CodegenKernelSpec RowReduceBuilder::build() const {
     for (const auto& o : outputs_) {
       if (!o.is_row_scalar) mark_deps(nodes_, o.val_id, out_need);
     }
-    os << "    for (int c = 0; c < cols; c += 128) {\n";
+    os << "    #pragma loop_unroll(2)\n"
+       << "    for (int c = 0; c < cols; c += 128) {\n";
     for (uint32_t i = 0; i < nodes_.size(); ++i) {
       if (out_need[i] && nodes_[i].is_vec) {
         emit_vec_node(os, "      ", inputs_, nodes_, i);
