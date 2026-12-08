@@ -60,6 +60,19 @@ inline bool check_all_finite_bf16(const uint16_t* data, size_t n,
   return true;
 }
 
+// Strict per-element exact FP32 comparison: rejects NaN/Inf and any mismatch,
+// reporting the exact failing index.
+inline bool check_exact_f32(const float* got, const float* ref, size_t n,
+                            size_t* first_bad = nullptr) {
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(got[i]) || !std::isfinite(ref[i]) || got[i] != ref[i]) {
+      if (first_bad) *first_bad = i;
+      return false;
+    }
+  }
+  return true;
+}
+
 // Strict pointwise allclose: requires finite ref & got AND |got - ref| <= atol + rtol*|ref|.
 inline bool check_point_close(double got, double ref, double atol, double rtol,
                               NumericCheckResult& res, size_t idx) {

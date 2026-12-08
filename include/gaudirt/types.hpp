@@ -75,7 +75,7 @@ struct AddrRef {
       : addr(initial_addr), graph_id(gid), patch_id(pid), patch_offset(off) {}
 
   constexpr AddrRef operator+(int64_t byte_off) const {
-    return AddrRef(static_cast<uint64_t>(static_cast<int64_t>(addr) + byte_off),
+    return AddrRef(addr + static_cast<uint64_t>(byte_off),
                    graph_id, patch_id, patch_offset + byte_off);
   }
 

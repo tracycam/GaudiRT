@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "gaudirt/gaudirt.hpp"
+#include "numeric_check.hpp"
 
 using namespace gaudirt;
 
@@ -38,10 +39,10 @@ int main(int argc, char** argv) {
   constexpr size_t kElems = kCols * kRows;
   constexpr size_t kBytes = kElems * sizeof(float);
 
-  std::vector<float> h_a(kElems), h_b(kElems), h_out(kElems, -999.0f);
+  std::vector<float> h_a(kElems), h_b(kElems), h_out(kElems, -999.0f), h_ref(kElems);
   for (size_t i = 0; i < kElems; ++i) {
-    h_a[i] = static_cast<float>((i % 97) - 48) * 0.25f;
-    h_b[i] = static_cast<float>((i % 53) - 26) * 0.5f;
+    h_a[i] = static_cast<float>(static_cast<int>(i % 97) - 48) * 0.25f;
+    h_b[i] = static_cast<float>(static_cast<int>(i % 53) - 26) * 0.5f;
   }
 
   auto d_a = dev->alloc_hbm(kBytes, 256);
@@ -68,13 +69,17 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_out.data(), d_out.dev_addr, kBytes);
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < kElems; ++i) {
-      max_diff = std::max(max_diff, std::fabs(h_out[i] - (h_a[i] + h_b[i])));
+    for (size_t i = 0; i < kElems; ++i) h_ref[i] = h_a[i] + h_b[i];
+    size_t bad_idx = 0;
+    const bool ok = gaudirt::test::check_exact_f32(
+        h_out.data(), h_ref.data(), kElems, &bad_idx);
+    if (!ok) {
+      printf("  Test A FAIL at idx=%zu: got=%g expected=%g\n",
+             bad_idx, h_out[bad_idx], h_ref[bad_idx]);
+      return 1;
     }
-    printf("  Test A (24x TPC HBM Add): max_diff = %g %s\n",
-           max_diff, (max_diff == 0.0f) ? "BIT-EXACT PASS!" : "FAIL!");
-    if (max_diff != 0.0f) return 1;
+    printf("  Test A (24x TPC HBM Add): %zu/%zu BIT-EXACT finite PASS!\n",
+           kElems, kElems);
   }
 
   // --- Test B: 24xTPC -> 48MB SRAM -> Auto RAW Virtual SOB -> 24xTPC (ZERO manual sync!) ---
@@ -115,15 +120,17 @@ int main(int argc, char** argv) {
     stream.sync();
 
     dev->copy_d2h(h_out.data(), d_out.dev_addr, kBytes);
-    float max_diff = 0.0f;
-    for (size_t i = 0; i < kElems; ++i) {
-      const float expected = (h_a[i] + h_b[i]) * scale;
-      max_diff = std::max(max_diff, std::fabs(h_out[i] - expected));
+    for (size_t i = 0; i < kElems; ++i) h_ref[i] = (h_a[i] + h_b[i]) * scale;
+    size_t bad_idx = 0;
+    const bool ok = gaudirt::test::check_exact_f32(
+        h_out.data(), h_ref.data(), kElems, &bad_idx);
+    if (!ok) {
+      printf("  Test B FAIL at idx=%zu: got=%g expected=%g\n",
+             bad_idx, h_out[bad_idx], h_ref[bad_idx]);
+      return 1;
     }
-    printf("  Test B (24x TPC -> 48MB SRAM 0x%lx -> Auto Virtual SOB (%zu) -> 24x TPC): max_diff = %g %s\n",
-           (unsigned long)sram_mid.addr, graph.num_virtual_sob_waits(),
-           max_diff, (max_diff == 0.0f) ? "BIT-EXACT PASS!" : "FAIL!");
-    if (max_diff != 0.0f) return 1;
+    printf("  Test B (24x TPC -> 48MB SRAM 0x%lx -> Auto Virtual SOB (%zu) -> 24x TPC): %zu/%zu BIT-EXACT finite PASS!\n",
+           (unsigned long)sram_mid.addr, graph.num_virtual_sob_waits(), kElems, kElems);
 
     // Test C: Benchmark 1024 launches (bursts of 32)
     constexpr int kBurst = 32;

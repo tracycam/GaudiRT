@@ -495,7 +495,54 @@ int main(int argc, char** argv) {
     stream.launch(ex_alias);
     stream.sync();
 
-    printf("  Test E (Cross-graph slot + unused slot + slot swap + aliasing rejection) PASS!\n");
+    // Strong exception safety on set_addr(): same PatchSlot used with offset 0
+    // AND offset -4096; failing set_addr(2048) MUST throw AND leave descriptors
+    // and binding state intact so the next launch() still produces bit-exact output!
+    {
+      constexpr uint32_t kCols = 1024, kRows = 2, kN = kCols * kRows;
+      // 1024 * 2 * 4 = 8192 B = two 4096 B halves: [0..4096) and [4096..8192)
+      auto d_pair = dev->alloc_hbm(8192, 256);
+      auto d_out = dev->alloc_hbm(4096, 256);
+      std::vector<float> h_pair(kN), h_out(1024, 0.0f);
+      for (uint32_t i = 0; i < 1024; ++i) {
+        h_pair[i] = static_cast<float>(i % 17) * 0.5f;         // half 0 (s - 4096)
+        h_pair[1024 + i] = static_cast<float>(i % 13) * 0.25f; // half 1 (s + 0)
+      }
+      dev->copy_h2d(d_pair.dev_addr, h_pair.data(), 8192);
+
+      Graph g_atomic;
+      AddrRef s_mid = g_atomic.param_addr();
+      TpcLaunchParams alp;
+      alp.grid = {1024 / 64, 1, 1, 1, 1};
+      alp.box  = {1024 / 64, 1, 1, 1, 1};
+      g_atomic.add_tpc(k_add,
+                       {TensorDesc::read(s_mid + 0, DType::FP32, {1024, 1}),
+                        TensorDesc::read(s_mid + (-4096), DType::FP32, {1024, 1}),
+                        TensorDesc::write(d_out.dev_addr, DType::FP32, {1024, 1})},
+                       alp);
+      auto ex_atomic = g_atomic.compile(*dev);
+
+      // Valid bind: s_mid = d_pair + 4096 -> reads [d_pair+4096] + [d_pair+0]
+      ex_atomic.set_addr(s_mid, d_pair.dev_addr + 4096);
+      // Invalid bind: base = 2048 underflows s_mid - 4096 -> MUST throw atomically!
+      if (!expect_throw([&] { ex_atomic.set_addr(s_mid, 2048); },
+                        "set_addr negative offset underflow")) return 1;
+
+      // Launch WITHOUT re-calling set_addr(): must still use d_pair + 4096 intact!
+      stream.launch(ex_atomic);
+      stream.sync();
+      dev->copy_d2h(h_out.data(), d_out.dev_addr, 4096);
+      for (uint32_t i = 0; i < 1024; ++i) {
+        const float expected = h_pair[1024 + i] + h_pair[i];
+        if (!std::isfinite(h_out[i]) || h_out[i] != expected) {
+          printf("  Test E FAIL: set_addr() left half-updated descriptors at %u (got=%g exp=%g)\n",
+                 i, h_out[i], expected);
+          return 1;
+        }
+      }
+    }
+
+    printf("  Test E (Cross-graph slot + unused slot + slot swap + aliasing + atomic set_addr) PASS!\n");
   }
 
   printf("=== TEST 04 PASSED ===\n");

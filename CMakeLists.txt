@@ -107,6 +107,7 @@ if(GAUDIRT_BUILD_DEVICE)
 
   add_executable(test_02_tpc_kernel tests/test_02_tpc_kernel.cpp)
   target_link_libraries(test_02_tpc_kernel PRIVATE gaudirt)
+  target_include_directories(test_02_tpc_kernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_02_tpc_kernel PRIVATE -Wall -Wextra)
 
   add_executable(test_03_mme_sram_fused tests/test_03_mme_sram_fused.cpp)

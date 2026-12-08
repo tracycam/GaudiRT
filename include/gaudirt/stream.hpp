@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -80,9 +81,10 @@ class Stream {
 };
 
 // Lightweight completion event recorded on a Stream.
-// Remains valid across Stream moves; if the originating Stream has already been
-// destroyed (whose destructor drains all in-flight device work first), sync()
-// safely returns immediately as already completed.
+// Remains valid across Stream moves; if the originating Stream was cleanly
+// destroyed (draining all in-flight device work first), sync() returns
+// immediately as completed. If the Stream failed to drain on destruction,
+// sync() throws instead of falsely reporting completion.
 class Event {
  public:
   Event() = default;
@@ -91,9 +93,14 @@ class Event {
 
  private:
   friend class Stream;
-  Event(std::weak_ptr<Stream::Impl> impl, uint64_t target)
-      : impl_(std::move(impl)), target_(target), valid_(true) {}
+  Event(std::weak_ptr<Stream::Impl> impl,
+        std::shared_ptr<std::atomic<bool>> drain_failed, uint64_t target)
+      : impl_(std::move(impl)),
+        drain_failed_(std::move(drain_failed)),
+        target_(target),
+        valid_(true) {}
   std::weak_ptr<Stream::Impl> impl_;
+  std::shared_ptr<std::atomic<bool>> drain_failed_;
   uint64_t target_ = 0;
   bool valid_ = false;
 };

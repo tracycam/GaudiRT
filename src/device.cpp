@@ -148,24 +148,33 @@ Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment) const {
 }
 
 void Device::Impl::acquire_stream_slot(int slot, const char* name) const {
-  if (slot < 0 || static_cast<size_t>(slot) >= stream_slots_in_use.size()) {
-    throw std::invalid_argument("Invalid physical stream slot");
-  }
-  std::lock_guard<std::mutex> lk(stream_slot_mu);
-  if (stream_slots_in_use[static_cast<size_t>(slot)]) {
-    throw std::runtime_error(
-        std::string("Physical Gaudi2 queue '") + name +
-        "' is already owned by an active Stream");
-  }
-  stream_slots_in_use[static_cast<size_t>(slot)] = true;
+  queue_slots.acquire(slot, name);
 }
 
 void Device::Impl::release_stream_slot(int slot) const noexcept {
-  if (slot < 0 || static_cast<size_t>(slot) >= stream_slots_in_use.size()) {
-    return;
+  queue_slots.release_clean(slot);
+}
+
+void Device::Impl::fault_stream_slot(int slot) const noexcept {
+  queue_slots.mark_faulted(slot);
+}
+
+void Device::Impl::quarantine_resources(
+    Buffer ccb, Buffer ring,
+    std::vector<std::shared_ptr<GraphExec::Impl>> graphs,
+    std::vector<std::shared_ptr<Buffer>> kernels) const noexcept {
+  try {
+    std::lock_guard<std::mutex> lk(quarantine_mu);
+    if (ccb) quarantined_buffers.push_back(std::move(ccb));
+    if (ring) quarantined_buffers.push_back(std::move(ring));
+    for (auto& g : graphs) {
+      if (g) quarantined_graphs.push_back(std::move(g));
+    }
+    for (auto& k : kernels) {
+      if (k) quarantined_kernels.push_back(std::move(k));
+    }
+  } catch (...) {
   }
-  std::lock_guard<std::mutex> lk(stream_slot_mu);
-  stream_slots_in_use[static_cast<size_t>(slot)] = false;
 }
 
 Stream& Device::Impl::get_sys_tx(const Device& dev) const {
@@ -273,6 +282,14 @@ Device::~Device() {
   // Destroy internal DMA streams before tearing down SCAL.
   impl_->sys_tx.reset();
   impl_->sys_rx.reset();
+  // Release any quarantined in-flight resources right before destroying SCAL
+  // (no new allocations can occur on this Device during teardown).
+  {
+    std::lock_guard<std::mutex> lk(impl_->quarantine_mu);
+    impl_->quarantined_graphs.clear();
+    impl_->quarantined_kernels.clear();
+    impl_->quarantined_buffers.clear();
+  }
   if (impl_->scal) {
     scal_destroy(impl_->scal);
     impl_->scal = nullptr;

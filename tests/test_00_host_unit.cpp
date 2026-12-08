@@ -7,12 +7,15 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "hazard_engine.hpp"
 #include "numeric_check.hpp"
+#include "runtime_guards.hpp"
 
 using namespace gaudirt;
 using namespace gaudirt::detail;
@@ -61,6 +64,15 @@ int main() {
     bf[11] = 0x7FC0u;  // BF16 quiet NaN
     size_t bad = 0;
     CHECK(!check_all_finite_bf16(bf.data(), bf.size(), &bad) && bad == 11);
+
+    // 1d. Strict FP32 exact check (used by test_02_tpc_kernel): MUST reject NaN/Inf!
+    std::vector<float> ref_f32 = {1.0f, 2.0f, 3.0f};
+    std::vector<float> got_ok = {1.0f, 2.0f, 3.0f};
+    CHECK(check_exact_f32(got_ok.data(), ref_f32.data(), ref_f32.size()));
+    std::vector<float> got_nan = {1.0f, std::numeric_limits<float>::quiet_NaN(), 3.0f};
+    CHECK(!check_exact_f32(got_nan.data(), ref_f32.data(), ref_f32.size(), &bad) && bad == 1);
+    std::vector<float> got_inf = {1.0f, 2.0f, std::numeric_limits<float>::infinity()};
+    CHECK(!check_exact_f32(got_inf.data(), ref_f32.data(), ref_f32.size(), &bad) && bad == 2);
   }
 
   // ---------------------------------------------------------------------------
@@ -179,6 +191,130 @@ int main() {
     CHECK(wait_count == 10u);
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine) ===\n");
+  // ---------------------------------------------------------------------------
+  // 3. Strong Exception Safety for set_addr() with Multi-Offset PatchSlot
+  // ---------------------------------------------------------------------------
+  {
+    // Exact reviewer repro: same PatchSlot used at offset 0 and offset -4096.
+    std::vector<uint8_t> blob(32, 0xCC);
+    std::vector<AddrPatchTarget> patches = {
+        AddrPatchTarget{/*patch_id=*/1, /*byte_offset=*/0, /*lo=*/0, /*hi=*/4},
+        AddrPatchTarget{/*patch_id=*/1, /*byte_offset=*/-4096, /*lo=*/16, /*hi=*/20},
+    };
+    auto bounds = build_slot_offset_bounds(2, patches);
+    CHECK(bounds[1].has_targets && bounds[1].min_offset == -4096 &&
+          bounds[1].max_offset == 0);
+
+    // Valid update: base = 8192 -> target 0 = 8192, target 1 = 4096
+    apply_addr_patches_atomic(blob, 1, 8192ull, bounds[1], patches);
+    uint64_t v0 = 0, v1 = 0;
+    std::memcpy(&v0, blob.data() + 0, 8);
+    std::memcpy(&v1, blob.data() + 16, 8);
+    CHECK(v0 == 8192ull && v1 == 4096ull);
+
+    const std::vector<uint8_t> snapshot = blob;
+
+    // Underflow update: base = 2048 -> MUST throw and leave blob bit-identical!
+    bool threw = false;
+    try {
+      apply_addr_patches_atomic(blob, 1, 2048ull, bounds[1], patches);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(blob == snapshot);
+
+    // Zero effective address: base = 4096 -> 4096 - 4096 == 0 -> MUST throw, blob untouched!
+    threw = false;
+    try {
+      apply_addr_patches_atomic(blob, 1, 4096ull, bounds[1], patches);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(blob == snapshot);
+
+    // Positive overflow: offset +4096 on UINT64_MAX - 1024 -> MUST throw, blob untouched!
+    std::vector<AddrPatchTarget> hi_patches = {
+        AddrPatchTarget{1, 0, 0, 4},
+        AddrPatchTarget{1, 4096, 16, 20},
+    };
+    auto hi_bounds = build_slot_offset_bounds(2, hi_patches);
+    threw = false;
+    try {
+      apply_addr_patches_atomic(blob, 1, UINT64_MAX - 1024ull, hi_bounds[1], hi_patches);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(blob == snapshot);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Stream Destructor Drain Failure Quarantine & Queue Slot State Machine
+  // ---------------------------------------------------------------------------
+  {
+    QueueSlotTable<6> table;
+    table.acquire(0, "compute0");
+    CHECK(table.state(0) == QueueSlotState::Owned);
+
+    auto inflight_graph = std::make_shared<int>(42);
+    std::weak_ptr<int> graph_obs = inflight_graph;
+    std::vector<std::shared_ptr<int>> quarantined;
+
+    int wait_calls = 0;
+    int clean_calls = 0;
+    int fault_calls = 0;
+    bool drained = finalize_stream_drain(
+        /*has_pending_work=*/true, "compute0",
+        [&]() {
+          ++wait_calls;
+          throw std::runtime_error("simulated scal_completion_group_wait timeout");
+        },
+        [&]() noexcept {
+          ++clean_calls;
+          inflight_graph.reset();
+          table.release_clean(0);
+        },
+        [&]() noexcept {
+          ++fault_calls;
+          table.mark_faulted(0);
+          quarantined.push_back(std::move(inflight_graph));
+        });
+
+    CHECK(!drained);
+    CHECK(wait_calls == 1 && clean_calls == 0 && fault_calls == 1);
+    CHECK(!graph_obs.expired() && graph_obs.use_count() == 1);  // STILL pinned!
+    CHECK(table.state(0) == QueueSlotState::Faulted);
+
+    // Re-acquiring a faulted queue MUST throw fail-fast!
+    bool threw_faulted = false;
+    try {
+      table.acquire(0, "compute0");
+    } catch (const std::runtime_error&) {
+      threw_faulted = true;
+    }
+    CHECK(threw_faulted);
+
+    // Contrast: clean drain on slot 1 releases graph and returns slot to Free!
+    table.acquire(1, "compute1");
+    auto clean_graph = std::make_shared<int>(99);
+    std::weak_ptr<int> clean_obs = clean_graph;
+    bool ok_drained = finalize_stream_drain(
+        /*has_pending_work=*/true, "compute1",
+        []() {},
+        [&]() noexcept {
+          clean_graph.reset();
+          table.release_clean(1);
+        },
+        []() noexcept {});
+    CHECK(ok_drained);
+    CHECK(clean_obs.expired());
+    CHECK(table.state(1) == QueueSlotState::Free);
+    table.acquire(1, "compute1");  // Clean re-acquire succeeds!
+    table.release_clean(1);
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards) ===\n");
   return 0;
 }

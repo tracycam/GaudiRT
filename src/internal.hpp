@@ -15,6 +15,7 @@
 #include "gaudirt/tpc_elf.hpp"
 
 #include "hazard_engine.hpp"
+#include "runtime_guards.hpp"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
 #include "hw/scal.h"
@@ -60,6 +61,9 @@ enum class PatchSlotKind : uint8_t {
   Srf = 2,
 };
 
+using AddrPatchTarget = detail::AddrPatchTarget;
+using SrfPatchTarget = detail::SrfPatchTarget;
+
 // Private implementation of Device.
 struct Device::Impl {
   int fd = -1;
@@ -69,11 +73,17 @@ struct Device::Impl {
   scal_pool_handle_t pool_host_shared = nullptr;
   DeviceProps props{};
 
-  // Exclusive physical SCAL queue ownership table:
+  // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
   //   4: pdma_rx0, 5: pdma_rx1 (internal).
-  mutable std::mutex stream_slot_mu;
-  mutable std::array<bool, 6> stream_slots_in_use{};
+  mutable detail::QueueSlotTable<6> queue_slots;
+
+  // Resources quarantined after a failed ~Stream() drain so their device VAs
+  // are never recycled to subsequent allocations while the Device remains open.
+  mutable std::mutex quarantine_mu;
+  mutable std::vector<Buffer> quarantined_buffers;
+  mutable std::vector<std::shared_ptr<GraphExec::Impl>> quarantined_graphs;
+  mutable std::vector<std::shared_ptr<Buffer>> quarantined_kernels;
 
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
@@ -83,6 +93,11 @@ struct Device::Impl {
 
   void acquire_stream_slot(int slot, const char* name) const;
   void release_stream_slot(int slot) const noexcept;
+  void fault_stream_slot(int slot) const noexcept;
+  void quarantine_resources(
+      Buffer ccb, Buffer ring,
+      std::vector<std::shared_ptr<GraphExec::Impl>> graphs,
+      std::vector<std::shared_ptr<Buffer>> kernels) const noexcept;
 
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
@@ -90,19 +105,6 @@ struct Device::Impl {
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256) const;
   Stream& get_sys_tx(const Device& dev) const;
   Stream& get_sys_rx(const Device& dev) const;
-};
-
-// Patch target records inside `patched_blobs` (base[1]) for zero-recompile hot updates.
-struct AddrPatchTarget {
-  uint32_t patch_id = 0;
-  int64_t byte_offset = 0;
-  size_t lo_word_off = 0;  // Byte offset of 32-bit addr_lo inside patched_blobs
-  size_t hi_word_off = 0;  // Byte offset of 32-bit addr_hi inside patched_blobs
-};
-
-struct SrfPatchTarget {
-  uint32_t patch_id = 0;
-  size_t val_word_off = 0;  // Byte offset of 32-bit SRF value inside patched_blobs
 };
 
 // Packed binary blobs + ECB dispatch metadata produced by Graph::compile() and Eager ops.
@@ -176,6 +178,7 @@ struct GraphExec::Impl {
 
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
+  std::vector<detail::SlotOffsetBounds> addr_slot_bounds;  // indexed by patch_id (1-based)
   std::vector<PatchSlotKind> slot_kinds;   // indexed by patch_id (1-based)
   std::vector<uint8_t> patch_required;     // 1 iff referenced by at least one op
   std::vector<uint8_t> patch_bound;        // 1 iff non-zero address bound

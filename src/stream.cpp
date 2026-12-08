@@ -84,6 +84,9 @@ struct Stream::Impl {
   StreamKind kind = StreamKind::Compute;
   uint32_t index = 0;
   int owned_slot = -1;
+  std::string queue_name;
+  std::shared_ptr<std::atomic<bool>> drain_failed =
+      std::make_shared<std::atomic<bool>>(false);
 
   scal_stream_handle_t stream = nullptr;
   scal_comp_group_handle_t cg = nullptr;
@@ -113,21 +116,47 @@ struct Stream::Impl {
       : dev(d), kind(k), index(idx) {}
 
   ~Impl() noexcept {
-    // Drain all in-flight device commands BEFORE releasing command buffers,
-    // retained GraphExec/TpcKernel resources, or the physical SCAL queue slot.
-    if (cg && expected_target > completed_target) {
-      try {
-        wait_target(expected_target);
-      } catch (...) {
-      }
-    }
-    inflight_tickets.clear();
-    ring_buf.reset();
-    ccb_buf.reset();
-    if (owned_slot >= 0) {
-      dev.impl().release_stream_slot(owned_slot);
-      owned_slot = -1;
-    }
+    // Only release in-flight device buffers and the physical SCAL queue slot
+    // after a verified clean drain. If draining fails (timeout or driver error),
+    // quarantine all still-in-flight resources and permanently fault the queue
+    // slot so neither device UAF nor unsafe queue reuse can happen.
+    const bool has_pending = (cg != nullptr && expected_target > completed_target);
+    detail::finalize_stream_drain(
+        has_pending, queue_name.c_str(),
+        [&]() { wait_target(expected_target); },
+        [&]() noexcept {
+          inflight_tickets.clear();
+          ring_buf.reset();
+          ccb_buf.reset();
+          if (owned_slot >= 0) {
+            dev.impl().release_stream_slot(owned_slot);
+            owned_slot = -1;
+          }
+        },
+        [&]() noexcept {
+          if (drain_failed) {
+            drain_failed->store(true, std::memory_order_release);
+          }
+          if (owned_slot >= 0) {
+            dev.impl().fault_stream_slot(owned_slot);
+            owned_slot = -1;
+          }
+          try {
+            std::vector<std::shared_ptr<GraphExec::Impl>> graphs;
+            std::vector<std::shared_ptr<Buffer>> kernels;
+            graphs.reserve(inflight_tickets.size());
+            kernels.reserve(inflight_tickets.size());
+            for (auto& t : inflight_tickets) {
+              if (t.graph_ref) graphs.push_back(std::move(t.graph_ref));
+              if (t.kernel_ref) kernels.push_back(std::move(t.kernel_ref));
+            }
+            inflight_tickets.clear();
+            dev.impl().quarantine_resources(
+                std::move(ccb_buf), std::move(ring_buf),
+                std::move(graphs), std::move(kernels));
+          } catch (...) {
+          }
+        });
   }
 
   void write_nop_padding(size_t pad_bytes) {
@@ -435,6 +464,7 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
   auto impl = std::make_shared<Stream::Impl>(dev, kind, index);
   dev.impl().acquire_stream_slot(slot, stream_name.c_str());
   impl->owned_slot = slot;
+  impl->queue_name = stream_name;
 
   int rc = scal_get_stream_handle_by_name(dev.impl().scal, stream_name.c_str(),
                                           &impl->stream);
@@ -541,9 +571,13 @@ void Event::sync(uint64_t timeout_us) const {
   if (!valid_ || target_ == 0) return;
   if (auto sp = impl_.lock()) {
     sp->wait_target(target_, timeout_us);
+    return;
   }
-  // If sp is null, the originating Stream was already destroyed and its
-  // destructor drained all in-flight operations before returning.
+  if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
+    throw std::runtime_error(
+        "Event::sync() failed: originating Stream failed to drain during destruction");
+  }
+  // Otherwise, the originating Stream was cleanly destroyed after draining all work.
 }
 
 // -----------------------------------------------------------------------------
@@ -750,14 +784,21 @@ Event Stream::record() {
   if (s.capture_graph) {
     throw std::logic_error("Cannot record an Event while capturing a Graph");
   }
-  return Event(impl_, s.expected_target);
+  return Event(impl_, s.drain_failed, s.expected_target);
 }
 
 void Stream::wait(const Event& ev) {
   auto& self = require_live(impl_);
   if (!ev.valid() || ev.target_ == 0) return;
   auto src = ev.impl_.lock();
-  if (!src || src.get() == &self) return;
+  if (!src) {
+    if (ev.drain_failed_ && ev.drain_failed_->load(std::memory_order_acquire)) {
+      throw std::runtime_error(
+          "Stream::wait() failed: producer Stream failed to drain during destruction");
+    }
+    return;
+  }
+  if (src.get() == &self) return;
   if (self.capture_graph) {
     throw std::logic_error("Cannot wait on an external Event while capturing");
   }

@@ -44,21 +44,6 @@ size_t align_up(size_t v, size_t align) {
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
-uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
-  if (offset < 0) {
-    const uint64_t mag = static_cast<uint64_t>(-offset);
-    if (mag > base) {
-      throw std::invalid_argument("PatchSlot negative offset underflows base address");
-    }
-    return base - mag;
-  }
-  const uint64_t pos = static_cast<uint64_t>(offset);
-  if (base > UINT64_MAX - pos) {
-    throw std::invalid_argument("PatchSlot offset overflows 64-bit address space");
-  }
-  return base + pos;
-}
-
 std::atomic<uint64_t> g_next_graph_id{1};
 
 // -----------------------------------------------------------------------------
@@ -862,6 +847,8 @@ GraphExec Graph::compile(const Device& dev) const {
   ex->addr_patches = std::move(packed.addr_patches);
   ex->srf_patches = std::move(packed.srf_patches);
   ex->slot_kinds = impl_->slot_kinds;
+  ex->addr_slot_bounds = detail::build_slot_offset_bounds(
+      ex->slot_kinds.size(), ex->addr_patches);
   ex->patch_required = impl_->patch_required;
   ex->patch_bound = impl_->patch_initially_bound;
   ex->patch_bases = impl_->patch_initial_bases;
@@ -969,15 +956,11 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   }
 
   if (impl_->patch_required[slot.id]) {
-    uint8_t* base = impl_->patched_blobs_cpu.data();
-    for (const auto& t : impl_->addr_patches) {
-      if (t.patch_id != slot.id) continue;
-      const uint64_t val = apply_signed_offset(new_base_addr, t.byte_offset);
-      const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFull);
-      const uint32_t hi = static_cast<uint32_t>(val >> 32);
-      std::memcpy(base + t.lo_word_off, &lo, sizeof(lo));
-      std::memcpy(base + t.hi_word_off, &hi, sizeof(hi));
-    }
+    // Strong exception safety: validates [min_offset, max_offset] before
+    // mutating any byte in patched_blobs_cpu.
+    detail::apply_addr_patches_atomic(
+        impl_->patched_blobs_cpu, slot.id, new_base_addr,
+        impl_->addr_slot_bounds[slot.id], impl_->addr_patches);
     if (!impl_->alias_pairs.empty()) {
       impl_->addr_dirty = true;
     }
