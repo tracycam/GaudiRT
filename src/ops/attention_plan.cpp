@@ -140,16 +140,16 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   p.sram_bytes_required = chosen_layout.total_bytes;
 
   // Compute exact MME and TPC op counts for single-GraphExec SOB budgeting.
+  // GQA folds (G, cur_q) into M = G * cur_q with batch = cur_kv_heads so each Q@K^T
+  // and P@V is a single 3D BMM regardless of G.
   uint32_t total_mme = 0u;
   uint32_t total_tpc = 0u;
   for (uint32_t hk = 0u; hk < cfg.num_kv_heads; hk += chosen_groups) {
-    const uint32_t cur_kv = std::min(chosen_groups, cfg.num_kv_heads - hk);
-    const uint32_t mme_per_bmm = (p.gqa_group_size == 1u) ? 1u : cur_kv;
     for (uint32_t qt = 0u; qt < p.q_tiles.size(); ++qt) {
       const uint32_t n_kt = p.active_kv_tile_range(qt).count();
       total_tpc += 2u;  // pack Q + finalize O
       total_tpc += n_kt * (2u + 1u + (n_kt > 1u ? 1u : 0u));  // pack/gather K,V + softmax + merge
-      total_mme += n_kt * (2u * mme_per_bmm);  // Q@K^T + P@V
+      total_mme += n_kt * 2u;  // 1 folded Q@K^T + 1 folded P@V
     }
   }
   p.estimated_mme_ops = total_mme;

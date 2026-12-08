@@ -1871,7 +1871,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     }
   }
 
-  // 3h: 8K Causal Prefill in ONE GraphExec (512x512 tiles, 35.125 MiB SRAM, 575 TPC / 1088 MME)
+  // 3h: 8K Causal Prefill in ONE GraphExec (512x512 tiles, 35.125 MiB SRAM, 575 TPC / 272 GQA-folded MME)
   //     + Pre-flight capture budget fail-fast on 256x256 (2175 TPC > 1023) with zero capture pollution!
   {
     constexpr uint32_t S = 8192, Hq = 16, Hkv = 4, D = 128;
@@ -1991,7 +1991,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         std::printf("  [INFO] 3h. 8K Causal Prefill (512x512): SRAM=%.3f MiB, MME=%zu, TPC=%zu, VSOB=%zu\n",
                     p512.sram_bytes_required / (1024.0 * 1024.0),
                     exec8k.num_mme_ops(), exec8k.num_tpc_ops(), exec8k.num_virtual_sob_waits());
-        if (exec8k.num_tpc_ops() != 575u || exec8k.num_mme_ops() != 1088u) {
+        if (exec8k.num_tpc_ops() != 575u || exec8k.num_mme_ops() != 272u) {
           fail_msg("3h. 8K Causal Prefill op counts", "unexpected TPC/MME activation counts");
         } else {
           verify_vec_close("3h. 8K Causal Prefill (512x512, 1 Graph)", got_s, ref_s, 2.5e-2, 2.5e-2);

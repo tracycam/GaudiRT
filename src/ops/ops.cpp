@@ -131,10 +131,10 @@ void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
 
   for (uint32_t hk_base = 0u; hk_base < cfg.num_kv_heads; hk_base += max_kv_g) {
     const uint32_t cur_kv_heads = std::min(max_kv_g, cfg.num_kv_heads - hk_base);
-    const uint32_t cur_q_heads = cur_kv_heads * G;
 
     for (uint32_t qt = 0u; qt < plan.q_tiles.size(); ++qt) {
       const uint32_t cur_q = plan.q_tiles[qt].len;
+      const uint32_t folded_m = G * cur_q;
       const auto kv_win = plan.active_kv_tile_range(qt);
       const uint32_t n_kt = kv_win.count();
       const bool multi_kv_tile = (n_kt > 1u);
@@ -145,27 +145,25 @@ void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
       // exact hardware activation count from the MME descriptor generator.
       GemmParams qk{};
       qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
-      qk.M = cur_q; qk.N = tk; qk.K = d;
+      qk.M = folded_m; qk.N = tk; qk.K = d;
       qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
       qk.trans_b = true;
-      qk.batch = (G == 1u) ? cur_q_heads : G;
-      qk.stride_a = static_cast<int64_t>(cur_q) * d;
-      qk.stride_b = (G == 1u) ? static_cast<int64_t>(tk) * d : 0;
-      qk.stride_c = static_cast<int64_t>(cur_q) * tk;
+      qk.batch = cur_kv_heads;
+      qk.stride_a = static_cast<int64_t>(folded_m) * d;
+      qk.stride_b = static_cast<int64_t>(tk) * d;
+      qk.stride_c = static_cast<int64_t>(folded_m) * tk;
 
       GemmParams pv{};
       pv.addr_a = 0x100000ull; pv.addr_b = 0x200000ull; pv.addr_c = 0x300000ull;
-      pv.M = cur_q; pv.N = d; pv.K = tk;
+      pv.M = folded_m; pv.N = d; pv.K = tk;
       pv.dtype_in = DType::BF16; pv.dtype_out = DType::FP32;
       pv.trans_b = false;
-      pv.batch = (G == 1u) ? cur_q_heads : G;
-      pv.stride_a = static_cast<int64_t>(cur_q) * tk;
-      pv.stride_b = (G == 1u) ? static_cast<int64_t>(tk) * d : 0;
-      pv.stride_c = static_cast<int64_t>(cur_q) * d;
+      pv.batch = cur_kv_heads;
+      pv.stride_a = static_cast<int64_t>(folded_m) * tk;
+      pv.stride_b = static_cast<int64_t>(tk) * d;
+      pv.stride_c = static_cast<int64_t>(folded_m) * d;
 
-      const size_t per_bmm_mult = (G == 1u) ? 1u : cur_kv_heads;
-      const size_t acts_per_kv =
-          (count_gemm_activations(qk) + count_gemm_activations(pv)) * per_bmm_mult;
+      const size_t acts_per_kv = count_gemm_activations(qk) + count_gemm_activations(pv);
       mme_acts += static_cast<size_t>(n_kt) * acts_per_kv;
     }
   }
@@ -351,43 +349,25 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         }
 
         // 3. MME 3D BMM in 48 MiB SRAM: scores = Q_sram @ K_sram^T (BF16 -> FP32).
-        if (G == 1u) {
+        //    GQA folds (G, cur_q) -> M = G * cur_q (contiguous per KV head in Q_sram/scores_sram)
+        //    so ALL cur_kv_heads execute in ONE 3D BMM without stride_b=0 loops.
+        {
+          const uint32_t folded_m = G * cur_q;
           GemmParams gp{};
           gp.addr_a = q_sram;
           gp.addr_b = k_sram;
           gp.addr_c = scores_sram;
-          gp.M = cur_q;
+          gp.M = folded_m;
           gp.N = tk;
           gp.K = d;
           gp.dtype_in = DType::BF16;
           gp.dtype_out = DType::FP32;
           gp.trans_b = true;
-          gp.batch = cur_q_heads;
-          gp.stride_a = static_cast<int64_t>(cur_q) * d;
+          gp.batch = cur_kv_heads;
+          gp.stride_a = static_cast<int64_t>(folded_m) * d;
           gp.stride_b = static_cast<int64_t>(tk) * d;
-          gp.stride_c = static_cast<int64_t>(cur_q) * tk;
+          gp.stride_c = static_cast<int64_t>(folded_m) * tk;
           stream.gemm(gp);
-        } else {
-          for (uint32_t g = 0u; g < cur_kv_heads; ++g) {
-            const int64_t q_off = static_cast<int64_t>(g) * G * cur_q * d * 2ll;
-            const int64_t k_off = static_cast<int64_t>(g) * tk * d * 2ll;
-            const int64_t s_off = static_cast<int64_t>(g) * G * cur_q * tk * 4ll;
-            GemmParams gp{};
-            gp.addr_a = q_sram + q_off;
-            gp.addr_b = k_sram + k_off;
-            gp.addr_c = scores_sram + s_off;
-            gp.M = cur_q;
-            gp.N = tk;
-            gp.K = d;
-            gp.dtype_in = DType::BF16;
-            gp.dtype_out = DType::FP32;
-            gp.trans_b = true;
-            gp.batch = G;
-            gp.stride_a = static_cast<int64_t>(cur_q) * d;
-            gp.stride_b = 0;  // Hardware GQA broadcast across G query heads
-            gp.stride_c = static_cast<int64_t>(cur_q) * tk;
-            stream.gemm(gp);
-          }
         }
 
         // 4. 24xTPC Online Softmax in SRAM (with causal + sliding window + optional softcap).
@@ -411,43 +391,24 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         }
 
         // 5. MME 3D BMM in 48 MiB SRAM: tile_pv = probs_sram @ V_sram (BF16 -> FP32).
-        if (G == 1u) {
+        //    GQA folds (G, cur_q) -> M = G * cur_q (e.g. 2048x128 -> 1w4h full dual-MME width).
+        {
+          const uint32_t folded_m = G * cur_q;
           GemmParams gp{};
           gp.addr_a = probs_sram;
           gp.addr_b = v_sram;
           gp.addr_c = tile_pv_sram;
-          gp.M = cur_q;
+          gp.M = folded_m;
           gp.N = d;
           gp.K = tk;
           gp.dtype_in = DType::BF16;
           gp.dtype_out = DType::FP32;
           gp.trans_b = false;
-          gp.batch = cur_q_heads;
-          gp.stride_a = static_cast<int64_t>(cur_q) * tk;
+          gp.batch = cur_kv_heads;
+          gp.stride_a = static_cast<int64_t>(folded_m) * tk;
           gp.stride_b = static_cast<int64_t>(tk) * d;
-          gp.stride_c = static_cast<int64_t>(cur_q) * d;
+          gp.stride_c = static_cast<int64_t>(folded_m) * d;
           stream.gemm(gp);
-        } else {
-          for (uint32_t g = 0u; g < cur_kv_heads; ++g) {
-            const int64_t p_off = static_cast<int64_t>(g) * G * cur_q * tk * 2ll;
-            const int64_t v_off = static_cast<int64_t>(g) * tk * d * 2ll;
-            const int64_t pv_off = static_cast<int64_t>(g) * G * cur_q * d * 4ll;
-            GemmParams gp{};
-            gp.addr_a = probs_sram + p_off;
-            gp.addr_b = v_sram + v_off;
-            gp.addr_c = tile_pv_sram + pv_off;
-            gp.M = cur_q;
-            gp.N = d;
-            gp.K = tk;
-            gp.dtype_in = DType::BF16;
-            gp.dtype_out = DType::FP32;
-            gp.trans_b = false;
-            gp.batch = G;
-            gp.stride_a = static_cast<int64_t>(cur_q) * tk;
-            gp.stride_b = 0;
-            gp.stride_c = static_cast<int64_t>(cur_q) * d;
-            stream.gemm(gp);
-          }
         }
 
         // 6. 24xTPC Online Merge in SRAM (skipped when only 1 KV tile is active!).

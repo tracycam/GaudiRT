@@ -310,7 +310,7 @@ void test_attention_and_argmax_plan() {
           "Single-source SRAM layout exact");
     CHECK(p.active_kv_tiles_for_q_tile(0) == 1u && p.active_kv_tiles_for_q_tile(1) == 2u,
           "Causal early-skip");
-    CHECK(p.estimated_mme_ops == (1u + 2u) * 8u, "Exact MME op count estimate");
+    CHECK(p.estimated_mme_ops == (1u + 2u) * 2u, "Exact GQA-folded MME op count estimate");
   }
 
   // Compile-time guarantee: Builders are non-copyable & non-movable (no builder_id_ cloning).
