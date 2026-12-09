@@ -2059,7 +2059,8 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
 
 void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               const MoePlan& plan,
-                              AddrRef ws_base,
+                              AddrRef cold_base,
+                              AddrRef hot_base,
                               AddrRef x_bf16,
                               AddrRef topk_ids, AddrRef topk_weights,
                               AddrRef w13, AddrRef w13_scale,
@@ -2089,33 +2090,34 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const DType mme_dt = uses_fp8_mme ? DType::FP8_143 : DType::BF16;
   const int64_t mme_elem_sz = uses_fp8_mme ? 1ll : 2ll;
 
-  const AddrRef ws_group_meta    = ws_base + static_cast<int64_t>(lay.group_meta_off);
-  const AddrRef ws_pair_map      = ws_base + static_cast<int64_t>(lay.pair_map_off);
-  const AddrRef ws_mme_tok       = ws_base + static_cast<int64_t>(lay.mme_tok_off);
-  const AddrRef ws_mme_pair_slot = ws_base + static_cast<int64_t>(lay.mme_pair_slot_off);
-  const AddrRef ws_mme_tile_exp  = ws_base + static_cast<int64_t>(lay.mme_tile_exp_off);
-  const AddrRef ws_mx4_flags13   = ws_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
-  const AddrRef ws_mx4_flags2    = ws_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
-  const AddrRef ws_mme_x_fp8     = ws_base + static_cast<int64_t>(lay.mme_x_fp8_off);
-  const AddrRef ws_scratch       = ws_base + static_cast<int64_t>(lay.group_scratch_off);
+  // Hot SRAM buffers (Region A metadata/scales, Phase 1 scratch, Phase 2 weight slots & chunk scales)
+  const AddrRef ws_group_meta      = hot_base + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map        = hot_base + static_cast<int64_t>(lay.pair_map_off);
+  const AddrRef ws_mme_tok         = hot_base + static_cast<int64_t>(lay.mme_tok_off);
+  const AddrRef ws_mme_pair_slot   = hot_base + static_cast<int64_t>(lay.mme_pair_slot_off);
+  const AddrRef ws_mme_tile_exp    = hot_base + static_cast<int64_t>(lay.mme_tile_exp_off);
+  const AddrRef ws_mx4_flags13     = hot_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
+  const AddrRef ws_mx4_flags2      = hot_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
+  const AddrRef ws_x_scale         = hot_base + static_cast<int64_t>(lay.x_scale_off);
+  const AddrRef ws_scratch         = hot_base + static_cast<int64_t>(lay.group_scratch_off);
+  const AddrRef ws_w_slot0         = hot_base + static_cast<int64_t>(lay.mme_w_slot0_off);
+  const AddrRef ws_w_slot1         = hot_base + static_cast<int64_t>(lay.mme_w_slot1_off);
+  const AddrRef ws_chunk_act_scale = hot_base + static_cast<int64_t>(lay.mme_chunk_act_scale_off);
+  const AddrRef ws_chunk_x_scale   = hot_base + static_cast<int64_t>(lay.mme_chunk_x_scale_off);
+  const AddrRef ws_chunk_ce13      = hot_base + static_cast<int64_t>(lay.mme_chunk_ce13_off);
+  const AddrRef ws_chunk_ce2       = hot_base + static_cast<int64_t>(lay.mme_chunk_ce2_off);
 
-  const AddrRef ws_out_acc         = ws_base + static_cast<int64_t>(lay.mme_out_acc_off);
-  const AddrRef ws_w_slot0         = ws_base + static_cast<int64_t>(lay.mme_w_slot0_off);
-  const AddrRef ws_w_slot1         = ws_base + static_cast<int64_t>(lay.mme_w_slot1_off);
-  const AddrRef ws_chunk_act       = ws_base + static_cast<int64_t>(lay.mme_chunk_act_off);
-  const AddrRef ws_chunk_act_scale = ws_base + static_cast<int64_t>(lay.mme_chunk_act_scale_off);
-  const AddrRef ws_chunk_x         = ws_base + static_cast<int64_t>(lay.mme_chunk_x_off);
-  const AddrRef ws_chunk_x_scale   = ws_base + static_cast<int64_t>(lay.mme_chunk_x_scale_off);
-  const AddrRef ws_chunk_gu        = ws_base + static_cast<int64_t>(lay.mme_chunk_gu_off);
-  const AddrRef ws_chunk_dn        = ws_base + static_cast<int64_t>(lay.mme_chunk_dn_off);
-  const AddrRef ws_chunk_ce13      = ws_base + static_cast<int64_t>(lay.mme_chunk_ce13_off);
-  const AddrRef ws_chunk_ce2       = ws_base + static_cast<int64_t>(lay.mme_chunk_ce2_off);
-
-  const AddrRef ws_inter_act   = ws_base + static_cast<int64_t>(lay.inter_act_off);
-  const AddrRef ws_inter_scale = ws_base + static_cast<int64_t>(lay.inter_scale_off);
-  const AddrRef ws_x_buf       = ws_base + static_cast<int64_t>(lay.x_buf_off);
-  const AddrRef ws_x_scale     = ws_base + static_cast<int64_t>(lay.x_scale_off);
-  const AddrRef ws_pair_out    = ws_base + static_cast<int64_t>(lay.pair_out_off);
+  // Cold HBM linear-streaming buffers (equals hot_base in single-domain SRAM or pure-HBM mode)
+  const AddrRef ws_mme_x_fp8   = cold_base + static_cast<int64_t>(lay.mme_x_fp8_off);
+  const AddrRef ws_out_acc     = cold_base + static_cast<int64_t>(lay.mme_out_acc_off);
+  const AddrRef ws_chunk_act   = cold_base + static_cast<int64_t>(lay.mme_chunk_act_off);
+  const AddrRef ws_chunk_x     = cold_base + static_cast<int64_t>(lay.mme_chunk_x_off);
+  const AddrRef ws_chunk_gu    = cold_base + static_cast<int64_t>(lay.mme_chunk_gu_off);
+  const AddrRef ws_chunk_dn    = cold_base + static_cast<int64_t>(lay.mme_chunk_dn_off);
+  const AddrRef ws_inter_act   = cold_base + static_cast<int64_t>(lay.inter_act_off);
+  const AddrRef ws_inter_scale = cold_base + static_cast<int64_t>(lay.inter_scale_off);
+  const AddrRef ws_x_buf       = cold_base + static_cast<int64_t>(lay.x_buf_off);
+  const AddrRef ws_pair_out    = cold_base + static_cast<int64_t>(lay.pair_out_off);
 
   const TpcKernel& k_gather = cache.load_aot(
       uses_fp8_mme ? "moe/moe_mme_gather_fp8" : "moe/moe_mme_gather_bf16");
@@ -2669,6 +2671,39 @@ bool sram_can_fit_aligned(const SramArena& arena, size_t bytes, size_t align = 2
   return aligned_off <= arena.capacity() && (arena.capacity() - aligned_off) >= bytes;
 }
 
+struct MoeWorkspaceBases {
+  AddrRef cold{};
+  AddrRef hot{};
+};
+
+MoeWorkspaceBases resolve_moe_workspace_bases(SramArena& sram, const MoePlan& plan,
+                                              AddrRef hbm_workspace, const char* where) {
+  if (plan.fits_in_sram && sram_can_fit_aligned(sram, plan.workspace_bytes, 256u)) {
+    const AddrRef s = AddrRef(sram.alloc(plan.workspace_bytes, 256u));
+    return {s, s};
+  }
+  if (plan.uses_split_sram) {
+    if (!has_addr(hbm_workspace)) {
+      throw std::invalid_argument(
+          std::string(where) +
+          ": split-workspace plan requires explicit hbm_workspace (plan.workspace_bytes)");
+    }
+    if (!sram_can_fit_aligned(sram, plan.sram_workspace_bytes, 256u)) {
+      throw std::invalid_argument(
+          std::string(where) +
+          ": split-workspace plan requires plan.sram_workspace_bytes in SramArena; "
+          "re-plan with MoePlan::plan(cfg, sram.remaining())");
+    }
+    return {hbm_workspace, AddrRef(sram.alloc(plan.sram_workspace_bytes, 256u))};
+  }
+  if (has_addr(hbm_workspace)) {
+    return {hbm_workspace, hbm_workspace};
+  }
+  throw std::invalid_argument(
+      std::string(where) +
+      ": workspace exceeds remaining SRAM and no explicit hbm_workspace provided");
+}
+
 }  // namespace
 
 void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -2691,22 +2726,15 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
     ~SramGuard() { arena.restore(mark); }
   } guard{sram, sram_mark};
 
-  AddrRef ws_base{};
-  if (plan.fits_in_sram && sram_can_fit_aligned(sram, plan.workspace_bytes, 256u)) {
-    ws_base = AddrRef(sram.alloc(plan.workspace_bytes, 256u));
-  } else if (has_addr(hbm_workspace)) {
-    ws_base = hbm_workspace;
-  } else {
-    throw std::invalid_argument(
-        "moe_routed_experts: workspace exceeds remaining SRAM and no explicit hbm_workspace provided");
-  }
+  const MoeWorkspaceBases ws =
+      resolve_moe_workspace_bases(sram, plan, hbm_workspace, "moe_routed_experts");
 
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
-    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
+    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
                              topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
                              AddrRef{}, 0u, out);
   } else {
-    run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
+    run_moe_routed_experts_in_ws(stream, cache, plan, ws.cold, x_bf16,
                                  topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
                                  AddrRef{}, 0u, out, /*emit_x_cast=*/true);
   }
@@ -2739,26 +2767,19 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
     ~SramGuard() { arena.restore(mark); }
   } guard{sram, sram_mark};
 
-  AddrRef ws_base{};
-  if (plan.fits_in_sram && sram_can_fit_aligned(sram, plan.workspace_bytes, 256u)) {
-    ws_base = AddrRef(sram.alloc(plan.workspace_bytes, 256u));
-  } else if (has_addr(hbm_workspace)) {
-    ws_base = hbm_workspace;
-  } else {
-    throw std::invalid_argument(
-        "moe_block: workspace exceeds remaining SRAM and no explicit hbm_workspace provided");
-  }
+  const MoeWorkspaceBases ws =
+      resolve_moe_workspace_bases(sram, plan, hbm_workspace, "moe_block");
 
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
-  const AddrRef ws_logits     = ws_base + static_cast<int64_t>(lay.logits_off);
-  const AddrRef ws_x_buf      = ws_base + static_cast<int64_t>(lay.x_buf_off);
-  const AddrRef ws_x_scale    = ws_base + static_cast<int64_t>(lay.x_scale_off);
-  const AddrRef ws_topk_w     = ws_base + static_cast<int64_t>(lay.topk_weights_off);
-  const AddrRef ws_topk_ids   = ws_base + static_cast<int64_t>(lay.topk_ids_off);
-  const AddrRef ws_group_meta = ws_base + static_cast<int64_t>(lay.group_meta_off);
-  const AddrRef ws_pair_map   = ws_base + static_cast<int64_t>(lay.pair_map_off);
+  const AddrRef ws_logits     = ws.hot + static_cast<int64_t>(lay.logits_off);
+  const AddrRef ws_x_buf      = ws.cold + static_cast<int64_t>(lay.x_buf_off);
+  const AddrRef ws_x_scale    = ws.hot + static_cast<int64_t>(lay.x_scale_off);
+  const AddrRef ws_topk_w     = ws.hot + static_cast<int64_t>(lay.topk_weights_off);
+  const AddrRef ws_topk_ids   = ws.hot + static_cast<int64_t>(lay.topk_ids_off);
+  const AddrRef ws_group_meta = ws.hot + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map   = ws.hot + static_cast<int64_t>(lay.pair_map_off);
 
   // T == 1 VpuStreaming fused decode fast path:
   //   1. 24-core TPC Router GEMV + fused x_bf16 SRAM staging (FP8_143+scale or FP32)
@@ -2812,7 +2833,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                   TensorDesc::write(ws_pair_map, DType::INT32, {cfg.top_k, 1u})},
                  lp);
     }
-    run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
+    run_moe_routed_experts_in_ws(stream, cache, plan, ws.cold, x_bf16,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
                                  residual, res_mode, out,
                                  /*emit_x_cast=*/false, /*emit_group=*/false);
@@ -2841,14 +2862,14 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
       is_mxfp4 || (cfg.quant_mode == MoeQuantMode::BlockFP8_128 &&
                    plan.resolved_mode == MoeExecMode::HybridMme);
   if (quant_x_fp8) {
-    const AddrRef ws_x_fp8 = ws_base + static_cast<int64_t>(
+    const AddrRef ws_x_fp8 = ws.cold + static_cast<int64_t>(
         plan.resolved_mode == MoeExecMode::HybridMme ? lay.mme_x_fp8_off : lay.x_buf_off);
     quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_fp8, ws_x_scale,
                                   cfg.num_tokens, cfg.hidden_dim);
     if (is_mxfp4 && plan.resolved_mode == MoeExecMode::HybridMme) {
       // Overlap MXFP4 scale pre-scan with MME Router GEMM (~0 us exposed cost!).
-      const AddrRef ws_mx4_flags13 = ws_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
-      const AddrRef ws_mx4_flags2  = ws_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
+      const AddrRef ws_mx4_flags13 = ws.hot + static_cast<int64_t>(lay.mme_mx4_flags13_off);
+      const AddrRef ws_mx4_flags2  = ws.hot + static_cast<int64_t>(lay.mme_mx4_flags2_off);
       scan_mxfp4_scales_internal(stream, cache, w13_scale, w2_scale,
                                  ws_mx4_flags13, ws_mx4_flags2,
                                  cfg.hidden_dim, cfg.inter_dim, plan.local_experts);
@@ -2864,12 +2885,12 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
 
   // 4. Routed experts + fused residual writeback -> out [T, H] (no extra residual_add kernel!)
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
-    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
+    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
                              ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
                              residual, res_mode, out,
                              /*emit_x_quant=*/false, /*emit_mx4_scan=*/false);
   } else {
-    run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
+    run_moe_routed_experts_in_ws(stream, cache, plan, ws.cold, x_bf16,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
                                  residual, res_mode, out, /*emit_x_cast=*/false);
   }

@@ -111,10 +111,11 @@ struct HybridSchedule {
 };
 
 // Single source of truth for HybridMme workspace layout & GraphExec op counts.
-// Candidate selection evaluates the EXACT final layout.total_bytes (including Phase 3
-// x_f32 placement after scatter_live_end), so planner selection and fits_in_sram never drift.
+// Candidate selection evaluates the EXACT final layout (single-domain or Hot-SRAM / Cold-HBM
+// split-domain), so planner selection, fits_in_sram, and uses_split_sram never drift.
 HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
                                      uint32_t num_tiles, bool zero_overflow,
+                                     bool split_sram,
                                      uint32_t max_pairs, uint32_t max_groups,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
@@ -156,71 +157,92 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   sc.mme_pair_stride = mme_pair_stride;
   sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
 
-  size_t cur = 0u;
-  auto place = [&](size_t bytes) -> size_t {
-    cur = align_up(cur, kAlign);
-    const size_t off = cur;
-    cur += bytes;
+  size_t hot_cur = 0u;
+  auto place_hot = [&](size_t bytes) -> size_t {
+    hot_cur = align_up(hot_cur, kAlign);
+    const size_t off = hot_cur;
+    hot_cur += bytes;
+    return off;
+  };
+  size_t cold_cur = 0u;
+  auto place_cold = [&](size_t bytes) -> size_t {
+    if (!split_sram) return place_hot(bytes);
+    cold_cur = align_up(cold_cur, kAlign);
+    const size_t off = cold_cur;
+    cold_cur += bytes;
     return off;
   };
 
-  // Region A: persistent metadata live across Phase 1 (route), Phase 2 (MME), and Phase 3 (when !prune_p3)
+  // Region A: persistent metadata & scales live across Phase 1 & Phase 2 (and Phase 3 when !prune_p3).
+  // In split_sram mode, all small latency/scalar-load-sensitive metadata & scales stay in Hot SRAM,
+  // while large T*H streaming input mme_x_fp8 stays in Cold HBM!
   if (!prune_p3) {
-    sc.layout.group_meta_off  = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-    sc.layout.pair_map_off    = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+    sc.layout.group_meta_off  = place_hot(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
+    sc.layout.pair_map_off    = place_hot(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   }
-  sc.layout.topk_weights_off  = place(static_cast<size_t>(max_pairs) * sizeof(float));
-  sc.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-  sc.layout.mme_tok_off       = place(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
-  sc.layout.mme_pair_slot_off = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  sc.layout.topk_weights_off  = place_hot(static_cast<size_t>(max_pairs) * sizeof(float));
+  sc.layout.topk_ids_off      = place_hot(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  sc.layout.mme_tok_off       = place_hot(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
+  sc.layout.mme_pair_slot_off = place_hot(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   if (uses_fp8_mme) {
     // [0..V_max-1] = virtual tile -> local expert id (-1 unused), [V_max] = any_ovf, [V_max+1] = v_used
-    sc.layout.mme_tile_exp_off = place(static_cast<size_t>(num_tiles + 2u) * sizeof(int32_t));
-    // Pre-quantized FP8_143 input activations + row scales live across Phase 1/2 in Region A:
-    // quantized ONCE in parallel with Router GEMM -> gather_fp8 becomes pure 1B SRAM->SRAM copy!
-    // MXFP4 also reuses mme_x_fp8_off directly as Phase 3 x_buf_off (zero Phase 2 x backup).
-    sc.layout.mme_x_fp8_off = place(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim);
-    sc.layout.x_scale_off   = place(static_cast<size_t>(cfg.num_tokens) * sizeof(float));
+    sc.layout.mme_tile_exp_off = place_hot(static_cast<size_t>(num_tiles + 2u) * sizeof(int32_t));
+    // Pre-quantized FP8_143 input activations + row scales live across Phase 1/2:
+    // quantized ONCE in parallel with Router GEMM. MXFP4 reuses mme_x_fp8_off as Phase 3 x_buf_off.
+    sc.layout.mme_x_fp8_off = place_cold(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim);
+    sc.layout.x_scale_off   = place_hot(static_cast<size_t>(cfg.num_tokens) * sizeof(float));
     if (is_mxfp4) {
       sc.layout.x_buf_off = sc.layout.mme_x_fp8_off;
       const uint32_t f13_stride = align_up_u32(div_ceil_u32(2u * cfg.inter_dim, 256u), 64u);
       const uint32_t f2_stride  = align_up_u32(div_ceil_u32(cfg.hidden_dim, 256u), 64u);
       sc.layout.mme_mx4_flags13_off =
-          place(static_cast<size_t>(local_e) * f13_stride * sizeof(int32_t));
+          place_hot(static_cast<size_t>(local_e) * f13_stride * sizeof(int32_t));
       sc.layout.mme_mx4_flags2_off =
-          place(static_cast<size_t>(local_e) * f2_stride * sizeof(int32_t));
+          place_hot(static_cast<size_t>(local_e) * f2_stride * sizeof(int32_t));
     }
   }
 
-  const size_t shared_base = align_up(cur, kAlign);
+  const size_t hot_shared_base  = align_up(hot_cur, kAlign);
+  const size_t cold_shared_base = split_sram ? align_up(cold_cur, kAlign) : hot_shared_base;
 
-  // Phase 0/1: logits + hybrid routing scratch (dead before Phase 2 starts)
-  size_t p01 = shared_base;
+  // Phase 0/1: logits + hybrid routing scratch (in Hot SRAM, dead before Phase 2 starts!)
+  size_t hot_p01 = hot_shared_base;
   auto place_p01 = [&](size_t bytes) -> size_t {
-    p01 = align_up(p01, kAlign);
-    const size_t off = p01;
-    p01 += bytes;
+    hot_p01 = align_up(hot_p01, kAlign);
+    const size_t off = hot_p01;
+    hot_p01 += bytes;
     return off;
   };
   sc.layout.logits_off        = place_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
   sc.layout.group_scratch_off = place_p01(static_cast<size_t>(sc.scratch_elems) * sizeof(int32_t));
 
-  // Phase 2: HybridMme chunk + 2-slot SRAM weight ping-pong buffers (dead after final chunk writes `out`).
-  // Scatter-final live buffers {mme_out_acc, mme_chunk_dn, [act_scale, ce2]} come FIRST at shared_base
-  // so Phase 3's conditional x backup (placed at max(inter_act_end, scatter_live_end)) can run BEFORE
-  // moe_mme_scatter_final writes `out`, preserving exact in-place x_bf16 == out & residual == out!
+  // Phase 2:
+  //   - Hot SRAM (`hot_p2`): 2-slot FP8 weight Ping-Pong (`w_slot0/1`) + per-chunk scales (`ce13`, `ce2`,
+  //     `chunk_x_scale`, `chunk_act_scale`). Eliminates concurrent MME||TPC HBM contention & per-row/pair
+  //     scale reloads while keeping large B (zero `out_acc` RMW amplification!).
+  //   - Cold HBM (`cold_p2`, or unified with `hot_p2` when `!split_sram`): large linear-streaming tensors
+  //     (`out_acc`, `chunk_x`, `chunk_gu`, `chunk_dn`, `chunk_act`).
   const size_t mme_elem_bytes = uses_fp8_mme ? 1u : 2u;  // FP8_143 (1B) for BlockFP8/MXFP4, BF16 (2B) for BF16
-  size_t p2 = shared_base;
-  auto place_p2 = [&](size_t bytes) -> size_t {
-    p2 = align_up(p2, kAlign);
-    const size_t off = p2;
-    p2 += bytes;
+  size_t cold_p2 = cold_shared_base;
+  size_t hot_p2  = hot_shared_base;
+  auto place_cold_p2 = [&](size_t bytes) -> size_t {
+    cold_p2 = align_up(cold_p2, kAlign);
+    const size_t off = cold_p2;
+    cold_p2 += bytes;
     return off;
   };
+  auto place_hot_p2 = [&](size_t bytes) -> size_t {
+    if (!split_sram) return place_cold_p2(bytes);
+    hot_p2 = align_up(hot_p2, kAlign);
+    const size_t off = hot_p2;
+    hot_p2 += bytes;
+    return off;
+  };
+
   if (num_chunks > 1u) {
-    sc.layout.mme_out_acc_off = place_p2(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
+    sc.layout.mme_out_acc_off = place_cold_p2(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
   }
-  const size_t io_base = align_up(p2, kAlign);
+  const size_t io_base = align_up(cold_p2, kAlign);
   sc.layout.mme_chunk_x_off = io_base;
   const size_t chunk_x_b = static_cast<size_t>(rows_c) * cfg.hidden_dim * mme_elem_bytes;
   sc.layout.mme_chunk_gu_off = align_up(io_base + chunk_x_b, kAlign);
@@ -228,37 +250,40 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
                         static_cast<size_t>(rows_c) * (2u * cfg.inter_dim) * sizeof(float);
   sc.layout.mme_chunk_dn_off = io_base;
   const size_t dn_end = io_base + static_cast<size_t>(rows_c) * cfg.hidden_dim * sizeof(float);
-  p2 = align_up(std::max(gu_end, dn_end), kAlign);
+  cold_p2 = align_up(std::max(gu_end, dn_end), kAlign);
 
   size_t scatter_live_end = align_up(dn_end, kAlign);
   if (uses_fp8_mme) {
-    sc.layout.mme_chunk_act_scale_off = place_p2(static_cast<size_t>(rows_c) * sizeof(float));
-    sc.layout.mme_chunk_ce2_off       = place_p2(static_cast<size_t>(B) * cfg.hidden_dim * sizeof(float));
-    scatter_live_end = align_up(p2, kAlign);
-    sc.layout.mme_chunk_x_scale_off   = place_p2(static_cast<size_t>(rows_c) * sizeof(float));
-    sc.layout.mme_chunk_ce13_off      = place_p2(static_cast<size_t>(B) * (2u * cfg.inter_dim) * sizeof(float));
+    sc.layout.mme_chunk_act_scale_off = place_hot_p2(static_cast<size_t>(rows_c) * sizeof(float));
+    sc.layout.mme_chunk_ce2_off       = place_hot_p2(static_cast<size_t>(B) * cfg.hidden_dim * sizeof(float));
+    if (!split_sram) {
+      scatter_live_end = align_up(cold_p2, kAlign);
+    }
+    sc.layout.mme_chunk_x_scale_off   = place_hot_p2(static_cast<size_t>(rows_c) * sizeof(float));
+    sc.layout.mme_chunk_ce13_off      = place_hot_p2(static_cast<size_t>(B) * (2u * cfg.inter_dim) * sizeof(float));
   }
 
-  sc.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * mme_elem_bytes);
+  sc.layout.mme_chunk_act_off = place_cold_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * mme_elem_bytes);
   if (uses_fp8_mme) {
     const size_t w13_e_b = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * mme_elem_bytes;
     const size_t w2_e_b  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * mme_elem_bytes;
     const size_t slot_b = std::max(static_cast<size_t>(w13_grp) * w13_e_b,
                                    static_cast<size_t>(w2_grp) * w2_e_b);
-    sc.layout.mme_w_slot0_off = place_p2(slot_b);
-    sc.layout.mme_w_slot1_off = place_p2(slot_b);
+    sc.layout.mme_w_slot0_off = place_hot_p2(slot_b);
+    sc.layout.mme_w_slot1_off = place_hot_p2(slot_b);
   }
-  const size_t p2_end = align_up(p2, kAlign);
+  const size_t cold_p2_end = align_up(cold_p2, kAlign);
+  const size_t hot_p2_end  = align_up(hot_p2, kAlign);
 
-  // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
+  // Phase 3: Zero-Drop VPU overflow fallback (reuses cold_shared_base after Phase 2 completes!).
   // Pruned completely (0 bytes, 0 ops) when `prune_p3` proves zero overflow across all valid routes.
-  size_t p3_end = shared_base;
+  size_t p3_end = cold_shared_base;
   if (!prune_p3) {
     const size_t p3_elem_bytes = is_mxfp4 ? 1u : sizeof(float);
     const uint32_t n_ib = div_ceil_u32(cfg.inter_dim, 256u);
-    sc.layout.inter_act_off = shared_base;
+    sc.layout.inter_act_off = cold_shared_base;
     size_t inter_cur =
-        align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * p3_elem_bytes, kAlign);
+        align_up(cold_shared_base + static_cast<size_t>(max_pairs) * i_pad * p3_elem_bytes, kAlign);
     if (is_mxfp4) {
       sc.layout.inter_scale_off = inter_cur;
       inter_cur = align_up(inter_cur + static_cast<size_t>(max_pairs) * n_ib * sizeof(float), kAlign);
@@ -276,7 +301,13 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     p3_end = align_up(std::max(x_cur, pair_out_end), kAlign);
   }
 
-  sc.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);
+  if (split_sram) {
+    sc.layout.sram_bytes  = align_up(std::max(hot_p01, hot_p2_end), kAlign);
+    sc.layout.total_bytes = align_up(std::max(cold_p2_end, p3_end), kAlign);
+  } else {
+    sc.layout.total_bytes = align_up(std::max({hot_p01, cold_p2_end, p3_end}), kAlign);
+    sc.layout.sram_bytes  = sc.layout.total_bytes;
+  }
 
   // Exact GraphExec op-count estimate (router + route + chunks + dequants + optional Phase 3 ovf).
   uint32_t deq_ops = 0u;
@@ -385,6 +416,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   uint32_t mme_cap = 0u;
   uint32_t mme_num_tiles = 0u;
   bool mme_zero_overflow = false;
+  bool uses_split_sram = false;
   HybridSchedule hsched{};
   if (resolved == MoeExecMode::HybridMme) {
     if (cfg.mme_capacity > 0u) {
@@ -449,23 +481,27 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       throw std::invalid_argument("MoePlan: invalid mme_capacity");
     }
 
-    // Search largest high-throughput (chunk_experts, w13_grp, w2_grp) whose FULL workspace
-    // (Region A + max(Phase 0/1, Phase 2, Phase 3)) fits within sram_capacity_bytes
-    // and respects Gaudi2 per-GraphExec Virtual SOB limits.
-    // Both BlockFP8_128 and MXFP4 use 1B FP8_143 SRAM weights (2x smaller than BF16), enabling
-    // w13_grp=4, w2_grp=8 -> 24-tile exact 1:1 TPC balance + even batch=4/8 dual-core MME!
+    // Search largest high-throughput (chunk_experts, w13_grp, w2_grp):
+    //   1) Prefer complete single-domain SRAM residency (0 HBM workspace required).
+    //   2) If single-domain exceeds sram_capacity_bytes (>0), select Hot-SRAM Phase 2 +
+    //      Cold-HBM T-scaling split workspace (shrinking chunk size B as needed so hot
+    //      chunk_x/gu/act/dn + 2-slot FP8 weights stay in 48 MiB SRAM!).
+    //   3) If sram_capacity_bytes == 0 (or even B=1 hot exceeds SRAM), fall back to pure HBM.
     struct Cand { uint32_t B, w13g, w2g; };
     const Cand fp8_mme_cands[] = {
-        {64u, 4u, 8u}, {32u, 4u, 8u}, {16u, 4u, 8u}, {8u, 4u, 8u},
-        {16u, 2u, 4u}, {8u, 2u, 4u},  {16u, 1u, 2u}, {8u, 1u, 2u},
-        {4u, 1u, 2u},  {4u, 1u, 1u},  {2u, 1u, 1u},  {1u, 1u, 1u},
+        {64u, 4u, 8u}, {32u, 4u, 8u}, {16u, 4u, 8u}, {8u, 4u, 8u}, {4u, 4u, 4u},
+        {16u, 2u, 4u}, {12u, 2u, 4u}, {8u, 2u, 4u},  {4u, 2u, 4u},
+        {16u, 1u, 2u}, {8u, 1u, 2u},  {4u, 1u, 2u},  {4u, 1u, 1u},
+        {2u, 1u, 1u},  {1u, 1u, 1u},
     };
     const Cand bf16_cands[] = {
         {16u, 0u, 0u}, {8u, 0u, 0u}, {4u, 0u, 0u}, {2u, 0u, 0u}, {1u, 0u, 0u},
     };
 
     bool found_sram = false;
+    bool found_split_sram = false;
     bool found_budget = false;
+    HybridSchedule split_sched{};
     HybridSchedule best_budget{};
 
     const Cand* list = uses_fp8_mme ? fp8_mme_cands : bf16_cands;
@@ -478,7 +514,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
       const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
       auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, mme_zero_overflow,
-                                      max_pairs, max_groups,
+                                      /*split_sram=*/false, max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {
         if (!found_budget) {
@@ -493,21 +529,45 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       }
     }
 
+    if (!found_sram && sram_capacity_bytes > 0u) {
+      for (size_t ci = 0; ci < n_cands; ++ci) {
+        const auto& c = list[ci];
+        const uint32_t B = std::min(c.B, mme_num_tiles);
+        const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
+        const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
+        auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, mme_zero_overflow,
+                                        /*split_sram=*/true, max_pairs, max_groups,
+                                        i_pad, h_pad, mme_cap, B, w13g, w2g);
+        if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps &&
+            sc.layout.sram_bytes <= sram_capacity_bytes) {
+          split_sched = sc;
+          found_split_sram = true;
+          break;
+        }
+      }
+    }
+
     if (found_sram) {
       // Selected highest-throughput schedule whose complete workspace fits in SRAM!
     } else if (cfg.exec_mode == MoeExecMode::Auto) {
-      // If VpuStreaming fits in SRAM while HybridMme does not, keep Auto on-chip in SRAM;
-      // if neither fits in SRAM (caller must supply hbm_workspace), keep HybridMme when valid.
+      // If VpuStreaming fits completely in SRAM (0 HBM workspace) while HybridMme does not,
+      // keep Auto on-chip in SRAM; otherwise prefer Split-SRAM HybridMme, then Pure-HBM HybridMme.
       const auto vpu_probe = build_vpu_layout(cfg, local_e, max_pairs, max_groups, i_pad, h_pad);
-      if (!found_budget || vpu_probe.layout.total_bytes <= sram_capacity_bytes) {
+      if ((!found_split_sram && !found_budget) ||
+          vpu_probe.layout.total_bytes <= sram_capacity_bytes) {
         resolved = MoeExecMode::VpuStreaming;
         mme_cap = 0u;
+      } else if (found_split_sram) {
+        hsched = split_sched;
+        uses_split_sram = true;
       } else {
         hsched = best_budget;
       }
+    } else if (found_split_sram) {
+      hsched = split_sched;
+      uses_split_sram = true;
     } else if (found_budget) {
-      // Explicit HybridMme with insufficient SRAM (e.g. sram_capacity=0 / HBM workspace fallback):
-      // keep the highest-throughput budget-valid schedule (fits_in_sram will be false).
+      // Pure-HBM fallback (e.g. sram_capacity_bytes == 0 or extreme hot chunk > SRAM).
       hsched = best_budget;
     } else {
       throw std::invalid_argument(
@@ -532,6 +592,9 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     p.layout = vpu.layout;
     p.workspace_bytes = p.layout.total_bytes;
     p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);
+    p.uses_split_sram = false;
+    p.sram_workspace_bytes = p.fits_in_sram ? p.workspace_bytes : 0u;
+    p.layout.sram_bytes = p.sram_workspace_bytes;
     return p;
   }
 
@@ -547,7 +610,12 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.mme_deq_w2_grp = hsched.deq_w2_grp;
   p.layout = hsched.layout;
   p.workspace_bytes = p.layout.total_bytes;
-  p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);
+  p.uses_split_sram = uses_split_sram;
+  p.fits_in_sram = (!uses_split_sram && p.workspace_bytes <= sram_capacity_bytes);
+  p.sram_workspace_bytes = uses_split_sram
+      ? p.layout.sram_bytes
+      : (p.fits_in_sram ? p.workspace_bytes : 0u);
+  p.layout.sram_bytes = p.sram_workspace_bytes;
   return p;
 }
 

@@ -686,19 +686,24 @@ void test_attention_and_argmax_plan() {
       }
     }
 
-    // With zero-overflow Phase 3 pruning, T=1024 & T=2048 BlockFP8 now fit inside <= 48 MiB SRAM,
-    // while T=4096 exceeds 48 MiB SRAM and drops from 370.55 MiB to ~241.58 MiB!
+    // With zero-overflow Phase 3 pruning, T=1024 & T=2048 BlockFP8 fit inside <= 48 MiB SRAM,
+    // while T=4096 activates Hot-SRAM / Cold-HBM split workspace (26.58 MiB SRAM + 215.0 MiB HBM)!
     cfg.num_tokens = 1024;
     const auto p1024 = MoePlan::plan(cfg);
     CHECK(p1024.resolved_mode == MoeExecMode::HybridMme && p1024.mme_zero_overflow &&
-              p1024.fits_in_sram && p1024.workspace_bytes <= 48ull * 1024 * 1024,
+              p1024.fits_in_sram && !p1024.uses_split_sram &&
+              p1024.sram_workspace_bytes == p1024.workspace_bytes &&
+              p1024.workspace_bytes <= 48ull * 1024 * 1024,
           "Qwen3-30B-A3B BlockFP8 T=1024 fits <=48 MiB SRAM once dead Phase 3 is pruned");
     cfg.num_tokens = 4096;
     const auto p4096_fp8 = MoePlan::plan(cfg);
     CHECK(p4096_fp8.resolved_mode == MoeExecMode::HybridMme && p4096_fp8.mme_zero_overflow &&
-              !p4096_fp8.fits_in_sram && p4096_fp8.workspace_bytes < 250ull * 1024 * 1024 &&
+              !p4096_fp8.fits_in_sram && p4096_fp8.uses_split_sram &&
+              p4096_fp8.sram_workspace_bytes > 0u &&
+              p4096_fp8.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+              p4096_fp8.workspace_bytes < 220ull * 1024 * 1024 &&
               p4096_fp8.layout.pair_out_off == 0u && p4096_fp8.layout.group_meta_off == 0u,
-          "Qwen3-30B-A3B BlockFP8 T=4096 prunes Phase 3 (~241.6 MiB < 250 MiB, fits_in_sram=false)");
+          "Qwen3-30B-A3B BlockFP8 T=4096 activates Hot-SRAM/Cold-HBM split (26.6M SRAM + 215M HBM)");
 
     // Fail-fast guards: BlockFP8_128 inter_dim%64!=0 & FP8 MME K%16!=0, BF16 MME K%8!=0, EP range
     MoeConfig bad = cfg;
@@ -786,9 +791,10 @@ void test_attention_and_argmax_plan() {
                 mx512.mme_cap == 64u && mx512.mme_num_tiles == 190u && mx512.mme_zero_overflow,
             "MXFP4 HybridMme T=512 prunes Phase 3, upgrades to B=32 in SRAM & keeps Region A disjoint");
 
-      // Decoupled tile_m / V_max at T=4096 (P=32768, E=128):
-      //   - Auto: tile_m=320 (~mu+3*sigma), V_worst=128+floor(32640/320)=230, zero-overflow pruned
-      //     (drops workspace from 298.98 MiB -> 241.64 MiB)!
+      // Decoupled tile_m / V_max & Hot-SRAM / Cold-HBM split workspace at T=4096 (P=32768, E=128):
+      //   - Auto (48M): tile_m=320, V_max=230, zero-ovf pruned, split-SRAM (26.64M SRAM + 215.0M HBM)!
+      //   - Auto (24M): resizes automatically to B=16 g=2/4 (13.87M SRAM + 83.75M HBM)!
+      //   - Auto (0M):  clean pure-HBM fallback (0M SRAM, 241.64M HBM, uses_split_sram=false)!
       //   - Explicit cap=128: V_worst=128+floor(32640/128)=383 (exact pigeonhole bound), zero-overflow!
       //   - Op-budget clamp: T=512 cap=1 -> v_worst clamped -> mme_zero_overflow=false (keeps Phase 3)!
       MoeConfig mx4k = mx;
@@ -796,11 +802,38 @@ void test_attention_and_argmax_plan() {
       const auto p4k_auto = MoePlan::plan(mx4k);
       CHECK(p4k_auto.resolved_mode == MoeExecMode::HybridMme &&
                 p4k_auto.mme_cap == 320u && p4k_auto.mme_num_tiles == 230u &&
-                p4k_auto.mme_zero_overflow && !p4k_auto.fits_in_sram &&
-                p4k_auto.workspace_bytes < 250ull * 1024 * 1024 &&
+                p4k_auto.mme_zero_overflow && !p4k_auto.fits_in_sram && p4k_auto.uses_split_sram &&
+                p4k_auto.mme_chunk_experts == 64u &&
+                p4k_auto.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+                p4k_auto.workspace_bytes < 220ull * 1024 * 1024 &&
                 p4k_auto.layout.group_meta_off == 0u && p4k_auto.layout.pair_map_off == 0u &&
                 p4k_auto.layout.inter_act_off == 0u && p4k_auto.layout.pair_out_off == 0u,
-            "MXFP4 T=4096 Auto decouples tile_m=320, V_max=230 & prunes Phase 3 (~241.6 MiB)");
+            "MXFP4 T=4096 Auto uses Hot-SRAM/Cold-HBM split (26.6M SRAM + 215M HBM, Phase 3 pruned)");
+      const auto p4k_24m = MoePlan::plan(mx4k, 24ull * 1024 * 1024);
+      CHECK(p4k_24m.uses_split_sram && !p4k_24m.fits_in_sram &&
+                p4k_24m.mme_chunk_experts == 16u && p4k_24m.mme_deq_w13_grp == 2u &&
+                p4k_24m.mme_deq_w2_grp == 4u &&
+                p4k_24m.sram_workspace_bytes <= 24ull * 1024 * 1024 &&
+                p4k_24m.workspace_bytes < 90ull * 1024 * 1024,
+            "MXFP4 T=4096 under 24 MiB SRAM budget auto-resizes split plan (B=16, g=2/4, <=24M SRAM)");
+      const auto p4k_0m = MoePlan::plan(mx4k, 0u);
+      CHECK(!p4k_0m.uses_split_sram && !p4k_0m.fits_in_sram &&
+                p4k_0m.sram_workspace_bytes == 0u &&
+                p4k_0m.workspace_bytes > 240ull * 1024 * 1024 &&
+                p4k_0m.workspace_bytes < 250ull * 1024 * 1024,
+            "MXFP4 T=4096 under 0 SRAM budget falls back cleanly to pure HBM (241.6M)");
+      MoeConfig bf4k_sp = cfg;
+      bf4k_sp.quant_mode = MoeQuantMode::BF16;
+      bf4k_sp.num_tokens = 4096;
+      const auto p_bf4k = MoePlan::plan(bf4k_sp);
+      const size_t ia_bf4k = static_cast<size_t>(p_bf4k.max_pairs) * p_bf4k.i_pad * 4u;
+      const size_t dn_bf4k =
+          static_cast<size_t>(p_bf4k.mme_chunk_experts) * p_bf4k.mme_cap * 2048u * 4u;
+      CHECK(p_bf4k.uses_split_sram && !p_bf4k.mme_zero_overflow &&
+                p_bf4k.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+                p_bf4k.layout.x_buf_off >= p_bf4k.layout.inter_act_off + ia_bf4k &&
+                p_bf4k.layout.x_buf_off >= p_bf4k.layout.mme_chunk_dn_off + dn_bf4k,
+            "BF16 T=4096 activates Hot-Meta SRAM split & keeps Cold Phase-3 x_f32 disjoint");
       mx4k.mme_capacity = 128u;
       const auto p4k_128 = MoePlan::plan(mx4k);
       CHECK(p4k_128.mme_cap == 128u && p4k_128.mme_num_tiles == 383u &&

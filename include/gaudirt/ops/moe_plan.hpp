@@ -77,7 +77,8 @@ struct MoeConfig {
 // T=512 (Qwen3-30B-A3B) 100% inside 48 MiB on-chip SRAM with zero HBM scratch.
 struct MoeWorkspaceLayout {
   // Region A: persistent routing & grouping metadata
-  // (group_meta_off & pair_map_off are 0 / unallocated when HybridMme proves mme_zero_overflow)
+  // (group_meta_off & pair_map_off are 0 / unallocated when HybridMme proves mme_zero_overflow;
+  //  in split-SRAM mode all Region A metadata & scales live in hot_base, while mme_x_fp8 lives in cold_base)
   size_t group_meta_off = 0;
   size_t pair_map_off = 0;
   size_t topk_weights_off = 0;
@@ -87,19 +88,23 @@ struct MoeWorkspaceLayout {
   size_t mme_tile_exp_off = 0;
   size_t mme_mx4_flags13_off = 0;  // {align_up(ceil(2*I/256),64), E_local} INT32 (MXFP4 fast/exact tile flags)
   size_t mme_mx4_flags2_off = 0;   // {align_up(ceil(H/256),64),   E_local} INT32 (MXFP4 fast/exact tile flags)
-  size_t mme_x_fp8_off = 0;    // Region A pre-quantized FP8_143 x (shared with x_buf_off on MXFP4)
+  size_t mme_x_fp8_off = 0;    // Pre-quantized FP8_143 x (cold_base in split-SRAM mode; shared with x_buf_off on MXFP4)
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3;
-  // inter_act/inter_scale/pair_out and BlockFP8 x_buf are 0 / unallocated when mme_zero_overflow)
+  // inter_act/inter_scale/pair_out and BlockFP8 x_buf are 0 / unallocated when mme_zero_overflow;
+  // in split-SRAM mode logits & group_scratch live in hot_base, while Phase 3 streaming buffers live in cold_base)
   size_t inter_act_off = 0;    // FP32 for BF16/BlockFP8, FP8_143 for MXFP4
   size_t inter_scale_off = 0;  // {1, ceil(I/256), max_pairs} FP32 (MXFP4 VPU/ovf only)
-  size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8 VPU/ovf, SRAM-staged x_fp8 for MXFP4
-  size_t x_scale_off = 0;      // {1, T} FP32 (MXFP4 VPU/HybridMme & BlockFP8 HybridMme)
-  size_t logits_off = 0;
-  size_t group_scratch_off = 0;
-  size_t pair_out_off = 0;
+  size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8 VPU/ovf, x_fp8 for MXFP4 (cold_base in split-SRAM)
+  size_t x_scale_off = 0;      // {1, T} FP32 (hot_base in split-SRAM)
+  size_t logits_off = 0;       // Router logits [E, T] FP32 (hot_base in split-SRAM)
+  size_t group_scratch_off = 0;// Phase 1 radix routing scratch (hot_base in split-SRAM)
+  size_t pair_out_off = 0;     // Phase 3 VPU overflow pair outputs (cold_base in split-SRAM)
 
-  // HybridMme Phase 2 buffers (lifetime-disjoint from Phase 0/1 & Phase 3 overflow)
+  // HybridMme Phase 2 buffers (lifetime-disjoint from Phase 0/1 & Phase 3 overflow):
+  // In split-SRAM mode: 2-slot FP8 weights & per-chunk scales/col_scales live in hot_base (48 MiB SRAM)
+  // to eliminate concurrent HBM contention and scalar/scale reloads without shrinking chunk size B,
+  // while large linear-streaming tensors (out_acc, chunk_x, chunk_gu, chunk_dn, chunk_act) live in cold_base!
   size_t mme_out_acc_off = 0;
   size_t mme_w_slot0_off = 0;
   size_t mme_w_slot1_off = 0;
@@ -112,7 +117,8 @@ struct MoeWorkspaceLayout {
   size_t mme_chunk_ce13_off = 0;
   size_t mme_chunk_ce2_off = 0;
 
-  size_t total_bytes = 0;
+  size_t sram_bytes = 0;   // Hot SRAM bytes when uses_split_sram (== total_bytes if fits_in_sram, 0 if pure-HBM)
+  size_t total_bytes = 0;  // Cold HBM bytes when uses_split_sram (else unified single-domain total bytes)
 };
 
 // Pure-host MoE execution plan (zero Device / SCAL dependencies).
@@ -138,8 +144,10 @@ struct MoePlan {
   uint32_t mme_deq_w2_grp = 0;    // Tiles per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
 
   MoeWorkspaceLayout layout{};
-  size_t workspace_bytes = 0;
-  bool fits_in_sram = false;
+  size_t workspace_bytes = 0;       // Caller HBM workspace bytes when !fits_in_sram (or unified SRAM bytes when fits_in_sram)
+  size_t sram_workspace_bytes = 0;  // On-chip SRAM bytes required (== workspace_bytes if fits_in_sram; hot chunk bytes if uses_split_sram; 0 if pure-HBM)
+  bool fits_in_sram = false;        // True when complete workspace fits in SRAM (0 HBM workspace needed)
+  bool uses_split_sram = false;     // True when !fits_in_sram and Phase 2 hot buffers reside in SRAM while cold T-scaling buffers use hbm_workspace
 
   static MoePlan plan(const MoeConfig& cfg,
                       size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);

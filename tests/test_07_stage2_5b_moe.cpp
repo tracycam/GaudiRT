@@ -1705,10 +1705,14 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     cfg4k.act_mode = MoeActMode::SiLU;
     cfg4k.renormalize = true;
     const auto plan4k = MoePlan::plan(cfg4k);
+    const auto plan4k_hbm = MoePlan::plan(cfg4k, 0u);
     auto d_ws4k = dev.alloc_hbm(plan4k.workspace_bytes);
+    auto d_ws4k_hbm = dev.alloc_hbm(plan4k_hbm.workspace_bytes);
+    auto d_texp_rb = dev.alloc_hbm(static_cast<size_t>(plan4k.mme_num_tiles + 2u) * 4u);
 
     for (bool use_bias : {false, true}) {
       const char* tag = use_bias ? "Skew" : "Natural";
+      const size_t sram_off_before = (sram.used() + 255u) & ~size_t(255u);
       stream.begin_capture();
       moe_block(stream, cache, sram, plan4k,
                 d_x4k.addr(), d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
@@ -1720,10 +1724,18 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       stream.launch(ex4k);
       stream.sync();
 
-      // Read back exact routing & tile telemetry from device workspace (outside timing loop!)
+      // Read back exact routing & tile telemetry (from Hot SRAM via EDMA when uses_split_sram!)
       std::vector<int32_t> tile_exp(plan4k.mme_num_tiles + 2u);
-      dev.copy_d2h(tile_exp.data(), d_ws4k.addr() + plan4k.layout.mme_tile_exp_off,
-                   tile_exp.size() * 4u);
+      if (plan4k.uses_split_sram) {
+        const uint64_t texp_sram =
+            sram.base() + sram_off_before + plan4k.layout.mme_tile_exp_off;
+        stream.edma_copy(d_texp_rb.addr(), texp_sram, tile_exp.size() * 4u);
+        stream.sync();
+        dev.copy_d2h(tile_exp.data(), d_texp_rb.addr(), tile_exp.size() * 4u);
+      } else {
+        dev.copy_d2h(tile_exp.data(), d_ws4k.addr() + plan4k.layout.mme_tile_exp_off,
+                     tile_exp.size() * 4u);
+      }
       const int32_t any_ovf = tile_exp[plan4k.mme_num_tiles];
       const int32_t v_used  = tile_exp[plan4k.mme_num_tiles + 1u];
       std::vector<uint32_t> deq_per_exp(E, 0u);
@@ -1733,11 +1745,10 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       }
       const uint32_t max_deq = *std::max_element(deq_per_exp.begin(), deq_per_exp.end());
 
-      // Verify exact pruned GraphExec TPC op count & Phase 3 layout elision:
-      // MXFP4 pruned: 7 base (router_topk+quant_x+scan+4*vtile) + 3*4 chunks + 87 deq = 106 TPC ops
-      // (down from 110 unpruned: -k_vt_ovf -k_up -k_down -k_acc) and 0 bytes for Phase 3 buffers!
+      // Verify exact pruned GraphExec TPC op count, Phase 3 elision & Hot-SRAM/Cold-HBM split!
       const bool prune_ok =
-          plan4k.mme_zero_overflow &&
+          plan4k.mme_zero_overflow && plan4k.uses_split_sram && !plan4k.fits_in_sram &&
+          plan4k.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
           plan4k.layout.group_meta_off == 0u && plan4k.layout.pair_map_off == 0u &&
           plan4k.layout.inter_act_off == 0u && plan4k.layout.pair_out_off == 0u &&
           ex4k.num_tpc_ops() == 106u;
@@ -1757,12 +1768,27 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       std::vector<double> ref_chk;
       moe_block_ref_tokens(cfg4k, h_x4k, use_bias ? &h_skew_bias : nullptr, chk, true, ref_chk);
 
+      // Exact bit-for-bit parity against pure-HBM (sram_cap=0) across all 8,388,608 elements!
+      dev.memset_u32(d_o4k.addr(), 0x7FC27FC2u, static_cast<size_t>(T4K) * H * 2u);
+      moe_block(stream, cache, sram, plan4k_hbm,
+                d_x4k.addr(), d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
+                d_w13_mx4.addr(), d_w13_mx4_sc.addr(), d_w2_mx4.addr(), d_w2_mx4_sc.addr(),
+                d_x4k.addr(), d_o4k.addr(), d_ws4k_hbm.addr());
+      stream.sync();
+      std::vector<uint16_t> ho4k_hbm(static_cast<size_t>(T4K) * H);
+      dev.copy_d2h(ho4k_hbm.data(), d_o4k.addr(), ho4k_hbm.size() * 2u);
+      size_t split_diffs = 0u;
+      for (size_t i = 0; i < ho4k.size(); ++i) {
+        if (ho4k[i] != ho4k_hbm[i]) ++split_diffs;
+      }
+
       char lbl[96];
-      std::snprintf(lbl, sizeof(lbl), "3b. T=4096 MXFP4 %s (0 ovf, pruned, 100%% fin)", tag);
-      if (non_fin != 0u || any_ovf != 0 || !prune_ok) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "non_fin=%zu any_ovf=%d zero_ovf=%d tpc_ops=%zu",
-                      non_fin, any_ovf, plan4k.mme_zero_overflow ? 1 : 0, ex4k.num_tpc_ops());
+      std::snprintf(lbl, sizeof(lbl), "3b. T=4096 MXFP4 %s (split-SRAM, 0 ovf)", tag);
+      if (non_fin != 0u || any_ovf != 0 || !prune_ok || split_diffs != 0u) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "non_fin=%zu any_ovf=%d prune_ok=%d split_diffs=%zu tpc_ops=%zu",
+                      non_fin, any_ovf, prune_ok ? 1 : 0, split_diffs, ex4k.num_tpc_ops());
         fail_msg(lbl, msg);
       } else {
         verify_close_l2(lbl, got_chk, ref_chk, 6.0e-2, 0.25);
@@ -1780,17 +1806,75 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                                         static_cast<double>(K) * 3.0 * I * H);
       const double tflops = (flops / 1e12) / (ms * 1e-3);
       std::printf("  MXFP4 T=4096 %-7s | tile_m=%3u V_max=%3u v_used=%3d (avg_deq=%.2fx max=%u) "
-                  "act_rows=%5u/%5u tpc_ops=%zu ws=%.2fM ovf=%d | %6.2f ms | %5.2f T\n",
+                  "act_rows=%5u/%5u tpc=%zu sram=%.2fM hbm=%.2fM diffs=%zu ovf=%d | %6.2f ms | %5.2f T\n",
                   tag, plan4k.mme_cap, plan4k.mme_num_tiles, v_used,
                   static_cast<double>(v_used) / static_cast<double>(E), max_deq,
                   static_cast<uint32_t>(v_used) * plan4k.mme_cap,
                   plan4k.mme_num_tiles * plan4k.mme_cap,
-                  ex4k.num_tpc_ops(), plan4k.workspace_bytes / 1048576.0,
-                  any_ovf, ms, tflops);
+                  ex4k.num_tpc_ops(),
+                  plan4k.sram_workspace_bytes / 1048576.0,
+                  plan4k.workspace_bytes / 1048576.0,
+                  split_diffs, any_ovf, ms, tflops);
+    }
+
+    // 3b-split-guard: Verify split-workspace plan fails fast if remaining SRAM < sram_workspace_bytes
+    // and verify BF16 T=1024 split-SRAM with unpruned Phase 3 on 3-way x == residual == out!
+    {
+      bool threw_oom = false;
+      const size_t mk = sram.mark();
+      (void)sram.alloc(32ull * 1024 * 1024, 256u);  // Leaves only 16 MiB < 26.64 MiB required!
+      try {
+        moe_block(stream, cache, sram, plan4k,
+                  d_x4k.addr(), d_wr.addr(), AddrRef{},
+                  d_w13_mx4.addr(), d_w13_mx4_sc.addr(), d_w2_mx4.addr(), d_w2_mx4_sc.addr(),
+                  d_x4k.addr(), d_o4k.addr(), d_ws4k.addr());
+      } catch (const std::invalid_argument&) {
+        threw_oom = true;
+      }
+      sram.restore(mk);
+      if (threw_oom) {
+        std::printf("  [PASS] %-46s (insufficient remaining SRAM rejected cleanly)\n",
+                    "3b-guard. Split-SRAM Insufficient Arena Guard");
+      } else {
+        fail_msg("3b-guard. Split-SRAM Insufficient Arena Guard",
+                 "expected std::invalid_argument when SRAM < sram_workspace_bytes");
+      }
+
+      MoeConfig c_bf1k{};
+      c_bf1k.num_tokens = 1024u; c_bf1k.hidden_dim = H; c_bf1k.inter_dim = I;
+      c_bf1k.num_experts = E; c_bf1k.top_k = K;
+      c_bf1k.quant_mode = MoeQuantMode::BF16; c_bf1k.exec_mode = MoeExecMode::Auto;
+      const auto p_bf1k = MoePlan::plan(c_bf1k);
+      auto d_ws_bf1k = dev.alloc_hbm(p_bf1k.workspace_bytes);
+      auto d_bf_ip = dev.alloc_hbm(static_cast<size_t>(1024u) * H * 2u);
+      dev.copy_h2d(d_bf_ip.addr(), h_x4k.data(), static_cast<size_t>(1024u) * H * 2u);
+      moe_block(stream, cache, sram, p_bf1k,
+                d_bf_ip.addr(), d_wr.addr(), d_bias.addr(),
+                d_w13_bf16.addr(), AddrRef{}, d_w2_bf16.addr(), AddrRef{},
+                d_bf_ip.addr(), d_bf_ip.addr(), d_ws_bf1k.addr());
+      stream.sync();
+      std::vector<uint16_t> ho_bf(static_cast<size_t>(1024u) * H);
+      dev.copy_d2h(ho_bf.data(), d_bf_ip.addr(), ho_bf.size() * 2u);
+      size_t nf_bf = 0u;
+      for (uint16_t u : ho_bf) if (!std::isfinite(bf16_to_f32(u))) ++nf_bf;
+      const std::vector<uint32_t> chk_bf = {0u, 17u, 511u, 1023u};
+      std::vector<float> got_bf;
+      for (uint32_t t : chk_bf)
+        for (uint32_t h = 0; h < H; ++h)
+          got_bf.push_back(bf16_to_f32(ho_bf[static_cast<size_t>(t) * H + h]));
+      std::vector<double> ref_bf;
+      moe_block_ref_tokens(c_bf1k, h_x4k, &h_skew_bias, chk_bf, true, ref_bf);
+      if (!p_bf1k.uses_split_sram || nf_bf != 0u) {
+        fail_msg("3b-bf16. BF16 T=1024 Split-SRAM 3-way x==res==out",
+                 "expected uses_split_sram and 0 non-finite outputs");
+      } else {
+        verify_close_l2("3b-bf16. BF16 T=1024 Split-SRAM 3-way x==res==out",
+                        got_bf, ref_bf, 2.0e-2, 4.0e-2);
+      }
     }
 
     // 3b-fp8-ops: Also verify BlockFP8_128 zero-overflow pruning drops 5 TPC ops
-    // (6 base + 3*4 chunks + 87 deq = 105 TPC ops vs 110 unpruned) and prunes Phase 3 layout.
+    // (6 base + 3*4 chunks + 87 deq = 105 TPC ops vs 110 unpruned) and uses Hot-SRAM/Cold-HBM split.
     {
       MoeConfig cfg4k_fp8 = cfg4k;
       cfg4k_fp8.quant_mode = MoeQuantMode::BlockFP8_128;
@@ -1802,16 +1886,20 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                 d_w13_fp8.addr(), d_w13_sc.addr(), d_w2_fp8.addr(), d_w2_sc.addr(),
                 d_x4k.addr(), d_o4k.addr(), d_ws4k_fp8.addr());
       auto ex4k_fp8 = stream.end_capture();
-      if (p4k_fp8.mme_zero_overflow && ex4k_fp8.num_tpc_ops() == 105u &&
+      if (p4k_fp8.mme_zero_overflow && p4k_fp8.uses_split_sram &&
+          ex4k_fp8.num_tpc_ops() == 105u &&
+          p4k_fp8.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
           p4k_fp8.layout.group_meta_off == 0u && p4k_fp8.layout.pair_map_off == 0u &&
           p4k_fp8.layout.inter_act_off == 0u && p4k_fp8.layout.pair_out_off == 0u &&
           p4k_fp8.layout.x_buf_off == 0u) {
-        std::printf("  [PASS] %-46s (tpc_ops=%zu, ws=%.2f MiB, 0 Phase-3 bytes)\n",
-                    "3b-fp8. T=4096 BlockFP8 Phase3 Pruned Graph",
-                    ex4k_fp8.num_tpc_ops(), p4k_fp8.workspace_bytes / 1048576.0);
+        std::printf("  [PASS] %-46s (tpc_ops=%zu, sram=%.2fM, hbm=%.2fM)\n",
+                    "3b-fp8. T=4096 BlockFP8 Split-SRAM Pruned Graph",
+                    ex4k_fp8.num_tpc_ops(),
+                    p4k_fp8.sram_workspace_bytes / 1048576.0,
+                    p4k_fp8.workspace_bytes / 1048576.0);
       } else {
-        fail_msg("3b-fp8. T=4096 BlockFP8 Phase3 Pruned Graph",
-                 "unexpected TPC op count or unpruned Phase 3 offset");
+        fail_msg("3b-fp8. T=4096 BlockFP8 Split-SRAM Pruned Graph",
+                 "unexpected TPC op count, split flag, or unpruned Phase 3 offset");
       }
     }
   }
