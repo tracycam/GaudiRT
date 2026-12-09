@@ -65,6 +65,29 @@ uint64_t div_ceil_u64(uint64_t a, uint64_t b) {
   return (a == 0ull) ? 0ull : (1ull + (a - 1ull) / b);
 }
 
+uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* field_name) {
+  if (a != 0ull && b > std::numeric_limits<uint64_t>::max() / a) {
+    throw std::invalid_argument(
+        std::string("Gaudi2 MME layout 64-bit overflow in ") + field_name);
+  }
+  return a * b;
+}
+
+uint64_t checked_add_u64(uint64_t a, uint64_t b, const char* field_name) {
+  if (a > std::numeric_limits<uint64_t>::max() - b) {
+    throw std::invalid_argument(
+        std::string("Gaudi2 MME layout 64-bit overflow in ") + field_name);
+  }
+  return a + b;
+}
+
+uint64_t matrix_span_elems(uint32_t rows, uint32_t fcd, uint32_t ld,
+                           const char* field_name) {
+  const uint64_t row_off =
+      checked_mul_u64(static_cast<uint64_t>(rows - 1u), ld, field_name);
+  return checked_add_u64(row_off, fcd, field_name);
+}
+
 uint32_t checked_u32(uint64_t val, const char* field_name) {
   if (val > UINT32_MAX) {
     throw std::invalid_argument(
@@ -152,7 +175,8 @@ uint64_t a_sb_cachelines(const GeometrySpec& geo, uint32_t tile_m_eff,
 }
 
 bool is_b_ntb_cl_aligned(const GemmParams& p, uint32_t in_bytes) {
-  if ((static_cast<uint64_t>(p.N) * in_bytes) % kCachelineBytes != 0ull) {
+  const uint32_t eff_ldb = (p.ldb == 0u) ? p.N : p.ldb;
+  if ((static_cast<uint64_t>(eff_ldb) * in_bytes) % kCachelineBytes != 0ull) {
     return false;
   }
   // When addr_b is hot-patched, runtime base alignment is not fixed at compile
@@ -218,14 +242,17 @@ struct CoreTilePlan {
 };
 
 Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
+                              const GemmResolvedLayout& lay,
                               const CoreTilePlan& plan) {
   MmeDescRegs r{};
 
   const uint32_t N = p.N;
-  const uint32_t K_full = p.K;
+  const uint32_t eff_lda = lay.eff_lda;
+  const uint32_t eff_ldb = lay.eff_ldb;
+  const uint32_t eff_ldc = lay.eff_ldc;
   const uint32_t k_len = plan.k_len;
   const bool fp8_in = is_fp8(p.dtype_in);
-  const uint32_t in_bytes = mme_dtype_bytes(p.dtype_in);
+  const uint32_t in_bytes = lay.in_bytes;
 
   const uint32_t eff_m_steps = plan.active ? std::max(1u, plan.m_steps) : 1u;
   const uint32_t eff_n_steps = plan.active ? std::max(1u, plan.n_steps) : 1u;
@@ -241,11 +268,12 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
                           (eff_m_steps > 1u) && (eff_m_steps <= kSbMaxRepeatSteps) &&
                           (b_sb_cachelines(geo, p, fp8_in, k_len, in_bytes) <= kSbMaxCachelines);
 
-  // For trans_b (row-major B[N, K]), shift base_addr.b to col_base so each
-  // tiled activation only spans its own N-strip rows in 32-bit tensor fields.
+  // For trans_b (row-major B[N, K] with row stride eff_ldb), shift base_addr.b
+  // to col_base so each tiled activation only spans its own N-strip rows in
+  // 32-bit tensor fields.
   const uint64_t b_strip_byte_off =
       (plan.active && p.trans_b)
-          ? (static_cast<uint64_t>(plan.col_base) * K_full * in_bytes)
+          ? (static_cast<uint64_t>(plan.col_base) * eff_ldb * in_bytes)
           : 0ull;
 
   // 1. Base addresses (0xB008 .. 0xB024)
@@ -293,9 +321,10 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   r.ctrl.eus[0].raw = geo.eus_master;
   r.ctrl.eus[1].raw = geo.eus_slave;
 
-  // 5. Tensor A descriptor (0xB040 .. 0xB094): row-major A[batch, M, K]
+  // 5. Tensor A descriptor (0xB040 .. 0xB094): row-major A[batch, M, K] (row stride eff_lda)
   const uint32_t a_mat_elems = checked_u32(
-      static_cast<uint64_t>(eff_m_rows) * K_full, "tensor_a.valid_elements[1]");
+      matrix_span_elems(eff_m_rows, k_len, eff_lda, "tensor_a.valid_elements[1]"),
+      "tensor_a.valid_elements[1]");
   const uint32_t a_batch_total = checked_u32(
       (eff_batches > 1u && plan.stride_a > 0u)
           ? (static_cast<uint64_t>(eff_batches - 1u) * plan.stride_a + a_mat_elems)
@@ -303,7 +332,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
       "tensor_a.valid_elements[2]");
   const uint32_t a_streams = 2u * geo.a_sb_count;
   // 1w4h (hx2=1) splits 512 rows into two 256-row halves (SB{2,4}=rows 0..255,
-  // SB{3,1}=rows 256..511), each 4-way interleaved with spatial stride 4*K.
+  // SB{3,1}=rows 256..511), each 4-way interleaved with spatial stride 4*eff_lda.
   const uint32_t a_spatial_stride_rows =
       (geo.kind == MmeGeometry::G_1w4h) ? 4u : a_streams;
   r.tensor_a.valid_elements[0] = k_len;
@@ -312,8 +341,11 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   r.tensor_a.valid_elements[3] = a_batch_total;
   r.tensor_a.valid_elements[4] = a_batch_total;
   r.tensor_a.loop_stride[0] = 0u;
-  r.tensor_a.loop_stride[1] = checked_u32(
-      static_cast<uint64_t>(plan.m_tile_step) * K_full, "tensor_a.loop_stride[1]");
+  r.tensor_a.loop_stride[1] =
+      (eff_m_steps > 1u)
+          ? checked_u32(static_cast<uint64_t>(plan.m_tile_step) * eff_lda,
+                        "tensor_a.loop_stride[1]")
+          : 0u;
   r.tensor_a.loop_stride[2] = plan.stride_a;
   r.tensor_a.loop_stride[3] = a_batch_total;
   r.tensor_a.loop_stride[4] = a_batch_total;
@@ -322,13 +354,13 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   r.tensor_a.roi_size[2] = a_batch_total;
   r.tensor_a.roi_size[3] = a_batch_total;
   r.tensor_a.spatial_strides[0] = checked_u32(
-      static_cast<uint64_t>(a_spatial_stride_rows) * K_full,
+      static_cast<uint64_t>(a_spatial_stride_rows) * eff_lda,
       "tensor_a.spatial_strides[0]");
   r.tensor_a.spatial_strides[1] = a_mat_elems;
   r.tensor_a.spatial_strides[2] = a_batch_total;
   r.tensor_a.spatial_strides[3] = a_batch_total;
 
-  // 6. Tensor B descriptor (0xB098 .. 0xB0EC)
+  // 6. Tensor B descriptor (0xB098 .. 0xB0EC) (row stride eff_ldb)
   uint64_t b_mat_elems64 = 0ull;
   if (p.trans_b) {
     const uint64_t max_b_rows =
@@ -336,10 +368,10 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
     const uint64_t b_rows_avail =
         plan.active ? static_cast<uint64_t>(N - plan.col_base)
                     : static_cast<uint64_t>(N);
-    const uint64_t b_rows = std::min(b_rows_avail, max_b_rows);
-    b_mat_elems64 = b_rows * K_full;
+    const uint32_t b_rows = static_cast<uint32_t>(std::min(b_rows_avail, max_b_rows));
+    b_mat_elems64 = matrix_span_elems(b_rows, k_len, eff_ldb, "tensor_b.valid_elements[1]");
   } else {
-    b_mat_elems64 = static_cast<uint64_t>(k_len) * N;
+    b_mat_elems64 = matrix_span_elems(k_len, N, eff_ldb, "tensor_b.valid_elements[1]");
   }
   const uint32_t b_mat_elems =
       checked_u32(b_mat_elems64, "tensor_b.valid_elements[1]");
@@ -364,7 +396,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
     r.tensor_b.roi_size[2] = b_batch_total;
     r.tensor_b.roi_size[3] = b_batch_total;
     r.tensor_b.spatial_strides[0] = checked_u32(
-        fp8_in ? (2ull * N) : static_cast<uint64_t>(N),
+        fp8_in ? (2ull * eff_ldb) : static_cast<uint64_t>(eff_ldb),
         "tensor_b.spatial_strides[0]");
     r.tensor_b.spatial_strides[1] = b_mat_elems;
     r.tensor_b.spatial_strides[2] = b_batch_total;
@@ -376,9 +408,11 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
     r.tensor_b.valid_elements[3] = b_batch_total;
     r.tensor_b.valid_elements[4] = b_batch_total;
     r.tensor_b.loop_stride[0] = 0u;
-    r.tensor_b.loop_stride[1] = checked_u32(
-        static_cast<uint64_t>(plan.col_stride) * K_full,
-        "tensor_b.loop_stride[1]");
+    r.tensor_b.loop_stride[1] =
+        (eff_n_steps > 1u)
+            ? checked_u32(static_cast<uint64_t>(plan.col_stride) * eff_ldb,
+                          "tensor_b.loop_stride[1]")
+            : 0u;
     r.tensor_b.loop_stride[2] = plan.stride_b;
     r.tensor_b.loop_stride[3] = b_batch_total;
     r.tensor_b.loop_stride[4] = b_batch_total;
@@ -386,15 +420,16 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
     r.tensor_b.roi_size[1] = b_mat_elems;
     r.tensor_b.roi_size[2] = b_batch_total;
     r.tensor_b.roi_size[3] = b_batch_total;
-    r.tensor_b.spatial_strides[0] = K_full;
+    r.tensor_b.spatial_strides[0] = eff_ldb;
     r.tensor_b.spatial_strides[1] = b_mat_elems;
     r.tensor_b.spatial_strides[2] = b_batch_total;
     r.tensor_b.spatial_strides[3] = b_batch_total;
   }
 
-  // 7. Tensor COUT descriptor (0xB0F0 .. 0xB144)
+  // 7. Tensor COUT descriptor (0xB0F0 .. 0xB144) (row stride eff_ldc)
   const uint32_t c_mat_elems = checked_u32(
-      static_cast<uint64_t>(eff_m_rows) * N, "tensor_cout.valid_elements[1]");
+      matrix_span_elems(eff_m_rows, N, eff_ldc, "tensor_cout.valid_elements[1]"),
+      "tensor_cout.valid_elements[1]");
   const uint32_t c_batch_total = checked_u32(
       (eff_batches > 1u && plan.stride_c > 0u)
           ? (static_cast<uint64_t>(eff_batches - 1u) * plan.stride_c + c_mat_elems)
@@ -406,8 +441,11 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   r.tensor_cout.valid_elements[3] = c_batch_total;
   r.tensor_cout.valid_elements[4] = c_batch_total;
   r.tensor_cout.loop_stride[0] = plan.col_stride;
-  r.tensor_cout.loop_stride[1] = checked_u32(
-      static_cast<uint64_t>(plan.m_tile_step) * N, "tensor_cout.loop_stride[1]");
+  r.tensor_cout.loop_stride[1] =
+      (eff_m_steps > 1u)
+          ? checked_u32(static_cast<uint64_t>(plan.m_tile_step) * eff_ldc,
+                        "tensor_cout.loop_stride[1]")
+          : 0u;
   r.tensor_cout.loop_stride[2] = plan.stride_c;
   r.tensor_cout.loop_stride[3] = c_batch_total;
   r.tensor_cout.loop_stride[4] = c_batch_total;
@@ -416,7 +454,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   r.tensor_cout.roi_size[2] = c_batch_total;
   r.tensor_cout.roi_size[3] = c_batch_total;
   r.tensor_cout.spatial_strides[0] = checked_u32(
-      static_cast<uint64_t>(geo.cout_spatial_stride_rows) * N,
+      static_cast<uint64_t>(geo.cout_spatial_stride_rows) * eff_ldc,
       "tensor_cout.spatial_strides[0]");
   r.tensor_cout.spatial_strides[1] = c_mat_elems;
   r.tensor_cout.spatial_strides[2] = c_batch_total;
@@ -457,7 +495,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
             : s;
     r.agu_in[sb][slave].roi_base_offset[0] = 0u;
     r.agu_in[sb][slave].roi_base_offset[1] = checked_u32(
-        static_cast<uint64_t>(row_off) * K_full, "agu_in_a.roi_base_offset[1]");
+        static_cast<uint64_t>(row_off) * eff_lda, "agu_in_a.roi_base_offset[1]");
     r.agu_in[sb][slave].roi_base_offset[2] = 0u;
     r.agu_in[sb][slave].roi_base_offset[3] = oob_a;
     r.agu_in[sb][slave].roi_base_offset[4] = 0u;
@@ -482,7 +520,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
         }
       }
     } else {
-      // FP8: 128 cols per port, 2-row K-interleave (spatial_strides[0] = 2*N).
+      // FP8: 128 cols per port, 2-row K-interleave (spatial_strides[0] = 2*eff_ldb).
       if (geo.b_sb_count == 1u) {
         // 1w4h: SB0 master reads row 0 (cols 0..127), slave reads row 1 (cols 0..127).
         const uint8_t sb = geo.b_sbs[0];
@@ -490,7 +528,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
         r.agu_in[sb][0].roi_base_offset[1] = 0u;
         r.agu_in[sb][0].roi_base_offset[3] = oob_b;
         r.agu_in[sb][1].roi_base_offset[0] = plan.col_base;
-        r.agu_in[sb][1].roi_base_offset[1] = N;
+        r.agu_in[sb][1].roi_base_offset[1] = eff_ldb;
         r.agu_in[sb][1].roi_base_offset[3] = oob_b;
       } else {
         // 2w2h (b_sb_count=2): 1 fcd strip/half x 2 spatial rows
@@ -500,7 +538,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
           for (uint32_t i = 0; i < geo.b_sb_count; ++i) {
             const uint8_t sb = geo.b_sbs[i];
             const uint32_t fcd_idx = slave * fcd_per_half + (i / 2u);
-            const uint32_t row_off = (i % 2u) * N;
+            const uint32_t row_off = (i % 2u) * eff_ldb;
             r.agu_in[sb][slave].roi_base_offset[0] = checked_u32(
                 static_cast<uint64_t>(plan.col_base) +
                     static_cast<uint64_t>(fcd_idx) * 128ull,
@@ -520,7 +558,7 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
         const uint32_t n_row_rel = (slave * geo.b_sb_count + i) * 64u;
         r.agu_in[sb][slave].roi_base_offset[0] = 0u;
         r.agu_in[sb][slave].roi_base_offset[1] = checked_u32(
-            static_cast<uint64_t>(n_row_rel) * K_full,
+            static_cast<uint64_t>(n_row_rel) * eff_ldb,
             "agu_in_b.roi_base_offset[1]");
         r.agu_in[sb][slave].roi_base_offset[3] = oob_b;
       }
@@ -565,16 +603,16 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
     case MmeGeometry::G_2w2h:
       // 2 FCD x 2 spatial: master writes even rows, slave writes odd rows
       set_cout(0, 0,   0ull, 0ull);
-      set_cout(0, 1,   0ull, static_cast<uint64_t>(N));
+      set_cout(0, 1,   0ull, static_cast<uint64_t>(eff_ldc));
       set_cout(1, 0, 128ull, 0ull);
-      set_cout(1, 1, 128ull, static_cast<uint64_t>(N));
+      set_cout(1, 1, 128ull, static_cast<uint64_t>(eff_ldc));
       break;
     case MmeGeometry::G_1w4h:
       // 1 FCD x 4 spatial (hx2=1): 4 interleaved rows across {port0,port1} x {master,slave}
       set_cout(0, 0, 0ull, 0ull);
-      set_cout(0, 1, 0ull, 1ull * N);
-      set_cout(1, 0, 0ull, 2ull * N);
-      set_cout(1, 1, 0ull, 3ull * N);
+      set_cout(0, 1, 0ull, 1ull * eff_ldc);
+      set_cout(1, 0, 0ull, 2ull * eff_ldc);
+      set_cout(1, 1, 0ull, 3ull * eff_ldc);
       break;
     default:
       break;
@@ -788,43 +826,112 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
   return best;
 }
 
-std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
+GemmResolvedLayout resolve_gemm_layout(const GemmParams& p) {
   if (p.M == 0 || p.N == 0 || p.K == 0) {
     throw std::invalid_argument("GEMM dimensions M, N, K must be > 0");
   }
   if (p.batch == 0) {
     throw std::invalid_argument("GEMM batch size must be > 0");
   }
-  if (p.batch > 1u && p.stride_c == 0) {
-    throw std::invalid_argument("Batched GEMM cannot broadcast output stride_c == 0");
-  }
-  if ((!p.addr_a.is_patched() && p.addr_a.addr == 0) ||
-      (!p.addr_b.is_patched() && p.addr_b.addr == 0) ||
-      (!p.addr_c.is_patched() && p.addr_c.addr == 0)) {
-    throw std::invalid_argument("GEMM fixed tensor addresses must be non-zero");
-  }
   validate_mme_input_dtype(p.dtype_in);
   (void)to_mme_hw_dtype(p.dtype_out);
   if (p.accumulate) {
-    // Validates output dtype supports hardware AXI RMW reduction up front.
     (void)to_mme_reduction_dtype(p.dtype_out);
   }
-  const uint32_t in_bytes = mme_dtype_bytes(p.dtype_in);
-  const uint32_t out_bytes = mme_dtype_bytes(p.dtype_out);
   const uint32_t k_align = is_fp8(p.dtype_in) ? 16u : 8u;
   if (p.K % k_align != 0) {
     throw std::invalid_argument("GEMM K must be aligned to hardware CD granularity");
   }
 
-  const uint64_t sa64 =
-      (p.stride_a < 0) ? (static_cast<uint64_t>(p.M) * p.K)
-                       : static_cast<uint64_t>(p.stride_a);
-  const uint64_t sb64 =
-      (p.stride_b < 0) ? (static_cast<uint64_t>(p.K) * p.N)
-                       : static_cast<uint64_t>(p.stride_b);
-  const uint64_t sc64 =
-      (p.stride_c < 0) ? (static_cast<uint64_t>(p.M) * p.N)
-                       : static_cast<uint64_t>(p.stride_c);
+  const uint32_t b_rows = p.trans_b ? p.N : p.K;
+  const uint32_t b_fcd  = p.trans_b ? p.K : p.N;
+
+  GemmResolvedLayout lay{};
+  lay.in_bytes = mme_dtype_bytes(p.dtype_in);
+  lay.out_bytes = mme_dtype_bytes(p.dtype_out);
+  lay.eff_lda = (p.lda == 0u) ? p.K : p.lda;
+  lay.eff_ldb = (p.ldb == 0u) ? b_fcd : p.ldb;
+  lay.eff_ldc = (p.ldc == 0u) ? p.N : p.ldc;
+
+  if (lay.eff_lda < p.K) {
+    throw std::invalid_argument("GEMM lda must be 0 or >= K");
+  }
+  if (lay.eff_ldb < b_fcd) {
+    throw std::invalid_argument(
+        p.trans_b ? "GEMM ldb (trans_b=true) must be 0 or >= K"
+                  : "GEMM ldb (trans_b=false) must be 0 or >= N");
+  }
+  if (lay.eff_ldc < p.N) {
+    throw std::invalid_argument("GEMM ldc must be 0 or >= N");
+  }
+
+  lay.a_mat_elems = matrix_span_elems(p.M, p.K, lay.eff_lda, "A matrix span");
+  lay.b_mat_elems = matrix_span_elems(b_rows, b_fcd, lay.eff_ldb, "B matrix span");
+  lay.c_mat_elems = matrix_span_elems(p.M, p.N, lay.eff_ldc, "C matrix span");
+
+  lay.stride_a = (p.stride_a < 0)
+                     ? checked_mul_u64(p.M, lay.eff_lda, "default stride_a")
+                     : static_cast<uint64_t>(p.stride_a);
+  lay.stride_b = (p.stride_b < 0)
+                     ? checked_mul_u64(b_rows, lay.eff_ldb, "default stride_b")
+                     : static_cast<uint64_t>(p.stride_b);
+  lay.stride_c = (p.stride_c < 0)
+                     ? checked_mul_u64(p.M, lay.eff_ldc, "default stride_c")
+                     : static_cast<uint64_t>(p.stride_c);
+
+  if (p.batch > 1u) {
+    if (lay.stride_c == 0ull) {
+      throw std::invalid_argument("Batched GEMM cannot broadcast output stride_c == 0");
+    }
+    const uint64_t bm1 = static_cast<uint64_t>(p.batch - 1u);
+    const bool batch_major_ok = (lay.stride_c >= lay.c_mat_elems);
+    bool row_interleaved_ok = false;
+    if (lay.stride_c >= p.N) {
+      const uint64_t headroom = static_cast<uint64_t>(lay.eff_ldc - p.N);
+      row_interleaved_ok = (bm1 <= headroom / lay.stride_c);
+    }
+    if (!batch_major_ok && !row_interleaved_ok) {
+      throw std::invalid_argument(
+          "Batched GEMM output batches overlap: require stride_c >= (M - 1) * eff_ldc + N "
+          "(batch-major) or stride_c >= N && (batch - 1) * stride_c + N <= eff_ldc "
+          "(row-interleaved)");
+    }
+  }
+
+  const uint64_t bm1 = static_cast<uint64_t>(p.batch - 1u);
+  auto total_span_bytes = [&](uint64_t stride, uint64_t mat_elems,
+                              uint32_t elem_bytes, const char* name) -> size_t {
+    const uint64_t batch_off = checked_mul_u64(bm1, stride, name);
+    const uint64_t elems = checked_add_u64(batch_off, mat_elems, name);
+    const uint64_t bytes = checked_mul_u64(elems, elem_bytes, name);
+    if (bytes > std::numeric_limits<size_t>::max()) {
+      throw std::invalid_argument(std::string("GEMM byte span exceeds size_t in ") + name);
+    }
+    return static_cast<size_t>(bytes);
+  };
+  lay.a_span_bytes = total_span_bytes(lay.stride_a, lay.a_mat_elems, lay.in_bytes, "A span");
+  lay.b_span_bytes = total_span_bytes(lay.stride_b, lay.b_mat_elems, lay.in_bytes, "B span");
+  lay.c_span_bytes = total_span_bytes(lay.stride_c, lay.c_mat_elems, lay.out_bytes, "C span");
+  return lay;
+}
+
+std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
+  const GemmResolvedLayout lay = resolve_gemm_layout(p);
+  if ((!p.addr_a.is_patched() && p.addr_a.addr == 0) ||
+      (!p.addr_b.is_patched() && p.addr_b.addr == 0) ||
+      (!p.addr_c.is_patched() && p.addr_c.addr == 0)) {
+    throw std::invalid_argument("GEMM fixed tensor addresses must be non-zero");
+  }
+  const uint32_t in_bytes = lay.in_bytes;
+  const uint32_t out_bytes = lay.out_bytes;
+  const uint32_t eff_lda = lay.eff_lda;
+  const uint32_t eff_ldb = lay.eff_ldb;
+  const uint32_t eff_ldc = lay.eff_ldc;
+  const uint32_t k_align = is_fp8(p.dtype_in) ? 16u : 8u;
+
+  const uint64_t sa64 = lay.stride_a;
+  const uint64_t sb64 = lay.stride_b;
+  const uint64_t sc64 = lay.stride_c;
 
   const MmeGeometry resolved = select_mme_geometry(p);
   const GeometrySpec& geo = get_geo_spec(resolved);
@@ -846,9 +953,9 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
     max_batch_chunk = static_cast<uint32_t>(
         std::min<uint64_t>(max_batch_chunk, std::max<uint64_t>(1ull, max_steps)));
   };
-  clamp_batch_for_tensor(sa64, static_cast<uint64_t>(p.M) * p.K);
-  clamp_batch_for_tensor(sb64, static_cast<uint64_t>(p.K) * p.N);
-  clamp_batch_for_tensor(sc64, static_cast<uint64_t>(p.M) * p.N);
+  clamp_batch_for_tensor(sa64, lay.a_mat_elems);
+  clamp_batch_for_tensor(sb64, lay.b_mat_elems);
+  clamp_batch_for_tensor(sc64, lay.c_mat_elems);
 
   // Pick reuse axis using the exact same policy helper modeled by select_mme_geometry().
   const double a_cost = static_cast<double>(p.M) * p.K;
@@ -924,8 +1031,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
         p1.apply_relu = p.relu;
 
         MmeActivationPair pair{};
-        pair.mme[0] = build_core_desc(p, geo, p0);
-        pair.mme[1] = build_core_desc(p, geo, p1);
+        pair.mme[0] = build_core_desc(p, geo, lay, p0);
+        pair.mme[1] = build_core_desc(p, geo, lay, p1);
         acts.push_back(pair);
         return;
       }
@@ -939,7 +1046,7 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
         const uint64_t a_k_off = static_cast<uint64_t>(k0) * in_bytes;
         const uint64_t b_k_off =
             p.trans_b ? (static_cast<uint64_t>(k0) * in_bytes)
-                      : (static_cast<uint64_t>(k0) * p.N * in_bytes);
+                      : (static_cast<uint64_t>(k0) * eff_ldb * in_bytes);
 
         auto cfg_k = [&](CoreTilePlan cp) {
           cp.addr_a += a_k_off;
@@ -960,8 +1067,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
         };
 
         MmeActivationPair pair{};
-        pair.mme[0] = build_core_desc(p, geo, cfg_k(p0));
-        pair.mme[1] = build_core_desc(p, geo, cfg_k(p1));
+        pair.mme[0] = build_core_desc(p, geo, lay, cfg_k(p0));
+        pair.mme[1] = build_core_desc(p, geo, lay, cfg_k(p1));
         acts.push_back(pair);
       }
     };
@@ -1004,7 +1111,7 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
       const uint64_t m_step_rows =
           (total_n_tiles == 1u && !use_batch_split_m) ? (2ull * geo.tile_m)
                                                       : static_cast<uint64_t>(geo.tile_m);
-      const uint64_t max_row_elems = std::max<uint64_t>(p.K, p.N);
+      const uint64_t max_row_elems = std::max<uint64_t>(eff_lda, eff_ldc);
       const uint64_t max_rows_u32 = UINT32_MAX / max_row_elems;
       if (max_rows_u32 >= geo.tile_m) {
         const uint64_t fit_steps = (max_rows_u32 - geo.tile_m) / m_step_rows + 1ull;
@@ -1024,9 +1131,9 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
               std::min<uint64_t>(p.M - row0, span_rows));
 
           CoreTilePlan c0{};
-          c0.addr_a = base_a + static_cast<uint64_t>(row0) * p.K * in_bytes;
+          c0.addr_a = base_a + static_cast<uint64_t>(row0) * eff_lda * in_bytes;
           c0.addr_b = base_b;
-          c0.addr_c = base_c + static_cast<uint64_t>(row0) * p.N * out_bytes;
+          c0.addr_c = base_c + static_cast<uint64_t>(row0) * eff_ldc * out_bytes;
           c0.m_rows = rows_avail;
           c0.m_tile_step = geo.tile_m;
           c0.m_steps = m_steps;
@@ -1050,9 +1157,9 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
               static_cast<uint64_t>(m0_steps - 1u) * (2ull * geo.tile_m) + geo.tile_m;
 
           CoreTilePlan c0{};
-          c0.addr_a = base_a + static_cast<uint64_t>(row0) * p.K * in_bytes;
+          c0.addr_a = base_a + static_cast<uint64_t>(row0) * eff_lda * in_bytes;
           c0.addr_b = base_b;
-          c0.addr_c = base_c + static_cast<uint64_t>(row0) * p.N * out_bytes;
+          c0.addr_c = base_c + static_cast<uint64_t>(row0) * eff_ldc * out_bytes;
           c0.m_rows = static_cast<uint32_t>(
               std::min<uint64_t>(p.M - row0, span0));
           c0.m_tile_step = 2u * geo.tile_m;
@@ -1071,8 +1178,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
           if (m1_steps > 0u && row1 < p.M) {
             const uint64_t span1 =
                 static_cast<uint64_t>(m1_steps - 1u) * (2ull * geo.tile_m) + geo.tile_m;
-            c1.addr_a = base_a + static_cast<uint64_t>(row1) * p.K * in_bytes;
-            c1.addr_c = base_c + static_cast<uint64_t>(row1) * p.N * out_bytes;
+            c1.addr_a = base_a + static_cast<uint64_t>(row1) * eff_lda * in_bytes;
+            c1.addr_c = base_c + static_cast<uint64_t>(row1) * eff_ldc * out_bytes;
             c1.m_rows = static_cast<uint32_t>(
                 std::min<uint64_t>(p.M - row1, span1));
             c1.m_steps = m1_steps;
@@ -1101,9 +1208,9 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
                 std::min<uint64_t>(p.M - row0, span_rows));
 
             CoreTilePlan c0{};
-            c0.addr_a = base_a + static_cast<uint64_t>(row0) * p.K * in_bytes;
+            c0.addr_a = base_a + static_cast<uint64_t>(row0) * eff_lda * in_bytes;
             c0.addr_b = base_b;
-            c0.addr_c = base_c + static_cast<uint64_t>(row0) * p.N * out_bytes;
+            c0.addr_c = base_c + static_cast<uint64_t>(row0) * eff_ldc * out_bytes;
             c0.m_rows = rows_avail;
             c0.m_tile_step = geo.tile_m;
             c0.m_steps = m_steps;
@@ -1143,9 +1250,9 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
         for (uint32_t m0 = 0; m0 < p.M; m0 += 2u * geo.tile_m) {
           const uint32_t tm0 = std::min(geo.tile_m, p.M - m0);
           CoreTilePlan c0{};
-          c0.addr_a = base_a + static_cast<uint64_t>(m0) * p.K * in_bytes;
+          c0.addr_a = base_a + static_cast<uint64_t>(m0) * eff_lda * in_bytes;
           c0.addr_b = base_b;
-          c0.addr_c = base_c + static_cast<uint64_t>(m0) * p.N * out_bytes;
+          c0.addr_c = base_c + static_cast<uint64_t>(m0) * eff_ldc * out_bytes;
           c0.m_rows = tm0;
           c0.m_tile_step = geo.tile_m;
           c0.m_steps = 1u;
@@ -1163,8 +1270,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
           if (m1 < p.M) {
             CoreTilePlan c1 = c0;
             const uint32_t tm1 = std::min(geo.tile_m, p.M - m1);
-            c1.addr_a = base_a + static_cast<uint64_t>(m1) * p.K * in_bytes;
-            c1.addr_c = base_c + static_cast<uint64_t>(m1) * p.N * out_bytes;
+            c1.addr_a = base_a + static_cast<uint64_t>(m1) * eff_lda * in_bytes;
+            c1.addr_c = base_c + static_cast<uint64_t>(m1) * eff_ldc * out_bytes;
             c1.m_rows = tm1;
             c1.active = true;
             emit_pair(c0, c1);
@@ -1187,8 +1294,8 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
 
         for (uint32_t m0 = 0; m0 < p.M; m0 += geo.tile_m) {
           const uint32_t tm = std::min(geo.tile_m, p.M - m0);
-          const uint64_t a_strip = base_a + static_cast<uint64_t>(m0) * p.K * in_bytes;
-          const uint64_t c_strip = base_c + static_cast<uint64_t>(m0) * p.N * out_bytes;
+          const uint64_t a_strip = base_a + static_cast<uint64_t>(m0) * eff_lda * in_bytes;
+          const uint64_t c_strip = base_c + static_cast<uint64_t>(m0) * eff_ldc * out_bytes;
 
           const bool a_fits_full =
               a_sb_cachelines(geo, tm, p.K, in_bytes) <= kSbMaxCachelines;
@@ -1197,7 +1304,7 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
                                               : std::min(kSbMaxRepeatSteps, kMaxConvLoopSteps);
           if (p.trans_b) {
             // Ensure tiled B strip fits in uint32_t.
-            const uint64_t max_b_rows_u32 = UINT32_MAX / p.K;
+            const uint64_t max_b_rows_u32 = UINT32_MAX / eff_ldb;
             const uint64_t n_stride_tiles =
                 use_batch_split_n ? static_cast<uint64_t>(geo.tile_n)
                                   : (2ull * geo.tile_n);

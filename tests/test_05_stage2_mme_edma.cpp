@@ -1126,6 +1126,244 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ===========================================================================
+  // 9. L1 Strided 2D/3D Matrix Views (lda / ldb / ldc): Padding Sentinels,
+  //    All 3 Geometries, RMW Accumulate, K-Chunked Unaligned ldb, Interleaved
+  //    [T, H, D] Zero-Transpose BMM, PatchSlot Hot-Patch, and Overlap Rejection
+  // ===========================================================================
+  printf("\n[9] L1 Strided Matrix Views (lda / ldb / ldc)...\n");
+  {
+    auto run_strided_2d = [&](const char* label,
+                              uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t lda, uint32_t ldb, uint32_t ldc,
+                              DType dt_in, DType dt_out, bool trans_b,
+                              MmeGeometry geo, bool accumulate) -> bool {
+      const size_t in_b = dtype_size(dt_in);
+      const size_t out_b = dtype_size(dt_out);
+      const uint32_t b_rows = trans_b ? N : K;
+      const uint32_t b_cols = trans_b ? K : N;
+
+      std::vector<uint8_t> raw_a_compact, raw_b_compact;
+      std::vector<float> a_f32, b_f32;
+      fill_input_matrix(dt_in, static_cast<size_t>(M) * K, 31u, raw_a_compact, a_f32);
+      fill_input_matrix(dt_in, static_cast<size_t>(b_rows) * b_cols, 53u, raw_b_compact, b_f32);
+
+      // Poison every padding slot in A and B with signaling values (large/NaN) so any
+      // accidental read beyond [0..K) or [0..N/K) immediately blows up the output!
+      std::vector<uint8_t> raw_a(static_cast<size_t>(M) * lda * in_b, 0x7Fu);
+      for (uint32_t r = 0; r < M; ++r) {
+        std::memcpy(raw_a.data() + static_cast<size_t>(r) * lda * in_b,
+                    raw_a_compact.data() + static_cast<size_t>(r) * K * in_b,
+                    static_cast<size_t>(K) * in_b);
+      }
+      std::vector<uint8_t> raw_b(static_cast<size_t>(b_rows) * ldb * in_b, 0x7Fu);
+      for (uint32_t r = 0; r < b_rows; ++r) {
+        std::memcpy(raw_b.data() + static_cast<size_t>(r) * ldb * in_b,
+                    raw_b_compact.data() + static_cast<size_t>(r) * b_cols * in_b,
+                    static_cast<size_t>(b_cols) * in_b);
+      }
+
+      // Fill C padding [N..ldc) with NaN canary sentinel; fill active [0..N) with C0 (or NaN)
+      const size_t c_total_elems = static_cast<size_t>(M) * ldc;
+      std::vector<uint8_t> raw_c_init(c_total_elems * out_b, 0u);
+      std::vector<float> c0_f32(static_cast<size_t>(M) * N, 0.0f);
+      const uint16_t bf16_canary = 0x7FC1u;
+      const uint32_t f32_canary  = 0x7FC01234u;
+      for (uint32_t r = 0; r < M; ++r) {
+        for (uint32_t c = 0; c < ldc; ++c) {
+          const size_t off = (static_cast<size_t>(r) * ldc + c) * out_b;
+          if (c < N) {
+            const float v0 = accumulate
+                ? static_cast<float>(static_cast<int>((r * 11u + c * 7u) % 13u) - 6) * 0.25f
+                : 0.0f;
+            if (dt_out == DType::BF16) {
+              uint16_t bv = accumulate ? f32_to_bf16(v0) : bf16_canary;
+              std::memcpy(raw_c_init.data() + off, &bv, 2);
+              c0_f32[static_cast<size_t>(r) * N + c] = accumulate ? bf16_to_f32(bv) : 0.0f;
+            } else {
+              uint32_t fv = f32_canary;
+              if (accumulate) std::memcpy(&fv, &v0, 4);
+              std::memcpy(raw_c_init.data() + off, &fv, 4);
+              c0_f32[static_cast<size_t>(r) * N + c] = v0;
+            }
+          } else {
+            if (dt_out == DType::BF16) {
+              std::memcpy(raw_c_init.data() + off, &bf16_canary, 2);
+            } else {
+              std::memcpy(raw_c_init.data() + off, &f32_canary, 4);
+            }
+          }
+        }
+      }
+
+      auto d_a = dev->alloc_hbm(raw_a.size(), 256);
+      auto d_b = dev->alloc_hbm(raw_b.size(), 256);
+      auto d_c = dev->alloc_hbm(raw_c_init.size(), 256);
+      dev->copy_h2d(d_a.dev_addr, raw_a.data(), raw_a.size());
+      dev->copy_h2d(d_b.dev_addr, raw_b.data(), raw_b.size());
+      dev->copy_h2d(d_c.dev_addr, raw_c_init.data(), raw_c_init.size());
+
+      GemmParams p{};
+      p.addr_a = d_a.dev_addr; p.addr_b = d_b.dev_addr; p.addr_c = d_c.dev_addr;
+      p.M = M; p.N = N; p.K = K;
+      p.lda = lda; p.ldb = ldb; p.ldc = ldc;
+      p.dtype_in = dt_in; p.dtype_out = dt_out;
+      p.trans_b = trans_b; p.geometry = geo; p.accumulate = accumulate;
+      stream.gemm(p);
+      stream.sync();
+
+      std::vector<uint8_t> raw_c(raw_c_init.size());
+      dev->copy_d2h(raw_c.data(), d_c.dev_addr, raw_c.size());
+
+      // Check EVERY padding canary element [N..ldc) is bit-identical untouched!
+      size_t canary_corrupt = 0;
+      std::vector<uint8_t> raw_c_compact(static_cast<size_t>(M) * N * out_b);
+      for (uint32_t r = 0; r < M; ++r) {
+        std::memcpy(raw_c_compact.data() + static_cast<size_t>(r) * N * out_b,
+                    raw_c.data() + static_cast<size_t>(r) * ldc * out_b,
+                    static_cast<size_t>(N) * out_b);
+        for (uint32_t c = N; c < ldc; ++c) {
+          const size_t off = (static_cast<size_t>(r) * ldc + c) * out_b;
+          if (std::memcmp(raw_c.data() + off, raw_c_init.data() + off, out_b) != 0) {
+            ++canary_corrupt;
+          }
+        }
+      }
+      if (canary_corrupt != 0) {
+        printf("    FAIL %-42s padding canary corrupted: %zu elements!\n", label, canary_corrupt);
+        return false;
+      }
+
+      std::vector<float> c_f32;
+      unpack_output_to_f32(dt_out, raw_c_compact, c_f32);
+      const double atol = (dt_out == DType::FP32) ? 2e-2 : 0.25;
+      const double rtol = (dt_out == DType::FP32) ? 2e-3 : 2e-2;
+      auto res = gaudirt::test::check_gemm_ref(M, N, K, trans_b, a_f32, b_f32, c_f32,
+                                               atol, rtol, 1.0f, 0.0f,
+                                               accumulate ? &c0_f32 : nullptr, false);
+      return report_check(label, res, atol, rtol);
+    };
+
+    // 9a. All 3 geometries x (AB, ABT) x (BF16, FP8_143, FP32 out) + RMW accumulate + K-chunking
+    if (!run_strided_2d("9a-1 4w1h BF16 AB  37x100x96 ld(160,192,192)",
+                        37, 100, 96, 160, 192, 192, DType::BF16, DType::BF16, false, MmeGeometry::G_4w1h, false)) return 1;
+    if (!run_strided_2d("9a-2 4w1h FP8  ABT 64x520x128 ld(192,256,640)",
+                        64, 520, 128, 192, 256, 640, DType::FP8_143, DType::FP32, true, MmeGeometry::G_4w1h, false)) return 1;
+    if (!run_strided_2d("9a-3 2w2h BF16 AB  270x300x128 ld(192,384,512)",
+                        270, 300, 128, 192, 384, 512, DType::BF16, DType::BF16, false, MmeGeometry::G_2w2h, false)) return 1;
+    if (!run_strided_2d("9a-4 2w2h FP8  AB  140x200x128 ld(192,256,288)",
+                        140, 200, 128, 192, 256, 288, DType::FP8_143, DType::BF16, false, MmeGeometry::G_2w2h, false)) return 1;
+    if (!run_strided_2d("9a-5 1w4h BF16 ABT 517x96x128 ld(192,160,192)",
+                        517, 96, 128, 192, 160, 192, DType::BF16, DType::FP32, true, MmeGeometry::G_1w4h, false)) return 1;
+    if (!run_strided_2d("9a-6 1w4h FP8  AB  520x100x128 ld(160,192,160)",
+                        520, 100, 128, 160, 192, 160, DType::FP8_143, DType::BF16, false, MmeGeometry::G_1w4h, false)) return 1;
+    if (!run_strided_2d("9a-7 2w2h BF16 RMW-acc 130x190x128 ld(160,256,256)",
+                        130, 190, 128, 160, 256, 256, DType::BF16, DType::FP32, true, MmeGeometry::G_2w2h, true)) return 1;
+    if (!run_strided_2d("9a-8 Pitfall#12 unaligned ldb=258 K=2560 !trans_b",
+                        1024, 256, 2560, 2560, 258, 320, DType::BF16, DType::BF16, false, MmeGeometry::G_2w2h, false)) return 1;
+    if (!run_strided_2d("9a-9 K-chunk strided trans_b K=5120 ld(5184,5248,320)",
+                        256, 256, 5120, 5184, 5248, 320, DType::BF16, DType::BF16, true, MmeGeometry::G_2w2h, false)) return 1;
+
+    // 9b. Zero-transpose interleaved 3D [T, H, D] BMM + PatchSlot hot-patch replay!
+    //     For each head h in [0..H): C[t, h, :] = sum_k A[t, h, k] * B[h, :, k]^T
+    //     Reads A directly from [T, H, D] (lda=H*D, stride_a=D) and writes C directly
+    //     to [T, H, D] (ldc=H*D, stride_c=D) with ZERO transpose copy!
+    {
+      constexpr uint32_t T = 64u, H = 8u, D = 128u;
+      const size_t thd_elems = static_cast<size_t>(T) * H * D;
+      const size_t hdd_elems = static_cast<size_t>(H) * D * D;
+      std::vector<uint8_t> raw_a0, raw_a1, raw_b0, raw_b1;
+      std::vector<float> a0_f32, a1_f32, b0_f32, b1_f32;
+      fill_input_matrix(DType::BF16, thd_elems, 101u, raw_a0, a0_f32);
+      fill_input_matrix(DType::BF16, thd_elems, 211u, raw_a1, a1_f32);
+      fill_input_matrix(DType::BF16, hdd_elems, 307u, raw_b0, b0_f32);
+      fill_input_matrix(DType::BF16, hdd_elems, 401u, raw_b1, b1_f32);
+
+      auto d_a0 = dev->alloc_hbm(raw_a0.size(), 256);
+      auto d_a1 = dev->alloc_hbm(raw_a1.size(), 256);
+      auto d_b0 = dev->alloc_hbm(raw_b0.size(), 256);
+      auto d_b1 = dev->alloc_hbm(raw_b1.size(), 256);
+      auto d_c0 = dev->alloc_hbm(thd_elems * 4u, 256);
+      auto d_c1 = dev->alloc_hbm(thd_elems * 4u, 256);
+      dev->copy_h2d(d_a0.dev_addr, raw_a0.data(), raw_a0.size());
+      dev->copy_h2d(d_a1.dev_addr, raw_a1.data(), raw_a1.size());
+      dev->copy_h2d(d_b0.dev_addr, raw_b0.data(), raw_b0.size());
+      dev->copy_h2d(d_b1.dev_addr, raw_b1.data(), raw_b1.size());
+      dev->memset_u32(d_c0.dev_addr, 0x7FC01234u, thd_elems * 4u);
+      dev->memset_u32(d_c1.dev_addr, 0x7FC01234u, thd_elems * 4u);
+
+      stream.begin_capture();
+      AddrRef p_a = stream.param_addr();
+      AddrRef p_b = stream.param_addr();
+      AddrRef p_c = stream.param_addr();
+      GemmParams gp{};
+      gp.addr_a = p_a; gp.addr_b = p_b; gp.addr_c = p_c;
+      gp.M = T; gp.N = D; gp.K = D;
+      gp.batch = H;
+      gp.lda = H * D; gp.stride_a = D;
+      gp.ldb = D;     gp.stride_b = static_cast<int64_t>(D) * D;
+      gp.ldc = H * D; gp.stride_c = D;
+      gp.dtype_in = DType::BF16; gp.dtype_out = DType::FP32;
+      gp.trans_b = true;
+      stream.gemm(gp);
+      auto ex = stream.end_capture();
+
+      ex.set_addr(p_a, d_a0.dev_addr);
+      ex.set_addr(p_b, d_b0.dev_addr);
+      ex.set_addr(p_c, d_c0.dev_addr);
+      stream.launch(ex);
+      ex.set_addr(p_a, d_a1.dev_addr);
+      ex.set_addr(p_b, d_b1.dev_addr);
+      ex.set_addr(p_c, d_c1.dev_addr);
+      stream.launch(ex);
+      stream.sync();
+
+      auto verify_thd = [&](const char* tag, const std::vector<float>& a_all,
+                            const std::vector<float>& b_all, uint64_t c_dev) -> bool {
+        std::vector<float> c_all(thd_elems);
+        dev->copy_d2h(c_all.data(), c_dev, thd_elems * 4u);
+        for (uint32_t h = 0; h < H; ++h) {
+          std::vector<float> ah(T * D), bh(D * D), ch(T * D);
+          for (uint32_t t = 0; t < T; ++t) {
+            std::memcpy(ah.data() + t * D, a_all.data() + (t * H + h) * D, D * 4u);
+            std::memcpy(ch.data() + t * D, c_all.data() + (t * H + h) * D, D * 4u);
+          }
+          std::memcpy(bh.data(), b_all.data() + static_cast<size_t>(h) * D * D, D * D * 4u);
+          auto res = gaudirt::test::check_gemm_ref(T, D, D, true, ah, bh, ch, 2e-2, 2e-3);
+          if (!res.ok) {
+            printf("    FAIL %s head %u\n", tag, h);
+            return report_check(tag, res, 2e-2, 2e-3);
+          }
+        }
+        printf("    %-42s 8/8 heads exact FP64 -> OK\n", tag);
+        return true;
+      };
+      if (!verify_thd("9b-1 Interleaved [T=64,H=8,D=128] BMM r0", a0_f32, b0_f32, d_c0.dev_addr)) return 1;
+      if (!verify_thd("9b-2 Interleaved [T=64,H=8,D=128] BMM r1", a1_f32, b1_f32, d_c1.dev_addr)) return 1;
+    }
+
+    // 9c. Runtime rejection of overlapping batched output (M=2, N=2, K=16, ldc=4, batch=2, stride_c=4)
+    {
+      auto d_tmp = dev->alloc_hbm(4096, 256);
+      GemmParams bad{};
+      bad.addr_a = d_tmp.dev_addr; bad.addr_b = d_tmp.dev_addr; bad.addr_c = d_tmp.dev_addr;
+      bad.M = 2u; bad.N = 2u; bad.K = 16u;
+      bad.batch = 2u; bad.ldc = 4u; bad.stride_c = 4ll;
+      bool threw = false;
+      try {
+        stream.gemm(bad);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      if (!threw) {
+        printf("    FAIL 9c overlapping batched output (M=2,N=2,ldc=4,batch=2,sc=4) was NOT rejected!\n");
+        return 1;
+      }
+      printf("    %-42s threw invalid_argument -> OK\n",
+             "9c Overlap guard (M=2,N=2,ldc=4,b=2,sc=4)");
+    }
+  }
+
   printf("\n=== TEST 05 STAGE 2 MME + 5xEDMA PASSED ===\n");
   return 0;
 }

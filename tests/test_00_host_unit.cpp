@@ -1215,8 +1215,122 @@ int main() {
       CHECK(count_gemm_activations(qk) == build_gemm_activations(qk).size());
       CHECK(count_gemm_activations(qk) == 1u);
     }
+
+    // 7g. L1 strided 2D/3D matrix views (lda / ldb / ldc): validation, exact disjoint
+    //     output contract, tight spans, Pitfall #12 ldb alignment, and register encoding.
+    {
+      auto make_base = []() {
+        GemmParams p{};
+        p.addr_a = 0x100000ull; p.addr_b = 0x200000ull; p.addr_c = 0x300000ull;
+        p.M = 32u; p.N = 64u; p.K = 16u;
+        p.dtype_in = DType::BF16; p.dtype_out = DType::BF16;
+        return p;
+      };
+
+      // Reject lda < K, ldb < N (!trans_b), ldb < K (trans_b), ldc < N
+      {
+        auto p = make_base(); p.lda = 15u;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+      }
+      {
+        auto p = make_base(); p.trans_b = false; p.ldb = 63u;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+      }
+      {
+        auto p = make_base(); p.trans_b = true; p.ldb = 15u;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+      }
+      {
+        auto p = make_base(); p.ldc = 63u;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+      }
+
+      // Exact disjoint output contract counterexample: M=2, N=2, ldc=4, batch=2, stride_c=4
+      // Batch 1 row 0 writes [4,5], colliding with Batch 0 row 1 [4,5] -> MUST REJECT!
+      {
+        auto p = make_base();
+        p.M = 2u; p.N = 2u; p.K = 16u;
+        p.batch = 2u; p.ldc = 4u; p.stride_c = 4ll;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+        CHECK(throws_invalid([&] { (void)build_gemm_activations(p); }));
+      }
+      // Near-boundary batch-major overlap (stride_c = (M-1)*ldc + N - 1) -> REJECT; exact -> PASS
+      {
+        auto p = make_base();
+        p.M = 2u; p.N = 64u; p.K = 16u; p.batch = 2u; p.ldc = 128u;
+        p.stride_c = 191ll;  // Batch 1 row 0 hits elem 191 of Batch 0 row 1
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+        p.stride_c = 192ll;  // Disjoint: (2-1)*128 + 64 = 192
+        const auto lay = resolve_gemm_layout(p);
+        CHECK(lay.c_mat_elems == 192ull);
+        CHECK(lay.c_span_bytes == (192ull + 192ull) * 2ull);
+      }
+      // Near-boundary row-interleaved overlap: 9 heads of D=128 in ldc=1024 -> REJECT; 8 heads -> PASS
+      {
+        auto p = make_base();
+        p.M = 64u; p.N = 128u; p.K = 128u; p.trans_b = true;
+        p.lda = 1024u; p.stride_a = 128ll;
+        p.ldb = 1024u; p.stride_b = 128ll;
+        p.ldc = 1024u; p.stride_c = 128ll;
+        p.batch = 9u;
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+        p.batch = 8u;
+        const auto lay = resolve_gemm_layout(p);
+        // Tight span for [T=64, H=8, D=128] is EXACTLY 64 * 8 * 128 * 2 bytes!
+        CHECK(lay.a_span_bytes == 64ull * 8ull * 128ull * 2ull);
+        CHECK(lay.b_span_bytes == 128ull * 8ull * 128ull * 2ull);
+        CHECK(lay.c_span_bytes == 64ull * 8ull * 128ull * 2ull);
+        // Verify descriptor registers encode eff_lda/eff_ldb/eff_ldc cleanly
+        auto acts = build_gemm_activations(p);
+        CHECK(acts.size() == 1u);
+        hw::MmeDescRegs r{};
+        std::memcpy(&r, acts[0].mme[0].words.data(), sizeof(r));
+        CHECK(r.tensor_a.valid_elements[0] == 128u);
+        CHECK(r.tensor_a.valid_elements[1] == 63u * 1024u + 128u);
+        CHECK(r.tensor_a.spatial_strides[0] == 4u * 1024u);  // 2w2h: 4 streams * eff_lda
+        CHECK(r.tensor_b.spatial_strides[0] == 1024u);       // trans_b: eff_ldb
+        CHECK(r.tensor_cout.valid_elements[0] == 128u);
+        CHECK(r.tensor_cout.valid_elements[1] == 63u * 1024u + 128u);
+        CHECK(r.tensor_cout.spatial_strides[0] == 2u * 1024u);  // 2w2h: 2 * eff_ldc
+        CHECK(r.agu_cout[0][1].roi_base_offset[1] == 1024u);
+      }
+      // M=1 batched strided output with stride_c == N < ldc -> valid (single row per batch)
+      {
+        auto p = make_base();
+        p.M = 1u; p.N = 64u; p.K = 16u; p.batch = 4u; p.ldc = 128u; p.stride_c = 64ll;
+        const auto lay = resolve_gemm_layout(p);
+        CHECK(lay.c_mat_elems == 64ull);
+        CHECK(lay.c_span_bytes == (3ull * 64ull + 64ull) * 2ull);
+      }
+      // Pitfall #12: !trans_b B-SB CL alignment must check eff_ldb, NOT logical N!
+      {
+        auto p = make_base();
+        p.M = 1024u; p.N = 256u; p.K = 2560u;
+        p.trans_b = false; p.geometry = MmeGeometry::G_2w2h;
+        // Aligned N=256 with unaligned ldb=258 (516B % 128 != 0) MUST K-chunk (>1 act)!
+        p.ldb = 258u;
+        CHECK(count_gemm_activations(p) > 1u);
+        // Unaligned N=254 with aligned ldb=256 (512B % 128 == 0) fits in 1 act!
+        p.N = 254u; p.ldb = 256u;
+        CHECK(count_gemm_activations(p) == 1u);
+      }
+      // Default stride_c < 0 with explicit ldc uses M * eff_ldc
+      {
+        auto p = make_base();
+        p.M = 16u; p.N = 64u; p.K = 16u; p.batch = 3u; p.ldc = 96u; p.stride_c = -1;
+        const auto lay = resolve_gemm_layout(p);
+        CHECK(lay.stride_c == 16ull * 96ull);
+        CHECK(lay.c_span_bytes == (2ull * 16ull * 96ull + 15ull * 96ull + 64ull) * 2ull);
+      }
+      // Overflow guard on huge stride_c
+      {
+        auto p = make_base();
+        p.batch = 4u; p.stride_c = std::numeric_limits<int64_t>::max();
+        CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
+      }
+    }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a Hardening) ===\n");
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided) ===\n");
   return 0;
 }

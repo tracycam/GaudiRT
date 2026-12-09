@@ -48,14 +48,29 @@ struct GemmParams {
   bool accumulate = false;
 
   // Native 3D Batched GEMM via hardware OUTER_LOOP (batch == 1 is standard 2D GEMM).
+  // Supports strided 2D/3D matrix views with contiguous innermost elements.
+  //
+  // Leading dimensions (row strides in ELEMENTS, 0 = contiguous default):
+  //   A[batch, M, K]    : eff_lda = (lda == 0 ? K : lda), requires eff_lda >= K
+  //   B[batch, K, N]    : (!trans_b) eff_ldb = (ldb == 0 ? N : ldb), requires eff_ldb >= N
+  //   B^T[batch, N, K]  : ( trans_b) eff_ldb = (ldb == 0 ? K : ldb), requires eff_ldb >= K
+  //   C[batch, M, N]    : eff_ldc = (ldc == 0 ? N : ldc), requires eff_ldc >= N
+  //
   // Batch strides are in ELEMENTS:
-  //   < 0 : contiguous default (M*K for A, K*N for B, M*N for C)
+  //   < 0 : contiguous default (M*eff_lda for A, (trans_b ? N : K)*eff_ldb for B, M*eff_ldc for C)
   //  == 0 : broadcast across batches (valid for A or B; disallowed for C when batch > 1)
-  //   > 0 : explicit strided batch layout
+  //   > 0 : explicit strided batch layout. For batch > 1, output batches must be
+  //         disjoint under one of the two standard non-overlapping 3D layouts:
+  //           - Batch-major [B, M, N]: stride_c >= (M - 1) * eff_ldc + N
+  //           - Row-interleaved [M, B, N] (e.g. [T, H, D]):
+  //               stride_c >= N && (batch - 1) * stride_c + N <= eff_ldc
   uint32_t batch = 1;
   int64_t stride_a = -1;
   int64_t stride_b = -1;
   int64_t stride_c = -1;
+  uint32_t lda = 0;
+  uint32_t ldb = 0;
+  uint32_t ldc = 0;
 
   MmeGeometry geometry = MmeGeometry::Auto;
 

@@ -1019,34 +1019,16 @@ void Graph::add_gemm(const GemmParams& params) {
   impl_->validate_addr_ref(params.addr_b);
   impl_->validate_addr_ref(params.addr_c);
 
+  const GemmResolvedLayout lay = resolve_gemm_layout(params);
   auto acts = build_gemm_activations(params);
   if (impl_->mme_ops.size() + acts.size() > 8191u) {
     throw std::runtime_error("Graph exceeds 8191 MME virtual SOB limit");
   }
 
-  const size_t in_b = dtype_size(params.dtype_in);
-  const size_t out_b = dtype_size(params.dtype_out);
-  const uint64_t batch_m1 = params.batch > 1u ? static_cast<uint64_t>(params.batch - 1u) : 0ull;
-  const uint64_t sa = (params.stride_a < 0)
-                          ? (static_cast<uint64_t>(params.M) * params.K)
-                          : static_cast<uint64_t>(params.stride_a);
-  const uint64_t sb = (params.stride_b < 0)
-                          ? (static_cast<uint64_t>(params.N) * params.K)
-                          : static_cast<uint64_t>(params.stride_b);
-  const uint64_t sc = (params.stride_c < 0)
-                          ? (static_cast<uint64_t>(params.M) * params.N)
-                          : static_cast<uint64_t>(params.stride_c);
-  const size_t a_bytes = static_cast<size_t>(
-      (batch_m1 * sa + static_cast<uint64_t>(params.M) * params.K) * in_b);
-  const size_t b_bytes = static_cast<size_t>(
-      (batch_m1 * sb + static_cast<uint64_t>(params.N) * params.K) * in_b);
-  const size_t c_bytes = static_cast<size_t>(
-      (batch_m1 * sc + static_cast<uint64_t>(params.M) * params.N) * out_b);
-
-  const detail::Interval c_iv = detail::Interval::make(params.addr_c, c_bytes);
+  const detail::Interval c_iv = detail::Interval::make(params.addr_c, lay.c_span_bytes);
   std::vector<detail::Interval> reads = {
-      detail::Interval::make(params.addr_a, a_bytes),
-      detail::Interval::make(params.addr_b, b_bytes),
+      detail::Interval::make(params.addr_a, lay.a_span_bytes),
+      detail::Interval::make(params.addr_b, lay.b_span_bytes),
   };
   if (params.accumulate) {
     // Hardware AXI RMW (C += A @ B) reads existing C before writing it.

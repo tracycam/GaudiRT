@@ -26,6 +26,26 @@ struct MmeActivationPair {
   Gaudi2MmeDesc mme[2];
 };
 
+// Single source of truth for validated strided 2D/3D GEMM layout and exact
+// accessed byte spans (shared by MME descriptor emission and Graph HazardEngine).
+struct GemmResolvedLayout {
+  uint32_t in_bytes = 0;
+  uint32_t out_bytes = 0;
+  uint32_t eff_lda = 0;
+  uint32_t eff_ldb = 0;
+  uint32_t eff_ldc = 0;
+  uint64_t stride_a = 0;
+  uint64_t stride_b = 0;
+  uint64_t stride_c = 0;
+  uint64_t a_mat_elems = 0;
+  uint64_t b_mat_elems = 0;
+  uint64_t c_mat_elems = 0;
+  size_t a_span_bytes = 0;
+  size_t b_span_bytes = 0;
+  size_t c_span_bytes = 0;
+};
+
+GemmResolvedLayout resolve_gemm_layout(const GemmParams& p);
 std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p);
 
 }  // namespace gaudirt
