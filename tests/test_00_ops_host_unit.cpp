@@ -725,23 +725,26 @@ void test_attention_and_argmax_plan() {
       const auto mx256 = MoePlan::plan(mx);
       CHECK(mx256.resolved_mode == MoeExecMode::HybridMme && mx256.fits_in_sram &&
                 mx256.workspace_bytes <= 48ull * 1024 * 1024 &&
+                mx256.mme_deq_w13_grp == 4u && mx256.mme_deq_w2_grp == 8u &&
                 mx256.layout.mme_w_slot1_off > mx256.layout.mme_w_slot0_off,
-            "MXFP4 T=256 Auto picks HybridMme 2-slot SRAM Ping-Pong <= 48 MiB");
+            "MXFP4 T=256 Auto picks HybridMme 2-slot FP8 SRAM Ping-Pong (w13g=4,w2g=8) <= 48 MiB");
 
       mx.num_tokens = 512;
       const auto mx512 = MoePlan::plan(mx);
       CHECK(mx512.resolved_mode == MoeExecMode::HybridMme && mx512.fits_in_sram &&
                 mx512.workspace_bytes <= 48ull * 1024 * 1024 &&
+                mx512.mme_deq_w13_grp == 4u && mx512.mme_deq_w2_grp == 8u &&
                 mx512.layout.mme_w_slot1_off > mx512.layout.mme_w_slot0_off,
-            "MXFP4 T=512 Auto picks HybridMme 2-slot SRAM Ping-Pong <= 48 MiB");
+            "MXFP4 T=512 Auto picks HybridMme 2-slot FP8 SRAM Ping-Pong (w13g=4,w2g=8) <= 48 MiB");
 
-      // Phase 3 overflow backup & inter_act are BF16 (2B/elem), strictly disjoint from scatter_live_end!
-      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 2u;
-      const size_t dn512 =
-          static_cast<size_t>(mx512.mme_chunk_experts) * mx512.mme_cap * 2048u * 4u;
-      CHECK(mx512.layout.x_buf_off >= mx512.layout.inter_act_off + ia512 &&
-                mx512.layout.x_buf_off >= mx512.layout.mme_chunk_dn_off + dn512,
-            "MXFP4 HybridMme Phase 3 BF16 backup placed cleanly after scatter_live_end");
+      // Pre-quantized FP8 x_buf + x_scale live in Region A (strictly before Phase 2/3 shared_base),
+      // while Phase 3 inter_act + inter_scale live cleanly in shared_base!
+      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 1u;
+      CHECK(mx512.layout.x_scale_off >= mx512.layout.x_buf_off + 512u * 2048u &&
+                mx512.layout.mme_out_acc_off >= mx512.layout.x_scale_off + 512u * 4u &&
+                mx512.layout.inter_act_off >= mx512.layout.x_scale_off + 512u * 4u &&
+                mx512.layout.inter_scale_off >= mx512.layout.inter_act_off + ia512,
+            "MXFP4 HybridMme Region A FP8 x_buf/x_scale disjoint from Phase 2 & Phase 3");
 
       // Non-256-aligned 32-multiple shapes (H=448, I=672) must plan cleanly for both modes!
       MoeConfig mx_tail{};

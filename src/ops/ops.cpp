@@ -1815,16 +1815,17 @@ void cast_bf16_to_f32_internal(Stream& stream, KernelCache& cache,
   launch_pointwise(stream, cache, spec, {in_bf16}, {out_f32}, rows, cols);
 }
 
-void copy_bf16_to_ws_internal(Stream& stream, KernelCache& cache,
-                              AddrRef in_bf16, AddrRef out_bf16,
-                              uint32_t rows, uint32_t cols) {
-  const TpcKernel& k_copy = cache.load_aot("moe/moe_copy_bf16_ovf");
+void quant_bf16_to_fp8_ws_internal(Stream& stream, KernelCache& cache,
+                                   AddrRef in_bf16, AddrRef out_fp8, AddrRef out_scale,
+                                   uint32_t rows, uint32_t cols) {
+  const TpcKernel& k_quant = cache.load_aot("moe/moe_quant_bf16_to_fp8_ovf");
   TpcLaunchParams lp = make_row_launch(rows);
-  lp.srfs = {SrfArg(0u)};  // conditional = 0 (unconditional HBM -> SRAM stage)
-  stream.tpc(k_copy,
+  lp.srfs = {SrfArg(0u)};  // conditional = 0 (unconditional HBM -> SRAM FP8 stage)
+  stream.tpc(k_quant,
              {TensorDesc::read(in_bf16, DType::BF16, {cols, rows}),
               TensorDesc::read(in_bf16, DType::BF16, {1u, 1u}),
-              TensorDesc::write(out_bf16, DType::BF16, {cols, rows})},
+              TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
+              TensorDesc::write(out_scale, DType::FP32, {1u, rows})},
              lp);
 }
 
@@ -1837,6 +1838,17 @@ struct MoeWeightDescs {
   TensorDesc w2_sc;
 };
 
+TensorDesc make_mxfp4_weight_desc(AddrRef w, uint32_t N, uint32_t K, uint32_t E,
+                                  bool allow_4d = true) {
+  // Gaudi2 LD_TNSR UNPCK_4_TO_8 reads 256B and unpacks [0..127] into bits[3:0] and
+  // [128..255] into bits[7:4]. Viewing 256-aligned {N/2, K, E} (N > 256) as bit-identical
+  // 4D {128, N/256, K, E} makes hardware OOB zero-padding clear bits[7:4] at 0 VPU cycles!
+  if (allow_4d && N > 256u && (N % 256u) == 0u) {
+    return TensorDesc::read(w, DType::UINT8, {128u, N / 256u, K, E});
+  }
+  return TensorDesc::read(w, DType::UINT8, {N / 2u, K, E});
+}
+
 MoeWeightDescs make_moe_weight_descs(MoeQuantMode qmode,
                                      AddrRef w13, AddrRef w13_scale,
                                      AddrRef w2, AddrRef w2_scale,
@@ -1844,9 +1856,10 @@ MoeWeightDescs make_moe_weight_descs(MoeQuantMode qmode,
   const uint32_t N13 = 2u * I;
   if (qmode == MoeQuantMode::MXFP4) {
     return {
-        TensorDesc::read(w13, DType::UINT8, {N13, H / 2u, E}),
+        // VPU up_act accesses Gate at n0 = 0..I and Up at n0 = I..2*I; require I % 256 == 0 for 4D.
+        make_mxfp4_weight_desc(w13, N13, H, E, (I % 256u) == 0u),
         TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E}),
-        TensorDesc::read(w2, DType::UINT8, {H, I / 2u, E}),
+        make_mxfp4_weight_desc(w2, H, I, E, true),
         TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E}),
     };
   }
@@ -1887,7 +1900,8 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                                   AddrRef w2, AddrRef w2_scale,
                                   AddrRef residual, uint32_t res_mode,
                                   AddrRef out,
-                                  bool emit_x_cast) {
+                                  bool emit_x_cast,
+                                  bool emit_group = true) {
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const uint32_t T = cfg.num_tokens;
@@ -1895,33 +1909,36 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
   const uint32_t I = cfg.inter_dim;
   const uint32_t K = cfg.top_k;
   const uint32_t E = plan.local_experts;
+  const uint32_t n_ib = div_ceil(I, 256u);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
 
-  const AddrRef ws_group_meta = ws_base + static_cast<int64_t>(lay.group_meta_off);
-  const AddrRef ws_pair_map   = ws_base + static_cast<int64_t>(lay.pair_map_off);
-  const AddrRef ws_inter_act  = ws_base + static_cast<int64_t>(lay.inter_act_off);
-  const AddrRef ws_x_buf      = ws_base + static_cast<int64_t>(lay.x_buf_off);
-  const AddrRef ws_scratch    = ws_base + static_cast<int64_t>(lay.group_scratch_off);
-  const AddrRef ws_pair_out   = ws_base + static_cast<int64_t>(lay.pair_out_off);
+  const AddrRef ws_group_meta  = ws_base + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map    = ws_base + static_cast<int64_t>(lay.pair_map_off);
+  const AddrRef ws_inter_act   = ws_base + static_cast<int64_t>(lay.inter_act_off);
+  const AddrRef ws_inter_scale = ws_base + static_cast<int64_t>(lay.inter_scale_off);
+  const AddrRef ws_x_buf       = ws_base + static_cast<int64_t>(lay.x_buf_off);
+  const AddrRef ws_x_scale     = ws_base + static_cast<int64_t>(lay.x_scale_off);
+  const AddrRef ws_scratch     = ws_base + static_cast<int64_t>(lay.group_scratch_off);
+  const AddrRef ws_pair_out    = ws_base + static_cast<int64_t>(lay.pair_out_off);
 
-  const TpcKernel& k_group = cache.load_aot("moe/moe_group_pairs_i32");
-  const TpcKernel& k_up    = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
-  const TpcKernel& k_down  = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
-  const TpcKernel& k_acc   = cache.load_aot(
+  const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
+  const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
+  const TpcKernel& k_acc  = cache.load_aot(
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
 
-  // 1. Stage x into SRAM workspace (cast BF16->FP32 for BF16/FP8; BF16 copy for MXFP4 so
-  //    v_bf16_ld_g hits 48 MiB SRAM instead of HBM). For moe_block this overlaps Router GEMM.
+  // 1. Stage x into SRAM workspace (cast BF16->FP32 for BF16/FP8; quantize BF16->FP8_143 for MXFP4
+  //    so 256-lane v_f8_ld_g hits on-chip SRAM!). For moe_block this overlaps Router GEMM or fuses into T=1.
   if (emit_x_cast) {
     if (is_mxfp4) {
-      copy_bf16_to_ws_internal(stream, cache, x_bf16, ws_x_buf, T, H);
+      quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_buf, ws_x_scale, T, H);
     } else {
       cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_buf, T, H);
     }
   }
 
-  // 2. O(E + T*K) expert grouper (10.25 KiB on-core SLM fast path when E<=512 & P<=2048).
-  {
+  // 2. O(E + T*K) expert grouper (skipped on T=1 moe_block where TopK fuses grouping directly).
+  if (emit_group) {
+    const TpcKernel& k_group = cache.load_aot("moe/moe_group_pairs_i32");
     TpcLaunchParams lp{};
     lp.grid = {1u, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
@@ -1942,7 +1959,6 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
   // 3. 24-core cyclic Gate+Up projection + fused gated activation -> inter_act [P, i_pad].
   const MoeWeightDescs wd = make_moe_weight_descs(
       cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
-  const DType act_dt = is_mxfp4 ? DType::BF16 : DType::FP32;
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
@@ -1952,30 +1968,54 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
         SrfArg::f32(cfg.clamp_limit),
         SrfArg(kNumTpcCores),
     };
-    stream.tpc(k_up,
-               {TensorDesc::read(ws_x_buf, act_dt, {H, T}),
-                wd.w13,
-                wd.w13_sc,
-                TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::write(ws_inter_act, act_dt, {plan.i_pad, plan.max_pairs})},
-               lp);
+    if (is_mxfp4) {
+      stream.tpc(k_up,
+                 {TensorDesc::read(ws_x_buf, DType::FP8_143, {H, T}),
+                  TensorDesc::read(ws_x_scale, DType::FP32, {1u, T}),
+                  wd.w13,
+                  wd.w13_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_inter_act, DType::FP8_143, {plan.i_pad, plan.max_pairs}),
+                  TensorDesc::write(ws_inter_scale, DType::FP32, {1u, n_ib, plan.max_pairs})},
+                 lp);
+    } else {
+      stream.tpc(k_up,
+                 {TensorDesc::read(ws_x_buf, DType::FP32, {H, T}),
+                  wd.w13,
+                  wd.w13_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_inter_act, DType::FP32, {plan.i_pad, plan.max_pairs})},
+                 lp);
+    }
   }
 
   // 4. 24-core cyclic N-256 Down projection + fused routing weight scaling -> pair_out [P, h_pad] FP32.
-  //    Reuses Region C ({x_buf, logits, scratch} are dead); HazardEngine tracks WAR cleanly.
+  //    Reuses Region C ({x_buf, [x_scale], logits, scratch} are dead); HazardEngine tracks WAR cleanly.
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
     lp.srfs = {SrfArg(I), SrfArg(kNumTpcCores)};
-    stream.tpc(k_down,
-               {TensorDesc::read(ws_inter_act, act_dt, {plan.i_pad, plan.max_pairs}),
-                wd.w2,
-                wd.w2_sc,
-                TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::read(topk_weights, DType::FP32, {K, T}),
-                TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
-               lp);
+    if (is_mxfp4) {
+      stream.tpc(k_down,
+                 {TensorDesc::read(ws_inter_act, DType::FP8_143, {plan.i_pad, plan.max_pairs}),
+                  TensorDesc::read(ws_inter_scale, DType::FP32, {1u, n_ib, plan.max_pairs}),
+                  wd.w2,
+                  wd.w2_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                  TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
+                 lp);
+    } else {
+      stream.tpc(k_down,
+                 {TensorDesc::read(ws_inter_act, DType::FP32, {plan.i_pad, plan.max_pairs}),
+                  wd.w2,
+                  wd.w2_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                  TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
+                 lp);
+    }
   }
 
   // 5. 24-core deterministic token-parallel reduction over pair_out (+ fused residual) -> out [T, H].
@@ -2008,7 +2048,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               AddrRef w13, AddrRef w13_scale,
                               AddrRef w2, AddrRef w2_scale,
                               AddrRef residual, uint32_t res_mode,
-                              AddrRef out) {
+                              AddrRef out,
+                              bool emit_x_quant = true) {
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const uint32_t T = cfg.num_tokens;
@@ -2021,107 +2062,200 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const uint32_t tok_stride = plan.mme_tok_stride;
   const uint32_t pair_stride = plan.mme_pair_stride;
   const uint32_t B = plan.mme_chunk_experts;
+  const uint32_t n_ib = div_ceil(I, 256u);
   const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool needs_dequant = is_fp8 || is_mxfp4;
+  const DType mme_dt = is_mxfp4 ? DType::FP8_143 : DType::BF16;
+  const int64_t mme_elem_sz = is_mxfp4 ? 1ll : 2ll;
 
   const AddrRef ws_group_meta    = ws_base + static_cast<int64_t>(lay.group_meta_off);
   const AddrRef ws_pair_map      = ws_base + static_cast<int64_t>(lay.pair_map_off);
   const AddrRef ws_mme_tok       = ws_base + static_cast<int64_t>(lay.mme_tok_off);
   const AddrRef ws_mme_pair_slot = ws_base + static_cast<int64_t>(lay.mme_pair_slot_off);
+  const AddrRef ws_mme_tile_exp  = ws_base + static_cast<int64_t>(lay.mme_tile_exp_off);
   const AddrRef ws_scratch       = ws_base + static_cast<int64_t>(lay.group_scratch_off);
 
-  const AddrRef ws_out_acc   = ws_base + static_cast<int64_t>(lay.mme_out_acc_off);
-  const AddrRef ws_w_slot0   = ws_base + static_cast<int64_t>(lay.mme_w_slot0_off);
-  const AddrRef ws_w_slot1   = ws_base + static_cast<int64_t>(lay.mme_w_slot1_off);
-  const AddrRef ws_chunk_act = ws_base + static_cast<int64_t>(lay.mme_chunk_act_off);
-  const AddrRef ws_chunk_x   = ws_base + static_cast<int64_t>(lay.mme_chunk_x_off);
-  const AddrRef ws_chunk_gu  = ws_base + static_cast<int64_t>(lay.mme_chunk_gu_off);
-  const AddrRef ws_chunk_dn  = ws_base + static_cast<int64_t>(lay.mme_chunk_dn_off);
+  const AddrRef ws_out_acc         = ws_base + static_cast<int64_t>(lay.mme_out_acc_off);
+  const AddrRef ws_w_slot0         = ws_base + static_cast<int64_t>(lay.mme_w_slot0_off);
+  const AddrRef ws_w_slot1         = ws_base + static_cast<int64_t>(lay.mme_w_slot1_off);
+  const AddrRef ws_chunk_act       = ws_base + static_cast<int64_t>(lay.mme_chunk_act_off);
+  const AddrRef ws_chunk_act_scale = ws_base + static_cast<int64_t>(lay.mme_chunk_act_scale_off);
+  const AddrRef ws_chunk_x         = ws_base + static_cast<int64_t>(lay.mme_chunk_x_off);
+  const AddrRef ws_chunk_x_scale   = ws_base + static_cast<int64_t>(lay.mme_chunk_x_scale_off);
+  const AddrRef ws_chunk_gu        = ws_base + static_cast<int64_t>(lay.mme_chunk_gu_off);
+  const AddrRef ws_chunk_dn        = ws_base + static_cast<int64_t>(lay.mme_chunk_dn_off);
+  const AddrRef ws_chunk_ce13      = ws_base + static_cast<int64_t>(lay.mme_chunk_ce13_off);
+  const AddrRef ws_chunk_ce2       = ws_base + static_cast<int64_t>(lay.mme_chunk_ce2_off);
 
-  const AddrRef ws_inter_act = ws_base + static_cast<int64_t>(lay.inter_act_off);
-  const AddrRef ws_x_buf     = ws_base + static_cast<int64_t>(lay.x_buf_off);
-  const AddrRef ws_pair_out  = ws_base + static_cast<int64_t>(lay.pair_out_off);
+  const AddrRef ws_inter_act   = ws_base + static_cast<int64_t>(lay.inter_act_off);
+  const AddrRef ws_inter_scale = ws_base + static_cast<int64_t>(lay.inter_scale_off);
+  const AddrRef ws_x_buf       = ws_base + static_cast<int64_t>(lay.x_buf_off);
+  const AddrRef ws_x_scale     = ws_base + static_cast<int64_t>(lay.x_scale_off);
+  const AddrRef ws_pair_out    = ws_base + static_cast<int64_t>(lay.pair_out_off);
 
-  const TpcKernel& k_rt_exp = cache.load_aot("moe/moe_hybrid_route_exp_i32");
-  const TpcKernel& k_rt_pm  = cache.load_aot("moe/moe_hybrid_pair_map_i32");
-  const TpcKernel& k_rt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_i32");
-  const TpcKernel& k_gather = cache.load_aot("moe/moe_mme_gather_bf16");
-  const TpcKernel& k_act    = cache.load_aot("moe/moe_mme_act_f32_to_bf16");
-  const TpcKernel& k_sc_acc = cache.load_aot("moe/moe_mme_scatter_acc_f32");
+  const TpcKernel& k_gather = cache.load_aot(
+      is_mxfp4 ? "moe/moe_mme_gather_fp8" : "moe/moe_mme_gather_bf16");
+  const TpcKernel& k_act = cache.load_aot(
+      is_mxfp4 ? "moe/moe_mme_act_f32_to_fp8" : "moe/moe_mme_act_f32_to_bf16");
+  const TpcKernel& k_sc_acc = cache.load_aot(
+      is_mxfp4 ? "moe/moe_mme_scatter_fp8_acc_f32" : "moe/moe_mme_scatter_acc_f32");
   const TpcKernel& k_sc_fin = cache.load_aot(
-      cfg.out_dtype == DType::FP32 ? "moe/moe_mme_scatter_final_f32"
-                                   : "moe/moe_mme_scatter_final_bf16");
+      is_mxfp4
+          ? (cfg.out_dtype == DType::FP32 ? "moe/moe_mme_scatter_fp8_final_f32"
+                                          : "moe/moe_mme_scatter_fp8_final_bf16")
+          : (cfg.out_dtype == DType::FP32 ? "moe/moe_mme_scatter_final_f32"
+                                          : "moe/moe_mme_scatter_final_bf16"));
   const TpcKernel* k_deq = is_mxfp4
-      ? &cache.load_aot("moe/moe_dequant_mxfp4_to_bf16")
+      ? &cache.load_aot("moe/moe_dequant_mxfp4_to_fp8")
       : (is_fp8 ? &cache.load_aot("moe/moe_dequant_fp8_to_bf16") : nullptr);
 
-  const TpcKernel& k_cast_ovf = cache.load_aot(
-      is_mxfp4 ? "moe/moe_copy_bf16_ovf" : "moe/moe_cast_bf16_to_f32_ovf");
   const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
   const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
   const TpcKernel& k_acc = cache.load_aot(
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
 
-  // Phase 1: 24-core parallel Hybrid MME routing + fast-exit overflow packing
-  {
-    TpcLaunchParams lp{};
-    lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
-    lp.box = {1u, 1u, 1u, 1u, 1u};
-    lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
-    stream.tpc(k_rt_exp,
-               {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
-                TensorDesc::write(ws_mme_tok, DType::INT32, {tok_stride, E})},
-               lp);
-  }
-  {
-    TpcLaunchParams lp = make_row_launch(T);
-    lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
-    stream.tpc(k_rt_pm,
-               {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
-                TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
-                TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T})},
-               lp);
-  }
-  {
-    TpcLaunchParams lp{};
-    lp.grid = {1u, 1u, 1u, 1u, 1u};
-    lp.box = {1u, 1u, 1u, 1u, 1u};
-    lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
-    stream.tpc(k_rt_ovf,
-               {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
-                TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
-                TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                TensorDesc::write(ws_scratch, DType::INT32, {plan.scratch_elems}),
-                TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, T})},
-               lp);
+  // Phase 1: Routing + zero-drop overflow planning
+  if (is_mxfp4) {
+    // Pre-quantize x_bf16 ONCE into SRAM Region A (if not already overlapped with Router GEMM)
+    if (emit_x_quant) {
+      quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_buf, ws_x_scale, T, H);
+    }
+    // 24-core parallel Virtual-Tile planner: splits hot skewed experts across multiple FP8
+    // MME tiles automatically (eliminating the Zipfian skew VPU cliff!), while honoring
+    // explicit mme_capacity > 0.
+    const TpcKernel& k_vt_cnt = cache.load_aot("moe/moe_hybrid_vtile_count_i32");
+    const TpcKernel& k_vt_asg = cache.load_aot("moe/moe_hybrid_vtile_assign_i32");
+    const TpcKernel& k_vt_sct = cache.load_aot("moe/moe_hybrid_vtile_scatter_i32");
+    const TpcKernel& k_vt_pm  = cache.load_aot("moe/moe_hybrid_pair_map_vtile_i32");
+    const TpcKernel& k_vt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_vtile_i32");
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E)};
+      stream.tpc(k_vt_cnt,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K * T}),
+                  TensorDesc::write(ws_mme_tok, DType::INT32, {tok_stride, E})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(E), SrfArg(M_cap), SrfArg(cfg.mme_capacity > 0u ? 1u : 0u)};
+      stream.tpc(k_vt_asg,
+                 {TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                  TensorDesc::write(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::write(ws_scratch, DType::INT32, {2u, E})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_vt_sct,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::read(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::read(ws_scratch, DType::INT32, {2u, E}),
+                  TensorDesc::write(ws_mme_tok, DType::INT32, {tok_stride, E})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp = make_row_launch(T);
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_vt_pm,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                  TensorDesc::read(ws_scratch, DType::INT32, {2u, E}),
+                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_vt_ovf,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::read(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::write(ws_scratch, DType::INT32, {plan.scratch_elems}),
+                  TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                 lp);
+    }
+  } else {
+    const TpcKernel& k_rt_exp = cache.load_aot("moe/moe_hybrid_route_exp_i32");
+    const TpcKernel& k_rt_pm  = cache.load_aot("moe/moe_hybrid_pair_map_i32");
+    const TpcKernel& k_rt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_i32");
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_rt_exp,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::write(ws_mme_tok, DType::INT32, {tok_stride, E})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp = make_row_launch(T);
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_rt_pm,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      stream.tpc(k_rt_ovf,
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                  TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::write(ws_scratch, DType::INT32, {plan.scratch_elems}),
+                  TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                 lp);
+    }
   }
 
-  // Phase 2: Chunked 2xMME grouped GEMM (with 2-slot SRAM FP8 dequant ping-pong for BlockFP8)
-  const int64_t w13_e_bf_bytes = static_cast<int64_t>(N13) * H * 2ll;
-  const int64_t w2_e_bf_bytes  = static_cast<int64_t>(H) * I * 2ll;
-  const int64_t x_slot_bytes   = static_cast<int64_t>(M_cap) * H * 2ll;
+  // Phase 2: Chunked 2xMME batched GEMM (+ 2-slot SRAM dequant ping-pong for BlockFP8/MXFP4)
+  const int64_t w13_e_bytes    = static_cast<int64_t>(N13) * H * mme_elem_sz;
+  const int64_t w2_e_bytes     = static_cast<int64_t>(H) * I * mme_elem_sz;
+  const int64_t x_slot_bytes   = static_cast<int64_t>(M_cap) * H * mme_elem_sz;
   const int64_t gu_slot_bytes  = static_cast<int64_t>(M_cap) * N13 * 4ll;
-  const int64_t act_slot_bytes = static_cast<int64_t>(M_cap) * I * 2ll;
+  const int64_t act_slot_bytes = static_cast<int64_t>(M_cap) * I * mme_elem_sz;
   const int64_t dn_slot_bytes  = static_cast<int64_t>(M_cap) * H * 4ll;
 
   auto emit_weight_deq = [&](AddrRef w_q, AddrRef w_sc, uint32_t N, uint32_t Kdim,
-                             AddrRef dst_bf, uint32_t e_start, uint32_t e_cnt) {
+                             AddrRef dst_w, AddrRef dst_ce, uint32_t v_start, uint32_t v_cnt) {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
-    lp.srfs = {SrfArg(e_start), SrfArg(e_cnt)};
-    const TensorDesc w_desc = is_mxfp4
-        ? TensorDesc::read(w_q, DType::UINT8, {N, Kdim / 2u, E})
-        : TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E});
-    const TensorDesc sc_desc = is_mxfp4
-        ? TensorDesc::read(w_sc, DType::UINT8, {N, Kdim / 32u, E})
-        : TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E});
-    stream.tpc(*k_deq,
-               {w_desc, sc_desc, TensorDesc::write(dst_bf, DType::BF16, {N, Kdim, e_cnt})},
-               lp);
+    lp.srfs = {SrfArg(v_start), SrfArg(v_cnt)};
+    if (is_mxfp4) {
+      stream.tpc(*k_deq,
+                 {make_mxfp4_weight_desc(w_q, N, Kdim, E, true),
+                  TensorDesc::read(w_sc, DType::UINT8, {N, Kdim / 32u, E}),
+                  TensorDesc::read(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::write(dst_w, DType::FP8_143, {N, Kdim, v_cnt}),
+                  TensorDesc::write(dst_ce, DType::FP32, {N, v_cnt})},
+                 lp);
+    } else {
+      stream.tpc(*k_deq,
+                 {TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E}),
+                  TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E}),
+                  TensorDesc::write(dst_w, DType::BF16, {N, Kdim, v_cnt})},
+                 lp);
+    }
   };
 
   const uint32_t n_hb = div_ceil(H, 256u);
@@ -2136,7 +2270,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   uint32_t w_slot = 0u;
   auto slot_addr = [&](uint32_t s) -> AddrRef { return (s & 1u) ? ws_w_slot1 : ws_w_slot0; };
   if (use_deq_ping_pong) {
-    emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0, 0u,
+    emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0, ws_chunk_ce13, 0u,
                     std::min(plan.mme_deq_w13_grp, std::min(B, E)));
   }
 
@@ -2144,44 +2278,51 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const uint32_t b_len = std::min(B, E - e0);
     const uint32_t rows_c = b_len * M_cap;
 
-    // 2a. 24-core BF16 input gather -> ws_chunk_x
+    // 2a. 24-core contiguous-row input gather -> ws_chunk_x (+ ws_chunk_x_scale for zero-BF16 MXFP4)
     {
-      TpcLaunchParams lp{};
-      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
-      lp.box = {1u, 1u, 1u, 1u, 1u};
+      TpcLaunchParams lp = make_row_launch(rows_c);
       lp.srfs = {SrfArg(e0), SrfArg(b_len), SrfArg(M_cap)};
-      stream.tpc(k_gather,
-                 {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
-                  TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
-                  TensorDesc::write(ws_chunk_x, DType::BF16, {H, rows_c})},
-                 lp);
+      if (is_mxfp4) {
+        stream.tpc(k_gather,
+                   {TensorDesc::read(ws_x_buf, DType::FP8_143, {H, T}),
+                    TensorDesc::read(ws_x_scale, DType::FP32, {1u, T}),
+                    TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                    TensorDesc::write(ws_chunk_x, DType::FP8_143, {H, rows_c}),
+                    TensorDesc::write(ws_chunk_x_scale, DType::FP32, {1u, rows_c})},
+                   lp);
+      } else {
+        stream.tpc(k_gather,
+                   {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
+                    TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                    TensorDesc::write(ws_chunk_x, DType::BF16, {H, rows_c})},
+                   lp);
+      }
     }
 
-    // 2b. Gate+Up MME GEMMs: ws_chunk_x[b] @ w13[e0 + b] -> ws_chunk_gu[b] (FP32)
+    // 2b. Gate+Up Batched MME GEMMs (batch = b_len or cur_cnt -> activates dual-core batch-split!)
     if (!needs_dequant) {
-      for (uint32_t b = 0u; b < b_len; ++b) {
-        GemmParams g1{};
-        g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
-        g1.addr_b = w13 + static_cast<int64_t>(e0 + b) * w13_e_bf_bytes;
-        g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b) * gu_slot_bytes;
-        g1.M = M_cap; g1.N = N13; g1.K = H;
-        g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
-        stream.gemm(g1);
-      }
+      GemmParams g1{};
+      g1.addr_a = ws_chunk_x;
+      g1.addr_b = w13 + static_cast<int64_t>(e0) * w13_e_bytes;
+      g1.addr_c = ws_chunk_gu;
+      g1.M = M_cap; g1.N = N13; g1.K = H;
+      g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
+      g1.batch = b_len;
+      stream.gemm(g1);
     } else if (!use_deq_ping_pong) {
       const uint32_t grp = plan.mme_deq_w13_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
-        emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0, e0 + b, cur_cnt);
-        for (uint32_t j = 0u; j < cur_cnt; ++j) {
-          GemmParams g1{};
-          g1.addr_a = ws_chunk_x + static_cast<int64_t>(b + j) * x_slot_bytes;
-          g1.addr_b = ws_w_slot0 + static_cast<int64_t>(j) * w13_e_bf_bytes;
-          g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b + j) * gu_slot_bytes;
-          g1.M = M_cap; g1.N = N13; g1.K = H;
-          g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
-          stream.gemm(g1);
-        }
+        emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0,
+                        ws_chunk_ce13 + static_cast<int64_t>(b) * N13 * 4ll, e0 + b, cur_cnt);
+        GemmParams g1{};
+        g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
+        g1.addr_b = ws_w_slot0;
+        g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b) * gu_slot_bytes;
+        g1.M = M_cap; g1.N = N13; g1.K = H;
+        g1.dtype_in = mme_dt; g1.dtype_out = DType::FP32; g1.trans_b = false;
+        g1.batch = cur_cnt;
+        stream.gemm(g1);
       }
     } else {
       const uint32_t grp = plan.mme_deq_w13_grp;
@@ -2191,61 +2332,73 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         const AddrRef cur_w = slot_addr(w_slot);
         const AddrRef nxt_w = slot_addr(w_slot ^ 1u);
         if (b + grp < b_len) {
-          emit_weight_deq(w13, w13_scale, N13, H, nxt_w, e0 + b + grp,
-                          std::min(grp, b_len - (b + grp)));
+          emit_weight_deq(w13, w13_scale, N13, H, nxt_w,
+                          ws_chunk_ce13 + static_cast<int64_t>(b + grp) * N13 * 4ll,
+                          e0 + b + grp, std::min(grp, b_len - (b + grp)));
         } else {
           // Cross-stage prefetch: overlap chunk's first w2 dequant with final w13 MME GEMMs!
-          emit_weight_deq(w2, w2_scale, H, I, nxt_w, e0, std::min(w2_grp, b_len));
+          emit_weight_deq(w2, w2_scale, H, I, nxt_w, ws_chunk_ce2, e0, std::min(w2_grp, b_len));
         }
-        for (uint32_t j = 0u; j < cur_cnt; ++j) {
-          GemmParams g1{};
-          g1.addr_a = ws_chunk_x + static_cast<int64_t>(b + j) * x_slot_bytes;
-          g1.addr_b = cur_w + static_cast<int64_t>(j) * w13_e_bf_bytes;
-          g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b + j) * gu_slot_bytes;
-          g1.M = M_cap; g1.N = N13; g1.K = H;
-          g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
-          stream.gemm(g1);
-        }
+        GemmParams g1{};
+        g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
+        g1.addr_b = cur_w;
+        g1.addr_c = ws_chunk_gu + static_cast<int64_t>(b) * gu_slot_bytes;
+        g1.M = M_cap; g1.N = N13; g1.K = H;
+        g1.dtype_in = mme_dt; g1.dtype_out = DType::FP32; g1.trans_b = false;
+        g1.batch = cur_cnt;
+        stream.gemm(g1);
         w_slot ^= 1u;
       }
     }
 
-    // 2c. 24-core fused gated activation: ws_chunk_gu FP32 -> ws_chunk_act BF16
+    // 2c. 24-core fused gated activation: ws_chunk_gu FP32 -> ws_chunk_act (FP8_143 or BF16)
     {
       TpcLaunchParams lp = make_row_launch(rows_c);
-      lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)), SrfArg::f32(cfg.clamp_limit)};
-      stream.tpc(k_act,
-                 {TensorDesc::read(ws_chunk_gu, DType::FP32, {N13, rows_c}),
-                  TensorDesc::write(ws_chunk_act, DType::BF16, {I, rows_c})},
-                 lp);
+      if (is_mxfp4) {
+        lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)),
+                   SrfArg::f32(cfg.clamp_limit),
+                   SrfArg(M_cap)};
+        stream.tpc(k_act,
+                   {TensorDesc::read(ws_chunk_gu, DType::FP32, {N13, rows_c}),
+                    TensorDesc::read(ws_chunk_x_scale, DType::FP32, {1u, rows_c}),
+                    TensorDesc::read(ws_chunk_ce13, DType::FP32, {N13, b_len}),
+                    TensorDesc::write(ws_chunk_act, DType::FP8_143, {I, rows_c}),
+                    TensorDesc::write(ws_chunk_act_scale, DType::FP32, {1u, rows_c})},
+                   lp);
+      } else {
+        lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)), SrfArg::f32(cfg.clamp_limit)};
+        stream.tpc(k_act,
+                   {TensorDesc::read(ws_chunk_gu, DType::FP32, {N13, rows_c}),
+                    TensorDesc::write(ws_chunk_act, DType::BF16, {I, rows_c})},
+                   lp);
+      }
     }
 
-    // 2d. Down MME GEMMs: ws_chunk_act[b] @ w2[e0 + b] -> ws_chunk_dn[b] (FP32)
+    // 2d. Down Batched MME GEMMs: ws_chunk_act @ w2 -> ws_chunk_dn (FP32)
     //     Reuses dead ws_chunk_x + ws_chunk_gu; HazardEngine tracks WAR cleanly.
     if (!needs_dequant) {
-      for (uint32_t b = 0u; b < b_len; ++b) {
-        GemmParams g2{};
-        g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
-        g2.addr_b = w2 + static_cast<int64_t>(e0 + b) * w2_e_bf_bytes;
-        g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b) * dn_slot_bytes;
-        g2.M = M_cap; g2.N = H; g2.K = I;
-        g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
-        stream.gemm(g2);
-      }
+      GemmParams g2{};
+      g2.addr_a = ws_chunk_act;
+      g2.addr_b = w2 + static_cast<int64_t>(e0) * w2_e_bytes;
+      g2.addr_c = ws_chunk_dn;
+      g2.M = M_cap; g2.N = H; g2.K = I;
+      g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
+      g2.batch = b_len;
+      stream.gemm(g2);
     } else if (!use_deq_ping_pong) {
       const uint32_t grp = plan.mme_deq_w2_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
-        emit_weight_deq(w2, w2_scale, H, I, ws_w_slot0, e0 + b, cur_cnt);
-        for (uint32_t j = 0u; j < cur_cnt; ++j) {
-          GemmParams g2{};
-          g2.addr_a = ws_chunk_act + static_cast<int64_t>(b + j) * act_slot_bytes;
-          g2.addr_b = ws_w_slot0 + static_cast<int64_t>(j) * w2_e_bf_bytes;
-          g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b + j) * dn_slot_bytes;
-          g2.M = M_cap; g2.N = H; g2.K = I;
-          g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
-          stream.gemm(g2);
-        }
+        emit_weight_deq(w2, w2_scale, H, I, ws_w_slot0,
+                        ws_chunk_ce2 + static_cast<int64_t>(b) * H * 4ll, e0 + b, cur_cnt);
+        GemmParams g2{};
+        g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
+        g2.addr_b = ws_w_slot0;
+        g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b) * dn_slot_bytes;
+        g2.M = M_cap; g2.N = H; g2.K = I;
+        g2.dtype_in = mme_dt; g2.dtype_out = DType::FP32; g2.trans_b = false;
+        g2.batch = cur_cnt;
+        stream.gemm(g2);
       }
     } else {
       const uint32_t grp = plan.mme_deq_w2_grp;
@@ -2255,22 +2408,23 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         const AddrRef cur_w = slot_addr(w_slot);
         const AddrRef nxt_w = slot_addr(w_slot ^ 1u);
         if (b + grp < b_len) {
-          emit_weight_deq(w2, w2_scale, H, I, nxt_w, e0 + b + grp,
-                          std::min(grp, b_len - (b + grp)));
+          emit_weight_deq(w2, w2_scale, H, I, nxt_w,
+                          ws_chunk_ce2 + static_cast<int64_t>(b + grp) * H * 4ll,
+                          e0 + b + grp, std::min(grp, b_len - (b + grp)));
         } else if (e0 + B < E) {
           // Cross-chunk prefetch: overlap next chunk's first w13 dequant with final w2 MME GEMMs!
           const uint32_t nxt_b_len = std::min(B, E - (e0 + B));
-          emit_weight_deq(w13, w13_scale, N13, H, nxt_w, e0 + B, std::min(w13_grp, nxt_b_len));
+          emit_weight_deq(w13, w13_scale, N13, H, nxt_w, ws_chunk_ce13,
+                          e0 + B, std::min(w13_grp, nxt_b_len));
         }
-        for (uint32_t j = 0u; j < cur_cnt; ++j) {
-          GemmParams g2{};
-          g2.addr_a = ws_chunk_act + static_cast<int64_t>(b + j) * act_slot_bytes;
-          g2.addr_b = cur_w + static_cast<int64_t>(j) * w2_e_bf_bytes;
-          g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b + j) * dn_slot_bytes;
-          g2.M = M_cap; g2.N = H; g2.K = I;
-          g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
-          stream.gemm(g2);
-        }
+        GemmParams g2{};
+        g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
+        g2.addr_b = cur_w;
+        g2.addr_c = ws_chunk_dn + static_cast<int64_t>(b) * dn_slot_bytes;
+        g2.M = M_cap; g2.N = H; g2.K = I;
+        g2.dtype_in = mme_dt; g2.dtype_out = DType::FP32; g2.trans_b = false;
+        g2.batch = cur_cnt;
+        stream.gemm(g2);
         w_slot ^= 1u;
       }
     }
@@ -2286,30 +2440,37 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
           SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
       };
+      if (is_mxfp4) lp.srfs.push_back(SrfArg(M_cap));
       const TensorDesc acc_desc = is_first
           ? TensorDesc::write(ws_out_acc, DType::FP32, {H, T})
           : TensorDesc::read_write(ws_out_acc, DType::FP32, {H, T});
-      stream.tpc(k_sc_acc,
-                 {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
-                  acc_desc},
-                 lp);
+      if (is_mxfp4) {
+        stream.tpc(k_sc_acc,
+                   {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    acc_desc,
+                    TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
+                    TensorDesc::read(ws_chunk_ce2, DType::FP32, {H, b_len})},
+                   lp);
+      } else {
+        stream.tpc(k_sc_acc,
+                   {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    acc_desc},
+                   lp);
+      }
     } else {
-      // Emit conditional x_bf16 -> ws_x_f32 cast BEFORE scatter_final writes `out`!
-      // ws_x_f32 is strictly disjoint from {ws_out_acc, ws_chunk_dn}, so:
-      //   - x_bf16 == out (same fixed addr or same PatchSlot) gets an automatic WAR barrier
-      //     and reads original x_bf16 before scatter_final writes `out`;
-      //   - distinct PatchSlots (px, po) bound to overlapping memory are rejected by L0's
-      //     inter-op cross-domain alias check between cast_ovf(R(px)) and scatter_final(W(po)).
-      {
-        const DType ovf_x_dt = is_mxfp4 ? DType::BF16 : DType::FP32;
+      // Emit conditional x backup BEFORE scatter_final writes `out` (BF16/FP8 only; MXFP4 already
+      // pre-quantized x_bf16 -> Region A ws_x_buf + ws_x_scale before Phase 2 started!).
+      if (!is_mxfp4) {
+        const TpcKernel& k_cast_ovf = cache.load_aot("moe/moe_cast_bf16_to_f32_ovf");
         TpcLaunchParams lp_c = make_row_launch(T);
-        if (is_mxfp4) lp_c.srfs = {SrfArg(1u)};  // conditional = 1 (skip if ovf_groups == 0)
         stream.tpc(k_cast_ovf,
                    {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
                     TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                    TensorDesc::write(ws_x_buf, ovf_x_dt, {H, T})},
+                    TensorDesc::write(ws_x_buf, DType::FP32, {H, T})},
                    lp_c);
       }
 
@@ -2319,8 +2480,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
           SrfArg((e0 + b_len) * M_cap),
           SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
-          SrfArg(res_mode),
       };
+      if (is_mxfp4) lp.srfs.push_back(SrfArg(M_cap));
+      lp.srfs.push_back(SrfArg(res_mode));
       const TensorDesc acc_desc = is_first
           ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u})
           : TensorDesc::read(ws_out_acc, DType::FP32, {H, T});
@@ -2330,48 +2492,84 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       const TensorDesc out_desc = (res_mode == 1u)
           ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
           : TensorDesc::write(out, cfg.out_dtype, {H, T});
-      stream.tpc(k_sc_fin,
-                 {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
-                  acc_desc,
-                  res_desc,
-                  out_desc},
-                 lp);
+      if (is_mxfp4) {
+        stream.tpc(k_sc_fin,
+                   {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    acc_desc,
+                    TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
+                    TensorDesc::read(ws_chunk_ce2, DType::FP32, {H, b_len}),
+                    res_desc,
+                    out_desc},
+                   lp);
+      } else {
+        stream.tpc(k_sc_fin,
+                   {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    acc_desc,
+                    res_desc,
+                    out_desc},
+                   lp);
+      }
     }
   }
 
   // Phase 3: Zero-Drop VPU Overflow Fallback (exits in ~1-2 us per stage when ovf_groups == 0).
-  // ws_x_buf was already populated conditionally before scatter_final wrote `out`.
+  // ws_x_buf (+ ws_x_scale) was already populated conditionally before scatter_final wrote `out`.
   const MoeWeightDescs wd = make_moe_weight_descs(
       cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
-  const DType ovf_act_dt = is_mxfp4 ? DType::BF16 : DType::FP32;
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
     lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)), SrfArg::f32(cfg.clamp_limit), SrfArg(kNumTpcCores)};
-    stream.tpc(k_up,
-               {TensorDesc::read(ws_x_buf, ovf_act_dt, {H, T}),
-                wd.w13,
-                wd.w13_sc,
-                TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::write(ws_inter_act, ovf_act_dt, {plan.i_pad, plan.max_pairs})},
-               lp);
+    if (is_mxfp4) {
+      stream.tpc(k_up,
+                 {TensorDesc::read(ws_x_buf, DType::FP8_143, {H, T}),
+                  TensorDesc::read(ws_x_scale, DType::FP32, {1u, T}),
+                  wd.w13,
+                  wd.w13_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_inter_act, DType::FP8_143, {plan.i_pad, plan.max_pairs}),
+                  TensorDesc::write(ws_inter_scale, DType::FP32, {1u, n_ib, plan.max_pairs})},
+                 lp);
+    } else {
+      stream.tpc(k_up,
+                 {TensorDesc::read(ws_x_buf, DType::FP32, {H, T}),
+                  wd.w13,
+                  wd.w13_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_inter_act, DType::FP32, {plan.i_pad, plan.max_pairs})},
+                 lp);
+    }
   }
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
     lp.srfs = {SrfArg(I), SrfArg(kNumTpcCores)};
-    stream.tpc(k_down,
-               {TensorDesc::read(ws_inter_act, ovf_act_dt, {plan.i_pad, plan.max_pairs}),
-                wd.w2,
-                wd.w2_sc,
-                TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                TensorDesc::read(topk_weights, DType::FP32, {K, T}),
-                TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
-               lp);
+    if (is_mxfp4) {
+      stream.tpc(k_down,
+                 {TensorDesc::read(ws_inter_act, DType::FP8_143, {plan.i_pad, plan.max_pairs}),
+                  TensorDesc::read(ws_inter_scale, DType::FP32, {1u, n_ib, plan.max_pairs}),
+                  wd.w2,
+                  wd.w2_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                  TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
+                 lp);
+    } else {
+      stream.tpc(k_down,
+                 {TensorDesc::read(ws_inter_act, DType::FP32, {plan.i_pad, plan.max_pairs}),
+                  wd.w2,
+                  wd.w2_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                  TensorDesc::write(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs})},
+                 lp);
+    }
   }
   {
     TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
@@ -2488,10 +2686,73 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
 
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
-  const AddrRef ws_logits   = ws_base + static_cast<int64_t>(lay.logits_off);
-  const AddrRef ws_x_buf    = ws_base + static_cast<int64_t>(lay.x_buf_off);
-  const AddrRef ws_topk_w   = ws_base + static_cast<int64_t>(lay.topk_weights_off);
-  const AddrRef ws_topk_ids = ws_base + static_cast<int64_t>(lay.topk_ids_off);
+  const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
+  const AddrRef ws_logits     = ws_base + static_cast<int64_t>(lay.logits_off);
+  const AddrRef ws_x_buf      = ws_base + static_cast<int64_t>(lay.x_buf_off);
+  const AddrRef ws_x_scale    = ws_base + static_cast<int64_t>(lay.x_scale_off);
+  const AddrRef ws_topk_w     = ws_base + static_cast<int64_t>(lay.topk_weights_off);
+  const AddrRef ws_topk_ids   = ws_base + static_cast<int64_t>(lay.topk_ids_off);
+  const AddrRef ws_group_meta = ws_base + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map   = ws_base + static_cast<int64_t>(lay.pair_map_off);
+
+  // T == 1 VpuStreaming fused decode fast path:
+  //   1. 24-core TPC Router GEMV + fused x_bf16 SRAM staging (FP8_143+scale or FP32)
+  //   2. 1-core fused TopK + T=1 direct group_meta/pair_map (skips moe_group_pairs_i32!)
+  //   3. 24-core up_act -> down_acc -> group_acc (+ residual)
+  if (cfg.num_tokens == 1u && plan.resolved_mode == MoeExecMode::VpuStreaming) {
+    {
+      const TpcKernel& k_rt1 = cache.load_aot("moe/moe_router_gemv_t1_bf16");
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(is_mxfp4 ? 1u : 2u)};
+      const TensorDesc x_dst_desc = is_mxfp4
+          ? TensorDesc::write(ws_x_buf, DType::FP8_143, {cfg.hidden_dim, 1u})
+          : TensorDesc::write(ws_x_buf, DType::FP32, {cfg.hidden_dim, 1u});
+      const TensorDesc x_sc_desc = is_mxfp4
+          ? TensorDesc::write(ws_x_scale, DType::FP32, {1u, 1u})
+          : TensorDesc::read(w_router_bf16, DType::BF16, {1u, 1u});
+      stream.tpc(k_rt1,
+                 {TensorDesc::read(x_bf16, DType::BF16, {cfg.hidden_dim, 1u}),
+                  TensorDesc::read(w_router_bf16, DType::BF16, {cfg.hidden_dim, cfg.num_experts}),
+                  TensorDesc::write(ws_logits, DType::FP32, {cfg.num_experts, 1u}),
+                  x_dst_desc,
+                  x_sc_desc},
+                 lp);
+    }
+    {
+      const TpcKernel& k_tkg = cache.load_aot("moe/moe_router_topk_group_t1_f32");
+      const bool has_bias = has_addr(correction_bias);
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {
+          SrfArg(cfg.top_k),
+          SrfArg(static_cast<uint32_t>(cfg.scoring_mode)),
+          SrfArg(cfg.renormalize ? 1u : 0u),
+          SrfArg(has_bias ? 1u : 0u),
+          SrfArg::f32(cfg.routed_scale),
+          SrfArg(cfg.local_begin),
+          SrfArg(plan.local_experts),
+      };
+      const TensorDesc bias_desc = has_bias
+          ? TensorDesc::read(correction_bias, DType::FP32, {cfg.num_experts, 1u})
+          : TensorDesc::read(ws_logits, DType::FP32, {1u, 1u});
+      stream.tpc(k_tkg,
+                 {TensorDesc::read(ws_logits, DType::FP32, {cfg.num_experts, 1u}),
+                  bias_desc,
+                  TensorDesc::write(ws_topk_w, DType::FP32, {cfg.top_k, 1u}),
+                  TensorDesc::write(ws_topk_ids, DType::INT32, {cfg.top_k, 1u}),
+                  TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_pair_map, DType::INT32, {cfg.top_k, 1u})},
+                 lp);
+    }
+    run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
+                                 ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
+                                 residual, res_mode, out,
+                                 /*emit_x_cast=*/false, /*emit_group=*/false);
+    return;
+  }
 
   // 1. Router GEMM (2xMME): logits = x @ w_router^T [T, E] FP32
   {
@@ -2508,14 +2769,14 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
     stream.gemm(gp);
   }
 
-  // 2. Overlap x staging into SRAM (cast BF16->FP32 for BF16/FP8; BF16 copy for MXFP4)
-  //    on 24xTPC concurrently with Router GEMM in VpuStreaming!
-  if (plan.resolved_mode == MoeExecMode::VpuStreaming) {
-    if (cfg.quant_mode == MoeQuantMode::MXFP4) {
-      copy_bf16_to_ws_internal(stream, cache, x_bf16, ws_x_buf, cfg.num_tokens, cfg.hidden_dim);
-    } else {
-      cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_buf, cfg.num_tokens, cfg.hidden_dim);
-    }
+  // 2. Overlap x staging into SRAM on 24xTPC concurrently with Router GEMM!
+  //    - VpuStreaming (BF16/FP8): cast BF16 -> FP32
+  //    - MXFP4 (VpuStreaming & HybridMme): quantize BF16 -> FP8_143 + row scales ONCE in Region A!
+  if (is_mxfp4) {
+    quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_buf, ws_x_scale,
+                                  cfg.num_tokens, cfg.hidden_dim);
+  } else if (plan.resolved_mode == MoeExecMode::VpuStreaming) {
+    cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_buf, cfg.num_tokens, cfg.hidden_dim);
   }
 
   // 3. Router Top-K on 24xTPC (0-LUT) -> topk_weights, topk_ids in workspace
@@ -2527,7 +2788,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
                              ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
-                             residual, res_mode, out);
+                             residual, res_mode, out, /*emit_x_quant=*/false);
   } else {
     run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,

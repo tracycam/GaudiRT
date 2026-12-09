@@ -4,21 +4,24 @@
 //   0: intermediate chunk -> updates out_acc [H, T] FP32 (is_first=1 starts from 0.0)
 //   1: final chunk -> reads out_acc (unless is_first=1) + chunk_dn (+ optional residual) -> out [H, T] BF16
 //   2: final chunk -> reads out_acc (unless is_first=1) + chunk_dn (+ optional residual) -> out [H, T] FP32
-//
-// Final-chunk res_mode (MOE_SCATTER_MODE != 0):
-//   0: no residual
-//   1: in-place residual (residual == out_buf -> reads out_buf before overwriting)
-//   2: separate residual (reads res_buf -> writes out_buf)
+// Optional -DMOE_SCATTER_FP8_SCALE (shared by MXFP4 & BlockFP8_128):
+//   Applies (topk_w * act_scale * 0.5f) * chunk_cs2[h, b_id] (where chunk_cs2 is FP32 2x col_scale).
 #ifndef MOE_SCATTER_MODE
 #define MOE_SCATTER_MODE 0
 #endif
 
 void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
           tensor out_acc,
+#ifdef MOE_SCATTER_FP8_SCALE
+          tensor chunk_act_scale, tensor chunk_cs2,
+#endif
 #if MOE_SCATTER_MODE != 0
           tensor res_buf, tensor out_buf,
 #endif
           int slot_begin, int slot_end, int is_first, int hb_per_tile
+#ifdef MOE_SCATTER_FP8_SCALE
+          , int mme_cap
+#endif
 #if MOE_SCATTER_MODE != 0
           , int res_mode
 #endif
@@ -29,26 +32,76 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
 
+#ifdef MOE_SCATTER_FP8_SCALE
+  int cap_shift = -1;
+  if ((mme_cap & (mme_cap - 1)) == 0) {
+    cap_shift = 0;
+    int t = mme_cap;
+    while (t > 1) { t >>= 1; cap_shift += 1; }
+  }
+#endif
+
   for (int tok = beg[1]; tok < end[1]; ++tok) {
     if (tok >= T) break;
 
     int local_rows[64];
+#ifdef MOE_SCATTER_FP8_SCALE
+    int local_tiles[64];
+#endif
     float local_ws[64];
     int n_hit = 0;
-    int5 pm = {0, tok, 0, 0, 0};
-    for (int k = 0; k < K; ++k) {
-      const int sl = s_i32_ld_g(gen_addr(pm, mme_pair_slot));
-      if (sl >= slot_begin && sl < slot_end) {
-        local_rows[n_hit] = sl - slot_begin;
-        local_ws[n_hit] = s_f32_ld_g(gen_addr(pm, topk_weights));
-        n_hit += 1;
+
+    #define RECORD_HIT(sl_val, k_idx)                                                              \
+      do {                                                                                         \
+        if ((sl_val) >= slot_begin && (sl_val) < slot_end) {                                       \
+          const int _lr = (sl_val) - slot_begin;                                                   \
+          local_rows[n_hit] = _lr;                                                                 \
+          const float _tw = s_f32_ld_g(gen_addr((int5){(k_idx), tok, 0, 0, 0}, topk_weights));     \
+          RECORD_HIT_SCALE(_lr, _tw);                                                              \
+          n_hit += 1;                                                                              \
+        }                                                                                          \
+      } while (0)
+
+#ifdef MOE_SCATTER_FP8_SCALE
+    #define RECORD_HIT_SCALE(lr_val, tw_val)                                                       \
+      do {                                                                                         \
+        int _bid = 0;                                                                              \
+        if (cap_shift >= 0) {                                                                      \
+          _bid = (lr_val) >> cap_shift;                                                            \
+        } else {                                                                                   \
+          int _rem = (lr_val);                                                                     \
+          while (_rem >= mme_cap) { _rem -= mme_cap; _bid += 1; }                                  \
+        }                                                                                          \
+        local_tiles[n_hit] = _bid;                                                                 \
+        local_ws[n_hit] = (tw_val) *                                                               \
+            s_f32_ld_g(gen_addr((int5){0, (lr_val), 0, 0, 0}, chunk_act_scale)) * 0.5f;            \
+      } while (0)
+#else
+    #define RECORD_HIT_SCALE(lr_val, tw_val) do { local_ws[n_hit] = (tw_val); } while (0)
+#endif
+
+    if (K == 8) {
+      // 8-way overlapped scalar loads hide SRAM mme_pair_slot latency!
+      const int s0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, mme_pair_slot));
+      const int s1 = s_i32_ld_g(gen_addr((int5){1, tok, 0, 0, 0}, mme_pair_slot));
+      const int s2 = s_i32_ld_g(gen_addr((int5){2, tok, 0, 0, 0}, mme_pair_slot));
+      const int s3 = s_i32_ld_g(gen_addr((int5){3, tok, 0, 0, 0}, mme_pair_slot));
+      const int s4 = s_i32_ld_g(gen_addr((int5){4, tok, 0, 0, 0}, mme_pair_slot));
+      const int s5 = s_i32_ld_g(gen_addr((int5){5, tok, 0, 0, 0}, mme_pair_slot));
+      const int s6 = s_i32_ld_g(gen_addr((int5){6, tok, 0, 0, 0}, mme_pair_slot));
+      const int s7 = s_i32_ld_g(gen_addr((int5){7, tok, 0, 0, 0}, mme_pair_slot));
+      RECORD_HIT(s0, 0); RECORD_HIT(s1, 1); RECORD_HIT(s2, 2); RECORD_HIT(s3, 3);
+      RECORD_HIT(s4, 4); RECORD_HIT(s5, 5); RECORD_HIT(s6, 6); RECORD_HIT(s7, 7);
+    } else {
+      for (int k = 0; k < K; ++k) {
+        const int sl = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, mme_pair_slot));
+        RECORD_HIT(sl, k);
       }
-      pm[0] += 1;
     }
+    #undef RECORD_HIT_SCALE
+    #undef RECORD_HIT
 
 #if MOE_SCATTER_MODE == 0
-    // Intermediate chunk with no hits for this token: skip reading/writing out_acc unless
-    // this is the very first chunk (which must zero-initialize out_acc).
     if (n_hit == 0 && is_first == 0) continue;
 #endif
 
@@ -71,10 +124,26 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
           for (int i = 0; i < n_hit; ++i) {
             const int r = local_rows[i];
             const float64 w = (float64)local_ws[i];
-            a0 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){h0, r, 0, 0, 0}, chunk_dn), w, a0, 0);
-            a1 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){h0 + 64, r, 0, 0, 0}, chunk_dn), w, a1, 0);
-            a2 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, chunk_dn), w, a2, 0);
-            a3 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){h0 + 192, r, 0, 0, 0}, chunk_dn), w, a3, 0);
+            const float64 d0 = v_f32_ld_tnsr_b((int5){h0,       r, 0, 0, 0}, chunk_dn);
+            const float64 d1 = v_f32_ld_tnsr_b((int5){h0 + 64,  r, 0, 0, 0}, chunk_dn);
+            const float64 d2 = v_f32_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, chunk_dn);
+            const float64 d3 = v_f32_ld_tnsr_b((int5){h0 + 192, r, 0, 0, 0}, chunk_dn);
+#ifdef MOE_SCATTER_FP8_SCALE
+            const int b_id = local_tiles[i];
+            const float64 cs0 = v_f32_ld_tnsr_b((int5){h0,       b_id, 0, 0, 0}, chunk_cs2);
+            const float64 cs1 = v_f32_ld_tnsr_b((int5){h0 + 64,  b_id, 0, 0, 0}, chunk_cs2);
+            const float64 cs2 = v_f32_ld_tnsr_b((int5){h0 + 128, b_id, 0, 0, 0}, chunk_cs2);
+            const float64 cs3 = v_f32_ld_tnsr_b((int5){h0 + 192, b_id, 0, 0, 0}, chunk_cs2);
+            a0 = v_f32_mac_b(d0, w * cs0, a0, 0);
+            a1 = v_f32_mac_b(d1, w * cs1, a1, 0);
+            a2 = v_f32_mac_b(d2, w * cs2, a2, 0);
+            a3 = v_f32_mac_b(d3, w * cs3, a3, 0);
+#else
+            a0 = v_f32_mac_b(d0, w, a0, 0);
+            a1 = v_f32_mac_b(d1, w, a1, 0);
+            a2 = v_f32_mac_b(d2, w, a2, 0);
+            a3 = v_f32_mac_b(d3, w, a3, 0);
+#endif
           }
 #if MOE_SCATTER_MODE == 0
           v_f32_st_tnsr((int5){h0, tok, 0, 0, 0}, out_acc, a0);
@@ -128,10 +197,22 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
             for (int i = 0; i < n_hit; ++i) {
               const int r = local_rows[i];
               const float64 w = (float64)local_ws[i];
+#ifdef MOE_SCATTER_FP8_SCALE
+              const int b_id = local_tiles[i];
+              const float64 d0 = v_f32_ld_tnsr_b((int5){col, r, 0, 0, 0}, chunk_dn);
+              const float64 cs0 = v_f32_ld_tnsr_b((int5){col, b_id, 0, 0, 0}, chunk_cs2);
+              a0 = v_f32_mac_b(d0, w * cs0, a0, 0);
+              if (rem > 64) {
+                const float64 d1 = v_f32_ld_tnsr_b((int5){col + 64, r, 0, 0, 0}, chunk_dn);
+                const float64 cs1 = v_f32_ld_tnsr_b((int5){col + 64, b_id, 0, 0, 0}, chunk_cs2);
+                a1 = v_f32_mac_b(d1, w * cs1, a1, 0);
+              }
+#else
               a0 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col, r, 0, 0, 0}, chunk_dn), w, a0, 0);
               if (rem > 64) {
                 a1 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col + 64, r, 0, 0, 0}, chunk_dn), w, a1, 0);
               }
+#endif
             }
 #if MOE_SCATTER_MODE == 0
             v_f32_st_tnsr((int5){col, tok, 0, 0, 0}, out_acc, a0);

@@ -11,14 +11,10 @@ namespace gaudirt::ops {
 enum class MoeQuantMode : uint8_t {
   BF16 = 0,          // Canonical {2*I, H, E_local} & {H, I, E_local} BF16 weights
   BlockFP8_128 = 1,  // Canonical FP8_143 weights + 128x128 FP32 block scales
-  // Canonical OCP MXFP4 {N, K/2, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales.
-  // Batch-invariant Gaudi2 BF16-normal weight contract across VpuStreaming (T=1/2/4+) & HybridMme:
-  //   - E8M0 u in [2..252]: ALL 16 E2M1 codes produce normal finite BF16 weights.
-  //   - Extreme scales u in {0, 1, 253, 254}: exact on BF16-materialized paths (VPU cnt>=4 &
-  //     HybridMme) whenever |E2M1| * 2^(u-127) stays in normal finite BF16 [2^-126, 1.9921875*2^127];
-  //     subnormal weights (0 < |w| < 2^-126) flush to 0 under Gaudi2 BF16 FTZ/DAZ and >=2^128
-  //     overflow to +/-Inf (whereas VPU cnt<=2 accumulates unscaled in FP32 before scaling).
-  //   - u == 255: OCP NaN scale (propagates NaN).
+  // Canonical OCP MXFP4 {N/2, K, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales.
+  // Zero-BF16 W4A8_E4M3 execution (FP8_143 MME + 256-lane FP8 VPU + FP32 accumulation).
+  // DAZ-immune split E8M0 scaling makes the entire OCP domain u in [0..254] (+ u==255 NaN)
+  // batch-invariant across VpuStreaming (T=1/2/4+) and HybridMme!
   MXFP4 = 2,
 };
 
@@ -74,10 +70,13 @@ struct MoeWorkspaceLayout {
   size_t topk_ids_off = 0;
   size_t mme_tok_off = 0;
   size_t mme_pair_slot_off = 0;
+  size_t mme_tile_exp_off = 0;
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3)
-  size_t inter_act_off = 0;  // FP32 for BF16/BlockFP8, BF16 for MXFP4
-  size_t x_buf_off = 0;      // x_f32 for BF16/BlockFP8, SRAM-staged x_bf16 for MXFP4
+  size_t inter_act_off = 0;    // FP32 for BF16/BlockFP8, FP8_143 for MXFP4
+  size_t inter_scale_off = 0;  // {1, ceil(I/256), max_pairs} FP32 (MXFP4 VPU/ovf only)
+  size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8, SRAM-staged x_fp8 for MXFP4
+  size_t x_scale_off = 0;      // {1, T} FP32 (MXFP4 VPU/ovf only)
   size_t logits_off = 0;
   size_t group_scratch_off = 0;
   size_t pair_out_off = 0;
@@ -87,9 +86,13 @@ struct MoeWorkspaceLayout {
   size_t mme_w_slot0_off = 0;
   size_t mme_w_slot1_off = 0;
   size_t mme_chunk_act_off = 0;
+  size_t mme_chunk_act_scale_off = 0;
   size_t mme_chunk_x_off = 0;
+  size_t mme_chunk_x_scale_off = 0;
   size_t mme_chunk_gu_off = 0;
   size_t mme_chunk_dn_off = 0;
+  size_t mme_chunk_ce13_off = 0;
+  size_t mme_chunk_ce2_off = 0;
 
   size_t total_bytes = 0;
 };

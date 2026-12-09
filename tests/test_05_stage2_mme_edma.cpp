@@ -489,7 +489,6 @@ int main(int argc, char** argv) {
       const size_t a_mat = static_cast<size_t>(tc.M) * tc.K;
       const size_t b_mat = static_cast<size_t>(tc.K) * tc.N;
       const size_t c_mat = static_cast<size_t>(tc.M) * tc.N;
-      const size_t in_b = dtype_size(tc.dt_in);
       const size_t out_b = dtype_size(tc.dt_out);
 
       const int rounds = tc.test_patch ? 2 : 1;

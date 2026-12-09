@@ -12,10 +12,20 @@ static inline void tpc_moe_down_scale_store256(tensor pair_out, int h0, int row,
   tpc_moe_store_f32_256(pair_out, h0, row, valid_h, d0, d1);
 }
 
-void main(tensor inter_act, tensor w2, tensor w2_scale, tensor group_meta, tensor topk_weights,
+void main(tensor inter_act,
+#if MOE_QUANT_MODE == 2
+          tensor inter_scale,
+#endif
+          tensor w2, tensor w2_scale, tensor group_meta, tensor topk_weights,
           tensor pair_out, int valid_inter, int num_workers) {
   const tensor topk_w = topk_weights;
+#if MOE_QUANT_MODE == 2
+  // w2_scale is always 3D {H, I/32, E} (w2 may be 4D {128, H/256, I, E} when H > 256 && H%256==0).
+  const int H = get_dim_size(w2_scale, 0);
+  const int w2_is_4d = (get_dim_size(w2, 0) == 128) && ((H >> 1) > 128);
+#else
   const int H = get_dim_size(w2, 0);
+#endif
   const int max_groups = get_dim_size(group_meta, 1);
 
   const int compact_layout = s_i32_ld_g(gen_addr((int5){62, 0, 0, 0, 0}, group_meta));
@@ -64,18 +74,39 @@ void main(tensor inter_act, tensor w2, tensor w2_scale, tensor group_meta, tenso
           }
           for (int m = cnt; m < 4; ++m) rows[m] = rows[cnt - 1];
 
-          if (valid_h == 256 && cnt == 1) {
+#if MOE_QUANT_MODE == 2
+          const int fast_h256 = (valid_h == 256) && w2_is_4d;
+#else
+          const int fast_h256 = (valid_h == 256);
+#endif
+          if (fast_h256 && cnt == 1) {
+#if MOE_QUANT_MODE == 2
+            tpc_moe_256_t d = tpc_mxfp4_proj1x256_cnt1(
+                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], 0);
+#else
             tpc_moe_256_t d = tpc_moe_proj1x256_cnt1(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0]);
+#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.v0, d.v1);
-          } else if (valid_h == 256 && cnt == 2) {
+          } else if (fast_h256 && cnt == 2) {
+#if MOE_QUANT_MODE == 2
+            tpc_moe_256x2_t d = tpc_mxfp4_proj1x256_cnt2(
+                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], 0);
+#else
             tpc_moe_256x2_t d = tpc_moe_proj1x256_cnt2(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1]);
+#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.t0_0, d.t0_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[1], 256, rws[1], d.t1_0, d.t1_1);
-          } else if (valid_h == 256) {
+          } else if (fast_h256) {
+#if MOE_QUANT_MODE == 2
+            tpc_moe_256x4_t d = tpc_mxfp4_proj1x256_cnt4(
+                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter,
+                rows[0], rows[1], rows[2], rows[3], 0);
+#else
             tpc_moe_256x4_t d = tpc_moe_proj1x256_cnt4(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], rows[2], rows[3]);
+#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.t0_0, d.t0_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[1], 256, rws[1], d.t1_0, d.t1_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[2], 256, rws[2], d.t2_0, d.t2_1);
@@ -85,8 +116,13 @@ void main(tensor inter_act, tensor w2, tensor w2_scale, tensor group_meta, tenso
           } else {
             #pragma clang loop unroll(disable)
             for (int m = 0; m < cnt; ++m) {
+#if MOE_QUANT_MODE == 2
+              tpc_moe_256_t d = tpc_mxfp4_proj1x256_3d_cnt1(
+                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[m], 0);
+#else
               tpc_moe_256_t d = tpc_moe_proj1x256_tail_cnt1(
                   inter_act, w2, w2_scale, le, h0, valid_h, valid_inter, rows[m]);
+#endif
               tpc_moe_down_scale_store256(pair_out, h0, rows[m], valid_h, rws[m], d.v0, d.v1);
             }
           }

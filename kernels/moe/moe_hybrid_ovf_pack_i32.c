@@ -5,7 +5,13 @@
 void main(tensor topk_ids, tensor mme_tok, tensor mme_pair_slot,
           tensor scratch, tensor ovf_group_meta, tensor ovf_pair_map,
           int local_begin, int local_experts, int mme_cap) {
-  // Fast check: did ANY local expert exceed mme_cap?
+  // Fast check: did ANY local expert overflow into Phase 3?
+  //   - Standard mode: scan mme_tok[mme_cap, le] > mme_cap
+  //   - Virtual-tile mode (MOE_OVF_VTILE): `mme_tok` parameter receives `mme_tile_exp` where
+  //     index [local_experts] holds precomputed `any_ovf` flag -> 1-read instant exit (~0.5 us)!
+#ifdef MOE_OVF_VTILE
+  const int any_ovf = s_i32_ld_g(gen_addr((int5){local_experts, 0, 0, 0, 0}, mme_tok));
+#else
   int any_ovf = 0;
   for (int le = 0; le < local_experts; ++le) {
     const int c = s_i32_ld_g(gen_addr((int5){mme_cap, le, 0, 0, 0}, mme_tok));
@@ -14,6 +20,7 @@ void main(tensor topk_ids, tensor mme_tok, tensor mme_pair_slot,
       break;
     }
   }
+#endif
   if (!any_ovf) {
     s_i32_st_g(gen_addr((int5){62, 0, 0, 0, 0}, ovf_group_meta), 1);
     s_i32_st_g(gen_addr((int5){63, 0, 0, 0, 0}, ovf_group_meta), 0);

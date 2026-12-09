@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-core BF16 input gather for Hybrid MME expert chunk [e_start .. e_start + e_count).
-// Reads packed key `(tok << 6) | k` from `mme_tok[s, e_start + b]` (-1 if unused),
-// copies x_bf16[:, tok] -> chunk_x[:, b * mme_cap + s] with unroll-4 256B loads/stores,
-// or stores exact 0.0 for unused slots.
+// Uses contiguous row blocks [beg[0]..end[0]) to avoid 24-core mme_tok cacheline contention.
 void main(tensor x_bf16, tensor mme_tok, tensor chunk_x,
           int e_start, int e_count, int mme_cap) {
   const int H = get_dim_size(x_bf16, 0);
   const int total_rows = e_count * mme_cap;
-  const int wid = get_index_space_offset()[0];
+  const int5 beg = get_index_space_offset();
+  const int5 end = beg + get_index_space_size();
   const bfloat128 zero_v = (bfloat128)(bf16)0.0f;
 
-  for (int r = wid; r < total_rows; r += 24) {
-    int b = 0;
-    int s = r;
-    while (s >= mme_cap) {
-      s -= mme_cap;
+  int b = 0;
+  int s = beg[0];
+  while (s >= mme_cap) {
+    s -= mme_cap;
+    b += 1;
+  }
+
+  for (int r = beg[0]; r < end[0]; ++r) {
+    if (r >= total_rows) break;
+    const int raw = s_i32_ld_g(gen_addr((int5){s, e_start + b, 0, 0, 0}, mme_tok));
+    s += 1;
+    if (s >= mme_cap) {
+      s = 0;
       b += 1;
     }
-    const int raw = s_i32_ld_g(gen_addr((int5){s, e_start + b, 0, 0, 0}, mme_tok));
-    int5 dp = {0, r, 0, 0, 0};
 
+    int5 dp = {0, r, 0, 0, 0};
     if (raw >= 0) {
       const int tok = raw >> 6;
       int5 sp = {0, tok, 0, 0, 0};

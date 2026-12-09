@@ -4,7 +4,14 @@
 #include "tpc_math_safe.h"
 
 void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor topk_ids,
-          int top_k, int scoring_mode, int renormalize, int has_bias, float routed_scale) {
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+          tensor group_meta, tensor pair_map,
+#endif
+          int top_k, int scoring_mode, int renormalize, int has_bias, float routed_scale
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+          , int local_begin, int local_experts
+#endif
+          ) {
   const int num_experts = get_dim_size(logits, 0);
   const int rows = get_dim_size(logits, 1);
   const int num_chunks = (num_experts + 63) / 64;
@@ -45,6 +52,9 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
 
       float64 out_w = 0.0f;
       int64 out_id = 0;
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+      int64 pm_vec = (int64)(-1);
+#endif
       for (int t = 0; t < top_k; ++t) {
         float64 c0 = choice_vlm[4], c1 = choice_vlm[5];
         float64 best_val = v_f32_max_b(c0, c1);
@@ -80,6 +90,26 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
         int64 fallback_idx = v_i32_sel_less_i32_b(win_idx_v, 256, win_idx_v, 0);
         out_w = v_f32_sel_eq_i32_b(lane, t, win_w_v, out_w);
         out_id = v_i32_sel_eq_i32_b(lane, t, fallback_idx, out_id);
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+        if (row == 0) {
+          const int64 le_v = fallback_idx - local_begin;
+          const uint64 u_le = (uint64)le_v;
+          const int64 loc_le  = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, le_v, -1);
+          const int64 loc_cnt = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, 1, 0);
+          const int64 loc_pm  = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, t, -1);
+          pm_vec = v_i32_sel_eq_i32_b(lane, t, loc_pm, pm_vec);
+          int64 gm = 0;
+          gm = v_i32_sel_eq_i32_b(lane, 0, loc_le, gm);
+          gm = v_i32_sel_eq_i32_b(lane, 1, loc_cnt, gm);
+          gm = v_i32_sel_eq_i32_b(lane, 2, t, gm);
+          gm = v_i32_sel_eq_i32_b(lane, 20, t, gm);
+          if (t == 0) {
+            gm = v_i32_sel_eq_i32_b(lane, 62, 1, gm);
+            gm = v_i32_sel_eq_i32_b(lane, 63, top_k, gm);
+          }
+          v_i32_st_tnsr((int5){0, t, 0, 0, 0}, group_meta, gm);
+        }
+#endif
       }
 
       if (renormalize != 0) {
@@ -93,6 +123,11 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
       int5 out_pos = {0, row, 0, 0, 0};
       v_f32_st_tnsr_partial(out_pos, topk_weights, out_w, out_cnt, 0);
       v_i32_st_tnsr_partial(out_pos, topk_ids, out_id, out_cnt, 0);
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+      if (row == 0) {
+        v_i32_st_tnsr_partial(out_pos, pair_map, pm_vec, out_cnt, 0);
+      }
+#endif
     }
     return;
   }
@@ -187,6 +222,9 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
 
     float64 out_w = 0.0f;
     int64 out_id = 0;
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+    int64 pm_vec = (int64)(-1);
+#endif
     for (int t = 0; t < top_k; ++t) {
       float64 best_val = neg_inf;
       int64 best_idx = 0x7fffffff;
@@ -210,6 +248,26 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
       int64 fallback_idx = v_i32_sel_less_i32_b(win_idx_v, num_experts, win_idx_v, 0);
       out_w = v_f32_sel_eq_i32_b(lane, t, win_w_v, out_w);
       out_id = v_i32_sel_eq_i32_b(lane, t, fallback_idx, out_id);
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+      if (row == 0) {
+        const int64 le_v = fallback_idx - local_begin;
+        const uint64 u_le = (uint64)le_v;
+        const int64 loc_le  = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, le_v, -1);
+        const int64 loc_cnt = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, 1, 0);
+        const int64 loc_pm  = v_i32_sel_less_u32_b(u_le, (uint64)local_experts, t, -1);
+        pm_vec = v_i32_sel_eq_i32_b(lane, t, loc_pm, pm_vec);
+        int64 gm = 0;
+        gm = v_i32_sel_eq_i32_b(lane, 0, loc_le, gm);
+        gm = v_i32_sel_eq_i32_b(lane, 1, loc_cnt, gm);
+        gm = v_i32_sel_eq_i32_b(lane, 2, t, gm);
+        gm = v_i32_sel_eq_i32_b(lane, 20, t, gm);
+        if (t == 0) {
+          gm = v_i32_sel_eq_i32_b(lane, 62, 1, gm);
+          gm = v_i32_sel_eq_i32_b(lane, 63, top_k, gm);
+        }
+        v_i32_st_tnsr((int5){0, t, 0, 0, 0}, group_meta, gm);
+      }
+#endif
     }
 
     if (renormalize != 0) {
@@ -224,5 +282,10 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
     const char out_cnt = (char)(top_k - 1);
     v_f32_st_tnsr_partial(out_pos, topk_weights, out_w, out_cnt, 0);
     v_i32_st_tnsr_partial(out_pos, topk_ids, out_id, out_cnt, 0);
+#ifdef MOE_TOPK_FUSE_GROUP_T1
+    if (row == 0) {
+      v_i32_st_tnsr_partial(out_pos, pair_map, pm_vec, out_cnt, 0);
+    }
+#endif
   }
 }

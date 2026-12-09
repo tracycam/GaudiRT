@@ -372,16 +372,17 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
 //     w13_scale : {ceil(2*I/128), ceil(H/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
 //     w2        : {H, I, E_local} (BF16 or FP8_143)
 //     w2_scale  : {ceil(H/128), ceil(I/128), E_local} FP32 (BlockFP8_128 only; AddrRef{} for BF16)
-//   OCP MXFP4 (E2M1 nibbles paired along K: low nibble -> 2*kp, high nibble -> 2*kp+1;
+//   OCP MXFP4 (E2M1 nibbles paired along N: low nibble -> col 2*c, high nibble -> col 2*c+1;
 //              group-32 E8M0 uint8 scales along K; requires H % 32 == 0 && I % 32 == 0):
-//     w13       : {2*I, H/2,  E_local} UINT8
-//     w13_scale : {2*I, H/32, E_local} UINT8 (OCP E8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
-//     w2        : {H,   I/2,  E_local} UINT8
-//     w2_scale  : {H,   I/32, E_local} UINT8 (OCP E8M0)
-//     Numerical domain: for batch-invariant semantics across VpuStreaming (cnt=1/2/4+) and
-//     HybridMme, dequantized non-zero weights must lie in normal finite BF16 [2^-126, 1.9921875*2^127]
-//     (guaranteed for all 16 E2M1 codes when u in [2..252], and for |E2M1| >= 2.0 when u == 0).
-//     Subnormal weights 0 < |w| < 2^-126 flush to 0 on BF16-materialized paths (VPU cnt>=4, HybridMme).
+//     w13       : {I,   H,    E_local} UINT8  (i.e. {N13/2, H, E_local} with N13 = 2*I)
+//     w13_scale : {2*I, H/32, E_local} UINT8  (OCP E8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
+//     w2        : {H/2, I,    E_local} UINT8
+//     w2_scale  : {H,   I/32, E_local} UINT8  (OCP E8M0)
+//     Execution & numerical contract: zero-BF16 W4A8_E4M3 throughout (dynamic FP8_143 activations,
+//     FP8_143 MME engine on HybridMme, 256-lane v_f8_mac_acc32_b on VpuStreaming/overflow, FP32
+//     accumulation). DAZ-immune & overflow-immune E8M0 split scaling preserves the ENTIRE OCP E8M0
+//     domain [0..254] (including u == 0 -> 2^-127 across all 16 E2M1 codes) + u == 255 NaN
+//     consistently across VpuStreaming (T=1/2/4+) and HybridMme.
 void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         const MoePlan& plan,
                         AddrRef x_bf16,
