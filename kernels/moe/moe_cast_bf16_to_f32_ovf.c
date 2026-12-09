@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-// Conditional 24-core BF16 -> FP32 cast (or BF16 copy when COPY_BF16_ONLY=1) for
-// Hybrid MME overflow fallback (0-LUT). Exits immediately when ovf_group_meta[63, 0] <= 0.
+// 24-core BF16 -> FP32 cast (conditional on ovf_group_meta[63,0] > 0) OR BF16 copy
+// (when COPY_BF16_ONLY=1; conditional when `conditional != 0` for HybridMme overflow,
+//  unconditional when `conditional == 0` for MXFP4 VpuStreaming HBM -> SRAM prefetch).
+#ifdef COPY_BF16_ONLY
+void main(tensor x_bf16, tensor ovf_group_meta, tensor x_dst, int conditional) {
+  if (conditional != 0) {
+    const int ovf_groups = s_i32_ld_g(gen_addr((int5){63, 0, 0, 0, 0}, ovf_group_meta));
+    if (ovf_groups <= 0) return;
+  }
+#else
 void main(tensor x_bf16, tensor ovf_group_meta, tensor x_dst) {
   const int ovf_groups = s_i32_ld_g(gen_addr((int5){63, 0, 0, 0, 0}, ovf_group_meta));
   if (ovf_groups <= 0) return;
+#endif
 
   const int H = get_dim_size(x_bf16, 0);
   const int T = get_dim_size(x_bf16, 1);

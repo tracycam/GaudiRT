@@ -200,12 +200,32 @@ void main(tensor x, tensor w13, tensor w13_scale, tensor group_meta, tensor inte
           #pragma clang loop unroll(disable)
           for (int m = 0; m < cnt; ++m) {
             const int row = row_base + m_base + m;
+#if MOE_QUANT_MODE == 2
+            // MXFP4 stores inter_act as BF16 {i_pad, P} (2x smaller SRAM, 0 f32->bf16 stall in down).
+            #pragma clang loop unroll(disable)
+            for (int c = 0; c < n_chunks; c += 2) {
+              const float64 y0 = tpc_moe_gated_act_vec(gu_save[m * 4 + c], gu_save[16 + m * 4 + c],
+                                                       act_mode, clamp_limit);
+              if (c + 1 < n_chunks) {
+                const float64 y1 = tpc_moe_gated_act_vec(
+                    gu_save[m * 4 + c + 1], gu_save[16 + m * 4 + c + 1], act_mode, clamp_limit);
+                const bfloat128 bf = convert_float128_to_bfloat128((float128){y0, y1},
+                                                                   SW_LINEAR | SW_RHNE);
+                v_bf16_st_tnsr((int5){i0 + (c << 6), row, 0, 0, 0}, inter_act, bf);
+              } else {
+                const bfloat128 bf = convert_float128_to_bfloat128(
+                    (float128){y0, (float64)0.0f}, SW_LINEAR | SW_RHNE);
+                v_bf16_st_tnsr_partial((int5){i0 + (c << 6), row, 0, 0, 0}, inter_act, bf, 63, 0);
+              }
+            }
+#else
             #pragma clang loop unroll(disable)
             for (int c = 0; c < n_chunks; ++c) {
               float64 y = tpc_moe_gated_act_vec(gu_save[m * 4 + c], gu_save[16 + m * 4 + c],
                                                 act_mode, clamp_limit);
               v_f32_st_tnsr((int5){i0 + (c << 6), row, 0, 0, 0}, inter_act, y);
             }
+#endif
           }
         }
 #endif

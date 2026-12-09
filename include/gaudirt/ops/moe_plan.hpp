@@ -68,8 +68,8 @@ struct MoeWorkspaceLayout {
   size_t mme_pair_slot_off = 0;
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3)
-  size_t inter_act_off = 0;
-  size_t x_f32_off = 0;
+  size_t inter_act_off = 0;  // FP32 for BF16/BlockFP8, BF16 for MXFP4
+  size_t x_buf_off = 0;      // x_f32 for BF16/BlockFP8, SRAM-staged x_bf16 for MXFP4
   size_t logits_off = 0;
   size_t group_scratch_off = 0;
   size_t pair_out_off = 0;
@@ -103,8 +103,8 @@ struct MoePlan {
   uint32_t mme_tok_stride = 0;    // align_up(mme_cap + 1, 64) for 256B cache-line disjointness
   uint32_t mme_pair_stride = 0;   // align_up(top_k, 64) = 64 for 256B cache-line disjointness
   uint32_t mme_chunk_experts = 0; // Experts processed per chunk (amortizes TPC gather/act/scatter)
-  uint32_t mme_fp8_w13_grp = 0;   // Experts per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
-  uint32_t mme_fp8_w2_grp = 0;    // Experts per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
+  uint32_t mme_deq_w13_grp = 0;   // Experts per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
+  uint32_t mme_deq_w2_grp = 0;    // Experts per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
 
   MoeWorkspaceLayout layout{};
   size_t workspace_bytes = 0;

@@ -556,9 +556,9 @@ void test_attention_and_argmax_plan() {
               p256.local_experts == 128u && p256.max_pairs == 2048u && p256.uses_slm_grouping &&
               p256.fits_in_sram && p256.workspace_bytes < 25ull * 1024 * 1024,
           "Qwen3-30B-A3B VPU T=256 fits in <25 MiB SRAM with SLM grouping");
-    CHECK(p256.layout.pair_out_off == p256.layout.x_f32_off &&
-              p256.layout.logits_off >= p256.layout.x_f32_off + 256ull * 2048u * 4u,
-          "Region C shares pair_out with dead pre-down {x_f32, logits, scratch}");
+    CHECK(p256.layout.pair_out_off == p256.layout.x_buf_off &&
+              p256.layout.logits_off >= p256.layout.x_buf_off + 256ull * 2048u * 4u,
+          "Region C shares pair_out with dead pre-down {x_buf, logits, scratch}");
 
     // T=512 (4096 pairs -> exceeds SLM 2048 pairs, uses fallback scratch, still <= 48 MiB SRAM!)
     cfg.num_tokens = 512;
@@ -579,7 +579,7 @@ void test_attention_and_argmax_plan() {
     const auto h256_fp8 = MoePlan::plan(cfg);
     CHECK(h256_fp8.resolved_mode == MoeExecMode::HybridMme &&
               h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 16u &&
-              h256_fp8.mme_fp8_w13_grp == 2u && h256_fp8.mme_fp8_w2_grp == 4u &&
+              h256_fp8.mme_deq_w13_grp == 2u && h256_fp8.mme_deq_w2_grp == 4u &&
               h256_fp8.fits_in_sram && h256_fp8.workspace_bytes <= 48ull * 1024 * 1024,
           "Auto selects HybridMme FP8-128 at T=256 (16-exp chunk, 2/4 ping-pong, <=48 MiB SRAM)");
     cfg.num_tokens = 512;
@@ -594,9 +594,9 @@ void test_attention_and_argmax_plan() {
       const size_t ia_bytes = static_cast<size_t>(h512_fp8.max_pairs) * h512_fp8.i_pad * 4u;
       const size_t dn_bytes =
           static_cast<size_t>(h512_fp8.mme_chunk_experts) * h512_fp8.mme_cap * 2048u * 4u;
-      CHECK(h512_fp8.layout.x_f32_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
-                h512_fp8.layout.x_f32_off >= h512_fp8.layout.mme_chunk_dn_off + dn_bytes,
-            "HybridMme x_f32 is strictly disjoint from inter_act and scatter-final chunk_dn");
+      CHECK(h512_fp8.layout.x_buf_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
+                h512_fp8.layout.x_buf_off >= h512_fp8.layout.mme_chunk_dn_off + dn_bytes,
+            "HybridMme x_buf is strictly disjoint from inter_act and scatter-final chunk_dn");
     }
 
     // EP=4 shard load estimation: expected tokens/expert is global (T*K/num_experts),
@@ -634,8 +634,8 @@ void test_attention_and_argmax_plan() {
                   p2k.mme_chunk_experts == 8u &&
                   p2k.fits_in_sram &&
                   p2k.workspace_bytes <= 48ull * 1024 * 1024 &&
-                  p2k.layout.x_f32_off >= p2k.layout.inter_act_off + ia_b &&
-                  p2k.layout.x_f32_off >= p2k.layout.mme_chunk_dn_off + dn_b,
+                  p2k.layout.x_buf_off >= p2k.layout.inter_act_off + ia_b &&
+                  p2k.layout.x_buf_off >= p2k.layout.mme_chunk_dn_off + dn_b,
               "BF16 T=2048 E=32 K=2 selects B=8 HybridMme fitting in <=48 MiB SRAM (both Auto & explicit)");
       }
     }
@@ -685,12 +685,12 @@ void test_attention_and_argmax_plan() {
       CHECK(mx1.resolved_mode == MoeExecMode::VpuStreaming && mx1.fits_in_sram &&
                 mx1.workspace_bytes < 512u * 1024u,
             "MXFP4 Qwen3-30B-A3B T=1 Auto picks VpuStreaming with tiny SRAM workspace");
-      mx.num_tokens = 8;
+      mx.num_tokens = 32;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 Qwen3-30B-A3B T=8 Auto stays VpuStreaming");
-      mx.num_tokens = 16;
+            "MXFP4 Qwen3-30B-A3B T=32 Auto stays VpuStreaming (calibrated Mod 2 crossover)");
+      mx.num_tokens = 64;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 Qwen3-30B-A3B T=16 Auto switches to HybridMme (calibrated Mod 2 crossover)");
+            "MXFP4 Qwen3-30B-A3B T=64 Auto switches to HybridMme (calibrated Mod 2 crossover)");
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);
@@ -706,12 +706,12 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.mme_w_slot1_off > mx512.layout.mme_w_slot0_off,
             "MXFP4 T=512 Auto picks HybridMme 2-slot SRAM Ping-Pong <= 48 MiB");
 
-      // Phase 3 overflow backup is BF16 (2B/elem), strictly disjoint from scatter_live_end!
-      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 4u;
+      // Phase 3 overflow backup & inter_act are BF16 (2B/elem), strictly disjoint from scatter_live_end!
+      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 2u;
       const size_t dn512 =
           static_cast<size_t>(mx512.mme_chunk_experts) * mx512.mme_cap * 2048u * 4u;
-      CHECK(mx512.layout.x_f32_off >= mx512.layout.inter_act_off + ia512 &&
-                mx512.layout.x_f32_off >= mx512.layout.mme_chunk_dn_off + dn512,
+      CHECK(mx512.layout.x_buf_off >= mx512.layout.inter_act_off + ia512 &&
+                mx512.layout.x_buf_off >= mx512.layout.mme_chunk_dn_off + dn512,
             "MXFP4 HybridMme Phase 3 BF16 backup placed cleanly after scatter_live_end");
 
       // Non-256-aligned 32-multiple shapes (H=448, I=672) must plan cleanly for both modes!

@@ -62,10 +62,14 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
   res.layout.topk_weights_off = place(static_cast<size_t>(max_pairs) * sizeof(float));
   res.layout.topk_ids_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
 
-  // Region B: inter_act (live from up_act -> down_acc)
-  res.layout.inter_act_off = place(static_cast<size_t>(max_pairs) * i_pad * sizeof(float));
+  const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
+  const size_t act_elem_bytes = is_mxfp4 ? 2u : sizeof(float);
 
-  // Region C: lifetime-shared between pre-down buffers {x_f32 (BF16/FP8 only), logits, scratch} and pair_out
+  // Region B: inter_act (live from up_act -> down_acc; BF16 for MXFP4, FP32 for BF16/FP8)
+  res.layout.inter_act_off = place(static_cast<size_t>(max_pairs) * i_pad * act_elem_bytes);
+
+  // Region C: lifetime-shared between pre-down buffers {x_buf, logits, scratch} and pair_out.
+  // MXFP4 stages x_bf16 into SRAM (2B/elem) so v_bf16_ld_g hits on-chip SRAM instead of HBM!
   const size_t region_c_base = align_up(cur, kAlign);
   size_t pre_cur = region_c_base;
   auto place_pre = [&](size_t bytes) -> size_t {
@@ -75,10 +79,8 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
     return off;
   };
   const size_t x_pre_bytes =
-      (cfg.quant_mode == MoeQuantMode::MXFP4)
-          ? 0u
-          : (static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * sizeof(float));
-  res.layout.x_f32_off         = place_pre(x_pre_bytes);
+      static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * act_elem_bytes;
+  res.layout.x_buf_off         = place_pre(x_pre_bytes);
   res.layout.logits_off        = place_pre(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
   res.layout.group_scratch_off = place_pre(static_cast<size_t>(res.scratch_elems) * sizeof(int32_t));
 
@@ -91,8 +93,8 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
 
 struct HybridSchedule {
   uint32_t chunk_experts = 1;
-  uint32_t fp8_w13_grp = 0;
-  uint32_t fp8_w2_grp = 0;
+  uint32_t deq_w13_grp = 0;
+  uint32_t deq_w2_grp = 0;
   uint32_t mme_tok_stride = 0;
   uint32_t mme_pair_stride = 0;
   uint32_t scratch_elems = 0;
@@ -125,8 +127,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   HybridSchedule sc{};
   sc.chunk_experts = B;
-  sc.fp8_w13_grp = needs_dequant ? w13_grp : 0u;
-  sc.fp8_w2_grp = needs_dequant ? w2_grp : 0u;
+  sc.deq_w13_grp = needs_dequant ? w13_grp : 0u;
+  sc.deq_w2_grp = needs_dequant ? w2_grp : 0u;
   sc.mme_tok_stride = mme_tok_stride;
   sc.mme_pair_stride = mme_pair_stride;
   sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
@@ -197,19 +199,20 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const size_t p2_end = align_up(p2, kAlign);
 
   // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
-  // x_f32 (or saved x_bf16 for MXFP4) starts at max(inter_act_end, scatter_live_end) so it is
-  // strictly disjoint from BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
+  // x_buf (x_f32 for BF16/FP8, saved x_bf16 for MXFP4) starts at max(inter_act_end, scatter_live_end)
+  // so it is strictly disjoint from BOTH inter_act AND scatter-final's live {mme_out_acc, mme_chunk_dn}.
+  const size_t p3_elem_bytes = is_mxfp4 ? 2u : sizeof(float);
   sc.layout.inter_act_off = shared_base;
   const size_t inter_act_end =
-      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * sizeof(float), kAlign);
-  sc.layout.x_f32_off = std::max(inter_act_end, scatter_live_end);
+      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * p3_elem_bytes, kAlign);
+  sc.layout.x_buf_off = std::max(inter_act_end, scatter_live_end);
   sc.layout.pair_out_off = inter_act_end;
   const size_t x_ovf_bytes =
-      static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * (is_mxfp4 ? 2u : sizeof(float));
-  const size_t x_f32_end = sc.layout.x_f32_off + x_ovf_bytes;
+      static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * p3_elem_bytes;
+  const size_t x_buf_end = sc.layout.x_buf_off + x_ovf_bytes;
   const size_t pair_out_end =
       sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
-  const size_t p3_end = align_up(std::max(x_f32_end, pair_out_end), kAlign);
+  const size_t p3_end = align_up(std::max(x_buf_end, pair_out_end), kAlign);
 
   sc.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);
 
@@ -302,13 +305,10 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   if (resolved == MoeExecMode::Auto) {
     // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
     // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
-    //   - BF16        : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
-    //   - BlockFP8_128: HybridMme beats VpuStreaming once avg tokens/expert >= 4 (T >= 16)
-    //   - MXFP4       : HybridMme beats VpuStreaming once avg tokens/expert >= 1 (T >= 16)
-    const uint64_t thresh = (cfg.quant_mode == MoeQuantMode::MXFP4)
-                                ? (1ull * cfg.num_experts)
-                                : (needs_dequant ? (4ull * cfg.num_experts)
-                                                 : (2ull * cfg.num_experts));
+    //   - BF16               : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
+    //   - BlockFP8_128/MXFP4 : HybridMme beats VpuStreaming once avg tokens/expert >= 4 (T >= 16)
+    const uint64_t thresh =
+        needs_dequant ? (4ull * cfg.num_experts) : (2ull * cfg.num_experts);
     resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme
                    : MoeExecMode::VpuStreaming;
@@ -417,8 +417,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.mme_tok_stride = hsched.mme_tok_stride;
   p.mme_pair_stride = hsched.mme_pair_stride;
   p.mme_chunk_experts = hsched.chunk_experts;
-  p.mme_fp8_w13_grp = hsched.fp8_w13_grp;
-  p.mme_fp8_w2_grp = hsched.fp8_w2_grp;
+  p.mme_deq_w13_grp = hsched.deq_w13_grp;
+  p.mme_deq_w2_grp = hsched.deq_w2_grp;
   p.layout = hsched.layout;
   p.workspace_bytes = p.layout.total_bytes;
   p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);
