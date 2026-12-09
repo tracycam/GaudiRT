@@ -92,16 +92,18 @@ static inline void tpc_store_fp8_quad(tensor dst, int col, int row,
                tpc_pack_f32x4_to_f8_256(y0, y1, y2, y3, scale, inv_s));
 }
 
-void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
+void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_tile_exp,
           tensor chunk_act_fp8, tensor chunk_act_scale,
-          int act_mode, float clamp_limit, int mme_cap) {
+          int act_mode, float clamp_limit, int mme_cap, int v_start) {
+  const int v_max = get_dim_size(mme_tile_exp, 0) - 2;
+  const int v_used = s_i32_ld_g(gen_addr((int5){v_max + 1, 0, 0, 0, 0}, mme_tile_exp));
+  if (v_start >= v_used) return;
   const int I = get_dim_size(chunk_act_fp8, 0);
-  const int rows = get_dim_size(chunk_act_fp8, 1);
+  const int raw_rows = get_dim_size(chunk_act_fp8, 1);
+  const int rows = s_i32_min(raw_rows, (v_used - v_start) * mme_cap);
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int64 lane = (int64)read_lane_id_4b_b();
-  const minifloat256 zero_f8 = (minifloat256)(minifloat)0.0f;
-  const float64 zero_f32 = (float64)0.0f;
   const int fast_silu = (act_mode == 0 && clamp_limit <= 0.0f);
 
   float64 y_buf[128];
@@ -124,20 +126,8 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
 
     const float x_sc_s = s_f32_ld_g(gen_addr((int5){0, r, 0, 0, 0}, chunk_x_scale));
     if (x_sc_s < 0.0f) {
-      // Unused padding row (-1.0f sentinel): vector store 0 scale (zero scalar store contention!).
-      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, zero_f32);
-      int5 dp = {0, r, 0, 0, 0};
-      int c = 0;
-      #pragma clang loop unroll(disable)
-      for (; c + 1024 <= I; c += 1024) {
-        v_f8_st_tnsr(dp, chunk_act_fp8, zero_f8); dp[0] += 256;
-        v_f8_st_tnsr(dp, chunk_act_fp8, zero_f8); dp[0] += 256;
-        v_f8_st_tnsr(dp, chunk_act_fp8, zero_f8); dp[0] += 256;
-        v_f8_st_tnsr(dp, chunk_act_fp8, zero_f8); dp[0] += 256;
-      }
-      for (; c < I; c += 256) {
-        v_f8_st_tnsr(dp, chunk_act_fp8, zero_f8); dp[0] += 256;
-      }
+      // Unused padding row / empty virtual tile (-1.0f sentinel): scatter never reads padding
+      // rows from chunk_dn or chunk_act_scale -> instant skip with 0 wasted HBM/SRAM writes!
       continue;
     }
 

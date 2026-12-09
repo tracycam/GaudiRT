@@ -17,7 +17,7 @@
 void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
           tensor out_acc,
 #ifdef MOE_SCATTER_FP8_SCALE
-          tensor chunk_act_scale, tensor chunk_cs2,
+          tensor chunk_act_scale, tensor chunk_cs2, tensor mme_tile_exp,
 #endif
 #if MOE_SCATTER_MODE != 0
           tensor res_buf, tensor out_buf,
@@ -30,6 +30,15 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
           , int res_mode
 #endif
           ) {
+#ifdef MOE_SCATTER_FP8_SCALE
+  const int v_max = get_dim_size(mme_tile_exp, 0) - 2;
+  const int v_used = s_i32_ld_g(gen_addr((int5){v_max + 1, 0, 0, 0, 0}, mme_tile_exp));
+  const int active_end = v_used * mme_cap;
+  const int chunk_empty = (slot_begin >= active_end);
+#if MOE_SCATTER_MODE == 0
+  if (chunk_empty && is_first == 0) return;
+#endif
+#endif
   const int H = get_dim_size(chunk_dn, 0);
   const int T = get_dim_size(topk_weights, 1);
   const int K = get_dim_size(topk_weights, 0);
@@ -88,6 +97,9 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
     #define RECORD_HIT_SCALE(lr_val, tw_val) do { local_ws[n_hit] = (tw_val); } while (0)
 #endif
 
+#ifdef MOE_SCATTER_FP8_SCALE
+    if (!chunk_empty) {
+#endif
     if (K == 8) {
       // 8-way overlapped scalar loads hide SRAM mme_pair_slot latency!
       const int s0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, mme_pair_slot));
@@ -106,6 +118,9 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
         RECORD_HIT(sl, k);
       }
     }
+#ifdef MOE_SCATTER_FP8_SCALE
+    }
+#endif
     #undef RECORD_HIT_SCALE
     #undef RECORD_HIT
 

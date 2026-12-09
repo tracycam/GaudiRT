@@ -607,10 +607,11 @@ void test_attention_and_argmax_plan() {
     cfg.num_tokens = 256;
     const auto h256_fp8 = MoePlan::plan(cfg);
     CHECK(h256_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 16u &&
+              h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 64u &&
+              h256_fp8.mme_num_tiles == 188u && h256_fp8.mme_zero_overflow &&
               h256_fp8.mme_deq_w13_grp == 4u && h256_fp8.mme_deq_w2_grp == 8u &&
               h256_fp8.fits_in_sram && h256_fp8.workspace_bytes <= 48ull * 1024 * 1024,
-          "Auto selects HybridMme FP8-128 at T=256 (16-exp chunk, 4/8 FP8 ping-pong, <=48 MiB SRAM)");
+          "Auto selects HybridMme FP8-128 at T=256 (64-tile chunk, V_max=188, 4/8 FP8 PP, <=48 MiB SRAM)");
     cfg.num_tokens = 512;
     const auto h512_fp8 = MoePlan::plan(cfg);
     CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
@@ -760,8 +761,51 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.mme_mx4_flags2_off >= mx512.layout.mme_mx4_flags13_off + fbytes &&
                 mx512.layout.mme_out_acc_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
                 mx512.layout.inter_act_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
-                mx512.layout.inter_scale_off >= mx512.layout.inter_act_off + ia512,
-            "MXFP4 HybridMme Region A x_buf/x_scale/flags disjoint from Phase 2 & Phase 3");
+                mx512.layout.inter_scale_off >= mx512.layout.inter_act_off + ia512 &&
+                mx512.mme_cap == 64u && mx512.mme_num_tiles == 190u && mx512.mme_zero_overflow,
+            "MXFP4 HybridMme Region A x_buf/x_scale/flags disjoint & V_max=190 zero-overflow");
+
+      // Decoupled tile_m / V_max at T=4096 (P=32768, E=128):
+      //   - Auto: tile_m=320 (~mu+3*sigma), V_worst=128+floor(32640/320)=230, zero-overflow!
+      //   - Explicit cap=128: V_worst=128+floor(32640/128)=383 (exact pigeonhole bound), zero-overflow!
+      //   - Op-budget clamp: T=256 cap=1 -> v_worst=2048 clamped to <=1792 -> mme_zero_overflow=false!
+      MoeConfig mx4k = mx;
+      mx4k.num_tokens = 4096;
+      const auto p4k_auto = MoePlan::plan(mx4k);
+      CHECK(p4k_auto.resolved_mode == MoeExecMode::HybridMme &&
+                p4k_auto.mme_cap == 320u && p4k_auto.mme_num_tiles == 230u &&
+                p4k_auto.mme_zero_overflow && !p4k_auto.fits_in_sram,
+            "MXFP4 T=4096 Auto decouples tile_m=320, V_max=230 (proven zero-overflow)");
+      mx4k.mme_capacity = 128u;
+      const auto p4k_128 = MoePlan::plan(mx4k);
+      CHECK(p4k_128.mme_cap == 128u && p4k_128.mme_num_tiles == 383u &&
+                p4k_128.mme_zero_overflow,
+            "MXFP4 T=4096 explicit cap=128 yields exact V_worst=383 pigeonhole bound");
+      MoeConfig mx_ovf_cap = mx;
+      mx_ovf_cap.num_tokens = 512;
+      mx_ovf_cap.exec_mode = MoeExecMode::HybridMme;
+      mx_ovf_cap.mme_capacity = 1u;
+      const auto p_clamped = MoePlan::plan(mx_ovf_cap);
+      CHECK(p_clamped.mme_cap == 1u && p_clamped.mme_num_tiles < 4096u &&
+                !p_clamped.mme_zero_overflow,
+            "MXFP4 T=512 cap=1 clamps V_max to graph op budget (mme_zero_overflow=false)");
+      MoeConfig bf4k = cfg;
+      bf4k.quant_mode = MoeQuantMode::BF16;
+      bf4k.num_tokens = 512;
+      const auto p_bf = MoePlan::plan(bf4k);
+      CHECK(p_bf.mme_num_tiles == 128u && !p_bf.mme_zero_overflow,
+            "BF16 keeps V_max == local_experts untouched in Round 1");
+
+      // E > 512 fallback: vtile_assign caps at <= 1 tile/expert, so mme_zero_overflow MUST be false
+      // when max_pairs > mme_cap (even if V_max == local_experts).
+      MoeConfig mx_e1024 = mx;
+      mx_e1024.num_experts = 1024;
+      mx_e1024.num_tokens = 512;
+      mx_e1024.top_k = 4;  // max_pairs = 2048 > mme_cap
+      mx_e1024.exec_mode = MoeExecMode::HybridMme;
+      const auto p_e1024 = MoePlan::plan(mx_e1024, 0u);
+      CHECK(p_e1024.mme_num_tiles == 1024u && !p_e1024.mme_zero_overflow,
+            "MXFP4 E=1024 (>512 fallback) caps V_max=local_experts and sets mme_zero_overflow=false");
 
       // Non-256-aligned 32-multiple shapes (H=448, I=672) must plan cleanly for both modes!
       MoeConfig mx_tail{};

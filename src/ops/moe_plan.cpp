@@ -114,6 +114,7 @@ struct HybridSchedule {
 // Candidate selection evaluates the EXACT final layout.total_bytes (including Phase 3
 // x_f32 placement after scatter_live_end), so planner selection and fits_in_sram never drift.
 HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
+                                     uint32_t num_tiles,
                                      uint32_t max_pairs, uint32_t max_groups,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
@@ -121,16 +122,28 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const bool uses_fp8_mme =
       (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
-  const uint32_t B = std::min(chunk_e, local_e);
-  const uint32_t num_chunks = div_ceil_u32(local_e, B);
+  const uint32_t B = std::min(chunk_e, num_tiles);
+  const uint32_t num_chunks = div_ceil_u32(num_tiles, B);
   const uint32_t rows_c = B * mme_cap;
 
-  const uint64_t scratch_elems64 =
-      std::max<uint64_t>(static_cast<uint64_t>(local_e) + 3ull * max_pairs, 2ull * local_e);
+  const uint32_t e_stride = align_up_u32(local_e, 64u);
+  const uint32_t t_per_core = div_ceil_u32(cfg.num_tokens, 24u);
+  const uint32_t k_stride = align_up_u32(std::max(1u, t_per_core * cfg.top_k), 64u);
+  const uint64_t vtile_scratch64 =
+      uses_fp8_mme
+          ? (3ull * e_stride * 24ull + align_up_u32(2u * local_e, 64u) +
+             static_cast<uint64_t>(k_stride) * 24ull)
+          : 0ull;
+  const uint64_t scratch_elems64 = std::max<uint64_t>(
+      static_cast<uint64_t>(local_e) + 3ull * max_pairs,
+      std::max<uint64_t>(2ull * local_e, vtile_scratch64));
   if (scratch_elems64 > kMaxI32) {
     throw std::invalid_argument("MoePlan: hybrid routing scratch exceeds INT32_MAX");
   }
-  const uint32_t mme_tok_stride = align_up_u32(mme_cap + 1u, 64u);
+  // BF16 legacy route stores per-expert counts at mme_tok[mme_cap, le]; FP8/MXFP4 vtile uses
+  // separate part_cnt in group_scratch so mme_tok only stores [0..mme_cap-1].
+  const uint32_t mme_tok_stride =
+      uses_fp8_mme ? align_up_u32(mme_cap, 64u) : align_up_u32(mme_cap + 1u, 64u);
   const uint32_t mme_pair_stride = 64u;  // 256B per token (top_k <= 64) for 24-core disjointness
 
   HybridSchedule sc{};
@@ -154,11 +167,11 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   sc.layout.pair_map_off      = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   sc.layout.topk_weights_off  = place(static_cast<size_t>(max_pairs) * sizeof(float));
   sc.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-  sc.layout.mme_tok_off       = place(static_cast<size_t>(local_e) * mme_tok_stride * sizeof(int32_t));
+  sc.layout.mme_tok_off       = place(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
   sc.layout.mme_pair_slot_off = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   if (uses_fp8_mme) {
-    // [0..E-1] = virtual tile -> local expert id (-1 unused), [E] = any_ovf, [E+1] = v_used
-    sc.layout.mme_tile_exp_off = place(static_cast<size_t>(local_e + 2u) * sizeof(int32_t));
+    // [0..V_max-1] = virtual tile -> local expert id (-1 unused), [V_max] = any_ovf, [V_max+1] = v_used
+    sc.layout.mme_tile_exp_off = place(static_cast<size_t>(num_tiles + 2u) * sizeof(int32_t));
     // Pre-quantized FP8_143 input activations + row scales live across Phase 1/2 in Region A:
     // quantized ONCE in parallel with Router GEMM -> gather_fp8 becomes pure 1B SRAM->SRAM copy!
     // MXFP4 also reuses mme_x_fp8_off directly as Phase 3 x_buf_off (zero Phase 2 x backup).
@@ -263,12 +276,12 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
   uint32_t deq_ops = 0u;
   if (uses_fp8_mme) {
-    for (uint32_t e0 = 0u; e0 < local_e; e0 += B) {
-      const uint32_t bl = std::min(B, local_e - e0);
+    for (uint32_t v0 = 0u; v0 < num_tiles; v0 += B) {
+      const uint32_t bl = std::min(B, num_tiles - v0);
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
     }
   }
-  const uint32_t base_tpc_ops = uses_fp8_mme ? (is_mxfp4 ? 10u : 11u) : 8u;
+  const uint32_t base_tpc_ops = uses_fp8_mme ? (is_mxfp4 ? 12u : 11u) : 8u;
   sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
   sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
   return sc;
@@ -361,19 +374,61 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
                    : MoeExecMode::VpuStreaming;
   }
 
-  // Compute HybridMme capacity & schedule using the exact full workspace layout.
+  // Compute HybridMme tile height (mme_cap), virtual tile budget (mme_num_tiles), and workspace.
   uint32_t mme_cap = 0u;
+  uint32_t mme_num_tiles = 0u;
+  bool mme_zero_overflow = false;
   HybridSchedule hsched{};
   if (resolved == MoeExecMode::HybridMme) {
     if (cfg.mme_capacity > 0u) {
       mme_cap = std::min(cfg.mme_capacity, max_pairs);
     } else {
       const uint32_t avg = div_ceil_u32(max_pairs, cfg.num_experts);
-      const uint32_t target = (avg >= 64u) ? std::min<uint32_t>(128u, align_up_u32((avg * 3u) / 2u, 16u))
-                                           : std::clamp(align_up_u32(std::max(avg * 2u, 16u), 16u), 16u, 64u);
+      uint32_t target = 0u;
+      if (uses_fp8_mme && avg > 32u) {
+        // Decoupled tile_m at ~mu + 3*sqrt(mu): fits ~99% of uniform experts in 1 tile (1.00x
+        // weight dequant, ~1.25x padding) while hot skewed experts split across V_max virtual tiles.
+        const uint32_t sig = static_cast<uint32_t>(std::sqrt(static_cast<double>(avg)));
+        const uint32_t raw = avg + 3u * sig;
+        const uint32_t al  = (raw >= 128u) ? 64u : 32u;
+        target = align_up_u32(raw, al);
+      } else if (avg >= 64u) {
+        target = std::min<uint32_t>(128u, align_up_u32((avg * 3u) / 2u, 16u));
+      } else {
+        target = std::clamp(align_up_u32(std::max(avg * 2u, 16u), 16u), 16u, 64u);
+      }
       mme_cap = std::min(target, max_pairs);
     }
-    if (mme_cap == 0u || static_cast<uint64_t>(local_e) * mme_cap > kMaxI32) {
+
+    // Tight mathematical zero-overflow tile bound for ANY routing distribution:
+    //   max_{sum n_e <= P} sum ceil(n_e / tile_m) = k + floor((P - k) / tile_m), k = min(E_loc, P).
+    // On FP8/MXFP4, decouple V_max = min(v_worst, graph_op_budget) from local_experts so both
+    // large-batch natural and heavy Zipfian skew stay zero-overflow without inflating tile_m!
+    // BF16 keeps V_max = local_experts until BF16 adopts virtual-tile weight indirection.
+    const uint32_t k_act = std::min(local_e, max_pairs);
+    const uint32_t v_worst = k_act + (max_pairs - k_act) / mme_cap;
+    if (uses_fp8_mme) {
+      const uint32_t base_ops = (cfg.quant_mode == MoeQuantMode::MXFP4) ? 12u : 11u;
+      // Max tiles representable by largest candidate (B=64, w13g=4, w2g=8 -> 27 TPC ops/chunk)
+      // and 16-bit full_v0/full_cnt packing in exp_plan (<= 32767) and 32-bit slot index.
+      const uint32_t max_chunks_tpc = (kMaxGraphTpcOps - base_ops) / 27u;
+      uint32_t max_v = std::min<uint32_t>(32767u, max_chunks_tpc * 64u);
+      if (mme_cap > 0u) {
+        max_v = std::min<uint32_t>(max_v, static_cast<uint32_t>(kMaxI32 / mme_cap));
+      }
+      // Multi-tile virtual-tile splitting runs in SLM for local_e <= 512; for local_e > 512
+      // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
+      const uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
+      mme_num_tiles = std::max(1u, std::min(v_need, max_v));
+      mme_zero_overflow = (local_e <= 512u)
+                              ? (mme_num_tiles >= v_worst)
+                              : (mme_num_tiles >= k_act && max_pairs <= mme_cap);
+    } else {
+      mme_num_tiles = local_e;
+      mme_zero_overflow = false;
+    }
+
+    if (mme_cap == 0u || static_cast<uint64_t>(mme_num_tiles) * mme_cap > kMaxI32) {
       throw std::invalid_argument("MoePlan: invalid mme_capacity");
     }
 
@@ -384,9 +439,9 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     // w13_grp=4, w2_grp=8 -> 24-tile exact 1:1 TPC balance + even batch=4/8 dual-core MME!
     struct Cand { uint32_t B, w13g, w2g; };
     const Cand fp8_mme_cands[] = {
-        {16u, 4u, 8u}, {8u, 4u, 8u}, {16u, 2u, 4u}, {8u, 2u, 4u},
-        {16u, 1u, 2u}, {8u, 1u, 2u}, {4u, 1u, 2u},  {4u, 1u, 1u},
-        {2u, 1u, 1u},  {1u, 1u, 1u},
+        {64u, 4u, 8u}, {32u, 4u, 8u}, {16u, 4u, 8u}, {8u, 4u, 8u},
+        {16u, 2u, 4u}, {8u, 2u, 4u},  {16u, 1u, 2u}, {8u, 1u, 2u},
+        {4u, 1u, 2u},  {4u, 1u, 1u},  {2u, 1u, 1u},  {1u, 1u, 1u},
     };
     const Cand bf16_cands[] = {
         {16u, 0u, 0u}, {8u, 0u, 0u}, {4u, 0u, 0u}, {2u, 0u, 0u}, {1u, 0u, 0u},
@@ -402,10 +457,10 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
         : (sizeof(bf16_cands) / sizeof(bf16_cands[0]));
     for (size_t ci = 0; ci < n_cands; ++ci) {
       const auto& c = list[ci];
-      const uint32_t B = std::min(c.B, local_e);
+      const uint32_t B = std::min(c.B, mme_num_tiles);
       const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
       const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
-      auto sc = build_hybrid_schedule(cfg, local_e, max_pairs, max_groups,
+      auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {
         if (!found_budget) {
@@ -465,6 +520,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.scratch_elems = hsched.scratch_elems;
   p.uses_slm_grouping = true;
   p.mme_cap = mme_cap;
+  p.mme_num_tiles = mme_num_tiles;
+  p.mme_zero_overflow = mme_zero_overflow;
   p.mme_tok_stride = hsched.mme_tok_stride;
   p.mme_pair_stride = hsched.mme_pair_stride;
   p.mme_chunk_experts = hsched.chunk_experts;

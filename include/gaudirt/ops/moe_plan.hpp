@@ -65,7 +65,7 @@ struct MoeConfig {
   MoeScoringMode scoring_mode = MoeScoringMode::Softmax;
   MoeActMode act_mode = MoeActMode::SiLU;
   MoeExecMode exec_mode = MoeExecMode::Auto;
-  uint32_t mme_capacity = 0;      // 0 = auto-choose per-expert MME slot capacity (HybridMme only)
+  uint32_t mme_capacity = 0;      // 0 = auto-choose per-tile MME row height (HybridMme only); >0 sets tile_m directly
   bool renormalize = true;
   float routed_scale = 1.0f;
   float clamp_limit = 0.0f;       // > 0 clamps gate <= limit, up in [-limit, limit]
@@ -126,12 +126,14 @@ struct MoePlan {
   bool uses_slm_grouping = false;
 
   // HybridMme schedule parameters (0 in VpuStreaming mode)
-  uint32_t mme_cap = 0;           // Per-expert fixed MME capacity (overflow runs on 24xTPC VPU)
-  uint32_t mme_tok_stride = 0;    // align_up(mme_cap + 1, 64) for 256B cache-line disjointness
+  uint32_t mme_cap = 0;           // Per-tile MME row height tile_m (overflow runs on 24xTPC VPU if !mme_zero_overflow)
+  uint32_t mme_num_tiles = 0;     // Total virtual MME tiles V_max (decoupled from local_experts on FP8/MXFP4)
+  bool mme_zero_overflow = false; // True when V_max >= V_worst(max_pairs, local_experts, mme_cap)
+  uint32_t mme_tok_stride = 0;    // 256B-aligned row stride of mme_tok for cache-line disjointness
   uint32_t mme_pair_stride = 0;   // align_up(top_k, 64) = 64 for 256B cache-line disjointness
-  uint32_t mme_chunk_experts = 0; // Experts processed per chunk (amortizes TPC gather/act/scatter)
-  uint32_t mme_deq_w13_grp = 0;   // Experts per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
-  uint32_t mme_deq_w2_grp = 0;    // Experts per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
+  uint32_t mme_chunk_experts = 0; // Virtual tiles processed per chunk (amortizes TPC gather/act/scatter)
+  uint32_t mme_deq_w13_grp = 0;   // Tiles per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
+  uint32_t mme_deq_w2_grp = 0;    // Tiles per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
 
   MoeWorkspaceLayout layout{};
   size_t workspace_bytes = 0;

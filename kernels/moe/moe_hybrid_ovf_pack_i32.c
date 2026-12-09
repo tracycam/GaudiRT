@@ -10,7 +10,8 @@ void main(tensor topk_ids, tensor mme_tok, tensor mme_pair_slot,
   //   - Virtual-tile mode (MOE_OVF_VTILE): `mme_tok` parameter receives `mme_tile_exp` where
   //     index [local_experts] holds precomputed `any_ovf` flag -> 1-read instant exit (~0.5 us)!
 #ifdef MOE_OVF_VTILE
-  const int any_ovf = s_i32_ld_g(gen_addr((int5){local_experts, 0, 0, 0, 0}, mme_tok));
+  const int v_max = get_dim_size(mme_tok, 0) - 2;
+  const int any_ovf = s_i32_ld_g(gen_addr((int5){v_max, 0, 0, 0, 0}, mme_tok));
 #else
   int any_ovf = 0;
   for (int le = 0; le < local_experts; ++le) {

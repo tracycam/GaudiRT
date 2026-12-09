@@ -1,71 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
-// Stage 1a (24-core vectorized, 0-LUT): Expert-partitioned token count into `mme_tok[0, le]`.
-// Reads flat `topk_ids {total_pairs}` in 64-int vector chunks (~64 vector loads for T=512, K=8
-// -> ~3 us on 24 cores!) and writes each expert's total hit count via a single 256B aligned
-// vector store to its disjoint row in `mme_tok` (zero false sharing, overwritten by Stage 1c).
-#include "tpc_math_safe.h"
-
-void main(tensor topk_flat, tensor mme_tok,
+// Stage 1a (24-core token-partitioned radix bucketizer, 0-LUT):
+// Each core `wid` owns disjoint tokens [t_beg..t_end) (~T/24 tokens), counts per-expert hits
+// into `part_cnt {e_stride, 24}`, records local bucket start offsets in `part_loc {e_stride, 24}`,
+// and scatters `(tok << 6) | k` keys into its own disjoint row `part_keys {k_stride, 24}`!
+// Total work across all 24 cores is O(P) instead of O(24 * P), with strictly 256B-aligned
+// per-core rows -> zero cross-core L1D coherence hazards!
+void main(tensor topk_ids, tensor part_cnt, tensor part_loc, tensor part_keys,
           int local_begin, int local_experts) {
-  const int total_pairs = get_dim_size(topk_flat, 0);
+  const int top_k = get_dim_size(topk_ids, 0);
+  const int num_tokens = get_dim_size(topk_ids, 1);
   const int wid = get_index_space_offset()[0];
-  const int e_per_core = (local_experts + 23) / 24;
-  const int e_beg = wid * e_per_core;
-  const int e_end = s_i32_min(local_experts, e_beg + e_per_core);
-  if (e_beg >= e_end) return;
+  const int t_per_core = (num_tokens + 23) / 24;
+  const int t_beg = wid * t_per_core;
+  const int t_end = s_i32_min(num_tokens, t_beg + t_per_core);
 
-  const int64 lane = (int64)read_lane_id_4b_b();
-  const int64 neg1 = (int64)(-1);
+  int lcnt[512];
+  int loc_off[512];
+  int core_total = 0;
 
-  for (int eb = e_beg; eb < e_end; eb += 8) {
-    const int elen = s_i32_min(8, e_end - eb);
-    const int64 g0 = (int64)(local_begin + eb + 0);
-    const int64 g1 = (int64)(local_begin + eb + 1);
-    const int64 g2 = (int64)(local_begin + eb + 2);
-    const int64 g3 = (int64)(local_begin + eb + 3);
-    const int64 g4 = (int64)(local_begin + eb + 4);
-    const int64 g5 = (int64)(local_begin + eb + 5);
-    const int64 g6 = (int64)(local_begin + eb + 6);
-    const int64 g7 = (int64)(local_begin + eb + 7);
+  // Unified chunked SLM loop supports any local_experts <= 2048 with 4 KiB SLM.
+  for (int eb = 0; eb < local_experts; eb += 512) {
+    const int elen = s_i32_min(512, local_experts - eb);
+    const int base_gid = local_begin + eb;
+    const unsigned u_elen = (unsigned)elen;
 
-    int64 c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
-    int5 rp = {0, 0, 0, 0, 0};
+    for (int e = 0; e < elen; ++e) lcnt[e] = 0;
 
-    int p = 0;
-    #pragma clang loop unroll(disable)
-    for (; p + 64 <= total_pairs; p += 64) {
-      const int64 v = v_i32_ld_tnsr_b(rp, topk_flat);
-      rp[0] += 64;
-      c0 += v_i32_sel_eq_i32_b(v, g0, 1, 0);
-      c1 += v_i32_sel_eq_i32_b(v, g1, 1, 0);
-      c2 += v_i32_sel_eq_i32_b(v, g2, 1, 0);
-      c3 += v_i32_sel_eq_i32_b(v, g3, 1, 0);
-      c4 += v_i32_sel_eq_i32_b(v, g4, 1, 0);
-      c5 += v_i32_sel_eq_i32_b(v, g5, 1, 0);
-      c6 += v_i32_sel_eq_i32_b(v, g6, 1, 0);
-      c7 += v_i32_sel_eq_i32_b(v, g7, 1, 0);
+    // Pass 1: count local expert hits across [t_beg..t_end) (8-way overlapped loads for K==8)
+    if (t_beg < t_end) {
+      if (top_k == 8) {
+        for (int tok = t_beg; tok < t_end; ++tok) {
+          const int e0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e1 = s_i32_ld_g(gen_addr((int5){1, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e2 = s_i32_ld_g(gen_addr((int5){2, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e3 = s_i32_ld_g(gen_addr((int5){3, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e4 = s_i32_ld_g(gen_addr((int5){4, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e5 = s_i32_ld_g(gen_addr((int5){5, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e6 = s_i32_ld_g(gen_addr((int5){6, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e7 = s_i32_ld_g(gen_addr((int5){7, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          if ((unsigned)e0 < u_elen) lcnt[e0] += 1;
+          if ((unsigned)e1 < u_elen) lcnt[e1] += 1;
+          if ((unsigned)e2 < u_elen) lcnt[e2] += 1;
+          if ((unsigned)e3 < u_elen) lcnt[e3] += 1;
+          if ((unsigned)e4 < u_elen) lcnt[e4] += 1;
+          if ((unsigned)e5 < u_elen) lcnt[e5] += 1;
+          if ((unsigned)e6 < u_elen) lcnt[e6] += 1;
+          if ((unsigned)e7 < u_elen) lcnt[e7] += 1;
+        }
+      } else {
+        for (int tok = t_beg; tok < t_end; ++tok) {
+          int k = 0;
+          for (; k + 4 <= top_k; k += 4) {
+            const int e0 = s_i32_ld_g(gen_addr((int5){k + 0, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            const int e1 = s_i32_ld_g(gen_addr((int5){k + 1, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            const int e2 = s_i32_ld_g(gen_addr((int5){k + 2, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            const int e3 = s_i32_ld_g(gen_addr((int5){k + 3, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            if ((unsigned)e0 < u_elen) lcnt[e0] += 1;
+            if ((unsigned)e1 < u_elen) lcnt[e1] += 1;
+            if ((unsigned)e2 < u_elen) lcnt[e2] += 1;
+            if ((unsigned)e3 < u_elen) lcnt[e3] += 1;
+          }
+          for (; k < top_k; ++k) {
+            const int e0 = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            if ((unsigned)e0 < u_elen) lcnt[e0] += 1;
+          }
+        }
+      }
     }
-    if (p < total_pairs) {
-      const int rem = total_pairs - p;
-      const int64 raw = v_i32_ld_tnsr_b(rp, topk_flat);
-      const int64 v = v_i32_sel_less_i32_b(lane, rem, raw, neg1);
-      c0 += v_i32_sel_eq_i32_b(v, g0, 1, 0);
-      c1 += v_i32_sel_eq_i32_b(v, g1, 1, 0);
-      c2 += v_i32_sel_eq_i32_b(v, g2, 1, 0);
-      c3 += v_i32_sel_eq_i32_b(v, g3, 1, 0);
-      c4 += v_i32_sel_eq_i32_b(v, g4, 1, 0);
-      c5 += v_i32_sel_eq_i32_b(v, g5, 1, 0);
-      c6 += v_i32_sel_eq_i32_b(v, g6, 1, 0);
-      c7 += v_i32_sel_eq_i32_b(v, g7, 1, 0);
+
+    // Write disjoint 256B-aligned row `wid` of part_cnt & part_loc; compute local bucket cursors.
+    int chunk_hits = 0;
+    for (int e = 0; e < elen; ++e) {
+      const int c = lcnt[e];
+      loc_off[e] = core_total;
+      s_i32_st_g(gen_addr((int5){eb + e, wid, 0, 0, 0}, part_cnt), c);
+      s_i32_st_g(gen_addr((int5){eb + e, wid, 0, 0, 0}, part_loc), core_total);
+      core_total += c;
+      chunk_hits += c;
     }
 
-    if (elen > 0) v_i32_st_tnsr((int5){0, eb + 0, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c0));
-    if (elen > 1) v_i32_st_tnsr((int5){0, eb + 1, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c1));
-    if (elen > 2) v_i32_st_tnsr((int5){0, eb + 2, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c2));
-    if (elen > 3) v_i32_st_tnsr((int5){0, eb + 3, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c3));
-    if (elen > 4) v_i32_st_tnsr((int5){0, eb + 4, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c4));
-    if (elen > 5) v_i32_st_tnsr((int5){0, eb + 5, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c5));
-    if (elen > 6) v_i32_st_tnsr((int5){0, eb + 6, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c6));
-    if (elen > 7) v_i32_st_tnsr((int5){0, eb + 7, 0, 0, 0}, mme_tok, v_i32_reduce_nolut_add(c7));
+    // Pass 2: scatter this core's hits into its own disjoint bucket row `part_keys[:, wid]`.
+    if (chunk_hits > 0 && t_beg < t_end) {
+      if (top_k == 8) {
+        for (int tok = t_beg; tok < t_end; ++tok) {
+          const int e0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e1 = s_i32_ld_g(gen_addr((int5){1, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e2 = s_i32_ld_g(gen_addr((int5){2, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e3 = s_i32_ld_g(gen_addr((int5){3, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e4 = s_i32_ld_g(gen_addr((int5){4, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e5 = s_i32_ld_g(gen_addr((int5){5, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e6 = s_i32_ld_g(gen_addr((int5){6, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int e7 = s_i32_ld_g(gen_addr((int5){7, tok, 0, 0, 0}, topk_ids)) - base_gid;
+          const int tb = tok << 6;
+          if ((unsigned)e0 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e0]++, wid, 0, 0, 0}, part_keys), tb | 0); }
+          if ((unsigned)e1 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e1]++, wid, 0, 0, 0}, part_keys), tb | 1); }
+          if ((unsigned)e2 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e2]++, wid, 0, 0, 0}, part_keys), tb | 2); }
+          if ((unsigned)e3 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e3]++, wid, 0, 0, 0}, part_keys), tb | 3); }
+          if ((unsigned)e4 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e4]++, wid, 0, 0, 0}, part_keys), tb | 4); }
+          if ((unsigned)e5 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e5]++, wid, 0, 0, 0}, part_keys), tb | 5); }
+          if ((unsigned)e6 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e6]++, wid, 0, 0, 0}, part_keys), tb | 6); }
+          if ((unsigned)e7 < u_elen) { s_i32_st_g(gen_addr((int5){loc_off[e7]++, wid, 0, 0, 0}, part_keys), tb | 7); }
+        }
+      } else {
+        for (int tok = t_beg; tok < t_end; ++tok) {
+          const int tb = tok << 6;
+          for (int k = 0; k < top_k; ++k) {
+            const int el = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, topk_ids)) - base_gid;
+            if ((unsigned)el < u_elen) {
+              s_i32_st_g(gen_addr((int5){loc_off[el]++, wid, 0, 0, 0}, part_keys), tb | k);
+            }
+          }
+        }
+      }
+    }
   }
 }

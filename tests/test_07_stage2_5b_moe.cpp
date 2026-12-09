@@ -1374,6 +1374,47 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         std::vector<double> ref_ovf;
         moe_block_ref_tokens(mx_ovf, h_xA, &h_skew_bias, all64, true, ref_ovf);
         verify_close_l2("2r. MoE MXFP4 Ovf(cap=2) 3-way x==res==out", got_ovf, ref_ovf, 6.0e-2, 0.25);
+
+        // 2r-real-ovf: Guarantee REAL Phase 3 VPU overflow (mme_zero_overflow == false via
+        // op-budget clamping at T=512, cap=1 -> >=1728 pairs overflow) on 3-way x==res==out!
+        for (MoeQuantMode qm_o : {MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+          MoeConfig co = mxc;
+          co.quant_mode = qm_o;
+          co.num_tokens = 512;
+          co.exec_mode = MoeExecMode::HybridMme;
+          co.mme_capacity = 1u;
+          const auto po = MoePlan::plan(co, 0u);  // force d_ws_o so ovf_groups readback inspects exact WS
+          const bool is_mxo = (qm_o == MoeQuantMode::MXFP4);
+          auto d_x_ip = dev.alloc_hbm(static_cast<size_t>(co.num_tokens) * H * 2u);
+          auto d_ws_o = dev.alloc_hbm(po.workspace_bytes);
+          dev.copy_h2d(d_x_ip.addr(), h_xA.data(), static_cast<size_t>(co.num_tokens) * H * 2u);
+          moe_block(stream, cache, sram, po,
+                    d_x_ip.addr(), d_wr.addr(), d_bias.addr(),
+                    is_mxo ? d_w13_mx4.addr() : d_w13_fp8.addr(),
+                    is_mxo ? d_w13_mx4_sc.addr() : d_w13_sc.addr(),
+                    is_mxo ? d_w2_mx4.addr() : d_w2_fp8.addr(),
+                    is_mxo ? d_w2_mx4_sc.addr() : d_w2_sc.addr(),
+                    d_x_ip.addr(), d_x_ip.addr(), d_ws_o.addr());
+          stream.sync();
+          int32_t ovf_g = 0;
+          dev.copy_d2h(&ovf_g, d_ws_o.addr() + po.layout.group_meta_off + 63u * 4u, 4u);
+          std::vector<uint16_t> ho_ip(static_cast<size_t>(co.num_tokens) * H);
+          dev.copy_d2h(ho_ip.data(), d_x_ip.addr(), ho_ip.size() * 2u);
+          const std::vector<uint32_t> chk = {0, 17, 63, 128, 384, 511};
+          std::vector<float> got_ip;
+          for (uint32_t t : chk)
+            for (uint32_t h = 0; h < H; ++h)
+              got_ip.push_back(bf16_to_f32(ho_ip[static_cast<size_t>(t) * H + h]));
+          std::vector<double> ref_ip;
+          moe_block_ref_tokens(co, h_xA, &h_skew_bias, chk, true, ref_ip);
+          const char* lbl = is_mxo ? "2r-real-ovf. MXFP4 cap=1 Phase3 x==res==out"
+                                   : "2r-real-ovf. FP8 cap=1 Phase3 x==res==out";
+          if (po.mme_zero_overflow || ovf_g <= 0) {
+            fail_msg(lbl, "expected real Phase 3 VPU overflow (ovf_groups > 0)");
+          } else {
+            verify_close_l2(lbl, got_ip, ref_ip, is_mxo ? 6.0e-2 : 7.5e-2, 0.25);
+          }
+        }
       }
 
       // 2s. MXFP4 GeGLU & SiLU-OAI clamp (both VPU and HybridMme)
@@ -1627,6 +1668,103 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                   qname, T, u_1s, u_2s, u_1s - u_2s, u_1s / u_2s,
                   bit_diffs, h1.size(), non_fin,
                   (bit_diffs == 0u && non_fin == 0u) ? "PASS" : "FAIL");
+    }
+  }
+
+  // --- Section 3b: Large-Batch T=4096 MXFP4 Zero-Overflow Audit (Natural & Zipfian Skew) ---
+  {
+    std::printf("\n  --- Large-Batch T=4096 MXFP4 Zero-Overflow Audit (Natural & Heavy Zipfian Skew) ---\n");
+    constexpr uint32_t T4K = 4096u;
+    XorShift64 rng4k(0x4096A3B1ull);
+    std::vector<uint16_t> h_x4k(static_cast<size_t>(T4K) * H);
+    for (auto& v : h_x4k) v = f32_to_bf16(rng4k.uniform(0.7f));
+    auto d_x4k = dev.alloc_hbm(h_x4k.size() * 2u);
+    auto d_o4k = dev.alloc_hbm(h_x4k.size() * 2u);
+    dev.copy_h2d(d_x4k.addr(), h_x4k.data(), h_x4k.size() * 2u);
+
+    MoeConfig cfg4k{};
+    cfg4k.num_tokens = T4K; cfg4k.hidden_dim = H; cfg4k.inter_dim = I;
+    cfg4k.num_experts = E; cfg4k.top_k = K;
+    cfg4k.quant_mode = MoeQuantMode::MXFP4;
+    cfg4k.exec_mode = MoeExecMode::Auto;
+    cfg4k.scoring_mode = MoeScoringMode::Softmax;
+    cfg4k.act_mode = MoeActMode::SiLU;
+    cfg4k.renormalize = true;
+    const auto plan4k = MoePlan::plan(cfg4k);
+    auto d_ws4k = dev.alloc_hbm(plan4k.workspace_bytes);
+
+    for (bool use_bias : {false, true}) {
+      const char* tag = use_bias ? "Skew" : "Natural";
+      stream.begin_capture();
+      moe_block(stream, cache, sram, plan4k,
+                d_x4k.addr(), d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
+                d_w13_mx4.addr(), d_w13_mx4_sc.addr(), d_w2_mx4.addr(), d_w2_mx4_sc.addr(),
+                d_x4k.addr(), d_o4k.addr(), d_ws4k.addr());
+      auto ex4k = stream.end_capture();
+
+      dev.memset_u32(d_o4k.addr(), 0x7FC17FC1u, static_cast<size_t>(T4K) * H * 2u);
+      stream.launch(ex4k);
+      stream.sync();
+
+      // Read back exact routing & tile telemetry from device workspace (outside timing loop!)
+      std::vector<int32_t> tile_exp(plan4k.mme_num_tiles + 2u);
+      dev.copy_d2h(tile_exp.data(), d_ws4k.addr() + plan4k.layout.mme_tile_exp_off,
+                   tile_exp.size() * 4u);
+      int32_t ovf_groups = -1;
+      dev.copy_d2h(&ovf_groups, d_ws4k.addr() + plan4k.layout.group_meta_off + 63u * 4u, 4u);
+      const int32_t any_ovf = tile_exp[plan4k.mme_num_tiles];
+      const int32_t v_used  = tile_exp[plan4k.mme_num_tiles + 1u];
+      std::vector<uint32_t> deq_per_exp(E, 0u);
+      for (int32_t v = 0; v < v_used; ++v) {
+        if (tile_exp[v] >= 0 && tile_exp[v] < static_cast<int32_t>(E))
+          deq_per_exp[tile_exp[v]]++;
+      }
+      const uint32_t max_deq = *std::max_element(deq_per_exp.begin(), deq_per_exp.end());
+
+      // Check 100% of 8,388,608 elements finite + FP64 accuracy on 6 boundary/interior tokens
+      std::vector<uint16_t> ho4k(static_cast<size_t>(T4K) * H);
+      dev.copy_d2h(ho4k.data(), d_o4k.addr(), ho4k.size() * 2u);
+      size_t non_fin = 0;
+      for (uint16_t u : ho4k) {
+        if (!std::isfinite(bf16_to_f32(u))) ++non_fin;
+      }
+      const std::vector<uint32_t> chk = {0u, 1u, 1024u, 2047u, 4094u, 4095u};
+      std::vector<float> got_chk;
+      for (uint32_t t : chk)
+        for (uint32_t h = 0; h < H; ++h)
+          got_chk.push_back(bf16_to_f32(ho4k[static_cast<size_t>(t) * H + h]));
+      std::vector<double> ref_chk;
+      moe_block_ref_tokens(cfg4k, h_x4k, use_bias ? &h_skew_bias : nullptr, chk, true, ref_chk);
+
+      char lbl[96];
+      std::snprintf(lbl, sizeof(lbl), "3b. T=4096 MXFP4 %s (0 ovf, 100%% finite)", tag);
+      if (non_fin != 0u || any_ovf != 0 || ovf_groups != 0 || !plan4k.mme_zero_overflow) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "non_fin=%zu any_ovf=%d ovf_groups=%d zero_ovf=%d",
+                      non_fin, any_ovf, ovf_groups, plan4k.mme_zero_overflow ? 1 : 0);
+        fail_msg(lbl, msg);
+      } else {
+        verify_close_l2(lbl, got_chk, ref_chk, 6.0e-2, 0.25);
+      }
+
+      // Uninstrumented 20-iter steady-state timing (matching benchmark methodology)
+      for (int i = 0; i < 5; ++i) stream.launch(ex4k);
+      stream.sync();
+      auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i) stream.launch(ex4k);
+      stream.sync();
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count() / 20.0;
+      const double flops = 2.0 * T4K * (static_cast<double>(E) * H +
+                                        static_cast<double>(K) * 3.0 * I * H);
+      const double tflops = (flops / 1e12) / (ms * 1e-3);
+      std::printf("  MXFP4 T=4096 %-7s | tile_m=%3u V_max=%3u v_used=%3d (avg_deq=%.2fx max=%u) "
+                  "act_rows=%5u/%5u ovf=%d | %6.2f ms | %5.2f T\n",
+                  tag, plan4k.mme_cap, plan4k.mme_num_tiles, v_used,
+                  static_cast<double>(v_used) / static_cast<double>(E), max_deq,
+                  static_cast<uint32_t>(v_used) * plan4k.mme_cap,
+                  plan4k.mme_num_tiles * plan4k.mme_cap,
+                  ovf_groups, ms, tflops);
     }
   }
 }
@@ -2276,23 +2414,27 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       const float hxsc[1] = {1.0f};
       std::vector<float> hcs13(2u * I, 1.0f);
 
+      const int32_t htmap[3] = {0, 0, 1};  // v_max=1, any_ovf=0, v_used=1
       auto dgu = dev.alloc_hbm(hgu.size() * 4u);
       auto dxsc = dev.alloc_hbm(4u);
       auto dcs13 = dev.alloc_hbm(hcs13.size() * 4u);
+      auto dtmap = dev.alloc_hbm(sizeof(htmap));
       dev.copy_h2d(dgu.addr(), hgu.data(), hgu.size() * 4u);
       dev.copy_h2d(dxsc.addr(), hxsc, 4u);
       dev.copy_h2d(dcs13.addr(), hcs13.data(), hcs13.size() * 4u);
+      dev.copy_h2d(dtmap.addr(), htmap, sizeof(htmap));
       dev.memset_u32(dfp8.addr(), 0u, I);
 
       const TpcKernel& k_act = cache.load_aot("moe/moe_mme_act_f32_to_fp8");
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box  = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(0u), SrfArg(0.0f), SrfArg(1u)};  // act_mode=0 (SiLU), clamp=0, mme_cap=1
+      lp.srfs = {SrfArg(0u), SrfArg(0.0f), SrfArg(1u), SrfArg(0u)};  // act=SiLU, clamp=0, cap=1, v_start=0
       stream.tpc(k_act,
                  {TensorDesc::read(dgu.addr(), DType::FP32, {2u * I, 1u}),
                   TensorDesc::read(dxsc.addr(), DType::FP32, {1u, 1u}),
                   TensorDesc::read(dcs13.addr(), DType::FP32, {2u * I, 1u}),
+                  TensorDesc::read(dtmap.addr(), DType::INT32, {3u}),
                   TensorDesc::write(dfp8.addr(), DType::FP8_143, {I, 1u}),
                   TensorDesc::write(dsc.addr(), DType::FP32, {1u, 1u})},
                  lp);
