@@ -11,27 +11,10 @@
 //   latency to saturate HBM bandwidth on large DiT/VLM/LLM sequences.
 #include "tpc_math_safe.h"
 
-// Bit-exact IEEE FP32 division num / max_val via FMA remainder correction (P-NUM-39).
-static inline float64 exact_div_const_f32(float64 num, float max_val, float inv_max) {
-  float64 q = num * inv_max;
-  float64 rem = v_f32_mac_b(-q, max_val, num, 0);
-  return v_f32_mac_b(rem, inv_max, q, 0);
-}
-
 // Pure-VPU non-negative FP32 reciprocal with extra FMA NR refinement (<= 0.5 ULP, 0 -> 0).
 static inline float64 exact_rcp_nonneg_f32(float64 s) {
   float64 r = tpc_rcp_nonneg_f32(s);
   return v_f32_mac_b(v_f32_mac_b(-s, r, 1.0f, 0), r, r, 0);
-}
-
-// Bit-exact IEEE FP32 division x / scale via FMA remainder correction (0 / 0 -> 0 when r == 0),
-// followed by canonical single-rounding FP32 -> E4M3 (tpc_round_f32_to_e4m3).
-static inline float64 exact_div_round_e4m3(float64 x, float64 scale, float64 inv_scale,
-                                           float max_val) {
-  float64 q = x * inv_scale;
-  float64 rem = v_f32_mac_b(-q, scale, x, 0);
-  float64 z = v_f32_mac_b(rem, inv_scale, q, 0);
-  return tpc_round_f32_to_e4m3(z, max_val);
 }
 
 static inline void quant_store_512(tensor x_fp8, int col, int row,
@@ -44,20 +27,20 @@ static inline void quant_store_512(tensor x_fp8, int col, int row,
   float128 f2 = v_convert_bf16_to_f32_all_b(b2);
   float128 f3 = v_convert_bf16_to_f32_all_b(b3);
   bfloat128 q0 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   bfloat128 q1 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f1.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f1.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f1.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f1.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   bfloat128 q2 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f2.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f2.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f2.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f2.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   bfloat128 q3 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f3.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f3.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f3.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f3.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   minifloat256 m0 = convert_bfloat256_to_minifloat256(
       (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
@@ -73,12 +56,12 @@ static inline void quant_store_256(tensor x_fp8, int col, int row,
   float128 f0 = v_convert_bf16_to_f32_all_b(b0);
   float128 f1 = v_convert_bf16_to_f32_all_b(b1);
   bfloat128 q0 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   bfloat128 q1 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f1.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f1.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f1.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f1.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   v_f8_st_tnsr((int5){col, row, 0, 0, 0}, x_fp8,
                convert_bfloat256_to_minifloat256(
@@ -89,8 +72,8 @@ static inline void quant_store_tail(tensor x_fp8, int col, int row, int width,
                                     bfloat128 b0, float64 scale, float64 inv_scale, float max_val) {
   float128 f0 = v_convert_bf16_to_f32_all_b(b0);
   bfloat128 q0 = convert_float128_to_bfloat128(
-      (float128){exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
-                 exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
+      (float128){tpc_exact_div_round_e4m3(f0.v1, scale, inv_scale, max_val),
+                 tpc_exact_div_round_e4m3(f0.v2, scale, inv_scale, max_val)},
       SW_RHNE);
   const char cnt = (char)(s_i32_min(128, width - col) - 1);
   v_f8_st_tnsr_partial((int5){col, row, 0, 0, 0}, x_fp8,
@@ -139,7 +122,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
       float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float64 exact_sc = exact_div_const_f32(row_max, max_val, inv_max);
+      const float64 exact_sc = tpc_exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
           row_max, 0.0f, v_f32_max_b(exact_sc, 1.0e-30f), 0.0f);
       const float64 inv_scale = exact_rcp_nonneg_f32(scale);
@@ -180,7 +163,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
       float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float64 exact_sc = exact_div_const_f32(row_max, max_val, inv_max);
+      const float64 exact_sc = tpc_exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
           row_max, 0.0f, v_f32_max_b(exact_sc, 1.0e-30f), 0.0f);
       const float64 inv_scale = exact_rcp_nonneg_f32(scale);

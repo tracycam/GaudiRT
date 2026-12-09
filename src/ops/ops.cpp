@@ -1829,6 +1829,23 @@ void quant_bf16_to_fp8_ws_internal(Stream& stream, KernelCache& cache,
              lp);
 }
 
+void scan_mxfp4_scales_internal(Stream& stream, KernelCache& cache,
+                                AddrRef w13_scale, AddrRef w2_scale,
+                                AddrRef flags13, AddrRef flags2,
+                                uint32_t H, uint32_t I, uint32_t E) {
+  const uint32_t N13 = 2u * I;
+  const uint32_t f13_stride = ((div_ceil(N13, 256u) + 63u) & ~63u);
+  const uint32_t f2_stride  = ((div_ceil(H, 256u) + 63u) & ~63u);
+  const TpcKernel& k_scan = cache.load_aot("moe/moe_mxfp4_scan_scales");
+  TpcLaunchParams lp = make_row_launch(E);
+  stream.tpc(k_scan,
+             {TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E}),
+              TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E}),
+              TensorDesc::write(flags13, DType::INT32, {f13_stride, E}),
+              TensorDesc::write(flags2, DType::INT32, {f2_stride, E})},
+             lp);
+}
+
 using detail::resolve_moe_residual_mode;
 
 struct MoeWeightDescs {
@@ -2049,7 +2066,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               AddrRef w2, AddrRef w2_scale,
                               AddrRef residual, uint32_t res_mode,
                               AddrRef out,
-                              bool emit_x_quant = true) {
+                              bool emit_x_quant = true,
+                              bool emit_mx4_scan = true) {
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const uint32_t T = cfg.num_tokens;
@@ -2074,6 +2092,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_mme_tok       = ws_base + static_cast<int64_t>(lay.mme_tok_off);
   const AddrRef ws_mme_pair_slot = ws_base + static_cast<int64_t>(lay.mme_pair_slot_off);
   const AddrRef ws_mme_tile_exp  = ws_base + static_cast<int64_t>(lay.mme_tile_exp_off);
+  const AddrRef ws_mx4_flags13   = ws_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
+  const AddrRef ws_mx4_flags2    = ws_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
   const AddrRef ws_mme_x_fp8     = ws_base + static_cast<int64_t>(lay.mme_x_fp8_off);
   const AddrRef ws_scratch       = ws_base + static_cast<int64_t>(lay.group_scratch_off);
 
@@ -2121,6 +2141,11 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     // Pre-quantize x_bf16 ONCE into SRAM Region A (if not already overlapped with Router GEMM)
     if (emit_x_quant) {
       quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_mme_x_fp8, ws_x_scale, T, H);
+    }
+    // Pre-scan MXFP4 scales ONCE into Region A tile flags (if not already overlapped with Router GEMM)
+    if (is_mxfp4 && emit_mx4_scan) {
+      scan_mxfp4_scales_internal(stream, cache, w13_scale, w2_scale,
+                                 ws_mx4_flags13, ws_mx4_flags2, H, I, E);
     }
     // 24-core parallel Virtual-Tile planner: splits hot skewed experts across multiple FP8
     // MME tiles automatically (eliminating the Zipfian skew VPU cliff!), while honoring
@@ -2236,21 +2261,27 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const int64_t act_slot_bytes = static_cast<int64_t>(M_cap) * I * mme_elem_sz;
   const int64_t dn_slot_bytes  = static_cast<int64_t>(M_cap) * H * 4ll;
 
-  auto emit_weight_deq = [&](AddrRef w_q, AddrRef w_sc, uint32_t N, uint32_t Kdim,
+  const uint32_t f13_stride = ((div_ceil(N13, 256u) + 63u) & ~63u);
+  const uint32_t f2_stride  = ((div_ceil(H, 256u) + 63u) & ~63u);
+
+  auto emit_weight_deq = [&](AddrRef w_q, AddrRef w_sc, AddrRef tile_flags, uint32_t flags_stride,
+                             uint32_t N, uint32_t Kdim,
                              AddrRef dst_w, AddrRef dst_ce, uint32_t v_start, uint32_t v_cnt) {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
-    lp.srfs = {SrfArg(v_start), SrfArg(v_cnt)};
     if (is_mxfp4) {
+      lp.srfs = {SrfArg(v_start), SrfArg(v_cnt), SrfArg(1u)};
       stream.tpc(*k_deq,
                  {make_mxfp4_weight_desc(w_q, N, Kdim, E, true),
                   TensorDesc::read(w_sc, DType::UINT8, {N, Kdim / 32u, E}),
                   TensorDesc::read(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::read(tile_flags, DType::INT32, {flags_stride, E}),
                   TensorDesc::write(dst_w, DType::FP8_143, {N, Kdim, v_cnt}),
                   TensorDesc::write(dst_ce, DType::FP32, {N, v_cnt})},
                  lp);
     } else {
+      lp.srfs = {SrfArg(v_start), SrfArg(v_cnt)};
       stream.tpc(*k_deq,
                  {TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E}),
                   TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E}),
@@ -2273,8 +2304,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   uint32_t w_slot = 0u;
   auto slot_addr = [&](uint32_t s) -> AddrRef { return (s & 1u) ? ws_w_slot1 : ws_w_slot0; };
   if (use_deq_ping_pong) {
-    emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0, ws_chunk_ce13, 0u,
-                    std::min(plan.mme_deq_w13_grp, std::min(B, E)));
+    emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, ws_w_slot0, ws_chunk_ce13,
+                    0u, std::min(plan.mme_deq_w13_grp, std::min(B, E)));
   }
 
   for (uint32_t e0 = 0u; e0 < E; e0 += B) {
@@ -2316,7 +2347,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       const uint32_t grp = plan.mme_deq_w13_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
-        emit_weight_deq(w13, w13_scale, N13, H, ws_w_slot0,
+        emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, ws_w_slot0,
                         ws_chunk_ce13 + static_cast<int64_t>(b) * N13 * 4ll, e0 + b, cur_cnt);
         GemmParams g1{};
         g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
@@ -2335,12 +2366,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         const AddrRef cur_w = slot_addr(w_slot);
         const AddrRef nxt_w = slot_addr(w_slot ^ 1u);
         if (b + grp < b_len) {
-          emit_weight_deq(w13, w13_scale, N13, H, nxt_w,
+          emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, nxt_w,
                           ws_chunk_ce13 + static_cast<int64_t>(b + grp) * N13 * 4ll,
                           e0 + b + grp, std::min(grp, b_len - (b + grp)));
         } else {
           // Cross-stage prefetch: overlap chunk's first w2 dequant with final w13 MME GEMMs!
-          emit_weight_deq(w2, w2_scale, H, I, nxt_w, ws_chunk_ce2, e0, std::min(w2_grp, b_len));
+          emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, nxt_w, ws_chunk_ce2, e0,
+                          std::min(w2_grp, b_len));
         }
         GemmParams g1{};
         g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
@@ -2392,7 +2424,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       const uint32_t grp = plan.mme_deq_w2_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
-        emit_weight_deq(w2, w2_scale, H, I, ws_w_slot0,
+        emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, ws_w_slot0,
                         ws_chunk_ce2 + static_cast<int64_t>(b) * H * 4ll, e0 + b, cur_cnt);
         GemmParams g2{};
         g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
@@ -2411,13 +2443,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         const AddrRef cur_w = slot_addr(w_slot);
         const AddrRef nxt_w = slot_addr(w_slot ^ 1u);
         if (b + grp < b_len) {
-          emit_weight_deq(w2, w2_scale, H, I, nxt_w,
+          emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, nxt_w,
                           ws_chunk_ce2 + static_cast<int64_t>(b + grp) * H * 4ll,
                           e0 + b + grp, std::min(grp, b_len - (b + grp)));
         } else if (e0 + B < E) {
           // Cross-chunk prefetch: overlap next chunk's first w13 dequant with final w2 MME GEMMs!
           const uint32_t nxt_b_len = std::min(B, E - (e0 + B));
-          emit_weight_deq(w13, w13_scale, N13, H, nxt_w, ws_chunk_ce13,
+          emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, nxt_w, ws_chunk_ce13,
                           e0 + B, std::min(w13_grp, nxt_b_len));
         }
         GemmParams g2{};
@@ -2783,6 +2815,14 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
         plan.resolved_mode == MoeExecMode::HybridMme ? lay.mme_x_fp8_off : lay.x_buf_off);
     quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_fp8, ws_x_scale,
                                   cfg.num_tokens, cfg.hidden_dim);
+    if (is_mxfp4 && plan.resolved_mode == MoeExecMode::HybridMme) {
+      // Overlap MXFP4 scale pre-scan with MME Router GEMM (~0 us exposed cost!).
+      const AddrRef ws_mx4_flags13 = ws_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
+      const AddrRef ws_mx4_flags2  = ws_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
+      scan_mxfp4_scales_internal(stream, cache, w13_scale, w2_scale,
+                                 ws_mx4_flags13, ws_mx4_flags2,
+                                 cfg.hidden_dim, cfg.inter_dim, plan.local_experts);
+    }
   } else if (plan.resolved_mode == MoeExecMode::VpuStreaming) {
     cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_buf, cfg.num_tokens, cfg.hidden_dim);
   }
@@ -2796,7 +2836,8 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws_base, x_bf16,
                              ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
-                             residual, res_mode, out, /*emit_x_quant=*/false);
+                             residual, res_mode, out,
+                             /*emit_x_quant=*/false, /*emit_mx4_scan=*/false);
   } else {
     run_moe_routed_experts_in_ws(stream, cache, plan, ws_base, x_bf16,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,

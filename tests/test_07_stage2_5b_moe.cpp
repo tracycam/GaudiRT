@@ -1911,6 +1911,405 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                           MoeExecMode::HybridMme, DType::BF16,
                           hx, hids, hws, hw13, hsc13, hw2, hsc2, -0.35, 6.0e-2);
   }
+
+  // 4a-2c: MXFP4 IEEE-143 Subnormal Preservation Regression (both 4D & 3D + x_large == 0!).
+  //        Verifies bit-exact RHNE subnormals {0x06, 0x03, 0x02, 0x01, 0x00} & negative counterparts
+  //        for smax=127 (col_exp=122, col_scale=2^-5) at s={113,112,111,110,109} on BOTH 4D & 3D
+  //        dequantizers, AND end-to-end public moe_routed_experts() with x_large == 0!
+  {
+    const TpcKernel& k_deq = cache.load_aot("moe/moe_dequant_mxfp4_to_fp8");
+    const uint8_t test_s[5]      = {113u, 112u, 111u, 110u, 109u};
+    const uint8_t exp_pos_f8[5]  = {0x06u, 0x03u, 0x02u, 0x01u, 0x00u};
+    const uint8_t exp_neg_f8[5]  = {0x86u, 0x83u, 0x82u, 0x81u, 0x00u};
+    for (uint32_t N : {256u, 512u}) {
+      constexpr uint32_t K = 64u, E = 1u;
+      std::vector<uint8_t> hw(K * (N / 2u), 0u);
+      // Even cols = code 7 (+6.0), odd cols = code 15 (-6.0) -> byte 0xF7
+      std::fill(hw.begin(), hw.end(), static_cast<uint8_t>(0xF7u));
+      std::vector<uint8_t> hsc((K / 32u) * N, 127u);
+      for (uint32_t n = 0; n < N; ++n) {
+        hsc[0u * N + n] = 127u;                          // kg=0 -> smax=127, col_exp=122
+        hsc[1u * N + n] = test_s[(n >> 1) % 5u];         // kg=1 -> subnormal depths 9..13
+      }
+      const int32_t tile_map[1] = {0};
+
+      auto dw = dev.alloc_hbm(hw.size());
+      auto ds = dev.alloc_hbm(hsc.size());
+      auto dt = dev.alloc_hbm(sizeof(tile_map));
+      auto do_fp8 = dev.alloc_hbm(static_cast<size_t>(K) * N);
+      auto do_cs = dev.alloc_hbm(static_cast<size_t>(N) * 4u);
+      dev.copy_h2d(dw.addr(), hw.data(), hw.size());
+      dev.copy_h2d(ds.addr(), hsc.data(), hsc.size());
+      dev.copy_h2d(dt.addr(), tile_map, sizeof(tile_map));
+      dev.memset_u32(do_fp8.addr(), 0x7F7F7F7Fu, static_cast<size_t>(K) * N);
+      dev.memset_u32(do_cs.addr(), 0x7FC00000u, static_cast<size_t>(N) * 4u);
+
+      const bool use_4d = (N > 256u) && ((N % 256u) == 0u);
+      TensorDesc w_desc = use_4d
+          ? TensorDesc::read(dw.addr(), DType::UINT8, {128u, N / 256u, K, E})
+          : TensorDesc::read(dw.addr(), DType::UINT8, {N / 2u, K, E});
+      TpcLaunchParams lp{};
+      lp.grid = {24u, 1u, 1u, 1u, 1u};
+      lp.box  = {1u,  1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(0u), SrfArg(1u), SrfArg(0u)};  // standalone: use_tile_flags=0 -> exact path
+      stream.tpc(k_deq,
+                 {w_desc,
+                  TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
+                  TensorDesc::read(dt.addr(), DType::INT32, {E}),
+                  TensorDesc::read(dt.addr(), DType::INT32, {1u, E}),
+                  TensorDesc::write(do_fp8.addr(), DType::FP8_143, {N, K, 1u}),
+                  TensorDesc::write(do_cs.addr(), DType::FP32, {N, 1u})},
+                 lp);
+      stream.sync();
+
+      std::vector<uint8_t> got_fp8(static_cast<size_t>(K) * N);
+      std::vector<float> got_cs(N);
+      dev.copy_d2h(got_fp8.data(), do_fp8.addr(), got_fp8.size());
+      dev.copy_d2h(got_cs.data(), do_cs.addr(), got_cs.size() * 4u);
+
+      size_t bad = 0;
+      for (uint32_t n = 0; n < N; ++n) {
+        if (got_cs[n] != 0.03125f) ++bad;
+        const uint8_t exp0 = (n & 1u) ? 0xF4u : 0x74u;  // +-6.0 * 2^5 = +-192.0
+        const uint8_t exp1 = (n & 1u) ? exp_neg_f8[(n >> 1) % 5u] : exp_pos_f8[(n >> 1) % 5u];
+        if (got_fp8[0u * N + n] != exp0) ++bad;
+        if (got_fp8[32u * N + n] != exp1) ++bad;
+      }
+      char lbl[80];
+      std::snprintf(lbl, sizeof(lbl), "4a-2c. MXFP4 Subnormal Bytes %s (N=%u)",
+                    use_4d ? "4D" : "3D", N);
+      if (bad == 0) {
+        std::printf("  [PASS] %-46s (bit-exact 0x06/0x03/0x02/0x01/0x00 + neg)\n", lbl);
+      } else {
+        fail_msg(lbl, "subnormal byte or col_scale mismatch");
+      }
+    }
+
+    // Multi-tile fast<->slow pre-scan + dequant coherence check (52 alternating tiles across 24
+    // cores, pre-filled with 0x00000000 so stale zeros CANNOT accidentally trigger slow path!).
+    // Verifies moe_mxfp4_scan_scales sets flags == 0 on fast tiles, flags == 1 on last-lane
+    // subnormal (col 511 s=113 -> 0x86) & last-lane NaN (col 255 s=255 -> 0x7F)!
+    {
+      const TpcKernel& k_scan = cache.load_aot("moe/moe_mxfp4_scan_scales");
+      constexpr uint32_t N = 512u, K = 64u, E = 26u, FSTR = 64u;
+      std::vector<uint8_t> hw(static_cast<size_t>(E) * K * (N / 2u), 0xF7u);  // even +6, odd -6
+      std::vector<uint8_t> hsc(static_cast<size_t>(E) * (K / 32u) * N, 127u);
+      std::vector<int32_t> tmap(E);
+      for (uint32_t e = 0; e < E; ++e) {
+        tmap[e] = static_cast<int32_t>(e);
+        uint8_t* s1 = hsc.data() + (static_cast<size_t>(e) * 2u + 1u) * N;
+        if ((e & 1u) == 0u) {
+          // nb=0 all fast (127), nb=1 slow ONLY at very last lane col 511 (s=113 -> 0x86)
+          s1[511u] = 113u;
+        } else {
+          // nb=0 slow ONLY at very last lane col 255 (s=255 -> 0x7F), nb=1 all fast (122)
+          s1[255u] = 255u;
+          for (uint32_t n = 256u; n < N; ++n) s1[n] = 122u;
+        }
+      }
+      auto dw = dev.alloc_hbm(hw.size());
+      auto ds = dev.alloc_hbm(hsc.size());
+      auto dt = dev.alloc_hbm(tmap.size() * 4u);
+      auto dflags = dev.alloc_hbm(static_cast<size_t>(E) * FSTR * 4u);
+      auto dflags2 = dev.alloc_hbm(static_cast<size_t>(E) * FSTR * 4u);
+      auto do_fp8 = dev.alloc_hbm(static_cast<size_t>(E) * K * N);
+      auto do_cs = dev.alloc_hbm(static_cast<size_t>(E) * N * 4u);
+      dev.copy_h2d(dw.addr(), hw.data(), hw.size());
+      dev.copy_h2d(ds.addr(), hsc.data(), hsc.size());
+      dev.copy_h2d(dt.addr(), tmap.data(), tmap.size() * 4u);
+      dev.memset_u32(dflags.addr(), 0xFFFFFFFFu, static_cast<size_t>(E) * FSTR * 4u);
+      dev.memset_u32(do_fp8.addr(), 0x00000000u, static_cast<size_t>(E) * K * N);
+
+      {
+        TpcLaunchParams lps{};
+        lps.grid = {E, 1u, 1u, 1u, 1u};
+        lps.box  = {(E + 23u) / 24u, 1u, 1u, 1u, 1u};
+        stream.tpc(k_scan,
+                   {TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
+                    TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
+                    TensorDesc::write(dflags.addr(), DType::INT32, {FSTR, E}),
+                    TensorDesc::write(dflags2.addr(), DType::INT32, {FSTR, E})},
+                   lps);
+      }
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {24u, 1u, 1u, 1u, 1u};
+        lp.box  = {1u,  1u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg(0u), SrfArg(E), SrfArg(1u)};  // use_tile_flags = 1!
+        stream.tpc(k_deq,
+                   {TensorDesc::read(dw.addr(), DType::UINT8, {128u, N / 256u, K, E}),
+                    TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
+                    TensorDesc::read(dt.addr(), DType::INT32, {E}),
+                    TensorDesc::read(dflags.addr(), DType::INT32, {FSTR, E}),
+                    TensorDesc::write(do_fp8.addr(), DType::FP8_143, {N, K, E}),
+                    TensorDesc::write(do_cs.addr(), DType::FP32, {N, E})},
+                   lp);
+      }
+      stream.sync();
+
+      std::vector<int32_t> got_flags(static_cast<size_t>(E) * FSTR);
+      std::vector<uint8_t> got_fp8(static_cast<size_t>(E) * K * N);
+      dev.copy_d2h(got_flags.data(), dflags.addr(), got_flags.size() * 4u);
+      dev.copy_d2h(got_fp8.data(), do_fp8.addr(), got_fp8.size());
+      size_t bad = 0;
+      for (uint32_t e = 0; e < E; ++e) {
+        const int32_t f0 = got_flags[static_cast<size_t>(e) * FSTR + 0u];
+        const int32_t f1 = got_flags[static_cast<size_t>(e) * FSTR + 1u];
+        const uint8_t* r1 = got_fp8.data() + (static_cast<size_t>(e) * K + 32u) * N;
+        if ((e & 1u) == 0u) {
+          if (f0 != 0 || f1 != 1) ++bad;
+          if (r1[0u] != 0x74u || r1[255u] != 0xF4u || r1[510u] != 0x74u || r1[511u] != 0x86u) ++bad;
+        } else {
+          if (f0 != 1 || f1 != 0) ++bad;
+          if (r1[0u] != 0x74u || r1[255u] != 0x7Fu || r1[256u] != 0x4Cu || r1[511u] != 0xCCu) ++bad;
+        }
+      }
+      if (bad == 0) {
+        std::printf("  [PASS] %-46s (52 tiles: exact flags 0/1 & 0x86/0x7F bytes)\n",
+                    "4a-2c. MXFP4 Scan+Deq Fast/Slow (52 tiles)");
+      } else {
+        fail_msg("4a-2c. MXFP4 Scan+Deq Fast/Slow (52 tiles)", "scan flags or dequant byte mismatch");
+      }
+    }
+
+    // End-to-end public moe_routed_experts() with x_large == 0 so ONLY subnormal kg=1 contributes!
+    for (uint32_t I_sub : {64u, 256u}) {  // I=64 -> N13=128 (3D), I=256 -> N13=512 (4D)
+      constexpr uint32_t T = 4u, H = 64u, E = 1u, K = 1u;
+      const uint32_t N13 = 2u * I_sub;
+      std::vector<uint8_t> w13(H * (N13 / 2u), 0x77u);  // +6.0 everywhere
+      std::vector<uint8_t> s13((H / 32u) * N13, 127u);
+      for (uint32_t n = 0; n < N13; ++n) {
+        s13[0u * N13 + n] = 127u;                                    // kg=0: smax=127 (x==0!)
+        s13[1u * N13 + n] = ((n % I_sub) < (I_sub / 2u)) ? 113u : 111u;  // 0x06 & 0x02 subnormals!
+      }
+      std::vector<uint8_t> w2(I_sub * (H / 2u), 0x22u);  // +1.0 everywhere
+      std::vector<uint8_t> s2((I_sub / 32u) * H, 127u);
+      std::vector<uint16_t> hx(T * H, f32_to_bf16(0.0f));
+      for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t h = 32u; h < 64u; ++h) hx[t * H + h] = f32_to_bf16(64.0f);  // ONLY kg=1 active!
+      }
+      std::vector<int32_t> hids(T, 0);
+      std::vector<float> hws(T, 1.0f);
+      char lbl[80];
+      std::snprintf(lbl, sizeof(lbl), "4a-2c. MXFP4 Subnormal x_large=0 %s",
+                    (N13 > 256u) ? "4D" : "3D");
+      run_exact_mxfp4_check(lbl, T, H, I_sub, E, K, MoeExecMode::HybridMme, DType::FP32,
+                            hx, hids, hws, w13, s13, w2, s2, 5.0e-2, 5.0e-2);
+    }
+  }
+
+  // 4a-4: BlockFP8_128 Extreme Scale Regression (w2_scale = 2^127 & 2^126, finite output ~3e36..6e37)
+  //       (a) Tests w2_scale = 2^127 (kb=0) + 2^126 (kb=1) on BOTH VpuStreaming & HybridMme:
+  //           guards against 2*smax overflow (+Inf) AND inv = rcp(2^127) = 2^-127 VPU DAZ flush!
+  //       (b) Tests act_scale = 4.27 > 2.0 alongside w2_scale = 2^127 on HybridMme:
+  //           guards against w * col_scale overflow via split-exponent scaling!
+  {
+    constexpr uint32_t T = 4u, H = 128u, I = 256u, N13 = 2u * I, E = 1u, K = 1u;
+    const uint32_t nb13 = (N13 + 127u) / 128u, kb13 = (H + 127u) / 128u;
+    const uint32_t nb2  = (H + 127u) / 128u,   kb2  = (I + 127u) / 128u;
+
+    auto run_fp8_extreme = [&](const char* label, MoeExecMode em, bool high_act_scale) {
+      std::vector<uint8_t> w13(static_cast<size_t>(E) * H * N13, 0x00u);
+      std::vector<float> s13(static_cast<size_t>(E) * kb13 * nb13, 1.0f);
+      std::vector<uint16_t> hx(T * H, f32_to_bf16(0.0f));
+      if (!high_act_scale) {
+        // x[0]=1.0 -> gate[0]=up[0]=gate[128]=up[128]=1.0 -> act=silu(1)*1=0.7311 -> out=2.915e36
+        for (uint32_t t = 0; t < T; ++t) hx[t * H + 0u] = f32_to_bf16(1.0f);
+        w13[0u * N13 + 0u]       = 0x38u;  // +1.0
+        w13[0u * N13 + 128u]     = 0x38u;
+        w13[0u * N13 + I + 0u]   = 0x38u;
+        w13[0u * N13 + I + 128u] = 0x38u;
+      } else {
+        // x[0]=x[1]=2.0 -> gate[0]=up[0]=gate[128]=up[128]=4.0 (act=15.71), plus act[1]=1024
+        // (act_scale = 4.27 > 2.0, w2[1]=0) -> out = 6.26e37 (finite FP32 < 3.4e38!)
+        for (uint32_t t = 0; t < T; ++t) {
+          hx[t * H + 0u] = f32_to_bf16(2.0f);
+          hx[t * H + 1u] = f32_to_bf16(2.0f);
+        }
+        w13[0u * N13 + 0u]       = 0x38u;  w13[1u * N13 + 0u]       = 0x38u;
+        w13[0u * N13 + 128u]     = 0x38u;  w13[1u * N13 + 128u]     = 0x38u;
+        w13[0u * N13 + I + 0u]   = 0x38u;  w13[1u * N13 + I + 0u]   = 0x38u;
+        w13[0u * N13 + I + 128u] = 0x38u;  w13[1u * N13 + I + 128u] = 0x38u;
+        w13[0u * N13 + 1u]       = 0x58u;  // +16.0 -> gate[1]=up[1]=32 -> act[1]=1024
+        w13[0u * N13 + I + 1u]   = 0x58u;
+      }
+
+      std::vector<uint8_t> w2(static_cast<size_t>(E) * I * H, 0x00u);
+      for (uint32_t h = 0; h < H; ++h) {
+        w2[0u * H + h]   = 0x08u;  // +2^-6 in kb=0 (scale = 2^127)
+        w2[128u * H + h] = 0x08u;  // +2^-6 in kb=1 (scale = 2^126)
+      }
+      std::vector<float> s2(static_cast<size_t>(E) * kb2 * nb2, 0.0f);
+      s2[0u * nb2 + 0u] = std::ldexp(1.0f, 127);
+      s2[1u * nb2 + 0u] = std::ldexp(1.0f, 126);
+
+      std::vector<int32_t> hids(T * K, 0);
+      std::vector<float> hws(T * K, 1.0f);
+      const double gv = high_act_scale ? 4.0 : 1.0;
+      const double act0 = act_ref_f64(gv, gv, MoeActMode::SiLU, 0.0);
+      const double ref_val = act0 * std::ldexp(1.0, -6) *
+                             (std::ldexp(1.0, 127) + std::ldexp(1.0, 126));
+      std::vector<double> ref(T * H, ref_val);
+
+      auto dx = dev.alloc_hbm(hx.size() * 2u);
+      auto did = dev.alloc_hbm(hids.size() * 4u);
+      auto dw = dev.alloc_hbm(hws.size() * 4u);
+      auto dw13 = dev.alloc_hbm(w13.size());
+      auto ds13 = dev.alloc_hbm(s13.size() * 4u);
+      auto dw2 = dev.alloc_hbm(w2.size());
+      auto ds2 = dev.alloc_hbm(s2.size() * 4u);
+      auto dout = dev.alloc_hbm(static_cast<size_t>(T) * H * 4u);
+      dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+      dev.copy_h2d(did.addr(), hids.data(), hids.size() * 4u);
+      dev.copy_h2d(dw.addr(), hws.data(), hws.size() * 4u);
+      dev.copy_h2d(dw13.addr(), w13.data(), w13.size());
+      dev.copy_h2d(ds13.addr(), s13.data(), s13.size() * 4u);
+      dev.copy_h2d(dw2.addr(), w2.data(), w2.size());
+      dev.copy_h2d(ds2.addr(), s2.data(), s2.size() * 4u);
+      dev.memset_u32(dout.addr(), 0x7FC00000u, static_cast<size_t>(T) * H * 4u);
+
+      MoeConfig cfg{};
+      cfg.num_tokens = T; cfg.hidden_dim = H; cfg.inter_dim = I;
+      cfg.num_experts = E; cfg.top_k = K;
+      cfg.quant_mode = MoeQuantMode::BlockFP8_128;
+      cfg.exec_mode = em;
+      cfg.out_dtype = DType::FP32;
+      const MoePlan plan = MoePlan::plan(cfg);
+      moe_routed_experts(stream, cache, sram, plan,
+                         dx.addr(), did.addr(), dw.addr(),
+                         dw13.addr(), ds13.addr(), dw2.addr(), ds2.addr(),
+                         dout.addr());
+      stream.sync();
+      std::vector<float> got(T * H);
+      dev.copy_d2h(got.data(), dout.addr(), got.size() * 4u);
+      verify_close(label, got, ref, 1.0, 0.08);
+    };
+
+    run_fp8_extreme("4a-4a. BlockFP8 w2_scale=2^127+2^126 VPU",       MoeExecMode::VpuStreaming, false);
+    run_fp8_extreme("4a-4a. BlockFP8 w2_scale=2^127+2^126 HybridMme", MoeExecMode::HybridMme,    false);
+    run_fp8_extreme("4a-4b. BlockFP8 w2=2^127 + act_sc=4.27 Hybrid",  MoeExecMode::HybridMme,    true);
+  }
+
+  // 4a-5: MoE FP8 Activation Single-Rounding Regression (BF16 0x3b5a, row_max=0.75 -> 0x39, NOT 0x38!)
+  //       Verifies moe_quant_bf16_to_fp8_ovf, moe_router_gemv_t1_bf16, and moe_mme_act_f32_to_fp8
+  //       all use single-rounding IEEE-143 RHNE (zero f32->bf16->fp8 double rounding).
+  {
+    constexpr uint32_t H = 256u;
+    std::vector<uint16_t> hx(H, f32_to_bf16(0.0f));
+    hx[0] = f32_to_bf16(0.75f);
+    hx[1] = 0x3b5au;  // 109 * 2^-15 -> / (0.75/240) = 1.064453125 > 1.0625 -> exact RHNE 0x39!
+
+    auto dx = dev.alloc_hbm(H * 2u);
+    auto dfp8 = dev.alloc_hbm(H);
+    auto dsc = dev.alloc_hbm(4u);
+    dev.copy_h2d(dx.addr(), hx.data(), H * 2u);
+
+    // (1) moe_quant_bf16_to_fp8_ovf
+    {
+      dev.memset_u32(dfp8.addr(), 0u, H);
+      const TpcKernel& k_q = cache.load_aot("moe/moe_quant_bf16_to_fp8_ovf");
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box  = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(0u)};
+      stream.tpc(k_q,
+                 {TensorDesc::read(dx.addr(), DType::BF16, {H, 1u}),
+                  TensorDesc::read(dx.addr(), DType::BF16, {1u, 1u}),
+                  TensorDesc::write(dfp8.addr(), DType::FP8_143, {H, 1u}),
+                  TensorDesc::write(dsc.addr(), DType::FP32, {1u, 1u})},
+                 lp);
+      stream.sync();
+      std::vector<uint8_t> got(H);
+      dev.copy_d2h(got.data(), dfp8.addr(), H);
+      if (got[0] == 0x77u && got[1] == 0x39u) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
+                    "4a-5a. Single-Round moe_quant_bf16_to_fp8_ovf", got[1]);
+      } else {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
+                      got[0], got[1]);
+        fail_msg("4a-5a. Single-Round moe_quant_bf16_to_fp8_ovf", msg);
+      }
+    }
+
+    // (2) moe_router_gemv_t1_bf16 (fuse_x_mode = 1)
+    {
+      constexpr uint32_t E = 4u;
+      std::vector<uint16_t> hwr(static_cast<size_t>(E) * H, f32_to_bf16(0.0f));
+      auto dwr = dev.alloc_hbm(hwr.size() * 2u);
+      auto dlog = dev.alloc_hbm(E * 4u);
+      dev.copy_h2d(dwr.addr(), hwr.data(), hwr.size() * 2u);
+      dev.memset_u32(dfp8.addr(), 0u, H);
+
+      const TpcKernel& k_rt = cache.load_aot("moe/moe_router_gemv_t1_bf16");
+      TpcLaunchParams lp{};
+      lp.grid = {24u, 1u, 1u, 1u, 1u};
+      lp.box  = {1u,  1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(1u)};  // fuse_x_mode = 1
+      stream.tpc(k_rt,
+                 {TensorDesc::read(dx.addr(), DType::BF16, {H, 1u}),
+                  TensorDesc::read(dwr.addr(), DType::BF16, {H, E}),
+                  TensorDesc::write(dlog.addr(), DType::FP32, {E, 1u}),
+                  TensorDesc::write(dfp8.addr(), DType::FP8_143, {H, 1u}),
+                  TensorDesc::write(dsc.addr(), DType::FP32, {1u, 1u})},
+                 lp);
+      stream.sync();
+      std::vector<uint8_t> got(H);
+      dev.copy_d2h(got.data(), dfp8.addr(), H);
+      if (got[0] == 0x77u && got[1] == 0x39u) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
+                    "4a-5b. Single-Round moe_router_gemv_t1_bf16", got[1]);
+      } else {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
+                      got[0], got[1]);
+        fail_msg("4a-5b. Single-Round moe_router_gemv_t1_bf16", msg);
+      }
+    }
+
+    // (3) moe_mme_act_f32_to_fp8 (fast_silu path: gate=32.0 -> silu(32)=32 exact, up=val/32 exact!)
+    {
+      constexpr uint32_t I = 256u;
+      std::vector<float> hgu(2u * I, 0.0f);
+      hgu[0] = 32.0f;  hgu[I + 0] = 0.75f / 32.0f;
+      hgu[1] = 32.0f;  hgu[I + 1] = bf16_to_f32(0x3b5au) / 32.0f;
+      const float hxsc[1] = {1.0f};
+      std::vector<float> hcs13(2u * I, 1.0f);
+
+      auto dgu = dev.alloc_hbm(hgu.size() * 4u);
+      auto dxsc = dev.alloc_hbm(4u);
+      auto dcs13 = dev.alloc_hbm(hcs13.size() * 4u);
+      dev.copy_h2d(dgu.addr(), hgu.data(), hgu.size() * 4u);
+      dev.copy_h2d(dxsc.addr(), hxsc, 4u);
+      dev.copy_h2d(dcs13.addr(), hcs13.data(), hcs13.size() * 4u);
+      dev.memset_u32(dfp8.addr(), 0u, I);
+
+      const TpcKernel& k_act = cache.load_aot("moe/moe_mme_act_f32_to_fp8");
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box  = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(0u), SrfArg(0.0f), SrfArg(1u)};  // act_mode=0 (SiLU), clamp=0, mme_cap=1
+      stream.tpc(k_act,
+                 {TensorDesc::read(dgu.addr(), DType::FP32, {2u * I, 1u}),
+                  TensorDesc::read(dxsc.addr(), DType::FP32, {1u, 1u}),
+                  TensorDesc::read(dcs13.addr(), DType::FP32, {2u * I, 1u}),
+                  TensorDesc::write(dfp8.addr(), DType::FP8_143, {I, 1u}),
+                  TensorDesc::write(dsc.addr(), DType::FP32, {1u, 1u})},
+                 lp);
+      stream.sync();
+      std::vector<uint8_t> got(I);
+      dev.copy_d2h(got.data(), dfp8.addr(), I);
+      if (got[0] == 0x77u && got[1] == 0x39u) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
+                    "4a-5c. Single-Round moe_mme_act_f32_to_fp8", got[1]);
+      } else {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
+                      got[0], got[1]);
+        fail_msg("4a-5c. Single-Round moe_mme_act_f32_to_fp8", msg);
+      }
+    }
+  }
 }
 
 }  // namespace

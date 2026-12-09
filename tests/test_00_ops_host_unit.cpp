@@ -725,12 +725,15 @@ void test_attention_and_argmax_plan() {
       CHECK(mx1.resolved_mode == MoeExecMode::VpuStreaming && mx1.fits_in_sram &&
                 mx1.workspace_bytes < 512u * 1024u,
             "MXFP4 Qwen3-30B-A3B T=1 Auto picks VpuStreaming with tiny SRAM workspace");
-      mx.num_tokens = 32;
+      mx.num_tokens = 16;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 Qwen3-30B-A3B T=32 Auto stays VpuStreaming (calibrated Mod 2 crossover)");
+            "MXFP4 Qwen3-30B-A3B T=16 Auto stays VpuStreaming (calibrated Mod 2 crossover)");
+      mx.num_tokens = 32;
+      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
+            "MXFP4 Qwen3-30B-A3B T=32 Auto switches to HybridMme (calibrated Mod 2 crossover)");
       mx.num_tokens = 64;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 Qwen3-30B-A3B T=64 Auto switches to HybridMme (calibrated Mod 2 crossover)");
+            "MXFP4 Qwen3-30B-A3B T=64 Auto picks HybridMme (calibrated Mod 2 crossover)");
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);
@@ -748,14 +751,17 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.mme_w_slot1_off > mx512.layout.mme_w_slot0_off,
             "MXFP4 T=512 Auto picks HybridMme 2-slot FP8 SRAM Ping-Pong (w13g=4,w2g=8) <= 48 MiB");
 
-      // Pre-quantized FP8 x_buf + x_scale live in Region A (strictly before Phase 2/3 shared_base),
-      // while Phase 3 inter_act + inter_scale live cleanly in shared_base!
+      // Pre-quantized FP8 x_buf + x_scale + pre-scanned tile flags live in Region A (strictly
+      // before Phase 2/3 shared_base), while Phase 3 inter_act + inter_scale live in shared_base!
       const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 1u;
+      const size_t fbytes = 128ull * 64u * sizeof(int32_t);
       CHECK(mx512.layout.x_scale_off >= mx512.layout.x_buf_off + 512u * 2048u &&
-                mx512.layout.mme_out_acc_off >= mx512.layout.x_scale_off + 512u * 4u &&
-                mx512.layout.inter_act_off >= mx512.layout.x_scale_off + 512u * 4u &&
+                mx512.layout.mme_mx4_flags13_off >= mx512.layout.x_scale_off + 512u * 4u &&
+                mx512.layout.mme_mx4_flags2_off >= mx512.layout.mme_mx4_flags13_off + fbytes &&
+                mx512.layout.mme_out_acc_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
+                mx512.layout.inter_act_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
                 mx512.layout.inter_scale_off >= mx512.layout.inter_act_off + ia512,
-            "MXFP4 HybridMme Region A FP8 x_buf/x_scale disjoint from Phase 2 & Phase 3");
+            "MXFP4 HybridMme Region A x_buf/x_scale/flags disjoint from Phase 2 & Phase 3");
 
       // Non-256-aligned 32-multiple shapes (H=448, I=672) must plan cleanly for both modes!
       MoeConfig mx_tail{};

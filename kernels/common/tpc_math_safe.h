@@ -229,6 +229,130 @@ static inline float64 tpc_round_f32_to_e4m3(float64 z, float max_val) {
   return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, z, res);
 }
 
+// Bit-exact IEEE FP32 division num / denom via FMA remainder correction (0 SFU LUTs).
+static inline float64 tpc_exact_div_const_f32(float64 num, float denom, float inv_denom) {
+  float64 q = num * inv_denom;
+  float64 rem = v_f32_mac_b(-q, denom, num, 0);
+  return v_f32_mac_b(rem, inv_denom, q, 0);
+}
+
+// Bit-exact IEEE FP32 x / scale followed by single-rounding IEEE-143 E4M3 (0 double-rounding).
+static inline float64 tpc_exact_div_round_e4m3(float64 x, float64 scale, float64 inv_scale,
+                                               float max_val) {
+  float64 q = x * inv_scale;
+  float64 rem = v_f32_mac_b(-q, scale, x, 0);
+  float64 z = v_f32_mac_b(rem, inv_scale, q, 0);
+  return tpc_round_f32_to_e4m3(z, max_val);
+}
+
+// Compute dynamic per-row IEEE-143 FP8 (max 240.0) {scale, inv_scale} in VRF (0 LUTs).
+// scale is 0.0f or strictly normal FP32 in [1e-36f, FLT_MAX/240 = 1.42e36f], so 3-step NR
+// tpc_rcp_nonneg_f32 + 1 FMA refinement gives <= 0.5 ULP across the full FP32 domain (0 -> 0).
+static inline float128 tpc_fp8_row_scale_240(float64 row_max) {
+  const float64 raw_sc = tpc_exact_div_const_f32(row_max, 240.0f, 1.0f / 240.0f);
+  const float64 scale = v_f32_sel_grt_f32_b(
+      row_max, 0.0f, v_f32_max_b(raw_sc, 1.0e-36f), 0.0f);
+  float64 r = tpc_rcp_nonneg_f32(scale);
+  const float64 inv_scale = v_f32_mac_b(v_f32_mac_b(-scale, r, 1.0f, 0), r, r, 0);
+  return (float128){scale, inv_scale};
+}
+
+// 4-way VPU-interleaved bit-exact x / scale + single-rounding IEEE-143 E4M3 (hides 4-cycle VPU
+// dependency latency across all 4 vectors while keeping 0 double-rounding and 0 LUTs).
+#define TPC_EXACT_DIV_ROUND_E4M3_QUAD(x0, x1, x2, x3, sc, isc, max_v, o0, o1, o2, o3)           \
+  do {                                                                                           \
+    float64 _q0 = (x0) * (isc), _q1 = (x1) * (isc), _q2 = (x2) * (isc), _q3 = (x3) * (isc);      \
+    float64 _r0 = v_f32_mac_b(-_q0, (sc), (x0), 0);                                              \
+    float64 _r1 = v_f32_mac_b(-_q1, (sc), (x1), 0);                                              \
+    float64 _r2 = v_f32_mac_b(-_q2, (sc), (x2), 0);                                              \
+    float64 _r3 = v_f32_mac_b(-_q3, (sc), (x3), 0);                                              \
+    float64 _z0 = v_f32_mac_b(_r0, (isc), _q0, 0);                                               \
+    float64 _z1 = v_f32_mac_b(_r1, (isc), _q1, 0);                                               \
+    float64 _z2 = v_f32_mac_b(_r2, (isc), _q2, 0);                                               \
+    float64 _z3 = v_f32_mac_b(_r3, (isc), _q3, 0);                                               \
+    uint64 _b0 = (uint64)_z0, _b1 = (uint64)_z1, _b2 = (uint64)_z2, _b3 = (uint64)_z3;           \
+    uint64 _s0 = _b0 & 0x80000000u, _s1 = _b1 & 0x80000000u;                                     \
+    uint64 _s2 = _b2 & 0x80000000u, _s3 = _b3 & 0x80000000u;                                     \
+    uint64 _a0 = _b0 & 0x7fffffffu, _a1 = _b1 & 0x7fffffffu;                                     \
+    uint64 _a2 = _b2 & 0x7fffffffu, _a3 = _b3 & 0x7fffffffu;                                     \
+    float64 _m0 = v_f32_min_b((float64)_a0, (max_v));                                            \
+    float64 _m1 = v_f32_min_b((float64)_a1, (max_v));                                            \
+    float64 _m2 = v_f32_min_b((float64)_a2, (max_v));                                            \
+    float64 _m3 = v_f32_min_b((float64)_a3, (max_v));                                            \
+    uint64 _u0 = (uint64)_m0, _u1 = (uint64)_m1, _u2 = (uint64)_m2, _u3 = (uint64)_m3;           \
+    float64 _n0 = (float64)((_u0 + 0x7ffffu + ((_u0 >> 20) & 1u)) & 0xfff00000u);                \
+    float64 _n1 = (float64)((_u1 + 0x7ffffu + ((_u1 >> 20) & 1u)) & 0xfff00000u);                \
+    float64 _n2 = (float64)((_u2 + 0x7ffffu + ((_u2 >> 20) & 1u)) & 0xfff00000u);                \
+    float64 _n3 = (float64)((_u3 + 0x7ffffu + ((_u3 >> 20) & 1u)) & 0xfff00000u);                \
+    float64 _d0 = v_f32_sub_b(v_f32_add_b(_m0, 16384.0f), 16384.0f);                             \
+    float64 _d1 = v_f32_sub_b(v_f32_add_b(_m1, 16384.0f), 16384.0f);                             \
+    float64 _d2 = v_f32_sub_b(v_f32_add_b(_m2, 16384.0f), 16384.0f);                             \
+    float64 _d3 = v_f32_sub_b(v_f32_add_b(_m3, 16384.0f), 16384.0f);                             \
+    float64 _v0 = v_f32_sel_less_f32_b(_m0, 0.015625f, _d0, _n0);                                \
+    float64 _v1 = v_f32_sel_less_f32_b(_m1, 0.015625f, _d1, _n1);                                \
+    float64 _v2 = v_f32_sel_less_f32_b(_m2, 0.015625f, _d2, _n2);                                \
+    float64 _v3 = v_f32_sel_less_f32_b(_m3, 0.015625f, _d3, _n3);                                \
+    float64 _e0 = v_f32_sel_eq_f32_b(_v0, 0.0f, 0.0f, (float64)(_s0 | (uint64)_v0));             \
+    float64 _e1 = v_f32_sel_eq_f32_b(_v1, 0.0f, 0.0f, (float64)(_s1 | (uint64)_v1));             \
+    float64 _e2 = v_f32_sel_eq_f32_b(_v2, 0.0f, 0.0f, (float64)(_s2 | (uint64)_v2));             \
+    float64 _e3 = v_f32_sel_eq_f32_b(_v3, 0.0f, 0.0f, (float64)(_s3 | (uint64)_v3));             \
+    (o0) = v_f32_sel_grt_u32_b(_a0, 0x7f800000u, _z0, _e0);                                      \
+    (o1) = v_f32_sel_grt_u32_b(_a1, 0x7f800000u, _z1, _e1);                                      \
+    (o2) = v_f32_sel_grt_u32_b(_a2, 0x7f800000u, _z2, _e2);                                      \
+    (o3) = v_f32_sel_grt_u32_b(_a3, 0x7f800000u, _z3, _e3);                                      \
+  } while (0)
+
+// Single-source single-rounding pack: 4 linear float64 vectors (256 FP32) -> minifloat256 (FP8_143).
+static inline minifloat256 tpc_pack_f32x4_to_f8_256(float64 y0, float64 y1,
+                                                    float64 y2, float64 y3,
+                                                    float64 scale, float64 inv_scale) {
+  float64 e0, e1, e2, e3;
+  TPC_EXACT_DIV_ROUND_E4M3_QUAD(y0, y1, y2, y3, scale, inv_scale, 240.0f, e0, e1, e2, e3);
+  const bfloat128 q0 = convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE);
+  const bfloat128 q1 = convert_float128_to_bfloat128((float128){e2, e3}, SW_LINEAR | SW_RHNE);
+  return convert_bfloat256_to_minifloat256(
+      (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+}
+
+// Single-source single-rounding pack: 2 linear bfloat128 vectors (256 BF16) -> minifloat256 (FP8_143).
+// Uses v_convert_bf16_to_f32_all_b + convert_float128_to_bfloat128(..., SW_RHNE) (exact inverses).
+static inline minifloat256 tpc_pack_bf16x2_to_f8_256(bfloat128 b0, bfloat128 b1,
+                                                     float64 scale, float64 inv_scale) {
+  const float128 f0 = v_convert_bf16_to_f32_all_b(b0);
+  const float128 f1 = v_convert_bf16_to_f32_all_b(b1);
+  float64 e0, e1, e2, e3;
+  TPC_EXACT_DIV_ROUND_E4M3_QUAD(f0.v1, f0.v2, f1.v1, f1.v2, scale, inv_scale, 240.0f,
+                                e0, e1, e2, e3);
+  const bfloat128 q0 = convert_float128_to_bfloat128((float128){e0, e1}, SW_RHNE);
+  const bfloat128 q1 = convert_float128_to_bfloat128((float128){e2, e3}, SW_RHNE);
+  return convert_bfloat256_to_minifloat256(
+      (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+}
+
+// Split FP32 col_scale = +/-m * 2^e into two strictly-normal factors {p1, p2} in VRF such that
+// p1 = 2^e1 (e1 in [-63..+63]) and p2 = +/-m * 2^(e - e1) (exact mantissa, biased exp in
+// [64..191]). For eb == 0 (0/subnormal) or eb == 255 (Inf/NaN): p1 = 1.0f, p2 = col_scale.
+static inline float128 tpc_split_col_scale_f32(float64 col_scale) {
+  const uint64 bits = (uint64)col_scale;
+  const uint64 eb = (bits >> 23) & 0xffu;
+  const uint64 p1_raw = ((eb + 127u) >> 1) << 23;
+  const uint64 p1_bits = v_u32_sel_geq_u32_b(eb - 1u, 254u, 0x3f800000u, p1_raw);
+  return (float128){(float64)p1_bits, (float64)((bits - p1_bits) + 0x3f800000u)};
+}
+
+// Overflow-immune, DAZ-immune, & 0*Inf-immune 3-factor FP32 product: d * row_scale * col_scale.
+static inline float64 tpc_split_scale_mul_f32(float64 d, float64 row_scale, float64 col_scale) {
+  const float128 p = tpc_split_col_scale_f32(col_scale);
+  return ((d * p.v2) * row_scale) * p.v1;
+}
+
+// Overflow-immune, DAZ-immune, & 0*Inf-immune 3-factor FP32 FMA: acc + d * row_scale * col_scale.
+static inline float64 tpc_split_scale_mac_f32(float64 d, float64 row_scale,
+                                              float64 col_scale, float64 acc) {
+  const float128 p = tpc_split_col_scale_f32(col_scale);
+  return v_f32_mac_b((d * p.v2) * row_scale, p.v1, acc, 0);
+}
+
 // Pure-VPU sigmoid(x) (0 LUTs, handles +/-Inf without overflow/cancellation,
 // propagates NaN).
 static inline float64 tpc_sigmoid_f32_safe(float64 x) {

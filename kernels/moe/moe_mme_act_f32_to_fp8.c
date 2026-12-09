@@ -3,8 +3,8 @@
 // for Zero-BF16 Hybrid MME (shared across MXFP4 & BlockFP8_128):
 //   Inputs : chunk_gu      {2*I, rows} FP32 (raw FP8 MME accumulators)
 //            chunk_x_scale {1,   rows} FP32 (< 0.0f sentinel for padding slots -> fast zero exit!)
-//            chunk_cs13    {2*I, B}    FP32 (per-column 2x scale: 2 * col_scale, normal even at u==0)
-//   Outputs: chunk_act_fp8 {I,   rows} FP8_143
+//            chunk_cs13    {2*I, B}    FP32 (per-column normal FP32 col_scale, shared MXFP4/FP8)
+//   Outputs: chunk_act_fp8 {I,   rows} FP8_143 (single-rounding IEEE-143 RHNE)
 //            chunk_act_sc  {1,   rows} FP32
 // Uses 4-way VPU-interleaved base-2 Estrin SiLU (2-step NR < 1e-6) + 32 KiB VLM row cache!
 #include "tpc_moe_n128_mac.h"
@@ -13,11 +13,10 @@ typedef struct {
   float64 v0, v1, v2, v3;
 } tpc_f32_4x64_t;
 
-// 4-way interleaved base-2 Estrin degree-5 SiLU(g)*u + 2-step NR (< 1e-6 accuracy, 0 LUT!).
-// Saves Cody-Waite ln2 reduction & 3rd NR step (~16 VPU ops/256 cols vs Cody-Waite).
-static inline tpc_f32_4x64_t tpc_silu4_interleaved_fp8(
-    float64 g0, float64 g1, float64 g2, float64 g3,
-    float64 u0, float64 u1, float64 u2, float64 u3) {
+// 4-way interleaved base-2 Estrin degree-5 SiLU(g) + 2-step NR (< 1e-6 accuracy, 0 LUT!).
+// Returning silu(g) before loading `u` keeps u0..u3 out of VRF during SiLU -> 0 inner spills!
+static inline tpc_f32_4x64_t tpc_silu4_only_fp8(
+    float64 g0, float64 g1, float64 g2, float64 g3) {
   const float64 neg_log2e = (float64)(-1.4426950408889634f);
   const float64 t_lo = (float64)(-126.0f);
   const float64 t_hi = (float64)126.0f;
@@ -79,23 +78,18 @@ static inline tpc_f32_4x64_t tpc_silu4_interleaved_fp8(
   inv2 = inv2 * (two - d2 * inv2); inv3 = inv3 * (two - d3 * inv3);
 
   tpc_f32_4x64_t res;
-  res.v0 = (g0 * u0) * inv0;
-  res.v1 = (g1 * u1) * inv1;
-  res.v2 = (g2 * u2) * inv2;
-  res.v3 = (g3 * u3) * inv3;
+  res.v0 = g0 * inv0;
+  res.v1 = g1 * inv1;
+  res.v2 = g2 * inv2;
+  res.v3 = g3 * inv3;
   return res;
 }
 
 static inline void tpc_store_fp8_quad(tensor dst, int col, int row,
                                       float64 y0, float64 y1, float64 y2, float64 y3,
-                                      float64 inv_s) {
-  const bfloat128 q0 = convert_float128_to_bfloat128(
-      (float128){y0 * inv_s, y1 * inv_s}, SW_LINEAR | SW_RHNE);
-  const bfloat128 q1 = convert_float128_to_bfloat128(
-      (float128){y2 * inv_s, y3 * inv_s}, SW_LINEAR | SW_RHNE);
+                                      float64 scale, float64 inv_s) {
   v_f8_st_tnsr((int5){col, row, 0, 0, 0}, dst,
-               convert_bfloat256_to_minifloat256(
-                   (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+               tpc_pack_f32x4_to_f8_256(y0, y1, y2, y3, scale, inv_s));
 }
 
 void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
@@ -147,13 +141,17 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
       continue;
     }
 
-    const float64 x_sc_half = (float64)(x_sc_s * 0.5f);
+    const float64 x_sc = (float64)x_sc_s;
+    // When x_sc_s in {0} U [1e-25, 1e25], (d * x_sc) * col_scale CANNOT overflow or DAZ-underflow
+    // for ANY FP8 MME dot product d and ANY normal FP32 col_scale in [2^-126, FLT_MAX] (2 ops!).
+    // Extreme activation scales (e.g. x = 2^122) fall back to split-exponent scaling automatically.
+    const int safe_xsc = (x_sc_s == 0.0f) || (x_sc_s >= 1.0e-25f && x_sc_s <= 1.0e25f);
     float64 vmax0 = 0.0f, vmax1 = 0.0f, vmax2 = 0.0f, vmax3 = 0.0f;
 
     if (I <= 8192) {
       int n_vec = 0;
       int c = 0;
-      if (fast_silu) {
+      if (fast_silu && safe_xsc) {
         #pragma clang loop unroll(disable)
         for (; c + 256 <= I; c += 256) {
           const float64 rg0 = v_f32_ld_tnsr_b((int5){c,       r, 0, 0, 0}, chunk_gu);
@@ -164,10 +162,12 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
           const float64 cg1 = v_f32_ld_tnsr_b((int5){c + 64,  b, 0, 0, 0}, chunk_cs13);
           const float64 cg2 = v_f32_ld_tnsr_b((int5){c + 128, b, 0, 0, 0}, chunk_cs13);
           const float64 cg3 = v_f32_ld_tnsr_b((int5){c + 192, b, 0, 0, 0}, chunk_cs13);
-          const float64 g0 = rg0 * (x_sc_half * cg0);
-          const float64 g1 = rg1 * (x_sc_half * cg1);
-          const float64 g2 = rg2 * (x_sc_half * cg2);
-          const float64 g3 = rg3 * (x_sc_half * cg3);
+          const float64 g0 = (rg0 * x_sc) * cg0;
+          const float64 g1 = (rg1 * x_sc) * cg1;
+          const float64 g2 = (rg2 * x_sc) * cg2;
+          const float64 g3 = (rg3 * x_sc) * cg3;
+
+          tpc_f32_4x64_t sg = tpc_silu4_only_fp8(g0, g1, g2, g3);
 
           const float64 ru0 = v_f32_ld_tnsr_b((int5){I + c,       r, 0, 0, 0}, chunk_gu);
           const float64 ru1 = v_f32_ld_tnsr_b((int5){I + c + 64,  r, 0, 0, 0}, chunk_gu);
@@ -177,29 +177,30 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
           const float64 cu1 = v_f32_ld_tnsr_b((int5){I + c + 64,  b, 0, 0, 0}, chunk_cs13);
           const float64 cu2 = v_f32_ld_tnsr_b((int5){I + c + 128, b, 0, 0, 0}, chunk_cs13);
           const float64 cu3 = v_f32_ld_tnsr_b((int5){I + c + 192, b, 0, 0, 0}, chunk_cs13);
-          const float64 u0 = ru0 * (x_sc_half * cu0);
-          const float64 u1 = ru1 * (x_sc_half * cu1);
-          const float64 u2 = ru2 * (x_sc_half * cu2);
-          const float64 u3 = ru3 * (x_sc_half * cu3);
+          const float64 y0 = sg.v0 * ((ru0 * x_sc) * cu0);
+          const float64 y1 = sg.v1 * ((ru1 * x_sc) * cu1);
+          const float64 y2 = sg.v2 * ((ru2 * x_sc) * cu2);
+          const float64 y3 = sg.v3 * ((ru3 * x_sc) * cu3);
 
-          tpc_f32_4x64_t y = tpc_silu4_interleaved_fp8(g0, g1, g2, g3, u0, u1, u2, u3);
-          y_buf[n_vec]     = y.v0;
-          y_buf[n_vec + 1] = y.v1;
-          y_buf[n_vec + 2] = y.v2;
-          y_buf[n_vec + 3] = y.v3;
-          vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(y.v0));
-          vmax1 = v_f32_max_b(vmax1, v_f32_abs_b(y.v1));
-          vmax2 = v_f32_max_b(vmax2, v_f32_abs_b(y.v2));
-          vmax3 = v_f32_max_b(vmax3, v_f32_abs_b(y.v3));
+          y_buf[n_vec]     = y0;
+          y_buf[n_vec + 1] = y1;
+          y_buf[n_vec + 2] = y2;
+          y_buf[n_vec + 3] = y3;
+          vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(y0));
+          vmax1 = v_f32_max_b(vmax1, v_f32_abs_b(y1));
+          vmax2 = v_f32_max_b(vmax2, v_f32_abs_b(y2));
+          vmax3 = v_f32_max_b(vmax3, v_f32_abs_b(y3));
           n_vec += 4;
         }
       }
       for (; c < I; c += 64) {
         const int valid = s_i32_min(64, I - c);
-        const float64 g = v_f32_ld_tnsr_b((int5){c, r, 0, 0, 0}, chunk_gu) *
-                          (x_sc_half * v_f32_ld_tnsr_b((int5){c, b, 0, 0, 0}, chunk_cs13));
-        const float64 u = v_f32_ld_tnsr_b((int5){I + c, r, 0, 0, 0}, chunk_gu) *
-                          (x_sc_half * v_f32_ld_tnsr_b((int5){I + c, b, 0, 0, 0}, chunk_cs13));
+        const float64 g = tpc_split_scale_mul_f32(
+            v_f32_ld_tnsr_b((int5){c, r, 0, 0, 0}, chunk_gu),
+            x_sc, v_f32_ld_tnsr_b((int5){c, b, 0, 0, 0}, chunk_cs13));
+        const float64 u = tpc_split_scale_mul_f32(
+            v_f32_ld_tnsr_b((int5){I + c, r, 0, 0, 0}, chunk_gu),
+            x_sc, v_f32_ld_tnsr_b((int5){I + c, b, 0, 0, 0}, chunk_cs13));
         float64 y = tpc_moe_gated_act_vec(g, u, act_mode, clamp_limit);
         if (valid < 64) y = v_f32_sel_less_i32_b(lane, valid, y, 0.0f);
         y_buf[n_vec++] = y;
@@ -208,12 +209,8 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
 
       const float64 row_max = v_f32_reduce_nolut_max(
           v_f32_max_b(v_f32_max_b(vmax0, vmax1), v_f32_max_b(vmax2, vmax3)));
-      const float64 raw_sc = row_max * (1.0f / 240.0f);
-      const float64 scale = v_f32_sel_grt_f32_b(
-          row_max, 0.0f, v_f32_max_b(raw_sc, 1.0e-36f), 0.0f);
-      float64 inv_s = tpc_rcp_nonneg_f32(scale);
-      inv_s = v_f32_mac_b(v_f32_mac_b(-scale, inv_s, 1.0f, 0), inv_s, inv_s, 0);
-      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, scale);
+      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, sc.v1);
 
       int q = 0;
       for (int co = 0; co < I; co += 256) {
@@ -221,27 +218,25 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
         const float64 y1 = (q + 1 < n_vec) ? y_buf[q + 1] : (float64)0.0f;
         const float64 y2 = (q + 2 < n_vec) ? y_buf[q + 2] : (float64)0.0f;
         const float64 y3 = (q + 3 < n_vec) ? y_buf[q + 3] : (float64)0.0f;
-        tpc_store_fp8_quad(chunk_act_fp8, co, r, y0, y1, y2, y3, inv_s);
+        tpc_store_fp8_quad(chunk_act_fp8, co, r, y0, y1, y2, y3, sc.v1, sc.v2);
         q += 4;
       }
     } else {
       for (int c = 0; c < I; c += 64) {
         const int valid = s_i32_min(64, I - c);
-        const float64 g = v_f32_ld_tnsr_b((int5){c, r, 0, 0, 0}, chunk_gu) *
-                          (x_sc_half * v_f32_ld_tnsr_b((int5){c, b, 0, 0, 0}, chunk_cs13));
-        const float64 u = v_f32_ld_tnsr_b((int5){I + c, r, 0, 0, 0}, chunk_gu) *
-                          (x_sc_half * v_f32_ld_tnsr_b((int5){I + c, b, 0, 0, 0}, chunk_cs13));
+        const float64 g = tpc_split_scale_mul_f32(
+            v_f32_ld_tnsr_b((int5){c, r, 0, 0, 0}, chunk_gu),
+            x_sc, v_f32_ld_tnsr_b((int5){c, b, 0, 0, 0}, chunk_cs13));
+        const float64 u = tpc_split_scale_mul_f32(
+            v_f32_ld_tnsr_b((int5){I + c, r, 0, 0, 0}, chunk_gu),
+            x_sc, v_f32_ld_tnsr_b((int5){I + c, b, 0, 0, 0}, chunk_cs13));
         float64 y = tpc_moe_gated_act_vec(g, u, act_mode, clamp_limit);
         if (valid < 64) y = v_f32_sel_less_i32_b(lane, valid, y, 0.0f);
         vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(y));
       }
       const float64 row_max = v_f32_reduce_nolut_max(vmax0);
-      const float64 raw_sc = row_max * (1.0f / 240.0f);
-      const float64 scale = v_f32_sel_grt_f32_b(
-          row_max, 0.0f, v_f32_max_b(raw_sc, 1.0e-36f), 0.0f);
-      float64 inv_s = tpc_rcp_nonneg_f32(scale);
-      inv_s = v_f32_mac_b(v_f32_mac_b(-scale, inv_s, 1.0f, 0), inv_s, inv_s, 0);
-      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, scale);
+      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, sc.v1);
 
       for (int c = 0; c < I; c += 256) {
         float64 ys[4] = {(float64)0.0f, (float64)0.0f, (float64)0.0f, (float64)0.0f};
@@ -249,15 +244,17 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13,
           const int col = c + (k << 6);
           if (col >= I) break;
           const int valid = s_i32_min(64, I - col);
-          const float64 g = v_f32_ld_tnsr_b((int5){col, r, 0, 0, 0}, chunk_gu) *
-                            (x_sc_half * v_f32_ld_tnsr_b((int5){col, b, 0, 0, 0}, chunk_cs13));
-          const float64 u = v_f32_ld_tnsr_b((int5){I + col, r, 0, 0, 0}, chunk_gu) *
-                            (x_sc_half * v_f32_ld_tnsr_b((int5){I + col, b, 0, 0, 0}, chunk_cs13));
+          const float64 g = tpc_split_scale_mul_f32(
+              v_f32_ld_tnsr_b((int5){col, r, 0, 0, 0}, chunk_gu),
+              x_sc, v_f32_ld_tnsr_b((int5){col, b, 0, 0, 0}, chunk_cs13));
+          const float64 u = tpc_split_scale_mul_f32(
+              v_f32_ld_tnsr_b((int5){I + col, r, 0, 0, 0}, chunk_gu),
+              x_sc, v_f32_ld_tnsr_b((int5){I + col, b, 0, 0, 0}, chunk_cs13));
           float64 y = tpc_moe_gated_act_vec(g, u, act_mode, clamp_limit);
           if (valid < 64) y = v_f32_sel_less_i32_b(lane, valid, y, 0.0f);
           ys[k] = y;
         }
-        tpc_store_fp8_quad(chunk_act_fp8, c, r, ys[0], ys[1], ys[2], ys[3], inv_s);
+        tpc_store_fp8_quad(chunk_act_fp8, c, r, ys[0], ys[1], ys[2], ys[3], sc.v1, sc.v2);
       }
     }
   }

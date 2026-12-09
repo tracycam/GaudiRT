@@ -166,6 +166,12 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     sc.layout.x_scale_off   = place(static_cast<size_t>(cfg.num_tokens) * sizeof(float));
     if (is_mxfp4) {
       sc.layout.x_buf_off = sc.layout.mme_x_fp8_off;
+      const uint32_t f13_stride = align_up_u32(div_ceil_u32(2u * cfg.inter_dim, 256u), 64u);
+      const uint32_t f2_stride  = align_up_u32(div_ceil_u32(cfg.hidden_dim, 256u), 64u);
+      sc.layout.mme_mx4_flags13_off =
+          place(static_cast<size_t>(local_e) * f13_stride * sizeof(int32_t));
+      sc.layout.mme_mx4_flags2_off =
+          place(static_cast<size_t>(local_e) * f2_stride * sizeof(int32_t));
     }
   }
 
@@ -347,11 +353,9 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   if (resolved == MoeExecMode::Auto) {
     // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
     // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
-    //   - BF16 / BlockFP8_128 : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
-    //   - MXFP4               : Pure-FP8 UNPCK_4_TO_8 VPU beats HybridMme through T=32 -> avg >= 4
-    const uint64_t thresh = (cfg.quant_mode == MoeQuantMode::MXFP4)
-                                ? (4ull * cfg.num_experts)
-                                : (2ull * cfg.num_experts);
+    //   All 3 formats (BF16, BlockFP8_128, and fast/exact pre-scanned MXFP4) beat VpuStreaming
+    //   once avg tokens/expert >= 2 (e.g. Qwen3-30B-A3B T=16 -> VPU, T=32 -> HybridMme).
+    const uint64_t thresh = 2ull * cfg.num_experts;
     resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme
                    : MoeExecMode::VpuStreaming;

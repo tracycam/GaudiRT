@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// 24-core Zero-BF16, 0-LUT Block-FP8 128x128 -> SRAM FP8_143 rescaler + FP32 col_scale_2x.
+// 24-core Zero-BF16, 0-LUT Block-FP8 128x128 -> SRAM FP8_143 rescaler + FP32 col_scale.
 // Unifies BlockFP8_128 HybridMme onto the exact same 1B FP8_143 2-slot SRAM Ping-Pong,
-// 24-core Virtual-Tile skew splitting, and FP32 col_scale_2x (2 * col_scale) pipeline as MXFP4!
+// 24-core Virtual-Tile skew splitting, and FP32 col_scale pipeline as MXFP4!
 //   - Inputs : w_fp8    {N, K, E_local}                      FP8_143
 //              w_scale  {ceil(N/128), ceil(K/128), E_local}  FP32
 //              tile_exp {E_local + 2}                        INT32 (v -> local expert le, or -1 skip)
 //   - Outputs: w_sram   {N, K, v_count}                      FP8_143 (256B full-line HBM->SRAM)
-//              col_sc   {N, v_count}                         FP32    (2.0f * max_kb |w_scale[nb,kb,le]|)
+//              col_sc   {N, v_count}                         FP32    (max_kb |w_scale[nb,kb,le]|)
 #include "tpc_math_safe.h"
 
 #define FP8_RESCALE_4(w0, w1, w2, w3, r_bf, dp, w_sram)                                      \
@@ -69,22 +69,26 @@ void main(tensor w_fp8, tensor w_scale, tensor tile_exp,
       }
     }
 
-    // Store col_scale_2x = 2.0f * smax (matches MXFP4 & shared act_f32_to_fp8 / scatter_fp8 ABI).
-    const float64 cs0 = (float64)(smax0 + smax0);
+    // Store exact col_scale = smax (no 2x factor -> zero overflow even at smax = 2^127!).
+    const float64 cs0 = (float64)smax0;
     v_f32_st_tnsr((int5){n0, e_off, 0, 0, 0}, col_scale_out, cs0);
     if (n0 + 64 < N) {
       v_f32_st_tnsr((int5){n0 + 64, e_off, 0, 0, 0}, col_scale_out, cs0);
     }
     if (has_hi) {
-      const float64 cs1 = (float64)(smax1 + smax1);
+      const float64 cs1 = (float64)smax1;
       v_f32_st_tnsr((int5){n0 + 128, e_off, 0, 0, 0}, col_scale_out, cs1);
       if (n0 + 192 < N) {
         v_f32_st_tnsr((int5){n0 + 192, e_off, 0, 0, 0}, col_scale_out, cs1);
       }
     }
 
-    const float64 inv0 = (smax0 > 0.0f) ? tpc_rcp_f32_safe((float64)smax0) : (float64)0.0f;
-    const float64 inv1 = (smax1 > 0.0f) ? tpc_rcp_f32_safe((float64)smax1) : (float64)0.0f;
+    // Power-of-2 pre-scale (0.25 when smax > 1.0) guarantees inv = 1 / (smax * pre) is ALWAYS
+    // strictly normal FP32 even at smax = 2^127..FLT_MAX (preventing VPU DAZ flush on inv0/inv1!).
+    const float pre0 = (smax0 > 1.0f) ? 0.25f : 1.0f;
+    const float pre1 = (smax1 > 1.0f) ? 0.25f : 1.0f;
+    const float64 inv0 = (smax0 > 0.0f) ? tpc_rcp_f32_safe((float64)(smax0 * pre0)) : (float64)0.0f;
+    const float64 inv1 = (smax1 > 0.0f) ? tpc_rcp_f32_safe((float64)(smax1 * pre1)) : (float64)0.0f;
 
     // Pass 2: 2-phase Ping-Pong A/B software-pipelined full-256B rescale (hardware loop, 0 spills,
     // 100% HBM load latency hidden behind 16-op VPU convert+mul+pack + 4x SRAM stores!).
@@ -168,8 +172,8 @@ void main(tensor w_fp8, tensor w_scale, tensor tile_exp,
         // DG0..1 = (bf16)(s0 / smax0) for nb0 [0..127], DG2..3 = (bf16)(s1 / smax1) for nb1 [128..255].
         // v_convert_f8_to_bf16_all_b(raw) preserves DG0..1 / DG2..3 ownership across even(v1)/odd(v2),
         // and convert_bfloat256_to_minifloat256(bf, SW_RHNE | SW_CLIP_FP) is its exact 1-op inverse!
-        const float64 r0_f32 = (float64)s0 * inv0;
-        const float64 r1_f32 = (float64)s1 * inv1;
+        const float64 r0_f32 = (float64)(s0 * pre0) * inv0;
+        const float64 r1_f32 = (float64)(s1 * pre1) * inv1;
         const bfloat128 r_bf = convert_float128_to_bfloat128(
             (float128){r0_f32, r1_f32}, SW_LINEAR | SW_RHNE);
 

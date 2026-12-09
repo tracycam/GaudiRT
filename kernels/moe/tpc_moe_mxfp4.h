@@ -11,7 +11,7 @@
 //         activations (`v_f8_ld_g`) and 0 inner-loop VRF spills (~1.1 TB/s = 94% UNPCK_4_TO_8 roof).
 //       * DAZ-immune & overflow-immune FP32 E8M0 scale application splits 2^(u-127) into
 //         2^(a-63) * 2^(b-64) (both strictly normal FP32 for all u in [0..254]), making the
-//         entire OCP E8M0 domain [0..254] (+ u==255 NaN) exact across ALL batch sizes & engines.
+//         entire OCP E8M0 domain [0..254] (+ u==255 NaN) exact in VpuStreaming.
 #ifndef GAUDI_KERNELS_TPC_MOE_MXFP4_H_
 #define GAUDI_KERNELS_TPC_MOE_MXFP4_H_
 
@@ -22,12 +22,18 @@
 //   word 1 (bytes  4.. 7): codes  4.. 7 = {+2.0, +3.0, +4.0, +6.0} -> 0x4C484440
 //   word 2 (bytes  8..11): codes  8..11 = {+0.0, -0.5, -1.0, -1.5} -> 0xBCB8B000 (-0 folded to +0)
 //   word 3 (bytes 12..15): codes 12..15 = {-2.0, -3.0, -4.0, -6.0} -> 0xCCC8C4C0
+//   words 4..7 (bytes 16..31, shuffle idx 0x90..0x9F, bit 5 == 0): exact IEEE-143 RHNE
+//     subnormals for k = (2*depth + 1) - (|w0| >> 2) in [0..7], pos [16..23], neg [24..31].
 static inline uchar256 tpc_mxfp4_make_fp8_lut64(void) {
   const uint64 w = read_lane_id_4b_b() & 15u;
   uint64 lut = v_u32_sel_eq_u32_b(w, 0u, 0x3C383000u, 0u);
   lut = v_u32_sel_eq_u32_b(w, 1u, 0x4C484440u, lut);
   lut = v_u32_sel_eq_u32_b(w, 2u, 0xBCB8B000u, lut);
   lut = v_u32_sel_eq_u32_b(w, 3u, 0xCCC8C4C0u, lut);
+  lut = v_u32_sel_eq_u32_b(w, 4u, 0x02030406u, lut);
+  lut = v_u32_sel_eq_u32_b(w, 5u, 0x00010102u, lut);
+  lut = v_u32_sel_eq_u32_b(w, 6u, 0x82838486u, lut);
+  lut = v_u32_sel_eq_u32_b(w, 7u, 0x00818182u, lut);
   return (uchar256)lut;
 }
 
@@ -77,20 +83,11 @@ static inline void tpc_mxfp4_quant_store_fp8_256(
   const float64 m01 = v_f32_max_b(v_f32_abs_b(y0), v_f32_abs_b(y1));
   const float64 m23 = v_f32_max_b(v_f32_abs_b(y2), v_f32_abs_b(y3));
   const float64 blk_max = v_f32_reduce_nolut_max(v_f32_max_b(m01, m23));
-  const float64 raw_sc = blk_max * (1.0f / 240.0f);
-  const float64 scale = v_f32_sel_grt_f32_b(
-      blk_max, 0.0f, v_f32_max_b(raw_sc, 1.0e-36f), 0.0f);
-  float64 inv_s = tpc_rcp_nonneg_f32(scale);
-  inv_s = v_f32_mac_b(v_f32_mac_b(-scale, inv_s, 1.0f, 0), inv_s, inv_s, 0);
+  const float128 sc = tpc_fp8_row_scale_240(blk_max);
 
-  v_f32_st_tnsr((int5){0, ib, row, 0, 0}, dst_scale, scale);
+  v_f32_st_tnsr((int5){0, ib, row, 0, 0}, dst_scale, sc.v1);
 
-  const bfloat128 q0 = convert_float128_to_bfloat128(
-      (float128){y0 * inv_s, y1 * inv_s}, SW_LINEAR | SW_RHNE);
-  const bfloat128 q1 = convert_float128_to_bfloat128(
-      (float128){y2 * inv_s, y3 * inv_s}, SW_LINEAR | SW_RHNE);
-  const minifloat256 m = convert_bfloat256_to_minifloat256(
-      (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+  const minifloat256 m = tpc_pack_f32x4_to_f8_256(y0, y1, y2, y3, sc.v1, sc.v2);
   v_f8_st_tnsr((int5){i0, row, 0, 0, 0}, dst, m);
 }
 

@@ -11,13 +11,23 @@ namespace gaudirt::ops {
 enum class MoeQuantMode : uint8_t {
   BF16 = 0,          // Canonical {2*I, H, E_local} & {H, I, E_local} BF16 weights
   // Canonical FP8_143 weights + 128x128 FP32 block scales:
-  //   - VpuStreaming (decode): W8A32 FP32 accumulation on 24xTPC
+  //   - VpuStreaming (decode): W8A32 FP32 accumulation on 24xTPC (independent per-128x128 scales)
   //   - HybridMme (prefill)  : Zero-BF16 W8A8_E4M3 on native FP8_143 2xMME + 24-core Virtual-Tile
+  //                            with single-column FP32 col_scale = max_kb |w_scale| (overflow/DAZ-
+  //                            immune split-exponent rescaling across full normal FP32 scales,
+  //                            single-rounding E4M3 activation quantization; K-blocks with
+  //                            |s| / col_scale below IEEE-143 subnormal 2^-9 quantize to 0).
   BlockFP8_128 = 1,
   // Canonical OCP MXFP4 {N/2, K, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales.
-  // Zero-BF16 W4A8_E4M3 execution (FP8_143 MME + 256-lane FP8 VPU + FP32 accumulation).
-  // DAZ-immune split E8M0 scaling makes the entire OCP domain u in [0..254] (+ u==255 NaN)
-  // batch-invariant across VpuStreaming (T=1/2/4+) and HybridMme!
+  // Zero-BF16 W4A8_E4M3 execution (FP8_143 MME + 256-lane FP8 VPU + FP32 accumulation) with
+  // single-rounding IEEE-143 activation quantization and overflow/DAZ-immune split scaling:
+  //   - VpuStreaming (decode / overflow): full 254-octave per-32-K group E8M0 dynamic range
+  //     (u in [0..254] + u==255 NaN) accumulated independently per K-group in FP32.
+  //   - HybridMme (prefill): per-column FP32 col_scale = 2^(max(smax-5, 1) - 127) with exact
+  //     IEEE-143 normal + RHNE subnormal weights across all u in [0..254] (+ u==255 NaN); within
+  //     a column, groups with s >= smax - 17 are preserved (exact normal for s >= smax - 10,
+  //     exact RHNE subnormal for smax - 17 <= s <= smax - 11), while groups with s < smax - 17
+  //     underflow below IEEE-143 subnormal 2^-9 and flush to 0 relative to col_scale.
   MXFP4 = 2,
 };
 
@@ -74,6 +84,8 @@ struct MoeWorkspaceLayout {
   size_t mme_tok_off = 0;
   size_t mme_pair_slot_off = 0;
   size_t mme_tile_exp_off = 0;
+  size_t mme_mx4_flags13_off = 0;  // {align_up(ceil(2*I/256),64), E_local} INT32 (MXFP4 fast/exact tile flags)
+  size_t mme_mx4_flags2_off = 0;   // {align_up(ceil(H/256),64),   E_local} INT32 (MXFP4 fast/exact tile flags)
   size_t mme_x_fp8_off = 0;    // Region A pre-quantized FP8_143 x (shared with x_buf_off on MXFP4)
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3)
