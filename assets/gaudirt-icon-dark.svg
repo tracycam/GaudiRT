@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="GaudiRT">
+  <title>GaudiRT</title>
+  <g id="lattice" stroke="#A1A1AA" stroke-width="3.60" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="80.00" y1="38.43" x2="32.00" y2="121.57"/>
+    <line x1="80.00" y1="38.43" x2="128.00" y2="121.57"/>
+    <line x1="32.00" y1="121.57" x2="128.00" y2="121.57"/>
+    <line x1="56.00" y1="80.00" x2="104.00" y2="80.00"/>
+    <line x1="56.00" y1="80.00" x2="80.00" y2="121.57"/>
+    <line x1="104.00" y1="80.00" x2="80.00" y2="121.57"/>
+  </g>
+  <g id="nodes">
+    <circle cx="56.00" cy="80.00" r="16.50" fill="#F4F4F5"/>
+    <circle cx="104.00" cy="80.00" r="16.50" fill="#F4F4F5"/>
+    <circle cx="32.00" cy="121.57" r="16.50" fill="#F4F4F5"/>
+    <circle cx="80.00" cy="121.57" r="16.50" fill="#F4F4F5"/>
+    <circle cx="128.00" cy="121.57" r="16.50" fill="#F4F4F5"/>
+    <circle cx="80.00" cy="38.43" r="16.50" fill="#FB5D18"/>
+  </g>
+</svg>

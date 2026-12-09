@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/gaudirt-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/gaudirt-logo-light.svg" />
+    <img alt="GaudiRT — CUDA for Gaudi" src="assets/gaudirt-logo-light.svg" width="440" />
+  </picture>
+</p>
+
 # GaudiRT v2.0
 
 **Zero-Synapse, CUDA-grade bare-metal C++20 runtime for Intel Gaudi2 (HL-225) accelerators.**
