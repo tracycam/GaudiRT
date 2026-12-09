@@ -596,6 +596,479 @@ void run_conv1d_tests(const Device& dev, Stream& stream, KernelCache& cache) {
   }
 }
 
+void ref_delta_rule_f64(const DeltaRuleConfig& cfg,
+                        const std::vector<uint16_t>& q_bf16,
+                        const std::vector<uint16_t>& k_bf16,
+                        const std::vector<uint16_t>& v_bf16,
+                        const std::vector<float>& log_decay,
+                        const std::vector<float>& beta,
+                        const std::vector<int32_t>& qsl,
+                        const std::vector<int32_t>& cache_idx,
+                        const std::vector<int32_t>& has_init,
+                        std::vector<double>& state_f64,
+                        std::vector<double>& out_f64,
+                        uint32_t num_tokens, uint32_t batch_size) {
+  const uint32_t Hk = cfg.num_k_heads;
+  const uint32_t Hv = cfg.num_v_heads;
+  const uint32_t K = cfg.head_k_dim;
+  const uint32_t V = cfg.head_v_dim;
+  const uint32_t gqa = Hv / Hk;
+  const double q_scale = cfg.q_scale.has_value()
+      ? static_cast<double>(*cfg.q_scale)
+      : (1.0 / std::sqrt(static_cast<double>(K)));
+  const bool perkey = (cfg.decay_mode == DeltaDecayMode::PerKey);
+  out_f64.assign(static_cast<size_t>(num_tokens) * Hv * V, 0.0);
+
+  for (uint32_t b = 0; b < batch_size; ++b) {
+    const int32_t start = qsl[b];
+    const int32_t end = qsl[b + 1u];
+    const int32_t slot = cache_idx[b];
+    const int32_t init = has_init[b];
+    const bool valid_slot =
+        (slot >= 0 && slot != cfg.pad_slot_id && static_cast<uint32_t>(slot) < cfg.num_slots);
+
+    if (!valid_slot) {
+      for (int32_t t = start; t < end; ++t) {
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+          for (uint32_t vr = 0; vr < V; ++vr) {
+            out_f64[(static_cast<size_t>(t) * Hv + hv) * V + vr] = 0.0;
+          }
+        }
+      }
+      continue;
+    }
+
+    for (uint32_t hv = 0; hv < Hv; ++hv) {
+      const uint32_t h_qk = hv / gqa;
+      const size_t st_base = (static_cast<size_t>(slot) * Hv + hv) * V * K;
+      std::vector<double> S(static_cast<size_t>(V) * K, 0.0);
+      if (init != 0) {
+        for (size_t i = 0; i < S.size(); ++i) S[i] = state_f64[st_base + i];
+      }
+      if (start >= end) {
+        if (init == 0) {
+          for (size_t i = 0; i < S.size(); ++i) state_f64[st_base + i] = 0.0;
+        }
+        continue;
+      }
+
+      std::vector<double> qv(K), kv(K), dec(K);
+      for (int32_t t = start; t < end; ++t) {
+        double sq = 0.0, sk = 0.0;
+        for (uint32_t ki = 0; ki < K; ++ki) {
+          qv[ki] = static_cast<double>(bf16_to_f32(q_bf16[(static_cast<size_t>(t) * Hk + h_qk) * K + ki]));
+          kv[ki] = static_cast<double>(bf16_to_f32(k_bf16[(static_cast<size_t>(t) * Hk + h_qk) * K + ki]));
+          sq += qv[ki] * qv[ki];
+          sk += kv[ki] * kv[ki];
+        }
+        const double qm = cfg.l2_norm_qk ? (q_scale / std::sqrt(sq + 1e-6)) : q_scale;
+        const double km = cfg.l2_norm_qk ? (1.0 / std::sqrt(sk + 1e-6)) : 1.0;
+        for (uint32_t ki = 0; ki < K; ++ki) {
+          qv[ki] *= qm;
+          kv[ki] *= km;
+        }
+        if (perkey) {
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            dec[ki] = std::exp(static_cast<double>(
+                log_decay[(static_cast<size_t>(t) * Hv + hv) * K + ki]));
+          }
+        } else {
+          const double d = std::exp(static_cast<double>(
+              log_decay[static_cast<size_t>(t) * Hv + hv]));
+          for (uint32_t ki = 0; ki < K; ++ki) dec[ki] = d;
+        }
+        const double bv = static_cast<double>(beta[static_cast<size_t>(t) * Hv + hv]);
+
+        for (uint32_t vr = 0; vr < V; ++vr) {
+          double pred = 0.0;
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            S[static_cast<size_t>(vr) * K + ki] *= dec[ki];
+            pred += S[static_cast<size_t>(vr) * K + ki] * kv[ki];
+          }
+          const double vv = static_cast<double>(
+              bf16_to_f32(v_bf16[(static_cast<size_t>(t) * Hv + hv) * V + vr]));
+          const double dl = (vv - pred) * bv;
+          double ov = 0.0;
+          for (uint32_t ki = 0; ki < K; ++ki) {
+            S[static_cast<size_t>(vr) * K + ki] += dl * kv[ki];
+            ov += S[static_cast<size_t>(vr) * K + ki] * qv[ki];
+          }
+          out_f64[(static_cast<size_t>(t) * Hv + hv) * V + vr] = ov;
+        }
+      }
+      for (size_t i = 0; i < S.size(); ++i) state_f64[st_base + i] = S[i];
+    }
+  }
+}
+
+bool check_f32_vs_f64(const char* tag,
+                      const std::vector<float>& got_f32,
+                      const std::vector<double>& ref_f64,
+                      double atol, double rtol,
+                      const std::vector<uint8_t>* skip_nan_mask = nullptr) {
+  if (got_f32.size() != ref_f64.size()) {
+    fail_msg(tag, "size mismatch");
+    return false;
+  }
+  double max_abs = 0.0, max_rel = 0.0;
+  size_t bad_cnt = 0, first_bad = 0;
+  double bad_got = 0.0, bad_ref = 0.0;
+  for (size_t i = 0; i < got_f32.size(); ++i) {
+    if (skip_nan_mask && (*skip_nan_mask)[i]) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &got_f32[i], 4u);
+      if (bits != 0x7FC01234u) {
+        if (bad_cnt == 0) { first_bad = i; bad_got = got_f32[i]; bad_ref = std::numeric_limits<double>::quiet_NaN(); }
+        ++bad_cnt;
+      }
+      continue;
+    }
+    const double g = static_cast<double>(got_f32[i]);
+    const double r = ref_f64[i];
+    if (!std::isfinite(g) || !std::isfinite(r)) {
+      if (bad_cnt == 0) { first_bad = i; bad_got = g; bad_ref = r; }
+      ++bad_cnt;
+      continue;
+    }
+    const double ae = std::fabs(g - r);
+    const double re = ae / std::max(std::fabs(r), 1e-12);
+    max_abs = std::max(max_abs, ae);
+    if (std::fabs(r) > atol) max_rel = std::max(max_rel, re);
+    if (ae > atol + rtol * std::fabs(r)) {
+      if (bad_cnt == 0) { first_bad = i; bad_got = g; bad_ref = r; }
+      ++bad_cnt;
+    }
+  }
+  if (bad_cnt > 0) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "bad=%zu first=%zu (got=%.6g ref=%.6g) max_abs=%.4g max_rel=%.4g",
+                  bad_cnt, first_bad, bad_got, bad_ref, max_abs, max_rel);
+    fail_msg(tag, buf);
+    return false;
+  }
+  std::printf("    %-44s max_abs=%.4g max_rel=%.4g -> OK\n", tag, max_abs, max_rel);
+  return true;
+}
+
+void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n[2] Unified DeltaRule Recurrence (Scalar GDN & PerKey KDA)...\n");
+
+  struct DeltaCase {
+    const char* name;
+    DeltaDecayMode mode;
+    DType state_dt;
+    uint32_t Hk, Hv, K, V;
+    bool l2_norm;
+    std::optional<float> q_scale;
+  };
+  const DeltaCase cases[] = {
+      {"2a-1 Scalar GDN FP32  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-2 Scalar GDN BF16  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::BF16, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-3 PerKey KDA FP32  GQA(2->4) 128x128",  DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-4 PerKey KDA BF16  tail      64x70",    DeltaDecayMode::PerKey, DType::BF16, 2, 4,  64,  70, true,  std::nullopt},
+      {"2b-1 Scalar GDN no-L2 q_scale=0.5 96x64",  DeltaDecayMode::Scalar, DType::FP32, 2, 2,  96,  64, false, 0.5f},
+      {"2b-2 PerKey KDA explicit q_scale=0.0",     DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  0.0f},
+  };
+
+  for (const auto& tc : cases) {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = tc.Hk;
+    cfg.num_v_heads = tc.Hv;
+    cfg.head_k_dim = tc.K;
+    cfg.head_v_dim = tc.V;
+    cfg.num_slots = 8u;
+    cfg.decay_mode = tc.mode;
+    cfg.state_dtype = tc.state_dt;
+    cfg.l2_norm_qk = tc.l2_norm;
+    cfg.q_scale = tc.q_scale;
+    cfg.pad_slot_id = 5;
+
+    // 7 sequences: T=1 fast-path(init=1), T=9(init=0), pad(5), empty(init=0), empty(init=1),
+    // T=1 fast-path(init=0), negative(-1), OOB(99)
+    const std::vector<int32_t> qsl      = {0, 1, 10, 13, 13, 13, 14, 17, 19};
+    const std::vector<int32_t> c_idx    = {1, 2,  5,  3,  4,  6, -1, 99};
+    const std::vector<int32_t> has_init = {1, 0,  1,  0,  1,  0,  1,  1};
+    const uint32_t batch = static_cast<uint32_t>(c_idx.size());
+    const uint32_t T = static_cast<uint32_t>(qsl.back());
+    const bool perkey = (cfg.decay_mode == DeltaDecayMode::PerKey);
+
+    std::vector<uint16_t> h_q(static_cast<size_t>(T) * tc.Hk * tc.K);
+    std::vector<uint16_t> h_k(static_cast<size_t>(T) * tc.Hk * tc.K);
+    std::vector<uint16_t> h_v(static_cast<size_t>(T) * tc.Hv * tc.V);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = f32_to_bf16(det_val(i, 101u, 1.0f));
+    for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = f32_to_bf16(det_val(i, 203u, 1.0f));
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = f32_to_bf16(det_val(i, 307u, 1.0f));
+
+    std::vector<float> h_decay(perkey ? (static_cast<size_t>(T) * tc.Hv * tc.K)
+                                      : (static_cast<size_t>(T) * tc.Hv));
+    std::vector<float> h_beta(static_cast<size_t>(T) * tc.Hv);
+    for (size_t i = 0; i < h_decay.size(); ++i) h_decay[i] = -0.05f - std::fabs(det_val(i, 409u, 0.8f));
+    for (size_t i = 0; i < h_beta.size(); ++i)  h_beta[i]  = 0.1f + std::fabs(det_val(i, 503u, 0.8f));
+
+    const size_t st_elems = static_cast<size_t>(cfg.num_slots) * tc.Hv * tc.V * tc.K;
+    std::vector<double> ref_state(st_elems, 0.0);
+    std::vector<uint8_t> guard_mask(st_elems, 0u);
+    std::vector<float> h_st_f32;
+    std::vector<uint16_t> h_st_bf16;
+    if (tc.state_dt == DType::FP32) h_st_f32.resize(st_elems);
+    else                            h_st_bf16.resize(st_elems);
+
+    for (uint32_t sl = 0; sl < cfg.num_slots; ++sl) {
+      const bool is_guard = (sl == 0u || sl == 5u || sl == 7u);
+      const size_t base = static_cast<size_t>(sl) * tc.Hv * tc.V * tc.K;
+      const size_t span = static_cast<size_t>(tc.Hv) * tc.V * tc.K;
+      for (size_t j = 0; j < span; ++j) {
+        const size_t idx = base + j;
+        if (is_guard) {
+          guard_mask[idx] = 1u;
+          if (tc.state_dt == DType::FP32) {
+            uint32_t nan_bits = 0x7FC01234u;
+            std::memcpy(&h_st_f32[idx], &nan_bits, 4u);
+          } else {
+            h_st_bf16[idx] = 0x7FC1u;
+          }
+        } else {
+          const float v = det_val(idx, 607u, 0.5f);
+          if (tc.state_dt == DType::FP32) {
+            h_st_f32[idx] = v;
+            ref_state[idx] = static_cast<double>(v);
+          } else {
+            uint16_t bv = f32_to_bf16(v);
+            h_st_bf16[idx] = bv;
+            ref_state[idx] = static_cast<double>(bf16_to_f32(bv));
+          }
+        }
+      }
+    }
+
+    std::vector<double> ref_out;
+    ref_delta_rule_f64(cfg, h_q, h_k, h_v, h_decay, h_beta, qsl, c_idx, has_init,
+                       ref_state, ref_out, T, batch);
+
+    auto d_q   = dev.alloc_hbm(h_q.size() * 2u, 256);
+    auto d_k   = dev.alloc_hbm(h_k.size() * 2u, 256);
+    auto d_v   = dev.alloc_hbm(h_v.size() * 2u, 256);
+    auto d_dec = dev.alloc_hbm(h_decay.size() * 4u, 256);
+    auto d_bet = dev.alloc_hbm(h_beta.size() * 4u, 256);
+    auto d_qsl = dev.alloc_hbm(qsl.size() * 4u, 256);
+    auto d_ci  = dev.alloc_hbm(c_idx.size() * 4u, 256);
+    auto d_hi  = dev.alloc_hbm(has_init.size() * 4u, 256);
+    const size_t st_bytes = st_elems * dtype_size(tc.state_dt);
+    auto d_st  = dev.alloc_hbm(st_bytes, 256);
+    auto d_out = dev.alloc_hbm(h_v.size() * 2u, 256);
+    dev.copy_h2d(d_q.dev_addr, h_q.data(), h_q.size() * 2u);
+    dev.copy_h2d(d_k.dev_addr, h_k.data(), h_k.size() * 2u);
+    dev.copy_h2d(d_v.dev_addr, h_v.data(), h_v.size() * 2u);
+    dev.copy_h2d(d_dec.dev_addr, h_decay.data(), h_decay.size() * 4u);
+    dev.copy_h2d(d_bet.dev_addr, h_beta.data(), h_beta.size() * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl.data(), qsl.size() * 4u);
+    dev.copy_h2d(d_ci.dev_addr, c_idx.data(), c_idx.size() * 4u);
+    dev.copy_h2d(d_hi.dev_addr, has_init.data(), has_init.size() * 4u);
+    if (tc.state_dt == DType::FP32) dev.copy_h2d(d_st.dev_addr, h_st_f32.data(), st_bytes);
+    else                            dev.copy_h2d(d_st.dev_addr, h_st_bf16.data(), st_bytes);
+    dev.memset_u32(d_out.dev_addr, 0x7FC17FC1u, h_v.size() * 2u);
+
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                         d_dec.dev_addr, d_bet.dev_addr,
+                         d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                         d_st.dev_addr, d_out.dev_addr, T, batch);
+    stream.sync();
+
+    std::vector<uint16_t> got_out(h_v.size());
+    dev.copy_d2h(got_out.data(), d_out.dev_addr, got_out.size() * 2u);
+    if (tc.q_scale.has_value() && *tc.q_scale == 0.0f) {
+      std::vector<uint16_t> zeros(got_out.size(), 0u);
+      check_bf16_exact(tc.name, got_out, zeros);
+    } else {
+      const double atol_o = tc.l2_norm ? 1.5e-2 : 4e-2;
+      check_bf16_vs_f64(tc.name, got_out, ref_out, atol_o, 1.5e-2);
+    }
+
+    const std::string st_tag = std::string(tc.name) + " [state+canary]";
+    if (tc.state_dt == DType::FP32) {
+      std::vector<float> got_st(st_elems);
+      dev.copy_d2h(got_st.data(), d_st.dev_addr, st_bytes);
+      check_f32_vs_f64(st_tag.c_str(), got_st, ref_state, 2e-4, 1e-3, &guard_mask);
+    } else {
+      std::vector<uint16_t> got_st(st_elems);
+      dev.copy_d2h(got_st.data(), d_st.dev_addr, st_bytes);
+      size_t canary_bad = 0;
+      for (size_t i = 0; i < st_elems; ++i) {
+        if (guard_mask[i]) {
+          if (got_st[i] != 0x7FC1u) ++canary_bad;
+          got_st[i] = 0u;
+          ref_state[i] = 0.0;
+        }
+      }
+      if (canary_bad != 0) fail_msg(st_tag.c_str(), "pad/guard slot canary corrupted!");
+      else check_bf16_vs_f64(st_tag.c_str(), got_st, ref_state, 1.5e-2, 1.5e-2);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2c. Multi-step continuity + PatchSlot hot-patch (Scalar & PerKey):
+  //     1-shot recurrent(9) vs recurrent(4,init=0) + recurrent(4,init=1) + decode(1,init=1)
+  // ---------------------------------------------------------------------------
+  for (DeltaDecayMode mode : {DeltaDecayMode::Scalar, DeltaDecayMode::PerKey}) {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 4u; cfg.decay_mode = mode; cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 9u;
+    const bool perkey = (mode == DeltaDecayMode::PerKey);
+
+    std::vector<uint16_t> hq(T * 2u * 128u), hk(T * 2u * 128u), hv(T * 4u * 128u);
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = f32_to_bf16(det_val(i, 701u, 1.0f));
+    for (size_t i = 0; i < hk.size(); ++i) hk[i] = f32_to_bf16(det_val(i, 719u, 1.0f));
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_bf16(det_val(i, 733u, 1.0f));
+    std::vector<float> hdec(perkey ? (T * 4u * 128u) : (T * 4u));
+    std::vector<float> hbet(T * 4u);
+    for (size_t i = 0; i < hdec.size(); ++i) hdec[i] = -0.1f - std::fabs(det_val(i, 751u, 0.5f));
+    for (size_t i = 0; i < hbet.size(); ++i) hbet[i] = 0.2f + std::fabs(det_val(i, 769u, 0.6f));
+
+    const size_t st_elems = static_cast<size_t>(cfg.num_slots) * 4u * 128u * 128u;
+    auto d_q = dev.alloc_hbm(hq.size() * 2u, 256);
+    auto d_k = dev.alloc_hbm(hk.size() * 2u, 256);
+    auto d_v = dev.alloc_hbm(hv.size() * 2u, 256);
+    auto d_dec = dev.alloc_hbm(hdec.size() * 4u, 256);
+    auto d_bet = dev.alloc_hbm(hbet.size() * 4u, 256);
+    auto d_stA = dev.alloc_hbm(st_elems * 4u, 256);
+    auto d_stB = dev.alloc_hbm(st_elems * 4u, 256);
+    auto d_oA  = dev.alloc_hbm(hv.size() * 2u, 256);
+    auto d_oB  = dev.alloc_hbm(hv.size() * 2u, 256);
+    dev.copy_h2d(d_q.dev_addr, hq.data(), hq.size() * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), hk.size() * 2u);
+    dev.copy_h2d(d_v.dev_addr, hv.data(), hv.size() * 2u);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), hdec.size() * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), hbet.size() * 4u);
+    dev.memset_u32(d_stA.dev_addr, 0u, st_elems * 4u);
+    dev.memset_u32(d_stB.dev_addr, 0u, st_elems * 4u);
+
+    auto d_q9 = dev.alloc_hbm(8, 256), d_q4 = dev.alloc_hbm(8, 256), d_q1 = dev.alloc_hbm(8, 256);
+    auto d_sl = dev.alloc_hbm(4, 256), d_h0 = dev.alloc_hbm(4, 256), d_h1 = dev.alloc_hbm(4, 256);
+    const int32_t q9[2] = {0, 9}, q4[2] = {0, 4}, q1[2] = {0, 1};
+    const int32_t sl = 2, h0 = 0, h1 = 1;
+    dev.copy_h2d(d_q9.dev_addr, q9, 8);
+    dev.copy_h2d(d_q4.dev_addr, q4, 8);
+    dev.copy_h2d(d_q1.dev_addr, q1, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+    dev.copy_h2d(d_h0.dev_addr, &h0, 4);
+    dev.copy_h2d(d_h1.dev_addr, &h1, 4);
+
+    // Path A: 1-shot 9 tokens
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr, d_k.dev_addr, d_v.dev_addr, d_dec.dev_addr, d_bet.dev_addr,
+                         d_q9.dev_addr, d_sl.dev_addr, d_h0.dev_addr, d_stA.dev_addr, d_oA.dev_addr, 9u, 1u);
+
+    // Path B: 4 (init=0) + 4 (init=1) + captured PatchSlot decode 1 (init=1)
+    const size_t qk_tok_b = 2u * 128u * 2u;
+    const size_t vo_tok_b = 4u * 128u * 2u;
+    const size_t dec_tok_b = (perkey ? (4u * 128u) : 4u) * 4u;
+    const size_t bet_tok_b = 4u * 4u;
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr, d_k.dev_addr, d_v.dev_addr, d_dec.dev_addr, d_bet.dev_addr,
+                         d_q4.dev_addr, d_sl.dev_addr, d_h0.dev_addr, d_stB.dev_addr, d_oB.dev_addr, 4u, 1u);
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr + 4u * qk_tok_b, d_k.dev_addr + 4u * qk_tok_b,
+                         d_v.dev_addr + 4u * vo_tok_b, d_dec.dev_addr + 4u * dec_tok_b,
+                         d_bet.dev_addr + 4u * bet_tok_b,
+                         d_q4.dev_addr, d_sl.dev_addr, d_h1.dev_addr, d_stB.dev_addr,
+                         d_oB.dev_addr + 4u * vo_tok_b, 4u, 1u);
+
+    stream.begin_capture();
+    AddrRef pq = stream.param_addr(), pk = stream.param_addr(), pv = stream.param_addr();
+    AddrRef pdec = stream.param_addr(), pbet = stream.param_addr();
+    AddrRef pst = stream.param_addr(), pout = stream.param_addr();
+    delta_rule_recurrent(stream, cache, cfg, pq, pk, pv, pdec, pbet,
+                         d_q1.dev_addr, d_sl.dev_addr, d_h1.dev_addr, pst, pout, 1u, 1u);
+    auto ex = stream.end_capture();
+    ex.set_addr(pq, d_q.dev_addr + 8u * qk_tok_b);
+    ex.set_addr(pk, d_k.dev_addr + 8u * qk_tok_b);
+    ex.set_addr(pv, d_v.dev_addr + 8u * vo_tok_b);
+    ex.set_addr(pdec, d_dec.dev_addr + 8u * dec_tok_b);
+    ex.set_addr(pbet, d_bet.dev_addr + 8u * bet_tok_b);
+    ex.set_addr(pst, d_stB.dev_addr);
+    ex.set_addr(pout, d_oB.dev_addr + 8u * vo_tok_b);
+    stream.launch(ex);
+    stream.sync();
+
+    std::vector<uint16_t> oA(hv.size()), oB(hv.size());
+    std::vector<float> sA(st_elems), sB(st_elems);
+    dev.copy_d2h(oA.data(), d_oA.dev_addr, oA.size() * 2u);
+    dev.copy_d2h(oB.data(), d_oB.dev_addr, oB.size() * 2u);
+    dev.copy_d2h(sA.data(), d_stA.dev_addr, st_elems * 4u);
+    dev.copy_d2h(sB.data(), d_stB.dev_addr, st_elems * 4u);
+    std::vector<double> oA_f64(oA.size()), sA_f64(sA.size());
+    for (size_t i = 0; i < oA.size(); ++i) oA_f64[i] = static_cast<double>(bf16_to_f32(oA[i]));
+    for (size_t i = 0; i < sA.size(); ++i) sA_f64[i] = static_cast<double>(sA[i]);
+    check_bf16_vs_f64(perkey ? "2c-2 PerKey continuity 9 == 4+4+1(patch) [out]"
+                             : "2c-1 Scalar continuity 9 == 4+4+1(patch) [out]",
+                      oB, oA_f64, 1e-4, 1e-4);
+    check_f32_vs_f64(perkey ? "2c-2 PerKey continuity 9 == 4+4+1(patch) [st]"
+                            : "2c-1 Scalar continuity 9 == 4+4+1(patch) [st]",
+                     sB, sA_f64, 1e-5, 1e-5);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2d. Steady-State Decode Perf (Qwen3-Next / Kimi: Hk=16, Hv=32, K=128, V=128)
+  // ---------------------------------------------------------------------------
+  for (DeltaDecayMode mode : {DeltaDecayMode::Scalar, DeltaDecayMode::PerKey}) {
+    for (DType st_dt : {DType::FP32, DType::BF16}) {
+      DeltaRuleConfig cfg{};
+      cfg.num_k_heads = 16u; cfg.num_v_heads = 32u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+      cfg.num_slots = 64u; cfg.decay_mode = mode; cfg.state_dtype = st_dt;
+      const bool perkey = (mode == DeltaDecayMode::PerKey);
+      const size_t st_elem_b = dtype_size(st_dt);
+      auto d_st = dev.alloc_hbm(static_cast<size_t>(cfg.num_slots) * 32u * 128u * 128u * st_elem_b, 256);
+      dev.memset_u32(d_st.dev_addr, 0u, static_cast<size_t>(cfg.num_slots) * 32u * 128u * 128u * st_elem_b);
+
+      for (uint32_t B : {1u, 16u, 64u}) {
+        auto d_q = dev.alloc_hbm(static_cast<size_t>(B) * 16u * 128u * 2u, 256);
+        auto d_k = dev.alloc_hbm(static_cast<size_t>(B) * 16u * 128u * 2u, 256);
+        auto d_v = dev.alloc_hbm(static_cast<size_t>(B) * 32u * 128u * 2u, 256);
+        auto d_o = dev.alloc_hbm(static_cast<size_t>(B) * 32u * 128u * 2u, 256);
+        auto d_dec = dev.alloc_hbm(static_cast<size_t>(B) * (perkey ? (32u * 128u) : 32u) * 4u, 256);
+        auto d_bet = dev.alloc_hbm(static_cast<size_t>(B) * 32u * 4u, 256);
+        std::vector<int32_t> qsl(B + 1u), ci(B), hi(B, 1);
+        for (uint32_t i = 0; i <= B; ++i) qsl[i] = static_cast<int32_t>(i);
+        for (uint32_t i = 0; i < B; ++i) ci[i] = static_cast<int32_t>(i);
+        auto d_qsl = dev.alloc_hbm((B + 1u) * 4u, 256);
+        auto d_ci  = dev.alloc_hbm(B * 4u, 256);
+        auto d_hi  = dev.alloc_hbm(B * 4u, 256);
+        dev.copy_h2d(d_qsl.dev_addr, qsl.data(), (B + 1u) * 4u);
+        dev.copy_h2d(d_ci.dev_addr, ci.data(), B * 4u);
+        dev.copy_h2d(d_hi.dev_addr, hi.data(), B * 4u);
+        dev.memset_u32(d_q.dev_addr, 0x3F003F00u, static_cast<size_t>(B) * 16u * 128u * 2u);
+        dev.memset_u32(d_k.dev_addr, 0x3F003F00u, static_cast<size_t>(B) * 16u * 128u * 2u);
+        dev.memset_u32(d_v.dev_addr, 0x3F003F00u, static_cast<size_t>(B) * 32u * 128u * 2u);
+        dev.memset_u32(d_dec.dev_addr, 0xBE000000u, static_cast<size_t>(B) * (perkey ? (32u * 128u) : 32u) * 4u);
+        dev.memset_u32(d_bet.dev_addr, 0x3F000000u, static_cast<size_t>(B) * 32u * 4u);
+
+        stream.begin_capture();
+        delta_rule_recurrent(stream, cache, cfg,
+                             d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                             d_dec.dev_addr, d_bet.dev_addr,
+                             d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                             d_st.dev_addr, d_o.dev_addr, B, B);
+        auto ex = stream.end_capture();
+        for (int i = 0; i < 4; ++i) stream.launch(ex);
+        stream.sync();
+        constexpr int kIters = 50;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) stream.launch(ex);
+        stream.sync();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+        const double state_bytes = static_cast<double>(B) * 32.0 * 128.0 * 128.0 * st_elem_b * 2.0;
+        std::printf("    Perf delta_rec %-6s %-4s H=16/32 B=%2u: %7.1f us (%.1f GB/s state R+W)\n",
+                    perkey ? "PerKey" : "Scalar", st_dt == DType::FP32 ? "FP32" : "BF16",
+                    B, us, (state_bytes / 1e9) / (us * 1e-6));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -607,6 +1080,7 @@ int main(int argc, char** argv) {
   KernelCache cache(*dev);
 
   run_conv1d_tests(*dev, stream, cache);
+  run_delta_recurrent_tests(*dev, stream, cache);
 
   if (g_fails != 0) {
     std::printf("\n=== TEST 08 FAILED (%d failures) ===\n", g_fails);

@@ -118,6 +118,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/ops.cpp
     src/ops/moe.cpp
     src/ops/conv1d.cpp
+    src/ops/linear_attn.cpp
   )
   target_link_libraries(gaudirt_ops PUBLIC gaudirt)
   target_compile_definitions(gaudirt_ops PRIVATE
@@ -161,6 +162,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_mxfp4.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/conv1d/causal_conv1d_common.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear_attn/tpc_delta_common.h"
   )
 
   function(gaudirt_add_tpc_kernel target_var src_rel out_rel)
@@ -295,6 +297,11 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_prefill.c       conv1d/causal_conv1d_prefill_wbf16.o -DCONV_W_BF16)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wf32.o)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wbf16.o -DCONV_W_BF16)
+    # L2 Curated Stage 2.5b DeltaRule Recurrence AOT Gaudi2 Kernels (Scalar GDN & PerKey KDA, all 0-LUT)
+    gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_scalar_f32.o -DDELTA_IS_PERKEY=0)
+    gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_scalar_bf16.o -DDELTA_IS_PERKEY=0 -DDELTA_STATE_BF16)
+    gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_perkey_f32.o -DDELTA_IS_PERKEY=1)
+    gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_perkey_bf16.o -DDELTA_IS_PERKEY=1 -DDELTA_STATE_BF16)
 
     add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
     add_dependencies(gaudirt_ops gaudirt_aot_kernels)

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "gaudirt/device.hpp"
@@ -458,5 +459,51 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
                           AddrRef state_indices,
                           AddrRef conv_state, AddrRef out,
                           uint32_t batch_size);
+
+// =============================================================================
+// Stage 2.5b: Unified DeltaRule Linear Attention (Scalar GDN & PerKey KDA)
+// =============================================================================
+enum class DeltaDecayMode : uint8_t {
+  Scalar = 0,  // GDN: log_decay [num_tokens, num_v_heads] FP32 (uniform decay across K)
+  PerKey = 1,  // KDA: log_decay [num_tokens, num_v_heads, head_k_dim] FP32 (per-K decay)
+};
+
+struct DeltaRuleConfig {
+  uint32_t num_k_heads = 0;         // H_k (>= 1; requires num_v_heads % num_k_heads == 0)
+  uint32_t num_v_heads = 0;         // H_v (>= 1)
+  uint32_t head_k_dim = 128;        // K in [1, 128]
+  uint32_t head_v_dim = 128;        // V (>= 1)
+  uint32_t num_slots = 0;           // Total slots in ssm_state pool
+  DeltaDecayMode decay_mode = DeltaDecayMode::Scalar;
+  DType state_dtype = DType::FP32;  // FP32 or BF16
+  bool l2_norm_qk = true;           // L2-normalize q and k with eps = 1e-6
+  std::optional<float> q_scale{};   // Unset => 1 / sqrt(head_k_dim); explicit 0.0f scales by 0
+  int32_t pad_slot_id = -1;         // Sentinel slot ID skipped cleanly (state untouched, out=0)
+};
+
+// Unified variable-length DeltaRule token-by-token recurrence (Scalar GDN & PerKey KDA):
+//   q, k              : [num_tokens, num_k_heads, head_k_dim] BF16
+//   v, out            : [num_tokens, num_v_heads, head_v_dim] BF16 (out must not alias q/k/v)
+//   log_decay         : Scalar -> [num_tokens, num_v_heads] FP32
+//                       PerKey -> [num_tokens, num_v_heads, head_k_dim] FP32
+//   beta              : [num_tokens, num_v_heads] FP32 (write gate / learning rate)
+//   query_start_loc   : [batch_size + 1] INT32
+//   cache_indices     : [batch_size] INT32 (distinct valid non-pad slot IDs)
+//   has_initial_state : [batch_size] INT32 (0 = zero-init S_0, != 0 = read ssm_state[slot])
+//   ssm_state         : [num_slots, num_v_heads, head_v_dim, head_k_dim] state_dtype (ReadWrite)
+// Per-token update (h_qk = hv / (H_v / H_k)):
+//   q_t = (l2_norm_qk ? q / sqrt(||q||^2 + 1e-6) : q) * effective_q_scale
+//   k_t = (l2_norm_qk ? k / sqrt(||k||^2 + 1e-6) : k)
+//   S_t = S_{t-1} * diag(exp(log_decay_t))
+//   S_t = S_t + outer((v_t - S_t @ k_t) * beta_t, k_t)
+//   o_t = S_t @ q_t
+void delta_rule_recurrent(Stream& stream, KernelCache& cache,
+                          const DeltaRuleConfig& cfg,
+                          AddrRef q, AddrRef k, AddrRef v,
+                          AddrRef log_decay, AddrRef beta,
+                          AddrRef query_start_loc, AddrRef cache_indices,
+                          AddrRef has_initial_state,
+                          AddrRef ssm_state, AddrRef out,
+                          uint32_t num_tokens, uint32_t batch_size);
 
 }  // namespace gaudirt::ops
