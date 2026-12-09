@@ -12,6 +12,7 @@
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+#include "gaudirt/ops/linear_attn_plan.hpp"
 #include "gaudirt/ops/moe_plan.hpp"
 
 namespace gaudirt::ops {
@@ -463,23 +464,8 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
 // =============================================================================
 // Stage 2.5b: Unified DeltaRule Linear Attention (Scalar GDN & PerKey KDA)
 // =============================================================================
-enum class DeltaDecayMode : uint8_t {
-  Scalar = 0,  // GDN: log_decay [num_tokens, num_v_heads] FP32 (uniform decay across K)
-  PerKey = 1,  // KDA: log_decay [num_tokens, num_v_heads, head_k_dim] FP32 (per-K decay)
-};
-
-struct DeltaRuleConfig {
-  uint32_t num_k_heads = 0;         // H_k (>= 1; requires num_v_heads % num_k_heads == 0)
-  uint32_t num_v_heads = 0;         // H_v (>= 1)
-  uint32_t head_k_dim = 128;        // K in [1, 128]
-  uint32_t head_v_dim = 128;        // V (>= 1)
-  uint32_t num_slots = 0;           // Total slots in ssm_state pool
-  DeltaDecayMode decay_mode = DeltaDecayMode::Scalar;
-  DType state_dtype = DType::FP32;  // FP32 or BF16
-  bool l2_norm_qk = true;           // L2-normalize q and k with eps = 1e-6
-  std::optional<float> q_scale{};   // Unset => 1 / sqrt(head_k_dim); explicit 0.0f scales by 0
-  int32_t pad_slot_id = -1;         // Sentinel slot ID skipped cleanly (state untouched, out=0)
-};
+// DeltaDecayMode, DeltaRuleConfig, DeltaWySramLayout, and DeltaRulePlan live in
+// "gaudirt/ops/linear_attn_plan.hpp".
 
 // Unified variable-length DeltaRule token-by-token recurrence (Scalar GDN & PerKey KDA):
 //   q, k              : [num_tokens, num_k_heads, head_k_dim] BF16
@@ -505,5 +491,17 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
                           AddrRef has_initial_state,
                           AddrRef ssm_state, AddrRef out,
                           uint32_t num_tokens, uint32_t batch_size);
+
+// 48 MiB SRAM + 2xMME Scalar WY Chunked Prefill (C = 64, DeltaDecayMode::Scalar).
+// Uses the exact same tensor layouts, varlen sequence isolation, and true in-place
+// `ssm_state` contract as `delta_rule_recurrent()`, enabling seamless hybrid
+// prefill -> recurrent decode continuity on the same state pool and Stream / GraphExec.
+void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
+                           const DeltaRulePlan& plan,
+                           AddrRef q, AddrRef k, AddrRef v,
+                           AddrRef log_decay, AddrRef beta,
+                           AddrRef query_start_loc, AddrRef cache_indices,
+                           AddrRef has_initial_state,
+                           AddrRef ssm_state, AddrRef out);
 
 }  // namespace gaudirt::ops

@@ -290,6 +290,24 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   2. For true in-place `TensorDesc::read_write` TPC kernels, strictly separate **Read-All** → **Compute / Write-Other-Output** → **Write-All-InPlace** across distinct basic blocks or `#pragma clang loop unroll(disable)` loops (never interleave `ld_tnsr` and `st_tnsr` to the same tensor in one basic block, and never use inline `asm`).
 - **Verification**: [kernels/conv1d/causal_conv1d_common.h](../kernels/conv1d/causal_conv1d_common.h), [kernels/conv1d/causal_conv1d_prefill.c](../kernels/conv1d/causal_conv1d_prefill.c), [kernels/conv1d/causal_conv1d_update.c](../kernels/conv1d/causal_conv1d_update.c), [tests/test_08_stage2_5b_linear_ssm.cpp](../tests/test_08_stage2_5b_linear_ssm.cpp); Mod 2 silicon (`60/60` AOT `ver=20, specialFunctionUsed=0`, `0` warnings, `test_08` 22/22 checks PASS with `0` bit diffs on all states, NaN canaries, and `prefill(12)` vs `prefill(2)+prefill(8,init=1)+2x update(1)` continuity).
 
+---
+
+## 25. Scalar `s_f32_ld_g` HBM Stall vs Vector `v_f32_ld_tnsr_partial_b`, `mov_group` Immediate Switch, & `SHUFFLE.F32` Group-0 Source
+
+- **Symptom**:
+  1. In `delta_wy_prep.c` (`T=512, H_k=16, H_v=32`), reading 128 floats/chunk (`log_decay` + `beta`, `128 KiB` total across all 24 cores) via 4-way unrolled scalar `s_f32_ld_g` took **`780.7 µs`** (`57%` of the entire WY prefill), whereas replacing only those loads with `v_f32_ld_tnsr_partial_b(..., 0, 0)` + VRF broadcast dropped the exact same kernel to **`64.3 µs` (`12.14×` faster, within `1.6 µs` of constant gates at `62.7 µs`)**.
+  2. Passing a runtime `int` variable to `v_*_mov_group_b(..., switch_imm, ...)` crashes `tpc-clang` 2.7.33 in SelectionDAG (`Cannot select: intrinsic %llvm.tpc.mov.group`, exit 70).
+  3. On Gaudi2 TPC (`march=4`), `v_f32_shuffle_b(src, idx, ...)` with `idx = 128 + k` (`k in 0..7`) reads from **Group 0** (`lanes 0..7`) of each dual-group for **both** Group 0 and Group 1 lanes; permuting Group 1 independently (e.g., an in-VRF `8×8` block transpose across all 8 groups of a `float64`) requires swapping Group 1 into Group 0 via `v_f32_mov_group_b(sw_swap)` and merging back into Group 1.
+- **Root Cause**:
+  1. Gaudi2 TPC scalar `ld_g %S` paths have far shallower outstanding HBM miss queues than the vector Tensor Load DMA pipeline (`ld_tnsr`) and serialize tightly against `st_l` spills.
+  2. `mov_group` encodes group/dual-group enable bits directly in the VLIW instruction immediate.
+  3. `SHUFFLE.F32` sources a single 32-byte group (8 FP32 lanes) per dual-group.
+- **Hard Rule**:
+  1. Never loop `s_f32_ld_g` over strided HBM metadata (such as per-token `log_decay`/`beta` scalars) in hot TPC kernels; load through `v_f32_ld_tnsr_partial_b(..., 0, 0)` and broadcast in VRF via `mov_dual_group_all` + `shuffle(sh0)`.
+  2. Always pass compile-time constant switch masks to `v_*_mov_group_b`.
+  3. When shuffling both Group 0 and Group 1 of a `float64` independently, wrap with `wy_shuf_g8` (`shuffle(x)` for G0, `shuffle(mov_group_swap(x))` merged to G1).
+- **Verification**: [kernels/linear_attn/delta_wy_prep.c](../kernels/linear_attn/delta_wy_prep.c), [kernels/linear_attn/delta_wy_solve64.c](../kernels/linear_attn/delta_wy_solve64.c), [kernels/linear_attn/delta_wy_mme_post.c](../kernels/linear_attn/delta_wy_mme_post.c), [tests/test_08_stage2_5b_linear_ssm.cpp](../tests/test_08_stage2_5b_linear_ssm.cpp); Mod 2 silicon (`72/72` AOT `ver=20, specialFunctionUsed=0, march=4`, `14/14` CTest PASS): `delta_wy_prep` `780.7 → 64.3 µs (12.14×)`, end-to-end Scalar WY prefill `T=512 649.1 µs` / `T=2048 2,476.6 µs` / `T=4096 4,918.6 µs` (`0.83 Mtok/s`, `41.25 MiB` SRAM, `4.37×` vs initial VRF scan).
+
 
 
 

@@ -42,6 +42,7 @@ add_executable(test_00_ops_host_unit
   src/ops/codegen.cpp
   src/ops/attention_plan.cpp
   src/ops/moe_plan.cpp
+  src/ops/linear_attn_plan.cpp
   src/ops/kernel_cache.cpp
 )
 target_include_directories(test_00_ops_host_unit PRIVATE
@@ -114,6 +115,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/codegen.cpp
     src/ops/attention_plan.cpp
     src/ops/moe_plan.cpp
+    src/ops/linear_attn_plan.cpp
     src/ops/kernel_cache.cpp
     src/ops/ops.cpp
     src/ops/moe.cpp
@@ -297,11 +299,19 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_prefill.c       conv1d/causal_conv1d_prefill_wbf16.o -DCONV_W_BF16)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wf32.o)
     gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wbf16.o -DCONV_W_BF16)
-    # L2 Curated Stage 2.5b DeltaRule Recurrence AOT Gaudi2 Kernels (Scalar GDN & PerKey KDA, all 0-LUT)
+    # L2 Curated Stage 2.5b DeltaRule Recurrence & Scalar WY Prefill AOT Gaudi2 Kernels (all 0-LUT)
     gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_scalar_f32.o -DDELTA_IS_PERKEY=0)
     gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_scalar_bf16.o -DDELTA_IS_PERKEY=0 -DDELTA_STATE_BF16)
     gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_perkey_f32.o -DDELTA_IS_PERKEY=1)
     gaudirt_aot_kernel(kernels/linear_attn/tpc_delta_recurrent.c    linear_attn/delta_rule_perkey_bf16.o -DDELTA_IS_PERKEY=1 -DDELTA_STATE_BF16)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_prep.c          linear_attn/delta_wy_prep.o)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_solve64.c       linear_attn/delta_wy_solve64.o)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_scan.c          linear_attn/delta_wy_scan_f32.o)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_scan.c          linear_attn/delta_wy_scan_bf16.o -DDELTA_STATE_BF16)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_state_io.c      linear_attn/delta_wy_state_io_f32.o)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_state_io.c      linear_attn/delta_wy_state_io_bf16.o -DDELTA_STATE_BF16)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_mme_pre.c       linear_attn/delta_wy_mme_pre.o)
+    gaudirt_aot_kernel(kernels/linear_attn/delta_wy_mme_post.c      linear_attn/delta_wy_mme_post.o)
 
     add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
     add_dependencies(gaudirt_ops gaudirt_aot_kernels)

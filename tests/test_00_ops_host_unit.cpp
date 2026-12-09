@@ -27,6 +27,7 @@
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+#include "gaudirt/ops/linear_attn_plan.hpp"
 #include "gaudirt/ops/moe_plan.hpp"
 #include "moe_residual.hpp"
 
@@ -1153,6 +1154,123 @@ void test_kernel_cache_pipe_safety() {
         "KernelCache never mutates process-wide SIGPIPE signal disposition");
 }
 
+void test_delta_rule_plan() {
+  std::printf("[6] DeltaRulePlan (48 MiB SRAM Scalar WY layout, striping, op budgets & guards)...\n");
+
+  DeltaRuleConfig cfg{};
+  cfg.num_k_heads = 16u;
+  cfg.num_v_heads = 32u;
+  cfg.head_k_dim = 128u;
+  cfg.head_v_dim = 128u;
+  cfg.num_slots = 16u;
+  cfg.decay_mode = DeltaDecayMode::Scalar;
+  cfg.state_dtype = DType::FP32;
+
+  // 1. Single-wave Qwen3-Next T=512, B=1: uses MME-Scan with persistent SRAM state
+  //    in a SINGLE stripe (<= 48 MiB SRAM, 0 HBM state roundtrips).
+  const auto p512 = DeltaRulePlan::plan(cfg, 512u, 1u);
+  CHECK(p512.use_mme_scan && p512.num_chunks == 8u && p512.gqa_ratio == 2u &&
+            p512.stripe_k_heads == 16u && p512.stripe_v_heads == 32u &&
+            p512.stripe_chunks == 8u && p512.num_head_stripes == 1u &&
+            p512.num_chunk_stripes == 1u && p512.total_stripes == 1u &&
+            p512.total_tpc_ops == 20u && p512.total_mme_ops > 0u &&
+            p512.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p512.fits_graph_budget,
+        "Qwen3-Next T=512 B=1 selects MME-Scan in 1 SRAM wave (<=48 MiB, 0 HBM state I/O)");
+
+  // Verify 256B alignment and strict non-overlap between State & Regions P, Q, R, S.
+  {
+    const auto& l = p512.layout;
+    const size_t hv_cnt = p512.stripe_v_heads;
+    const size_t B_hk = static_cast<size_t>(p512.stripe_k_heads) * p512.stripe_chunks;
+    const size_t B_hv = B_hk * p512.gqa_ratio;
+    CHECK((l.s_f32_off % 256u) == 0u && (l.s_bf16_off % 256u) == 0u &&
+              (l.q_gamma_off % 256u) == 0u && (l.k_tilde_off % 256u) == 0u &&
+              (l.gate_meta_off % 256u) == 0u && (l.v_bf16_off % 256u) == 0u &&
+              (l.o_intra_off % 256u) == 0u && (l.q_bf16_off % 256u) == 0u &&
+              (l.w_bf16_off % 256u) == 0u && (l.u_bf16_off % 256u) == 0u &&
+              (l.a_causal_off % 256u) == 0u && (l.neg_a_causal_off % 256u) == 0u &&
+              (l.q_eff_bf16_off % 256u) == 0u && (l.d_t_bf16_off % 256u) == 0u,
+          "DeltaWySramLayout all tensor offsets are 256B-aligned");
+    CHECK(l.q_gamma_off >= l.s_bf16_off + hv_cnt * 128u * 128u * 2u &&
+              l.v_bf16_off == l.o_intra_off && l.q_bf16_off == l.w_bf16_off &&
+              l.a_causal_off == l.q_eff_bf16_off &&
+              l.v_bf16_off >= l.gate_meta_off + B_hv * 4u * 64u * 4u &&
+              l.q_bf16_off >= l.o_intra_off + B_hv * 64u * 128u * 4u &&
+              l.q_bf16_off >= l.l_beta_g_off + B_hv * 64u * 64u * 2u &&
+              l.a_causal_off >= l.qkt_off + B_hk * 64u * 64u * 4u &&
+              l.a_causal_off >= l.u_bf16_off + B_hv * 64u * 128u * 2u &&
+              l.total_bytes >= l.neg_a_causal_off + B_hv * 64u * 64u * 2u &&
+              l.total_bytes >= l.d_t_bf16_off + hv_cnt * 128u * 64u * 2u,
+          "DeltaWySramLayout State & Regions P/Q/R/S strictly disjoint & overlays safely bounded");
+  }
+
+  // 2. Single-seq T=2048, T=4096, and T=16384: MME-Scan keeps all 32 heads together
+  //    (num_head_stripes == 1, persistent SRAM S_f32 -> 0 intermediate HBM state roundtrips!)
+  const auto p2048 = DeltaRulePlan::plan(cfg, 2048u, 1u);
+  CHECK(p2048.use_mme_scan && p2048.num_chunks == 32u && p2048.num_head_stripes == 1u &&
+            p2048.num_chunk_stripes >= 2u &&
+            p2048.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p2048.fits_graph_budget,
+        "Qwen3-Next T=2048 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
+
+  const auto p4096 = DeltaRulePlan::plan(cfg, 4096u, 1u);
+  CHECK(p4096.use_mme_scan && p4096.num_chunks == 64u && p4096.num_head_stripes == 1u &&
+            p4096.num_chunk_stripes >= 2u &&
+            p4096.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p4096.fits_graph_budget,
+        "Qwen3-Next T=4096 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
+
+  const auto p16k = DeltaRulePlan::plan(cfg, 16384u, 1u);
+  CHECK(p16k.use_mme_scan && p16k.num_chunks == 256u && p16k.num_head_stripes == 1u &&
+            p16k.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p16k.fits_graph_budget,
+        "Qwen3-Next T=16384 B=1 fits MME-Scan inside 48 MiB SRAM & 1023 TPC / 8191 MME budget");
+
+  // 3. Multi-sequence packed varlen (batch_size > 1) selects VRF-resident TPC scan:
+  //    head-first at T=2048, 2D (head, chunk) at T=16384.
+  const auto p2048_vl = DeltaRulePlan::plan(cfg, 2048u, 4u);
+  CHECK(!p2048_vl.use_mme_scan && p2048_vl.num_chunk_stripes == 1u &&
+            p2048_vl.num_head_stripes > 1u &&
+            p2048_vl.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p2048_vl.fits_graph_budget,
+        "Qwen3-Next T=2048 varlen B=4 uses VRF-scan head-first striping (num_chunk_stripes==1)");
+
+  const auto p16k_vl = DeltaRulePlan::plan(cfg, 16384u, 8u);
+  CHECK(!p16k_vl.use_mme_scan && p16k_vl.stripe_k_heads == 1u &&
+            p16k_vl.num_head_stripes == 16u && p16k_vl.num_chunk_stripes >= 2u &&
+            p16k_vl.sram_workspace_bytes <= 48ull * 1024ull * 1024ull &&
+            p16k_vl.fits_graph_budget,
+        "Qwen3-Next T=16384 varlen B=8 falls back cleanly to 2D (head, chunk) striping");
+
+  // 4. Non-multiple-of-64 T & partial dims K=64, V=70 plan cleanly for both B=1 and B>1.
+  DeltaRuleConfig partial = cfg;
+  partial.num_k_heads = 2u; partial.num_v_heads = 4u;
+  partial.head_k_dim = 64u; partial.head_v_dim = 70u;
+  const auto p_part_vl = DeltaRulePlan::plan(partial, 225u, 6u);
+  const auto p_part_b1 = DeltaRulePlan::plan(partial, 225u, 1u);
+  CHECK(!p_part_vl.use_mme_scan && p_part_vl.num_chunks == 4u && p_part_vl.fits_graph_budget &&
+            p_part_b1.use_mme_scan && p_part_b1.num_chunks == 4u && p_part_b1.fits_graph_budget,
+        "Partial dims K=64, V=70, T=225 plan cleanly in both MME-Scan (B=1) and VRF-Scan (B=6)");
+
+  // 5. Fail-fast guards: PerKey rejected, K%8!=0 rejected, Hv%Hk!=0 rejected, tiny SRAM rejected.
+  DeltaRuleConfig bad = cfg;
+  bad.decay_mode = DeltaDecayMode::PerKey;
+  CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(bad, 64u, 1u); }),
+        "Reject PerKey mode in Scalar WY DeltaRulePlan");
+  bad = cfg; bad.head_k_dim = 60u;
+  CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(bad, 64u, 1u); }),
+        "Reject head_k_dim % 8 != 0 in DeltaRulePlan");
+  bad = cfg; bad.num_v_heads = 30u;
+  CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(bad, 64u, 1u); }),
+        "Reject num_v_heads % num_k_heads != 0 in DeltaRulePlan");
+  bad = cfg; bad.q_scale = std::numeric_limits<float>::quiet_NaN();
+  CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(bad, 64u, 1u); }),
+        "Reject non-finite q_scale in DeltaRulePlan");
+  CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(cfg, 64u, 1u, 64ull * 1024ull); }),
+        "Reject sram_capacity_bytes too small for even 1 key-head x 1 chunk");
+}
+
 }  // namespace
 
 int main() {
@@ -1162,6 +1280,7 @@ int main() {
   test_row_reduce_codegen();
   test_attention_and_argmax_plan();
   test_kernel_cache_pipe_safety();
+  test_delta_rule_plan();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

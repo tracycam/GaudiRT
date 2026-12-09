@@ -178,7 +178,8 @@ void ref_conv1d_update_f64(const CausalConv1dConfig& cfg,
 bool check_bf16_vs_f64(const char* tag,
                        const std::vector<uint16_t>& got_bf16,
                        const std::vector<double>& ref_f64,
-                       double atol, double rtol) {
+                       double atol, double rtol,
+                       const std::vector<uint8_t>* skip_nan_mask = nullptr) {
   if (got_bf16.size() != ref_f64.size()) {
     fail_msg(tag, "size mismatch");
     return false;
@@ -187,6 +188,13 @@ bool check_bf16_vs_f64(const char* tag,
   size_t bad_cnt = 0, first_bad = 0;
   double bad_got = 0.0, bad_ref = 0.0;
   for (size_t i = 0; i < got_bf16.size(); ++i) {
+    if (skip_nan_mask && (*skip_nan_mask)[i]) {
+      if (got_bf16[i] != 0x7FC1u) {
+        if (bad_cnt == 0) { first_bad = i; bad_got = static_cast<double>(got_bf16[i]); bad_ref = static_cast<double>(0x7FC1u); }
+        ++bad_cnt;
+      }
+      continue;
+    }
     const float gf = bf16_to_f32(got_bf16[i]);
     const double g = static_cast<double>(gf);
     const double r = ref_f64[i];
@@ -1069,6 +1077,504 @@ void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& c
   }
 }
 
+void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n[3] Scalar WY Chunked Prefill (C=64, 48 MiB SRAM + 2xMME)...\n");
+
+  // ---------------------------------------------------------------------------
+  // 3a. Varlen multi-seq (crossing C=64 boundaries, empty/pad/OOB slots,
+  //     FP32 & BF16 state, partial K=64 V=70, l2_norm=false, q_scale=0.0f,
+  //     and forced multi-chunk-stripe state handoff) vs FP64 reference!
+  // ---------------------------------------------------------------------------
+  struct WyCase {
+    const char* name;
+    uint32_t Hk, Hv, K, V;
+    DType state_dtype;
+    bool l2_norm;
+    std::optional<float> q_scale;
+    std::vector<uint32_t> seq_lens;
+    std::vector<int32_t> slots;
+    std::vector<int32_t> has_init;
+    uint32_t num_slots;
+    int32_t pad_slot_id;
+    size_t sram_cap_bytes;
+    double atol_out, rtol_out;
+    double atol_st, rtol_st;
+  };
+
+  const std::vector<WyCase> cases = {
+      // 3a-1: Multi-seq varlen crossing C=64 boundaries (T=225, 4 chunks), GQA(2->4), FP32 state,
+      //       mixed init={0,1}, zero-len seqs (init=0 & init=1), pad_slot=5, neg/OOB slots!
+      {"3a-1 Scalar WY varlen GQA(2->4) 128x128 FP32", 2, 4, 128, 128, DType::FP32, true,
+       std::nullopt, {70, 15, 135, 0, 0, 5, 3, 2}, {2, 0, 4, 1, 6, 5, -1, 9},
+       {0, 1, 1, 0, 1, 0, 0, 0}, 8, 5, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+      // 3a-2: Same multi-seq varlen with BF16 state
+      {"3a-2 Scalar WY varlen GQA(2->4) 128x128 BF16", 2, 4, 128, 128, DType::BF16, true,
+       std::nullopt, {70, 15, 135, 0, 5}, {2, 0, 4, 1, 5},
+       {0, 1, 1, 0, 0}, 6, 5, 48ull * 1024 * 1024, 0.04, 0.04, 0.04, 0.04},
+      // 3a-3: Partial dims K=64, V=70 (non-multiple of 8 V, non-128 K), GQA(2->4)
+      {"3a-3 Scalar WY partial K=64 V=70 FP32", 2, 4, 64, 70, DType::FP32, true,
+       std::nullopt, {68, 12, 65}, {0, 2, 1}, {0, 1, 0}, 4, -1, 48ull * 1024 * 1024,
+       0.025, 0.025, 0.025, 0.025},
+      // 3a-4: l2_norm=false with explicit custom q_scale=0.125f
+      {"3a-4 Scalar WY l2_norm=false custom q_scale", 2, 2, 128, 128, DType::FP32, false,
+       0.125f, {72, 10}, {1, 0}, {0, 1}, 3, -1, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+      // 3a-5: Explicit q_scale=0.0f -> out MUST be exact 0.0bf while ssm_state updates cleanly!
+      {"3a-5 Scalar WY explicit q_scale=0.0f", 2, 4, 128, 128, DType::FP32, true,
+       0.0f, {70, 19}, {0, 2}, {0, 1}, 4, -1, 48ull * 1024 * 1024, 0.0, 0.0, 0.025, 0.025},
+      // 3a-6: Forced 2D multi-chunk striping (sram_cap=768 KiB -> stripe_k=1, stripe_chunks=2,
+      //       num_chunk_stripes=2) proving inter-chunk-stripe eff_init state handoff!
+      {"3a-6 Scalar WY forced 2D chunk-striping FP32", 2, 4, 128, 128, DType::FP32, true,
+       std::nullopt, {195, 30}, {1, 0}, {1, 0}, 3, -1, 768ull * 1024, 0.025, 0.025, 0.025, 0.025},
+      // 3a-7: MME-Scan (B=1) partial dims K=64 V=70 with has_init=1 & untouched canary slots!
+      {"3a-7 Scalar WY MME-Scan partial K=64 V=70 FP32", 2, 4, 64, 70, DType::FP32, true,
+       std::nullopt, {145}, {1}, {1}, 3, 2, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+      // 3a-8: MME-Scan (B=1) forced multi-chunk-stripe (persistent SRAM state across stripes!)
+      {"3a-8 Scalar WY MME-Scan multi-chunk-stripe FP32", 2, 4, 128, 128, DType::FP32, true,
+       std::nullopt, {195}, {1}, {1}, 3, 2, 1600ull * 1024, 0.025, 0.025, 0.025, 0.025},
+      // 3a-9: MME-Scan (B=1) pad_slot sentinel -> out exact 0, all canary state slots untouched!
+      {"3a-9 Scalar WY MME-Scan pad_slot sentinel", 2, 4, 128, 128, DType::FP32, true,
+       std::nullopt, {75}, {2}, {1}, 3, 2, 48ull * 1024 * 1024, 0.0, 0.0, 0.0, 0.0},
+  };
+
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const auto& tc = cases[ci];
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = tc.Hk; cfg.num_v_heads = tc.Hv;
+    cfg.head_k_dim = tc.K; cfg.head_v_dim = tc.V;
+    cfg.num_slots = tc.num_slots;
+    cfg.decay_mode = DeltaDecayMode::Scalar;
+    cfg.state_dtype = tc.state_dtype;
+    cfg.l2_norm_qk = tc.l2_norm;
+    cfg.q_scale = tc.q_scale;
+    cfg.pad_slot_id = tc.pad_slot_id;
+
+    const uint32_t B = static_cast<uint32_t>(tc.seq_lens.size());
+    std::vector<int32_t> qsl(B + 1u, 0);
+    for (uint32_t b = 0; b < B; ++b) qsl[b + 1u] = qsl[b] + static_cast<int32_t>(tc.seq_lens[b]);
+    const uint32_t T = static_cast<uint32_t>(qsl.back());
+
+    const auto plan = DeltaRulePlan::plan(cfg, T, B, tc.sram_cap_bytes);
+    if (ci == 5u && !(plan.num_chunk_stripes >= 2u && plan.num_head_stripes >= 2u)) {
+      fail_msg(tc.name, "expected 2D (head >= 2, chunk >= 2) striping");
+      continue;
+    }
+    if (ci == 6u && !plan.use_mme_scan) {
+      fail_msg(tc.name, "expected MME-Scan for B=1 partial K=64 V=70");
+      continue;
+    }
+    if (ci == 7u && !(plan.use_mme_scan && plan.num_chunk_stripes >= 2u && plan.num_head_stripes == 1u)) {
+      fail_msg(tc.name, "expected MME-Scan multi-chunk-stripe (num_chunk_stripes >= 2)");
+      continue;
+    }
+    if (ci == 8u && !plan.use_mme_scan) {
+      fail_msg(tc.name, "expected MME-Scan for B=1 pad_slot sentinel");
+      continue;
+    }
+
+    const size_t qk_elems = static_cast<size_t>(T) * tc.Hk * tc.K;
+    const size_t vo_elems = static_cast<size_t>(T) * tc.Hv * tc.V;
+    const size_t dec_elems = static_cast<size_t>(T) * tc.Hv;
+    const size_t st_elems = static_cast<size_t>(tc.num_slots) * tc.Hv * tc.V * tc.K;
+
+    std::vector<uint16_t> hq(qk_elems), hk(qk_elems), hv(vo_elems);
+    std::vector<float> hdec(dec_elems), hbet(dec_elems);
+    const float qk_scale_gen = tc.l2_norm ? 0.6f : 0.08f;
+    for (size_t i = 0; i < qk_elems; ++i) {
+      hq[i] = f32_to_bf16(det_val(i, 500u + static_cast<uint32_t>(ci) * 19u, qk_scale_gen));
+      hk[i] = f32_to_bf16(det_val(i, 600u + static_cast<uint32_t>(ci) * 19u, qk_scale_gen));
+    }
+    for (size_t i = 0; i < vo_elems; ++i) {
+      hv[i] = f32_to_bf16(det_val(i, 700u + static_cast<uint32_t>(ci) * 19u, 0.45f));
+    }
+    for (size_t i = 0; i < dec_elems; ++i) {
+      hdec[i] = -0.02f - 0.08f * std::fabs(det_val(i, 800u + static_cast<uint32_t>(ci) * 19u, 1.0f));
+      hbet[i] = 0.1f + 0.4f * std::fabs(det_val(i, 900u + static_cast<uint32_t>(ci) * 19u, 1.0f));
+    }
+
+    // Track touched slots vs untouched canary slots (NaN-filled).
+    std::vector<bool> slot_touched(tc.num_slots, false);
+    std::vector<bool> slot_needs_init(tc.num_slots, false);
+    for (uint32_t b = 0; b < B; ++b) {
+      const int32_t sl = tc.slots[b];
+      if (sl >= 0 && sl != tc.pad_slot_id && static_cast<uint32_t>(sl) < tc.num_slots) {
+        if (tc.seq_lens[b] > 0u || tc.has_init[b] == 0) slot_touched[sl] = true;
+        if (tc.has_init[b] != 0) slot_needs_init[sl] = true;
+      }
+    }
+
+    const bool st_f32 = (tc.state_dtype == DType::FP32);
+    std::vector<float> hst_f32(st_f32 ? st_elems : 0u);
+    std::vector<uint16_t> hst_bf16(st_f32 ? 0u : st_elems);
+    std::vector<double> ref_st(st_elems, 0.0);
+    std::vector<uint8_t> nan_mask(st_elems, 0u);
+
+    const size_t per_slot = static_cast<size_t>(tc.Hv) * tc.V * tc.K;
+    for (uint32_t sl = 0; sl < tc.num_slots; ++sl) {
+      const bool canary = !slot_touched[sl] && !slot_needs_init[sl];
+      for (size_t j = 0; j < per_slot; ++j) {
+        const size_t idx = static_cast<size_t>(sl) * per_slot + j;
+        if (canary) {
+          nan_mask[idx] = 1u;
+          if (st_f32) {
+            const uint32_t pat = 0x7FC01234u;
+            std::memcpy(&hst_f32[idx], &pat, 4u);
+          } else {
+            hst_bf16[idx] = 0x7FC1u;
+          }
+        } else {
+          const float v0 = slot_needs_init[sl] ? det_val(idx, 1234u + static_cast<uint32_t>(ci), 0.15f)
+                                               : 9.25f;  // overwritten when init==0
+          if (st_f32) {
+            hst_f32[idx] = v0;
+            ref_st[idx] = static_cast<double>(v0);
+          } else {
+            const uint16_t b0 = f32_to_bf16(v0);
+            hst_bf16[idx] = b0;
+            ref_st[idx] = static_cast<double>(bf16_to_f32(b0));
+          }
+        }
+      }
+    }
+
+    std::vector<double> ref_out;
+    ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, qsl, tc.slots, tc.has_init,
+                       ref_st, ref_out, T, B);
+
+    auto d_q = dev.alloc_hbm(qk_elems * 2u, 256);
+    auto d_k = dev.alloc_hbm(qk_elems * 2u, 256);
+    auto d_v = dev.alloc_hbm(vo_elems * 2u, 256);
+    auto d_dec = dev.alloc_hbm(dec_elems * 4u, 256);
+    auto d_bet = dev.alloc_hbm(dec_elems * 4u, 256);
+    auto d_qsl = dev.alloc_hbm((B + 1u) * 4u, 256);
+    auto d_sl = dev.alloc_hbm(B * 4u, 256);
+    auto d_hi = dev.alloc_hbm(B * 4u, 256);
+    auto d_st = dev.alloc_hbm(st_elems * (st_f32 ? 4u : 2u), 256);
+    auto d_out = dev.alloc_hbm(vo_elems * 2u, 256);
+
+    dev.copy_h2d(d_q.dev_addr, hq.data(), qk_elems * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), qk_elems * 2u);
+    dev.copy_h2d(d_v.dev_addr, hv.data(), vo_elems * 2u);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), dec_elems * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), dec_elems * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl.data(), (B + 1u) * 4u);
+    dev.copy_h2d(d_sl.dev_addr, tc.slots.data(), B * 4u);
+    dev.copy_h2d(d_hi.dev_addr, tc.has_init.data(), B * 4u);
+    if (st_f32) {
+      dev.copy_h2d(d_st.dev_addr, hst_f32.data(), st_elems * 4u);
+    } else {
+      dev.copy_h2d(d_st.dev_addr, hst_bf16.data(), st_elems * 2u);
+    }
+    dev.memset_u32(d_out.dev_addr, 0x7FC17FC1u, vo_elems * 2u);
+
+    SramArena sram = dev.sram_arena();
+    delta_rule_prefill_wy(stream, cache, sram, plan,
+                          d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                          d_dec.dev_addr, d_bet.dev_addr,
+                          d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                          d_st.dev_addr, d_out.dev_addr);
+    stream.sync();
+
+    std::vector<uint16_t> got_out(vo_elems);
+    dev.copy_d2h(got_out.data(), d_out.dev_addr, vo_elems * 2u);
+    if (tc.q_scale.has_value() && *tc.q_scale == 0.0f) {
+      const std::vector<uint16_t> exact_zero(vo_elems, 0u);
+      check_bf16_exact((std::string(tc.name) + " [out==0 exact]").c_str(), got_out, exact_zero);
+    } else {
+      check_bf16_vs_f64((std::string(tc.name) + " [out]").c_str(), got_out, ref_out,
+                        tc.atol_out, tc.rtol_out);
+    }
+
+    if (st_f32) {
+      std::vector<float> got_st(st_elems);
+      dev.copy_d2h(got_st.data(), d_st.dev_addr, st_elems * 4u);
+      check_f32_vs_f64((std::string(tc.name) + " [state+canary]").c_str(), got_st, ref_st,
+                       tc.atol_st, tc.rtol_st, &nan_mask);
+    } else {
+      std::vector<uint16_t> got_st(st_elems);
+      dev.copy_d2h(got_st.data(), d_st.dev_addr, st_elems * 2u);
+      check_bf16_vs_f64((std::string(tc.name) + " [state+canary]").c_str(), got_st, ref_st,
+                        tc.atol_st, tc.rtol_st, &nan_mask);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3b. MANDATORY Cross-Chunk-Boundary Equivalence Test:
+  //     Same 140-token sequence (crosses C=64 twice at 64 & 128!):
+  //       Path A: 1-shot delta_rule_prefill_wy(140, init=0)
+  //       Path B: segmented delta_rule_prefill_wy(75, init=0)
+  //                    -> delta_rule_prefill_wy(64, init=1)
+  //                    -> delta_rule_recurrent(1, init=1)  [token 139 decode!]
+  //     Verifies BOTH every token of `out` (including final decode token 139)
+  //     AND every element of final `ssm_state` against FP64 AND against each other!
+  // ---------------------------------------------------------------------------
+  for (DType st_dt : {DType::FP32, DType::BF16}) {
+    const bool st_f32 = (st_dt == DType::FP32);
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u;
+    cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 4u;
+    cfg.decay_mode = DeltaDecayMode::Scalar;
+    cfg.state_dtype = st_dt;
+    constexpr uint32_t T = 140u, T1 = 75u, T2 = 64u, T3 = 1u;
+
+    const size_t qk_tok_b = static_cast<size_t>(cfg.num_k_heads) * cfg.head_k_dim * 2u;
+    const size_t vo_tok_b = static_cast<size_t>(cfg.num_v_heads) * cfg.head_v_dim * 2u;
+    const size_t gb_tok_b = static_cast<size_t>(cfg.num_v_heads) * 4u;
+    const size_t st_elems = static_cast<size_t>(cfg.num_slots) * cfg.num_v_heads * cfg.head_v_dim * cfg.head_k_dim;
+    const size_t st_bytes = st_elems * (st_f32 ? 4u : 2u);
+
+    std::vector<uint16_t> hq(T * cfg.num_k_heads * cfg.head_k_dim);
+    std::vector<uint16_t> hk(hq.size()), hv(T * cfg.num_v_heads * cfg.head_v_dim);
+    std::vector<float> hdec(T * cfg.num_v_heads), hbet(T * cfg.num_v_heads);
+    for (size_t i = 0; i < hq.size(); ++i) {
+      hq[i] = f32_to_bf16(det_val(i, 3101u, 0.55f));
+      hk[i] = f32_to_bf16(det_val(i, 3201u, 0.55f));
+    }
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_bf16(det_val(i, 3301u, 0.45f));
+    for (size_t i = 0; i < hdec.size(); ++i) {
+      hdec[i] = -0.025f - 0.06f * std::fabs(det_val(i, 3401u, 1.0f));
+      hbet[i] = 0.12f + 0.35f * std::fabs(det_val(i, 3501u, 1.0f));
+    }
+
+    std::vector<double> ref_st(st_elems, 0.0), ref_out;
+    ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, {0, static_cast<int32_t>(T)}, {2}, {0},
+                       ref_st, ref_out, T, 1u);
+
+    auto d_q = dev.alloc_hbm(hq.size() * 2u, 256);
+    auto d_k = dev.alloc_hbm(hk.size() * 2u, 256);
+    auto d_v = dev.alloc_hbm(hv.size() * 2u, 256);
+    auto d_dec = dev.alloc_hbm(hdec.size() * 4u, 256);
+    auto d_bet = dev.alloc_hbm(hbet.size() * 4u, 256);
+    auto d_stA = dev.alloc_hbm(st_bytes, 256), d_stB = dev.alloc_hbm(st_bytes, 256);
+    auto d_oA = dev.alloc_hbm(hv.size() * 2u, 256), d_oB = dev.alloc_hbm(hv.size() * 2u, 256);
+    dev.copy_h2d(d_q.dev_addr, hq.data(), hq.size() * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), hk.size() * 2u);
+    dev.copy_h2d(d_v.dev_addr, hv.data(), hv.size() * 2u);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), hdec.size() * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), hbet.size() * 4u);
+    dev.memset_u32(d_stA.dev_addr, 0u, st_bytes);
+    dev.memset_u32(d_stB.dev_addr, 0u, st_bytes);
+    dev.memset_u32(d_oA.dev_addr, 0x7FC17FC1u, hv.size() * 2u);
+    dev.memset_u32(d_oB.dev_addr, 0x7FC17FC1u, hv.size() * 2u);
+
+    const int32_t qA[2] = {0, static_cast<int32_t>(T)};
+    const int32_t q1[2] = {0, static_cast<int32_t>(T1)};
+    const int32_t q2[2] = {0, static_cast<int32_t>(T2)};
+    const int32_t q3[2] = {0, static_cast<int32_t>(T3)};
+    const int32_t sl = 2, h0 = 0, h1 = 1;
+    auto d_qA = dev.alloc_hbm(8, 256), d_q1 = dev.alloc_hbm(8, 256), d_q2 = dev.alloc_hbm(8, 256), d_q3 = dev.alloc_hbm(8, 256);
+    auto d_sl = dev.alloc_hbm(4, 256), d_h0 = dev.alloc_hbm(4, 256), d_h1 = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_qA.dev_addr, qA, 8); dev.copy_h2d(d_q1.dev_addr, q1, 8);
+    dev.copy_h2d(d_q2.dev_addr, q2, 8); dev.copy_h2d(d_q3.dev_addr, q3, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4); dev.copy_h2d(d_h0.dev_addr, &h0, 4); dev.copy_h2d(d_h1.dev_addr, &h1, 4);
+
+    SramArena sram = dev.sram_arena();
+    const auto planA = DeltaRulePlan::plan(cfg, T, 1u);
+    const auto planB1 = DeltaRulePlan::plan(cfg, T1, 1u);
+    const auto planB2 = DeltaRulePlan::plan(cfg, T2, 1u);
+
+    // Path A: 1-shot WY prefill(140, init=0)
+    delta_rule_prefill_wy(stream, cache, sram, planA,
+                          d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                          d_dec.dev_addr, d_bet.dev_addr,
+                          d_qA.dev_addr, d_sl.dev_addr, d_h0.dev_addr,
+                          d_stA.dev_addr, d_oA.dev_addr);
+    // Path B: WY(75, init=0) -> WY(64, init=1) -> Recurrent(1, init=1) — all unsynced on same Stream!
+    delta_rule_prefill_wy(stream, cache, sram, planB1,
+                          d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                          d_dec.dev_addr, d_bet.dev_addr,
+                          d_q1.dev_addr, d_sl.dev_addr, d_h0.dev_addr,
+                          d_stB.dev_addr, d_oB.dev_addr);
+    delta_rule_prefill_wy(stream, cache, sram, planB2,
+                          d_q.dev_addr + T1 * qk_tok_b, d_k.dev_addr + T1 * qk_tok_b,
+                          d_v.dev_addr + T1 * vo_tok_b, d_dec.dev_addr + T1 * gb_tok_b,
+                          d_bet.dev_addr + T1 * gb_tok_b,
+                          d_q2.dev_addr, d_sl.dev_addr, d_h1.dev_addr,
+                          d_stB.dev_addr, d_oB.dev_addr + T1 * vo_tok_b);
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr + (T1 + T2) * qk_tok_b, d_k.dev_addr + (T1 + T2) * qk_tok_b,
+                         d_v.dev_addr + (T1 + T2) * vo_tok_b, d_dec.dev_addr + (T1 + T2) * gb_tok_b,
+                         d_bet.dev_addr + (T1 + T2) * gb_tok_b,
+                         d_q3.dev_addr, d_sl.dev_addr, d_h1.dev_addr,
+                         d_stB.dev_addr, d_oB.dev_addr + (T1 + T2) * vo_tok_b, T3, 1u);
+    stream.sync();
+
+    std::vector<uint16_t> oA(hv.size()), oB(hv.size());
+    dev.copy_d2h(oA.data(), d_oA.dev_addr, oA.size() * 2u);
+    dev.copy_d2h(oB.data(), d_oB.dev_addr, oB.size() * 2u);
+
+    const double tol = st_f32 ? 0.025 : 0.04;
+    const char* pfx = st_f32 ? "3b-1 Cross-chunk 140 == 75+64+1(rec) FP32"
+                             : "3b-2 Cross-chunk 140 == 75+64+1(rec) BF16";
+    check_bf16_vs_f64((std::string(pfx) + " [PathA out vs FP64]").c_str(), oA, ref_out, tol, tol);
+    check_bf16_vs_f64((std::string(pfx) + " [PathB out vs FP64]").c_str(), oB, ref_out, tol, tol);
+
+    std::vector<double> oA_f64(oA.size());
+    for (size_t i = 0; i < oA.size(); ++i) oA_f64[i] = static_cast<double>(bf16_to_f32(oA[i]));
+    check_bf16_vs_f64((std::string(pfx) + " [PathB vs PathA out]").c_str(), oB, oA_f64, tol, tol);
+
+    if (st_f32) {
+      std::vector<float> sA(st_elems), sB(st_elems);
+      dev.copy_d2h(sA.data(), d_stA.dev_addr, st_bytes);
+      dev.copy_d2h(sB.data(), d_stB.dev_addr, st_bytes);
+      check_f32_vs_f64((std::string(pfx) + " [PathA state vs FP64]").c_str(), sA, ref_st, tol, tol);
+      check_f32_vs_f64((std::string(pfx) + " [PathB state vs FP64]").c_str(), sB, ref_st, tol, tol);
+      std::vector<double> sA_f64(st_elems);
+      for (size_t i = 0; i < st_elems; ++i) sA_f64[i] = static_cast<double>(sA[i]);
+      check_f32_vs_f64((std::string(pfx) + " [PathB vs PathA state]").c_str(), sB, sA_f64, tol, tol);
+    } else {
+      std::vector<uint16_t> sA(st_elems), sB(st_elems);
+      dev.copy_d2h(sA.data(), d_stA.dev_addr, st_bytes);
+      dev.copy_d2h(sB.data(), d_stB.dev_addr, st_bytes);
+      check_bf16_vs_f64((std::string(pfx) + " [PathA state vs FP64]").c_str(), sA, ref_st, tol, tol);
+      check_bf16_vs_f64((std::string(pfx) + " [PathB state vs FP64]").c_str(), sB, ref_st, tol, tol);
+      std::vector<double> sA_f64(st_elems);
+      for (size_t i = 0; i < st_elems; ++i) sA_f64[i] = static_cast<double>(bf16_to_f32(sA[i]));
+      check_bf16_vs_f64((std::string(pfx) + " [PathB vs PathA state]").c_str(), sB, sA_f64, tol, tol);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3c. GraphExec Capture + PatchSlot Hot-Patch Replay (2 distinct buffers!)
+  // ---------------------------------------------------------------------------
+  {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u;
+    cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 2u;
+    cfg.decay_mode = DeltaDecayMode::Scalar;
+    cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 100u;
+    const auto plan = DeltaRulePlan::plan(cfg, T, 1u);
+
+    const size_t qk_n = static_cast<size_t>(T) * cfg.num_k_heads * cfg.head_k_dim;
+    const size_t vo_n = static_cast<size_t>(T) * cfg.num_v_heads * cfg.head_v_dim;
+    const size_t gb_n = static_cast<size_t>(T) * cfg.num_v_heads;
+    const size_t st_n = static_cast<size_t>(cfg.num_slots) * cfg.num_v_heads * cfg.head_v_dim * cfg.head_k_dim;
+    const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+    const int32_t sl = 1, hi = 0;
+    auto d_qsl = dev.alloc_hbm(8, 256), d_sl = dev.alloc_hbm(4, 256), d_hi = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+    dev.copy_h2d(d_hi.dev_addr, &hi, 4);
+
+    SramArena sram = dev.sram_arena();
+    stream.begin_capture();
+    AddrRef pq = stream.param_addr(), pk = stream.param_addr(), pv = stream.param_addr();
+    AddrRef pdec = stream.param_addr(), pbet = stream.param_addr();
+    AddrRef pst = stream.param_addr(), pout = stream.param_addr();
+    delta_rule_prefill_wy(stream, cache, sram, plan,
+                          pq, pk, pv, pdec, pbet,
+                          d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr, pst, pout);
+    auto ex = stream.end_capture();
+
+    for (uint32_t run = 0; run < 2u; ++run) {
+      std::vector<uint16_t> hq(qk_n), hk(qk_n), hv(vo_n);
+      std::vector<float> hdec(gb_n), hbet(gb_n);
+      for (size_t i = 0; i < qk_n; ++i) {
+        hq[i] = f32_to_bf16(det_val(i, 4100u + run * 97u, 0.5f));
+        hk[i] = f32_to_bf16(det_val(i, 4200u + run * 97u, 0.5f));
+      }
+      for (size_t i = 0; i < vo_n; ++i) hv[i] = f32_to_bf16(det_val(i, 4300u + run * 97u, 0.45f));
+      for (size_t i = 0; i < gb_n; ++i) {
+        hdec[i] = -0.03f - 0.05f * std::fabs(det_val(i, 4400u + run * 97u, 1.0f));
+        hbet[i] = 0.15f + 0.30f * std::fabs(det_val(i, 4500u + run * 97u, 1.0f));
+      }
+      std::vector<double> ref_st(st_n, 0.0), ref_out;
+      ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, {0, static_cast<int32_t>(T)}, {1}, {0},
+                         ref_st, ref_out, T, 1u);
+
+      auto d_q = dev.alloc_hbm(qk_n * 2u, 256), d_k = dev.alloc_hbm(qk_n * 2u, 256);
+      auto d_v = dev.alloc_hbm(vo_n * 2u, 256), d_o = dev.alloc_hbm(vo_n * 2u, 256);
+      auto d_dec = dev.alloc_hbm(gb_n * 4u, 256), d_bet = dev.alloc_hbm(gb_n * 4u, 256);
+      auto d_st = dev.alloc_hbm(st_n * 4u, 256);
+      dev.copy_h2d(d_q.dev_addr, hq.data(), qk_n * 2u);
+      dev.copy_h2d(d_k.dev_addr, hk.data(), qk_n * 2u);
+      dev.copy_h2d(d_v.dev_addr, hv.data(), vo_n * 2u);
+      dev.copy_h2d(d_dec.dev_addr, hdec.data(), gb_n * 4u);
+      dev.copy_h2d(d_bet.dev_addr, hbet.data(), gb_n * 4u);
+      dev.memset_u32(d_st.dev_addr, 0u, st_n * 4u);
+      dev.memset_u32(d_o.dev_addr, 0x7FC17FC1u, vo_n * 2u);
+
+      ex.set_addr(pq, d_q.dev_addr); ex.set_addr(pk, d_k.dev_addr);
+      ex.set_addr(pv, d_v.dev_addr); ex.set_addr(pdec, d_dec.dev_addr);
+      ex.set_addr(pbet, d_bet.dev_addr); ex.set_addr(pst, d_st.dev_addr);
+      ex.set_addr(pout, d_o.dev_addr);
+      stream.launch(ex);
+      stream.sync();
+
+      std::vector<uint16_t> got_o(vo_n);
+      std::vector<float> got_st(st_n);
+      dev.copy_d2h(got_o.data(), d_o.dev_addr, vo_n * 2u);
+      dev.copy_d2h(got_st.data(), d_st.dev_addr, st_n * 4u);
+      check_bf16_vs_f64(run == 0 ? "3c-1 WY GraphExec PatchSlot run0 [out]"
+                                 : "3c-2 WY GraphExec PatchSlot run1 [out]",
+                        got_o, ref_out, 0.025, 0.025);
+      check_f32_vs_f64(run == 0 ? "3c-1 WY GraphExec PatchSlot run0 [state]"
+                                : "3c-2 WY GraphExec PatchSlot run1 [state]",
+                       got_st, ref_st, 0.025, 0.025);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3d. Steady-State Prefill Perf & SRAM Watermark (Qwen3-Next: Hk=16, Hv=32, K=128, V=128)
+  // ---------------------------------------------------------------------------
+  for (DType st_dt : {DType::FP32, DType::BF16}) {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 16u; cfg.num_v_heads = 32u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 4u; cfg.decay_mode = DeltaDecayMode::Scalar; cfg.state_dtype = st_dt;
+    const size_t st_bytes = static_cast<size_t>(cfg.num_slots) * 32u * 128u * 128u * dtype_size(st_dt);
+    auto d_st = dev.alloc_hbm(st_bytes, 256);
+    dev.memset_u32(d_st.dev_addr, 0u, st_bytes);
+
+    for (uint32_t T : {512u, 2048u, 4096u}) {
+      const auto plan = DeltaRulePlan::plan(cfg, T, 1u);
+      auto d_q = dev.alloc_hbm(static_cast<size_t>(T) * 16u * 128u * 2u, 256);
+      auto d_k = dev.alloc_hbm(static_cast<size_t>(T) * 16u * 128u * 2u, 256);
+      auto d_v = dev.alloc_hbm(static_cast<size_t>(T) * 32u * 128u * 2u, 256);
+      auto d_o = dev.alloc_hbm(static_cast<size_t>(T) * 32u * 128u * 2u, 256);
+      auto d_dec = dev.alloc_hbm(static_cast<size_t>(T) * 32u * 4u, 256);
+      auto d_bet = dev.alloc_hbm(static_cast<size_t>(T) * 32u * 4u, 256);
+      const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+      const int32_t sl = 0, hi = 0;
+      auto d_qsl = dev.alloc_hbm(8, 256), d_sl = dev.alloc_hbm(4, 256), d_hi = dev.alloc_hbm(4, 256);
+      dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+      dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+      dev.copy_h2d(d_hi.dev_addr, &hi, 4);
+      dev.memset_u32(d_q.dev_addr, 0x3F003F00u, static_cast<size_t>(T) * 16u * 128u * 2u);
+      dev.memset_u32(d_k.dev_addr, 0x3F003F00u, static_cast<size_t>(T) * 16u * 128u * 2u);
+      dev.memset_u32(d_v.dev_addr, 0x3F003F00u, static_cast<size_t>(T) * 32u * 128u * 2u);
+      dev.memset_u32(d_dec.dev_addr, 0xBD4CCCCDu, static_cast<size_t>(T) * 32u * 4u);
+      dev.memset_u32(d_bet.dev_addr, 0x3E800000u, static_cast<size_t>(T) * 32u * 4u);
+
+      SramArena sram = dev.sram_arena();
+      stream.begin_capture();
+      delta_rule_prefill_wy(stream, cache, sram, plan,
+                            d_q.dev_addr, d_k.dev_addr, d_v.dev_addr,
+                            d_dec.dev_addr, d_bet.dev_addr,
+                            d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                            d_st.dev_addr, d_o.dev_addr);
+      auto ex = stream.end_capture();
+
+      for (int i = 0; i < 4; ++i) stream.launch(ex);
+      stream.sync();
+      constexpr int kIters = 20;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kIters; ++i) stream.launch(ex);
+      stream.sync();
+      const auto t1 = std::chrono::steady_clock::now();
+      const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+      const double mtok_s = static_cast<double>(T) / us;
+      std::printf("    Perf delta_wy  %-4s H=16/32 T=%4u: %7.1f us (%.2f Mtok/s, %ux%u stripes, "
+                  "%zu TPC/%zu MME ops, SRAM %.2f MiB)\n",
+                  st_dt == DType::FP32 ? "FP32" : "BF16", T, us, mtok_s,
+                  plan.num_head_stripes, plan.num_chunk_stripes,
+                  plan.total_tpc_ops, plan.total_mme_ops,
+                  static_cast<double>(plan.sram_workspace_bytes) / (1024.0 * 1024.0));
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1081,6 +1587,7 @@ int main(int argc, char** argv) {
 
   run_conv1d_tests(*dev, stream, cache);
   run_delta_recurrent_tests(*dev, stream, cache);
+  run_delta_wy_prefill_tests(*dev, stream, cache);
 
   if (g_fails != 0) {
     std::printf("\n=== TEST 08 FAILED (%d failures) ===\n", g_fails);

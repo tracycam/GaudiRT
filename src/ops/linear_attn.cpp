@@ -2,6 +2,7 @@
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -9,6 +10,7 @@
 namespace gaudirt::ops {
 
 using detail::check_tpc_dim_i32;
+using detail::div_ceil;
 using detail::has_addr;
 using detail::make_row_launch;
 using detail::same_addr;
@@ -108,6 +110,492 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
                                      {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots}),
               TensorDesc::write(out, DType::BF16, {cfg.head_v_dim, cfg.num_v_heads, num_tokens})},
              lp);
+}
+
+void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
+                           const DeltaRulePlan& plan,
+                           AddrRef q, AddrRef k, AddrRef v,
+                           AddrRef log_decay, AddrRef beta,
+                           AddrRef query_start_loc, AddrRef cache_indices,
+                           AddrRef has_initial_state,
+                           AddrRef ssm_state, AddrRef out) {
+  const DeltaRuleConfig& cfg = plan.cfg;
+  validate_delta_config(cfg, "delta_rule_prefill_wy");
+  if (cfg.decay_mode != DeltaDecayMode::Scalar) {
+    throw std::invalid_argument(
+        "delta_rule_prefill_wy: supports DeltaDecayMode::Scalar only");
+  }
+  if (cfg.head_k_dim < 8u || (cfg.head_k_dim % 8u) != 0u) {
+    throw std::invalid_argument(
+        "delta_rule_prefill_wy: head_k_dim must be a multiple of 8 in [8, 128]");
+  }
+  check_tpc_dim_i32(plan.num_tokens, "delta_rule_prefill_wy", "num_tokens");
+  check_tpc_dim_i32(plan.batch_size, "delta_rule_prefill_wy", "batch_size");
+  if (plan.num_chunks == 0u || plan.stripe_k_heads == 0u || plan.stripe_chunks == 0u ||
+      plan.sram_workspace_bytes == 0u ||
+      plan.gqa_ratio != (cfg.num_v_heads / cfg.num_k_heads) ||
+      plan.stripe_v_heads != (plan.stripe_k_heads * plan.gqa_ratio)) {
+    throw std::invalid_argument(
+        "delta_rule_prefill_wy: invalid or uninitialized DeltaRulePlan");
+  }
+  if (!has_addr(q) || !has_addr(k) || !has_addr(v) || !has_addr(log_decay) ||
+      !has_addr(beta) || !has_addr(query_start_loc) || !has_addr(cache_indices) ||
+      !has_addr(has_initial_state) || !has_addr(ssm_state) || !has_addr(out)) {
+    throw std::invalid_argument("delta_rule_prefill_wy: null device address");
+  }
+  if (same_addr(v, out) || same_addr(q, out) || same_addr(k, out) ||
+      same_addr(ssm_state, out) || same_addr(ssm_state, q) ||
+      same_addr(ssm_state, k) || same_addr(ssm_state, v)) {
+    throw std::invalid_argument(
+        "delta_rule_prefill_wy: q/k/v, ssm_state, and out must not alias");
+  }
+
+  struct SramGuard {
+    SramArena& arena;
+    size_t saved;
+    ~SramGuard() { arena.restore(saved); }
+  } sram_guard{sram, sram.mark()};
+
+  const SramSlice ws_slice = sram.alloc(plan.sram_workspace_bytes, 256u);
+  const uint64_t ws_base = ws_slice.addr;
+  const DeltaWySramLayout& lay = plan.layout;
+
+  const uint64_t a_s_f32        = ws_base + lay.s_f32_off;
+  const uint64_t a_s_bf16       = ws_base + lay.s_bf16_off;
+  const uint64_t a_q_gamma      = ws_base + lay.q_gamma_off;
+  const uint64_t a_k_tilde      = ws_base + lay.k_tilde_off;
+  const uint64_t a_gate_meta    = ws_base + lay.gate_meta_off;
+  const uint64_t a_v_bf16       = ws_base + lay.v_bf16_off;
+  const uint64_t a_k_bf16       = ws_base + lay.k_bf16_off;
+  const uint64_t a_seq_meta     = ws_base + lay.seq_meta_off;
+  const uint64_t a_l_beta       = ws_base + lay.l_beta_off;
+  const uint64_t a_l_beta_g     = ws_base + lay.l_beta_g_off;
+  const uint64_t a_o_intra      = ws_base + lay.o_intra_off;
+  const uint64_t a_q_bf16       = ws_base + lay.q_bf16_off;
+  const uint64_t a_kkt          = ws_base + lay.kkt_off;
+  const uint64_t a_qkt          = ws_base + lay.qkt_off;
+  const uint64_t a_w_bf16       = ws_base + lay.w_bf16_off;
+  const uint64_t a_u_bf16       = ws_base + lay.u_bf16_off;
+  const uint64_t a_a_causal     = ws_base + lay.a_causal_off;
+  const uint64_t a_neg_a_causal = ws_base + lay.neg_a_causal_off;
+  const uint64_t a_q_eff_bf16   = ws_base + lay.q_eff_bf16_off;
+  const uint64_t a_kt_bf16      = ws_base + lay.kt_bf16_off;
+  const uint64_t a_ws_f32       = ws_base + lay.ws_f32_off;
+  const uint64_t a_d_t_bf16     = ws_base + lay.d_t_bf16_off;
+
+  const uint32_t K = cfg.head_k_dim;
+  const uint32_t V = cfg.head_v_dim;
+  const uint32_t H_k = cfg.num_k_heads;
+  const uint32_t H_v = cfg.num_v_heads;
+  const uint32_t gqa = plan.gqa_ratio;
+  const uint32_t T = plan.num_tokens;
+  const uint32_t B = plan.batch_size;
+  constexpr uint32_t C = kDeltaWyChunkSize;
+  const uint32_t v_tiles = div_ceil(V, 8u);
+  const uint32_t v_blks = div_ceil(V, 64u);
+  const float eff_q_scale = cfg.q_scale.has_value()
+      ? *cfg.q_scale
+      : (1.0f / std::sqrt(static_cast<float>(K)));
+
+  const TpcKernel& kern_prep = cache.load_aot("linear_attn/delta_wy_prep");
+  const TpcKernel& kern_solve = cache.load_aot("linear_attn/delta_wy_solve64");
+
+  const TensorDesc d_q   = TensorDesc::read(q, DType::BF16, {K, H_k, T});
+  const TensorDesc d_k   = TensorDesc::read(k, DType::BF16, {K, H_k, T});
+  const TensorDesc d_v   = TensorDesc::read(v, DType::BF16, {V, H_v, T});
+  const TensorDesc d_dec = TensorDesc::read(log_decay, DType::FP32, {H_v, T});
+  const TensorDesc d_bet = TensorDesc::read(beta, DType::FP32, {H_v, T});
+  const TensorDesc d_qsl = TensorDesc::read(query_start_loc, DType::INT32, {B + 1u});
+  const TensorDesc d_cid = TensorDesc::read(cache_indices, DType::INT32, {B});
+  const TensorDesc d_ini = TensorDesc::read(has_initial_state, DType::INT32, {B});
+  const TensorDesc d_ssm = TensorDesc::read_write(
+      ssm_state, cfg.state_dtype, {K, V, H_v, cfg.num_slots});
+  const TensorDesc d_out = TensorDesc::write(out, DType::BF16, {V, H_v, T});
+
+  if (plan.use_mme_scan) {
+    if (B != 1u || plan.stripe_k_heads != H_k) {
+      throw std::invalid_argument(
+          "delta_rule_prefill_wy: use_mme_scan requires batch_size == 1 and stripe_k_heads == H_k");
+    }
+    const TpcKernel& kern_state_io = cache.load_aot(
+        cfg.state_dtype == DType::BF16 ? "linear_attn/delta_wy_state_io_bf16"
+                                       : "linear_attn/delta_wy_state_io_f32");
+    const TpcKernel& kern_mme_pre  = cache.load_aot("linear_attn/delta_wy_mme_pre");
+    const TpcKernel& kern_mme_post = cache.load_aot("linear_attn/delta_wy_mme_post");
+
+    // 0. Load initial ssm_state ONCE into persistent SRAM S_f32 & S_bf16 [H_v, V, K].
+    {
+      const uint64_t rows64 = static_cast<uint64_t>(H_v) * V;
+      check_tpc_dim_i32(rows64, "delta_rule_prefill_wy", "state_load_rows");
+      TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(rows64));
+      lp.srfs = {
+          SrfArg(cfg.num_slots),
+          SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+          SrfArg(0u),
+          SrfArg(H_k),
+          SrfArg(gqa),
+          SrfArg(0u),  // mode = 0 (load)
+      };
+      stream.tpc(kern_state_io,
+                 {TensorDesc::read(ssm_state, cfg.state_dtype, {K, V, H_v, cfg.num_slots}),
+                  TensorDesc::write(a_s_f32, DType::FP32, {K, V, H_v}),
+                  TensorDesc::write(a_s_bf16, DType::BF16, {K, V, H_v}),
+                  d_cid, d_ini},
+                 lp);
+    }
+
+    for (uint32_t c_begin = 0u; c_begin < plan.num_chunks; c_begin += plan.stripe_chunks) {
+      const uint32_t c_cnt = std::min(plan.stripe_chunks, plan.num_chunks - c_begin);
+      const uint32_t B_hk = H_k * c_cnt;
+      const uint32_t B_hv = gqa * B_hk;
+
+      // Stage 1: TPC prep
+      {
+        TpcLaunchParams lp = make_row_launch(B_hk);
+        lp.srfs = {
+            SrfArg(B),
+            SrfArg(cfg.num_slots),
+            SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+            SrfArg(cfg.l2_norm_qk ? 1u : 0u),
+            SrfArg::f32(eff_q_scale),
+            SrfArg(0u),
+            SrfArg(H_k),
+            SrfArg(c_begin),
+            SrfArg(gqa),
+            SrfArg(B_hk),
+        };
+        stream.tpc(kern_prep,
+                   {d_q, d_k, d_v, d_dec, d_bet, d_qsl, d_cid,
+                    TensorDesc::write(a_q_bf16, DType::BF16, {K, C, B_hk}),
+                    TensorDesc::write(a_k_bf16, DType::BF16, {K, C, B_hk}),
+                    TensorDesc::write(a_v_bf16, DType::BF16, {V, C, B_hv}),
+                    TensorDesc::write(a_q_gamma, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::write(a_k_tilde, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::write(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                    TensorDesc::write(a_seq_meta, DType::INT32, {C, c_cnt})},
+                   lp);
+      }
+
+      // Stage 2: MME GEMM #1 & #2
+      {
+        GemmParams g1{};
+        g1.addr_a = a_k_bf16; g1.addr_b = a_k_bf16; g1.addr_c = a_kkt;
+        g1.M = C; g1.N = C; g1.K = K; g1.batch = B_hk;
+        g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = true;
+        stream.gemm(g1);
+
+        GemmParams g2{};
+        g2.addr_a = a_q_bf16; g2.addr_b = a_k_bf16; g2.addr_c = a_qkt;
+        g2.M = C; g2.N = C; g2.K = K; g2.batch = B_hk;
+        g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = true;
+        stream.gemm(g2);
+      }
+
+      // Stage 3: TPC fused prep_m + 64x64 triangular solve
+      {
+        TpcLaunchParams lp = make_row_launch(B_hv);
+        lp.srfs = {SrfArg(B_hk), SrfArg(H_k)};
+        stream.tpc(kern_solve,
+                   {TensorDesc::read(a_kkt, DType::FP32, {C, C, B_hk}),
+                    TensorDesc::read(a_qkt, DType::FP32, {C, C, B_hk}),
+                    TensorDesc::read(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                    TensorDesc::read(a_seq_meta, DType::INT32, {C, c_cnt}),
+                    TensorDesc::write(a_a_causal, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_neg_a_causal, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_l_beta, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_l_beta_g, DType::BF16, {C, C, B_hv})},
+                   lp);
+      }
+
+      // Stage 4a: MME GEMM #3 & #4
+      {
+        const uint64_t lbg_grp_bytes = static_cast<uint64_t>(B_hk) * C * C * 2ull;
+        const uint64_t w_grp_bytes   = static_cast<uint64_t>(B_hk) * C * K * 2ull;
+        for (uint32_t g = 0u; g < gqa; ++g) {
+          GemmParams g3{};
+          g3.addr_a = a_l_beta_g + g * lbg_grp_bytes;
+          g3.addr_b = a_k_bf16;
+          g3.addr_c = a_w_bf16 + g * w_grp_bytes;
+          g3.M = C; g3.N = K; g3.K = C; g3.batch = B_hk;
+          g3.dtype_in = DType::BF16; g3.dtype_out = DType::BF16; g3.trans_b = false;
+          stream.gemm(g3);
+        }
+
+        GemmParams g4{};
+        g4.addr_a = a_l_beta; g4.addr_b = a_v_bf16; g4.addr_c = a_u_bf16;
+        g4.M = C; g4.N = V; g4.K = C; g4.batch = B_hv;
+        g4.dtype_in = DType::BF16; g4.dtype_out = DType::BF16; g4.trans_b = false;
+        stream.gemm(g4);
+      }
+
+      // Stage 4b: MME GEMM #5 & #6
+      {
+        GemmParams g5{};
+        g5.addr_a = a_a_causal; g5.addr_b = a_u_bf16; g5.addr_c = a_o_intra;
+        g5.M = C; g5.N = V; g5.K = C; g5.batch = B_hv;
+        g5.dtype_in = DType::BF16; g5.dtype_out = DType::FP32; g5.trans_b = false;
+        stream.gemm(g5);
+
+        GemmParams g6{};
+        g6.addr_a = a_neg_a_causal; g6.addr_b = a_w_bf16; g6.addr_c = a_q_gamma;
+        g6.M = C; g6.N = K; g6.K = C; g6.batch = B_hv;
+        g6.dtype_in = DType::BF16; g6.dtype_out = DType::FP32;
+        g6.trans_b = false; g6.accumulate = true;
+        stream.gemm(g6);
+      }
+
+      // Stage 5: 2xMME-Accelerated Chunk-by-Chunk Recurrence Scan (SRAM-resident S_f32!)
+      for (uint32_t c_loc = 0u; c_loc < c_cnt; ++c_loc) {
+        const uint32_t c_glob = c_begin + c_loc;
+        const uint32_t cast_state = (c_glob > 0u) ? 1u : 0u;
+
+        // 5a. Pre-chunk BF16 cast (q_eff_f32, k_tilde, and S_f32 -> S_bf16 for c_glob > 0)
+        {
+          TpcLaunchParams lp = make_row_launch(H_v * 16u);
+          lp.srfs = {SrfArg(H_k), SrfArg(gqa), SrfArg(B_hk), SrfArg(c_loc), SrfArg(cast_state)};
+          stream.tpc(kern_mme_pre,
+                     {TensorDesc::read(a_q_gamma, DType::FP32, {K, C, B_hv}),
+                      TensorDesc::read(a_k_tilde, DType::FP32, {K, C, B_hv}),
+                      TensorDesc::read(a_s_f32, DType::FP32, {K, V, H_v}),
+                      TensorDesc::write(a_q_eff_bf16, DType::BF16, {K, C, H_v}),
+                      TensorDesc::write(a_kt_bf16, DType::BF16, {K, C, H_v}),
+                      cast_state ? TensorDesc::write(a_s_bf16, DType::BF16, {K, V, H_v})
+                                 : TensorDesc::read(a_s_bf16, DType::BF16, {K, V, H_v})},
+                     lp);
+        }
+
+        // 5b. GEMM A (o_intra[g, c_loc] += q_eff_bf16[g] @ S_bf16[g]^T)
+        //   & GEMM B (ws_f32[g] = w_bf16[g, c_loc] @ S_bf16[g]^T)
+        for (uint32_t g = 0u; g < gqa; ++g) {
+          const uint64_t chunk_bc = static_cast<uint64_t>(g) * B_hk + static_cast<uint64_t>(c_loc) * H_k;
+          const uint64_t g_hv_off = static_cast<uint64_t>(g) * H_k;
+
+          GemmParams ga{};
+          ga.addr_a = a_q_eff_bf16 + g_hv_off * C * K * 2ull;
+          ga.addr_b = a_s_bf16 + g_hv_off * V * K * 2ull;
+          ga.addr_c = a_o_intra + chunk_bc * C * V * 4ull;
+          ga.M = C; ga.N = V; ga.K = K; ga.batch = H_k;
+          ga.dtype_in = DType::BF16; ga.dtype_out = DType::FP32;
+          ga.trans_b = true; ga.accumulate = true;
+          stream.gemm(ga);
+
+          GemmParams gb{};
+          gb.addr_a = a_w_bf16 + chunk_bc * C * K * 2ull;
+          gb.addr_b = a_s_bf16 + g_hv_off * V * K * 2ull;
+          gb.addr_c = a_ws_f32 + g_hv_off * C * V * 4ull;
+          gb.M = C; gb.N = V; gb.K = K; gb.batch = H_k;
+          gb.dtype_in = DType::BF16; gb.dtype_out = DType::FP32;
+          gb.trans_b = true; gb.accumulate = false;
+          stream.gemm(gb);
+        }
+
+        // 5c. Post-chunk epilogue: coalesced out store + VRF 64x64 transpose d_t_bf16 + S_f32 *= exp(g_end)
+        {
+          const uint64_t post_tiles = static_cast<uint64_t>(H_v) * v_blks;
+          check_tpc_dim_i32(post_tiles, "delta_rule_prefill_wy", "mme_post_tiles");
+          TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(post_tiles));
+          lp.srfs = {
+              SrfArg(cfg.num_slots),
+              SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+              SrfArg(0u),
+              SrfArg(H_k),
+              SrfArg(gqa),
+              SrfArg(B_hk),
+              SrfArg(c_begin),
+              SrfArg(c_loc),
+              SrfArg(v_blks),
+          };
+          stream.tpc(kern_mme_post,
+                     {TensorDesc::read(a_o_intra, DType::FP32, {V, C, B_hv}),
+                      TensorDesc::read(a_u_bf16, DType::BF16, {V, C, B_hv}),
+                      TensorDesc::read(a_ws_f32, DType::FP32, {V, C, H_v}),
+                      TensorDesc::read(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                      d_qsl, d_cid,
+                      TensorDesc::read_write(a_s_f32, DType::FP32, {K, V, H_v}),
+                      TensorDesc::write(a_d_t_bf16, DType::BF16, {C, V, H_v}),
+                      d_out},
+                     lp);
+        }
+
+        // 5d. GEMM C: S_f32 [H_v, V, K] += d_t_bf16 [H_v, V, 64] @ kt_bf16 [H_v, 64, K]
+        {
+          GemmParams gc{};
+          gc.addr_a = a_d_t_bf16;
+          gc.addr_b = a_kt_bf16;
+          gc.addr_c = a_s_f32;
+          gc.M = V; gc.N = K; gc.K = C; gc.batch = H_v;
+          gc.dtype_in = DType::BF16; gc.dtype_out = DType::FP32;
+          gc.trans_b = false; gc.accumulate = true;
+          stream.gemm(gc);
+        }
+      }
+    }
+
+    // 6. Store final SRAM S_f32 back to HBM ssm_state[slot] ONCE!
+    {
+      const uint64_t rows64 = static_cast<uint64_t>(H_v) * V;
+      TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(rows64));
+      lp.srfs = {
+          SrfArg(cfg.num_slots),
+          SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+          SrfArg(0u),
+          SrfArg(H_k),
+          SrfArg(gqa),
+          SrfArg(1u),  // mode = 1 (store)
+      };
+      stream.tpc(kern_state_io,
+                 {d_ssm,
+                  TensorDesc::read(a_s_f32, DType::FP32, {K, V, H_v}),
+                  TensorDesc::read(a_s_bf16, DType::BF16, {K, V, H_v}),
+                  d_cid, d_ini},
+                 lp);
+    }
+    return;
+  }
+
+  // General Mode B (multi-sequence packed varlen or tight SRAM budget): VRF-resident TPC scan.
+  const TpcKernel& kern_scan = cache.load_aot(
+      cfg.state_dtype == DType::BF16 ? "linear_attn/delta_wy_scan_bf16"
+                                     : "linear_attn/delta_wy_scan_f32");
+
+  for (uint32_t hk_begin = 0u; hk_begin < H_k; hk_begin += plan.stripe_k_heads) {
+    const uint32_t hk_cnt = std::min(plan.stripe_k_heads, H_k - hk_begin);
+    for (uint32_t c_begin = 0u; c_begin < plan.num_chunks; c_begin += plan.stripe_chunks) {
+      const uint32_t c_cnt = std::min(plan.stripe_chunks, plan.num_chunks - c_begin);
+      const uint32_t B_hk = hk_cnt * c_cnt;
+      const uint32_t B_hv = gqa * B_hk;
+      const uint32_t hv_cnt = hk_cnt * gqa;
+
+      // Stage 1: TPC prep (Q/K L2-norm + segment gamma + v_bf16) -> Regions P/Q/R
+      {
+        TpcLaunchParams lp = make_row_launch(B_hk);
+        lp.srfs = {
+            SrfArg(B),
+            SrfArg(cfg.num_slots),
+            SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+            SrfArg(cfg.l2_norm_qk ? 1u : 0u),
+            SrfArg::f32(eff_q_scale),
+            SrfArg(hk_begin),
+            SrfArg(hk_cnt),
+            SrfArg(c_begin),
+            SrfArg(gqa),
+            SrfArg(B_hk),
+        };
+        stream.tpc(kern_prep,
+                   {d_q, d_k, d_v, d_dec, d_bet, d_qsl, d_cid,
+                    TensorDesc::write(a_q_bf16, DType::BF16, {K, C, B_hk}),
+                    TensorDesc::write(a_k_bf16, DType::BF16, {K, C, B_hk}),
+                    TensorDesc::write(a_v_bf16, DType::BF16, {V, C, B_hv}),
+                    TensorDesc::write(a_q_gamma, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::write(a_k_tilde, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::write(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                    TensorDesc::write(a_seq_meta, DType::INT32, {C, c_cnt})},
+                   lp);
+      }
+
+      // Stage 2: MME GEMM #1 (kkt = k @ k^T) & GEMM #2 (qkt = q @ k^T) on B_hk chunks
+      {
+        GemmParams g1{};
+        g1.addr_a = a_k_bf16; g1.addr_b = a_k_bf16; g1.addr_c = a_kkt;
+        g1.M = C; g1.N = C; g1.K = K; g1.batch = B_hk;
+        g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32;
+        g1.trans_b = true;
+        stream.gemm(g1);
+
+        GemmParams g2{};
+        g2.addr_a = a_q_bf16; g2.addr_b = a_k_bf16; g2.addr_c = a_qkt;
+        g2.M = C; g2.N = C; g2.K = K; g2.batch = B_hk;
+        g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32;
+        g2.trans_b = true;
+        stream.gemm(g2);
+      }
+
+      // Stage 3: TPC fused prep_m + 64x64 triangular solve -> a_causal, neg_a_causal, l_beta, l_beta_g
+      {
+        TpcLaunchParams lp = make_row_launch(B_hv);
+        lp.srfs = {SrfArg(B_hk), SrfArg(hk_cnt)};
+        stream.tpc(kern_solve,
+                   {TensorDesc::read(a_kkt, DType::FP32, {C, C, B_hk}),
+                    TensorDesc::read(a_qkt, DType::FP32, {C, C, B_hk}),
+                    TensorDesc::read(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                    TensorDesc::read(a_seq_meta, DType::INT32, {C, c_cnt}),
+                    TensorDesc::write(a_a_causal, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_neg_a_causal, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_l_beta, DType::BF16, {C, C, B_hv}),
+                    TensorDesc::write(a_l_beta_g, DType::BF16, {C, C, B_hv})},
+                   lp);
+      }
+
+      // Stage 4a: MME GEMM #3 (w_bf16[g] = l_beta_g[g] @ k_bf16) & GEMM #4 (u_bf16 = l_beta @ v_bf16)
+      // Overlays Region R after Stage 3 finishes reading q_bf16 / kkt / qkt.
+      {
+        const uint64_t lbg_grp_bytes = static_cast<uint64_t>(B_hk) * C * C * 2ull;
+        const uint64_t w_grp_bytes   = static_cast<uint64_t>(B_hk) * C * K * 2ull;
+        for (uint32_t g = 0u; g < gqa; ++g) {
+          GemmParams g3{};
+          g3.addr_a = a_l_beta_g + g * lbg_grp_bytes;
+          g3.addr_b = a_k_bf16;
+          g3.addr_c = a_w_bf16 + g * w_grp_bytes;
+          g3.M = C; g3.N = K; g3.K = C; g3.batch = B_hk;
+          g3.dtype_in = DType::BF16; g3.dtype_out = DType::BF16;
+          g3.trans_b = false;
+          stream.gemm(g3);
+        }
+
+        GemmParams g4{};
+        g4.addr_a = a_l_beta; g4.addr_b = a_v_bf16; g4.addr_c = a_u_bf16;
+        g4.M = C; g4.N = V; g4.K = C; g4.batch = B_hv;
+        g4.dtype_in = DType::BF16; g4.dtype_out = DType::BF16;
+        g4.trans_b = false;
+        stream.gemm(g4);
+      }
+
+      // Stage 4b: MME GEMM #5 (o_intra = a_causal @ u_bf16, overlays Region Q)
+      //        &  MME GEMM #6 (q_gamma += neg_a_causal @ w_bf16 -> q_eff_f32 in-place)
+      {
+        GemmParams g5{};
+        g5.addr_a = a_a_causal; g5.addr_b = a_u_bf16; g5.addr_c = a_o_intra;
+        g5.M = C; g5.N = V; g5.K = C; g5.batch = B_hv;
+        g5.dtype_in = DType::BF16; g5.dtype_out = DType::FP32;
+        g5.trans_b = false;
+        stream.gemm(g5);
+
+        GemmParams g6{};
+        g6.addr_a = a_neg_a_causal; g6.addr_b = a_w_bf16; g6.addr_c = a_q_gamma;
+        g6.M = C; g6.N = K; g6.K = C; g6.batch = B_hv;
+        g6.dtype_in = DType::BF16; g6.dtype_out = DType::FP32;
+        g6.trans_b = false;
+        g6.accumulate = true;
+        stream.gemm(g6);
+      }
+
+      // Stage 5: TPC VRF-resident inter-chunk scan across [c_begin, c_begin + c_cnt)
+      {
+        const uint64_t total_work64 = static_cast<uint64_t>(hv_cnt) * v_tiles;
+        check_tpc_dim_i32(total_work64, "delta_rule_prefill_wy", "scan_work");
+        TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+        lp.srfs = {
+            SrfArg(B),
+            SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+            SrfArg(hk_begin),
+            SrfArg(hk_cnt),
+            SrfArg(gqa),
+            SrfArg(c_begin),
+            SrfArg(c_cnt),
+            SrfArg(v_tiles),
+        };
+        stream.tpc(kern_scan,
+                   {TensorDesc::read(a_q_gamma, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::read(a_w_bf16, DType::BF16, {K, C, B_hv}),
+                    TensorDesc::read(a_k_tilde, DType::FP32, {K, C, B_hv}),
+                    TensorDesc::read(a_u_bf16, DType::BF16, {V, C, B_hv}),
+                    TensorDesc::read(a_o_intra, DType::FP32, {V, C, B_hv}),
+                    TensorDesc::read(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
+                    d_qsl, d_cid, d_ini, d_ssm, d_out},
+                   lp);
+      }
+    }
+  }
 }
 
 }  // namespace gaudirt::ops
