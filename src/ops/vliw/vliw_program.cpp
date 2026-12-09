@@ -143,7 +143,7 @@ void VliwProgram::record_write(RegState& r, uint32_t c, uint32_t lat_main,
   // LD (`ld_tnsr` / `ld_l_v`) -> `st_l_v` is 1 cycle.
   const uint32_t vlm_lat = (lat_vlm_st != 0u)
                                ? lat_vlm_st
-                               : ((lat_st == 1u && wb_lat > 4u) ? (wb_lat - 3u) : lat_st);
+                               : ((lat_st == lat::kToStTnsr) ? lat::vpu_to_st_vlm(wb_lat) : lat_st);
   r.ready_vlm_st = std::max(r.ready_vlm_st, c + vlm_lat);
   r.write_done = std::max(r.write_done, c + wb_lat);
 }
@@ -577,329 +577,210 @@ void VliwProgram::sw_loop_end(const SwLoopHandle& h) {
   bind(h.lbl_end);
 }
 
+// --- Generic Hardware-Scoreboarded SPU / VPU Emitters ---
+void VliwProgram::emit_spu_s(const SpuSlot& sl, SReg dst,
+                             std::initializer_list<SReg> srcs, uint32_t s_lat) {
+  const Pred p = sl.pred;
+  uint32_t min_c = std::max(pred_read_ready(p), min_write_cycle(sreg_[dst.idx], s_lat, false));
+  for (SReg r : srcs) min_c = std::max(min_c, sreg_[r.idx].ready_main);
+  if (!p.is_always()) min_c = std::max(min_c, sreg_[dst.idx].ready_main);
+  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
+  place_spu(c, sl);
+  for (SReg r : srcs) { record_read(sreg_[r.idx], c); note_loop_read_s(r.idx, c); }
+  if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
+  record_pred_read(p, c);
+  record_write(sreg_[dst.idx], c, s_lat, lat::kSpuToStMmio, s_lat, s_lat, false);
+  note_loop_write_s(dst.idx, c + s_lat);
+}
+
+void VliwProgram::emit_spu_cmp(const SpuSlot& sl, SpReg dst, SReg a, SReg b) {
+  const Pred p = sl.pred;
+  uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
+                             pred_read_ready(p),
+                             min_write_cycle(spreg_[dst.idx], lat::kSpuCmpToLoop, false)});
+  if (!p.is_always()) min_c = std::max(min_c, spreg_[dst.idx].ready_main);
+  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
+  place_spu(c, sl);
+  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
+  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
+  if (!p.is_always()) { record_read(spreg_[dst.idx], c); note_loop_read_sp(dst.idx, c); }
+  record_pred_read(p, c);
+  record_write(spreg_[dst.idx], c, lat::kSpuCmpToPred, lat::kSpuCmpToJmpr,
+               lat::kSpuCmpToPred, lat::kSpuCmpToLoop, false);
+  spreg_[dst.idx].ready_loop = std::max(spreg_[dst.idx].ready_loop, c + lat::kSpuCmpToLoop);
+  note_loop_write_sp(dst.idx, c + lat::kSpuCmpToLoop);
+}
+
+void VliwProgram::emit_vpu_v(const VpuSlot& sl, VReg dst, std::initializer_list<VReg> vsrcs,
+                             uint32_t v_lat, bool partial, const SReg* s_src) {
+  const Pred p = sl.pred;
+  uint32_t min_c = std::max(pred_read_ready(p), min_write_cycle(vreg_[dst.idx], v_lat, partial));
+  for (VReg r : vsrcs) min_c = std::max(min_c, vreg_[r.idx].ready_main);
+  if (s_src) min_c = std::max(min_c, sreg_[s_src->idx].ready_main);
+  if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
+  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
+  place_vpu(c, sl);
+  for (VReg r : vsrcs) { record_read(vreg_[r.idx], c); note_loop_read_v(r.idx, c); }
+  if (s_src) { record_read(sreg_[s_src->idx], c); note_loop_read_s(s_src->idx, c); }
+  if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
+  record_pred_read(p, c);
+  record_write(vreg_[dst.idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, partial);
+  note_loop_write_v(dst.idx, c + v_lat);
+}
+
+void VliwProgram::emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_list<VReg> vsrcs) {
+  const Pred p = sl.pred;
+  // Hardware verified: unconditional mac acc reads ready_alt (4 cycles from prior mac);
+  // predicated mac & a/b operands read ready_main (6 cycles).
+  const uint32_t acc_ready = p.is_always() ? vreg_[acc.idx].ready_alt : vreg_[acc.idx].ready_main;
+  uint32_t min_c = std::max({acc_ready, pred_read_ready(p),
+                             min_write_cycle(vreg_[acc.idx], lat::kVpuFma, false)});
+  for (VReg r : vsrcs) min_c = std::max(min_c, vreg_[r.idx].ready_main);
+  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
+  place_vpu(c, sl);
+  for (VReg r : vsrcs) { record_read(vreg_[r.idx], c); note_loop_read_v(r.idx, c); }
+  record_read(vreg_[acc.idx], c); note_loop_read_v(acc.idx, c);
+  record_pred_read(p, c);
+  record_write(vreg_[acc.idx], c, lat::kVpuFma, lat::kVpuMacAccFwd,
+               lat::kToStTnsr, lat::kVpuFma, false);
+  note_loop_write_v(acc.idx, c + lat::kVpuFma);
+}
+
+void VliwProgram::emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat) {
+  const Pred p = sl.pred;
+  uint32_t min_c = std::max({vreg_[src.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(vreg_[dst.lo().idx], v_lat, false),
+                             min_write_cycle(vreg_[dst.hi().idx], v_lat, false)});
+  if (!p.is_always()) {
+    min_c = std::max({min_c, vreg_[dst.lo().idx].ready_main, vreg_[dst.hi().idx].ready_main});
+  }
+  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
+  place_vpu(c, sl);
+  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
+  if (!p.is_always()) {
+    record_read(vreg_[dst.lo().idx], c); note_loop_read_v(dst.lo().idx, c);
+    record_read(vreg_[dst.hi().idx], c); note_loop_read_v(dst.hi().idx, c);
+  }
+  record_pred_read(p, c);
+  record_write(vreg_[dst.lo().idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, false);
+  record_write(vreg_[dst.hi().idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, false);
+  note_loop_write_v(dst.lo().idx, c + v_lat);
+  note_loop_write_v(dst.hi().idx, c + v_lat);
+}
+
 // --- SPU Operations ---
 void VliwProgram::s_add_i32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Add, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Add, OpType::I32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_add_i32_imm(SReg dst, SReg a, int32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Add, OpType::I32, dst, a,
-                                       static_cast<uint32_t>(imm), p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Add, OpType::I32, dst, a, static_cast<uint32_t>(imm), p),
+             dst, {a});
 }
-
 void VliwProgram::s_sub_i32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Sub, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Sub, OpType::I32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_mul_i32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Mul, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Mul, OpType::I32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_min_i32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Min, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Min, OpType::I32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_min_i32_imm(SReg dst, SReg a, int32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Min, OpType::I32, dst, a,
-                                       static_cast<uint32_t>(imm), p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Min, OpType::I32, dst, a, static_cast<uint32_t>(imm), p),
+             dst, {a});
 }
-
 void VliwProgram::s_max_i32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Max, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Max, OpType::I32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_max_i32_imm(SReg dst, SReg a, int32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Max, OpType::I32, dst, a,
-                                       static_cast<uint32_t>(imm), p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Max, OpType::I32, dst, a, static_cast<uint32_t>(imm), p),
+             dst, {a});
 }
-
 void VliwProgram::s_and_i32_imm(SReg dst, SReg a, uint32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::And, OpType::I32, dst, a, imm, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::And, OpType::I32, dst, a, imm, p), dst, {a});
 }
-
 void VliwProgram::s_or_i32_imm(SReg dst, SReg a, uint32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Or, OpType::I32, dst, a, imm, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Or, OpType::I32, dst, a, imm, p), dst, {a});
 }
-
 void VliwProgram::s_shl_i32_imm(SReg dst, SReg a, uint32_t shift, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Shl, OpType::I32, dst, a, shift, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Shl, OpType::I32, dst, a, shift, p), dst, {a});
 }
-
 void VliwProgram::s_shr_i32_imm(SReg dst, SReg a, uint32_t shift, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Shr, OpType::I32, dst, a, shift, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Shr, OpType::I32, dst, a, shift, p), dst, {a});
 }
-
 void VliwProgram::s_shr_u32_imm(SReg dst, SReg a, uint32_t shift, Pred p) {
-  const SpuSlot sl = make::spu_alu_imm(SpuOp::Shr, OpType::U32, dst, a, shift, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu_imm(SpuOp::Shr, OpType::U32, dst, a, shift, p), dst, {a});
 }
-
 void VliwProgram::s_mov_i32(SReg dst, SReg src, Pred p) {
-  const SpuSlot sl = make::spu_mov(OpType::I32, dst, src, p);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_mov(OpType::I32, dst, src, p), dst, {src});
 }
-
 void VliwProgram::s_mov_i32_imm(SReg dst, uint32_t imm, Pred p) {
-  const SpuSlot sl = make::spu_mov_imm(OpType::I32, dst, imm, p);
-  const uint32_t min_c = std::max(pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, sl.has_imm, sl.imm, p, false);
-  place_spu(c, sl);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_mov_imm(OpType::I32, dst, imm, p), dst, {});
 }
-
 void VliwProgram::s_add_f32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Add, OpType::F32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_alu(SpuOp::Add, OpType::F32, dst, a, b, p), dst, {a, b});
 }
-
 void VliwProgram::s_mul_f32(SReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_alu(SpuOp::Mul, OpType::F32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(sreg_[dst.idx], 6u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 6u, 7u, 6u, 6u, false);
-  note_loop_write_s(dst.idx, c + 6u);
+  emit_spu_s(make::spu_alu(SpuOp::Mul, OpType::F32, dst, a, b, p), dst, {a, b}, lat::kSpuMulF32);
 }
-
 void VliwProgram::s_cmp_less_i32(SpReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_cmp(SpuOp::CmpLess, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(spreg_[dst.idx], 3u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(spreg_[dst.idx], c, 1u, 2u, 1u, 3u, false);
-  spreg_[dst.idx].ready_loop = std::max(spreg_[dst.idx].ready_loop, c + 3u);
-  note_loop_write_sp(dst.idx, c + 3u);
+  emit_spu_cmp(make::spu_cmp(SpuOp::CmpLess, OpType::I32, dst, a, b, p), dst, a, b);
 }
-
 void VliwProgram::s_cmp_geq_i32(SpReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_cmp(SpuOp::CmpGeq, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(spreg_[dst.idx], 3u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(spreg_[dst.idx], c, 1u, 2u, 1u, 3u, false);
-  spreg_[dst.idx].ready_loop = std::max(spreg_[dst.idx].ready_loop, c + 3u);
-  note_loop_write_sp(dst.idx, c + 3u);
+  emit_spu_cmp(make::spu_cmp(SpuOp::CmpGeq, OpType::I32, dst, a, b, p), dst, a, b);
 }
-
 void VliwProgram::s_cmp_eq_i32(SpReg dst, SReg a, SReg b, Pred p) {
-  const SpuSlot sl = make::spu_cmp(SpuOp::CmpEq, OpType::I32, dst, a, b, p);
-  const uint32_t min_c = std::max({sreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(spreg_[dst.idx], 3u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[a.idx], c); note_loop_read_s(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(spreg_[dst.idx], c, 1u, 2u, 1u, 3u, false);
-  spreg_[dst.idx].ready_loop = std::max(spreg_[dst.idx].ready_loop, c + 3u);
-  note_loop_write_sp(dst.idx, c + 3u);
+  emit_spu_cmp(make::spu_cmp(SpuOp::CmpEq, OpType::I32, dst, a, b, p), dst, a, b);
 }
 
 void VliwProgram::s_add_irf(IReg dst, IReg a, IReg b, uint8_t mask, Pred p) {
   const SpuSlot sl = make::spu_add_irf(dst, a, b, mask, p);
-  const uint32_t min_c = std::max({ireg_[a.idx].ready_main, ireg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(ireg_[dst.idx], 3u, false)});
+  uint32_t min_c = std::max({ireg_[a.idx].ready_main, ireg_[b.idx].ready_main,
+                             pred_read_ready(p),
+                             min_write_cycle(ireg_[dst.idx], lat::kAddIrf, false)});
+  if (!p.is_always()) min_c = std::max(min_c, ireg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
   place_spu(c, sl);
   record_read(ireg_[a.idx], c); note_loop_read_i(a.idx, c);
   record_read(ireg_[b.idx], c); note_loop_read_i(b.idx, c);
+  if (!p.is_always()) { record_read(ireg_[dst.idx], c); note_loop_read_i(dst.idx, c); }
   record_pred_read(p, c);
-  // Hardware verified against tpc-clang: add.i32 IRF -> mov_irf_dim = 3 cycles!
-  record_write(ireg_[dst.idx], c, 3u, 3u, 3u, 3u, false);
-  note_loop_write_i(dst.idx, c + 3u);
+  record_write(ireg_[dst.idx], c, lat::kAddIrf, lat::kAddIrf, lat::kAddIrf, lat::kAddIrf, false);
+  note_loop_write_i(dst.idx, c + lat::kAddIrf);
 }
 
 void VliwProgram::s_mov_irf_dim(SReg dst, IReg src, uint8_t dim, Pred p) {
   const SpuSlot sl = make::spu_mov_irf_dim(dst, src, dim, p);
-  const uint32_t min_c = std::max({ireg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
+  uint32_t min_c = std::max({ireg_[src.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(sreg_[dst.idx], lat::kSpuAlu, false)});
+  if (!p.is_always()) min_c = std::max(min_c, sreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
   place_spu(c, sl);
   record_read(ireg_[src.idx], c); note_loop_read_i(src.idx, c);
+  if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  record_write(sreg_[dst.idx], c, lat::kSpuAlu, lat::kSpuToStMmio,
+               lat::kSpuAlu, lat::kSpuAlu, false);
+  note_loop_write_s(dst.idx, c + lat::kSpuAlu);
 }
 
 void VliwProgram::s_convert_i32_to_f32(SReg dst, SReg src, Pred p) {
-  const SpuSlot sl = make::spu_convert_i32_to_f32(dst, src, p);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_convert_i32_to_f32(dst, src, p), dst, {src});
 }
-
 void VliwProgram::s_convert_bf16_to_f32(SReg dst, SReg src, Pred p) {
-  const SpuSlot sl = make::spu_convert_bf16_to_f32(dst, src, p);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_convert_bf16_to_f32(dst, src, p), dst, {src});
 }
-
 void VliwProgram::s_convert_f16_to_f32(SReg dst, SReg src, Pred p) {
-  const SpuSlot sl = make::spu_convert_f16_to_f32(dst, src, p);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
-  place_spu(c, sl);
-  record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
-  record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  emit_spu_s(make::spu_convert_f16_to_f32(dst, src, p), dst, {src});
 }
 
 // --- Multi-Slot Flexible Helpers ---
 void VliwProgram::set_indx(IReg dst, uint8_t mask, SReg src, Pred p) {
   make::check_i(dst); make::check_mask(mask); make::check_s(src);
   const bool partial = (mask != 0x1fu);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(ireg_[dst.idx], 1u, partial)});
+  uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(ireg_[dst.idx], lat::kSetIndx, partial)});
+  if (!p.is_always()) min_c = std::max(min_c, ireg_[dst.idx].ready_main);
   const uint32_t c_spu = p.is_vector()
       ? std::numeric_limits<uint32_t>::max()
       : find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
@@ -917,16 +798,20 @@ void VliwProgram::set_indx(IReg dst, uint8_t mask, SReg src, Pred p) {
     place_store(c_st, make::st_set_indx(dst, mask, src, p));
   }
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
+  if (!p.is_always()) { record_read(ireg_[dst.idx], c); note_loop_read_i(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(ireg_[dst.idx], c, 1u, 1u, 1u, 1u, partial);
-  note_loop_write_i(dst.idx, c + 1u);
+  record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
+               lat::kSetIndx, lat::kSetIndx, partial);
+  note_loop_write_i(dst.idx, c + lat::kSetIndx);
 }
 
 void VliwProgram::set_indx_imm(IReg dst, uint8_t mask, uint32_t imm, Pred p) {
   make::check_i(dst); make::check_mask(mask);
   const bool partial = (mask != 0x1fu);
   const bool has_imm = (imm != 0u);
-  const uint32_t min_c = std::max(pred_read_ready(p), min_write_cycle(ireg_[dst.idx], 1u, partial));
+  uint32_t min_c = std::max(pred_read_ready(p),
+                            min_write_cycle(ireg_[dst.idx], lat::kSetIndx, partial));
+  if (!p.is_always()) min_c = std::max(min_c, ireg_[dst.idx].ready_main);
   const uint32_t c_spu = p.is_vector()
       ? std::numeric_limits<uint32_t>::max()
       : find_slot_cycle(SlotKind::Spu, min_c, has_imm, imm, p, false);
@@ -943,16 +828,19 @@ void VliwProgram::set_indx_imm(IReg dst, uint8_t mask, uint32_t imm, Pred p) {
     c = c_st;
     place_store(c_st, make::st_set_indx_imm(dst, mask, imm, p));
   }
+  if (!p.is_always()) { record_read(ireg_[dst.idx], c); note_loop_read_i(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(ireg_[dst.idx], c, 1u, 1u, 1u, 1u, partial);
-  note_loop_write_i(dst.idx, c + 1u);
+  record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
+               lat::kSetIndx, lat::kSetIndx, partial);
+  note_loop_write_i(dst.idx, c + lat::kSetIndx);
 }
 
 void VliwProgram::mov_irf(IReg dst, IReg src, uint8_t mask, Pred p) {
   make::check_i(dst); make::check_i(src); make::check_mask(mask);
   const bool partial = (mask != 0x1fu);
-  const uint32_t min_c = std::max({ireg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(ireg_[dst.idx], 1u, partial)});
+  uint32_t min_c = std::max({ireg_[src.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(ireg_[dst.idx], lat::kSetIndx, partial)});
+  if (!p.is_always()) min_c = std::max(min_c, ireg_[dst.idx].ready_main);
   const uint32_t c_spu = p.is_vector()
       ? std::numeric_limits<uint32_t>::max()
       : find_slot_cycle(SlotKind::Spu, min_c, false, 0u, p, false);
@@ -965,15 +853,18 @@ void VliwProgram::mov_irf(IReg dst, IReg src, uint8_t mask, Pred p) {
     place_load(c_ld, make::ld_mov_irf(dst, src, mask, p));
   }
   record_read(ireg_[src.idx], c); note_loop_read_i(src.idx, c);
+  if (!p.is_always()) { record_read(ireg_[dst.idx], c); note_loop_read_i(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(ireg_[dst.idx], c, 1u, 1u, 1u, 1u, partial);
-  note_loop_write_i(dst.idx, c + 1u);
+  record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
+               lat::kSetIndx, lat::kSetIndx, partial);
+  note_loop_write_i(dst.idx, c + lat::kSetIndx);
 }
 
 void VliwProgram::gen_addr(AdReg dst, uint32_t tid, IReg coord, Pred p) {
   make::check_ad(dst); make::check_tid(tid); make::check_i(coord);
-  const uint32_t min_c = std::max({ireg_[coord.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(adreg_[dst.idx], 7u, false)});
+  uint32_t min_c = std::max({ireg_[coord.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(adreg_[dst.idx], lat::kGenAddr, false)});
+  if (!p.is_always()) min_c = std::max(min_c, adreg_[dst.idx].ready_main);
   const uint32_t c_ld = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   const uint32_t c_st = find_slot_cycle(SlotKind::Store, min_c, false, 0u, p, true);
   uint32_t c = c_st;
@@ -984,20 +875,23 @@ void VliwProgram::gen_addr(AdReg dst, uint32_t tid, IReg coord, Pred p) {
     place_load(c_ld, make::ld_gen_addr(dst, tid, coord, p));
   }
   record_read(ireg_[coord.idx], c); note_loop_read_i(coord.idx, c);
+  if (!p.is_always()) record_read(adreg_[dst.idx], c);
   record_pred_read(p, c);
-  // Hardware verified: gen_addr -> ld_g / st_g = 7 cycles!
-  record_write(adreg_[dst.idx], c, 7u, 7u, 7u, 7u, false);
+  record_write(adreg_[dst.idx], c, lat::kGenAddr, lat::kGenAddr,
+               lat::kGenAddr, lat::kGenAddr, false);
 }
 
 // --- LOAD / STORE Operations ---
 void VliwProgram::ld_mmio(SReg dst, uint32_t mmio_addr) {
   const LoadSlot sl = make::ld_mmio(dst, mmio_addr);
-  const uint32_t min_c = std::max(last_mmio_op_, min_write_cycle(sreg_[dst.idx], 4u, false));
+  const uint32_t min_c = std::max(last_mmio_op_,
+                                  min_write_cycle(sreg_[dst.idx], lat::kLdScalar, false));
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, sl.has_imm, sl.imm, sl.pred, true);
   place_load(c, sl);
   last_mmio_op_ = c + 1u;
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  record_write(sreg_[dst.idx], c, lat::kLdScalar, lat::kSpuToStMmio,
+               lat::kLdScalar, lat::kLdScalar, false);
+  note_loop_write_s(dst.idx, c + lat::kLdScalar);
 }
 
 void VliwProgram::st_mmio(uint32_t mmio_addr, SReg src) {
@@ -1012,14 +906,17 @@ void VliwProgram::st_mmio(uint32_t mmio_addr, SReg src) {
 
 void VliwProgram::ld_g(SReg dst, AdReg ad, Pred p) {
   const LoadSlot sl = make::ld_g(dst, ad, p);
-  const uint32_t min_c = std::max({adreg_[ad.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(sreg_[dst.idx], 4u, false)});
+  uint32_t min_c = std::max({adreg_[ad.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(sreg_[dst.idx], lat::kLdScalar, false)});
+  if (!p.is_always()) min_c = std::max(min_c, sreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   place_load(c, sl);
   record_read(adreg_[ad.idx], c);
+  if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(sreg_[dst.idx], c, 4u, 7u, 4u, 4u, false);
-  note_loop_write_s(dst.idx, c + 4u);
+  record_write(sreg_[dst.idx], c, lat::kLdScalar, lat::kSpuToStMmio,
+               lat::kLdScalar, lat::kLdScalar, false);
+  note_loop_write_s(dst.idx, c + lat::kLdScalar);
 }
 
 void VliwProgram::st_g(AdReg ad, SReg src, Pred p) {
@@ -1035,15 +932,18 @@ void VliwProgram::st_g(AdReg ad, SReg src, Pred p) {
 
 void VliwProgram::ld_tnsr(VReg dst, uint32_t tid, IReg coord, uint8_t flags, Pred p) {
   const LoadSlot sl = make::ld_tnsr(dst, tid, coord, flags, p);
-  const uint32_t min_c = std::max({ireg_[coord.idx].ready_main, pred_read_ready(p),
-                                   last_tnsr_store_,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
+  uint32_t min_c = std::max({ireg_[coord.idx].ready_main, pred_read_ready(p),
+                             last_tnsr_store_,
+                             min_write_cycle(vreg_[dst.idx], lat::kLdTnsr, false)});
+  if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   place_load(c, sl);
   record_read(ireg_[coord.idx], c); note_loop_read_i(coord.idx, c);
+  if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  record_write(vreg_[dst.idx], c, lat::kLdTnsr, lat::kLdTnsr,
+               lat::kToStTnsr, lat::kLdTnsr, false);
+  note_loop_write_v(dst.idx, c + lat::kLdTnsr);
   last_tnsr_load_ = std::max(last_tnsr_load_, c);
 }
 
@@ -1073,14 +973,14 @@ void VliwProgram::ld_l_v(VReg dst, uint32_t vlm_byte_off) {
   const uint32_t slot = vlm_byte_off >> 8u;
   const LoadSlot sl = make::ld_l_v_imm(dst, vlm_byte_off);
   const uint32_t min_c = std::max({vlm_last_write_[slot],
-                                   min_write_cycle(vreg_[dst.idx], 5u, false)});
+                                   min_write_cycle(vreg_[dst.idx], lat::kLdVlm, false)});
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, sl.has_imm, sl.imm, sl.pred, true);
   place_load(c, sl);
   vlm_last_read_[slot] = std::max(vlm_last_read_[slot], c);
   note_loop_read_vlm(slot, c);
-  // Hardware verified via tpc-clang: ld_l_v -> VPU = 5 cycles, ld_l_v -> st_l_v/st_tnsr = 1 cycle.
-  record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, false, /*lat_vlm_st=*/1u);
-  note_loop_write_v(dst.idx, c + 5u);
+  record_write(vreg_[dst.idx], c, lat::kLdVlm, lat::kLdVlm,
+               lat::kToStTnsr, lat::kLdVlm, false, /*lat_vlm_st=*/lat::kToStTnsr);
+  note_loop_write_v(dst.idx, c + lat::kLdVlm);
 }
 
 void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src, Pred p) {
@@ -1095,28 +995,30 @@ void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src, Pred p) {
   place_store(c, sl);
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
   record_pred_read(p, c);
-  vlm_last_write_[slot] = std::max(vlm_last_write_[slot], c + 2u);
-  note_loop_write_vlm(slot, c + 2u);
+  vlm_last_write_[slot] = std::max(vlm_last_write_[slot], c + lat::kStVlmToLdVlm);
+  note_loop_write_vlm(slot, c + lat::kStVlmToLdVlm);
 }
 
 void VliwProgram::mov_vs(VReg dst, SReg src, OpType dt, Pred p) {
   const LoadSlot sl = make::ld_mov_vs(dt, dst, src, p);
   uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                             min_write_cycle(vreg_[dst.idx], 4u, false)});
+                             min_write_cycle(vreg_[dst.idx], lat::kVpuAlu, false)});
   if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   place_load(c, sl);
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
   if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
+               lat::kToStTnsr, lat::kVpuAlu, false);
+  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_vi(VReg dst, uint32_t imm, OpType dt, Pred p) {
   const LoadSlot ld = make::ld_mov_vi(dt, dst, imm, p);
   const VpuSlot vp = make::vpu_mov_imm(dt, dst, imm, p);
-  uint32_t min_c = std::max(pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false));
+  uint32_t min_c = std::max(pred_read_ready(p),
+                            min_write_cycle(vreg_[dst.idx], lat::kVpuAlu, false));
   if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
   // Prefer LOAD slot (keeps VPU free for math!), unless VPU finishes strictly earlier.
   const uint32_t c_ld = find_slot_cycle(SlotKind::Load, min_c, ld.has_imm, ld.imm, p, true);
@@ -1130,8 +1032,9 @@ void VliwProgram::mov_vi(VReg dst, uint32_t imm, OpType dt, Pred p) {
   }
   if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
+               lat::kToStTnsr, lat::kVpuAlu, false);
+  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_vv(VReg dst, VReg src, Pred p) {
@@ -1139,7 +1042,7 @@ void VliwProgram::mov_vv(VReg dst, VReg src, Pred p) {
   const LoadSlot ld = make::ld_mov_vv(dst, src, p);
   const VpuSlot vp = make::vpu_mov_vv(dst, src, p);
   uint32_t min_c = std::max({vreg_[src.idx].ready_main, pred_read_ready(p),
-                             min_write_cycle(vreg_[dst.idx], 4u, false)});
+                             min_write_cycle(vreg_[dst.idx], lat::kVpuAlu, false)});
   if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
   const uint32_t c_ld = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   const uint32_t c_vp = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
@@ -1153,685 +1056,237 @@ void VliwProgram::mov_vv(VReg dst, VReg src, Pred p) {
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
   if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
   record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
+               lat::kToStTnsr, lat::kVpuAlu, false);
+  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_st_partial_reg(SReg src, Pred p) {
   const LoadSlot sl = make::ld_mov_st_partial_reg(src, p);
-  const uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(st_partial_, 2u, false)});
+  uint32_t min_c = std::max({sreg_[src.idx].ready_main, pred_read_ready(p),
+                             min_write_cycle(st_partial_, lat::kStPartial, false)});
+  if (!p.is_always()) min_c = std::max(min_c, st_partial_.ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   place_load(c, sl);
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
+  if (!p.is_always()) { record_read(st_partial_, c); note_loop_read_st_partial(c); }
   record_pred_read(p, c);
-  record_write(st_partial_, c, 2u, 2u, 2u, 2u, false);
-  note_loop_write_st_partial(c + 2u);
+  record_write(st_partial_, c, lat::kStPartial, lat::kStPartial,
+               lat::kStPartial, lat::kStPartial, false);
+  note_loop_write_st_partial(c + lat::kStPartial);
 }
 
 // --- VPU Operations ---
 void VliwProgram::v_add_f32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Add, OpType::F32, dst, a, b, 0u, p);
-  uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                             pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Add, OpType::F32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_add_f32_imm(VReg dst, VReg a, float imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Add, OpType::F32, dst, a, float_to_u32(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Add, OpType::F32, dst, a, float_to_u32(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_sub_f32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Sub, OpType::F32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Sub, OpType::F32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_sub_f32_imm(VReg dst, VReg a, float imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Sub, OpType::F32, dst, a, float_to_u32(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Sub, OpType::F32, dst, a, float_to_u32(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_mul_f32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Mul, OpType::F32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 6u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  // Hardware verified: VPU mul.f32 latency = 6 cycles to VPU, 1 cycle to STORE!
-  record_write(vreg_[dst.idx], c, 6u, 6u, 1u, 6u, false);
-  note_loop_write_v(dst.idx, c + 6u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Mul, OpType::F32, dst, a, b, 0u, p),
+             dst, {a, b}, lat::kVpuFma);
 }
-
 void VliwProgram::v_mul_f32_imm(VReg dst, VReg a, float imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Mul, OpType::F32, dst, a, float_to_u32(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 6u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 6u, 6u, 1u, 6u, false);
-  note_loop_write_v(dst.idx, c + 6u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Mul, OpType::F32, dst, a, float_to_u32(imm), 0u, p),
+             dst, {a}, lat::kVpuFma);
 }
-
 void VliwProgram::v_mac_f32(VReg acc, VReg a, VReg b, bool neg, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Mac, OpType::F32, acc, a, b,
-                                      neg ? vpu_sw::kMacNeg : vpu_sw::kNone, p);
-  // Hardware verified: mac acc reads ready_alt (4 cycles from prior mac), a/b read ready_main (6).
-  const uint32_t acc_ready = p.is_always() ? vreg_[acc.idx].ready_alt : vreg_[acc.idx].ready_main;
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   acc_ready, pred_read_ready(p),
-                                   min_write_cycle(vreg_[acc.idx], 6u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_read(vreg_[acc.idx], c); note_loop_read_v(acc.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[acc.idx], c, 6u, 4u, 1u, 6u, false);
-  note_loop_write_v(acc.idx, c + 6u);
+  emit_vpu_mac(make::vpu_bin_vv(VpuOp::Mac, OpType::F32, acc, a, b,
+                                neg ? vpu_sw::kMacNeg : vpu_sw::kNone, p),
+               acc, {a, b});
 }
-
 void VliwProgram::v_mac_f32_imm(VReg acc, VReg a, float b_imm, bool neg, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Mac, OpType::F32, acc, a, float_to_u32(b_imm),
-                                      neg ? vpu_sw::kMacNeg : vpu_sw::kNone, p);
-  const uint32_t acc_ready = p.is_always() ? vreg_[acc.idx].ready_alt : vreg_[acc.idx].ready_main;
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, acc_ready,
-                                   pred_read_ready(p),
-                                   min_write_cycle(vreg_[acc.idx], 6u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[acc.idx], c); note_loop_read_v(acc.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[acc.idx], c, 6u, 4u, 1u, 6u, false);
-  note_loop_write_v(acc.idx, c + 6u);
+  emit_vpu_mac(make::vpu_bin_vi(VpuOp::Mac, OpType::F32, acc, a, float_to_u32(b_imm),
+                                neg ? vpu_sw::kMacNeg : vpu_sw::kNone, p),
+               acc, {a});
 }
-
 void VliwProgram::v_min_f32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Min, OpType::F32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Min, OpType::F32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_min_f32_imm(VReg dst, VReg a, float imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Min, OpType::F32, dst, a, float_to_u32(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Min, OpType::F32, dst, a, float_to_u32(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_max_f32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Max, OpType::F32, dst, a, b, 0u, p);
-  uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                             pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Max, OpType::F32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_max_f32_imm(VReg dst, VReg a, float imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Max, OpType::F32, dst, a, float_to_u32(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Max, OpType::F32, dst, a, float_to_u32(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_abs_f32(VReg dst, VReg a, Pred p) {
-  const VpuSlot sl = make::vpu_abs_f32(dst, a, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_abs_f32(dst, a, p), dst, {a});
 }
-
 void VliwProgram::v_add_i32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Add, OpType::I32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Add, OpType::I32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_add_i32_imm(VReg dst, VReg a, int32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Add, OpType::I32, dst, a,
-                                      static_cast<uint32_t>(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Add, OpType::I32, dst, a, static_cast<uint32_t>(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_add_i32_s(VReg dst, VReg a, SReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vs(VpuOp::Add, OpType::I32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vs(VpuOp::Add, OpType::I32, dst, a, b, 0u, p),
+             dst, {a}, lat::kVpuAlu, false, &b);
 }
-
 void VliwProgram::v_add_u32_imm(VReg dst, VReg a, uint32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Add, OpType::U32, dst, a, imm, 0u, p);
-  uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                             min_write_cycle(vreg_[dst.idx], 4u, false)});
-  if (!p.is_always()) min_c = std::max(min_c, vreg_[dst.idx].ready_main);
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Add, OpType::U32, dst, a, imm, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_sub_i32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Sub, OpType::I32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Sub, OpType::I32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_sub_i32_imm(VReg dst, VReg a, int32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Sub, OpType::I32, dst, a,
-                                      static_cast<uint32_t>(imm), 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Sub, OpType::I32, dst, a, static_cast<uint32_t>(imm), 0u, p),
+             dst, {a});
 }
-
 void VliwProgram::v_mul_i32_d_imm(DReg dst, VReg a, uint32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_mul_i32_d_imm(dst, a, imm, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.lo().idx], 4u, false),
-                                   min_write_cycle(vreg_[dst.hi().idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.lo().idx], c, 4u, 4u, 1u, 4u, false);
-  record_write(vreg_[dst.hi().idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.lo().idx, c + 4u);
-  note_loop_write_v(dst.hi().idx, c + 4u);
+  emit_vpu_d(make::vpu_mul_i32_d_imm(dst, a, imm, p), dst, a);
 }
-
 void VliwProgram::v_and_u32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::And, OpType::U32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::And, OpType::U32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_and_u32_imm(VReg dst, VReg a, uint32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::And, OpType::U32, dst, a, imm, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::And, OpType::U32, dst, a, imm, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_or_u32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Or, OpType::U32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Or, OpType::U32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_or_u32_imm(VReg dst, VReg a, uint32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Or, OpType::U32, dst, a, imm, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Or, OpType::U32, dst, a, imm, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_xor_u32(VReg dst, VReg a, VReg b, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vv(VpuOp::Xor, OpType::U32, dst, a, b, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   pred_read_ready(p), min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Xor, OpType::U32, dst, a, b, 0u, p), dst, {a, b});
 }
-
 void VliwProgram::v_xor_u32_imm(VReg dst, VReg a, uint32_t imm, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Xor, OpType::U32, dst, a, imm, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Xor, OpType::U32, dst, a, imm, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_shl_i32_imm(VReg dst, VReg a, uint32_t shift, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Shl, OpType::I32, dst, a, shift, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Shl, OpType::I32, dst, a, shift, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_shr_i32_imm(VReg dst, VReg a, uint32_t shift, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Shr, OpType::I32, dst, a, shift, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Shr, OpType::I32, dst, a, shift, 0u, p), dst, {a});
 }
-
 void VliwProgram::v_shr_u32_imm(VReg dst, VReg a, uint32_t shift, Pred p) {
-  const VpuSlot sl = make::vpu_bin_vi(VpuOp::Shr, OpType::U32, dst, a, shift, 0u, p);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, pred_read_ready(p),
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_pred_read(p, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_bin_vi(VpuOp::Shr, OpType::U32, dst, a, shift, 0u, p), dst, {a});
 }
 
 void VliwProgram::v_read_lane_id_32(VReg dst) {
-  const VpuSlot sl = make::vpu_read_lane_id_32(dst);
-  const uint32_t min_c = min_write_cycle(vreg_[dst.idx], 4u, false);
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_read_lane_id_32(dst), dst, {});
 }
 
 void VliwProgram::v_mov_vp_zero(VpReg dst) {
   const VpuSlot sl = make::vpu_mov_vp_zero(dst);
-  const uint32_t min_c = min_write_cycle(vpreg_[dst.idx], 4u, false);
+  const uint32_t min_c = min_write_cycle(vpreg_[dst.idx], lat::kVpuAlu, false);
   const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
   place_vpu(c, sl);
-  record_write(vpreg_[dst.idx], c, 4u, 4u, 4u, 4u, false);
+  record_write(vpreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, false);
 }
 
 void VliwProgram::v_mov_vp_group_imm(VpReg dst, uint8_t group, uint32_t imm) {
   const VpuSlot sl = make::vpu_mov_vp_group_imm(dst, group, imm);
   // Wait for prior mov VP,0 to complete before setting group bits (matches tpc-clang 3-4 cycle spacing).
   const uint32_t min_c = std::max(vpreg_[dst.idx].ready_main,
-                                  min_write_cycle(vpreg_[dst.idx], 4u, false));
+                                  min_write_cycle(vpreg_[dst.idx], lat::kVpuAlu, false));
   const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
   place_vpu(c, sl);
-  record_write(vpreg_[dst.idx], c, 4u, 4u, 4u, 4u, false);
+  record_write(vpreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, false);
 }
 
 void VliwProgram::v_sel(VpuOp sel_op, OpType dt, VReg dst, VReg a, VReg b,
                         VReg c_true, VReg d_false) {
-  const VpuSlot sl = make::vpu_sel_vvvv(sel_op, dt, dst, a, b, c_true, d_false);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   vreg_[c_true.idx].ready_main, vreg_[d_false.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_read(vreg_[c_true.idx], c); note_loop_read_v(c_true.idx, c);
-  record_read(vreg_[d_false.idx], c); note_loop_read_v(d_false.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_sel_vvvv(sel_op, dt, dst, a, b, c_true, d_false),
+             dst, {a, b, c_true, d_false});
 }
-
 void VliwProgram::v_sel_s(VpuOp sel_op, OpType dt, VReg dst, VReg a, SReg b,
                           VReg c_true, VReg d_false) {
-  const VpuSlot sl = make::vpu_sel_vsvv(sel_op, dt, dst, a, b, c_true, d_false);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, sreg_[b.idx].ready_main,
-                                   vreg_[c_true.idx].ready_main, vreg_[d_false.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(sreg_[b.idx], c); note_loop_read_s(b.idx, c);
-  record_read(vreg_[c_true.idx], c); note_loop_read_v(c_true.idx, c);
-  record_read(vreg_[d_false.idx], c); note_loop_read_v(d_false.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_sel_vsvv(sel_op, dt, dst, a, b, c_true, d_false),
+             dst, {a, c_true, d_false}, lat::kVpuAlu, false, &b);
 }
-
 void VliwProgram::v_sel_bi(VpuOp sel_op, OpType dt, VReg dst, VReg a, uint32_t b_imm,
                            VReg c_true, VReg d_false) {
-  const VpuSlot sl = make::vpu_sel_vivv(sel_op, dt, dst, a, b_imm, c_true, d_false);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main,
-                                   vreg_[c_true.idx].ready_main, vreg_[d_false.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[c_true.idx], c); note_loop_read_v(c_true.idx, c);
-  record_read(vreg_[d_false.idx], c); note_loop_read_v(d_false.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_sel_vivv(sel_op, dt, dst, a, b_imm, c_true, d_false),
+             dst, {a, c_true, d_false});
 }
-
 void VliwProgram::v_sel_di(VpuOp sel_op, OpType dt, VReg dst, VReg a, VReg b,
                            VReg c_true, uint32_t d_imm) {
-  const VpuSlot sl = make::vpu_sel_vvvi(sel_op, dt, dst, a, b, c_true, d_imm);
-  const uint32_t min_c = std::max({vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
-                                   vreg_[c_true.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
-  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
-  record_read(vreg_[c_true.idx], c); note_loop_read_v(c_true.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_sel_vvvi(sel_op, dt, dst, a, b, c_true, d_imm),
+             dst, {a, b, c_true});
 }
 
 // --- Conversions, Packs, Unpacks, Cross-Lane Moves ---
 void VliwProgram::v_convert_bf16_to_f32_all(DReg dst, VReg src) {
   make::check_d(dst); make::check_v(src);
-  const VpuSlot sl = make::vpu_convert(OpType::BF16, OpType::F32, true, dst.idx, src.idx);
-  const uint32_t min_c = std::max({vreg_[src.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.lo().idx], 4u, false),
-                                   min_write_cycle(vreg_[dst.hi().idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.lo().idx], c, 4u, 4u, 1u, 4u, false);
-  record_write(vreg_[dst.hi().idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.lo().idx, c + 4u);
-  note_loop_write_v(dst.hi().idx, c + 4u);
+  emit_vpu_d(make::vpu_convert(OpType::BF16, OpType::F32, true, dst.idx, src.idx), dst, src);
 }
-
 void VliwProgram::v_convert_f16_to_f32_all(DReg dst, VReg src) {
   make::check_d(dst); make::check_v(src);
-  const VpuSlot sl = make::vpu_convert(OpType::F16, OpType::F32, true, dst.idx, src.idx);
-  const uint32_t min_c = std::max({vreg_[src.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.lo().idx], 4u, false),
-                                   min_write_cycle(vreg_[dst.hi().idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.lo().idx], c, 4u, 4u, 1u, 4u, false);
-  record_write(vreg_[dst.hi().idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.lo().idx, c + 4u);
-  note_loop_write_v(dst.hi().idx, c + 4u);
+  emit_vpu_d(make::vpu_convert(OpType::F16, OpType::F32, true, dst.idx, src.idx), dst, src);
 }
-
 void VliwProgram::v_convert_f32_to_bf16_all(VReg dst, DReg src) {
   make::check_v(dst); make::check_d(src);
-  const VpuSlot sl = make::vpu_convert(OpType::F32, OpType::BF16, true, dst.idx, src.idx);
-  const uint32_t min_c = std::max({vreg_[src.lo().idx].ready_main, vreg_[src.hi().idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.lo().idx], c); note_loop_read_v(src.lo().idx, c);
-  record_read(vreg_[src.hi().idx], c); note_loop_read_v(src.hi().idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::F32, OpType::BF16, true, dst.idx, src.idx),
+             dst, {src.lo(), src.hi()});
 }
-
 void VliwProgram::v_convert_f32_to_f16_all(VReg dst, DReg src) {
   make::check_v(dst); make::check_d(src);
-  const VpuSlot sl = make::vpu_convert(OpType::F32, OpType::F16, true, dst.idx, src.idx);
-  const uint32_t min_c = std::max({vreg_[src.lo().idx].ready_main, vreg_[src.hi().idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 4u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.lo().idx], c); note_loop_read_v(src.lo().idx, c);
-  record_read(vreg_[src.hi().idx], c); note_loop_read_v(src.hi().idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::F32, OpType::F16, true, dst.idx, src.idx),
+             dst, {src.lo(), src.hi()});
 }
-
 void VliwProgram::v_convert_f32_to_i32(VReg dst, VReg src) {
-  const VpuSlot sl = make::vpu_convert(OpType::F32, OpType::I32, false, dst.idx, src.idx);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::F32, OpType::I32, false, dst.idx, src.idx), dst, {src});
 }
-
 void VliwProgram::v_convert_i32_to_f32(VReg dst, VReg src) {
-  const VpuSlot sl = make::vpu_convert(OpType::I32, OpType::F32, false, dst.idx, src.idx);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::I32, OpType::F32, false, dst.idx, src.idx), dst, {src});
 }
-
 void VliwProgram::v_convert_f32_to_bf16(VReg dst, VReg src) {
-  const VpuSlot sl = make::vpu_convert(OpType::F32, OpType::BF16, false, dst.idx, src.idx);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::F32, OpType::BF16, false, dst.idx, src.idx), dst, {src});
 }
-
 void VliwProgram::v_convert_f8_to_bf16(VReg dst, VReg src) {
-  const VpuSlot sl = make::vpu_convert(OpType::F8_143, OpType::BF16, false, dst.idx, src.idx);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::F8_143, OpType::BF16, false, dst.idx, src.idx), dst, {src});
 }
-
 void VliwProgram::v_convert_bf16_to_f8(VReg dst, VReg src, bool clip_fp) {
-  const VpuSlot sl = make::vpu_convert(OpType::BF16, OpType::F8_143, false, dst.idx, src.idx,
-                                       clip_fp ? vpu_sw::kClipFp : vpu_sw::kNone);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 4u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 4u, 4u, 1u, 4u, false);
-  note_loop_write_v(dst.idx, c + 4u);
+  emit_vpu_v(make::vpu_convert(OpType::BF16, OpType::F8_143, false, dst.idx, src.idx,
+                               clip_fp ? vpu_sw::kClipFp : vpu_sw::kNone),
+             dst, {src});
 }
 
 void VliwProgram::v_pack_stride2(OpType dt, VReg dst, VReg src, uint8_t src_group,
                                  bool is_second_half) {
-  const VpuSlot sl = make::vpu_pack_stride2(dt, dst, src, src_group);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 5u, is_second_half));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  // Hardware verified: pack -> mov_dg/VPU = 5 cycles!
-  record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, is_second_half);
-  note_loop_write_v(dst.idx, c + 5u);
+  emit_vpu_v(make::vpu_pack_stride2(dt, dst, src, src_group),
+             dst, {src}, lat::kVpuPerm, is_second_half);
 }
-
 void VliwProgram::v_unpack_bf16_stride2(VReg dst, VReg src, uint8_t half) {
-  const VpuSlot sl = make::vpu_unpack_bf16_stride2(dst, src, half);
-  const bool partial = (half == 1u);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 5u, partial));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  // Hardware verified: unpack -> mov_dg/VPU = 5 cycles!
-  record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, partial);
-  note_loop_write_v(dst.idx, c + 5u);
+  emit_vpu_v(make::vpu_unpack_bf16_stride2(dst, src, half),
+             dst, {src}, lat::kVpuPerm, half == 1u);
 }
-
 void VliwProgram::v_mov_dg_all(VReg dst, VReg src,
                                uint8_t sdg0, uint8_t sdg1, uint8_t sdg2, uint8_t sdg3,
                                uint8_t weg0, uint8_t weg1, uint8_t weg2, uint8_t weg3,
                                uint32_t lane_mask, uint16_t mode_sw, bool partial_write) {
-  const VpuSlot sl = make::vpu_mov_dg_all(dst, src, sdg0, sdg1, sdg2, sdg3,
-                                          weg0, weg1, weg2, weg3, lane_mask, mode_sw);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 6u, partial_write));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  // Hardware verified: mov_dg -> VPU = 6 cycles, mov_dg -> STORE = 1 cycle!
-  record_write(vreg_[dst.idx], c, 6u, 6u, 1u, 6u, partial_write);
-  note_loop_write_v(dst.idx, c + 6u);
+  emit_vpu_v(make::vpu_mov_dg_all(dst, src, sdg0, sdg1, sdg2, sdg3,
+                                  weg0, weg1, weg2, weg3, lane_mask, mode_sw),
+             dst, {src}, lat::kVpuMovDg, partial_write);
 }
-
 void VliwProgram::v_mov_dg_single(VReg dst, VReg src, uint8_t src_dg, uint8_t dst_dg,
                                   bool wr_lg, bool wr_ug, uint32_t lane_mask,
                                   bool partial_write) {
-  const VpuSlot sl = make::vpu_mov_dg_single(dst, src, src_dg, dst_dg, wr_lg, wr_ug, lane_mask);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 6u, partial_write));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_write(vreg_[dst.idx], c, 6u, 6u, 1u, 6u, partial_write);
-  note_loop_write_v(dst.idx, c + 6u);
+  emit_vpu_v(make::vpu_mov_dg_single(dst, src, src_dg, dst_dg, wr_lg, wr_ug, lane_mask),
+             dst, {src}, lat::kVpuMovDg, partial_write);
 }
-
 void VliwProgram::v_mov_g(VReg dst, VReg src, uint8_t g_en, uint8_t dg_en,
                           uint32_t lane_mask) {
-  const VpuSlot sl = make::vpu_mov_g(dst, src, g_en, dg_en, lane_mask);
-  const uint32_t min_c = std::max(vreg_[src.idx].ready_main,
-                                  min_write_cycle(vreg_[dst.idx], 5u, false));
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  // Hardware verified: mov_g -> VPU = 5 cycles!
-  record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, false);
-  note_loop_write_v(dst.idx, c + 5u);
+  emit_vpu_v(make::vpu_mov_g(dst, src, g_en, dg_en, lane_mask), dst, {src}, lat::kVpuPerm);
 }
-
 void VliwProgram::v_shuffle_f32(VReg dst, VReg src, VReg idx_vec) {
-  const VpuSlot sl = make::vpu_shuffle_f32(dst, src, idx_vec);
-  const uint32_t min_c = std::max({vreg_[src.idx].ready_main, vreg_[idx_vec.idx].ready_main,
-                                   min_write_cycle(vreg_[dst.idx], 5u, false)});
-  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
-  place_vpu(c, sl);
-  record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
-  record_read(vreg_[idx_vec.idx], c); note_loop_read_v(idx_vec.idx, c);
-  // Hardware verified: shuffle -> VPU = 5 cycles!
-  record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, false);
-  note_loop_write_v(dst.idx, c + 5u);
+  emit_vpu_v(make::vpu_shuffle_f32(dst, src, idx_vec), dst, {src, idx_vec}, lat::kVpuPerm);
 }
 
 std::vector<uint8_t> VliwProgram::finalize(bool enable_compress) {

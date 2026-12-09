@@ -631,33 +631,27 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     }
   }
 
-  // 1f-vlm-red. 5-reduction RowReduce forcing VLM-backed accumulators under 2x unroll:
-  //             verifies Tile-1 predication (`SP1 = c+128 < cols_full`) holds identically
-  //             for both VRF and VLM accumulators across single-tile (128), multi-iter
-  //             odd-tile (384), and masked-tail (400) widths via normal launch_row_reduce.
+  // 1f-vlm-red. 8-reduction RowReduce forcing VLM-backed accumulators under 2x unroll:
+  //             even after cold row scalars are evicted to VLM first, 8 reductions
+  //             require 16 accumulator slots while 14 fit in VRF (32 - 4 rmasks - 14 headroom),
+  //             so reduction 7 spills to VLM. Verifies Tile-1 predication (`SP1 = c+128 < cols_full`)
+  //             holds identically for both VRF and VLM accumulators across single-tile (128),
+  //             multi-iter odd-tile (384), and masked-tail (400) widths via normal launch_row_reduce.
   {
-    RowReduceBuilder rb("test06_vlm_acc_5red");
+    constexpr int kNumReds = 8;
+    RowReduceBuilder rb("test06_vlm_acc_8red");
     Val x = rb.input(DType::FP32, Broadcast::Full2D);
-    // Construct distinct row-uniform scalars so persistent slots push accumulators 2..4 to VLM.
     Val b0 = rb.add(rb.scalar_f32(), rb.constant(1.0f));  // 10 + 1 = 11
-    Val b1 = rb.add(b0, rb.constant(0.0f));
-    Val b2 = rb.add(b0, rb.constant(2.0f));               // 13
-    Val b3 = rb.add(b0, rb.constant(4.0f));               // 15
-    Val b4 = rb.add(b0, rb.constant(6.0f));               // 17
-    Val r0 = rb.reduce_sum(rb.add(x, b0));                // cols * 12
-    Val r1 = rb.reduce_sum(rb.add(x, b1));                // cols * 12
-    Val r2 = rb.reduce_sum(rb.add(x, b2));                // cols * 14
-    Val r3 = rb.reduce_sum(rb.add(x, b3));                // cols * 16
-    Val r4 = rb.reduce_sum(rb.add(x, b4));                // cols * 18
-    rb.output_row_scalar(r0, DType::FP32);
-    rb.output_row_scalar(r1, DType::FP32);
-    rb.output_row_scalar(r2, DType::FP32);
-    rb.output_row_scalar(r3, DType::FP32);
-    rb.output_row_scalar(r4, DType::FP32);
+    float per_elem[kNumReds];
+    for (int k = 0; k < kNumReds; ++k) {
+      Val bk = (k == 0) ? b0 : rb.add(b0, rb.constant(static_cast<float>(k * 2)));
+      Val rk = rb.reduce_sum(rb.add(x, bk));
+      rb.output_row_scalar(rk, DType::FP32);
+      per_elem[k] = 12.0f + static_cast<float>(k * 2);
+    }
     const auto spec = rb.build();
 
     bool all_ok = true;
-    const float per_elem[5] = {12.0f, 12.0f, 14.0f, 16.0f, 18.0f};
     for (uint32_t cols : {128u, 384u, 400u}) {
       std::vector<float> h_in(cols, 1.0f);
       const float qnan = std::numeric_limits<float>::quiet_NaN();
@@ -665,7 +659,7 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
       dev.copy_h2d(d_in.addr(), h_in.data(), static_cast<size_t>(cols) * 4u);
       std::vector<Buffer> d_outs;
       std::vector<AddrRef> out_addrs;
-      for (int k = 0; k < 5; ++k) {
+      for (int k = 0; k < kNumReds; ++k) {
         d_outs.push_back(dev.alloc_hbm(256u));  // 256B-aligned row scalar output
         dev.copy_h2d(d_outs.back().addr(), &qnan, 4u);
         out_addrs.push_back(d_outs.back().addr());
@@ -676,7 +670,7 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
                         1u, cols, {SrfArg::f32(10.0f)});
       stream.sync();
 
-      for (int k = 0; k < 5; ++k) {
+      for (int k = 0; k < kNumReds; ++k) {
         float got = 0.0f;
         dev.copy_d2h(&got, d_outs[static_cast<size_t>(k)].addr(), 4u);
         const float expected = static_cast<float>(cols) * per_elem[k];
@@ -684,14 +678,14 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
           char buf[160];
           std::snprintf(buf, sizeof(buf), "1x%u out[%d]: got=%g expected=%g",
                         cols, k, got, expected);
-          fail_msg("1f-vlm-red. VLM-backed 5-reduction predication", buf);
+          fail_msg("1f-vlm-red. VLM-backed 8-reduction predication", buf);
           all_ok = false;
         }
       }
     }
     if (all_ok) {
-      std::printf("  [PASS] %-44s (1x128/384/400 all 5 VRF+VLM reductions exact)\n",
-                  "1f-vlm-red. VLM-backed 5-reduction predication");
+      std::printf("  [PASS] %-44s (1x128/384/400 all 8 VRF+VLM reductions exact)\n",
+                  "1f-vlm-red. VLM-backed 8-reduction predication");
     }
   }
 

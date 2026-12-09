@@ -118,6 +118,45 @@ inline uint32_t float_to_u32(float v) {
   return u;
 }
 
+// =============================================================================
+// Single-Source Gaudi2 (HL-225) Hardware Pipeline Latency Table (cycles)
+// =============================================================================
+// Verified against Intel/Habana `tpc-clang -O2 -march=gaudi2` and Mod 2 silicon.
+// Shared by both Layer 1a (`VliwProgram` scoreboard) and Layer 1b (`VliwBlock` DAG).
+namespace lat {
+// SPU / IRF / ADRF / Predicate latencies
+constexpr uint32_t kSpuAlu        = 4u;  // SPU ALU/mov/convert -> SPU/LOAD/VPU
+constexpr uint32_t kSpuMulF32     = 6u;  // SPU mul.f32 -> SPU/LOAD/VPU
+constexpr uint32_t kSpuToStMmio   = 7u;  // SPU -> st_l mmio (exact prologue timing)
+constexpr uint32_t kSpuCmpToPred  = 1u;  // SPU cmp -> predicated SPU/VPU/LD/ST
+constexpr uint32_t kSpuCmpToJmpr  = 2u;  // SPU cmp -> predicated jmpr
+constexpr uint32_t kSpuCmpToLoop  = 3u;  // SPU cmp -> predicated hardware loop
+constexpr uint32_t kAddIrf        = 3u;  // SPU add.i32 IRF -> mov_irf_dim / IRF consumer
+constexpr uint32_t kSetIndx       = 1u;  // set_indx / mov_irf -> ld_tnsr / st_tnsr / gen_addr
+constexpr uint32_t kGenAddr       = 7u;  // gen_addr -> ld_g / st_g
+
+// LOAD / STORE / VLM / Special register latencies
+constexpr uint32_t kLdScalar      = 4u;  // ld_g / ld_l mmio -> SPU/LOAD
+constexpr uint32_t kLdTnsr        = 4u;  // ld_tnsr -> VPU
+constexpr uint32_t kLdVlm         = 5u;  // ld_l_v -> VPU
+constexpr uint32_t kStVlmToLdVlm  = 2u;  // st_l_v -> ld_l_v / st_l_v (same 256B slot)
+constexpr uint32_t kStPartial     = 2u;  // mov ST_PARTIAL_REG -> st_tnsr partial
+constexpr uint32_t kToStTnsr      = 1u;  // VPU / LOAD -> st_tnsr (and LOAD -> st_l_v)
+
+// VPU latencies
+constexpr uint32_t kVpuAlu        = 4u;  // VPU add/sub/min/max/abs/bitops/sel/mov/convert/VP
+constexpr uint32_t kVpuPerm       = 5u;  // VPU pack/unpack/mov_g/shuffle -> VPU
+constexpr uint32_t kVpuFma        = 6u;  // VPU mul.f32 / mac.f32 -> general VPU consumer
+constexpr uint32_t kVpuMacAccFwd  = 4u;  // VPU mac.f32 acc -> unconditional mac.f32 acc
+constexpr uint32_t kVpuMovDg      = 6u;  // VPU mov_dg -> VPU
+
+// Gaudi2 VLM store (`st_l_v`) reads VRF 2 cycles earlier than `st_tnsr`:
+// 4-cyc VPU -> 1, 5-cyc (pack/unpack/shuffle/mov_g) -> 2, 6-cyc (mul/mac/mov_dg) -> 3.
+constexpr uint32_t vpu_to_st_vlm(uint32_t wb_lat) {
+  return (wb_lat > 4u) ? (wb_lat - 3u) : kToStTnsr;
+}
+}  // namespace lat
+
 // Gaudi2 hardware OpType encoding (4-bit).
 enum class OpType : uint8_t {
   F32    = 0x0,

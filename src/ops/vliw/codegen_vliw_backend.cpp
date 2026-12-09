@@ -153,7 +153,13 @@ class PersistentStore {
     const uint32_t id = static_cast<uint32_t>(slots_.size());
     PersistSlot s{};
     s.is_acc = is_acc;
-    if (pool_.num_free() > 14u || (is_acc && pool_.num_free() > 10u)) {
+    // Hot inner-loop reduction accumulators take VRF priority over cold row-uniform
+    // scalars: when headroom is tight, evict an already-materialized cold scalar to
+    // VLM first so hot accumulators stay in VRF with zero inner-loop VLM stores.
+    if (is_acc && pool_.num_free() <= 14u) {
+      (void)spill_one(/*allow_acc=*/false);
+    }
+    if (pool_.num_free() > 14u) {
       s.kind = PersistSlot::Kind::Vrf;
       s.vreg = pool_.alloc_temp();
     } else {
@@ -167,28 +173,7 @@ class PersistentStore {
   // Ensure at least `min_free` VRFs remain free for upcoming inner-loop VliwBlocks.
   void ensure_headroom(uint32_t min_free) {
     while (pool_.num_free() < min_free) {
-      int victim = -1;
-      // Prefer spilling non-accumulator row scalars first.
-      for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].kind == PersistSlot::Kind::Vrf && !slots_[i].is_acc) {
-          victim = static_cast<int>(i);
-          break;
-        }
-      }
-      if (victim < 0) {
-        for (size_t i = 0; i < slots_.size(); ++i) {
-          if (slots_[i].kind == PersistSlot::Kind::Vrf) {
-            victim = static_cast<int>(i);
-            break;
-          }
-        }
-      }
-      if (victim < 0) break;
-      auto& s = slots_[static_cast<size_t>(victim)];
-      s.vlm_off = pool_.alloc_vlm_slot();
-      p_.st_l_v(s.vlm_off, s.vreg);
-      pool_.free(s.vreg);
-      s.kind = PersistSlot::Kind::Vlm;
+      if (!spill_one(/*allow_acc=*/true)) break;
     }
   }
 
@@ -203,6 +188,32 @@ class PersistentStore {
   const PersistSlot& get(uint32_t id) const { return slots_.at(id); }
 
  private:
+  bool spill_one(bool allow_acc) {
+    int victim = -1;
+    // Prefer spilling cold non-accumulator row scalars first.
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].kind == PersistSlot::Kind::Vrf && !slots_[i].is_acc) {
+        victim = static_cast<int>(i);
+        break;
+      }
+    }
+    if (victim < 0 && allow_acc) {
+      for (size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].kind == PersistSlot::Kind::Vrf) {
+          victim = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    if (victim < 0) return false;
+    auto& s = slots_[static_cast<size_t>(victim)];
+    s.vlm_off = pool_.alloc_vlm_slot();
+    p_.st_l_v(s.vlm_off, s.vreg);
+    pool_.free(s.vreg);
+    s.kind = PersistSlot::Kind::Vlm;
+    return true;
+  }
+
   VliwProgram& p_;
   VrfPool& pool_;
   std::vector<PersistSlot> slots_;

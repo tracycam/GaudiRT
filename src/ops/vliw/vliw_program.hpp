@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -245,6 +246,17 @@ class VliwProgram {
   void place_spu(uint32_t c, const SpuSlot& s);
   void place_vpu(uint32_t c, const VpuSlot& s);
   void place_store(uint32_t c, const StoreSlot& s);
+
+  // Generic hardware-scoreboarded emitters (shared across all SPU & VPU ops;
+  // uniformly enforce `!pred.is_always()` implicit dst-read tracking & `lat::*`).
+  void emit_spu_s(const SpuSlot& sl, SReg dst, std::initializer_list<SReg> srcs,
+                  uint32_t s_lat = lat::kSpuAlu);
+  void emit_spu_cmp(const SpuSlot& sl, SpReg dst, SReg a, SReg b);
+  void emit_vpu_v(const VpuSlot& sl, VReg dst, std::initializer_list<VReg> vsrcs,
+                  uint32_t v_lat = lat::kVpuAlu, bool partial = false,
+                  const SReg* s_src = nullptr);
+  void emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_list<VReg> vsrcs);
+  void emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat = lat::kVpuAlu);
 
   uint32_t min_write_cycle(const RegState& r, uint32_t new_wb_lat, bool partial) const;
   void record_read(RegState& r, uint32_t c);

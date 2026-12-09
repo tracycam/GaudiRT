@@ -1589,9 +1589,30 @@ void test_gaudi2_vliw_asm() {
     CHECK(pbytes.size() == 32u &&
               std::memcmp(pbytes.data(), gold_st_l_v_pred.data(), 32u) == 0,
           "Predicated st_l_v 0x100, V1, SP1 matches tpc-clang -cc1as bit-for-bit");
+
+    // Uniform predicated-dst read hazard tracking across all SPU & VPU emitters:
+    // a predicated op must wait for prior in-flight write to `dst` (e.g., 6-cycle mul -> sub/mul/min).
+    VliwProgram pdst;
+    pdst.v_mul_f32(VReg{0}, VReg{1}, VReg{2});
+    pdst.v_sub_f32(VReg{0}, VReg{3}, VReg{4}, Pred::sp(SpReg{1}));
+    CHECK(pdst.num_bundles() == 7u,
+          "Predicated v_sub_f32 waits full 6 cycles for prior mul.f32 write to dst");
+
+    VliwProgram pdst_mul;
+    pdst_mul.v_mul_f32(VReg{0}, VReg{1}, VReg{2});
+    pdst_mul.v_mul_f32(VReg{0}, VReg{3}, VReg{4}, Pred::sp(SpReg{1}));
+    CHECK(pdst_mul.num_bundles() == 7u,
+          "Predicated v_mul_f32 waits full 6 cycles for prior mul.f32 write to dst");
+
+    VliwProgram pdst_spu;
+    pdst_spu.s_mul_f32(SReg{0}, SReg{1}, SReg{2});
+    pdst_spu.s_add_i32(SReg{0}, SReg{3}, SReg{4}, Pred::sp(SpReg{1}));
+    CHECK(pdst_spu.num_bundles() == 7u,
+          "Predicated s_add_i32 waits full 6 cycles for prior s_mul_f32 write to dst");
   }
 
-  // 2e. Host compilation regression for dual FP8_143 outputs & 5-reduction VLM-spilled RowReduce.
+  // 2e. Host compilation regression for dual FP8_143 outputs, 5-red hot-VRF RowReduce,
+  //     and 8-reduction VLM-spilled RowReduce under 2x unroll.
   {
     PointwiseBuilder pb("dual_fp8_outputs_host");
     Val x = pb.input(DType::FP32);
@@ -1601,22 +1622,27 @@ void test_gaudi2_vliw_asm() {
     CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
           "Dual FP8_143 Pointwise compiles cleanly with tile-major ST_PARTIAL_REG");
 
-    RowReduceBuilder rb("vlm_acc_5red_host");
-    Val rx = rb.input(DType::FP32);
-    Val bias = rb.add(rb.scalar_f32(), rb.constant(1.0f));
-    Val s0 = rb.reduce_sum(rb.add(rx, bias));
-    Val s1 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(1.0f))));
-    Val s2 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(2.0f))));
-    Val s3 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(3.0f))));
-    Val s4 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(4.0f))));
-    rb.output_row_scalar(s0, DType::FP32);
-    rb.output_row_scalar(s1, DType::FP32);
-    rb.output_row_scalar(s2, DType::FP32);
-    rb.output_row_scalar(s3, DType::FP32);
-    rb.output_row_scalar(s4, DType::FP32);
-    const auto rbin = compile_codegen_vliw(rb.build());
-    CHECK(!rbin.empty() && (rbin.size() % 32u) == 0u,
-          "5-reduction VLM-spilled RowReduce compiles cleanly with predicated VLM stores");
+    RowReduceBuilder rb5("vrf_acc_5red_host");
+    Val rx5 = rb5.input(DType::FP32);
+    Val bias5 = rb5.add(rb5.scalar_f32(), rb5.constant(1.0f));
+    for (int k = 0; k < 5; ++k) {
+      Val bk = (k == 0) ? bias5 : rb5.add(bias5, rb5.constant(static_cast<float>(k)));
+      rb5.output_row_scalar(rb5.reduce_sum(rb5.add(rx5, bk)), DType::FP32);
+    }
+    const auto rbin5 = compile_codegen_vliw(rb5.build());
+    CHECK(!rbin5.empty() && (rbin5.size() % 32u) == 0u,
+          "5-reduction RowReduce keeps hot accumulators in VRF by evicting cold scalars");
+
+    RowReduceBuilder rb8("vlm_acc_8red_host");
+    Val rx8 = rb8.input(DType::FP32);
+    Val bias8 = rb8.add(rb8.scalar_f32(), rb8.constant(1.0f));
+    for (int k = 0; k < 8; ++k) {
+      Val bk = (k == 0) ? bias8 : rb8.add(bias8, rb8.constant(static_cast<float>(k * 2)));
+      rb8.output_row_scalar(rb8.reduce_sum(rb8.add(rx8, bk)), DType::FP32);
+    }
+    const auto rbin8 = compile_codegen_vliw(rb8.build());
+    CHECK(!rbin8.empty() && (rbin8.size() % 32u) == 0u,
+          "8-reduction VLM-spilled RowReduce compiles cleanly with predicated VLM stores");
   }
 
   // 3. Direct VLIW emission for all Pointwise + RowReduce IR ops, dtypes, broadcasts, & VLM spill!
