@@ -615,22 +615,34 @@ void test_attention_and_argmax_plan() {
     cfg.num_tokens = 512;
     const auto h512_fp8 = MoePlan::plan(cfg);
     CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h512_fp8.mme_cap == 64u && h512_fp8.mme_deq_w13_grp == 4u &&
-              h512_fp8.mme_deq_w2_grp == 8u && h512_fp8.fits_in_sram &&
-              h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
-          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, 4/8 FP8 ping-pong, <=48 MiB SRAM)");
+              h512_fp8.mme_cap == 64u && h512_fp8.mme_chunk_experts == 32u &&
+              h512_fp8.mme_zero_overflow &&
+              h512_fp8.mme_deq_w13_grp == 4u && h512_fp8.mme_deq_w2_grp == 8u &&
+              h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
+          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, B=32, zero-ovf pruned, <=48 MiB SRAM)");
 
-    // Verify Region A mme_x_fp8/x_scale disjoint from Phase 2 & Phase 3, and Phase 3 x_f32
-    // strictly disjoint from BOTH inter_act and scatter-final's live chunk_dn!
+    // Verify zero-overflow Phase 3 pruning on h512_fp8 (0 bytes for group_meta/pair_map/inter_act/
+    // pair_out/x_buf) AND keep Phase 3 disjointness verified on an unpruned overflow BlockFP8 plan!
     {
-      const size_t ia_bytes = static_cast<size_t>(h512_fp8.max_pairs) * h512_fp8.i_pad * 4u;
+      CHECK(h512_fp8.layout.group_meta_off == 0u && h512_fp8.layout.pair_map_off == 0u &&
+                h512_fp8.layout.inter_act_off == 0u && h512_fp8.layout.pair_out_off == 0u &&
+                h512_fp8.layout.x_buf_off == 0u &&
+                h512_fp8.layout.x_scale_off >= h512_fp8.layout.mme_x_fp8_off + 512u * 2048u &&
+                h512_fp8.layout.mme_out_acc_off >= h512_fp8.layout.x_scale_off + 512u * 4u,
+            "BlockFP8 zero-overflow HybridMme prunes Phase 3 & keeps Region A disjoint");
+      MoeConfig fp8_ovf = cfg;
+      fp8_ovf.num_tokens = 512;
+      fp8_ovf.exec_mode = MoeExecMode::HybridMme;
+      fp8_ovf.mme_capacity = 1u;  // Clamped -> mme_zero_overflow == false (Phase 3 active!)
+      const auto p_fp8_ovf = MoePlan::plan(fp8_ovf, 0u);
+      const size_t ia_bytes = static_cast<size_t>(p_fp8_ovf.max_pairs) * p_fp8_ovf.i_pad * 4u;
       const size_t dn_bytes =
-          static_cast<size_t>(h512_fp8.mme_chunk_experts) * h512_fp8.mme_cap * 2048u * 4u;
-      CHECK(h512_fp8.layout.x_scale_off >= h512_fp8.layout.mme_x_fp8_off + 512u * 2048u &&
-                h512_fp8.layout.mme_out_acc_off >= h512_fp8.layout.x_scale_off + 512u * 4u &&
-                h512_fp8.layout.x_buf_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
-                h512_fp8.layout.x_buf_off >= h512_fp8.layout.mme_chunk_dn_off + dn_bytes,
-            "BlockFP8 HybridMme Region A FP8 x_fp8/x_scale & Phase 3 x_f32 strictly disjoint");
+          static_cast<size_t>(p_fp8_ovf.mme_chunk_experts) * p_fp8_ovf.mme_cap * 2048u * 4u;
+      CHECK(!p_fp8_ovf.mme_zero_overflow &&
+                p_fp8_ovf.layout.pair_out_off > 0u && p_fp8_ovf.layout.x_buf_off > 0u &&
+                p_fp8_ovf.layout.x_buf_off >= p_fp8_ovf.layout.inter_act_off + ia_bytes &&
+                p_fp8_ovf.layout.x_buf_off >= p_fp8_ovf.layout.mme_chunk_dn_off + dn_bytes,
+            "BlockFP8 unpruned overflow HybridMme keeps Phase 3 x_f32 strictly disjoint");
     }
 
     // EP=4 shard load estimation: expected tokens/expert is global (T*K/num_experts),
@@ -674,12 +686,19 @@ void test_attention_and_argmax_plan() {
       }
     }
 
-    // T=1024 exceeds 48 MiB SRAM -> fits_in_sram == false (requires explicit hbm_workspace)
+    // With zero-overflow Phase 3 pruning, T=1024 & T=2048 BlockFP8 now fit inside <= 48 MiB SRAM,
+    // while T=4096 exceeds 48 MiB SRAM and drops from 370.55 MiB to ~241.58 MiB!
     cfg.num_tokens = 1024;
     const auto p1024 = MoePlan::plan(cfg);
-    CHECK(p1024.resolved_mode == MoeExecMode::HybridMme &&
-              !p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
-          "Qwen3-30B-A3B T=1024 keeps HybridMme and cleanly signals fits_in_sram == false");
+    CHECK(p1024.resolved_mode == MoeExecMode::HybridMme && p1024.mme_zero_overflow &&
+              p1024.fits_in_sram && p1024.workspace_bytes <= 48ull * 1024 * 1024,
+          "Qwen3-30B-A3B BlockFP8 T=1024 fits <=48 MiB SRAM once dead Phase 3 is pruned");
+    cfg.num_tokens = 4096;
+    const auto p4096_fp8 = MoePlan::plan(cfg);
+    CHECK(p4096_fp8.resolved_mode == MoeExecMode::HybridMme && p4096_fp8.mme_zero_overflow &&
+              !p4096_fp8.fits_in_sram && p4096_fp8.workspace_bytes < 250ull * 1024 * 1024 &&
+              p4096_fp8.layout.pair_out_off == 0u && p4096_fp8.layout.group_meta_off == 0u,
+          "Qwen3-30B-A3B BlockFP8 T=4096 prunes Phase 3 (~241.6 MiB < 250 MiB, fits_in_sram=false)");
 
     // Fail-fast guards: BlockFP8_128 inter_dim%64!=0 & FP8 MME K%16!=0, BF16 MME K%8!=0, EP range
     MoeConfig bad = cfg;
@@ -752,30 +771,36 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.mme_w_slot1_off > mx512.layout.mme_w_slot0_off,
             "MXFP4 T=512 Auto picks HybridMme 2-slot FP8 SRAM Ping-Pong (w13g=4,w2g=8) <= 48 MiB");
 
-      // Pre-quantized FP8 x_buf + x_scale + pre-scanned tile flags live in Region A (strictly
-      // before Phase 2/3 shared_base), while Phase 3 inter_act + inter_scale live in shared_base!
-      const size_t ia512 = static_cast<size_t>(mx512.max_pairs) * mx512.i_pad * 1u;
+      // Pre-quantized FP8 x_buf + x_scale + pre-scanned tile flags live in Region A;
+      // zero-overflow plans prune Phase 3 (group_meta/pair_map/inter_act/inter_scale/pair_out == 0)
+      // and upgrade T=512 to B=32 inside 48 MiB SRAM!
       const size_t fbytes = 128ull * 64u * sizeof(int32_t);
       CHECK(mx512.layout.x_scale_off >= mx512.layout.x_buf_off + 512u * 2048u &&
                 mx512.layout.mme_mx4_flags13_off >= mx512.layout.x_scale_off + 512u * 4u &&
                 mx512.layout.mme_mx4_flags2_off >= mx512.layout.mme_mx4_flags13_off + fbytes &&
                 mx512.layout.mme_out_acc_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
-                mx512.layout.inter_act_off >= mx512.layout.mme_mx4_flags2_off + fbytes &&
-                mx512.layout.inter_scale_off >= mx512.layout.inter_act_off + ia512 &&
+                mx512.layout.group_meta_off == 0u && mx512.layout.pair_map_off == 0u &&
+                mx512.layout.inter_act_off == 0u && mx512.layout.inter_scale_off == 0u &&
+                mx512.layout.pair_out_off == 0u &&
+                mx512.mme_chunk_experts == 32u &&
                 mx512.mme_cap == 64u && mx512.mme_num_tiles == 190u && mx512.mme_zero_overflow,
-            "MXFP4 HybridMme Region A x_buf/x_scale/flags disjoint & V_max=190 zero-overflow");
+            "MXFP4 HybridMme T=512 prunes Phase 3, upgrades to B=32 in SRAM & keeps Region A disjoint");
 
       // Decoupled tile_m / V_max at T=4096 (P=32768, E=128):
-      //   - Auto: tile_m=320 (~mu+3*sigma), V_worst=128+floor(32640/320)=230, zero-overflow!
+      //   - Auto: tile_m=320 (~mu+3*sigma), V_worst=128+floor(32640/320)=230, zero-overflow pruned
+      //     (drops workspace from 298.98 MiB -> 241.64 MiB)!
       //   - Explicit cap=128: V_worst=128+floor(32640/128)=383 (exact pigeonhole bound), zero-overflow!
-      //   - Op-budget clamp: T=256 cap=1 -> v_worst=2048 clamped to <=1792 -> mme_zero_overflow=false!
+      //   - Op-budget clamp: T=512 cap=1 -> v_worst clamped -> mme_zero_overflow=false (keeps Phase 3)!
       MoeConfig mx4k = mx;
       mx4k.num_tokens = 4096;
       const auto p4k_auto = MoePlan::plan(mx4k);
       CHECK(p4k_auto.resolved_mode == MoeExecMode::HybridMme &&
                 p4k_auto.mme_cap == 320u && p4k_auto.mme_num_tiles == 230u &&
-                p4k_auto.mme_zero_overflow && !p4k_auto.fits_in_sram,
-            "MXFP4 T=4096 Auto decouples tile_m=320, V_max=230 (proven zero-overflow)");
+                p4k_auto.mme_zero_overflow && !p4k_auto.fits_in_sram &&
+                p4k_auto.workspace_bytes < 250ull * 1024 * 1024 &&
+                p4k_auto.layout.group_meta_off == 0u && p4k_auto.layout.pair_map_off == 0u &&
+                p4k_auto.layout.inter_act_off == 0u && p4k_auto.layout.pair_out_off == 0u,
+            "MXFP4 T=4096 Auto decouples tile_m=320, V_max=230 & prunes Phase 3 (~241.6 MiB)");
       mx4k.mme_capacity = 128u;
       const auto p4k_128 = MoePlan::plan(mx4k);
       CHECK(p4k_128.mme_cap == 128u && p4k_128.mme_num_tiles == 383u &&
@@ -786,9 +811,13 @@ void test_attention_and_argmax_plan() {
       mx_ovf_cap.exec_mode = MoeExecMode::HybridMme;
       mx_ovf_cap.mme_capacity = 1u;
       const auto p_clamped = MoePlan::plan(mx_ovf_cap);
+      const size_t ia_cl = static_cast<size_t>(p_clamped.max_pairs) * p_clamped.i_pad * 1u;
       CHECK(p_clamped.mme_cap == 1u && p_clamped.mme_num_tiles < 4096u &&
-                !p_clamped.mme_zero_overflow,
-            "MXFP4 T=512 cap=1 clamps V_max to graph op budget (mme_zero_overflow=false)");
+                !p_clamped.mme_zero_overflow &&
+                p_clamped.layout.inter_act_off >= p_clamped.layout.mme_mx4_flags2_off + fbytes &&
+                p_clamped.layout.inter_scale_off >= p_clamped.layout.inter_act_off + ia_cl &&
+                p_clamped.layout.pair_out_off > 0u,
+            "MXFP4 T=512 cap=1 clamps V_max & preserves disjoint Phase 3 overflow layout");
       MoeConfig bf4k = cfg;
       bf4k.quant_mode = MoeQuantMode::BF16;
       bf4k.num_tokens = 512;

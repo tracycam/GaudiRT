@@ -401,9 +401,10 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
 //                     In-place `residual == out` (and even `x_bf16 == residual == out`) is
 //                     supported cleanly when sharing the same fixed address or the same PatchSlot.
 //                     Distinct PatchSlots bound to overlapping residual/out addresses at launch()
-//                     are rejected on both engines by L0's intra-op alias guard; on HybridMme,
-//                     distinct PatchSlots for x_bf16/out bound to overlapping addresses are also
-//                     rejected at launch() by L0's inter-op alias guard.
+//                     are rejected on both engines by L0's intra-op alias guard; on HybridMme
+//                     plans with an active overflow x-backup (BF16 / unpruned BlockFP8), distinct
+//                     PatchSlots for x_bf16/out bound to overlapping addresses are also rejected
+//                     at launch() by L0's inter-op alias guard.
 void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                const MoePlan& plan,
                AddrRef x_bf16,

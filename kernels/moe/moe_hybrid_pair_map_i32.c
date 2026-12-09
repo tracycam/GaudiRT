@@ -12,7 +12,11 @@ void main(tensor topk_ids, tensor mme_tok,
           tensor part_off, tensor exp_plan,
 #endif
           tensor mme_pair_slot, tensor ovf_pair_map,
-          int local_begin, int local_experts, int mme_cap) {
+          int local_begin, int local_experts, int mme_cap
+#ifdef MOE_PAIR_MAP_VTILE
+          , int init_ovf_map
+#endif
+          ) {
   const int top_k = get_dim_size(topk_ids, 0);
   const int num_tokens = get_dim_size(topk_ids, 1);
   const unsigned u_local_experts = (unsigned)local_experts;
@@ -91,7 +95,9 @@ void main(tensor topk_ids, tensor mme_tok,
         MAP_EID_O1(e0, 0); MAP_EID_O1(e1, 1); MAP_EID_O1(e2, 2); MAP_EID_O1(e3, 3);
         MAP_EID_O1(e4, 4); MAP_EID_O1(e5, 5); MAP_EID_O1(e6, 6); MAP_EID_O1(e7, 7);
         v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-        v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+        if (init_ovf_map != 0) {
+          v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+        }
       }
     } else {
       for (int tok = t_beg; tok < t_end; ++tok) {
@@ -110,7 +116,9 @@ void main(tensor topk_ids, tensor mme_tok,
           MAP_EID_O1(e0, k);
         }
         v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-        v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+        if (init_ovf_map != 0) {
+          v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+        }
       }
     }
     #undef MAP_EID_O1
@@ -141,7 +149,9 @@ void main(tensor topk_ids, tensor mme_tok,
       }
     }
     v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-    v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+    if (init_ovf_map != 0) {
+      v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+    }
   }
 #else
   const int5 beg = get_index_space_offset();

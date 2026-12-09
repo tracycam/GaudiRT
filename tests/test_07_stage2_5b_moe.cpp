@@ -1122,14 +1122,28 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         } catch (const std::invalid_argument&) {
           threw_partial = true;
         }
-        // On HybridMme, also verify distinct PatchSlots (px, ph) bound to same addr are rejected!
+        // On HybridMme with an active overflow x-backup (e.g. BF16 HybridMme where k_cast_ovf
+        // runs concurrently with scatter_final), distinct PatchSlots (px, ph) bound to the same
+        // address MUST be rejected at launch() by L0's inter-op alias guard!
         bool threw_x_alias = true;
         if (em == MoeExecMode::HybridMme) {
           threw_x_alias = false;
+          MoeConfig ci_bf = ci;
+          ci_bf.quant_mode = MoeQuantMode::BF16;
+          const auto pi_bf = MoePlan::plan(ci_bf);
+          stream.begin_capture();
+          AddrRef px_bf = stream.param_addr(0);
+          AddrRef ph_bf = stream.param_addr(0);
+          moe_block(stream, cache, sram, pi_bf,
+                    px_bf, d_wr.addr(), d_bias.addr(),
+                    d_w13_bf16.addr(), AddrRef{},
+                    d_w2_bf16.addr(), AddrRef{},
+                    /*residual=*/ph_bf, /*out=*/ph_bf);
+          auto ex_ip_bf = stream.end_capture();
           try {
-            ex_ip.set_addr(px, d_h.addr());
-            ex_ip.set_addr(ph, d_h.addr());
-            stream.launch(ex_ip);
+            ex_ip_bf.set_addr(px_bf, d_h.addr());
+            ex_ip_bf.set_addr(ph_bf, d_h.addr());
+            stream.launch(ex_ip_bf);
           } catch (const std::invalid_argument&) {
             threw_x_alias = true;
           }
@@ -1710,8 +1724,6 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       std::vector<int32_t> tile_exp(plan4k.mme_num_tiles + 2u);
       dev.copy_d2h(tile_exp.data(), d_ws4k.addr() + plan4k.layout.mme_tile_exp_off,
                    tile_exp.size() * 4u);
-      int32_t ovf_groups = -1;
-      dev.copy_d2h(&ovf_groups, d_ws4k.addr() + plan4k.layout.group_meta_off + 63u * 4u, 4u);
       const int32_t any_ovf = tile_exp[plan4k.mme_num_tiles];
       const int32_t v_used  = tile_exp[plan4k.mme_num_tiles + 1u];
       std::vector<uint32_t> deq_per_exp(E, 0u);
@@ -1720,6 +1732,15 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
           deq_per_exp[tile_exp[v]]++;
       }
       const uint32_t max_deq = *std::max_element(deq_per_exp.begin(), deq_per_exp.end());
+
+      // Verify exact pruned GraphExec TPC op count & Phase 3 layout elision:
+      // MXFP4 pruned: 7 base (router_topk+quant_x+scan+4*vtile) + 3*4 chunks + 87 deq = 106 TPC ops
+      // (down from 110 unpruned: -k_vt_ovf -k_up -k_down -k_acc) and 0 bytes for Phase 3 buffers!
+      const bool prune_ok =
+          plan4k.mme_zero_overflow &&
+          plan4k.layout.group_meta_off == 0u && plan4k.layout.pair_map_off == 0u &&
+          plan4k.layout.inter_act_off == 0u && plan4k.layout.pair_out_off == 0u &&
+          ex4k.num_tpc_ops() == 106u;
 
       // Check 100% of 8,388,608 elements finite + FP64 accuracy on 6 boundary/interior tokens
       std::vector<uint16_t> ho4k(static_cast<size_t>(T4K) * H);
@@ -1737,11 +1758,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       moe_block_ref_tokens(cfg4k, h_x4k, use_bias ? &h_skew_bias : nullptr, chk, true, ref_chk);
 
       char lbl[96];
-      std::snprintf(lbl, sizeof(lbl), "3b. T=4096 MXFP4 %s (0 ovf, 100%% finite)", tag);
-      if (non_fin != 0u || any_ovf != 0 || ovf_groups != 0 || !plan4k.mme_zero_overflow) {
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "non_fin=%zu any_ovf=%d ovf_groups=%d zero_ovf=%d",
-                      non_fin, any_ovf, ovf_groups, plan4k.mme_zero_overflow ? 1 : 0);
+      std::snprintf(lbl, sizeof(lbl), "3b. T=4096 MXFP4 %s (0 ovf, pruned, 100%% fin)", tag);
+      if (non_fin != 0u || any_ovf != 0 || !prune_ok) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "non_fin=%zu any_ovf=%d zero_ovf=%d tpc_ops=%zu",
+                      non_fin, any_ovf, plan4k.mme_zero_overflow ? 1 : 0, ex4k.num_tpc_ops());
         fail_msg(lbl, msg);
       } else {
         verify_close_l2(lbl, got_chk, ref_chk, 6.0e-2, 0.25);
@@ -1759,12 +1780,39 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                                         static_cast<double>(K) * 3.0 * I * H);
       const double tflops = (flops / 1e12) / (ms * 1e-3);
       std::printf("  MXFP4 T=4096 %-7s | tile_m=%3u V_max=%3u v_used=%3d (avg_deq=%.2fx max=%u) "
-                  "act_rows=%5u/%5u ovf=%d | %6.2f ms | %5.2f T\n",
+                  "act_rows=%5u/%5u tpc_ops=%zu ws=%.2fM ovf=%d | %6.2f ms | %5.2f T\n",
                   tag, plan4k.mme_cap, plan4k.mme_num_tiles, v_used,
                   static_cast<double>(v_used) / static_cast<double>(E), max_deq,
                   static_cast<uint32_t>(v_used) * plan4k.mme_cap,
                   plan4k.mme_num_tiles * plan4k.mme_cap,
-                  ovf_groups, ms, tflops);
+                  ex4k.num_tpc_ops(), plan4k.workspace_bytes / 1048576.0,
+                  any_ovf, ms, tflops);
+    }
+
+    // 3b-fp8-ops: Also verify BlockFP8_128 zero-overflow pruning drops 5 TPC ops
+    // (6 base + 3*4 chunks + 87 deq = 105 TPC ops vs 110 unpruned) and prunes Phase 3 layout.
+    {
+      MoeConfig cfg4k_fp8 = cfg4k;
+      cfg4k_fp8.quant_mode = MoeQuantMode::BlockFP8_128;
+      const auto p4k_fp8 = MoePlan::plan(cfg4k_fp8);
+      auto d_ws4k_fp8 = dev.alloc_hbm(p4k_fp8.workspace_bytes);
+      stream.begin_capture();
+      moe_block(stream, cache, sram, p4k_fp8,
+                d_x4k.addr(), d_wr.addr(), AddrRef{},
+                d_w13_fp8.addr(), d_w13_sc.addr(), d_w2_fp8.addr(), d_w2_sc.addr(),
+                d_x4k.addr(), d_o4k.addr(), d_ws4k_fp8.addr());
+      auto ex4k_fp8 = stream.end_capture();
+      if (p4k_fp8.mme_zero_overflow && ex4k_fp8.num_tpc_ops() == 105u &&
+          p4k_fp8.layout.group_meta_off == 0u && p4k_fp8.layout.pair_map_off == 0u &&
+          p4k_fp8.layout.inter_act_off == 0u && p4k_fp8.layout.pair_out_off == 0u &&
+          p4k_fp8.layout.x_buf_off == 0u) {
+        std::printf("  [PASS] %-46s (tpc_ops=%zu, ws=%.2f MiB, 0 Phase-3 bytes)\n",
+                    "3b-fp8. T=4096 BlockFP8 Phase3 Pruned Graph",
+                    ex4k_fp8.num_tpc_ops(), p4k_fp8.workspace_bytes / 1048576.0);
+      } else {
+        fail_msg("3b-fp8. T=4096 BlockFP8 Phase3 Pruned Graph",
+                 "unexpected TPC op count or unpruned Phase 3 offset");
+      }
     }
   }
 }

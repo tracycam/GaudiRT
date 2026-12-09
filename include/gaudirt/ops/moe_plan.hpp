@@ -77,6 +77,7 @@ struct MoeConfig {
 // T=512 (Qwen3-30B-A3B) 100% inside 48 MiB on-chip SRAM with zero HBM scratch.
 struct MoeWorkspaceLayout {
   // Region A: persistent routing & grouping metadata
+  // (group_meta_off & pair_map_off are 0 / unallocated when HybridMme proves mme_zero_overflow)
   size_t group_meta_off = 0;
   size_t pair_map_off = 0;
   size_t topk_weights_off = 0;
@@ -88,7 +89,8 @@ struct MoeWorkspaceLayout {
   size_t mme_mx4_flags2_off = 0;   // {align_up(ceil(H/256),64),   E_local} INT32 (MXFP4 fast/exact tile flags)
   size_t mme_x_fp8_off = 0;    // Region A pre-quantized FP8_143 x (shared with x_buf_off on MXFP4)
 
-  // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3)
+  // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3;
+  // inter_act/inter_scale/pair_out and BlockFP8 x_buf are 0 / unallocated when mme_zero_overflow)
   size_t inter_act_off = 0;    // FP32 for BF16/BlockFP8, FP8_143 for MXFP4
   size_t inter_scale_off = 0;  // {1, ceil(I/256), max_pairs} FP32 (MXFP4 VPU/ovf only)
   size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8 VPU/ovf, SRAM-staged x_fp8 for MXFP4
@@ -128,7 +130,7 @@ struct MoePlan {
   // HybridMme schedule parameters (0 in VpuStreaming mode)
   uint32_t mme_cap = 0;           // Per-tile MME row height tile_m (overflow runs on 24xTPC VPU if !mme_zero_overflow)
   uint32_t mme_num_tiles = 0;     // Total virtual MME tiles V_max (decoupled from local_experts on FP8/MXFP4)
-  bool mme_zero_overflow = false; // True when V_max >= V_worst(max_pairs, local_experts, mme_cap)
+  bool mme_zero_overflow = false; // True when proven zero-overflow (prunes Phase 3 overflow layout & ops)
   uint32_t mme_tok_stride = 0;    // 256B-aligned row stride of mme_tok for cache-line disjointness
   uint32_t mme_pair_stride = 0;   // align_up(top_k, 64) = 64 for 256B cache-line disjointness
   uint32_t mme_chunk_experts = 0; // Virtual tiles processed per chunk (amortizes TPC gather/act/scatter)

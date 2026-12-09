@@ -114,7 +114,7 @@ struct HybridSchedule {
 // Candidate selection evaluates the EXACT final layout.total_bytes (including Phase 3
 // x_f32 placement after scatter_live_end), so planner selection and fits_in_sram never drift.
 HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
-                                     uint32_t num_tiles,
+                                     uint32_t num_tiles, bool zero_overflow,
                                      uint32_t max_pairs, uint32_t max_groups,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
@@ -122,6 +122,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const bool uses_fp8_mme =
       (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
+  const bool prune_p3 = uses_fp8_mme && zero_overflow;
   const uint32_t B = std::min(chunk_e, num_tiles);
   const uint32_t num_chunks = div_ceil_u32(num_tiles, B);
   const uint32_t rows_c = B * mme_cap;
@@ -134,9 +135,10 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
           ? (3ull * e_stride * 24ull + align_up_u32(2u * local_e, 64u) +
              static_cast<uint64_t>(k_stride) * 24ull)
           : 0ull;
+  const uint64_t ovf_scratch64 =
+      prune_p3 ? 0ull : (static_cast<uint64_t>(local_e) + 3ull * max_pairs);
   const uint64_t scratch_elems64 = std::max<uint64_t>(
-      static_cast<uint64_t>(local_e) + 3ull * max_pairs,
-      std::max<uint64_t>(2ull * local_e, vtile_scratch64));
+      ovf_scratch64, std::max<uint64_t>(2ull * local_e, vtile_scratch64));
   if (scratch_elems64 > kMaxI32) {
     throw std::invalid_argument("MoePlan: hybrid routing scratch exceeds INT32_MAX");
   }
@@ -162,9 +164,11 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     return off;
   };
 
-  // Region A: persistent metadata live across Phase 1 (route), Phase 2 (MME), Phase 3 (overflow)
-  sc.layout.group_meta_off    = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-  sc.layout.pair_map_off      = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  // Region A: persistent metadata live across Phase 1 (route), Phase 2 (MME), and Phase 3 (when !prune_p3)
+  if (!prune_p3) {
+    sc.layout.group_meta_off  = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
+    sc.layout.pair_map_off    = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  }
   sc.layout.topk_weights_off  = place(static_cast<size_t>(max_pairs) * sizeof(float));
   sc.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
   sc.layout.mme_tok_off       = place(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
@@ -247,33 +251,34 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const size_t p2_end = align_up(p2, kAlign);
 
   // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
-  // For BF16 & BlockFP8_128, VPU overflow uses FP32 x_buf placed at max(inter_act_end, scatter_live_end)
-  // so conditional k_cast_ovf can run before scatter_final overwrites `out`. For MXFP4, x_buf + x_scale
-  // are already persistent FP8_143 in Region A (populated once in parallel with Router GEMM).
-  const size_t p3_elem_bytes = is_mxfp4 ? 1u : sizeof(float);
-  const uint32_t n_ib = div_ceil_u32(cfg.inter_dim, 256u);
-  sc.layout.inter_act_off = shared_base;
-  size_t inter_cur =
-      align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * p3_elem_bytes, kAlign);
-  if (is_mxfp4) {
-    sc.layout.inter_scale_off = inter_cur;
-    inter_cur = align_up(inter_cur + static_cast<size_t>(max_pairs) * n_ib * sizeof(float), kAlign);
+  // Pruned completely (0 bytes, 0 ops) when `prune_p3` proves zero overflow across all valid routes.
+  size_t p3_end = shared_base;
+  if (!prune_p3) {
+    const size_t p3_elem_bytes = is_mxfp4 ? 1u : sizeof(float);
+    const uint32_t n_ib = div_ceil_u32(cfg.inter_dim, 256u);
+    sc.layout.inter_act_off = shared_base;
+    size_t inter_cur =
+        align_up(shared_base + static_cast<size_t>(max_pairs) * i_pad * p3_elem_bytes, kAlign);
+    if (is_mxfp4) {
+      sc.layout.inter_scale_off = inter_cur;
+      inter_cur = align_up(inter_cur + static_cast<size_t>(max_pairs) * n_ib * sizeof(float), kAlign);
+    }
+    size_t x_cur = inter_cur;
+    if (!is_mxfp4) {
+      sc.layout.x_buf_off = std::max(inter_cur, scatter_live_end);
+      x_cur = align_up(
+          sc.layout.x_buf_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * p3_elem_bytes,
+          kAlign);
+    }
+    sc.layout.pair_out_off = inter_cur;
+    const size_t pair_out_end =
+        sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+    p3_end = align_up(std::max(x_cur, pair_out_end), kAlign);
   }
-  size_t x_cur = inter_cur;
-  if (!is_mxfp4) {
-    sc.layout.x_buf_off = std::max(inter_cur, scatter_live_end);
-    x_cur = align_up(
-        sc.layout.x_buf_off + static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim * p3_elem_bytes,
-        kAlign);
-  }
-  sc.layout.pair_out_off = inter_cur;
-  const size_t pair_out_end =
-      sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
-  const size_t p3_end = align_up(std::max(x_cur, pair_out_end), kAlign);
 
   sc.layout.total_bytes = align_up(std::max({p01, p2_end, p3_end}), kAlign);
 
-  // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
+  // Exact GraphExec op-count estimate (router + route + chunks + dequants + optional Phase 3 ovf).
   uint32_t deq_ops = 0u;
   if (uses_fp8_mme) {
     for (uint32_t v0 = 0u; v0 < num_tiles; v0 += B) {
@@ -281,7 +286,9 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
     }
   }
-  const uint32_t base_tpc_ops = uses_fp8_mme ? (is_mxfp4 ? 12u : 11u) : 8u;
+  const uint32_t base_tpc_ops = uses_fp8_mme
+      ? (prune_p3 ? (is_mxfp4 ? 7u : 6u) : 11u)
+      : 8u;
   sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
   sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
   return sc;
@@ -408,21 +415,31 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     const uint32_t k_act = std::min(local_e, max_pairs);
     const uint32_t v_worst = k_act + (max_pairs - k_act) / mme_cap;
     if (uses_fp8_mme) {
-      const uint32_t base_ops = (cfg.quant_mode == MoeQuantMode::MXFP4) ? 12u : 11u;
-      // Max tiles representable by largest candidate (B=64, w13g=4, w2g=8 -> 27 TPC ops/chunk)
-      // and 16-bit full_v0/full_cnt packing in exp_plan (<= 32767) and 32-bit slot index.
-      const uint32_t max_chunks_tpc = (kMaxGraphTpcOps - base_ops) / 27u;
-      uint32_t max_v = std::min<uint32_t>(32767u, max_chunks_tpc * 64u);
-      if (mme_cap > 0u) {
-        max_v = std::min<uint32_t>(max_v, static_cast<uint32_t>(kMaxI32 / mme_cap));
-      }
+      const bool is_mx = (cfg.quant_mode == MoeQuantMode::MXFP4);
+      const uint32_t base_ops_zero = is_mx ? 7u : 6u;
+      const uint32_t base_ops_ovf  = 11u;
+      auto calc_max_v = [&](uint32_t base_ops) -> uint32_t {
+        // Max tiles representable by largest candidate (B=64, w13g=4, w2g=8 -> 27 TPC ops/chunk),
+        // 16-bit full_v0/full_cnt packing in exp_plan (<= 32767), and 32-bit slot index.
+        const uint32_t max_chunks_tpc = (kMaxGraphTpcOps - base_ops) / 27u;
+        uint32_t mv = std::min<uint32_t>(32767u, max_chunks_tpc * 64u);
+        if (mme_cap > 0u) {
+          mv = std::min<uint32_t>(mv, static_cast<uint32_t>(kMaxI32 / mme_cap));
+        }
+        return mv;
+      };
       // Multi-tile virtual-tile splitting runs in SLM for local_e <= 512; for local_e > 512
       // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
       const uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
-      mme_num_tiles = std::max(1u, std::min(v_need, max_v));
-      mme_zero_overflow = (local_e <= 512u)
-                              ? (mme_num_tiles >= v_worst)
-                              : (mme_num_tiles >= k_act && max_pairs <= mme_cap);
+      const bool can_be_zero =
+          (local_e <= 512u || max_pairs <= mme_cap) && (v_need <= calc_max_v(base_ops_zero));
+      if (can_be_zero) {
+        mme_num_tiles = std::max(1u, v_need);
+        mme_zero_overflow = true;
+      } else {
+        mme_num_tiles = std::max(1u, std::min(v_need, calc_max_v(base_ops_ovf)));
+        mme_zero_overflow = false;
+      }
     } else {
       mme_num_tiles = local_e;
       mme_zero_overflow = false;
@@ -460,7 +477,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
       const uint32_t B = std::min(c.B, mme_num_tiles);
       const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
       const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
-      auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, max_pairs, max_groups,
+      auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, mme_zero_overflow,
+                                      max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {
         if (!found_budget) {

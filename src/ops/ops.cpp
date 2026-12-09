@@ -2085,6 +2085,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool uses_fp8_mme = is_fp8 || is_mxfp4;
+  const bool prune_phase3 = uses_fp8_mme && plan.mme_zero_overflow;
   const DType mme_dt = uses_fp8_mme ? DType::FP8_143 : DType::BF16;
   const int64_t mme_elem_sz = uses_fp8_mme ? 1ll : 2ll;
 
@@ -2132,12 +2133,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       ? &cache.load_aot("moe/moe_dequant_mxfp4_to_fp8")
       : (is_fp8 ? &cache.load_aot("moe/moe_dequant_fp8_to_fp8") : nullptr);
 
-  const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
-  const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
-  const TpcKernel& k_acc = cache.load_aot(
-      cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
-
-  // Phase 1: Routing + zero-drop overflow planning
+  // Phase 1: Routing + optional zero-drop overflow planning (pruned when plan.mme_zero_overflow)
   if (uses_fp8_mme) {
     // Pre-quantize x_bf16 ONCE into SRAM Region A (if not already overlapped with Router GEMM)
     if (emit_x_quant) {
@@ -2154,7 +2150,6 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const TpcKernel& k_vt_asg = cache.load_aot("moe/moe_hybrid_vtile_assign_i32");
     const TpcKernel& k_vt_sct = cache.load_aot("moe/moe_hybrid_vtile_scatter_i32");
     const TpcKernel& k_vt_pm  = cache.load_aot("moe/moe_hybrid_pair_map_vtile_i32");
-    const TpcKernel& k_vt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_vtile_i32");
     const uint32_t e_stride   = ((E + 63u) & ~63u);
     const uint32_t t_per_core = div_ceil(T, kNumTpcCores);
     const uint32_t k_stride   = ((std::max(1u, t_per_core * K) + 63u) & ~63u);
@@ -2207,17 +2202,21 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       TpcLaunchParams lp{};
       lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap), SrfArg(prune_phase3 ? 0u : 1u)};
+      const TensorDesc ovf_map_desc = prune_phase3
+          ? TensorDesc::read(ws_mme_tile_exp, DType::INT32, {1u})
+          : TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T});
       stream.tpc(k_vt_pm,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
                   TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, V_max}),
                   TensorDesc::read(ws_part_off, DType::INT32, {e_stride, kNumTpcCores}),
                   TensorDesc::read(ws_exp_plan, DType::INT32, {2u, E}),
                   TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                  TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                  ovf_map_desc},
                  lp);
     }
-    {
+    if (!prune_phase3) {
+      const TpcKernel& k_vt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_vtile_i32");
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
@@ -2519,9 +2518,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                    lp);
       }
     } else {
-      // Emit conditional x backup BEFORE scatter_final writes `out` (BF16/BlockFP8 Phase 3 VPU uses
-      // FP32 x_buf; MXFP4 already pre-quantized x_bf16 -> Region A ws_x_buf + ws_x_scale!).
-      if (!is_mxfp4) {
+      // Emit conditional x backup BEFORE scatter_final writes `out` when Phase 3 VPU uses FP32
+      // x_buf (BF16 / unpruned BlockFP8). Pruned zero-overflow plans and MXFP4 need no backup.
+      if (!is_mxfp4 && !prune_phase3) {
         const TpcKernel& k_cast_ovf = cache.load_aot("moe/moe_cast_bf16_to_f32_ovf");
         TpcLaunchParams lp_c = make_row_launch(T);
         stream.tpc(k_cast_ovf,
@@ -2574,8 +2573,16 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     }
   }
 
-  // Phase 3: Zero-Drop VPU Overflow Fallback (exits in ~1-2 us per stage when ovf_groups == 0).
-  // ws_x_buf (+ ws_x_scale) was already populated conditionally before scatter_final wrote `out`.
+  // Phase 3: Zero-Drop VPU Overflow Fallback — completely pruned (0 ops, 0 bytes) when
+  // `plan.mme_zero_overflow` mathematically guarantees zero overflow across all valid routes!
+  if (prune_phase3) {
+    return;
+  }
+
+  const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
+  const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
+  const TpcKernel& k_acc = cache.load_aot(
+      cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
   const MoeWeightDescs wd = make_moe_weight_descs(
       cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
   {
