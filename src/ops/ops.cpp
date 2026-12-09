@@ -153,6 +153,18 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         : TensorDesc::read(v_or_vcache, DType::BF16, {d, cfg.kv_len, cfg.num_kv_heads});
   }
 
+  // Enforce logical non-aliasing of `out` against inputs across multi-tile / distinct-PatchSlot
+  // SRAM Attention captures (and immediately in Eager mode).
+  const size_t out_bytes = out_dst_desc.byte_span();
+  stream.require_disjoint(out, out_bytes, q, q_src_desc.byte_span());
+  stream.require_disjoint(out, out_bytes, k_or_kcache, k_src_desc.byte_span());
+  stream.require_disjoint(out, out_bytes, v_or_vcache, v_src_desc.byte_span());
+  if (is_paged) {
+    const size_t gather_bytes =
+        static_cast<size_t>(plan.kv_tiles.size()) * cfg.num_kv_heads * tk * sizeof(int32_t);
+    stream.require_disjoint(out, out_bytes, gather_indices, gather_bytes);
+  }
+
   const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
   const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
 

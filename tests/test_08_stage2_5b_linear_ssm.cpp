@@ -1925,6 +1925,110 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
   }
 
   // ---------------------------------------------------------------------------
+  // 3c-5. DeltaRule WY Distinct-PatchSlot Late-Bound Aliasing Guard (Single & Multi-Stripe)
+  //       Verifies launch() rejects overlapping pout/pssm and multi-stripe pout/pv across
+  //       distinct PatchSlots despite SRAM SOB serialization, and recovers cleanly when
+  //       disjoint buffers are bound on the SAME GraphExec!
+  // ---------------------------------------------------------------------------
+  {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 2u; cfg.decay_mode = DeltaDecayMode::Scalar; cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 128u, B = 1u;
+    // Tight SRAM budget forces 2 chunk stripes (num_chunk_stripes == 2) in MME-Scan mode!
+    const auto plan_1c = DeltaRulePlan::plan(cfg, 64u, B);
+    const auto plan_ms = DeltaRulePlan::plan(cfg, T, B, plan_1c.sram_workspace_bytes + 4096u);
+    if (!plan_ms.use_mme_scan || plan_ms.num_chunk_stripes < 2u) {
+      fail_msg("3c-5 DeltaWY distinct-PatchSlot setup",
+               "expected multi-chunk-stripe MME-Scan plan");
+    }
+
+    const size_t qk_n = static_cast<size_t>(T) * 2u * 128u;
+    const size_t row_bytes = static_cast<size_t>(cfg.num_v_heads) * cfg.head_v_dim * 2u;
+    const size_t vo_bytes = static_cast<size_t>(T) * row_bytes;
+    const size_t gb_n = static_cast<size_t>(T) * cfg.num_v_heads;
+    const size_t st_n = static_cast<size_t>(cfg.num_slots) * 4u * 128u * 128u;
+
+    std::vector<uint16_t> hq(qk_n), hk(qk_n), hv(vo_bytes / 2u);
+    std::vector<float> hdec(gb_n), hbet(gb_n);
+    for (size_t i = 0; i < qk_n; ++i) {
+      hq[i] = f32_to_bf16(det_val(i, 761u, 0.5f));
+      hk[i] = f32_to_bf16(det_val(i, 762u, 0.5f));
+    }
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_bf16(det_val(i, 763u, 0.45f));
+    for (size_t i = 0; i < gb_n; ++i) { hdec[i] = -0.05f; hbet[i] = 0.25f; }
+
+    auto d_q = dev.alloc_hbm(qk_n * 2u, 256), d_k = dev.alloc_hbm(qk_n * 2u, 256);
+    auto d_v = dev.alloc_hbm(vo_bytes + row_bytes, 256);
+    auto d_o = dev.alloc_hbm(vo_bytes, 256);
+    auto d_dec = dev.alloc_hbm(gb_n * 4u, 256), d_bet = dev.alloc_hbm(gb_n * 4u, 256);
+    auto d_st = dev.alloc_hbm(st_n * 4u, 256);
+    const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+    const int32_t sl = 0, hi = 0;
+    auto d_qsl = dev.alloc_hbm(8, 256), d_sl = dev.alloc_hbm(4, 256), d_hi = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_q.dev_addr, hq.data(), qk_n * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), qk_n * 2u);
+    dev.copy_h2d(d_v.dev_addr, hv.data(), vo_bytes);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), gb_n * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), gb_n * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+    dev.copy_h2d(d_hi.dev_addr, &hi, 4);
+
+    SramArena sram = dev.sram_arena();
+    stream.begin_capture();
+    AddrRef pq = stream.param_addr(), pk = stream.param_addr(), pv = stream.param_addr();
+    AddrRef pdec = stream.param_addr(), pbet = stream.param_addr();
+    AddrRef pssm = stream.param_addr(), pout = stream.param_addr();
+    delta_rule_prefill_wy(stream, cache, sram, plan_ms,
+                          pq, pk, pv, pdec, pbet,
+                          d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr, pssm, pout);
+    auto ex = stream.end_capture();
+
+    ex.set_addr(pq, d_q.dev_addr);
+    ex.set_addr(pk, d_k.dev_addr);
+    ex.set_addr(pv, d_v.dev_addr);
+    ex.set_addr(pdec, d_dec.dev_addr);
+    ex.set_addr(pbet, d_bet.dev_addr);
+
+    // (a) Distinct PatchSlots bound to overlapping pout == pssm -> MUST throw at launch()!
+    ex.set_addr(pssm, d_st.dev_addr);
+    ex.set_addr(pout, d_st.dev_addr);
+    const bool rej_out_ssm = expect_throws([&] { stream.launch(ex); });
+
+    // (b) Distinct PatchSlots bound to overlapping multi-stripe pout == pv + row_bytes -> MUST throw!
+    ex.set_addr(pssm, d_st.dev_addr);
+    ex.set_addr(pout, d_v.dev_addr + row_bytes);
+    const bool rej_out_v = expect_throws([&] { stream.launch(ex); });
+
+    if (!rej_out_ssm || !rej_out_v) {
+      fail_msg("3c-5 DeltaWY distinct-PatchSlot late alias",
+               "out_ssm=" + std::to_string(rej_out_ssm) +
+               " out_v=" + std::to_string(rej_out_v));
+    } else {
+      std::printf("    PASS %-44s pout/pssm & multi-stripe pout/pv rejected at launch\n",
+                  "3c-5 DeltaWY distinct-PatchSlot late alias");
+    }
+
+    // (c) Re-bind disjoint buffers on the SAME GraphExec -> MUST execute cleanly & match FP64!
+    std::vector<double> ref_st(st_n, 0.0), ref_out;
+    ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, {0, static_cast<int32_t>(T)}, {0}, {0},
+                       ref_st, ref_out, T, B);
+    dev.memset_u32(d_st.dev_addr, 0u, st_n * 4u);
+    dev.memset_u32(d_o.dev_addr, 0x7FC17FC1u, vo_bytes);
+    ex.set_addr(pssm, d_st.dev_addr);
+    ex.set_addr(pout, d_o.dev_addr);
+    stream.launch(ex);
+    stream.sync();
+    std::vector<uint16_t> got_o(hv.size());
+    std::vector<float> got_st(st_n);
+    dev.copy_d2h(got_o.data(), d_o.dev_addr, vo_bytes);
+    dev.copy_d2h(got_st.data(), d_st.dev_addr, st_n * 4u);
+    check_bf16_vs_f64("3c-5 DeltaWY recovery after alias reject [out]", got_o, ref_out, 0.025, 0.025);
+    check_f32_vs_f64("3c-5 DeltaWY recovery after alias reject [st]", got_st, ref_st, 0.025, 0.025);
+  }
+
+  // ---------------------------------------------------------------------------
   // 3d. Steady-State Prefill Perf & SRAM Watermark (Qwen3-Next: Hk=16, Hv=32, K=128, V=128)
   // ---------------------------------------------------------------------------
   for (DType st_dt : {DType::FP32, DType::BF16}) {

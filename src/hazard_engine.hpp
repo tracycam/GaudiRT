@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -19,49 +20,62 @@ enum class EngineKind : uint8_t {
   Edma = 2,
 };
 
-// Exact byte interval either in concrete uint64 VA space (domain==0)
-// or relative to a PatchSlot base (domain==patch_id, signed offset + byte size).
+// Exact half-open byte interval [start, start + len) either in concrete uint64 VA
+// space (domain == 0) or relative to a PatchSlot base (domain == patch_id, signed
+// int64 offset + uint64 byte length). All overlap checks and runtime resolution use
+// overflow-free unsigned arithmetic with zero UB at INT64_MIN, INT64_MAX, UINT64_MAX.
 struct Interval {
   uint32_t domain = 0;
   uint64_t u_lo = 0;
-  uint64_t u_hi = 0;
   int64_t s_lo = 0;
-  int64_t s_hi = 0;
+  uint64_t len = 0;
 
   static Interval make(const AddrRef& ref, size_t bytes) {
     Interval iv{};
     iv.domain = ref.patch_id;
+    iv.len = static_cast<uint64_t>(bytes);
     if (ref.patch_id == 0) {
+      if (iv.len > 0ull && ref.addr > std::numeric_limits<uint64_t>::max() - iv.len) {
+        throw std::invalid_argument(
+            "Fixed device address interval overflows 64-bit address space");
+      }
       iv.u_lo = ref.addr;
-      iv.u_hi = ref.addr + bytes;
     } else {
       iv.s_lo = ref.patch_offset;
-      iv.s_hi = ref.patch_offset + static_cast<int64_t>(bytes);
     }
     return iv;
   }
 
-  bool empty() const { return domain == 0 ? (u_lo >= u_hi) : (s_lo >= s_hi); }
+  bool empty() const { return len == 0ull; }
 
   bool overlaps_same_domain(const Interval& o) const {
     if (domain != o.domain || empty() || o.empty()) return false;
-    if (domain == 0) return u_lo < o.u_hi && o.u_lo < u_hi;
-    return s_lo < o.s_hi && o.s_lo < s_hi;
+    if (domain == 0) {
+      return (u_lo < o.u_lo) ? ((o.u_lo - u_lo) < len)
+                             : ((u_lo - o.u_lo) < o.len);
+    }
+    const uint64_t ua = static_cast<uint64_t>(s_lo);
+    const uint64_t ub = static_cast<uint64_t>(o.s_lo);
+    return (s_lo < o.s_lo) ? ((ub - ua) < len)
+                           : ((ua - ub) < o.len);
   }
 
   bool exact_same(const Interval& o) const {
-    if (domain != o.domain) return false;
-    return domain == 0 ? (u_lo == o.u_lo && u_hi == o.u_hi)
-                       : (s_lo == o.s_lo && s_hi == o.s_hi);
+    if (domain != o.domain || len != o.len) return false;
+    return domain == 0 ? (u_lo == o.u_lo) : (s_lo == o.s_lo);
   }
 
-  // Resolve concrete [lo, hi) given current per-patch-slot base addresses (1-based).
+  // Resolve concrete [out_lo, out_lo + out_len) given current per-patch-slot bases (1-based).
   bool resolve(const std::vector<uint64_t>& patch_bases,
-               uint64_t& out_lo, uint64_t& out_hi) const {
+               uint64_t& out_lo, uint64_t& out_len) const {
     if (empty()) return false;
     if (domain == 0) {
+      if (u_lo > std::numeric_limits<uint64_t>::max() - len) {
+        throw std::invalid_argument(
+            "Fixed device address interval overflows 64-bit address space");
+      }
       out_lo = u_lo;
-      out_hi = u_hi;
+      out_len = len;
       return true;
     }
     if (domain >= patch_bases.size() || patch_bases[domain] == 0) {
@@ -69,24 +83,31 @@ struct Interval {
                              " during alias resolution");
     }
     const uint64_t base = patch_bases[domain];
-    if (s_lo < 0 && static_cast<uint64_t>(-s_lo) > base) {
-      throw std::invalid_argument("PatchSlot negative offset underflows base address");
+    uint64_t lo = 0ull;
+    if (s_lo < 0) {
+      // Exact unsigned magnitude without signed `-s_lo` overflow at INT64_MIN.
+      const uint64_t mag = 0ull - static_cast<uint64_t>(s_lo);
+      if (mag > base) {
+        throw std::invalid_argument("PatchSlot negative offset underflows base address");
+      }
+      lo = base - mag;
+    } else {
+      const uint64_t pos = static_cast<uint64_t>(s_lo);
+      if (base > std::numeric_limits<uint64_t>::max() - pos) {
+        throw std::invalid_argument("PatchSlot positive offset overflows 64-bit address space");
+      }
+      lo = base + pos;
     }
-    const uint64_t lo = (s_lo >= 0)
-                            ? (base + static_cast<uint64_t>(s_lo))
-                            : (base - static_cast<uint64_t>(-s_lo));
-    const uint64_t len = static_cast<uint64_t>(s_hi - s_lo);
-    if (lo > UINT64_MAX - len) {
+    if (lo > std::numeric_limits<uint64_t>::max() - len) {
       throw std::invalid_argument("PatchSlot interval overflows 64-bit address space");
     }
     out_lo = lo;
-    out_hi = lo + len;
-    return out_lo < out_hi;
+    out_len = len;
+    return true;
   }
 
   auto key() const {
-    return std::tuple<uint32_t, uint64_t, uint64_t, int64_t, int64_t>(
-        domain, u_lo, u_hi, s_lo, s_hi);
+    return std::tuple<uint32_t, uint64_t, int64_t, uint64_t>(domain, u_lo, s_lo, len);
   }
 };
 
@@ -289,6 +310,26 @@ class HazardEngine {
     history_.clear();
   }
 
+  // Record an unconditional logical non-aliasing contract between two intervals
+  // (e.g., multi-op composite L2 operators whose internal ops are serialized by
+  // SRAM Virtual SOBs yet whose outputs/states must remain disjoint from inputs
+  // even across distinct PatchSlots). Survives SOB ordering and barrier().
+  void add_disjoint_requirement(const Interval& a, const Interval& b) {
+    if (a.empty() || b.empty()) return;
+    if (a.domain == b.domain) {
+      if (a.overlaps_same_domain(b)) {
+        throw std::invalid_argument(
+            "Disjointness violation: overlapping intervals within the same address domain");
+      }
+      return;
+    }
+    if (b.key() < a.key()) {
+      forced_alias_pairs_.push_back(UnorderedAliasPair{b, a});
+    } else {
+      forced_alias_pairs_.push_back(UnorderedAliasPair{a, b});
+    }
+  }
+
   // Finalize the op DAG into the exact hardware wait schedule + consistent alias pairs:
   //   1. Gaudi2 Pitfall #16: All 24 TPC cores increment ONE shared Virtual SOB (+32/op).
   //      Whenever any op waits on TPC op `k` (`1 <= k < n_tpc`), TPC op `k+1` MUST wait
@@ -373,8 +414,9 @@ class HazardEngine {
       }
     }
 
-    // Step 3: Filter cross-domain alias pairs using exact completion-before-start order.
-    out.alias_pairs.reserve(candidates_.size());
+    // Step 3: Filter cross-domain alias pairs using exact completion-before-start order,
+    // then append unconditional logical disjointness contracts (require_disjoint).
+    out.alias_pairs.reserve(candidates_.size() + forced_alias_pairs_.size());
     for (const auto& c : candidates_) {
       const auto& earlier = final_ops[c.earlier_op];
       if (op_start[c.later_op].subsumes(earlier.engine, earlier.end_seq)) {
@@ -386,13 +428,14 @@ class HazardEngine {
         out.alias_pairs.push_back(UnorderedAliasPair{c.a, c.b});
       }
     }
+    for (const auto& fp : forced_alias_pairs_) {
+      out.alias_pairs.push_back(fp);
+    }
 
     std::sort(out.alias_pairs.begin(), out.alias_pairs.end(),
               [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-                return std::tie(x.a.domain, x.a.u_lo, x.a.u_hi, x.a.s_lo, x.a.s_hi,
-                                x.b.domain, x.b.u_lo, x.b.u_hi, x.b.s_lo, x.b.s_hi) <
-                       std::tie(y.a.domain, y.a.u_lo, y.a.u_hi, y.a.s_lo, y.a.s_hi,
-                                y.b.domain, y.b.u_lo, y.b.u_hi, y.b.s_lo, y.b.s_hi);
+                return std::tuple_cat(x.a.key(), x.b.key()) <
+                       std::tuple_cat(y.a.key(), y.b.key());
               });
     out.alias_pairs.erase(
         std::unique(out.alias_pairs.begin(), out.alias_pairs.end(),
@@ -412,20 +455,23 @@ class HazardEngine {
     return unique_alias_pairs();
   }
 
-  // Validate all unordered cross-domain pairs against final bound PatchSlot addresses.
+  // Validate all unordered cross-domain pairs and forced disjoint contracts against
+  // final bound PatchSlot addresses (pure unsigned distance check, zero wraparound UB).
   static void validate_runtime_aliases(
       const std::vector<UnorderedAliasPair>& pairs,
       const std::vector<uint64_t>& patch_bases) {
     for (const auto& p : pairs) {
-      uint64_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
-      if (!p.a.resolve(patch_bases, a_lo, a_hi)) continue;
-      if (!p.b.resolve(patch_bases, b_lo, b_hi)) continue;
-      if (a_lo < b_hi && b_lo < a_hi) {
+      uint64_t a_lo = 0, a_len = 0, b_lo = 0, b_len = 0;
+      if (!p.a.resolve(patch_bases, a_lo, a_len)) continue;
+      if (!p.b.resolve(patch_bases, b_lo, b_len)) continue;
+      const bool ov = (a_lo < b_lo) ? ((b_lo - a_lo) < a_len)
+                                    : ((a_lo - b_lo) < b_len);
+      if (ov) {
         throw std::invalid_argument(
             "Aliasing violation at GraphExec::launch(): overlapping patched/fixed "
             "bounding intervals across distinct address domains (share one PatchSlot "
             "via slot+offset for intentional in-place or interleaved layouts, or "
-            "insert barrier() between distinct ops)");
+            "bind disjoint buffers)");
       }
     }
   }
@@ -438,6 +484,7 @@ class HazardEngine {
   std::vector<OpStamp> edma_trans_{OpStamp{}};
   OpStamp barrier_stamp_{};
   std::vector<CandidateAliasPair> candidates_;
+  std::vector<UnorderedAliasPair> forced_alias_pairs_;
 };
 
 }  // namespace gaudirt::detail

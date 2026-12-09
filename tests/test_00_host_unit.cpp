@@ -1329,6 +1329,102 @@ int main() {
         CHECK(throws_invalid([&] { (void)resolve_gemm_layout(p); }));
       }
     }
+
+    // 7h. L0 Interval overflow-free extreme bounds (INT64_MIN / INT64_MAX / UINT64_MAX)
+    //     & unconditional add_disjoint_requirement surviving SOB ordering and barrier().
+    {
+      constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+      constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+      constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+
+      // Fixed-address wraparound near UINT64_MAX MUST throw instead of wrapping empty().
+      CHECK(throws_invalid([&] {
+        (void)Interval::make(AddrRef(kU64Max - 64ull), 128u);
+      }));
+      // Exact top-of-64bit-space [UINT64_MAX - 64, UINT64_MAX) succeeds & detects overlap cleanly.
+      const Interval hi_a = Interval::make(AddrRef(kU64Max - 64ull), 64u);
+      const Interval hi_b = Interval::make(AddrRef(kU64Max - 128ull), 64u);
+      const Interval hi_c = Interval::make(AddrRef(kU64Max - 96ull), 64u);
+      CHECK(!hi_a.empty() && !hi_a.overlaps_same_domain(hi_b));
+      CHECK(hi_a.overlaps_same_domain(hi_c) && hi_c.overlaps_same_domain(hi_a));
+
+      // Patched offsets at INT64_MIN & INT64_MAX must have ZERO signed overflow UB.
+      const AddrRef p1_min(0ull, 1u, 1u, kI64Min);
+      const AddrRef p1_min_ov(0ull, 1u, 1u, kI64Min + 256);
+      const AddrRef p1_zero(0ull, 1u, 1u, 0);
+      const AddrRef p1_max(0ull, 1u, 1u, kI64Max);
+      const Interval iv_min = Interval::make(p1_min, 512u);
+      const Interval iv_min_ov = Interval::make(p1_min_ov, 512u);
+      const Interval iv_zero = Interval::make(p1_zero, 512u);
+      const Interval iv_max = Interval::make(p1_max, 512u);
+      CHECK(!iv_min.empty() && !iv_max.empty());
+      CHECK(iv_min.overlaps_same_domain(iv_min_ov));
+      CHECK(!iv_min.overlaps_same_domain(iv_zero));
+      CHECK(!iv_min.overlaps_same_domain(iv_max));
+      CHECK(!iv_zero.overlaps_same_domain(iv_max));
+
+      // Runtime resolution with INT64_MIN offset: base < 2^63 underflows; base = 2^63 + 0x1000 resolves to 0x1000!
+      uint64_t r_lo = 0, r_len = 0;
+      CHECK(throws_invalid([&] {
+        (void)iv_min.resolve({0ull, 0x100000ull}, r_lo, r_len);
+      }));
+      const uint64_t base_hi = (1ull << 63) + 0x1000ull;
+      CHECK(iv_min.resolve({0ull, base_hi}, r_lo, r_len));
+      CHECK(r_lo == 0x1000ull && r_len == 512u);
+
+      // Runtime resolution with INT64_MAX offset overflowing uint64 MUST throw.
+      CHECK(throws_invalid([&] {
+        (void)iv_max.resolve({0ull, (1ull << 63) + 1024ull}, r_lo, r_len);
+      }));
+
+      // Unconditional add_disjoint_requirement MUST survive SOB ordering AND barrier()!
+      HazardEngine he;
+      const AddrRef p_v(0ull, 1u, 1u, 0);
+      const AddrRef p_out(0ull, 1u, 2u, 0);
+      const AddrRef p_ssm(0ull, 1u, 3u, 0);
+      const Interval iv_sram = Interval::make(AddrRef(0x100000ull), 4096u);
+      const Interval iv_v = Interval::make(p_v, 4096u);
+      const Interval iv_out = Interval::make(p_out, 4096u);
+      const Interval iv_ssm = Interval::make(p_ssm, 4096u);
+      // Same-domain overlap rejected immediately.
+      CHECK(throws_invalid([&] {
+        he.add_disjoint_requirement(iv_v, Interval::make(AddrRef(0ull, 1u, 1u, 1024), 4096u));
+      }));
+      // Distinct-domain contracts registered alongside strictly SOB-serialized ops + barrier().
+      he.add_disjoint_requirement(iv_out, iv_ssm);
+      he.add_disjoint_requirement(iv_out, iv_v);
+      (void)he.add_op(EngineKind::Tpc, 1, {iv_ssm}, {iv_sram});
+      (void)he.add_op(EngineKind::Tpc, 1, {iv_v, iv_sram}, {iv_sram});
+      he.barrier();
+      (void)he.add_op(EngineKind::Tpc, 1, {iv_sram}, {iv_out});
+      he.barrier();
+      (void)he.add_op(EngineKind::Tpc, 1, {iv_sram}, {iv_ssm});
+
+      const auto fg = he.finalize_graph();
+      auto has_pair = [&](const Interval& x, const Interval& y) {
+        for (const auto& p : fg.alias_pairs) {
+          if ((p.a.exact_same(x) && p.b.exact_same(y)) ||
+              (p.a.exact_same(y) && p.b.exact_same(x))) {
+            return true;
+          }
+        }
+        return false;
+      };
+      CHECK(has_pair(iv_out, iv_ssm) && has_pair(iv_out, iv_v));
+      // Overlapping pout == pssm MUST throw despite barrier()!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(
+            fg.alias_pairs, {0ull, 0x1000000ull, 0x2000000ull, 0x2000000ull});
+      }));
+      // Overlapping pout == pv + 512 MUST throw despite barrier()!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(
+            fg.alias_pairs, {0ull, 0x1000000ull, 0x1000200ull, 0x3000000ull});
+      }));
+      // Disjoint bindings MUST pass!
+      HazardEngine::validate_runtime_aliases(
+          fg.alias_pairs, {0ull, 0x1000000ull, 0x2000000ull, 0x3000000ull});
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided) ===\n");

@@ -53,14 +53,20 @@ const char* delta_recurrent_kernel_name(DeltaDecayMode mode, DType state_dtype) 
               : "linear_attn/delta_rule_scalar_f32";
 }
 
-void validate_delta_non_overlap(const DeltaRuleConfig& cfg,
-                                AddrRef q, AddrRef k, AddrRef v,
-                                AddrRef log_decay, AddrRef beta,
-                                AddrRef query_start_loc, AddrRef cache_indices,
-                                AddrRef has_initial_state,
-                                AddrRef ssm_state, AddrRef out,
-                                uint32_t num_tokens, uint32_t batch_size,
-                                const char* where) {
+struct DeltaOperandSpans {
+  AddrSpan s_out;
+  AddrSpan s_state;
+  AddrSpan reads[8];
+};
+
+DeltaOperandSpans build_delta_spans(const DeltaRuleConfig& cfg,
+                                    AddrRef q, AddrRef k, AddrRef v,
+                                    AddrRef log_decay, AddrRef beta,
+                                    AddrRef query_start_loc, AddrRef cache_indices,
+                                    AddrRef has_initial_state,
+                                    AddrRef ssm_state, AddrRef out,
+                                    uint32_t num_tokens, uint32_t batch_size,
+                                    const char* where) {
   const uint64_t qk_bytes = checked_mul_u64(
       checked_mul_u64(checked_mul_u64(num_tokens, cfg.num_k_heads, where), cfg.head_k_dim, where),
       2ull, where);
@@ -81,22 +87,39 @@ void validate_delta_non_overlap(const DeltaRuleConfig& cfg,
           cfg.head_k_dim, where),
       static_cast<uint64_t>(dtype_size(cfg.state_dtype)), where);
 
-  const AddrSpan s_out{"out", out, vo_bytes};
-  const AddrSpan s_state{"ssm_state", ssm_state, st_bytes};
-  const AddrSpan reads[] = {
-      {"q", q, qk_bytes},
-      {"k", k, qk_bytes},
-      {"v", v, vo_bytes},
-      {"log_decay", log_decay, dec_bytes},
-      {"beta", beta, bet_bytes},
-      {"query_start_loc", query_start_loc, qsl_bytes},
-      {"cache_indices", cache_indices, b_i32_bytes},
-      {"has_initial_state", has_initial_state, b_i32_bytes},
+  return DeltaOperandSpans{
+      {"out", out, vo_bytes},
+      {"ssm_state", ssm_state, st_bytes},
+      {
+          {"q", q, qk_bytes},
+          {"k", k, qk_bytes},
+          {"v", v, vo_bytes},
+          {"log_decay", log_decay, dec_bytes},
+          {"beta", beta, bet_bytes},
+          {"query_start_loc", query_start_loc, qsl_bytes},
+          {"cache_indices", cache_indices, b_i32_bytes},
+          {"has_initial_state", has_initial_state, b_i32_bytes},
+      },
   };
-  reject_same_domain_overlap(s_out, s_state, where);
-  for (const AddrSpan& r : reads) {
-    reject_same_domain_overlap(s_out, r, where);
-    reject_same_domain_overlap(s_state, r, where);
+}
+
+void validate_delta_same_domain(const DeltaOperandSpans& sp, const char* where) {
+  reject_same_domain_overlap(sp.s_out, sp.s_state, where);
+  for (const AddrSpan& r : sp.reads) {
+    reject_same_domain_overlap(sp.s_out, r, where);
+    reject_same_domain_overlap(sp.s_state, r, where);
+  }
+}
+
+void register_delta_capture_disjoint(Stream& stream, const DeltaOperandSpans& sp) {
+  if (!stream.is_capturing()) return;
+  stream.require_disjoint(sp.s_out.addr, static_cast<size_t>(sp.s_out.bytes),
+                          sp.s_state.addr, static_cast<size_t>(sp.s_state.bytes));
+  for (const AddrSpan& r : sp.reads) {
+    stream.require_disjoint(sp.s_out.addr, static_cast<size_t>(sp.s_out.bytes),
+                            r.addr, static_cast<size_t>(r.bytes));
+    stream.require_disjoint(sp.s_state.addr, static_cast<size_t>(sp.s_state.bytes),
+                            r.addr, static_cast<size_t>(r.bytes));
   }
 }
 
@@ -118,10 +141,10 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
       !has_addr(has_initial_state) || !has_addr(ssm_state) || !has_addr(out)) {
     throw std::invalid_argument("delta_rule_recurrent: null device address");
   }
-  validate_delta_non_overlap(cfg, q, k, v, log_decay, beta,
-                             query_start_loc, cache_indices, has_initial_state,
-                             ssm_state, out, num_tokens, batch_size,
-                             "delta_rule_recurrent");
+  const DeltaOperandSpans spans = build_delta_spans(
+      cfg, q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state,
+      ssm_state, out, num_tokens, batch_size, "delta_rule_recurrent");
+  validate_delta_same_domain(spans, "delta_rule_recurrent");
 
   const float eff_q_scale = cfg.q_scale.has_value()
       ? *cfg.q_scale
@@ -195,10 +218,10 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
       !has_addr(has_initial_state) || !has_addr(ssm_state) || !has_addr(out)) {
     throw std::invalid_argument("delta_rule_prefill_wy: null device address");
   }
-  validate_delta_non_overlap(cfg, q, k, v, log_decay, beta,
-                             query_start_loc, cache_indices, has_initial_state,
-                             ssm_state, out, plan.num_tokens, plan.batch_size,
-                             "delta_rule_prefill_wy");
+  const DeltaOperandSpans spans = build_delta_spans(
+      cfg, q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state,
+      ssm_state, out, plan.num_tokens, plan.batch_size, "delta_rule_prefill_wy");
+  validate_delta_same_domain(spans, "delta_rule_prefill_wy");
 
   const uint32_t K = cfg.head_k_dim;
   const uint32_t V = cfg.head_v_dim;
@@ -267,6 +290,11 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
 
   const TpcKernel& kern_prep = cache.load_aot("linear_attn/delta_wy_prep");
   const TpcKernel& kern_solve = cache.load_aot("linear_attn/delta_wy_solve64");
+
+  // Register unconditional cross-domain disjointness contracts on the capture graph AFTER
+  // all pre-flight checks & SRAM/kernel setup succeed so distinct-PatchSlot late bindings
+  // (e.g. pout vs pssm or multi-stripe pout vs pv) are rejected at GraphExec::launch().
+  register_delta_capture_disjoint(stream, spans);
 
   const TensorDesc d_q   = TensorDesc::read(q, DType::BF16, {K, H_k, T});
   const TensorDesc d_k   = TensorDesc::read(k, DType::BF16, {K, H_k, T});

@@ -1014,6 +1014,15 @@ void Graph::barrier() {
   impl_->hazard.barrier();
 }
 
+void Graph::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes) {
+  if (a_bytes == 0u || b_bytes == 0u) return;
+  impl_->validate_addr_ref(a);
+  impl_->validate_addr_ref(b);
+  const detail::Interval iv_a = detail::Interval::make(a, a_bytes);
+  const detail::Interval iv_b = detail::Interval::make(b, b_bytes);
+  impl_->hazard.add_disjoint_requirement(iv_a, iv_b);
+}
+
 void Graph::add_gemm(const GemmParams& params) {
   impl_->validate_addr_ref(params.addr_a);
   impl_->validate_addr_ref(params.addr_b);
@@ -1323,12 +1332,12 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
         impl_->patched_blobs_cpu, &impl_->edma_patched_blobs_cpu,
         slot.id, new_base_addr, impl_->addr_slot_bounds[slot.id],
         impl_->addr_patches);
-    if (!impl_->alias_pairs.empty()) {
-      impl_->addr_dirty = true;
-    }
   }
   impl_->patch_bases[slot.id] = new_base_addr;
   impl_->patch_bound[slot.id] = 1u;
+  if (!impl_->alias_pairs.empty()) {
+    impl_->addr_dirty = true;
+  }
 }
 
 void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {

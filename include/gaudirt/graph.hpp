@@ -169,6 +169,11 @@ class Graph {
   // Explicit full cross-engine hardware Virtual SOB barrier (escape hatch for indirect/aliased ops).
   void barrier();
 
+  // Declare an unconditional logical non-aliasing contract between [a, a + a_bytes)
+  // and [b, b + b_bytes) across the whole GraphExec (survives SOB ordering & barrier()).
+  // Same-domain overlaps throw immediately; distinct-domain pairs validate at launch().
+  void require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes);
+
   // Compile into an immutable resident GraphExec (zero manual pdma_tx parameter).
   GraphExec compile(const Device& dev) const;
 

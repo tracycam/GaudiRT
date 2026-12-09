@@ -48,6 +48,10 @@ class Stream {
   void edma_copy(AddrRef dst, AddrRef src, size_t bytes);
   void edma_copy_2d(const EdmaCopy2DParams& params);
   void barrier();
+  // Declare an unconditional logical non-aliasing contract between [a, a + a_bytes)
+  // and [b, b + b_bytes). In Capture mode, distinct-domain pairs are validated at
+  // GraphExec::launch(); in Eager mode, concrete fixed-address overlap throws immediately.
+  void require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes);
   void launch(const GraphExec& exec);
 
   // --- Stream Capture (StreamKind::Compute) ---

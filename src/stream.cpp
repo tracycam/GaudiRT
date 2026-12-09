@@ -870,6 +870,31 @@ void Stream::barrier() {
   // so sequential ops on the same stream are already strictly FIFO-ordered.
 }
 
+void Stream::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("require_disjoint() requires a Compute stream");
+  }
+  if (a_bytes == 0u || b_bytes == 0u) return;
+  if (s.capture_graph) {
+    s.capture_graph->require_disjoint(a, a_bytes, b, b_bytes);
+    return;
+  }
+  if (a.is_patched() || b.is_patched()) {
+    throw std::invalid_argument(
+        "Stream::require_disjoint: PatchSlot AddrRef is only valid during capture");
+  }
+  if (a.addr == 0ull || b.addr == 0ull) {
+    throw std::invalid_argument("Stream::require_disjoint: null device address");
+  }
+  const detail::Interval iv_a = detail::Interval::make(a, a_bytes);
+  const detail::Interval iv_b = detail::Interval::make(b, b_bytes);
+  if (iv_a.overlaps_same_domain(iv_b)) {
+    throw std::invalid_argument(
+        "Disjointness violation: overlapping device address intervals");
+  }
+}
+
 void Stream::launch(const GraphExec& exec) {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {
