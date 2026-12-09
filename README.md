@@ -98,7 +98,7 @@ All numbers below are measured on single-card Gaudi2 (HL-225) silicon in Release
 | `rms_norm_fp8` (`256×4096`) | **`1.96 ms`** vs `174.6 ms` (`89×`) | `21,472 B` vs `14,656 B` | **`134.78 µs`** vs `212.40 µs` | **1.58×** |
 | `gdn_gates` (`2048×128`) | **`1.39 ms`** vs `172.2 ms` (`124×`) | **`6,368 B`** vs `11,168 B` | **`17.63 µs`** vs `51.16 µs` | **2.90×** |
 
-*(Cold JIT includes ELF wrapping and PDMA upload; pure in-memory `swiglu_bf16` emission takes `~103 µs`. Set `GAUDIRT_CODEGEN_BACKEND=tpc-clang` to fall back to `tpc-clang`.)*
+*(Cold JIT includes ELF wrapping and PDMA upload; pure in-memory `swiglu_bf16` emission takes `~103 µs`. Builder kernels with `> 20` scalar SRF args or `GAUDIRT_CODEGEN_BACKEND=tpc-clang` fall back transparently to `tpc-clang`.)*
 
 ---
 

@@ -1576,6 +1576,47 @@ void test_gaudi2_vliw_asm() {
     pv.v_add_f32(VReg{6}, VReg{5}, VReg{5});
     CHECK(pv.num_bundles() - base_ld >= 6u,
           "ld_l_v -> VPU enforces 5-cycle Gaudi2 VLM load latency");
+
+    // Predicated st_l_v golden byte-exact check vs `tpc-clang -cc1as` (`st_l_v 0x100, V1, SP1`).
+    VliwProgram pp;
+    pp.st_l_v(0x100u, VReg{1}, Pred::sp(SpReg{1}));
+    const auto pbytes = pp.finalize(/*enable_compress=*/false);
+    const std::array<uint8_t, 32> gold_st_l_v_pred = {
+        0xfc, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x07, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x7c, 0x00, 0x02, 0xe0, 0x0f, 0xe0,
+        0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    CHECK(pbytes.size() == 32u &&
+              std::memcmp(pbytes.data(), gold_st_l_v_pred.data(), 32u) == 0,
+          "Predicated st_l_v 0x100, V1, SP1 matches tpc-clang -cc1as bit-for-bit");
+  }
+
+  // 2e. Host compilation regression for dual FP8_143 outputs & 5-reduction VLM-spilled RowReduce.
+  {
+    PointwiseBuilder pb("dual_fp8_outputs_host");
+    Val x = pb.input(DType::FP32);
+    pb.output(x, DType::FP8_143);
+    pb.output(pb.neg(x), DType::FP8_143);
+    const auto bin = compile_codegen_vliw(pb.build());
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "Dual FP8_143 Pointwise compiles cleanly with tile-major ST_PARTIAL_REG");
+
+    RowReduceBuilder rb("vlm_acc_5red_host");
+    Val rx = rb.input(DType::FP32);
+    Val bias = rb.add(rb.scalar_f32(), rb.constant(1.0f));
+    Val s0 = rb.reduce_sum(rb.add(rx, bias));
+    Val s1 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(1.0f))));
+    Val s2 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(2.0f))));
+    Val s3 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(3.0f))));
+    Val s4 = rb.reduce_sum(rb.add(rx, rb.add(bias, rb.constant(4.0f))));
+    rb.output_row_scalar(s0, DType::FP32);
+    rb.output_row_scalar(s1, DType::FP32);
+    rb.output_row_scalar(s2, DType::FP32);
+    rb.output_row_scalar(s3, DType::FP32);
+    rb.output_row_scalar(s4, DType::FP32);
+    const auto rbin = compile_codegen_vliw(rb.build());
+    CHECK(!rbin.empty() && (rbin.size() % 32u) == 0u,
+          "5-reduction VLM-spilled RowReduce compiles cleanly with predicated VLM stores");
   }
 
   // 3. Direct VLIW emission for all Pointwise + RowReduce IR ops, dtypes, broadcasts, & VLM spill!

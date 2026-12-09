@@ -63,7 +63,7 @@ class VliwBlock {
   VId ld_l_v(uint32_t vlm_byte_off);
   void st_tnsr(uint32_t tid, IReg coord, VId src, uint16_t flags = st_sw::kNone,
                Pred p = Pred::always());
-  void st_l_v(uint32_t vlm_byte_off, VId src);
+  void st_l_v(uint32_t vlm_byte_off, VId src, Pred p = Pred::always());
   // Export a virtual value into a specific physical VRF (e.g., persistent row scalar).
   void export_to_vreg(VReg dst_phys, VId src);
   // In-place update of a persistent physical accumulator VRF (supports scalar predication).

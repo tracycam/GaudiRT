@@ -184,6 +184,24 @@ void VliwProgram::note_loop_read_sp(uint8_t idx, uint32_t c) {
   }
 }
 
+void VliwProgram::note_loop_read_vlm(uint32_t slot, uint32_t c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (c >= f.body_start_idx) {
+      f.vlm_first_read[slot] = std::min(f.vlm_first_read[slot], c);
+    }
+  }
+}
+
+void VliwProgram::note_loop_read_st_partial(uint32_t c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (c >= f.body_start_idx) {
+      f.st_part_first_read[0] = std::min(f.st_part_first_read[0], c);
+    }
+  }
+}
+
 void VliwProgram::note_loop_write_v(uint8_t idx, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
@@ -209,6 +227,20 @@ void VliwProgram::note_loop_write_sp(uint8_t idx, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
     f.sp_last_write_ready[idx] = std::max(f.sp_last_write_ready[idx], ready_c);
+  }
+}
+
+void VliwProgram::note_loop_write_vlm(uint32_t slot, uint32_t ready_c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    f.vlm_last_write_ready[slot] = std::max(f.vlm_last_write_ready[slot], ready_c);
+  }
+}
+
+void VliwProgram::note_loop_write_st_partial(uint32_t ready_c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    f.st_part_last_write_ready[0] = std::max(f.st_part_last_write_ready[0], ready_c);
   }
 }
 
@@ -388,10 +420,14 @@ LoopHandle VliwProgram::emit_loop_packet(const LoopPacket& lp, uint32_t min_c,
   frame.s_first_read.fill(kNoRead);
   frame.i_first_read.fill(kNoRead);
   frame.sp_first_read.fill(kNoRead);
+  frame.vlm_first_read.fill(kNoRead);
+  frame.st_part_first_read.fill(kNoRead);
   frame.v_last_write_ready.fill(0u);
   frame.s_last_write_ready.fill(0u);
   frame.i_last_write_ready.fill(0u);
   frame.sp_last_write_ready.fill(0u);
+  frame.vlm_last_write_ready.fill(0u);
+  frame.st_part_last_write_ready.fill(0u);
 
   const uint32_t fi = static_cast<uint32_t>(loop_frames_.size());
   loop_frames_.push_back(frame);
@@ -470,6 +506,8 @@ void VliwProgram::loop_end(const LoopHandle& h) {
   check_backedge(f.s_first_read, f.s_last_write_ready);
   check_backedge(f.i_first_read, f.i_last_write_ready);
   check_backedge(f.sp_first_read, f.sp_last_write_ready);
+  check_backedge(f.vlm_first_read, f.vlm_last_write_ready);
+  check_backedge(f.st_part_first_read, f.st_part_last_write_ready);
 
   if (end_c > bundles_.size()) {
     ensure_bundle(end_c - 1u);
@@ -1022,6 +1060,7 @@ void VliwProgram::st_tnsr(uint32_t tid, IReg coord, VReg src, uint16_t flags, Pr
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
   if ((flags & st_sw::kPartial) != 0u) {
     record_read(st_partial_, c);
+    note_loop_read_st_partial(c);
   }
   record_pred_read(p, c);
   last_tnsr_store_ = std::max(last_tnsr_store_, c + 1u);
@@ -1038,23 +1077,26 @@ void VliwProgram::ld_l_v(VReg dst, uint32_t vlm_byte_off) {
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, sl.has_imm, sl.imm, sl.pred, true);
   place_load(c, sl);
   vlm_last_read_[slot] = std::max(vlm_last_read_[slot], c);
+  note_loop_read_vlm(slot, c);
   // Hardware verified via tpc-clang: ld_l_v -> VPU = 5 cycles, ld_l_v -> st_l_v/st_tnsr = 1 cycle.
   record_write(vreg_[dst.idx], c, 5u, 5u, 1u, 5u, false, /*lat_vlm_st=*/1u);
   note_loop_write_v(dst.idx, c + 5u);
 }
 
-void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src) {
+void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src, Pred p) {
   if ((vlm_byte_off & 0xffu) != 0u || (vlm_byte_off >> 8u) >= 256u) {
     throw std::invalid_argument("VliwProgram::st_l_v: VLM offset must be 256B-aligned in [0, 64KiB)");
   }
   const uint32_t slot = vlm_byte_off >> 8u;
-  const StoreSlot sl = make::st_l_v_imm(vlm_byte_off, src);
-  const uint32_t min_c = std::max({vreg_[src.idx].ready_vlm_st, vlm_last_read_[slot],
-                                   vlm_last_write_[slot]});
-  const uint32_t c = find_slot_cycle(SlotKind::Store, min_c, sl.has_imm, sl.imm, sl.pred, true);
+  const StoreSlot sl = make::st_l_v_imm(vlm_byte_off, src, p);
+  const uint32_t min_c = std::max({vreg_[src.idx].ready_vlm_st, pred_read_ready(p),
+                                   vlm_last_read_[slot], vlm_last_write_[slot]});
+  const uint32_t c = find_slot_cycle(SlotKind::Store, min_c, sl.has_imm, sl.imm, p, true);
   place_store(c, sl);
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
+  record_pred_read(p, c);
   vlm_last_write_[slot] = std::max(vlm_last_write_[slot], c + 2u);
+  note_loop_write_vlm(slot, c + 2u);
 }
 
 void VliwProgram::mov_vs(VReg dst, SReg src, OpType dt, Pred p) {
@@ -1124,6 +1166,7 @@ void VliwProgram::mov_st_partial_reg(SReg src, Pred p) {
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
   record_pred_read(p, c);
   record_write(st_partial_, c, 2u, 2u, 2u, 2u, false);
+  note_loop_write_st_partial(c + 2u);
 }
 
 // --- VPU Operations ---

@@ -580,6 +580,121 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     }
   }
 
+  // 1f-dual. Dual FP8_143 outputs (4x192 & 4x320) with 0x7f qNaN sentinel prefill:
+  //          guards tile-major ST_PARTIAL_REG setup so Tile-1 tail never clobbers Tile-0
+  //          full-width writes on subsequent FP8_143 outputs.
+  {
+    PointwiseBuilder pb("test06_dual_fp8_outputs");
+    Val x = pb.input(DType::FP32, Broadcast::Full2D);
+    pb.output(x, DType::FP8_143);
+    pb.output(pb.neg(x), DType::FP8_143);
+    const auto spec = pb.build();
+
+    bool all_ok = true;
+    for (uint32_t cols : {192u, 320u}) {
+      const uint32_t rows = 4u;
+      const size_t n = static_cast<size_t>(rows) * cols;
+      std::vector<float> h_in(n, 1.0f);
+      std::vector<uint8_t> sentinel(n, 0x7fu);
+      auto d_in = dev.alloc_hbm(n * 4u);
+      auto d_pos = dev.alloc_hbm(n);
+      auto d_neg = dev.alloc_hbm(n);
+      dev.copy_h2d(d_in.addr(), h_in.data(), n * 4u);
+      dev.copy_h2d(d_pos.addr(), sentinel.data(), n);
+      dev.copy_h2d(d_neg.addr(), sentinel.data(), n);
+
+      launch_pointwise(stream, cache, spec,
+                       std::vector<AddrRef>{d_in.addr()},
+                       std::vector<AddrRef>{d_pos.addr(), d_neg.addr()},
+                       rows, cols);
+      stream.sync();
+
+      std::vector<uint8_t> h_pos(n, 0u), h_neg(n, 0u);
+      dev.copy_d2h(h_pos.data(), d_pos.addr(), n);
+      dev.copy_d2h(h_neg.data(), d_neg.addr(), n);
+      size_t bad_pos = 0, bad_neg = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (h_pos[i] != 0x38u) ++bad_pos;  // +1.0 in IEEE FP8_143
+        if (h_neg[i] != 0xb8u) ++bad_neg;  // -1.0 in IEEE FP8_143
+      }
+      if (bad_pos != 0 || bad_neg != 0) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "4x%u: bad_pos=%zu bad_neg=%zu (of %zu)",
+                      cols, bad_pos, bad_neg, n);
+        fail_msg("1f-dual. Codegen dual FP8_143 outputs", buf);
+        all_ok = false;
+      }
+    }
+    if (all_ok) {
+      std::printf("  [PASS] %-44s (4x192 & 4x320 full-buf 0x38/0xb8 exact, 0 leaked 0x7f)\n",
+                  "1f-dual. Codegen dual FP8_143 outputs");
+    }
+  }
+
+  // 1f-vlm-red. 5-reduction RowReduce forcing VLM-backed accumulators under 2x unroll:
+  //             verifies Tile-1 predication (`SP1 = c+128 < cols_full`) holds identically
+  //             for both VRF and VLM accumulators across single-tile (128), multi-iter
+  //             odd-tile (384), and masked-tail (400) widths via normal launch_row_reduce.
+  {
+    RowReduceBuilder rb("test06_vlm_acc_5red");
+    Val x = rb.input(DType::FP32, Broadcast::Full2D);
+    // Construct distinct row-uniform scalars so persistent slots push accumulators 2..4 to VLM.
+    Val b0 = rb.add(rb.scalar_f32(), rb.constant(1.0f));  // 10 + 1 = 11
+    Val b1 = rb.add(b0, rb.constant(0.0f));
+    Val b2 = rb.add(b0, rb.constant(2.0f));               // 13
+    Val b3 = rb.add(b0, rb.constant(4.0f));               // 15
+    Val b4 = rb.add(b0, rb.constant(6.0f));               // 17
+    Val r0 = rb.reduce_sum(rb.add(x, b0));                // cols * 12
+    Val r1 = rb.reduce_sum(rb.add(x, b1));                // cols * 12
+    Val r2 = rb.reduce_sum(rb.add(x, b2));                // cols * 14
+    Val r3 = rb.reduce_sum(rb.add(x, b3));                // cols * 16
+    Val r4 = rb.reduce_sum(rb.add(x, b4));                // cols * 18
+    rb.output_row_scalar(r0, DType::FP32);
+    rb.output_row_scalar(r1, DType::FP32);
+    rb.output_row_scalar(r2, DType::FP32);
+    rb.output_row_scalar(r3, DType::FP32);
+    rb.output_row_scalar(r4, DType::FP32);
+    const auto spec = rb.build();
+
+    bool all_ok = true;
+    const float per_elem[5] = {12.0f, 12.0f, 14.0f, 16.0f, 18.0f};
+    for (uint32_t cols : {128u, 384u, 400u}) {
+      std::vector<float> h_in(cols, 1.0f);
+      const float qnan = std::numeric_limits<float>::quiet_NaN();
+      auto d_in = dev.alloc_hbm(static_cast<size_t>(cols) * 4u);
+      dev.copy_h2d(d_in.addr(), h_in.data(), static_cast<size_t>(cols) * 4u);
+      std::vector<Buffer> d_outs;
+      std::vector<AddrRef> out_addrs;
+      for (int k = 0; k < 5; ++k) {
+        d_outs.push_back(dev.alloc_hbm(256u));  // 256B-aligned row scalar output
+        dev.copy_h2d(d_outs.back().addr(), &qnan, 4u);
+        out_addrs.push_back(d_outs.back().addr());
+      }
+
+      launch_row_reduce(stream, cache, spec,
+                        std::vector<AddrRef>{d_in.addr()}, out_addrs,
+                        1u, cols, {SrfArg::f32(10.0f)});
+      stream.sync();
+
+      for (int k = 0; k < 5; ++k) {
+        float got = 0.0f;
+        dev.copy_d2h(&got, d_outs[static_cast<size_t>(k)].addr(), 4u);
+        const float expected = static_cast<float>(cols) * per_elem[k];
+        if (!(got == expected)) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "1x%u out[%d]: got=%g expected=%g",
+                        cols, k, got, expected);
+          fail_msg("1f-vlm-red. VLM-backed 5-reduction predication", buf);
+          all_ok = false;
+        }
+      }
+    }
+    if (all_ok) {
+      std::printf("  [PASS] %-44s (1x128/384/400 all 5 VRF+VLM reductions exact)\n",
+                  "1f-vlm-red. VLM-backed 5-reduction predication");
+    }
+  }
+
   // 1g. Codegen sqrt, full-range bit-level rcp (incl. +/-0, subnormal 2^-127, 2^127, Inf, NaN)
   //     and approximate div special-value semantics on Mod 2.
   {

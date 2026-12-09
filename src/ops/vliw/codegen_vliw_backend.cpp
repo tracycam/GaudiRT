@@ -733,13 +733,14 @@ class CodegenVliwCompiler {
                                                            : AccOp::Max;
             blk.acc_update(acc_s.vreg, val, aop, p);
           } else {
-            // VLM-backed accumulator (only reachable when > 8 simultaneous reductions -> n_tiles == 1).
+            // VLM-backed accumulator: predicate the VLM store with `p` so out-of-bounds
+            // Tile-1 iterations preserve the Tile-0 accumulator value identically to VRF.
             VId old = blk.ld_l_v(acc_s.vlm_off);
             VId nxt{};
             if (rn.op == IrOp::ReduceSum)        nxt = blk.v_add_f32(old, val);
             else if (rn.op == IrOp::ReduceSumSq) nxt = blk.v_mac_f32(old, val, val);
             else                                 nxt = blk.v_max_f32(old, val);
-            blk.st_l_v(acc_s.vlm_off, nxt);
+            blk.st_l_v(acc_s.vlm_off, nxt, p);
           }
         };
 
@@ -761,20 +762,22 @@ class CodegenVliwCompiler {
       }
     }
 
-    // 4. 2D output stores (Tile 0 unconditional, Tile 1 predicated on SP1 = c+128 < bound!)
+    // 4. 2D output stores — emit tile-major (all Tile-0 outputs, then all Tile-1 outputs)
+    // so hardware ST_PARTIAL_REG is configured ONCE per tile and never clobbered across
+    // multiple FP8_143 outputs (Tile-0 unconditional, Tile-1 predicated on SP1 = c+128 < bound).
     if (emit_outputs) {
-      bool fp8_t0_set = false;
-      bool fp8_t1_set = false;
-      for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
-        const auto& o = outputs[oi];
-        if (o.is_row_scalar) continue;
-        std::array<VId, 4> vo{};
-        get_wave(o.val_id, vo);
-        emit_vec_store_ssa(blk, oi, o.dtype, kTile0, vo[0], vo[1], c_reg,
-                           Pred::always(), fp8_t0_set);
-        if (n_tiles == 2u) {
-          emit_vec_store_ssa(blk, oi, o.dtype, kTile1, vo[2], vo[3], kSC1,
-                             pred_t1, fp8_t1_set);
+      for (uint32_t t = 0; t < n_tiles; ++t) {
+        const TileCoords& tc = (t == 0u) ? kTile0 : kTile1;
+        const SReg c_tile = (t == 0u) ? c_reg : kSC1;
+        const Pred pred = (t == 0u) ? Pred::always() : pred_t1;
+        bool fp8_partial_set = false;
+        for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
+          const auto& o = outputs[oi];
+          if (o.is_row_scalar) continue;
+          std::array<VId, 4> vo{};
+          get_wave(o.val_id, vo);
+          emit_vec_store_ssa(blk, oi, o.dtype, tc, vo[2u * t], vo[2u * t + 1u],
+                             c_tile, pred, fp8_partial_set);
         }
       }
     }

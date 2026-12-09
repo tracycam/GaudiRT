@@ -149,7 +149,7 @@ void VliwBlock::st_tnsr(uint32_t tid, IReg coord, VId src, uint16_t flags, Pred 
   add_op(op);
 }
 
-void VliwBlock::st_l_v(uint32_t vlm_byte_off, VId src) {
+void VliwBlock::st_l_v(uint32_t vlm_byte_off, VId src, Pred p) {
   DagOp op{};
   op.kind = OpKind::StLV;
   op.slot = PrefSlot::Store;
@@ -158,6 +158,7 @@ void VliwBlock::st_l_v(uint32_t vlm_byte_off, VId src) {
   op.u32_a = vlm_byte_off;
   op.has_imm = (vlm_byte_off != 0u);
   op.imm = vlm_byte_off;
+  op.pred = p;
   op.has_ls_pred = true;
   op.lat_vpu = 2u;
   op.lat_alt = 2u;
@@ -1434,7 +1435,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::LdTnsr:        prog.ld_tnsr(d0, op.u32_a, op.i_a, op.u8_a, op.pred); break;
       case OpKind::LdLV:          prog.ld_l_v(d0, op.u32_a); break;
       case OpKind::StTnsr:        prog.st_tnsr(op.u32_a, op.i_a, sr[0], op.u16_a, op.pred); break;
-      case OpKind::StLV:          prog.st_l_v(op.u32_a, sr[0]); break;
+      case OpKind::StLV:          prog.st_l_v(op.u32_a, sr[0], op.pred); break;
       case OpKind::ExportVReg:    prog.mov_vv(op.v_phys, sr[0]); break;
       case OpKind::AccUpdate:
         if (op.acc_op == AccOp::Add) {

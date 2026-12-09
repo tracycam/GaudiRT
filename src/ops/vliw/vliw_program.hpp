@@ -117,7 +117,7 @@ class VliwProgram {
   void st_tnsr(uint32_t tid, IReg coord, VReg src, uint16_t flags = st_sw::kNone,
                Pred p = Pred::always());
   void ld_l_v(VReg dst, uint32_t vlm_byte_off);
-  void st_l_v(uint32_t vlm_byte_off, VReg src);
+  void st_l_v(uint32_t vlm_byte_off, VReg src, Pred p = Pred::always());
   void mov_vs(VReg dst, SReg src, OpType dt = OpType::F32, Pred p = Pred::always());
   void mov_vi(VReg dst, uint32_t imm, OpType dt = OpType::F32, Pred p = Pred::always());
   void mov_vv(VReg dst, VReg src, Pred p = Pred::always());
@@ -255,10 +255,14 @@ class VliwProgram {
   void note_loop_read_s(uint8_t idx, uint32_t c);
   void note_loop_read_i(uint8_t idx, uint32_t c);
   void note_loop_read_sp(uint8_t idx, uint32_t c);
+  void note_loop_read_vlm(uint32_t slot, uint32_t c);
+  void note_loop_read_st_partial(uint32_t c);
   void note_loop_write_v(uint8_t idx, uint32_t ready_c);
   void note_loop_write_s(uint8_t idx, uint32_t ready_c);
   void note_loop_write_i(uint8_t idx, uint32_t ready_c);
   void note_loop_write_sp(uint8_t idx, uint32_t ready_c);
+  void note_loop_write_vlm(uint32_t slot, uint32_t ready_c);
+  void note_loop_write_st_partial(uint32_t ready_c);
 
   // consumer_kind: 0 = normal ALU/LD/ST, 1 = jmpr (2 cyc), 2 = loop (3 cyc)
   uint32_t pred_read_ready(Pred p, uint8_t consumer_kind = 0u) const;
@@ -308,10 +312,14 @@ class VliwProgram {
     std::array<uint32_t, 36> s_first_read{};
     std::array<uint32_t, 32> i_first_read{};
     std::array<uint32_t, 16> sp_first_read{};
+    std::array<uint32_t, 256> vlm_first_read{};
+    std::array<uint32_t, 1> st_part_first_read{};
     std::array<uint32_t, 32> v_last_write_ready{};
     std::array<uint32_t, 36> s_last_write_ready{};
     std::array<uint32_t, 32> i_last_write_ready{};
     std::array<uint32_t, 16> sp_last_write_ready{};
+    std::array<uint32_t, 256> vlm_last_write_ready{};
+    std::array<uint32_t, 1> st_part_last_write_ready{};
   };
 
   // Active hardware loop stack (for exact backedge hazard checks)
