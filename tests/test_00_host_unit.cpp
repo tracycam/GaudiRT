@@ -525,6 +525,8 @@ int main() {
     CHECK(threw_fp8_rmw);
 
     // 5f. Native 3D BMM via OUTER_LOOP (contiguous + broadcast stride_b=0)
+    // With total_m_tiles=1, total_n_tiles=1, batch=16: dual-core batch-split gives
+    // MME0 even batches [0,2,...,14] and MME1 odd batches [1,3,...,15] (2x speedup!).
     GemmParams bmm{};
     bmm.addr_a = AddrRef(0x100000);
     bmm.addr_b = AddrRef(0x200000);
@@ -534,11 +536,125 @@ int main() {
     bmm.geometry = MmeGeometry::G_2w2h;
     auto a_bmm = build_gemm_activations(bmm);
     CHECK(a_bmm.size() == 1);
-    auto r_bmm = decode_regs(a_bmm[0].mme[0]);
-    CHECK(r_bmm.outer_loop.size_minus_1 == 15u);
-    CHECK(r_bmm.outer_loop.associated_dims.dim_a == 2u);
-    CHECK(r_bmm.outer_loop.associated_dims.dim_b == gaudirt::hw::kMmeUnusedDim);
-    CHECK(r_bmm.outer_loop.associated_dims.dim_out == 2u);
+    auto r_bmm0 = decode_regs(a_bmm[0].mme[0]);
+    auto r_bmm1 = decode_regs(a_bmm[0].mme[1]);
+    CHECK(r_bmm0.outer_loop.size_minus_1 == 7u);
+    CHECK(r_bmm1.outer_loop.size_minus_1 == 7u);
+    CHECK(r_bmm0.outer_loop.associated_dims.dim_a == 2u);
+    CHECK(r_bmm0.outer_loop.associated_dims.dim_b == gaudirt::hw::kMmeUnusedDim);
+    CHECK(r_bmm0.outer_loop.associated_dims.dim_out == 2u);
+    CHECK(r_bmm1.outer_loop.associated_dims.dim_a == 2u);
+    CHECK(r_bmm1.outer_loop.associated_dims.dim_b == gaudirt::hw::kMmeUnusedDim);
+    CHECK(r_bmm1.outer_loop.associated_dims.dim_out == 2u);
+    CHECK(r_bmm0.base_addr.a == 0x100000ull);
+    CHECK(r_bmm1.base_addr.a == 0x100000ull + 64ull * 128ull * 2ull);
+    CHECK(r_bmm0.base_addr.b == 0x200000ull);
+    CHECK(r_bmm1.base_addr.b == 0x200000ull);  // broadcast B stays unshifted
+    CHECK(r_bmm1.base_addr.cout0 == 0x300000ull + 64ull * 256ull * 2ull);
+    CHECK(r_bmm0.tensor_a.loop_stride[2] == 2u * 64u * 128u);
+    CHECK(r_bmm1.tensor_cout.loop_stride[2] == 2u * 64u * 256u);
+
+    // 5f-2. Dual-core batch-split for odd total_n_tiles (MoE w13 N=1536 = 3x512 G_4w1h)
+    {
+      GemmParams w13{};
+      w13.addr_a = AddrRef(0x1000000);
+      w13.addr_b = AddrRef(0x2000000);
+      w13.addr_c = AddrRef(0x3000000);
+      w13.M = 64; w13.N = 1536; w13.K = 2048;
+      w13.dtype_in = DType::FP8_143; w13.dtype_out = DType::FP32;
+      w13.batch = 4;
+      CHECK(select_mme_geometry(w13) == MmeGeometry::G_4w1h);
+      auto acts = build_gemm_activations(w13);
+      CHECK(acts.size() == 1u);
+      auto r0 = decode_regs(acts[0].mme[0]);
+      auto r1 = decode_regs(acts[0].mme[1]);
+      // Balanced [3,3] x 2 batches each instead of imbalanced [2,1] x 4 batches!
+      CHECK(r0.conv.kernel_size_minus_1[1] == 2u);
+      CHECK(r1.conv.kernel_size_minus_1[1] == 2u);
+      CHECK(r0.tensor_b.loop_stride[0] == 512u);
+      CHECK(r1.tensor_b.loop_stride[0] == 512u);
+      CHECK(r0.sb_repeat.repeat_a_minus_1 == 2u);
+      CHECK(r1.sb_repeat.repeat_a_minus_1 == 2u);
+      CHECK(r0.outer_loop.size_minus_1 == 1u);
+      CHECK(r1.outer_loop.size_minus_1 == 1u);
+      CHECK(r0.base_addr.a == 0x1000000ull);
+      CHECK(r1.base_addr.a == 0x1000000ull + 64ull * 2048ull * 1ull);
+      CHECK(r1.base_addr.b == 0x2000000ull + 2048ull * 1536ull * 1ull);
+      CHECK(r1.base_addr.cout0 == 0x3000000ull + 64ull * 1536ull * 4ull);
+      CHECK(r0.tensor_b.loop_stride[2] == 2u * 2048u * 1536u);
+      CHECK(r1.tensor_b.loop_stride[2] == 2u * 2048u * 1536u);
+
+      // batch=2, trans_b=true => 1 batch per core (outer_loop disabled, stride=0)
+      GemmParams w13_b2 = w13;
+      w13_b2.batch = 2; w13_b2.trans_b = true;
+      auto acts_b2 = build_gemm_activations(w13_b2);
+      CHECK(acts_b2.size() == 1u);
+      auto rb0 = decode_regs(acts_b2[0].mme[0]);
+      auto rb1 = decode_regs(acts_b2[0].mme[1]);
+      CHECK(rb0.conv.kernel_size_minus_1[1] == 2u);
+      CHECK(rb1.conv.kernel_size_minus_1[1] == 2u);
+      CHECK(rb0.outer_loop.size_minus_1 == 0u);
+      CHECK(rb1.outer_loop.size_minus_1 == 0u);
+      CHECK(rb1.base_addr.b == 0x2000000ull + 2048ull * 1536ull * 1ull);
+
+      // batch=5 => MME0 gets 3 batches (9 tiles), MME1 gets 2 batches (6 tiles) < 10
+      GemmParams w13_b5 = w13;
+      w13_b5.batch = 5;
+      auto acts_b5 = build_gemm_activations(w13_b5);
+      CHECK(acts_b5.size() == 1u);
+      CHECK(decode_regs(acts_b5[0].mme[0]).outer_loop.size_minus_1 == 2u);
+      CHECK(decode_regs(acts_b5[0].mme[1]).outer_loop.size_minus_1 == 1u);
+      CHECK(decode_regs(acts_b5[0].mme[0]).conv.kernel_size_minus_1[1] == 2u);
+      CHECK(decode_regs(acts_b5[0].mme[1]).conv.kernel_size_minus_1[1] == 2u);
+
+      // batch=3, N=1536 => tie (3*2 == 2*3 == 6), keeps N-split [2,1]
+      GemmParams w13_b3 = w13;
+      w13_b3.batch = 3;
+      auto acts_b3 = build_gemm_activations(w13_b3);
+      CHECK(acts_b3.size() == 1u);
+      CHECK(decode_regs(acts_b3[0].mme[0]).outer_loop.size_minus_1 == 2u);
+      CHECK(decode_regs(acts_b3[0].mme[0]).conv.kernel_size_minus_1[1] == 1u);
+      CHECK(decode_regs(acts_b3[0].mme[1]).conv.kernel_size_minus_1[1] == 0u);
+
+      // even total_n_tiles=4 (w2 N=2048) => already balanced [2,2], keeps N-split
+      GemmParams w2 = w13;
+      w2.N = 2048; w2.K = 768; w2.batch = 8;
+      auto acts_w2 = build_gemm_activations(w2);
+      CHECK(acts_w2.size() == 1u);
+      CHECK(decode_regs(acts_w2[0].mme[0]).outer_loop.size_minus_1 == 7u);
+      CHECK(decode_regs(acts_w2[0].mme[0]).conv.kernel_size_minus_1[1] == 1u);
+      CHECK(decode_regs(acts_w2[0].mme[1]).conv.kernel_size_minus_1[1] == 1u);
+
+      // B-SB reuse trailing odd N-tile (M=300, N=768, K=128, batch=4, G_2w2h => m=2, n=3, prefer_b_reuse=true)
+      GemmParams br{};
+      br.addr_a = AddrRef(0x1000000);
+      br.addr_b = AddrRef(0x2000000);
+      br.addr_c = AddrRef(0x3000000);
+      br.M = 300; br.N = 768; br.K = 128; br.batch = 4;
+      br.geometry = MmeGeometry::G_2w2h;
+      auto acts_br = build_gemm_activations(br);
+      CHECK(acts_br.size() == 2u);
+      // Act 0 pairs N-tiles (0, 1) across all 4 batches
+      CHECK(decode_regs(acts_br[0].mme[0]).outer_loop.size_minus_1 == 3u);
+      CHECK(decode_regs(acts_br[0].mme[1]).outer_loop.size_minus_1 == 3u);
+      // Act 1 batch-splits trailing odd N-tile 2 (col_base=512) -> 2 batches per core!
+      auto br_t0 = decode_regs(acts_br[1].mme[0]);
+      auto br_t1 = decode_regs(acts_br[1].mme[1]);
+      CHECK(br_t0.outer_loop.size_minus_1 == 1u);
+      CHECK(br_t1.outer_loop.size_minus_1 == 1u);
+      CHECK(br_t0.agu_cout[0][0].roi_base_offset[0] == 512u);
+      CHECK(br_t1.agu_cout[0][0].roi_base_offset[0] == 512u);
+      CHECK(br_t1.agu_in[0][0].roi_base_offset[3] == 0u);  // active (not OOB-masked!)
+
+      // Stride > UINT32_MAX / 2 safely avoids 32-bit 2*stride overflow
+      GemmParams big_s = w13;
+      big_s.batch = 4;
+      big_s.stride_a = static_cast<int64_t>(UINT32_MAX / 2u + 64u);
+      big_s.stride_b = 0;
+      big_s.stride_c = static_cast<int64_t>(64u * 1536u);
+      auto acts_bigs = build_gemm_activations(big_s);
+      CHECK(!acts_bigs.empty());
+    }
 
     // 5g. 3-engine EDMA -> MME -> TPC -> EDMA transitive reduction + accumulate ReadWrite
     HazardEngine h3;

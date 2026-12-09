@@ -721,7 +721,15 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
     const uint32_t m_tiles = div_ceil_u32(p.M, g.tile_m);
     const uint32_t n_tiles = div_ceil_u32(p.N, g.tile_n);
     const uint64_t total_tiles = static_cast<uint64_t>(m_tiles) * n_tiles;
-    const uint64_t dual_slots = div_ceil_u64(total_tiles, 2ull);
+    double dual_slots = static_cast<double>(div_ceil_u64(total_tiles, 2ull));
+    if (p.batch >= 2u && (total_tiles % 2ull == 1ull)) {
+      const uint64_t b0_cnt = (static_cast<uint64_t>(p.batch) + 1ull) / 2ull;
+      const double bs_slots =
+          static_cast<double>(total_tiles * b0_cnt) / static_cast<double>(p.batch);
+      if (bs_slots < dual_slots) {
+        dual_slots = bs_slots;
+      }
+    }
 
     // Evaluate the exact reuse schedule build_gemm_activations() will emit.
     const bool use_b_reuse = should_prefer_b_reuse(m_tiles, n_tiles, a_elems, b_elems);
@@ -760,7 +768,7 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
       strips = m_tiles * a_rereads;
     }
 
-    const double compute_s = static_cast<double>(dual_slots) * tile_flops / peak_flops;
+    const double compute_s = dual_slots * tile_flops / peak_flops;
     const double base_s =
         std::max(compute_s, mem_s) + static_cast<double>(strips) * kStripOverheadS;
 
@@ -859,6 +867,24 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
     const uint32_t sb = (b_chunk > 1u) ? static_cast<uint32_t>(sb64) : 0u;
     const uint32_t sc = (b_chunk > 1u) ? static_cast<uint32_t>(sc64) : 0u;
 
+    // Dual-core batch-split parameters: when b_chunk >= 2 and per-batch tiles are odd,
+    // assigning even batches (0,2,...) to MME0 and odd batches (1,3,...) to MME1
+    // eliminates Core 1 idle bubbles and avoids duplicate operand reads across cores.
+    const uint32_t b0_cnt = (b_chunk + 1u) / 2u;
+    const uint32_t b1_cnt = b_chunk / 2u;
+    const bool can_split_batch =
+        (b_chunk >= 2u) &&
+        (b0_cnt <= 1u ||
+         (sa64 <= UINT32_MAX / 2ull &&
+          sb64 <= UINT32_MAX / 2ull &&
+          sc64 <= UINT32_MAX / 2ull));
+    const uint32_t sa_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sa64) : 0u;
+    const uint32_t sb_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sb64) : 0u;
+    const uint32_t sc_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sc64) : 0u;
+    const uint32_t sa_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sa64) : 0u;
+    const uint32_t sb_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sb64) : 0u;
+    const uint32_t sc_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sc64) : 0u;
+
     // Emit a pair of core plans, optionally K-chunked with on-chip EU FP32
     // accumulation when K exceeds single-SB capacity and SB reuse is active.
     auto emit_pair = [&](CoreTilePlan p0, CoreTilePlan p1) {
@@ -940,6 +966,25 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
       }
     };
 
+    auto emit_batch_split = [&](CoreTilePlan c0) {
+      c0.batch_count = b0_cnt;
+      c0.stride_a = sa_ev;
+      c0.stride_b = sb_ev;
+      c0.stride_c = sc_ev;
+      c0.active = true;
+
+      CoreTilePlan c1 = c0;
+      c1.addr_a += sa64 * in_bytes;
+      c1.addr_b += sb64 * in_bytes;
+      c1.addr_c += sc64 * out_bytes;
+      c1.batch_count = b1_cnt;
+      c1.stride_a = sa_od;
+      c1.stride_b = sb_od;
+      c1.stride_c = sc_od;
+      c1.active = (b1_cnt > 0u);
+      emit_pair(c0, c1);
+    };
+
     if (prefer_b_reuse) {
       // =====================================================================
       // B-SB Reuse Schedule: outer loop over N-strips, inner loop over M-tiles
@@ -951,9 +996,14 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
       // so on-chip K-chunking keeps B resident in SB across all M-steps!
       uint32_t max_m_per_act =
           (!b_fits_full && b_chunk == 1u) ? kEuAccumBanks : kSbMaxRepeatSteps;
+      const bool use_batch_split_m =
+          (total_n_tiles == 1u) && can_split_batch && (total_m_tiles % 2u == 1u) &&
+          (static_cast<uint64_t>(total_m_tiles) * b0_cnt <
+           static_cast<uint64_t>((total_m_tiles + 1u) / 2u) * b_chunk);
       // Also cap M-steps per activation so tiled A/C valid_elements[1] stays within uint32_t.
       const uint64_t m_step_rows =
-          (total_n_tiles == 1u) ? (2ull * geo.tile_m) : static_cast<uint64_t>(geo.tile_m);
+          (total_n_tiles == 1u && !use_batch_split_m) ? (2ull * geo.tile_m)
+                                                      : static_cast<uint64_t>(geo.tile_m);
       const uint64_t max_row_elems = std::max<uint64_t>(p.K, p.N);
       const uint64_t max_rows_u32 = UINT32_MAX / max_row_elems;
       if (max_rows_u32 >= geo.tile_m) {
@@ -964,7 +1014,29 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
         max_m_per_act = 1u;
       }
 
-      if (total_n_tiles == 1u) {
+      if (total_n_tiles == 1u && use_batch_split_m) {
+        // Single N-tile + odd M-tiles + multi-batch: balance even/odd batches across MME0/MME1.
+        for (uint32_t mt_base = 0; mt_base < total_m_tiles; mt_base += max_m_per_act) {
+          const uint32_t m_steps = std::min(max_m_per_act, total_m_tiles - mt_base);
+          const uint32_t row0 = mt_base * geo.tile_m;
+          const uint64_t span_rows = static_cast<uint64_t>(m_steps) * geo.tile_m;
+          const uint32_t rows_avail = static_cast<uint32_t>(
+              std::min<uint64_t>(p.M - row0, span_rows));
+
+          CoreTilePlan c0{};
+          c0.addr_a = base_a + static_cast<uint64_t>(row0) * p.K * in_bytes;
+          c0.addr_b = base_b;
+          c0.addr_c = base_c + static_cast<uint64_t>(row0) * p.N * out_bytes;
+          c0.m_rows = rows_avail;
+          c0.m_tile_step = geo.tile_m;
+          c0.m_steps = m_steps;
+          c0.col_base = 0u;
+          c0.col_stride = geo.tile_n;
+          c0.n_steps = 1u;
+          c0.reuse = (m_steps > 1u) ? ReuseMode::ReuseB : ReuseMode::None;
+          emit_batch_split(c0);
+        }
+      } else if (total_n_tiles == 1u) {
         // Single N-tile: split M tiles evenly across MME0 and MME1 (interleaved by 2*tile_m).
         for (uint32_t mt_base = 0; mt_base < total_m_tiles;
              mt_base += 2u * max_m_per_act) {
@@ -1045,16 +1117,20 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
             c0.reuse = (m_steps > 1u) ? ReuseMode::ReuseB : ReuseMode::None;
             c0.active = true;
 
-            CoreTilePlan c1 = c0;
-            if (has_c1) {
-              c1.col_base = col1;
-              c1.active = true;
+            if (!has_c1 && can_split_batch) {
+              emit_batch_split(c0);
             } else {
-              c1.m_steps = 1u;
-              c1.reuse = ReuseMode::None;
-              c1.active = false;
+              CoreTilePlan c1 = c0;
+              if (has_c1) {
+                c1.col_base = col1;
+                c1.active = true;
+              } else {
+                c1.m_steps = 1u;
+                c1.reuse = ReuseMode::None;
+                c1.active = false;
+              }
+              emit_pair(c0, c1);
             }
-            emit_pair(c0, c1);
           }
         }
       }
@@ -1083,22 +1159,32 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
           c0.reuse = ReuseMode::None;
           c0.active = true;
 
-          CoreTilePlan c1 = c0;
           const uint32_t m1 = m0 + geo.tile_m;
           if (m1 < p.M) {
+            CoreTilePlan c1 = c0;
             const uint32_t tm1 = std::min(geo.tile_m, p.M - m1);
             c1.addr_a = base_a + static_cast<uint64_t>(m1) * p.K * in_bytes;
             c1.addr_c = base_c + static_cast<uint64_t>(m1) * p.N * out_bytes;
             c1.m_rows = tm1;
             c1.active = true;
+            emit_pair(c0, c1);
+          } else if (can_split_batch) {
+            emit_batch_split(c0);
           } else {
+            CoreTilePlan c1 = c0;
             c1.active = false;
+            emit_pair(c0, c1);
           }
-          emit_pair(c0, c1);
         }
       } else {
-        // Multi N-tile: MME0 and MME1 interleave N-tiles (col_stride = 2*tile_n)
-        // sharing the same M-strip of A!
+        // Multi N-tile: when total_n_tiles is odd and batch-splitting reduces worst-core
+        // tile count, assign even batches to MME0 and odd batches to MME1 so each core
+        // sweeps all consecutive N-tiles with A-SB reuse (100% dual-core balance on N=1536!).
+        const bool use_batch_split_n =
+            can_split_batch && (total_n_tiles % 2u == 1u) &&
+            (static_cast<uint64_t>(total_n_tiles) * b0_cnt <
+             static_cast<uint64_t>((total_n_tiles + 1u) / 2u) * b_chunk);
+
         for (uint32_t m0 = 0; m0 < p.M; m0 += geo.tile_m) {
           const uint32_t tm = std::min(geo.tile_m, p.M - m0);
           const uint64_t a_strip = base_a + static_cast<uint64_t>(m0) * p.K * in_bytes;
@@ -1110,11 +1196,14 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
               (!a_fits_full && b_chunk == 1u) ? kEuAccumBanks
                                               : std::min(kSbMaxRepeatSteps, kMaxConvLoopSteps);
           if (p.trans_b) {
-            // Ensure tiled B strip ((steps - 1) * 2*tile_n + tile_n) * K fits in uint32_t.
+            // Ensure tiled B strip fits in uint32_t.
             const uint64_t max_b_rows_u32 = UINT32_MAX / p.K;
+            const uint64_t n_stride_tiles =
+                use_batch_split_n ? static_cast<uint64_t>(geo.tile_n)
+                                  : (2ull * geo.tile_n);
             if (max_b_rows_u32 >= geo.tile_n) {
               const uint64_t fit_steps =
-                  (max_b_rows_u32 - geo.tile_n) / (2ull * geo.tile_n) + 1ull;
+                  (max_b_rows_u32 - geo.tile_n) / n_stride_tiles + 1ull;
               max_n_per_core = static_cast<uint32_t>(
                   std::min<uint64_t>(max_n_per_core, std::max<uint64_t>(1ull, fit_steps)));
             } else {
@@ -1122,39 +1211,59 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
             }
           }
 
-          for (uint32_t nt_base = 0; nt_base < total_n_tiles;
-               nt_base += 2u * max_n_per_core) {
-            const uint32_t rem =
-                std::min(2u * max_n_per_core, total_n_tiles - nt_base);
-            const uint32_t n0 = (rem + 1u) / 2u;
-            const uint32_t n1 = rem / 2u;
-            const uint32_t col0 = nt_base * geo.tile_n;
-            const uint32_t col1 = (nt_base + 1u) * geo.tile_n;
+          if (use_batch_split_n) {
+            for (uint32_t nt_base = 0; nt_base < total_n_tiles;
+                 nt_base += max_n_per_core) {
+              const uint32_t rem =
+                  std::min(max_n_per_core, total_n_tiles - nt_base);
+              CoreTilePlan c0{};
+              c0.addr_a = a_strip;
+              c0.addr_b = base_b;
+              c0.addr_c = c_strip;
+              c0.m_rows = tm;
+              c0.m_tile_step = geo.tile_m;
+              c0.m_steps = 1u;
+              c0.col_base = nt_base * geo.tile_n;
+              c0.col_stride = geo.tile_n;
+              c0.n_steps = rem;
+              c0.reuse = (rem > 1u) ? ReuseMode::ReuseA : ReuseMode::None;
+              emit_batch_split(c0);
+            }
+          } else {
+            for (uint32_t nt_base = 0; nt_base < total_n_tiles;
+                 nt_base += 2u * max_n_per_core) {
+              const uint32_t rem =
+                  std::min(2u * max_n_per_core, total_n_tiles - nt_base);
+              const uint32_t n0 = (rem + 1u) / 2u;
+              const uint32_t n1 = rem / 2u;
+              const uint32_t col0 = nt_base * geo.tile_n;
+              const uint32_t col1 = (nt_base + 1u) * geo.tile_n;
 
-            CoreTilePlan c0{};
-            c0.addr_a = a_strip;
-            c0.addr_b = base_b;
-            c0.addr_c = c_strip;
-            c0.m_rows = tm;
-            c0.m_tile_step = geo.tile_m;
-            c0.m_steps = 1u;
-            c0.col_base = col0;
-            c0.col_stride = 2u * geo.tile_n;
-            c0.n_steps = std::max(1u, n0);
-            c0.batch_count = b_chunk;
-            c0.stride_a = sa;
-            c0.stride_b = sb;
-            c0.stride_c = sc;
-            c0.reuse = (n0 > 1u) ? ReuseMode::ReuseA : ReuseMode::None;
-            c0.active = (n0 > 0u);
+              CoreTilePlan c0{};
+              c0.addr_a = a_strip;
+              c0.addr_b = base_b;
+              c0.addr_c = c_strip;
+              c0.m_rows = tm;
+              c0.m_tile_step = geo.tile_m;
+              c0.m_steps = 1u;
+              c0.col_base = col0;
+              c0.col_stride = 2u * geo.tile_n;
+              c0.n_steps = std::max(1u, n0);
+              c0.batch_count = b_chunk;
+              c0.stride_a = sa;
+              c0.stride_b = sb;
+              c0.stride_c = sc;
+              c0.reuse = (n0 > 1u) ? ReuseMode::ReuseA : ReuseMode::None;
+              c0.active = (n0 > 0u);
 
-            CoreTilePlan c1 = c0;
-            c1.col_base = col1;
-            c1.n_steps = std::max(1u, n1);
-            c1.reuse = (n1 > 1u) ? ReuseMode::ReuseA : ReuseMode::None;
-            c1.active = (n1 > 0u);
+              CoreTilePlan c1 = c0;
+              c1.col_base = col1;
+              c1.n_steps = std::max(1u, n1);
+              c1.reuse = (n1 > 1u) ? ReuseMode::ReuseA : ReuseMode::None;
+              c1.active = (n1 > 0u);
 
-            emit_pair(c0, c1);
+              emit_pair(c0, c1);
+            }
           }
         }
       }

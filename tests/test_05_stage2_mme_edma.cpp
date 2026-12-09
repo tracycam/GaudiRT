@@ -466,6 +466,106 @@ int main(int argc, char** argv) {
       }
     }
     if (!report_check("3D BMM broadcast-B + strided-A/C (6x64x256)", agg2, 5e-2, 2e-2)) return 1;
+
+    // 4c. Dual-core batch-split verification on odd total_n_tiles:
+    //   - MoE w13-like N=1536 (3x512 G_4w1h), batch=4 & batch=5, BF16 & FP8_143->FP32,
+    //     both trans_b=false and trans_b=true, plus PatchSlot hot-patch replay!
+    //   - B-SB reuse trailing odd N-tile (M=512, N=768, K=128, batch=4, G_2w2h).
+    struct BatchSplitCase {
+      const char* label;
+      uint32_t B, M, N, K;
+      DType dt_in, dt_out;
+      bool trans_b;
+      MmeGeometry geo;
+      bool test_patch;
+    };
+    const BatchSplitCase bs_cases[] = {
+        {"BatchSplit 4x64x1536 BF16 NTB+Patch",   4,  64, 1536, 256, DType::BF16,    DType::BF16, false, MmeGeometry::Auto,   true},
+        {"BatchSplit 5x64x1536 BF16 TB",          5,  64, 1536, 256, DType::BF16,    DType::BF16, true,  MmeGeometry::Auto,   false},
+        {"BatchSplit 4x64x1536 FP8_143->FP32",    4,  64, 1536, 256, DType::FP8_143, DType::FP32, false, MmeGeometry::Auto,   true},
+        {"BatchSplit BReuse 4x300x768 BF16",      4, 300,  768, 128, DType::BF16,    DType::BF16, false, MmeGeometry::G_2w2h, false},
+    };
+    for (const auto& tc : bs_cases) {
+      const size_t a_mat = static_cast<size_t>(tc.M) * tc.K;
+      const size_t b_mat = static_cast<size_t>(tc.K) * tc.N;
+      const size_t c_mat = static_cast<size_t>(tc.M) * tc.N;
+      const size_t in_b = dtype_size(tc.dt_in);
+      const size_t out_b = dtype_size(tc.dt_out);
+
+      const int rounds = tc.test_patch ? 2 : 1;
+      std::vector<Buffer> d_as, d_bs, d_cs;
+      std::vector<std::vector<float>> a_refs, b_refs;
+      for (int r = 0; r < rounds; ++r) {
+        std::vector<uint8_t> raw_a, raw_b;
+        std::vector<float> fa, fb;
+        fill_input_matrix(tc.dt_in, tc.B * a_mat, 100u + r * 31u + tc.N, raw_a, fa);
+        fill_input_matrix(tc.dt_in, tc.B * b_mat, 200u + r * 47u + tc.K, raw_b, fb);
+        d_as.push_back(dev->alloc_hbm(raw_a.size(), 256));
+        d_bs.push_back(dev->alloc_hbm(raw_b.size(), 256));
+        d_cs.push_back(dev->alloc_hbm(tc.B * c_mat * out_b, 256));
+        dev->copy_h2d(d_as.back().dev_addr, raw_a.data(), raw_a.size());
+        dev->copy_h2d(d_bs.back().dev_addr, raw_b.data(), raw_b.size());
+        dev->memset_u32(d_cs.back().dev_addr, 0x7FC07FC0u, d_cs.back().size);  // NaN sentinel
+        a_refs.push_back(std::move(fa));
+        b_refs.push_back(std::move(fb));
+      }
+
+      GraphExec patched_exec;
+      AddrRef pa, pb, pc;
+      if (tc.test_patch) {
+        Graph g;
+        pa = g.param_addr(d_as[0].dev_addr);
+        pb = g.param_addr(d_bs[0].dev_addr);
+        pc = g.param_addr(d_cs[0].dev_addr);
+        GemmParams gp{};
+        gp.addr_a = pa; gp.addr_b = pb; gp.addr_c = pc;
+        gp.M = tc.M; gp.N = tc.N; gp.K = tc.K;
+        gp.batch = tc.B; gp.trans_b = tc.trans_b;
+        gp.dtype_in = tc.dt_in; gp.dtype_out = tc.dt_out;
+        gp.geometry = tc.geo;
+        g.add_gemm(gp);
+        patched_exec = g.compile(*dev);
+      }
+
+      gaudirt::test::NumericCheckResult agg{};
+      for (int r = 0; r < rounds; ++r) {
+        if (tc.test_patch) {
+          patched_exec.set_addr(pa, d_as[r].dev_addr);
+          patched_exec.set_addr(pb, d_bs[r].dev_addr);
+          patched_exec.set_addr(pc, d_cs[r].dev_addr);
+          stream.launch(patched_exec);
+        } else {
+          GemmParams gp{};
+          gp.addr_a = d_as[r].dev_addr; gp.addr_b = d_bs[r].dev_addr; gp.addr_c = d_cs[r].dev_addr;
+          gp.M = tc.M; gp.N = tc.N; gp.K = tc.K;
+          gp.batch = tc.B; gp.trans_b = tc.trans_b;
+          gp.dtype_in = tc.dt_in; gp.dtype_out = tc.dt_out;
+          gp.geometry = tc.geo;
+          stream.gemm(gp);
+        }
+        stream.sync();
+
+        std::vector<uint8_t> raw_c(tc.B * c_mat * out_b);
+        dev->copy_d2h(raw_c.data(), d_cs[r].dev_addr, raw_c.size());
+        std::vector<float> fc;
+        unpack_output_to_f32(tc.dt_out, raw_c, fc);
+        const double atol = (tc.dt_out == DType::FP32) ? 1e-3 : 5e-2;
+        const double rtol = (tc.dt_out == DType::FP32) ? 1e-3 : 2e-2;
+        for (uint32_t b = 0; b < tc.B; ++b) {
+          std::vector<float> ab(a_refs[r].begin() + b * a_mat, a_refs[r].begin() + (b + 1) * a_mat);
+          std::vector<float> bb(b_refs[r].begin() + b * b_mat, b_refs[r].begin() + (b + 1) * b_mat);
+          std::vector<float> cb(fc.begin() + b * c_mat, fc.begin() + (b + 1) * c_mat);
+          auto res = gaudirt::test::check_gemm_ref(tc.M, tc.N, tc.K, tc.trans_b, ab, bb, cb, atol, rtol);
+          agg.max_abs = std::max(agg.max_abs, res.max_abs);
+          agg.max_rel = std::max(agg.max_rel, res.max_rel);
+          agg.non_finite_count += res.non_finite_count;
+          if (!res.ok && agg.ok) agg = res;
+        }
+      }
+      const double atol = (tc.dt_out == DType::FP32) ? 1e-3 : 5e-2;
+      const double rtol = (tc.dt_out == DType::FP32) ? 1e-3 : 2e-2;
+      if (!report_check(tc.label, agg, atol, rtol)) return 1;
+    }
   }
 
   // ===========================================================================
