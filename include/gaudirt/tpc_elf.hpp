@@ -25,6 +25,10 @@ class TpcKernel {
   static TpcKernel load(const Device& dev, const std::string& elf_path);
   static TpcKernel load_bytes(const Device& dev, const uint8_t* elf_bytes,
                               size_t elf_size);
+  // Direct upload of raw TPC machine-code `.text` bytes (e.g., in-memory VLIW
+  // assembler output) with zero ELF parsing and zero disk I/O.
+  static TpcKernel load_raw_text(const Device& dev, const uint8_t* text_bytes,
+                                 size_t text_size, bool small_vlm = false);
 
   uint64_t code_addr() const { return code_buf_ ? code_buf_->dev_addr : 0ull; }
   size_t code_size() const { return code_size_; }

@@ -414,14 +414,20 @@ struct SingleFlightGuard {
 
 KernelCache::KernelCache(const Device& dev, KernelCacheOptions opts)
     : dev_(dev),
-      opts_(resolve_options(std::move(opts))),
-      compiler_id_(probe_compiler_identity(opts_.tpc_clang_bin)) {}
+      opts_(resolve_options(std::move(opts))) {}
+
+const std::string& KernelCache::compiler_id() const {
+  std::call_once(compiler_id_once_, [&]() {
+    compiler_id_ = probe_compiler_identity(opts_.tpc_clang_bin);
+  });
+  return compiler_id_;
+}
 
 std::string KernelCache::compute_hash(
     const std::string& /*cache_key*/,
     const std::string& source_code,
     const std::vector<std::string>& extra_flags) const {
-  return prepare_unit(opts_.tpc_clang_bin, compiler_id_, opts_.include_dir,
+  return prepare_unit(opts_.tpc_clang_bin, compiler_id(), opts_.include_dir,
                       source_code, extra_flags)
       .artifact_hash;
 }
@@ -459,8 +465,9 @@ const TpcKernel& KernelCache::compile_or_get(
     const std::string& source_code,
     const std::vector<std::string>& extra_flags) {
   const std::vector<std::string> eff_flags = build_effective_flags(extra_flags);
+  const std::string& cid = compiler_id();
   const std::string mem_key =
-      "jit:" + compute_hermetic_kernel_hash(cache_key, source_code, compiler_id_, "", eff_flags);
+      "jit:" + compute_hermetic_kernel_hash(cache_key, source_code, cid, "", eff_flags);
 
   // 1. Hot path (zero filesystem / subprocess I/O): reuse already-prepared kernel
   //    in this KernelCache instance; deduplicate concurrent identical cold requests.
@@ -483,7 +490,7 @@ const TpcKernel& KernelCache::compile_or_get(
   // 2. Cold preparation: expand preprocessed source once and derive the immutable
   //    content-addressed artifact key consumed identically by disk lookup and Stage 2.
   const PreparedUnit unit = prepare_unit(
-      opts_.tpc_clang_bin, compiler_id_, opts_.include_dir,
+      opts_.tpc_clang_bin, cid, opts_.include_dir,
       source_code, extra_flags);
 
   SingleFlightGuard art_guard{mu_, cv_, in_flight_artifact_, unit.artifact_hash, false};
@@ -546,6 +553,40 @@ const TpcKernel& KernelCache::compile_or_get(
   auto [ait, ains] = artifact_cache_.emplace(unit.artifact_hash, loaded);
   auto [mit, mins] = mem_cache_.emplace(mem_key, ait->second);
   return *mit->second;
+}
+
+const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& spec) {
+  const char* env_be = std::getenv("GAUDIRT_CODEGEN_BACKEND");
+  const bool force_clang = (env_be != nullptr && std::string_view(env_be) == "tpc-clang");
+  // Fall back to tpc-clang if explicitly requested, if IR is absent (hand-built spec),
+  // or if kernel uses > 20 SRF arguments.
+  if (force_clang || spec.ir.outputs.size() != spec.num_outputs || spec.num_srfs > 20u) {
+    return compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+  }
+
+  const std::string mem_key = "vliw:" + spec.canonical_hash;
+  SingleFlightGuard mem_guard{mu_, cv_, in_flight_mem_, mem_key, false};
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+      if (auto it = mem_cache_.find(mem_key); it != mem_cache_.end()) {
+        return *it->second;
+      }
+      if (in_flight_mem_.find(mem_key) == in_flight_mem_.end()) {
+        in_flight_mem_.insert(mem_key);
+        mem_guard.active = true;
+        break;
+      }
+      cv_.wait(lk);
+    }
+  }
+
+  const std::vector<uint8_t> text = compile_codegen_vliw(spec);
+  auto loaded = std::make_shared<TpcKernel>(
+      TpcKernel::load_raw_text(dev_, text.data(), text.size(), /*small_vlm=*/false));
+  std::lock_guard<std::mutex> lk(mu_);
+  auto [it, inserted] = mem_cache_.emplace(mem_key, std::move(loaded));
+  return *it->second;
 }
 
 size_t KernelCache::memory_cache_size() const {

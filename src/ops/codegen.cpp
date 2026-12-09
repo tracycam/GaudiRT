@@ -620,6 +620,9 @@ CodegenKernelSpec PointwiseBuilder::build() const {
   spec.num_srfs = num_srfs_;
   spec.input_params = build_input_params(inputs_, num_input_tensors_);
   spec.output_params = build_output_params(outputs_);
+  spec.ir.inputs = inputs_;
+  spec.ir.nodes = nodes_;
+  spec.ir.outputs = outputs_;
   return spec;
 }
 
@@ -982,6 +985,9 @@ CodegenKernelSpec RowReduceBuilder::build() const {
   spec.num_srfs = num_srfs_;
   spec.input_params = build_input_params(inputs_, num_input_tensors_);
   spec.output_params = build_output_params(outputs_);
+  spec.ir.inputs = inputs_;
+  spec.ir.nodes = nodes_;
+  spec.ir.outputs = outputs_;
   return spec;
 }
 

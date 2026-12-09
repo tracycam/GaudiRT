@@ -31,6 +31,9 @@
 #include "gaudirt/ops/moe_plan.hpp"
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
+#include "vliw/gaudi2_isa.hpp"
+#include "vliw/vliw_dag.hpp"
+#include "vliw/vliw_program.hpp"
 
 // Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
 // the real KernelCache::compile_or_get() & run_process_io() without hl-thunk/SCAL.
@@ -59,6 +62,17 @@ TpcKernel TpcKernel::load_bytes(const Device&, const uint8_t* elf_bytes, size_t 
   }
   TpcKernel k;
   k.code_size_ = elf_size;
+  return k;
+}
+
+TpcKernel TpcKernel::load_raw_text(const Device&, const uint8_t* text_bytes, size_t text_size,
+                                   bool small_vlm) {
+  if (!text_bytes || text_size == 0 || (text_size & 15u) != 0u) {
+    throw std::runtime_error("stub TpcKernel::load_raw_text: invalid raw .text");
+  }
+  TpcKernel k;
+  k.code_size_ = text_size;
+  k.small_vlm_ = small_vlm;
   return k;
 }
 
@@ -1340,6 +1354,329 @@ void test_delta_rule_plan() {
   }
 }
 
+void test_gaudi2_vliw_asm() {
+  std::printf("[Test] Gaudi2VliwAsm encoder, scheduler, and direct Codegen backend...\n");
+  using namespace gaudirt::ops::vliw;
+
+  auto eq_bundle = [](const VliwBundle& b, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
+    return b.w[0] == w0 && b.w[1] == w1 && b.w[2] == w2 && b.w[3] == w3;
+  };
+
+  // 1. Golden 256-bit uncompressed VLIW encodings verified against tpc-clang -march=gaudi2.
+  {
+    const VliwBundle b_nop = encode_bundle({}, {}, {}, {});
+    CHECK(eq_bundle(b_nop, 0x0007e000000000fcull, 0x0000000000000000ull,
+                    0xe0000000007c0000ull, 0x0000000000000003ull),
+          "Uncompressed NOP bundle matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_halt = encode_bundle({}, make::spu_halt(), make::vpu_halt(), {});
+    CHECK(eq_bundle(b_halt, 0x0004000000000080ull, 0x0000000000000000ull,
+                    0xe0000000007c0000ull, 0x0000000000000003ull),
+          "{ halt; halt } bundle matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_ev = encode_bundle(make::ld_event_vpu(0xffu), {}, {}, {});
+    CHECK(eq_bundle(b_ev, 0x0007e000000000fcull, 0x000000ff00000000ull,
+                    0xe0000040006001fcull, 0x0000000000000003ull),
+          "event vpu 0xff matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_ci = encode_bundle({}, {}, {}, make::st_cache_invalidate_lu());
+    CHECK(eq_bundle(b_ci, 0x0007e000000000fcull, 0x0000000000000000ull,
+                    0xa0000000007c0000ull, 0x0000000000001002ull),
+          "cache_invalidate lu matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_ldm = encode_bundle(make::ld_mmio(SReg{0}, 0x538u), {}, {}, {});
+    CHECK(eq_bundle(b_ldm, 0x0007e000000000fcull, 0x0000053800000000ull,
+                    0xe000000000ad01fcull, 0x0000000000000003ull),
+          "ld_l mmio %S0, 0x538 matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_or = encode_bundle(
+        {}, make::spu_alu_imm(SpuOp::Or, OpType::I32, SReg{0}, SReg{0}, 0x01000000u), {}, {});
+    CHECK(eq_bundle(b_or, 0x0007e000403f803cull, 0x0100000000000000ull,
+                    0xe0000000007c0000ull, 0x0000000000000003ull),
+          "or.i32 %S0, %S0, 0x1000000 matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_stm = encode_bundle({}, {}, {}, make::st_mmio(0x538u, SReg{0}));
+    CHECK(eq_bundle(b_stm, 0x0007e000000000fcull, 0x0000053800000000ull,
+                    0xa02fe000007c0000ull, 0x0000000000000100ull),
+          "st_l mmio 0x538, %S0 matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_ldt = encode_bundle(make::ld_tnsr(VReg{0}, 0u, IReg{2}), {}, {}, {});
+    CHECK(eq_bundle(b_ldt, 0x0007e000000000fcull, 0x0000000000000000ull,
+                    0xe000000000440208ull, 0x0000000000000003ull),
+          "ld_tnsr %V0, 0x0, %I2 matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_add = encode_bundle(
+        {}, {}, make::vpu_bin_vi(VpuOp::Add, OpType::F32, VReg{0}, VReg{0}, 0x3f800000u), {});
+    CHECK(eq_bundle(b_add, 0xf8004000000000fcull, 0x3f80000000000003ull,
+                    0xe0000000007c0000ull, 0x0000000000000003ull),
+          "add.f32 %V0, %V0, 1.0f matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_stt = encode_bundle({}, {}, {}, make::st_tnsr(1u, IReg{2}, VReg{0}));
+    CHECK(eq_bundle(b_stt, 0x0007e000000000fcull, 0x0000000000000000ull,
+                    0x60304000007c0000ull, 0x0000000000000001ull),
+          "st_tnsr 0x1, %I2, %V0 matches tpc-clang bit-for-bit");
+
+    const VliwBundle b_read = encode_bundle({}, {}, make::vpu_read_lane_id_32(VReg{0}), {});
+    CHECK(eq_bundle(b_read, 0x01510000000000fcull, 0x0000000000000000ull,
+                    0xe0000000007c0000ull, 0x0000000000000003ull),
+          "READ %V0, V_LANE_ID_32 matches tpc-clang bit-for-bit");
+
+    LoopPacket lp{};
+    lp.start_reg = SReg{0}; lp.bound_reg = SReg{1}; lp.step_reg = SReg{2};
+    lp.cmp = LoopCmp::Lt; lp.end_offset_bytes = 0x40u;
+    const VliwBundle b_loop = encode_loop(lp);
+    CHECK(eq_bundle(b_loop, 0x0000000000808088ull, 0x0000000000001000ull,
+                    0x0000000200000000ull, 0x0000000000000000ull),
+          "loop %S0, %S1, %S2, <, +0x40 matches tpc-clang bit-for-bit");
+
+    CHECK(tensor_dim_mmio_addr(0u, 0u) == 0x10u &&
+              tensor_dim_mmio_addr(5u, 0u) == 0x1a0u &&
+              tensor_dim_mmio_addr(5u, 1u) == 0x1a8u &&
+              tensor_dim_mmio_addr(15u, 4u) == 0x4e0u,
+          "get_dim_size MMIO offset formula matches Gaudi2 HW");
+
+    // Golden inline small constant & 128-bit pair compression checks (verified against tpc-clang).
+    {
+      const SpuSlot shl7 = make::spu_alu_imm(SpuOp::Shl, OpType::I32, SReg{1}, SReg{1}, 7u);
+      CHECK(!shl7.has_imm && shl7.src_b == 0x77u,
+            "SPU shl.i32 small shift uses Gaudi2 inline constant 0x77 (zero IMM32)");
+      const VliwBundle b_shl = encode_bundle({}, shl7, {}, {});
+      std::array<uint64_t, 2> c_shl{};
+      CHECK(try_compress_bundle_128({}, shl7, {}, {}, b_shl, c_shl) &&
+                c_shl[0] == 0x0007e000407b8151ull && c_shl[1] == 0ull,
+            "128-bit tag=0b01 SPU+VPU compression matches tpc-clang bit-for-bit");
+
+      std::array<uint64_t, 2> c_nop{};
+      CHECK(try_compress_bundle_128({}, {}, {}, {}, b_nop, c_nop) &&
+                c_nop[0] == 0xe0000000007c0003ull && c_nop[1] == 0x0000000000000003ull,
+            "128-bit tag=0b11 NOP compression matches tpc-clang bit-for-bit");
+
+      const VpuSlot sel = make::vpu_sel_vivv(VpuOp::SelLess, OpType::F32, VReg{2}, VReg{0},
+                                             0u, VReg{1}, VReg{3});
+      const VliwBundle b_sel = encode_bundle({}, {}, sel, {});
+      std::array<uint64_t, 2> c_sel{};
+      CHECK(!try_compress_bundle_128({}, {}, sel, {}, b_sel, c_sel),
+            "128-bit compression rejects bundles with non-zero VPU ext [224..239]");
+    }
+
+    // Invariant guards: conflicting IMM32 and conflicting LD/ST predicates must throw.
+    bool threw_imm = false;
+    try {
+      (void)encode_bundle(make::ld_mov_vi(OpType::F32, VReg{0}, 0x3f800000u),
+                          make::spu_mov_imm(OpType::I32, SReg{0}, 0x1234u), {}, {});
+    } catch (const std::logic_error&) {
+      threw_imm = true;
+    }
+    CHECK(threw_imm, "Conflicting IMM32 values in same bundle rejected");
+
+    bool threw_pred = false;
+    try {
+      (void)encode_bundle(make::ld_tnsr(VReg{0}, 0u, IReg{2}, 0u, Pred::sp(SpReg{1})),
+                          {}, {}, make::st_tnsr(1u, IReg{2}, VReg{0}, 0u, Pred::sp(SpReg{2})));
+    } catch (const std::logic_error&) {
+      threw_pred = true;
+    }
+    CHECK(threw_pred, "Conflicting LOAD/STORE predicates in same bundle rejected");
+  }
+
+  // 2. Scheduler latency, 4-slot packing, and jmpr/loop fixup checks.
+  {
+    VliwProgram p;
+    // 4 independent ops across LD, SPU, VPU, ST must pack into 1 single bundle!
+    p.ld_tnsr(VReg{0}, 0u, IReg{2});
+    p.s_add_i32(SReg{3}, SReg{1}, SReg{2});
+    p.v_add_f32(VReg{4}, VReg{5}, VReg{6});
+    p.st_tnsr(1u, IReg{3}, VReg{7});
+    CHECK(p.num_bundles() == 1u, "Independent LD+SPU+VPU+ST pack into 1 single 256-bit bundle");
+
+    // VPU mul->add latency must be 6 cycles (bundle 0 + 6 = bundle 6 -> total 7 bundles).
+    VliwProgram pm;
+    pm.v_mul_f32(VReg{0}, VReg{1}, VReg{2});
+    pm.v_add_f32(VReg{0}, VReg{0}, VReg{3});
+    CHECK(pm.num_bundles() == 7u, "VPU mul.f32 -> add.f32 enforces exact 6-cycle latency");
+
+    // VPU mac acc->mac acc forwarding must be 4 cycles; mac->add must be 6 cycles.
+    VliwProgram pf;
+    pf.v_mac_f32(VReg{0}, VReg{1}, VReg{2});
+    pf.v_mac_f32(VReg{0}, VReg{1}, VReg{2});
+    CHECK(pf.num_bundles() == 5u, "VPU mac -> mac accumulator enforces exact 4-cycle forwarding");
+    pf.v_add_f32(VReg{3}, VReg{0}, VReg{1});
+    CHECK(pf.num_bundles() == 11u, "VPU mac -> add enforces exact 6-cycle latency");
+
+    // gen_addr -> ld_g must enforce exact 7-cycle latency!
+    VliwProgram pg;
+    pg.gen_addr(AdReg{0}, 0u, IReg{2});
+    pg.ld_g(SReg{0}, AdReg{0});
+    CHECK(pg.num_bundles() == 8u, "gen_addr -> ld_g enforces exact 7-cycle latency");
+
+    // add_irf -> mov_irf_dim must enforce exact 3-cycle latency (verified against tpc-clang)!
+    VliwProgram pi;
+    pi.s_add_irf(IReg{2}, IReg{0}, IReg{1});
+    pi.s_mov_irf_dim(SReg{4}, IReg{2}, 0u);
+    CHECK(pi.num_bundles() == 4u, "add.i32 IRF -> mov_irf_dim enforces exact 3-cycle latency");
+
+    // Hardware loop guards: internal jump target cannot land on loop exit (>= 6 uncompressed
+    // bundles between internal label and loop end) & nested loop ends spaced by >= 4 bundles.
+    VliwProgram pl;
+    auto outer = pl.loop_begin_iri(0, SReg{0}, 1, LoopCmp::Lt);
+    auto inner = pl.loop_begin_iri(0, SReg{1}, 1, LoopCmp::Lt);
+    pl.v_add_f32(VReg{0}, VReg{1}, VReg{2});
+    pl.loop_end(inner);
+    auto lbl_end_if = pl.create_label();
+    pl.s_cmp_eq_i32(SpReg{1}, SReg{2}, SReg{3});
+    pl.jmpr(lbl_end_if, Pred::sp(SpReg{1}));
+    pl.v_mul_f32(VReg{3}, VReg{4}, VReg{5});
+    pl.bind(lbl_end_if);
+    const uint32_t lbl_b = pl.num_bundles();
+    pl.loop_end(outer);
+    CHECK(pl.num_bundles() >= lbl_b + 6u,
+          "Hardware loop_end enforces >= 6 bundles after internal branch target");
+    const auto pl_comp = pl.finalize(/*enable_compress=*/true);
+    const auto pl_uncomp = pl.finalize(/*enable_compress=*/false);
+    CHECK(!pl_comp.empty() && (pl_comp.size() % 32u) == 0u && pl_comp.size() <= pl_uncomp.size(),
+          "128-bit pair compression produces 32B-aligned code <= uncompressed size");
+
+    // Layer 1b VliwBlock: verify constant CSE + 4-vector critical-path interleaving!
+    VliwProgram pd;
+    VrfPool dpool;
+    VliwBlock blk;
+    for (int i = 0; i < 4; ++i) {
+      VId x = blk.ld_tnsr(0u, IReg{static_cast<uint8_t>(2 + i)});
+      VId y = blk.v_mul_f32(x, blk.v_const_f32(2.0f));
+      VId z = blk.v_add_f32(y, blk.v_const_f32(2.0f));
+      blk.st_tnsr(1u, IReg{static_cast<uint8_t>(2 + i)}, z);
+    }
+    blk.emit_to(pd, dpool);
+    CHECK(pd.num_bundles() <= 18u,
+          "VliwBlock list scheduler interleaves 4 chains & hides 6-cycle mul latency");
+    dpool.check_no_temp_leaks();
+  }
+
+  // 2d. Gaudi2 VLM store/load hardware latency regression (verified against tpc-clang):
+  //     mul.f32 -> st_l_v = 3 cycles, pack -> st_l_v = 2 cycles, ld_l_v -> VPU = 5 cycles.
+  {
+    VliwProgram pv;
+    pv.v_mul_f32(VReg{0}, VReg{1}, VReg{2});
+    const uint32_t after_mul = pv.num_bundles();
+    pv.st_l_v(0x100u, VReg{0});
+    const uint32_t after_st1 = pv.num_bundles();
+    CHECK(after_st1 - after_mul >= 3u,
+          "mul.f32 -> st_l_v enforces 3-cycle Gaudi2 VLM store latency");
+
+    pv.fence_all();
+    const uint32_t base_pk = pv.num_bundles();
+    pv.v_pack_stride2(OpType::BF16, VReg{3}, VReg{4}, 0u, false);
+    pv.st_l_v(0x200u, VReg{3});
+    CHECK(pv.num_bundles() - base_pk >= 3u,
+          "pack -> st_l_v enforces 2-cycle Gaudi2 VLM store latency");
+
+    pv.fence_all();
+    const uint32_t base_ld = pv.num_bundles();
+    pv.ld_l_v(VReg{5}, 0x100u);
+    pv.v_add_f32(VReg{6}, VReg{5}, VReg{5});
+    CHECK(pv.num_bundles() - base_ld >= 6u,
+          "ld_l_v -> VPU enforces 5-cycle Gaudi2 VLM load latency");
+  }
+
+  // 3. Direct VLIW emission for all Pointwise + RowReduce IR ops, dtypes, broadcasts, & VLM spill!
+  {
+    PointwiseBuilder pb("all_pw_ops");
+    Val x_bf = pb.input(DType::BF16, Broadcast::Full2D);
+    Val x_fp16 = pb.input(DType::FP16, Broadcast::Full2D);
+    Val x_f32 = pb.input(DType::FP32, Broadcast::ColVec);
+    Val x_fp8 = pb.input(DType::FP8_143, Broadcast::Full2D);
+    Val x_row = pb.input(DType::BF16, Broadcast::RowVec);
+    auto [h0, h1] = pb.input_split_pair(DType::BF16);
+    Val s0 = pb.scalar_f32();
+    Val c0 = pb.constant(0.5f);
+    Val v = pb.add(pb.sub(x_bf, x_fp16), pb.mul(x_f32, x_fp8));
+    v = pb.div(pb.add(v, x_row), pb.add(pb.abs(h0), c0));
+    v = pb.clamp(pb.neg(v), pb.constant(-3.0f), pb.constant(3.0f));
+    v = pb.add(pb.exp(v), pb.add(pb.rcp(pb.add(v, pb.constant(4.0f))), pb.rsqrt(pb.add(pb.abs(v), c0))));
+    v = pb.add(v, pb.sqrt(pb.add(pb.abs(h1), c0)));
+    v = pb.add(pb.sigmoid(v), pb.add(pb.tanh(v), pb.silu(v)));
+    v = pb.add(pb.gelu_tanh(v), pb.add(pb.gelu_erf(v), pb.add(pb.relu(v), pb.softplus(v))));
+    v = pb.mul(pb.cast(pb.cast(pb.cast(v, DType::BF16), DType::FP16), DType::FP8_143), s0);
+    pb.output(v, DType::BF16);
+    pb.output(v, DType::FP16);
+    pb.output(v, DType::FP32);
+    pb.output(v, DType::FP8_143);
+    const auto spec = pb.build();
+    const auto text = compile_codegen_vliw(spec);
+    CHECK(!text.empty() && (text.size() % 32u) == 0u,
+          "Comprehensive Pointwise DAG emits valid 32B-aligned Gaudi2 VLIW binary");
+  }
+
+  {
+    RowReduceBuilder rb("all_rr_ops");
+    Val x = rb.input(DType::BF16, Broadcast::Full2D);
+    Val w = rb.input(DType::FP16, Broadcast::ColVec);
+    Val r = rb.input(DType::FP32, Broadcast::RowVec);
+    Val eps = rb.scalar_f32();
+    Val s1 = rb.reduce_sum_sq(rb.add(x, r));
+    Val m1 = rb.reduce_max(x);
+    Val rms = rb.rsqrt(rb.add(rb.mul(s1, rb.inv_cols()), eps));
+    Val y = rb.mul(rb.mul(rb.sub(x, m1), rms), w);
+    Val amax = rb.reduce_absmax(y);
+    Val sum2 = rb.reduce_sum(rb.exp(rb.sub(x, m1)));
+    Val scale = rb.div(amax, rb.constant(240.0f));
+    rb.output_2d(rb.div(y, rb.max(scale, rb.constant(1e-6f))), DType::FP8_143);
+    rb.output_2d(rb.mul(y, rb.rcp(sum2)), DType::BF16);
+    rb.output_row_scalar(rb.add(scale, rb.cols_f32()), DType::FP32);
+    const auto spec = rb.build();
+    const auto text = compile_codegen_vliw(spec);
+    CHECK(!text.empty() && (text.size() % 32u) == 0u,
+          "2-stage RowReduce DAG emits valid 32B-aligned Gaudi2 VLIW binary");
+  }
+
+  {
+    // Heavy VLM spill stress test: 10 simultaneous live FP32 vectors across gelu_erf.
+    PointwiseBuilder pb("vlm_spill_stress");
+    Val x0 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x1 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x2 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x3 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x4 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x5 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x6 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x7 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x8 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val x9 = pb.input(DType::FP32, Broadcast::Full2D);
+    Val g = pb.gelu_erf(x0);
+    Val s = pb.add(g, pb.add(x1, pb.add(x2, pb.add(x3, pb.add(x4,
+            pb.add(x5, pb.add(x6, pb.add(x7, pb.add(x8, x9)))))))));
+    pb.output(s, DType::FP32);
+    const auto spec = pb.build();
+    const auto text = compile_codegen_vliw(spec);
+    CHECK(!text.empty() && (text.size() % 32u) == 0u,
+          "High-VRF-pressure DAG spills transparently to VLM with zero leaks");
+  }
+
+  {
+    // KernelCache::compile_or_get_codegen MUST compile in memory with ZERO tpc-clang subprocess!
+    auto dev = Device::open(0);
+    KernelCacheOptions opts{};
+    opts.tpc_clang_bin = "/nonexistent/definitely_not_tpc_clang";
+    KernelCache cache(*dev, opts);
+
+    PointwiseBuilder pb("zero_clang_swiglu");
+    auto [g, u] = pb.input_split_pair(DType::BF16);
+    pb.output(pb.mul(pb.silu(g), u), DType::BF16);
+    const auto spec = pb.build();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const TpcKernel& k1 = cache.compile_or_get_codegen(spec);
+    const auto t1 = std::chrono::steady_clock::now();
+    const TpcKernel& k2 = cache.compile_or_get_codegen(spec);
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    std::printf("  [Gaudi2VliwAsm] cold swiglu BF16 emit = %.1f us (%zu bytes / %zu fetch-lines)\n",
+                us, k1.code_size(), k1.code_size() / 32u);
+    CHECK(&k1 == &k2 && k1.code_size() > 0 && k1.code_size() <= 6144u &&
+              (k1.code_size() % 32u) == 0u && !k1.small_vlm(),
+          "KernelCache::compile_or_get_codegen compiles compact <=6 KiB swiglu with ZERO tpc-clang");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1350,6 +1687,7 @@ int main() {
   test_attention_and_argmax_plan();
   test_kernel_cache_pipe_safety();
   test_delta_rule_plan();
+  test_gaudi2_vliw_asm();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

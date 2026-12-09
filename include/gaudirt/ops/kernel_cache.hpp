@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "gaudirt/device.hpp"
+#include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/tpc_elf.hpp"
 
 namespace gaudirt::ops {
@@ -77,6 +78,11 @@ class KernelCache {
       const std::string& source_code,
       const std::vector<std::string>& extra_flags = {});
 
+  // Compile (or fetch cached) a CodegenKernelSpec using the in-memory direct
+  // VLIW machine-code backend (zero tpc-clang subprocess, zero disk I/O).
+  // Set env `GAUDIRT_CODEGEN_BACKEND=tpc-clang` to route through `compile_or_get()`.
+  const TpcKernel& compile_or_get_codegen(const CodegenKernelSpec& spec);
+
   // Compute the exact content-addressed SHA-256 artifact key used for disk caching
   // by running Stage 1 preprocessing with this KernelCache's compiler & include_dir.
   std::string compute_hash(
@@ -85,13 +91,14 @@ class KernelCache {
       const std::vector<std::string>& extra_flags = {}) const;
 
   const KernelCacheOptions& options() const { return opts_; }
-  const std::string& compiler_id() const { return compiler_id_; }
+  const std::string& compiler_id() const;
   size_t memory_cache_size() const;
 
  private:
   const Device& dev_;
   KernelCacheOptions opts_;
-  std::string compiler_id_;
+  mutable std::once_flag compiler_id_once_;
+  mutable std::string compiler_id_;
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::unordered_set<std::string> in_flight_mem_;

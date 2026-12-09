@@ -426,7 +426,7 @@ void launch_pointwise(
     throw std::invalid_argument("launch_pointwise: argument count mismatch with CodegenKernelSpec");
   }
 
-  const TpcKernel& kern = cache.compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+  const TpcKernel& kern = cache.compile_or_get_codegen(spec);
   std::vector<TensorDesc> tensors;
   tensors.reserve(inputs.size() + outputs.size());
   tensors.insert(tensors.end(), inputs.begin(), inputs.end());
@@ -466,7 +466,7 @@ void launch_row_reduce(
     throw std::invalid_argument("launch_row_reduce: argument count mismatch with CodegenKernelSpec");
   }
 
-  const TpcKernel& kern = cache.compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+  const TpcKernel& kern = cache.compile_or_get_codegen(spec);
   std::vector<TensorDesc> tensors;
   tensors.reserve(inputs.size() + outputs.size());
   tensors.insert(tensors.end(), inputs.begin(), inputs.end());

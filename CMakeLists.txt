@@ -40,6 +40,10 @@ add_executable(test_00_ops_host_unit
   src/mme_desc.cpp
   src/ops/sha256.cpp
   src/ops/codegen.cpp
+  src/ops/vliw/vliw_program.cpp
+  src/ops/vliw/vliw_dag.cpp
+  src/ops/vliw/gaudi2_vliw_math.cpp
+  src/ops/vliw/codegen_vliw_backend.cpp
   src/ops/attention_plan.cpp
   src/ops/moe_plan.cpp
   src/ops/linear_attn_plan.cpp
@@ -113,6 +117,10 @@ if(GAUDIRT_BUILD_DEVICE)
   add_library(gaudirt_ops SHARED
     src/ops/sha256.cpp
     src/ops/codegen.cpp
+    src/ops/vliw/vliw_program.cpp
+    src/ops/vliw/vliw_dag.cpp
+    src/ops/vliw/gaudi2_vliw_math.cpp
+    src/ops/vliw/codegen_vliw_backend.cpp
     src/ops/attention_plan.cpp
     src/ops/moe_plan.cpp
     src/ops/linear_attn_plan.cpp

@@ -32,20 +32,28 @@ TpcKernel TpcKernel::load(const Device& dev, const std::string& elf_path) {
   return load_bytes(dev, bytes.data(), bytes.size());
 }
 
-TpcKernel TpcKernel::load_bytes(const Device& dev, const uint8_t* elf_bytes,
-                                size_t elf_size) {
-  const detail::ParsedTpcElf parsed = detail::parse_tpc_elf_bytes(elf_bytes, elf_size);
-
-  const size_t padded_size = align_up(parsed.text.size(), 256);
+TpcKernel TpcKernel::load_raw_text(const Device& dev, const uint8_t* text_bytes,
+                                   size_t text_size, bool small_vlm) {
+  if (!text_bytes || text_size == 0u || (text_size & 15u) != 0u) {
+    throw std::invalid_argument(
+        "TpcKernel::load_raw_text: text_bytes must be non-null and 16-byte aligned in size");
+  }
+  const size_t padded_size = align_up(text_size, 256);
   std::vector<uint8_t> padded(padded_size, 0);
-  std::memcpy(padded.data(), parsed.text.data(), parsed.text.size());
+  std::memcpy(padded.data(), text_bytes, text_size);
 
   TpcKernel kern;
-  kern.code_size_ = parsed.text.size();
-  kern.small_vlm_ = parsed.small_vlm;
+  kern.code_size_ = text_size;
+  kern.small_vlm_ = small_vlm;
   kern.code_buf_ = std::make_shared<Buffer>(dev.alloc_hbm(padded_size, 256));
   dev.copy_h2d(kern.code_buf_->dev_addr, padded.data(), padded_size);
   return kern;
+}
+
+TpcKernel TpcKernel::load_bytes(const Device& dev, const uint8_t* elf_bytes,
+                                size_t elf_size) {
+  const detail::ParsedTpcElf parsed = detail::parse_tpc_elf_bytes(elf_bytes, elf_size);
+  return load_raw_text(dev, parsed.text.data(), parsed.text.size(), parsed.small_vlm);
 }
 
 }  // namespace gaudirt

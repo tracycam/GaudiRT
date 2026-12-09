@@ -73,30 +73,7 @@ struct CodegenBoundTensors {
   std::vector<CodegenTensorBinding> outputs;
 };
 
-// Pure-host compiled specification returned by PointwiseBuilder::build() or
-// RowReduceBuilder::build(). Pass directly to KernelCache::compile_or_get().
-struct CodegenKernelSpec {
-  std::string name;
-  CodegenKind kind = CodegenKind::Pointwise;
-  std::string canonical_hash;  // SHA-256 of canonical IR + template version
-  std::string source;          // Self-contained Gaudi2 TPC-C source code
-  uint32_t num_inputs = 0;
-  uint32_t num_outputs = 0;
-  uint32_t num_srfs = 0;
-  std::vector<CodegenInputParam> input_params;    // length == num_inputs
-  std::vector<CodegenOutputParam> output_params;  // length == num_outputs
-};
-
-// Resolve FCD-first shapes and safe Access flags from CodegenKernelSpec metadata +
-// device addresses. Allows in-place Access::ReadWrite ONLY when a 2D output aliases
-// a same-element-size Full2D input with identical byte span; fails fast on broadcast,
-// split-pair, row-scalar, mismatched-element-size, partial-overlap, or output-output aliasing.
-CodegenBoundTensors resolve_codegen_tensors(
-    const CodegenKernelSpec& spec,
-    const std::vector<AddrRef>& inputs,
-    const std::vector<AddrRef>& outputs,
-    uint32_t rows,
-    uint32_t cols);
+struct CodegenKernelSpec;
 
 namespace detail {
 
@@ -157,7 +134,46 @@ struct IrNode {
   bool is_vec = false; // true = varies across cols; false = uniform across row
 };
 
+struct CodegenIr {
+  std::vector<IrInput> inputs;
+  std::vector<IrNode> nodes;
+  std::vector<IrOutput> outputs;
+};
+
 }  // namespace detail
+
+// Pure-host compiled specification returned by PointwiseBuilder::build() or
+// RowReduceBuilder::build(). Pass directly to KernelCache::compile_or_get_codegen()
+// (direct in-memory VLIW emission, zero tpc-clang subprocess) or compile_or_get().
+struct CodegenKernelSpec {
+  std::string name;
+  CodegenKind kind = CodegenKind::Pointwise;
+  std::string canonical_hash;  // SHA-256 of canonical IR + template version
+  std::string source;          // Self-contained TPC-C source code (reference / fallback)
+  uint32_t num_inputs = 0;
+  uint32_t num_outputs = 0;
+  uint32_t num_srfs = 0;
+  std::vector<CodegenInputParam> input_params;    // length == num_inputs
+  std::vector<CodegenOutputParam> output_params;  // length == num_outputs
+  detail::CodegenIr ir;                           // Canonical SSA IR for direct VLIW emitter
+};
+
+// Pure-host direct VLIW machine-code compiler for CodegenKernelSpec.
+// Emits raw 32-byte-aligned TPC .text machine code in memory with zero subprocesses.
+std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec);
+
+// Resolve FCD-first shapes and safe Access flags from CodegenKernelSpec metadata +
+// device addresses. Allows in-place Access::ReadWrite ONLY when a 2D output aliases
+// a same-element-size Full2D input with identical byte span; fails fast on broadcast,
+// split-pair, row-scalar, mismatched-element-size, partial-overlap, or output-output aliasing.
+CodegenBoundTensors resolve_codegen_tensors(
+    const CodegenKernelSpec& spec,
+    const std::vector<AddrRef>& inputs,
+    const std::vector<AddrRef>& outputs,
+    uint32_t rows,
+    uint32_t cols);
+
+// (detail::IrOp / IrInput / IrOutput / IrNode / CodegenIr declared above.)
 
 class PointwiseBuilder {
  public:
