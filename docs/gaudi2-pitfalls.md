@@ -222,6 +222,40 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   3. In 2-slot SRAM dequant `HybridMme`, keep a single continuous cross-stage Ping-Pong stream (`w13 -> w2 -> next chunk w13`) across all chunks.
 - **Verification**: [kernels/moe/tpc_moe_mxfp4.h](../kernels/moe/tpc_moe_mxfp4.h), [kernels/moe/moe_stream_up_act.c](../kernels/moe/moe_stream_up_act.c), [src/ops/ops.cpp](../src/ops/ops.cpp), [src/ops/moe_plan.cpp](../src/ops/moe_plan.cpp); Mod 2 silicon: standalone `up_mx4 cnt4` jumped `1.14 → 5.36 TFLOPS` (`4.7×`), `0` inner-loop VRF spills across all MXFP4 kernels (`43/43` AOT `ver=20, specialFunctionUsed=0`), end-to-end Qwen3-30B-A3B MXFP4 `T=1/8/16` (`65.1 / 342.0 / 591.4 µs`) beats both BF16 and Block-FP8, `T=256/512` VPU (`5.78 / 14.26 ms`) is `3.29×` faster (beating BF16 & FP8 VPU), `T=512` Zipfian skew (`2,931.8 µs`) beats BF16 (`3,014.0 µs`) and FP8 (`3,300.1 µs`), and cross-stage Ping-Pong cuts `~100–110 µs` on both Block-FP8 (`1,698.2 µs`, ABBA `-657.2 µs`) and MXFP4 (`1,558.8 µs`, `40.84 MiB` SRAM, ABBA `-659.4 µs`, `0` bit diffs).
 
+---
+
+## 21. MME Dual-Core Imbalance on Odd `total_n_tiles` Batched GEMMs (`batch >= 2`)
+
+- **Symptom**: On Qwen3-MoE Gate+Up GEMMs (`M <= 128`, `N = 1536 = 3 × 512` under `G_4w1h`, `total_n_tiles = 3`), splitting N-tiles across the two MME cores (`n0 = (rem+1)/2 = 2`, `n1 = rem/2 = 1`) leaves MME1 idle for **50%** of every batched expert wave (`2 × batch` tiles on MME0 vs `1 × batch` on MME1) and reads matrix `A` twice across the two cores.
+- **Root Cause**: `build_gemm_activations()` split `N` inside each `A-SB` reuse chunk independently of `batch`, so any odd `total_n_tiles` (`1, 3, 5, ...`) suffered up to `2:1` dual-core work skew even when `batch` was even (`2, 4, 8, 16`).
+- **Hard Rule**: When `A-SB` reuse encounters an odd `total_n_tiles` with `b_chunk >= 2` (and `2 * stride_{a,b,c}` fits in `uint32_t`), split the even prefix (`even_b = b_chunk & ~1u`) **across MME0/MME1 by even/odd batch index** (`base0 = base`, `base1 = base + stride`, `batch_stride = 2 * stride`, each core running all `total_n_tiles` for its half of the batch with single `A` read), falling back to N-tile split only for any trailing single odd batch (`b_chunk & 1u`).
+- **Verification**: [src/mme_desc.cpp](../src/mme_desc.cpp), [tests/test_00_host_unit.cpp](../tests/test_00_host_unit.cpp), [tests/test_05_stage2_mme_edma.cpp](../tests/test_05_stage2_mme_edma.cpp); Mod 2 silicon (`128E w13` SRAM weights): BF16 `1.31–1.37×` faster (`505.5 → 387.2 µs` at `M=64`, `593.1 → 433.6 µs` at `M=128`), `FP8_143` `1.30–1.34×` faster (`252.7 → 195.1 µs` at `M=64`, `291.2 → 217.8 µs` / **`473.3 TFLOPS`** at `M=128`), benefiting BF16, Block-FP8, and MXFP4 uniformly.
+
+---
+
+## 22. TPC `LD_TNSR UNPCK_4_TO_8` 256B Nibble Circuit, Vector `shl.i32`, `shuffle.u8` Dead-`income`, `form_fp_num.f8_143`, & 24-Core Cyclic `s_*_st_g` False Sharing
+
+- **Symptom**:
+  1. **`LD_TNSR UNPCK_4_TO_8` (`SW_UNPACK | SW_UNPCK_4_TO_8`)**: On non-periodic weights with `dim0 > 128` (e.g. `{N/2, K, E}` with `N/2 >= 256`), unpacked bytes had bits `[7:4]` corrupted by `in[128..255]`, causing `shuffle.u8(lut, raw | 0x80)` to read wrong table entries (`l2_rel ~ 0.90`). (A 16-byte periodic probe hid this because `in[128..255] == in[0..127]`.)
+  2. **Vector `shl.i32 %V_dst, %V_src1, %V_src2`**: Writing `uint64 << uint64` in TPC-C lowered to variable-shift `shl.i32` which reads **byte-packed** shift counts rather than 32-bit lane values, silently shifting lanes `4..15` by `0`.
+  3. **`v_u8_shuffle_b(lut, idx, 0, lut)` `income` register tie**: Passing read-only `lut` as the 4th (`income`) operand forced `tpc-clang` to emit a `mov %V*, lut` before every `shuffle.u8` (8 wasted VPU ops per 4× unroll).
+  4. **`form_fp_num.f8_143` (`v_f8_form_fp_num_b`)**: Overwrites the mantissa source's exponent field instead of adding exponents and turns `0x00` (`+0.0`) into non-zero (`0x38 = 1.0`), making it unusable for E2M1 scaling.
+  5. **24-Core cyclic `s_f32_st_g` false sharing**: Writing `{1, rows}` FP32 row scales with cyclic `r = wid; r += 24` and scalar `s_f32_st_g` hammered the same 256B SRAM cacheline across all 24 cores, slowing `8× gather_fp8` (16 MiB SRAM→SRAM copy) to `207.6 µs` (`77 GB/s`).
+  6. **Dynamic-bound inner loops & non-pipelined HBM loads**: `for (; k + 4 <= k_end; k += 4)` in `moe_dequant_fp8_to_fp8.c` prevented hardware `loop` emission (emitting `jmpr` with serial HBM `ld_tnsr` stalls) and cost `+215 µs` on Qwen3-30B-A3B `BlockFP8_128`.
+- **Root Cause**:
+  1. Gaudi2's `LD_TNSR UNPCK_4_TO_8` fetches a **256B** bus line `in[0..255]`, unpacking `in[0..127]` into `out[0..255]` **bits `[3:0]`** and `in[128..255]` into `out[0..255]` **bits `[7:4]`** (hardware OOB zero-padding bytes `>= dim0`).
+  2. `shuffle.u8` overwrites its `income` operand in place; passing a dead `idx` register (`v_u8_shuffle_b(lut, idx, 0, idx)`) eliminates all `mov` copies.
+  3. Gaudi2 SRAM/L1D lines are 256B (`64 × FP32`); contiguous row ranges `[beg[0]..end[0])` via `make_row_launch()` (`enable_two_boxes`) + `v_f32_st_tnsr` eliminate cross-core write-line ping-pong.
+- **Hard Rule**:
+  1. Store canonical MXFP4 weights as `{N/2, K, E_local}` (`w_scale {N, K/32, E_local}`). For `N > 256 && N % 256 == 0`, bind the bit-identical **4D tensor view `{128, N/256, K, E_local}`** (`dim0 = 128`) so hardware OOB zero-padding clears `in[128..255]` at **0 VPU cycles** (`out = 0x00..0x0F`, indexed via `raw | 0x80` into bytes `0..15` of a 5-op constant-word VRF `lut64`); use 3D `{N/2, K, E}` + `(r & 0x0F) | 0x80` for `N <= 256` or non-256 tails.
+  2. Never use variable-vector `uint64 << uint64` shifts in TPC-C; use constant immediate shifts or `v_u32_sel_eq_u32_b` constant-word tables.
+  3. Always pass a dead register as the 4th (`income`) argument to `v_u8_shuffle_b(lut, idx, 0, idx)`.
+  4. Never write per-row scalar metadata across 24 TPC cores with cyclic `r += 24` + `s_f32_st_g`; dispatch contiguous row slices via `enable_two_boxes` and vector `v_f32_st_tnsr`.
+  5. Use constant-trip-count 2-phase Ping-Pong `A/B` software pipelining (`for (int j = 0; j < C; ++j)`) for HBM-reading TPC inner loops (`moe_dequant_fp8_to_fp8`, `tpc_moe_mxfp4.h`) so `tpc-clang` emits zero-spill hardware loops hiding 100% of HBM load latency.
+  6. Keep MXFP4 and `BlockFP8_128` HybridMme strictly **zero-BF16** on native `FP8_143` MME (`K % 16 == 0` enforced in `MoePlan`) with unified FP32 `col_scale_2x = 2 * col_scale` (strictly normal even at `E8M0 u == 0 -> 2^-127`, zero DAZ flush) and 24-core Virtual-Tile skew splitting.
+- **Verification**: [kernels/moe/tpc_moe_mxfp4.h](../kernels/moe/tpc_moe_mxfp4.h), [kernels/moe/moe_dequant_mxfp4_to_fp8.c](../kernels/moe/moe_dequant_mxfp4_to_fp8.c), [kernels/moe/moe_dequant_fp8_to_fp8.c](../kernels/moe/moe_dequant_fp8_to_fp8.c), [kernels/moe/moe_mme_gather_fp8.c](../kernels/moe/moe_mme_gather_fp8.c), [kernels/moe/moe_mme_act_f32_to_fp8.c](../kernels/moe/moe_mme_act_f32_to_fp8.c), [kernels/moe/moe_mme_scatter_acc.c](../kernels/moe/moe_mme_scatter_acc.c), [src/ops/moe_plan.cpp](../src/ops/moe_plan.cpp), [src/ops/ops.cpp](../src/ops/ops.cpp); Mod 2 silicon (`55/55` AOT `ver=20, specialFunctionUsed=0`, `0` inner-loop spills, `68/68` `test_07` & `13/13` CTest PASS): `8× gather_fp8` dropped `207.6 → 43.7 µs` (`4.75×`); `BlockFP8_128` Ping-Pong cut `-215 µs` (`T=256 993.1 µs`, `T=512 1,237.2 µs / 31.46T`, `T=512` skew `2,126.0 µs`); `MXFP4` hit `T=1 62.9–65.8 µs`, `T=16 463.2–465.9 µs`, `T=32 710.4 µs`, `T=256 998.5 µs`, `T=512 1,243.2 µs / 31.31T` (`39.32 MiB` SRAM), `T=512` skew `1,869.7 µs` (`1.53×` faster than BF16 `2,863.3 µs`), with all 16 E2M1 codes at `E8M0 u == 0` matching identically (`max_abs=2.232e-3, l2_rel=2.760e-2`) across VPU `T=1/2/4` and `HybridMme`.
+
+
 
 
 

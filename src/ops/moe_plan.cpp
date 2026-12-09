@@ -118,7 +118,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
                                      uint32_t w13_grp, uint32_t w2_grp) {
-  const bool needs_dequant =
+  const bool uses_fp8_mme =
       (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
   const uint32_t B = std::min(chunk_e, local_e);
@@ -135,8 +135,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   HybridSchedule sc{};
   sc.chunk_experts = B;
-  sc.deq_w13_grp = needs_dequant ? w13_grp : 0u;
-  sc.deq_w2_grp = needs_dequant ? w2_grp : 0u;
+  sc.deq_w13_grp = uses_fp8_mme ? w13_grp : 0u;
+  sc.deq_w2_grp = uses_fp8_mme ? w2_grp : 0u;
   sc.mme_tok_stride = mme_tok_stride;
   sc.mme_pair_stride = mme_pair_stride;
   sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
@@ -156,14 +156,17 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   sc.layout.topk_ids_off      = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
   sc.layout.mme_tok_off       = place(static_cast<size_t>(local_e) * mme_tok_stride * sizeof(int32_t));
   sc.layout.mme_pair_slot_off = place(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
-  if (is_mxfp4) {
+  if (uses_fp8_mme) {
     // [0..E-1] = virtual tile -> local expert id (-1 unused), [E] = any_ovf, [E+1] = v_used
     sc.layout.mme_tile_exp_off = place(static_cast<size_t>(local_e + 2u) * sizeof(int32_t));
-    // Pre-quantized FP8_143 input activations + row scales live across Phase 1/2/3 in Region A:
-    // quantized ONCE in parallel with Router GEMM -> gather_fp8 becomes pure 1B SRAM->SRAM copy,
-    // and Phase 3 overflow already has x_fp8 ready (zero Phase 2 x backup, x==res==out safe!).
-    sc.layout.x_buf_off   = place(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim);
-    sc.layout.x_scale_off = place(static_cast<size_t>(cfg.num_tokens) * sizeof(float));
+    // Pre-quantized FP8_143 input activations + row scales live across Phase 1/2 in Region A:
+    // quantized ONCE in parallel with Router GEMM -> gather_fp8 becomes pure 1B SRAM->SRAM copy!
+    // MXFP4 also reuses mme_x_fp8_off directly as Phase 3 x_buf_off (zero Phase 2 x backup).
+    sc.layout.mme_x_fp8_off = place(static_cast<size_t>(cfg.num_tokens) * cfg.hidden_dim);
+    sc.layout.x_scale_off   = place(static_cast<size_t>(cfg.num_tokens) * sizeof(float));
+    if (is_mxfp4) {
+      sc.layout.x_buf_off = sc.layout.mme_x_fp8_off;
+    }
   }
 
   const size_t shared_base = align_up(cur, kAlign);
@@ -183,7 +186,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   // Scatter-final live buffers {mme_out_acc, mme_chunk_dn, [act_scale, ce2]} come FIRST at shared_base
   // so Phase 3's conditional x backup (placed at max(inter_act_end, scatter_live_end)) can run BEFORE
   // moe_mme_scatter_final writes `out`, preserving exact in-place x_bf16 == out & residual == out!
-  const size_t mme_elem_bytes = is_mxfp4 ? 1u : 2u;  // FP8_143 (1B) for MXFP4, BF16 (2B) for BF16/BlockFP8
+  const size_t mme_elem_bytes = uses_fp8_mme ? 1u : 2u;  // FP8_143 (1B) for BlockFP8/MXFP4, BF16 (2B) for BF16
   size_t p2 = shared_base;
   auto place_p2 = [&](size_t bytes) -> size_t {
     p2 = align_up(p2, kAlign);
@@ -205,7 +208,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   p2 = align_up(std::max(gu_end, dn_end), kAlign);
 
   size_t scatter_live_end = align_up(dn_end, kAlign);
-  if (is_mxfp4) {
+  if (uses_fp8_mme) {
     sc.layout.mme_chunk_act_scale_off = place_p2(static_cast<size_t>(rows_c) * sizeof(float));
     sc.layout.mme_chunk_ce2_off       = place_p2(static_cast<size_t>(B) * cfg.hidden_dim * sizeof(float));
     scatter_live_end = align_up(p2, kAlign);
@@ -214,7 +217,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   }
 
   sc.layout.mme_chunk_act_off = place_p2(static_cast<size_t>(rows_c) * cfg.inter_dim * mme_elem_bytes);
-  if (needs_dequant) {
+  if (uses_fp8_mme) {
     const size_t w13_e_b = static_cast<size_t>(2u * cfg.inter_dim) * cfg.hidden_dim * mme_elem_bytes;
     const size_t w2_e_b  = static_cast<size_t>(cfg.hidden_dim) * cfg.inter_dim * mme_elem_bytes;
     const size_t slot_b = std::max(static_cast<size_t>(w13_grp) * w13_e_b,
@@ -225,9 +228,9 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const size_t p2_end = align_up(p2, kAlign);
 
   // Phase 3: Zero-Drop VPU overflow fallback (reuses shared_base after Phase 2 completes!).
-  // For non-MXFP4 (BF16/FP8), x_buf starts at max(inter_act_end, scatter_live_end) so conditional
-  // x backup can run before scatter_final overwrites `out`. For MXFP4, x_buf + x_scale are already
-  // persistent in Region A (populated once in parallel with Router GEMM).
+  // For BF16 & BlockFP8_128, VPU overflow uses FP32 x_buf placed at max(inter_act_end, scatter_live_end)
+  // so conditional k_cast_ovf can run before scatter_final overwrites `out`. For MXFP4, x_buf + x_scale
+  // are already persistent FP8_143 in Region A (populated once in parallel with Router GEMM).
   const size_t p3_elem_bytes = is_mxfp4 ? 1u : sizeof(float);
   const uint32_t n_ib = div_ceil_u32(cfg.inter_dim, 256u);
   sc.layout.inter_act_off = shared_base;
@@ -253,14 +256,15 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   // Conservative GraphExec op-count estimate (router + route + chunks + dequants + ovf).
   uint32_t deq_ops = 0u;
-  if (needs_dequant) {
+  if (uses_fp8_mme) {
     for (uint32_t e0 = 0u; e0 < local_e; e0 += B) {
       const uint32_t bl = std::min(B, local_e - e0);
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
     }
   }
-  sc.est_tpc_ops = (is_mxfp4 ? 10u : 8u) + 3u * num_chunks + deq_ops;
-  sc.est_mme_ops = 1u + (needs_dequant ? deq_ops : 2u * num_chunks);
+  const uint32_t base_tpc_ops = uses_fp8_mme ? (is_mxfp4 ? 10u : 11u) : 8u;
+  sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
+  sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
   return sc;
 }
 
@@ -326,24 +330,28 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   }
 
   // Decide execution mode (VpuStreaming vs HybridMme).
-  // Gaudi2 BF16 MME requires K to be a multiple of 8 (CD granularity):
+  // Gaudi2 MME CD granularity: BF16 requires K % 8 == 0; FP8_143 (BlockFP8_128 & MXFP4) requires K % 16 == 0.
   // GateUp uses K = hidden_dim and Down uses K = inter_dim.
-  const bool needs_dequant =
+  const bool uses_fp8_mme =
       (cfg.quant_mode == MoeQuantMode::BlockFP8_128 || cfg.quant_mode == MoeQuantMode::MXFP4);
+  const uint32_t mme_k_align = uses_fp8_mme ? 16u : 8u;
   const bool mme_dims_aligned =
-      ((cfg.hidden_dim % 8u) == 0u) && ((cfg.inter_dim % 8u) == 0u);
+      ((cfg.hidden_dim % mme_k_align) == 0u) && ((cfg.inter_dim % mme_k_align) == 0u);
   MoeExecMode resolved = cfg.exec_mode;
   if (resolved == MoeExecMode::HybridMme && !mme_dims_aligned) {
     throw std::invalid_argument(
-        "MoePlan: HybridMme requires hidden_dim and inter_dim to be multiples of 8");
+        uses_fp8_mme
+            ? "MoePlan: FP8 HybridMme requires hidden_dim and inter_dim to be multiples of 16"
+            : "MoePlan: BF16 HybridMme requires hidden_dim and inter_dim to be multiples of 8");
   }
   if (resolved == MoeExecMode::Auto) {
     // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
     // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
-    //   - BF16               : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
-    //   - BlockFP8_128/MXFP4 : HybridMme beats VpuStreaming once avg tokens/expert >= 4 (T >= 16)
-    const uint64_t thresh =
-        needs_dequant ? (4ull * cfg.num_experts) : (2ull * cfg.num_experts);
+    //   - BF16 / BlockFP8_128 : HybridMme beats VpuStreaming once avg tokens/expert >= 2 (T >= 16)
+    //   - MXFP4               : Pure-FP8 UNPCK_4_TO_8 VPU beats HybridMme through T=32 -> avg >= 4
+    const uint64_t thresh = (cfg.quant_mode == MoeQuantMode::MXFP4)
+                                ? (4ull * cfg.num_experts)
+                                : (2ull * cfg.num_experts);
     resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme
                    : MoeExecMode::VpuStreaming;
@@ -368,17 +376,13 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     // Search largest high-throughput (chunk_experts, w13_grp, w2_grp) whose FULL workspace
     // (Region A + max(Phase 0/1, Phase 2, Phase 3)) fits within sram_capacity_bytes
     // and respects Gaudi2 per-GraphExec Virtual SOB limits.
-    // MXFP4 uses 1B FP8_143 SRAM weights (2x smaller than BF16), enabling w13_grp=4, w2_grp=8
-    // -> 24-tile exact 1:1 TPC balance + even batch=4/8 dual-core MME batch-split!
+    // Both BlockFP8_128 and MXFP4 use 1B FP8_143 SRAM weights (2x smaller than BF16), enabling
+    // w13_grp=4, w2_grp=8 -> 24-tile exact 1:1 TPC balance + even batch=4/8 dual-core MME!
     struct Cand { uint32_t B, w13g, w2g; };
-    const Cand mx4_cands[] = {
+    const Cand fp8_mme_cands[] = {
         {16u, 4u, 8u}, {8u, 4u, 8u}, {16u, 2u, 4u}, {8u, 2u, 4u},
         {16u, 1u, 2u}, {8u, 1u, 2u}, {4u, 1u, 2u},  {4u, 1u, 1u},
         {2u, 1u, 1u},  {1u, 1u, 1u},
-    };
-    const Cand fp8_cands[] = {
-        {16u, 2u, 4u}, {8u, 2u, 4u}, {16u, 1u, 2u}, {8u, 1u, 2u},
-        {4u, 1u, 2u},  {4u, 1u, 1u}, {2u, 1u, 1u},  {1u, 1u, 1u},
     };
     const Cand bf16_cands[] = {
         {16u, 0u, 0u}, {8u, 0u, 0u}, {4u, 0u, 0u}, {2u, 0u, 0u}, {1u, 0u, 0u},
@@ -388,17 +392,15 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     bool found_budget = false;
     HybridSchedule best_budget{};
 
-    const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
-    const Cand* list = is_mxfp4 ? mx4_cands : (needs_dequant ? fp8_cands : bf16_cands);
-    const size_t n_cands = is_mxfp4
-        ? (sizeof(mx4_cands) / sizeof(mx4_cands[0]))
-        : (needs_dequant ? (sizeof(fp8_cands) / sizeof(fp8_cands[0]))
-                         : (sizeof(bf16_cands) / sizeof(bf16_cands[0])));
+    const Cand* list = uses_fp8_mme ? fp8_mme_cands : bf16_cands;
+    const size_t n_cands = uses_fp8_mme
+        ? (sizeof(fp8_mme_cands) / sizeof(fp8_mme_cands[0]))
+        : (sizeof(bf16_cands) / sizeof(bf16_cands[0]));
     for (size_t ci = 0; ci < n_cands; ++ci) {
       const auto& c = list[ci];
       const uint32_t B = std::min(c.B, local_e);
-      const uint32_t w13g = needs_dequant ? std::min(c.w13g, B) : 0u;
-      const uint32_t w2g = needs_dequant ? std::min(c.w2g, B) : 0u;
+      const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
+      const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
       auto sc = build_hybrid_schedule(cfg, local_e, max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {

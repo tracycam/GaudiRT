@@ -2065,15 +2065,16 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const uint32_t n_ib = div_ceil(I, 256u);
   const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
-  const bool needs_dequant = is_fp8 || is_mxfp4;
-  const DType mme_dt = is_mxfp4 ? DType::FP8_143 : DType::BF16;
-  const int64_t mme_elem_sz = is_mxfp4 ? 1ll : 2ll;
+  const bool uses_fp8_mme = is_fp8 || is_mxfp4;
+  const DType mme_dt = uses_fp8_mme ? DType::FP8_143 : DType::BF16;
+  const int64_t mme_elem_sz = uses_fp8_mme ? 1ll : 2ll;
 
   const AddrRef ws_group_meta    = ws_base + static_cast<int64_t>(lay.group_meta_off);
   const AddrRef ws_pair_map      = ws_base + static_cast<int64_t>(lay.pair_map_off);
   const AddrRef ws_mme_tok       = ws_base + static_cast<int64_t>(lay.mme_tok_off);
   const AddrRef ws_mme_pair_slot = ws_base + static_cast<int64_t>(lay.mme_pair_slot_off);
   const AddrRef ws_mme_tile_exp  = ws_base + static_cast<int64_t>(lay.mme_tile_exp_off);
+  const AddrRef ws_mme_x_fp8     = ws_base + static_cast<int64_t>(lay.mme_x_fp8_off);
   const AddrRef ws_scratch       = ws_base + static_cast<int64_t>(lay.group_scratch_off);
 
   const AddrRef ws_out_acc         = ws_base + static_cast<int64_t>(lay.mme_out_acc_off);
@@ -2095,20 +2096,20 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_pair_out    = ws_base + static_cast<int64_t>(lay.pair_out_off);
 
   const TpcKernel& k_gather = cache.load_aot(
-      is_mxfp4 ? "moe/moe_mme_gather_fp8" : "moe/moe_mme_gather_bf16");
+      uses_fp8_mme ? "moe/moe_mme_gather_fp8" : "moe/moe_mme_gather_bf16");
   const TpcKernel& k_act = cache.load_aot(
-      is_mxfp4 ? "moe/moe_mme_act_f32_to_fp8" : "moe/moe_mme_act_f32_to_bf16");
+      uses_fp8_mme ? "moe/moe_mme_act_f32_to_fp8" : "moe/moe_mme_act_f32_to_bf16");
   const TpcKernel& k_sc_acc = cache.load_aot(
-      is_mxfp4 ? "moe/moe_mme_scatter_fp8_acc_f32" : "moe/moe_mme_scatter_acc_f32");
+      uses_fp8_mme ? "moe/moe_mme_scatter_fp8_acc_f32" : "moe/moe_mme_scatter_acc_f32");
   const TpcKernel& k_sc_fin = cache.load_aot(
-      is_mxfp4
+      uses_fp8_mme
           ? (cfg.out_dtype == DType::FP32 ? "moe/moe_mme_scatter_fp8_final_f32"
                                           : "moe/moe_mme_scatter_fp8_final_bf16")
           : (cfg.out_dtype == DType::FP32 ? "moe/moe_mme_scatter_final_f32"
                                           : "moe/moe_mme_scatter_final_bf16"));
   const TpcKernel* k_deq = is_mxfp4
       ? &cache.load_aot("moe/moe_dequant_mxfp4_to_fp8")
-      : (is_fp8 ? &cache.load_aot("moe/moe_dequant_fp8_to_bf16") : nullptr);
+      : (is_fp8 ? &cache.load_aot("moe/moe_dequant_fp8_to_fp8") : nullptr);
 
   const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
   const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
@@ -2116,10 +2117,10 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
 
   // Phase 1: Routing + zero-drop overflow planning
-  if (is_mxfp4) {
+  if (uses_fp8_mme) {
     // Pre-quantize x_bf16 ONCE into SRAM Region A (if not already overlapped with Router GEMM)
     if (emit_x_quant) {
-      quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_buf, ws_x_scale, T, H);
+      quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_mme_x_fp8, ws_x_scale, T, H);
     }
     // 24-core parallel Virtual-Tile planner: splits hot skewed experts across multiple FP8
     // MME tiles automatically (eliminating the Zipfian skew VPU cliff!), while honoring
@@ -2253,7 +2254,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       stream.tpc(*k_deq,
                  {TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E}),
                   TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E}),
-                  TensorDesc::write(dst_w, DType::BF16, {N, Kdim, v_cnt})},
+                  TensorDesc::read(ws_mme_tile_exp, DType::INT32, {E + 2u}),
+                  TensorDesc::write(dst_w, DType::FP8_143, {N, Kdim, v_cnt}),
+                  TensorDesc::write(dst_ce, DType::FP32, {N, v_cnt})},
                  lp);
     }
   };
@@ -2266,7 +2269,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   // prefetch chunk 0's first w13 group once, then overlap w2[0] prefetch with the last w13
   // MME group and next chunk's w13[0] prefetch with the last w2 MME group (eliminating 15/16
   // mid-layer dequant cold-start/drain bubbles with zero extra SRAM or ops!).
-  const bool use_deq_ping_pong = needs_dequant && (lay.mme_w_slot1_off != lay.mme_w_slot0_off);
+  const bool use_deq_ping_pong = uses_fp8_mme && (lay.mme_w_slot1_off != lay.mme_w_slot0_off);
   uint32_t w_slot = 0u;
   auto slot_addr = [&](uint32_t s) -> AddrRef { return (s & 1u) ? ws_w_slot1 : ws_w_slot0; };
   if (use_deq_ping_pong) {
@@ -2278,13 +2281,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const uint32_t b_len = std::min(B, E - e0);
     const uint32_t rows_c = b_len * M_cap;
 
-    // 2a. 24-core contiguous-row input gather -> ws_chunk_x (+ ws_chunk_x_scale for zero-BF16 MXFP4)
+    // 2a. 24-core contiguous-row input gather -> ws_chunk_x (+ ws_chunk_x_scale for zero-BF16 FP8 MME)
     {
       TpcLaunchParams lp = make_row_launch(rows_c);
       lp.srfs = {SrfArg(e0), SrfArg(b_len), SrfArg(M_cap)};
-      if (is_mxfp4) {
+      if (uses_fp8_mme) {
         stream.tpc(k_gather,
-                   {TensorDesc::read(ws_x_buf, DType::FP8_143, {H, T}),
+                   {TensorDesc::read(ws_mme_x_fp8, DType::FP8_143, {H, T}),
                     TensorDesc::read(ws_x_scale, DType::FP32, {1u, T}),
                     TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
                     TensorDesc::write(ws_chunk_x, DType::FP8_143, {H, rows_c}),
@@ -2300,7 +2303,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     }
 
     // 2b. Gate+Up Batched MME GEMMs (batch = b_len or cur_cnt -> activates dual-core batch-split!)
-    if (!needs_dequant) {
+    if (!uses_fp8_mme) {
       GemmParams g1{};
       g1.addr_a = ws_chunk_x;
       g1.addr_b = w13 + static_cast<int64_t>(e0) * w13_e_bytes;
@@ -2354,7 +2357,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     // 2c. 24-core fused gated activation: ws_chunk_gu FP32 -> ws_chunk_act (FP8_143 or BF16)
     {
       TpcLaunchParams lp = make_row_launch(rows_c);
-      if (is_mxfp4) {
+      if (uses_fp8_mme) {
         lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)),
                    SrfArg::f32(cfg.clamp_limit),
                    SrfArg(M_cap)};
@@ -2376,7 +2379,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
 
     // 2d. Down Batched MME GEMMs: ws_chunk_act @ w2 -> ws_chunk_dn (FP32)
     //     Reuses dead ws_chunk_x + ws_chunk_gu; HazardEngine tracks WAR cleanly.
-    if (!needs_dequant) {
+    if (!uses_fp8_mme) {
       GemmParams g2{};
       g2.addr_a = ws_chunk_act;
       g2.addr_b = w2 + static_cast<int64_t>(e0) * w2_e_bytes;
@@ -2440,11 +2443,11 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
           SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
       };
-      if (is_mxfp4) lp.srfs.push_back(SrfArg(M_cap));
+      if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
       const TensorDesc acc_desc = is_first
           ? TensorDesc::write(ws_out_acc, DType::FP32, {H, T})
           : TensorDesc::read_write(ws_out_acc, DType::FP32, {H, T});
-      if (is_mxfp4) {
+      if (uses_fp8_mme) {
         stream.tpc(k_sc_acc,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
                     TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
@@ -2462,8 +2465,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                    lp);
       }
     } else {
-      // Emit conditional x backup BEFORE scatter_final writes `out` (BF16/FP8 only; MXFP4 already
-      // pre-quantized x_bf16 -> Region A ws_x_buf + ws_x_scale before Phase 2 started!).
+      // Emit conditional x backup BEFORE scatter_final writes `out` (BF16/BlockFP8 Phase 3 VPU uses
+      // FP32 x_buf; MXFP4 already pre-quantized x_bf16 -> Region A ws_x_buf + ws_x_scale!).
       if (!is_mxfp4) {
         const TpcKernel& k_cast_ovf = cache.load_aot("moe/moe_cast_bf16_to_f32_ovf");
         TpcLaunchParams lp_c = make_row_launch(T);
@@ -2481,7 +2484,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
           SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
       };
-      if (is_mxfp4) lp.srfs.push_back(SrfArg(M_cap));
+      if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
       lp.srfs.push_back(SrfArg(res_mode));
       const TensorDesc acc_desc = is_first
           ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u})
@@ -2492,7 +2495,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       const TensorDesc out_desc = (res_mode == 1u)
           ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
           : TensorDesc::write(out, cfg.out_dtype, {H, T});
-      if (is_mxfp4) {
+      if (uses_fp8_mme) {
         stream.tpc(k_sc_fin,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
                     TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
@@ -2770,10 +2773,15 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   }
 
   // 2. Overlap x staging into SRAM on 24xTPC concurrently with Router GEMM!
-  //    - VpuStreaming (BF16/FP8): cast BF16 -> FP32
-  //    - MXFP4 (VpuStreaming & HybridMme): quantize BF16 -> FP8_143 + row scales ONCE in Region A!
-  if (is_mxfp4) {
-    quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_buf, ws_x_scale,
+  //    - VpuStreaming (BF16/BlockFP8): cast BF16 -> FP32
+  //    - MXFP4 (VpuStreaming & HybridMme) and BlockFP8 HybridMme: quantize BF16 -> FP8_143 + scale ONCE!
+  const bool quant_x_fp8 =
+      is_mxfp4 || (cfg.quant_mode == MoeQuantMode::BlockFP8_128 &&
+                   plan.resolved_mode == MoeExecMode::HybridMme);
+  if (quant_x_fp8) {
+    const AddrRef ws_x_fp8 = ws_base + static_cast<int64_t>(
+        plan.resolved_mode == MoeExecMode::HybridMme ? lay.mme_x_fp8_off : lay.x_buf_off);
+    quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_x_fp8, ws_x_scale,
                                   cfg.num_tokens, cfg.hidden_dim);
   } else if (plan.resolved_mode == MoeExecMode::VpuStreaming) {
     cast_bf16_to_f32_internal(stream, cache, x_bf16, ws_x_buf, cfg.num_tokens, cfg.hidden_dim);

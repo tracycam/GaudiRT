@@ -608,24 +608,28 @@ void test_attention_and_argmax_plan() {
     const auto h256_fp8 = MoePlan::plan(cfg);
     CHECK(h256_fp8.resolved_mode == MoeExecMode::HybridMme &&
               h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 16u &&
-              h256_fp8.mme_deq_w13_grp == 2u && h256_fp8.mme_deq_w2_grp == 4u &&
+              h256_fp8.mme_deq_w13_grp == 4u && h256_fp8.mme_deq_w2_grp == 8u &&
               h256_fp8.fits_in_sram && h256_fp8.workspace_bytes <= 48ull * 1024 * 1024,
-          "Auto selects HybridMme FP8-128 at T=256 (16-exp chunk, 2/4 ping-pong, <=48 MiB SRAM)");
+          "Auto selects HybridMme FP8-128 at T=256 (16-exp chunk, 4/8 FP8 ping-pong, <=48 MiB SRAM)");
     cfg.num_tokens = 512;
     const auto h512_fp8 = MoePlan::plan(cfg);
     CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h512_fp8.mme_cap == 64u && h512_fp8.fits_in_sram &&
+              h512_fp8.mme_cap == 64u && h512_fp8.mme_deq_w13_grp == 4u &&
+              h512_fp8.mme_deq_w2_grp == 8u && h512_fp8.fits_in_sram &&
               h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
-          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, 100% <= 48 MiB SRAM)");
+          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, 4/8 FP8 ping-pong, <=48 MiB SRAM)");
 
-    // Verify x_f32 is strictly disjoint from BOTH inter_act and scatter-final's live chunk_dn!
+    // Verify Region A mme_x_fp8/x_scale disjoint from Phase 2 & Phase 3, and Phase 3 x_f32
+    // strictly disjoint from BOTH inter_act and scatter-final's live chunk_dn!
     {
       const size_t ia_bytes = static_cast<size_t>(h512_fp8.max_pairs) * h512_fp8.i_pad * 4u;
       const size_t dn_bytes =
           static_cast<size_t>(h512_fp8.mme_chunk_experts) * h512_fp8.mme_cap * 2048u * 4u;
-      CHECK(h512_fp8.layout.x_buf_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
+      CHECK(h512_fp8.layout.x_scale_off >= h512_fp8.layout.mme_x_fp8_off + 512u * 2048u &&
+                h512_fp8.layout.mme_out_acc_off >= h512_fp8.layout.x_scale_off + 512u * 4u &&
+                h512_fp8.layout.x_buf_off >= h512_fp8.layout.inter_act_off + ia_bytes &&
                 h512_fp8.layout.x_buf_off >= h512_fp8.layout.mme_chunk_dn_off + dn_bytes,
-            "HybridMme x_buf is strictly disjoint from inter_act and scatter-final chunk_dn");
+            "BlockFP8 HybridMme Region A FP8 x_fp8/x_scale & Phase 3 x_f32 strictly disjoint");
     }
 
     // EP=4 shard load estimation: expected tokens/expert is global (T*K/num_experts),
@@ -676,11 +680,18 @@ void test_attention_and_argmax_plan() {
               !p1024.fits_in_sram && p1024.workspace_bytes > 48ull * 1024 * 1024,
           "Qwen3-30B-A3B T=1024 keeps HybridMme and cleanly signals fits_in_sram == false");
 
-    // Fail-fast guards: BlockFP8_128 inter_dim%64!=0, MME K%8 alignment on I=700 & H=2044, EP range
+    // Fail-fast guards: BlockFP8_128 inter_dim%64!=0 & FP8 MME K%16!=0, BF16 MME K%8!=0, EP range
     MoeConfig bad = cfg;
     bad.num_tokens = 16; bad.inter_dim = 700;
     CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
           "Reject BlockFP8_128 with inter_dim % 64 != 0");
+    bad.inter_dim = 768; bad.hidden_dim = 2040; bad.num_tokens = 64; bad.exec_mode = MoeExecMode::Auto;
+    CHECK(MoePlan::plan(bad).resolved_mode == MoeExecMode::VpuStreaming,
+          "BlockFP8_128 H=2040 (%8==0, %16!=0) Auto stays VpuStreaming (FP8 MME requires K%16==0)");
+    bad.exec_mode = MoeExecMode::HybridMme;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(bad); }),
+          "BlockFP8_128 explicit HybridMme rejects H=2040 (not multiple of 16)");
+    bad.hidden_dim = 2048; bad.inter_dim = 700; bad.num_tokens = 16;
     bad.quant_mode = MoeQuantMode::BF16;
     bad.exec_mode = MoeExecMode::Auto;
     const auto p_bf_odd16 = MoePlan::plan(bad);

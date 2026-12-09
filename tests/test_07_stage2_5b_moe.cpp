@@ -697,8 +697,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     std::vector<double> ref_s;
     moe_block_ref_tokens(cfg, h_xA, use_bias ? &h_skew_bias : nullptr, check_toks, add_res, ref_s);
     if (is_mxfp4) {
-      // Zero-BF16 W4A8_E4M3: dynamic FP8_143 activation quantization (~2.6% per GEMM -> ~4% block L2).
+      // Zero-BF16 W4A8_E4M3: dynamic FP8_143 activations (~2.4%/GEMM, 0% weight requant -> ~4.3% block L2).
       verify_close_l2(label, got_s, ref_s, 6.0e-2, 0.25);
+    } else if (is_fp8 && plan.resolved_mode == MoeExecMode::HybridMme) {
+      // Zero-BF16 W8A8_E4M3: dynamic FP8_143 activations + per-col block rescaling (~5.9% analytical L2).
+      verify_close_l2(label, got_s, ref_s, 8.0e-2, 0.25);
     } else {
       verify_close(label, got_s, ref_s, 2.5e-2, 2.5e-2);
     }
@@ -730,7 +733,9 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     cfg.num_tokens = 1;
     check_moe_case("2d. MoE Block FP8-128 T=1 Decode VPU (100%)", cfg, true, true, {0});
     cfg.num_tokens = 32;
+    cfg.exec_mode = MoeExecMode::VpuStreaming;
     check_moe_case("2e. MoE Block FP8-128 T=32 Skewed VPU (100%)", cfg, true, true, all32);
+    cfg.exec_mode = MoeExecMode::Auto;
     cfg.num_tokens = 256;
     check_moe_case("2f. MoE Block FP8-128 T=256 HybridMme SRAM", cfg, true, false,
                    {0, 1, 17, 63, 127, 128, 200, 255});
@@ -795,10 +800,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       }
       std::vector<double> ref_f32;
       moe_block_ref_tokens(cfg_f32, h_xA, &h_skew_bias, check_f, false, ref_f32);
-      verify_close(em == MoeExecMode::HybridMme
-                       ? "2f-f32-hyb. MoE FP8-128 HybridMme out=FP32"
-                       : "2f-f32-vpu. MoE FP8-128 VPU out=FP32",
-                   got_sub, ref_f32, 2.0e-2, 2.0e-2);
+      if (em == MoeExecMode::HybridMme) {
+        verify_close_l2("2f-f32-hyb. MoE FP8-128 HybridMme out=FP32", got_sub, ref_f32, 8.0e-2, 0.25);
+      } else {
+        verify_close("2f-f32-vpu. MoE FP8-128 VPU out=FP32", got_sub, ref_f32, 2.0e-2, 2.0e-2);
+      }
     }
 
     // 2g & 2h. Alternative activations: GeGLU + SiLU-OAI with clamp_limit=5.0 (VPU & HybridMme)
@@ -927,8 +933,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       stream.sync();
       dev.copy_d2h(ho_s.data(), d_outA.addr(), ho_s.size() * 2u);
       for (size_t i = 0; i < ho_s.size(); ++i) got_h[i] = bf16_to_f32(ho_s[i]);
-      verify_close("2j-hyb. All-32-to-E7 HybridMme(cap=8)+Ovf",
-                   got_h, ref_h, 2.5e-2, 2.5e-2);
+      verify_close_l2("2j-hyb. All-32-to-E7 HybridMme(cap=8)+Ovf",
+                      got_h, ref_h, 8.0e-2, 0.25);
       cfg.exec_mode = MoeExecMode::Auto;
     }
 
@@ -936,7 +942,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     //     on BOTH VpuStreaming (T=32) AND HybridMme (T=128 Block-FP8)!
     for (uint32_t Tp : {32u, 128u}) {
       cfg.num_tokens = Tp;
-      cfg.exec_mode = MoeExecMode::Auto;
+      cfg.exec_mode = (Tp == 32u) ? MoeExecMode::VpuStreaming : MoeExecMode::HybridMme;
       const auto plan_p = MoePlan::plan(cfg);
       stream.begin_capture();
       AddrRef px = stream.param_addr(0);
@@ -976,12 +982,13 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         std::vector<double> rA, rB;
         moe_block_ref_tokens(cfg, h_xA, &h_skew_bias, chk, true, rA);
         moe_block_ref_tokens(cfg, h_xB, &h_skew_bias, chk, true, rB);
-        verify_close(Tp == 32u ? "2k-vpu. 2x HotPatch VPU #A (T=32, FP8-128)"
-                               : "2k-hyb. 2x HotPatch HybridMme #A (T=128)",
-                     gA, rA, 2.5e-2, 2.5e-2);
-        verify_close(Tp == 32u ? "2k-vpu. 2x HotPatch VPU #B (swapped)"
-                               : "2k-hyb. 2x HotPatch HybridMme #B (swapped)",
-                     gB, rB, 2.5e-2, 2.5e-2);
+        if (Tp == 32u) {
+          verify_close("2k-vpu. 2x HotPatch VPU #A (T=32, FP8-128)", gA, rA, 2.5e-2, 2.5e-2);
+          verify_close("2k-vpu. 2x HotPatch VPU #B (swapped)", gB, rB, 2.5e-2, 2.5e-2);
+        } else {
+          verify_close_l2("2k-hyb. 2x HotPatch HybridMme #A (T=128)", gA, rA, 8.0e-2, 0.25);
+          verify_close_l2("2k-hyb. 2x HotPatch HybridMme #B (swapped)", gB, rB, 8.0e-2, 0.25);
+        }
       }
     }
 
@@ -1057,10 +1064,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         std::vector<double> ref;
         moe_block_ref_tokens(ci, h_xA, &h_skew_bias, all32, false, ref);
         for (size_t i = 0; i < ref.size(); ++i) ref[i] += static_cast<double>(bf16_to_f32(h_res_init[i]));
-        verify_close(em == MoeExecMode::HybridMme
-                         ? "2l-ip-hyb. PreNorm res==out + Ovf (FP8)"
-                         : "2l-ip-vpu. PreNorm res==out (FP8)",
-                     got, ref, 2.5e-2, 2.5e-2);
+        if (em == MoeExecMode::HybridMme) {
+          verify_close_l2("2l-ip-hyb. PreNorm res==out + Ovf (FP8)", got, ref, 8.0e-2, 0.25);
+        } else {
+          verify_close("2l-ip-vpu. PreNorm res==out (FP8)", got, ref, 2.5e-2, 2.5e-2);
+        }
 
         // (iii) Full 3-way in-place: x == residual == out == ph (same PatchSlot!)
         stream.begin_capture();
@@ -1079,10 +1087,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
         dev.copy_d2h(ho.data(), d_h.addr(), ho.size() * 2u);
         for (size_t i = 0; i < ho.size(); ++i) got[i] = bf16_to_f32(ho[i]);
         moe_block_ref_tokens(ci, h_xA, &h_skew_bias, all32, /*add_residual=*/true, ref);
-        verify_close(em == MoeExecMode::HybridMme
-                         ? "2l-3w-hyb. x==res==out + Ovf (FP8)"
-                         : "2l-3w-vpu. x==res==out (FP8)",
-                     got, ref, 2.5e-2, 2.5e-2);
+        if (em == MoeExecMode::HybridMme) {
+          verify_close_l2("2l-3w-hyb. x==res==out + Ovf (FP8)", got, ref, 8.0e-2, 0.25);
+        } else {
+          verify_close("2l-3w-vpu. x==res==out (FP8)", got, ref, 2.5e-2, 2.5e-2);
+        }
 
         // (iv) Late-bound distinct-PatchSlot alias rejection (pr vs po bound to same address!)
         stream.begin_capture();
@@ -1526,10 +1535,12 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       bench_row(qm, MoeExecMode::Auto, T, /*use_bias=*/false, "Qwen3");
     }
   }
-  std::printf("\n  --- MXFP4 Auto Crossover Calibration (VPU vs HybridMme at T=16, 32, 64) ---\n");
-  for (uint32_t T : {16u, 32u, 64u}) {
-    bench_row(MoeQuantMode::MXFP4, MoeExecMode::VpuStreaming, T, false, "Qwen3");
-    bench_row(MoeQuantMode::MXFP4, MoeExecMode::HybridMme,    T, false, "Qwen3");
+  std::printf("\n  --- Auto Crossover Calibration (VPU vs HybridMme at T=16, 32, 64) ---\n");
+  for (MoeQuantMode qm : {MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+    for (uint32_t T : {16u, 32u, 64u}) {
+      bench_row(qm, MoeExecMode::VpuStreaming, T, false, "Qwen3");
+      bench_row(qm, MoeExecMode::HybridMme,    T, false, "Qwen3");
+    }
   }
   std::printf("\n  --- Same-Distribution Head-to-Head (Natural & Heavy Zipfian Skew) ---\n");
   for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {

@@ -10,7 +10,10 @@ namespace gaudirt::ops {
 
 enum class MoeQuantMode : uint8_t {
   BF16 = 0,          // Canonical {2*I, H, E_local} & {H, I, E_local} BF16 weights
-  BlockFP8_128 = 1,  // Canonical FP8_143 weights + 128x128 FP32 block scales
+  // Canonical FP8_143 weights + 128x128 FP32 block scales:
+  //   - VpuStreaming (decode): W8A32 FP32 accumulation on 24xTPC
+  //   - HybridMme (prefill)  : Zero-BF16 W8A8_E4M3 on native FP8_143 2xMME + 24-core Virtual-Tile
+  BlockFP8_128 = 1,
   // Canonical OCP MXFP4 {N/2, K, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales.
   // Zero-BF16 W4A8_E4M3 execution (FP8_143 MME + 256-lane FP8 VPU + FP32 accumulation).
   // DAZ-immune split E8M0 scaling makes the entire OCP domain u in [0..254] (+ u==255 NaN)
@@ -71,12 +74,13 @@ struct MoeWorkspaceLayout {
   size_t mme_tok_off = 0;
   size_t mme_pair_slot_off = 0;
   size_t mme_tile_exp_off = 0;
+  size_t mme_x_fp8_off = 0;    // Region A pre-quantized FP8_143 x (shared with x_buf_off on MXFP4)
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3)
   size_t inter_act_off = 0;    // FP32 for BF16/BlockFP8, FP8_143 for MXFP4
   size_t inter_scale_off = 0;  // {1, ceil(I/256), max_pairs} FP32 (MXFP4 VPU/ovf only)
-  size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8, SRAM-staged x_fp8 for MXFP4
-  size_t x_scale_off = 0;      // {1, T} FP32 (MXFP4 VPU/ovf only)
+  size_t x_buf_off = 0;        // x_f32 for BF16/BlockFP8 VPU/ovf, SRAM-staged x_fp8 for MXFP4
+  size_t x_scale_off = 0;      // {1, T} FP32 (MXFP4 VPU/HybridMme & BlockFP8 HybridMme)
   size_t logits_off = 0;
   size_t group_scratch_off = 0;
   size_t pair_out_off = 0;
