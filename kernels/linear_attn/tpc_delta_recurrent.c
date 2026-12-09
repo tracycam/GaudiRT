@@ -16,13 +16,6 @@ static inline float64 delta_extract_v4_from_dg(float64 v_dg, uchar256 m_v0123, u
   return v_f32_shuffle_b(src, m, 0, 0);
 }
 
-static inline float64 delta_select_dg(float64 v_half, int dg) {
-  if (dg == 0) return v_f32_mov_dual_group_all_b(v_half, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 1) return v_f32_mov_dual_group_all_b(v_half, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 2) return v_f32_mov_dual_group_all_b(v_half, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-  return v_f32_mov_dual_group_all_b(v_half, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-}
-
 // Fast 4-row K==128 single-token step: load -> decay -> dot k -> delta -> update -> store -> dot q.
 // All 4 stores strictly data-depend on all 4 loads via delta_reduce4_f32 -> zero RMW hazard.
 static inline float64 delta_decode_step4_k128(
@@ -87,7 +80,7 @@ static inline float64 delta_decode_half64_k128(
   float64 out_half = 0.0f;
   #pragma clang loop unroll(disable)
   for (int dg = 0; dg < 4; ++dg) {
-    float64 v_dg = delta_select_dg(v_half, dg);
+    float64 v_dg = delta_select_dg_f32(v_half, dg);
     #pragma clang loop unroll(disable)
     for (int j = 0; j < 16; j += 4) {
       float64 v4 = delta_extract_v4_from_dg(v_dg, m_v0123, m_v4567, j);

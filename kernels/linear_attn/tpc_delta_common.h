@@ -106,4 +106,19 @@ static inline float64 delta_pack4_mod4(float64 o4, uint64 mod4) {
   return v_f32_sel_eq_u32_b(mod4 & 1u, 0u, e, o);
 }
 
+// Broadcast dual-group `dg` (in [0, 3]) across all 4 dual-groups of a 64-lane vector.
+static inline float64 delta_select_dg_f32(float64 v, int dg) {
+  if (dg == 0) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+  if (dg == 1) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
+  if (dg == 2) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
+  return v_f32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
+}
+
+static inline int64 delta_select_dg_i32(int64 v, int dg) {
+  if (dg == 0) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+  if (dg == 1) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
+  if (dg == 2) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
+  return v_i32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
+}
+
 #endif  // GAUDIRT_TPC_DELTA_COMMON_H

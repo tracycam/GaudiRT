@@ -10,13 +10,6 @@
 //   - 32 KiB VLM bfloat128 q_vlm[64]/k_vlm[64] shared across gqa_ratio value heads
 #include "tpc_delta_common.h"
 
-static inline float64 wy_prep_select_dg(float64 v, int dg) {
-  if (dg == 0) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 1) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 2) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-  return v_f32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-}
-
 static inline void wy_store_f32_k_gen(tensor dst, int row_i, int bc, int K,
                                       float64 v0, float64 v1) {
   const int c0 = s_i32_min(64, K) - 1;
@@ -293,8 +286,8 @@ void main(tensor q, tensor k, tensor v, tensor log_decay, tensor beta,
         #pragma clang loop unroll(disable)
         for (int blk = 0; blk < 64; blk += 8) {
           const int dg = blk >> 4;
-          float64 eg_dg = wy_prep_select_dg(expg_vec, dg);
-          float64 er_dg = wy_prep_select_dg(expr_vec, dg);
+          float64 eg_dg = delta_select_dg_f32(expg_vec, dg);
+          float64 er_dg = delta_select_dg_f32(expr_vec, dg);
           float64 eg_g = ((blk & 8) == 0)
                              ? v_f32_mov_group_b(eg_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, eg_dg)
                              : v_f32_mov_group_b(eg_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, eg_dg);
@@ -334,8 +327,8 @@ void main(tensor q, tensor k, tensor v, tensor log_decay, tensor beta,
           #pragma clang loop unroll(disable)
           for (int i = i0; i < i1; ++i) {
             const int dg = i >> 4;
-            float64 eg_dg = wy_prep_select_dg(expg_vec, dg);
-            float64 er_dg = wy_prep_select_dg(expr_vec, dg);
+            float64 eg_dg = delta_select_dg_f32(expg_vec, dg);
+            float64 er_dg = delta_select_dg_f32(expr_vec, dg);
             float64 eg_g = ((i & 8) == 0)
                                ? v_f32_mov_group_b(eg_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, eg_dg)
                                : v_f32_mov_group_b(eg_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, eg_dg);

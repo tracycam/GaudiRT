@@ -44,18 +44,9 @@ void check_capture_attention_budget(const Stream& stream,
                                     size_t need_tpc,
                                     size_t need_mme,
                                     const char* where) {
-  if (!stream.is_capturing()) return;
-  const size_t used_tpc = stream.captured_tpc_ops();
-  const size_t used_mme = stream.captured_mme_ops();
-  if (used_tpc + need_tpc > kMaxGraphTpcOps || used_mme + need_mme > kMaxGraphMmeOps) {
-    std::ostringstream oss;
-    oss << where << ": capture Virtual SOB budget exceeded before recording "
-        << "(need tpc=" << need_tpc << ", mme_acts=" << need_mme
-        << "; already captured tpc=" << used_tpc << "/" << kMaxGraphTpcOps
-        << ", mme_acts=" << used_mme << "/" << kMaxGraphMmeOps
-        << "); increase tile_q/tile_k (e.g. 512x512) or split across GraphExecs";
-    throw std::runtime_error(oss.str());
-  }
+  detail::check_capture_op_budget(
+      stream, need_tpc, need_mme, where,
+      "increase tile_q/tile_k (e.g. 512x512) or split across GraphExecs");
 }
 
 void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram,

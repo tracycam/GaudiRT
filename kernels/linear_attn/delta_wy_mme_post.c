@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Scalar WY MME-Scan Post-Chunk Epilogue & Pure-VRF 64x64 Transpose (0-LUT):
+// Scalar WY MME-Scan Post-Chunk Epilogue & VRF + 16 KiB VLM 64x64 Transpose (0-LUT):
 // Fuses all post-GEMM-A/B chunk work into ONE 24-core dispatch (hv_cnt * ceil(V/64) tiles):
 //   1. Coalesced 64-BF16 (128B) write of `out = bf16(o_intra[c_loc])` for active tokens [i0, i1)
 //   2. Computes `d = u_bf16[c_loc] - ws_f32` (zeroed outside [i0, i1)) and transposes
-//      [64, vc] -> [vc, 64] purely in VRF + 16 KiB VLM -> `d_t_bf16[hv_s, v0..v0+vc-1, 0..63]`
+//      [64, vc] -> [vc, 64] using VRF + 16 KiB VLM -> `d_t_bf16[hv_s, v0..v0+vc-1, 0..63]`
 //   3. Scales `S_f32[hv_s, v0..v0+vc-1, K] *= exp(gamma_end)` in-place ready for MME GEMM C RMW!
 #include "tpc_delta_common.h"
-
-static inline float64 wy_post_select_dg(float64 v, int dg) {
-  if (dg == 0) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 1) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 2) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-  return v_f32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-}
 
 static inline float64 wy_shuf_g8(float64 x, uchar256 mask, int sw_swap, int sw_g1) {
   float64 s0 = v_f32_shuffle_b(x, mask, 0, 0);
@@ -161,14 +154,14 @@ void main(tensor o_intra, tensor u_bf16, tensor ws_f32, tensor gate_meta,
       const int dg  = grp >> 1;
       const int sg  = grp & 1;
 
-      float64 e0 = wy_post_select_dg(vlm_t[0 * 8 + k], dg);
-      float64 o1 = wy_post_select_dg(vlm_t[1 * 8 + k], dg);
-      float64 e2 = wy_post_select_dg(vlm_t[2 * 8 + k], dg);
-      float64 o3 = wy_post_select_dg(vlm_t[3 * 8 + k], dg);
-      float64 e4 = wy_post_select_dg(vlm_t[4 * 8 + k], dg);
-      float64 o5 = wy_post_select_dg(vlm_t[5 * 8 + k], dg);
-      float64 e6 = wy_post_select_dg(vlm_t[6 * 8 + k], dg);
-      float64 o7 = wy_post_select_dg(vlm_t[7 * 8 + k], dg);
+      float64 e0 = delta_select_dg_f32(vlm_t[0 * 8 + k], dg);
+      float64 o1 = delta_select_dg_f32(vlm_t[1 * 8 + k], dg);
+      float64 e2 = delta_select_dg_f32(vlm_t[2 * 8 + k], dg);
+      float64 o3 = delta_select_dg_f32(vlm_t[3 * 8 + k], dg);
+      float64 e4 = delta_select_dg_f32(vlm_t[4 * 8 + k], dg);
+      float64 o5 = delta_select_dg_f32(vlm_t[5 * 8 + k], dg);
+      float64 e6 = delta_select_dg_f32(vlm_t[6 * 8 + k], dg);
+      float64 o7 = delta_select_dg_f32(vlm_t[7 * 8 + k], dg);
 
       float64 pr01, pr23, pr45, pr67;
       if (sg == 0) {

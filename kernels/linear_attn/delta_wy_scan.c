@@ -153,6 +153,64 @@ void main(tensor q_eff_f32, tensor w_bf16, tensor k_tilde, tensor u_bf16, tensor
         float64 g4a = 0.0f, g4b = 0.0f, g5a = 0.0f, g5b = 0.0f;
         float64 g6a = 0.0f, g6b = 0.0f, g7a = 0.0f, g7b = 0.0f;
 
+        #define DELTA_WY_SCAN_STEP_BODY() do { \
+          float64 oi = v_f32_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, o_intra_f32, out_cnt, 0); \
+          float64 u_raw = convert_bfloat128_to_float128( \
+              v_bf16_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, u_bf16, out_cnt, 0), SW_LINEAR).v1; \
+          float64 u_dg = v_f32_mov_dual_group_all_b( \
+              u_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+          u_dg = v_f32_mov_group_b(u_dg, 0xffffffff, sw_g1_all_dg, u_dg); \
+          float64 u03 = v_f32_shuffle_b(u_dg, m_v0123, 0, 0); \
+          float64 u47 = v_f32_shuffle_b(u_dg, m_v4567, 0, 0); \
+          float64 o03 = delta_reduce4_f32( \
+              v_f32_mac_b(h0b, q1, h0a * q0, 0), \
+              v_f32_mac_b(h1b, q1, h1a * q0, 0), \
+              v_f32_mac_b(h2b, q1, h2a * q0, 0), \
+              v_f32_mac_b(h3b, q1, h3a * q0, 0), \
+              m_xor4, m_xor2, m_xor1); \
+          float64 o47 = delta_reduce4_f32( \
+              v_f32_mac_b(h4b, q1, h4a * q0, 0), \
+              v_f32_mac_b(h5b, q1, h5a * q0, 0), \
+              v_f32_mac_b(h6b, q1, h6a * q0, 0), \
+              v_f32_mac_b(h7b, q1, h7a * q0, 0), \
+              m_xor4, m_xor2, m_xor1); \
+          float64 o_lo = delta_pack4_mod4(o03, mod4); \
+          float64 o_hi = delta_pack4_mod4(o47, mod4); \
+          float64 ov = v_f32_sel_less_i32_b(lane, 4, o_lo, o_hi); \
+          v_bf16_st_tnsr_partial( \
+              (int5){v0, hv, t_base + i, 0, 0}, out, \
+              convert_float128_to_bfloat128((float128){oi + ov, 0.0f}, SW_LINEAR | SW_RHNE), \
+              out_cnt, 0); \
+          float64 d03 = u03 - delta_reduce4_f32( \
+              v_f32_mac_b(h0b, w1, h0a * w0, 0), \
+              v_f32_mac_b(h1b, w1, h1a * w0, 0), \
+              v_f32_mac_b(h2b, w1, h2a * w0, 0), \
+              v_f32_mac_b(h3b, w1, h3a * w0, 0), \
+              m_xor4, m_xor2, m_xor1); \
+          float64 d47 = u47 - delta_reduce4_f32( \
+              v_f32_mac_b(h4b, w1, h4a * w0, 0), \
+              v_f32_mac_b(h5b, w1, h5a * w0, 0), \
+              v_f32_mac_b(h6b, w1, h6a * w0, 0), \
+              v_f32_mac_b(h7b, w1, h7a * w0, 0), \
+              m_xor4, m_xor2, m_xor1); \
+          float64 d0 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+          float64 d1 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0); \
+          float64 d2 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0); \
+          float64 d3 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0); \
+          float64 d4 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0); \
+          float64 d5 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0); \
+          float64 d6 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0); \
+          float64 d7 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0); \
+          g0a = v_f32_mac_b(kt0, d0, g0a, 0); g0b = v_f32_mac_b(kt1, d0, g0b, 0); \
+          g1a = v_f32_mac_b(kt0, d1, g1a, 0); g1b = v_f32_mac_b(kt1, d1, g1b, 0); \
+          g2a = v_f32_mac_b(kt0, d2, g2a, 0); g2b = v_f32_mac_b(kt1, d2, g2b, 0); \
+          g3a = v_f32_mac_b(kt0, d3, g3a, 0); g3b = v_f32_mac_b(kt1, d3, g3b, 0); \
+          g4a = v_f32_mac_b(kt0, d4, g4a, 0); g4b = v_f32_mac_b(kt1, d4, g4b, 0); \
+          g5a = v_f32_mac_b(kt0, d5, g5a, 0); g5b = v_f32_mac_b(kt1, d5, g5b, 0); \
+          g6a = v_f32_mac_b(kt0, d6, g6a, 0); g6b = v_f32_mac_b(kt1, d6, g6b, 0); \
+          g7a = v_f32_mac_b(kt0, d7, g7a, 0); g7b = v_f32_mac_b(kt1, d7, g7b, 0); \
+        } while (0)
+
         if (K == 128) {
           #pragma clang loop unroll(disable)
           for (int i = i0; i < i1; ++i) {
@@ -163,66 +221,7 @@ void main(tensor q_eff_f32, tensor w_bf16, tensor k_tilde, tensor u_bf16, tensor
             float64 w0 = wv.v1, w1 = wv.v2;
             float64 kt0 = v_f32_ld_tnsr_b((int5){0,  i, bc, 0, 0}, k_tilde);
             float64 kt1 = v_f32_ld_tnsr_b((int5){64, i, bc, 0, 0}, k_tilde);
-
-            float64 oi = v_f32_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, o_intra_f32, out_cnt, 0);
-            float64 u_raw = convert_bfloat128_to_float128(
-                v_bf16_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, u_bf16, out_cnt, 0), SW_LINEAR).v1;
-            float64 u_dg = v_f32_mov_dual_group_all_b(
-                u_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            u_dg = v_f32_mov_group_b(u_dg, 0xffffffff, sw_g1_all_dg, u_dg);
-            float64 u03 = v_f32_shuffle_b(u_dg, m_v0123, 0, 0);
-            float64 u47 = v_f32_shuffle_b(u_dg, m_v4567, 0, 0);
-
-            float64 o03 = delta_reduce4_f32(
-                v_f32_mac_b(h0b, q1, h0a * q0, 0),
-                v_f32_mac_b(h1b, q1, h1a * q0, 0),
-                v_f32_mac_b(h2b, q1, h2a * q0, 0),
-                v_f32_mac_b(h3b, q1, h3a * q0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 o47 = delta_reduce4_f32(
-                v_f32_mac_b(h4b, q1, h4a * q0, 0),
-                v_f32_mac_b(h5b, q1, h5a * q0, 0),
-                v_f32_mac_b(h6b, q1, h6a * q0, 0),
-                v_f32_mac_b(h7b, q1, h7a * q0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 o_lo = delta_pack4_mod4(o03, mod4);
-            float64 o_hi = delta_pack4_mod4(o47, mod4);
-            float64 ov = v_f32_sel_less_i32_b(lane, 4, o_lo, o_hi);
-            v_bf16_st_tnsr_partial(
-                (int5){v0, hv, t_base + i, 0, 0}, out,
-                convert_float128_to_bfloat128((float128){oi + ov, 0.0f}, SW_LINEAR | SW_RHNE),
-                out_cnt, 0);
-
-            float64 d03 = u03 - delta_reduce4_f32(
-                v_f32_mac_b(h0b, w1, h0a * w0, 0),
-                v_f32_mac_b(h1b, w1, h1a * w0, 0),
-                v_f32_mac_b(h2b, w1, h2a * w0, 0),
-                v_f32_mac_b(h3b, w1, h3a * w0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 d47 = u47 - delta_reduce4_f32(
-                v_f32_mac_b(h4b, w1, h4a * w0, 0),
-                v_f32_mac_b(h5b, w1, h5a * w0, 0),
-                v_f32_mac_b(h6b, w1, h6a * w0, 0),
-                v_f32_mac_b(h7b, w1, h7a * w0, 0),
-                m_xor4, m_xor2, m_xor1);
-
-            float64 d0 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            float64 d1 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-            float64 d2 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-            float64 d3 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-            float64 d4 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            float64 d5 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-            float64 d6 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-            float64 d7 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-
-            g0a = v_f32_mac_b(kt0, d0, g0a, 0); g0b = v_f32_mac_b(kt1, d0, g0b, 0);
-            g1a = v_f32_mac_b(kt0, d1, g1a, 0); g1b = v_f32_mac_b(kt1, d1, g1b, 0);
-            g2a = v_f32_mac_b(kt0, d2, g2a, 0); g2b = v_f32_mac_b(kt1, d2, g2b, 0);
-            g3a = v_f32_mac_b(kt0, d3, g3a, 0); g3b = v_f32_mac_b(kt1, d3, g3b, 0);
-            g4a = v_f32_mac_b(kt0, d4, g4a, 0); g4b = v_f32_mac_b(kt1, d4, g4b, 0);
-            g5a = v_f32_mac_b(kt0, d5, g5a, 0); g5b = v_f32_mac_b(kt1, d5, g5b, 0);
-            g6a = v_f32_mac_b(kt0, d6, g6a, 0); g6b = v_f32_mac_b(kt1, d6, g6b, 0);
-            g7a = v_f32_mac_b(kt0, d7, g7a, 0); g7b = v_f32_mac_b(kt1, d7, g7b, 0);
+            DELTA_WY_SCAN_STEP_BODY();
           }
         } else {
           #pragma clang loop unroll(disable)
@@ -233,68 +232,10 @@ void main(tensor q_eff_f32, tensor w_bf16, tensor k_tilde, tensor u_bf16, tensor
             float64 q0 = qv.v1, q1 = qv.v2;
             float64 w0 = wv.v1, w1 = wv.v2;
             float64 kt0 = ktv.v1, kt1 = ktv.v2;
-
-            float64 oi = v_f32_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, o_intra_f32, out_cnt, 0);
-            float64 u_raw = convert_bfloat128_to_float128(
-                v_bf16_ld_tnsr_partial_b((int5){v0, i, bc, 0, 0}, u_bf16, out_cnt, 0), SW_LINEAR).v1;
-            float64 u_dg = v_f32_mov_dual_group_all_b(
-                u_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            u_dg = v_f32_mov_group_b(u_dg, 0xffffffff, sw_g1_all_dg, u_dg);
-            float64 u03 = v_f32_shuffle_b(u_dg, m_v0123, 0, 0);
-            float64 u47 = v_f32_shuffle_b(u_dg, m_v4567, 0, 0);
-
-            float64 o03 = delta_reduce4_f32(
-                v_f32_mac_b(h0b, q1, h0a * q0, 0),
-                v_f32_mac_b(h1b, q1, h1a * q0, 0),
-                v_f32_mac_b(h2b, q1, h2a * q0, 0),
-                v_f32_mac_b(h3b, q1, h3a * q0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 o47 = delta_reduce4_f32(
-                v_f32_mac_b(h4b, q1, h4a * q0, 0),
-                v_f32_mac_b(h5b, q1, h5a * q0, 0),
-                v_f32_mac_b(h6b, q1, h6a * q0, 0),
-                v_f32_mac_b(h7b, q1, h7a * q0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 o_lo = delta_pack4_mod4(o03, mod4);
-            float64 o_hi = delta_pack4_mod4(o47, mod4);
-            float64 ov = v_f32_sel_less_i32_b(lane, 4, o_lo, o_hi);
-            v_bf16_st_tnsr_partial(
-                (int5){v0, hv, t_base + i, 0, 0}, out,
-                convert_float128_to_bfloat128((float128){oi + ov, 0.0f}, SW_LINEAR | SW_RHNE),
-                out_cnt, 0);
-
-            float64 d03 = u03 - delta_reduce4_f32(
-                v_f32_mac_b(h0b, w1, h0a * w0, 0),
-                v_f32_mac_b(h1b, w1, h1a * w0, 0),
-                v_f32_mac_b(h2b, w1, h2a * w0, 0),
-                v_f32_mac_b(h3b, w1, h3a * w0, 0),
-                m_xor4, m_xor2, m_xor1);
-            float64 d47 = u47 - delta_reduce4_f32(
-                v_f32_mac_b(h4b, w1, h4a * w0, 0),
-                v_f32_mac_b(h5b, w1, h5a * w0, 0),
-                v_f32_mac_b(h6b, w1, h6a * w0, 0),
-                v_f32_mac_b(h7b, w1, h7a * w0, 0),
-                m_xor4, m_xor2, m_xor1);
-
-            float64 d0 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            float64 d1 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-            float64 d2 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-            float64 d3 = v_f32_mov_dual_group_all_b(d03, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-            float64 d4 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-            float64 d5 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-            float64 d6 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-            float64 d7 = v_f32_mov_dual_group_all_b(d47, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-
-            g0a = v_f32_mac_b(kt0, d0, g0a, 0); g0b = v_f32_mac_b(kt1, d0, g0b, 0);
-            g1a = v_f32_mac_b(kt0, d1, g1a, 0); g1b = v_f32_mac_b(kt1, d1, g1b, 0);
-            g2a = v_f32_mac_b(kt0, d2, g2a, 0); g2b = v_f32_mac_b(kt1, d2, g2b, 0);
-            g3a = v_f32_mac_b(kt0, d3, g3a, 0); g3b = v_f32_mac_b(kt1, d3, g3b, 0);
-            g4a = v_f32_mac_b(kt0, d4, g4a, 0); g4b = v_f32_mac_b(kt1, d4, g4b, 0);
-            g5a = v_f32_mac_b(kt0, d5, g5a, 0); g5b = v_f32_mac_b(kt1, d5, g5b, 0);
-            g6a = v_f32_mac_b(kt0, d6, g6a, 0); g6b = v_f32_mac_b(kt1, d6, g6b, 0);
-            g7a = v_f32_mac_b(kt0, d7, g7a, 0); g7b = v_f32_mac_b(kt1, d7, g7b, 0);
+            DELTA_WY_SCAN_STEP_BODY();
           }
         }
+        #undef DELTA_WY_SCAN_STEP_BODY
 
         float64 seg_decay = v_f32_ld_g(gen_addr((int5){i1 - 1, 3, bc, 0, 0}, gate_meta));
         h0a = v_f32_mac_b(h0a, seg_decay, g0a, 0); h0b = v_f32_mac_b(h0b, seg_decay, g0b, 0);

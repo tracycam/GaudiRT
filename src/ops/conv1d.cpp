@@ -7,11 +7,13 @@
 
 namespace gaudirt::ops {
 
+using detail::AddrSpan;
 using detail::check_tpc_dim_i32;
+using detail::checked_mul_u64;
 using detail::div_ceil;
 using detail::has_addr;
 using detail::make_2d_tile_launch;
-using detail::same_addr;
+using detail::reject_same_domain_overlap;
 
 namespace {
 
@@ -62,12 +64,34 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
       !has_addr(conv_state) || !has_addr(out)) {
     throw std::invalid_argument("causal_conv1d_prefill: null device address");
   }
-  if (same_addr(x, out)) {
-    throw std::invalid_argument(
-        "causal_conv1d_prefill: x and out must not alias (final conv_state reads tail of x)");
+  const bool has_bias = has_addr(bias);
+  const char* where = "causal_conv1d_prefill";
+  const uint64_t w_esz = static_cast<uint64_t>(dtype_size(cfg.weight_dtype));
+  const uint64_t x_bytes = checked_mul_u64(checked_mul_u64(num_tokens, cfg.dim, where), 2ull, where);
+  const uint64_t w_bytes = checked_mul_u64(checked_mul_u64(cfg.width, cfg.dim, where), w_esz, where);
+  const uint64_t b_bytes = has_bias ? checked_mul_u64(cfg.dim, w_esz, where) : 0ull;
+  const uint64_t qsl_bytes = checked_mul_u64(static_cast<uint64_t>(batch_size) + 1ull, 4ull, where);
+  const uint64_t b_i32_bytes = checked_mul_u64(batch_size, 4ull, where);
+  const uint64_t st_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(cfg.num_slots, cfg.state_len, where), cfg.dim, where),
+      2ull, where);
+
+  const AddrSpan s_out{"out", out, x_bytes};
+  const AddrSpan s_state{"conv_state", conv_state, st_bytes};
+  const AddrSpan reads[] = {
+      {"x", x, x_bytes},
+      {"weight", weight, w_bytes},
+      {"bias", bias, b_bytes},
+      {"query_start_loc", query_start_loc, qsl_bytes},
+      {"cache_indices", cache_indices, b_i32_bytes},
+      {"has_initial_state", has_initial_state, b_i32_bytes},
+  };
+  reject_same_domain_overlap(s_out, s_state, where);
+  for (const AddrSpan& r : reads) {
+    reject_same_domain_overlap(s_out, r, where);
+    reject_same_domain_overlap(s_state, r, where);
   }
 
-  const bool has_bias = has_addr(bias);
   const TpcKernel& kern = cache.load_aot(
       cfg.weight_dtype == DType::BF16 ? "conv1d/causal_conv1d_prefill_wbf16"
                                       : "conv1d/causal_conv1d_prefill_wf32");
@@ -106,11 +130,31 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
       !has_addr(conv_state) || !has_addr(out)) {
     throw std::invalid_argument("causal_conv1d_update: null device address");
   }
-  if (same_addr(x, out)) {
-    throw std::invalid_argument("causal_conv1d_update: x and out must not alias");
+  const bool has_bias = has_addr(bias);
+  const char* where = "causal_conv1d_update";
+  const uint64_t w_esz = static_cast<uint64_t>(dtype_size(cfg.weight_dtype));
+  const uint64_t x_bytes = checked_mul_u64(checked_mul_u64(batch_size, cfg.dim, where), 2ull, where);
+  const uint64_t w_bytes = checked_mul_u64(checked_mul_u64(cfg.width, cfg.dim, where), w_esz, where);
+  const uint64_t b_bytes = has_bias ? checked_mul_u64(cfg.dim, w_esz, where) : 0ull;
+  const uint64_t idx_bytes = checked_mul_u64(batch_size, 4ull, where);
+  const uint64_t st_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(cfg.num_slots, cfg.state_len, where), cfg.dim, where),
+      2ull, where);
+
+  const AddrSpan s_out{"out", out, x_bytes};
+  const AddrSpan s_state{"conv_state", conv_state, st_bytes};
+  const AddrSpan reads[] = {
+      {"x", x, x_bytes},
+      {"weight", weight, w_bytes},
+      {"bias", bias, b_bytes},
+      {"state_indices", state_indices, idx_bytes},
+  };
+  reject_same_domain_overlap(s_out, s_state, where);
+  for (const AddrSpan& r : reads) {
+    reject_same_domain_overlap(s_out, r, where);
+    reject_same_domain_overlap(s_state, r, where);
   }
 
-  const bool has_bias = has_addr(bias);
   const TpcKernel& kern = cache.load_aot(
       cfg.weight_dtype == DType::BF16 ? "conv1d/causal_conv1d_update_wbf16"
                                       : "conv1d/causal_conv1d_update_wf32");

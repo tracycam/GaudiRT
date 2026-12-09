@@ -7,20 +7,6 @@
 //   - 8-way unrolled 4-accumulator (acc0..acc3) forward substitution hiding FMA latency
 #include "tpc_delta_common.h"
 
-static inline float64 wy_select_dg_f32(float64 v, int dg) {
-  if (dg == 0) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 1) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 2) return v_f32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-  return v_f32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-}
-
-static inline int64 wy_select_dg_i32(int64 v, int dg) {
-  if (dg == 0) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 1) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
-  if (dg == 2) return v_i32_mov_dual_group_all_b(v, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
-  return v_i32_mov_dual_group_all_b(v, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-}
-
 void main(tensor kkt_f32, tensor qkt_f32, tensor gate_meta, tensor seq_meta,
           tensor a_causal, tensor neg_a_causal, tensor l_beta, tensor l_beta_g,
           int B_hk, int hk_cnt) {
@@ -59,19 +45,19 @@ void main(tensor kkt_f32, tensor qkt_f32, tensor gate_meta, tensor seq_meta,
       const int idg = i >> 4;
       const uchar256 sh_i = (uchar256)((uint64)((128u + (unsigned)(i & 7)) * 0x01010101u));
 
-      int64 seq_dg = wy_select_dg_i32(seq_j, idg);
+      int64 seq_dg = delta_select_dg_i32(seq_j, idg);
       int64 seq_g  = ((i & 8) == 0)
                          ? v_i32_mov_group_b(seq_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, seq_dg)
                          : v_i32_mov_group_b(seq_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, seq_dg);
       int64 seq_i  = v_i32_shuffle_b(seq_g, sh_i, 0, 0);
 
-      float64 gam_dg  = wy_select_dg_f32(gamma_j, idg);
+      float64 gam_dg  = delta_select_dg_f32(gamma_j, idg);
       float64 gam_g   = ((i & 8) == 0)
                             ? v_f32_mov_group_b(gam_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, gam_dg)
                             : v_f32_mov_group_b(gam_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, gam_dg);
       float64 gamma_i = v_f32_shuffle_b(gam_g, sh_i, 0, 0);
 
-      float64 bet_dg  = wy_select_dg_f32(beta_j, idg);
+      float64 bet_dg  = delta_select_dg_f32(beta_j, idg);
       float64 bet_g   = ((i & 8) == 0)
                             ? v_f32_mov_group_b(bet_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, bet_dg)
                             : v_f32_mov_group_b(bet_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, bet_dg);
@@ -105,7 +91,7 @@ void main(tensor kkt_f32, tensor qkt_f32, tensor gate_meta, tensor seq_meta,
 
       #pragma clang loop unroll(disable)
       for (int k_blk = 0; k_blk < full_end; k_blk += 8) {
-        float64 m_dg = wy_select_dg_f32(nm_row, k_blk >> 4);
+        float64 m_dg = delta_select_dg_f32(nm_row, k_blk >> 4);
         float64 m_g  = ((k_blk & 8) == 0)
                            ? v_f32_mov_group_b(m_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, m_dg)
                            : v_f32_mov_group_b(m_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, m_dg);
@@ -128,7 +114,7 @@ void main(tensor kkt_f32, tensor qkt_f32, tensor gate_meta, tensor seq_meta,
       }
 
       if (full_end < i) {
-        float64 m_dg = wy_select_dg_f32(nm_row, full_end >> 4);
+        float64 m_dg = delta_select_dg_f32(nm_row, full_end >> 4);
         float64 m_g  = ((full_end & 8) == 0)
                            ? v_f32_mov_group_b(m_dg, 0xffffffff, SW_GROUP1_EN | sw_all_dg, m_dg)
                            : v_f32_mov_group_b(m_dg, 0xffffffff, SW_GROUP0_EN | sw_all_dg, m_dg);

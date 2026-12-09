@@ -29,6 +29,7 @@
 #include "gaudirt/ops/kernel_cache.hpp"
 #include "gaudirt/ops/linear_attn_plan.hpp"
 #include "gaudirt/ops/moe_plan.hpp"
+#include "addr_overlap.hpp"
 #include "moe_residual.hpp"
 
 // Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
@@ -1269,6 +1270,58 @@ void test_delta_rule_plan() {
         "Reject non-finite q_scale in DeltaRulePlan");
   CHECK(expect_throws([&] { (void)DeltaRulePlan::plan(cfg, 64u, 1u, 64ull * 1024ull); }),
         "Reject sram_capacity_bytes too small for even 1 key-head x 1 chunk");
+
+  // 6. Shared UBSan-safe same-domain byte-interval overlap helper (Codegen/MoE/Conv1d/DeltaRule).
+  {
+    auto make_slot = [](uint32_t gid, uint32_t pid, int64_t off) {
+      AddrRef r{};
+      r.graph_id = gid;
+      r.patch_id = pid;
+      r.patch_offset = off;
+      return r;
+    };
+    constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+    bool exact = false;
+
+    // Fixed addresses: exact, partial (both orders), strictly adjacent, zero-len, null.
+    CHECK(detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 2048u, AddrRef{0x10000ull}, 2048u, &exact) && exact,
+          "Fixed identical range reports overlap=true, exact=true");
+    CHECK(detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 2048u, AddrRef{0x10200ull}, 2048u, &exact) && !exact,
+          "Fixed shifted by 1 row (a < b) reports partial overlap");
+    CHECK(detail::same_domain_ranges_overlap(AddrRef{0x10200ull}, 2048u, AddrRef{0x10000ull}, 2048u, &exact) && !exact,
+          "Fixed shifted by 1 row (b < a) reports partial overlap");
+    CHECK(!detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 2048u, AddrRef{0x10800ull}, 2048u, &exact) && !exact,
+          "Fixed strictly adjacent [0x10000,0x10800) & [0x10800,0x11000) do not overlap");
+    CHECK(!detail::same_domain_ranges_overlap(AddrRef{0x10800ull}, 2048u, AddrRef{0x10000ull}, 2048u, &exact),
+          "Fixed strictly adjacent reverse order does not overlap");
+    CHECK(!detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 0u, AddrRef{0x10000ull}, 2048u),
+          "Zero-length range never overlaps");
+    CHECK(!detail::same_domain_ranges_overlap(AddrRef{0ull}, 2048u, AddrRef{0ull}, 2048u),
+          "Null fixed addresses never overlap");
+
+    // Same PatchSlot: exact, 1-row partial, strictly adjacent, INT64_MIN/MAX UBSan safety.
+    CHECK(detail::same_domain_ranges_overlap(make_slot(1u, 1u, 0), 2048u, make_slot(1u, 1u, 0), 2048u, &exact) && exact,
+          "Same PatchSlot identical range reports overlap=true, exact=true");
+    CHECK(detail::same_domain_ranges_overlap(make_slot(1u, 1u, 0), 2048u, make_slot(1u, 1u, 512), 2048u, &exact) && !exact,
+          "Same PatchSlot shifted by 1 row reports partial overlap");
+    CHECK(!detail::same_domain_ranges_overlap(make_slot(1u, 1u, 0), 2048u, make_slot(1u, 1u, 2048), 2048u, &exact),
+          "Same PatchSlot strictly adjacent ranges do not overlap");
+    CHECK(!detail::same_domain_ranges_overlap(make_slot(1u, 1u, kI64Min), 4096u, make_slot(1u, 1u, 0), 4096u),
+          "Same PatchSlot INT64_MIN vs 0 disjoint without signed overflow UB");
+    CHECK(!detail::same_domain_ranges_overlap(make_slot(1u, 1u, kI64Min), 4096u, make_slot(1u, 1u, kI64Max), 4096u),
+          "Same PatchSlot INT64_MIN vs INT64_MAX disjoint without signed overflow UB");
+    CHECK(detail::same_domain_ranges_overlap(make_slot(1u, 1u, kI64Min), 512u, make_slot(1u, 1u, kI64Min + 256), 512u, &exact) && !exact,
+          "Same PatchSlot partial overlap near INT64_MIN detected without UB");
+
+    // Distinct domains: distinct PatchSlot, distinct graph_id, fixed vs patched.
+    CHECK(!detail::same_domain_ranges_overlap(make_slot(1u, 1u, 0), 2048u, make_slot(1u, 2u, 0), 2048u),
+          "Distinct PatchSlots defer aliasing to L0 launch-time guard");
+    CHECK(!detail::same_domain_ranges_overlap(make_slot(1u, 1u, 0), 2048u, make_slot(2u, 1u, 0), 2048u),
+          "Distinct graph_ids defer aliasing to L0 launch-time guard");
+    CHECK(!detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 2048u, make_slot(1u, 1u, 0), 2048u),
+          "Fixed vs patched defer aliasing to L0 launch-time guard");
+  }
 }
 
 }  // namespace

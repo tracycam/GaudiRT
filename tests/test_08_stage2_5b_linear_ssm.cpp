@@ -33,6 +33,16 @@ void fail_msg(const char* tag, const std::string& msg) {
   ++g_fails;
 }
 
+template <typename Fn>
+bool expect_throws(Fn&& fn) {
+  try {
+    fn();
+    return false;
+  } catch (const std::exception&) {
+    return true;
+  }
+}
+
 float det_val(uint64_t idx, uint32_t seed, float scale = 0.25f) {
   uint64_t x = idx * 6364136223846793005ull + static_cast<uint64_t>(seed) * 1442695040888963407ull;
   x ^= x >> 33;
@@ -531,6 +541,112 @@ void run_conv1d_tests(const Device& dev, Stream& stream, KernelCache& cache) {
   }
 
   // ---------------------------------------------------------------------------
+  // 1c-3. Same-Domain Partial-Overlap Rejection & Strictly-Adjacent Pass
+  //       (Fixed address shifted 1 row, same PatchSlot shifted 1 row, exact end-to-end adjacent)
+  // ---------------------------------------------------------------------------
+  {
+    CausalConv1dConfig cfg{};
+    cfg.dim = 256u; cfg.width = 4u; cfg.state_len = 3u; cfg.num_slots = 4u;
+    cfg.apply_silu = true; cfg.weight_dtype = DType::FP32;
+    constexpr uint32_t T = 4u, B = 1u;
+    const size_t row_bytes = static_cast<size_t>(cfg.dim) * 2u;
+    const size_t x_bytes = static_cast<size_t>(T) * row_bytes;
+    const size_t st_elems = static_cast<size_t>(cfg.num_slots) * cfg.state_len * cfg.dim;
+
+    std::vector<uint16_t> hx(static_cast<size_t>(T) * cfg.dim);
+    std::vector<float> hw(static_cast<size_t>(cfg.width) * cfg.dim);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16(det_val(i, 701u, 0.8f));
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = det_val(i, 702u, 0.4f);
+
+    auto d_buf = dev.alloc_hbm(2u * x_bytes, 256);
+    auto d_w   = dev.alloc_hbm(hw.size() * 4u, 256);
+    auto d_st  = dev.alloc_hbm(st_elems * 2u, 256);
+    const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+    const int32_t ci[4] = {1, 2, 0, 3};
+    const int32_t hi[1] = {0};
+    auto d_qsl = dev.alloc_hbm(8, 256), d_ci = dev.alloc_hbm(16, 256), d_hi = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_buf.dev_addr, hx.data(), x_bytes);
+    dev.copy_h2d(d_w.dev_addr, hw.data(), hw.size() * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+    dev.copy_h2d(d_ci.dev_addr, ci, 16);
+    dev.copy_h2d(d_hi.dev_addr, hi, 4);
+
+    // (a) Fixed address shifted by 1 row must be rejected for both prefill and update.
+    const bool rej_fix_pre = expect_throws([&] {
+      causal_conv1d_prefill(stream, cache, cfg,
+                            d_buf.dev_addr, d_w.dev_addr, AddrRef{},
+                            d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                            d_st.dev_addr, d_buf.dev_addr + row_bytes, T, B);
+    });
+    const bool rej_fix_upd = expect_throws([&] {
+      causal_conv1d_update(stream, cache, cfg,
+                           d_buf.dev_addr, d_w.dev_addr, AddrRef{},
+                           d_ci.dev_addr, d_st.dev_addr, d_buf.dev_addr + row_bytes, T);
+    });
+    // (b) Same PatchSlot shifted by 1 row must be rejected without mutating capture.
+    stream.begin_capture();
+    AddrRef pbase = stream.param_addr();
+    const bool rej_ps_pre = expect_throws([&] {
+      causal_conv1d_prefill(stream, cache, cfg,
+                            pbase, d_w.dev_addr, AddrRef{},
+                            d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                            d_st.dev_addr, pbase + static_cast<int64_t>(row_bytes), T, B);
+    });
+    const bool rej_ps_upd = expect_throws([&] {
+      causal_conv1d_update(stream, cache, cfg,
+                           pbase, d_w.dev_addr, AddrRef{},
+                           d_ci.dev_addr, d_st.dev_addr,
+                           pbase + static_cast<int64_t>(row_bytes), T);
+    });
+    const bool clean_cap = (stream.captured_tpc_ops() == 0u);
+    stream.abort_capture();
+
+    if (!rej_fix_pre || !rej_fix_upd || !rej_ps_pre || !rej_ps_upd || !clean_cap) {
+      fail_msg("1c-3 Conv1d partial-overlap guards",
+               "fix_pre=" + std::to_string(rej_fix_pre) +
+               " fix_upd=" + std::to_string(rej_fix_upd) +
+               " ps_pre=" + std::to_string(rej_ps_pre) +
+               " ps_upd=" + std::to_string(rej_ps_upd) +
+               " clean_cap=" + std::to_string(clean_cap));
+    } else {
+      std::printf("    PASS %-44s fix+PatchSlot 1-row overlap rejected\n",
+                  "1c-3 Conv1d partial-overlap guards");
+    }
+
+    // (c) Strictly adjacent out == x + x_bytes must succeed (fixed AND same PatchSlot).
+    std::vector<double> wf64(hw.begin(), hw.end()), ref_o;
+    std::vector<uint16_t> ref_st(st_elems, 0u);
+    ref_conv1d_prefill_f64(cfg, hx, wf64, {}, false, {0, static_cast<int32_t>(T)}, {1}, {0},
+                           ref_st, ref_o, T, B);
+
+    dev.memset_u32(d_st.dev_addr, 0u, st_elems * 2u);
+    dev.memset_u32(d_buf.dev_addr + x_bytes, 0x7FC17FC1u, x_bytes);
+    causal_conv1d_prefill(stream, cache, cfg,
+                          d_buf.dev_addr, d_w.dev_addr, AddrRef{},
+                          d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                          d_st.dev_addr, d_buf.dev_addr + x_bytes, T, B);
+    stream.sync();
+    std::vector<uint16_t> got_o(hx.size());
+    dev.copy_d2h(got_o.data(), d_buf.dev_addr + x_bytes, x_bytes);
+    check_bf16_vs_f64("1c-3 Conv1d adjacent fixed [out]", got_o, ref_o, 2e-2, 1.5e-2);
+
+    dev.memset_u32(d_st.dev_addr, 0u, st_elems * 2u);
+    dev.memset_u32(d_buf.dev_addr + x_bytes, 0x7FC17FC1u, x_bytes);
+    stream.begin_capture();
+    AddrRef padj = stream.param_addr();
+    causal_conv1d_prefill(stream, cache, cfg,
+                          padj, d_w.dev_addr, AddrRef{},
+                          d_qsl.dev_addr, d_ci.dev_addr, d_hi.dev_addr,
+                          d_st.dev_addr, padj + static_cast<int64_t>(x_bytes), T, B);
+    auto ex_adj = stream.end_capture();
+    ex_adj.set_addr(padj, d_buf.dev_addr);
+    stream.launch(ex_adj);
+    stream.sync();
+    dev.copy_d2h(got_o.data(), d_buf.dev_addr + x_bytes, x_bytes);
+    check_bf16_vs_f64("1c-3 Conv1d adjacent same-PatchSlot [out]", got_o, ref_o, 2e-2, 1.5e-2);
+  }
+
+  // ---------------------------------------------------------------------------
   // 1d. Steady-State Perf (Qwen3-Next dim=8192, width=4, state_len=3)
   // ---------------------------------------------------------------------------
   {
@@ -1019,6 +1135,96 @@ void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& c
   }
 
   // ---------------------------------------------------------------------------
+  // 2c-3. DeltaRule Recurrent Same-Domain Partial-Overlap & Adjacency Guards
+  // ---------------------------------------------------------------------------
+  {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 2u; cfg.decay_mode = DeltaDecayMode::Scalar; cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 4u, B = 1u;
+    const size_t qk_n = static_cast<size_t>(T) * 2u * 128u;
+    const size_t row_bytes = static_cast<size_t>(cfg.num_v_heads) * cfg.head_v_dim * 2u;
+    const size_t vo_bytes = static_cast<size_t>(T) * row_bytes;
+    const size_t gb_n = static_cast<size_t>(T) * cfg.num_v_heads;
+    const size_t st_n = static_cast<size_t>(cfg.num_slots) * 4u * 128u * 128u;
+
+    std::vector<uint16_t> hq(qk_n), hk(qk_n), hv(vo_bytes / 2u);
+    std::vector<float> hdec(gb_n), hbet(gb_n);
+    for (size_t i = 0; i < qk_n; ++i) {
+      hq[i] = f32_to_bf16(det_val(i, 711u, 0.5f));
+      hk[i] = f32_to_bf16(det_val(i, 712u, 0.5f));
+    }
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_bf16(det_val(i, 713u, 0.5f));
+    for (size_t i = 0; i < gb_n; ++i) {
+      hdec[i] = -0.08f;
+      hbet[i] = 0.25f;
+    }
+
+    auto d_q = dev.alloc_hbm(qk_n * 2u, 256), d_k = dev.alloc_hbm(qk_n * 2u, 256);
+    auto d_vo = dev.alloc_hbm(2u * vo_bytes, 256);
+    auto d_dec = dev.alloc_hbm(gb_n * 4u, 256), d_bet = dev.alloc_hbm(gb_n * 4u, 256);
+    auto d_st = dev.alloc_hbm(st_n * 4u, 256);
+    const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+    const int32_t sl = 0, hi = 0;
+    auto d_qsl = dev.alloc_hbm(8, 256), d_sl = dev.alloc_hbm(4, 256), d_hi = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_q.dev_addr, hq.data(), qk_n * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), qk_n * 2u);
+    dev.copy_h2d(d_vo.dev_addr, hv.data(), vo_bytes);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), gb_n * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), gb_n * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+    dev.copy_h2d(d_hi.dev_addr, &hi, 4);
+
+    const bool rej_fix = expect_throws([&] {
+      delta_rule_recurrent(stream, cache, cfg,
+                           d_q.dev_addr, d_k.dev_addr, d_vo.dev_addr,
+                           d_dec.dev_addr, d_bet.dev_addr,
+                           d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                           d_st.dev_addr, d_vo.dev_addr + row_bytes, T, B);
+    });
+    stream.begin_capture();
+    AddrRef pv = stream.param_addr();
+    const bool rej_ps = expect_throws([&] {
+      delta_rule_recurrent(stream, cache, cfg,
+                           d_q.dev_addr, d_k.dev_addr, pv,
+                           d_dec.dev_addr, d_bet.dev_addr,
+                           d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                           d_st.dev_addr, pv + static_cast<int64_t>(row_bytes), T, B);
+    });
+    const bool clean_cap = (stream.captured_tpc_ops() == 0u);
+    stream.abort_capture();
+    if (!rej_fix || !rej_ps || !clean_cap) {
+      fail_msg("2c-3 DeltaRecurrent partial-overlap",
+               "fix=" + std::to_string(rej_fix) + " ps=" + std::to_string(rej_ps) +
+               " clean_cap=" + std::to_string(clean_cap));
+    } else {
+      std::printf("    PASS %-44s fix+PatchSlot 1-row overlap rejected\n",
+                  "2c-3 DeltaRecurrent partial-overlap");
+    }
+
+    std::vector<double> ref_st(st_n, 0.0), ref_out;
+    ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, {0, static_cast<int32_t>(T)}, {0}, {0},
+                       ref_st, ref_out, T, B);
+    dev.memset_u32(d_st.dev_addr, 0u, st_n * 4u);
+    dev.memset_u32(d_vo.dev_addr + vo_bytes, 0x7FC17FC1u, vo_bytes);
+    stream.begin_capture();
+    AddrRef padj = stream.param_addr();
+    delta_rule_recurrent(stream, cache, cfg,
+                         d_q.dev_addr, d_k.dev_addr, padj,
+                         d_dec.dev_addr, d_bet.dev_addr,
+                         d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                         d_st.dev_addr, padj + static_cast<int64_t>(vo_bytes), T, B);
+    auto ex_adj = stream.end_capture();
+    ex_adj.set_addr(padj, d_vo.dev_addr);
+    stream.launch(ex_adj);
+    stream.sync();
+    std::vector<uint16_t> got_o(hv.size());
+    dev.copy_d2h(got_o.data(), d_vo.dev_addr + vo_bytes, vo_bytes);
+    check_bf16_vs_f64("2c-3 DeltaRecurrent adjacent PatchSlot [out]", got_o, ref_out, 1.5e-2, 1.5e-2);
+  }
+
+  // ---------------------------------------------------------------------------
   // 2d. Steady-State Decode Perf (Qwen3-Next / Kimi: Hk=16, Hv=32, K=128, V=128)
   // ---------------------------------------------------------------------------
   for (DeltaDecayMode mode : {DeltaDecayMode::Scalar, DeltaDecayMode::PerKey}) {
@@ -1467,6 +1673,11 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
                           pq, pk, pv, pdec, pbet,
                           d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr, pst, pout);
     auto ex = stream.end_capture();
+    if (ex.num_tpc_ops() != plan.total_tpc_ops || ex.num_mme_ops() != plan.total_mme_ops) {
+      fail_msg("3c-0 WY plan op-count exactness",
+               "got tpc=" + std::to_string(ex.num_tpc_ops()) + "/" + std::to_string(plan.total_tpc_ops) +
+               " mme=" + std::to_string(ex.num_mme_ops()) + "/" + std::to_string(plan.total_mme_ops));
+    }
 
     for (uint32_t run = 0; run < 2u; ++run) {
       std::vector<uint16_t> hq(qk_n), hk(qk_n), hv(vo_n);
@@ -1513,6 +1724,203 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
       check_f32_vs_f64(run == 0 ? "3c-1 WY GraphExec PatchSlot run0 [state]"
                                 : "3c-2 WY GraphExec PatchSlot run1 [state]",
                        got_st, ref_st, 0.025, 0.025);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3c-3. DeltaRule WY Same-Domain Partial-Overlap Rejection & Adjacency Pass
+  // ---------------------------------------------------------------------------
+  {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 2u; cfg.num_v_heads = 4u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 2u; cfg.decay_mode = DeltaDecayMode::Scalar; cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 64u, B = 1u;
+    const auto plan = DeltaRulePlan::plan(cfg, T, B);
+    const size_t qk_n = static_cast<size_t>(T) * 2u * 128u;
+    const size_t row_bytes = static_cast<size_t>(cfg.num_v_heads) * cfg.head_v_dim * 2u;
+    const size_t vo_bytes = static_cast<size_t>(T) * row_bytes;
+    const size_t gb_n = static_cast<size_t>(T) * cfg.num_v_heads;
+    const size_t st_n = static_cast<size_t>(cfg.num_slots) * 4u * 128u * 128u;
+
+    std::vector<uint16_t> hq(qk_n), hk(qk_n), hv(vo_bytes / 2u);
+    std::vector<float> hdec(gb_n), hbet(gb_n);
+    for (size_t i = 0; i < qk_n; ++i) {
+      hq[i] = f32_to_bf16(det_val(i, 731u, 0.5f));
+      hk[i] = f32_to_bf16(det_val(i, 732u, 0.5f));
+    }
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_bf16(det_val(i, 733u, 0.45f));
+    for (size_t i = 0; i < gb_n; ++i) { hdec[i] = -0.05f; hbet[i] = 0.25f; }
+
+    auto d_q = dev.alloc_hbm(qk_n * 2u, 256), d_k = dev.alloc_hbm(qk_n * 2u, 256);
+    auto d_vo = dev.alloc_hbm(2u * vo_bytes, 256);
+    auto d_dec = dev.alloc_hbm(gb_n * 4u, 256), d_bet = dev.alloc_hbm(gb_n * 4u, 256);
+    auto d_st = dev.alloc_hbm(st_n * 4u, 256);
+    const int32_t qsl[2] = {0, static_cast<int32_t>(T)};
+    const int32_t sl = 0, hi = 0;
+    auto d_qsl = dev.alloc_hbm(8, 256), d_sl = dev.alloc_hbm(4, 256), d_hi = dev.alloc_hbm(4, 256);
+    dev.copy_h2d(d_q.dev_addr, hq.data(), qk_n * 2u);
+    dev.copy_h2d(d_k.dev_addr, hk.data(), qk_n * 2u);
+    dev.copy_h2d(d_vo.dev_addr, hv.data(), vo_bytes);
+    dev.copy_h2d(d_dec.dev_addr, hdec.data(), gb_n * 4u);
+    dev.copy_h2d(d_bet.dev_addr, hbet.data(), gb_n * 4u);
+    dev.copy_h2d(d_qsl.dev_addr, qsl, 8);
+    dev.copy_h2d(d_sl.dev_addr, &sl, 4);
+    dev.copy_h2d(d_hi.dev_addr, &hi, 4);
+
+    SramArena sram = dev.sram_arena();
+    const bool rej_fix = expect_throws([&] {
+      delta_rule_prefill_wy(stream, cache, sram, plan,
+                            d_q.dev_addr, d_k.dev_addr, d_vo.dev_addr,
+                            d_dec.dev_addr, d_bet.dev_addr,
+                            d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                            d_st.dev_addr, d_vo.dev_addr + row_bytes);
+    });
+    const bool sram_clean_fix = (sram.used() == 0u);
+    stream.begin_capture();
+    AddrRef pv = stream.param_addr();
+    const bool rej_ps = expect_throws([&] {
+      delta_rule_prefill_wy(stream, cache, sram, plan,
+                            d_q.dev_addr, d_k.dev_addr, pv,
+                            d_dec.dev_addr, d_bet.dev_addr,
+                            d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                            d_st.dev_addr, pv + static_cast<int64_t>(row_bytes));
+    });
+    const bool clean_cap =
+        (stream.captured_tpc_ops() == 0u && stream.captured_mme_ops() == 0u && sram.used() == 0u);
+    stream.abort_capture();
+    if (!rej_fix || !sram_clean_fix || !rej_ps || !clean_cap) {
+      fail_msg("3c-3 DeltaWY partial-overlap",
+               "fix=" + std::to_string(rej_fix) + " ps=" + std::to_string(rej_ps) +
+               " clean=" + std::to_string(sram_clean_fix && clean_cap));
+    } else {
+      std::printf("    PASS %-44s fix+PatchSlot 1-row overlap rejected\n",
+                  "3c-3 DeltaWY partial-overlap");
+    }
+
+    std::vector<double> ref_st(st_n, 0.0), ref_out;
+    ref_delta_rule_f64(cfg, hq, hk, hv, hdec, hbet, {0, static_cast<int32_t>(T)}, {0}, {0},
+                       ref_st, ref_out, T, B);
+    dev.memset_u32(d_st.dev_addr, 0u, st_n * 4u);
+    dev.memset_u32(d_vo.dev_addr + vo_bytes, 0x7FC17FC1u, vo_bytes);
+    stream.begin_capture();
+    AddrRef padj = stream.param_addr();
+    delta_rule_prefill_wy(stream, cache, sram, plan,
+                          d_q.dev_addr, d_k.dev_addr, padj,
+                          d_dec.dev_addr, d_bet.dev_addr,
+                          d_qsl.dev_addr, d_sl.dev_addr, d_hi.dev_addr,
+                          d_st.dev_addr, padj + static_cast<int64_t>(vo_bytes));
+    auto ex_adj = stream.end_capture();
+    ex_adj.set_addr(padj, d_vo.dev_addr);
+    stream.launch(ex_adj);
+    stream.sync();
+    std::vector<uint16_t> got_o(hv.size());
+    dev.copy_d2h(got_o.data(), d_vo.dev_addr + vo_bytes, vo_bytes);
+    check_bf16_vs_f64("3c-3 DeltaWY adjacent PatchSlot [out]", got_o, ref_out, 0.025, 0.025);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3c-4. DeltaRule WY Pre-Flight Capture Virtual SOB Budget Guard (TPC & MME)
+  //       Over-budget call MUST throw BEFORE recording any op (leaving BOTH counters untouched).
+  // ---------------------------------------------------------------------------
+  {
+    DeltaRuleConfig cfg{};
+    cfg.num_k_heads = 16u; cfg.num_v_heads = 32u; cfg.head_k_dim = 128u; cfg.head_v_dim = 128u;
+    cfg.num_slots = 1u; cfg.decay_mode = DeltaDecayMode::Scalar; cfg.state_dtype = DType::FP32;
+    constexpr uint32_t T = 512u;
+    const auto plan = DeltaRulePlan::plan(cfg, T, 1u);  // 20 TPC ops, 47 MME ops
+
+    // Use valid distinct non-overlapping fixed addresses (capture is aborted, never launched).
+    const uint64_t base = 0x1000000000ull;
+    const AddrRef aq{base + 0x00000000ull};
+    const AddrRef ak{base + 0x01000000ull};
+    const AddrRef av{base + 0x02000000ull};
+    const AddrRef adec{base + 0x04000000ull};
+    const AddrRef abet{base + 0x05000000ull};
+    const AddrRef aqsl{base + 0x06000000ull};
+    const AddrRef acid{base + 0x06001000ull};
+    const AddrRef aini{base + 0x06002000ull};
+    const AddrRef assm{base + 0x08000000ull};
+    const AddrRef aout{base + 0x0C000000ull};
+
+    // Tiny conv1d op (1 TPC op each) & tiny GEMM (used to fill capture to near-limit).
+    CausalConv1dConfig ccfg{};
+    ccfg.dim = 128u; ccfg.width = 4u; ccfg.state_len = 3u; ccfg.num_slots = 1u;
+    ccfg.apply_silu = false; ccfg.weight_dtype = DType::FP32;
+    GemmParams filler_gemm{};
+    filler_gemm.addr_a = aq; filler_gemm.addr_b = ak; filler_gemm.addr_c = aout;
+    filler_gemm.M = 64u; filler_gemm.N = 64u; filler_gemm.K = 64u; filler_gemm.batch = 1u;
+    filler_gemm.dtype_in = DType::BF16; filler_gemm.dtype_out = DType::FP32;
+
+    auto expect_budget_error = [](auto&& fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::runtime_error& e) {
+        return std::string(e.what()).find("budget") != std::string::npos;
+      } catch (...) {
+        return false;
+      }
+    };
+
+    SramArena sram = dev.sram_arena();
+
+    // (a) TPC budget boundary: pre-fill 1004 TPC ops (+1 MME) -> 19 left < 20 required!
+    stream.begin_capture();
+    stream.gemm(filler_gemm);
+    const size_t fill_tpc = kMaxGraphTpcOps - plan.total_tpc_ops + 1u;  // 1004
+    for (size_t i = 0; i < fill_tpc; ++i) {
+      causal_conv1d_update(stream, cache, ccfg, aq, ak, AddrRef{}, acid, assm, aout, 1u);
+    }
+    const size_t tpc_before_a = stream.captured_tpc_ops();
+    const size_t mme_before_a = stream.captured_mme_ops();
+    const bool threw_tpc = expect_budget_error([&] {
+      delta_rule_prefill_wy(stream, cache, sram, plan,
+                            aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
+    });
+    const bool untouched_a = (stream.captured_tpc_ops() == tpc_before_a) &&
+                             (stream.captured_mme_ops() == mme_before_a) &&
+                             (tpc_before_a == fill_tpc) && (mme_before_a > 0u) &&
+                             (sram.used() == 0u);
+    stream.abort_capture();
+
+    // (b) MME budget boundary: pre-fill MME ops leaving < plan.total_mme_ops (+1 TPC)!
+    GemmParams big_filler{};
+    big_filler.addr_a = aq; big_filler.addr_b = ak; big_filler.addr_c = aout;
+    big_filler.M = 2048u; big_filler.N = 2048u; big_filler.K = 64u; big_filler.batch = 1u;
+    big_filler.dtype_in = DType::BF16; big_filler.dtype_out = DType::FP32;
+    const size_t step_mme = count_gemm_activations(big_filler);
+    stream.begin_capture();
+    causal_conv1d_update(stream, cache, ccfg, aq, ak, AddrRef{}, acid, assm, aout, 1u);
+    while (stream.captured_mme_ops() + step_mme <= kMaxGraphMmeOps &&
+           (kMaxGraphMmeOps - stream.captured_mme_ops()) >= plan.total_mme_ops) {
+      stream.gemm(big_filler);
+    }
+    while ((kMaxGraphMmeOps - stream.captured_mme_ops()) >= plan.total_mme_ops) {
+      stream.gemm(filler_gemm);
+    }
+    const size_t tpc_before_b = stream.captured_tpc_ops();
+    const size_t mme_before_b = stream.captured_mme_ops();
+    const bool threw_mme = expect_budget_error([&] {
+      delta_rule_prefill_wy(stream, cache, sram, plan,
+                            aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
+    });
+    const bool untouched_b = (stream.captured_tpc_ops() == tpc_before_b) &&
+                             (stream.captured_mme_ops() == mme_before_b) &&
+                             (tpc_before_b == 1u) &&
+                             ((kMaxGraphMmeOps - mme_before_b) < plan.total_mme_ops) &&
+                             (sram.used() == 0u);
+    stream.abort_capture();
+
+    if (!threw_tpc || !untouched_a || !threw_mme || !untouched_b) {
+      fail_msg("3c-4 DeltaWY pre-flight capture budget",
+               "tpc_threw=" + std::to_string(threw_tpc) +
+               " tpc_ok=" + std::to_string(untouched_a) +
+               " mme_threw=" + std::to_string(threw_mme) +
+               " mme_ok=" + std::to_string(untouched_b));
+    } else {
+      std::printf("    PASS %-44s TPC (%zu/%zu) & MME (%zu/%zu) untouched on reject\n",
+                  "3c-4 DeltaWY pre-flight capture budget",
+                  tpc_before_a, kMaxGraphTpcOps, mme_before_b, kMaxGraphMmeOps);
     }
   }
 

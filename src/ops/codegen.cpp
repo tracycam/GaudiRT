@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudirt/ops/kernel_cache.hpp"
+#include "addr_overlap.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -432,38 +433,6 @@ std::vector<CodegenOutputParam> build_output_params(const std::vector<IrOutput>&
 
 bool addr_is_valid(const AddrRef& r) {
   return r.addr != 0ull || r.is_patched();
-}
-
-bool addrs_comparable(const AddrRef& a, const AddrRef& b) {
-  if (a.is_patched() != b.is_patched()) return false;
-  if (a.is_patched()) {
-    return a.graph_id == b.graph_id && a.patch_id == b.patch_id;
-  }
-  return a.addr != 0ull && b.addr != 0ull;
-}
-
-bool intervals_overlap(const AddrRef& a, uint64_t len_a,
-                       const AddrRef& b, uint64_t len_b,
-                       bool& exact_same_bounds) {
-  exact_same_bounds = false;
-  if (!addrs_comparable(a, b) || len_a == 0ull || len_b == 0ull) return false;
-  if (a.is_patched()) {
-    const __int128 a0 = static_cast<__int128>(a.patch_offset);
-    const __int128 a1 = a0 + static_cast<__int128>(len_a);
-    const __int128 b0 = static_cast<__int128>(b.patch_offset);
-    const __int128 b1 = b0 + static_cast<__int128>(len_b);
-    if (a0 < b1 && b0 < a1) {
-      exact_same_bounds = (a0 == b0 && len_a == len_b);
-      return true;
-    }
-    return false;
-  }
-  const bool ov = (a.addr < b.addr) ? ((b.addr - a.addr) < len_a)
-                                    : ((a.addr - b.addr) < len_b);
-  if (ov) {
-    exact_same_bounds = (a.addr == b.addr && len_a == len_b);
-  }
-  return ov;
 }
 
 }  // namespace
@@ -1108,8 +1077,7 @@ CodegenBoundTensors resolve_codegen_tensors(
 
     // Reject any overlap between two outputs (WAW race across cores).
     for (size_t prev = 0; prev < o; ++prev) {
-      bool unused_exact = false;
-      if (intervals_overlap(outputs[o], span, outputs[prev], out_spans[prev], unused_exact)) {
+      if (detail::same_domain_ranges_overlap(outputs[o], span, outputs[prev], out_spans[prev])) {
         throw std::invalid_argument(
             "resolve_codegen_tensors: output buffers must not overlap each other");
       }
@@ -1120,7 +1088,7 @@ CodegenBoundTensors resolve_codegen_tensors(
     Access out_access = Access::Write;
     for (size_t i = 0; i < inputs.size(); ++i) {
       bool exact_same = false;
-      if (!intervals_overlap(outputs[o], span, inputs[i], in_spans[i], exact_same)) {
+      if (!detail::same_domain_ranges_overlap(outputs[o], span, inputs[i], in_spans[i], &exact_same)) {
         continue;
       }
       const auto& ip = spec.input_params[i];

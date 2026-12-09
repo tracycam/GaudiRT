@@ -2,11 +2,13 @@
 #pragma once
 
 #include "gaudirt/ops/ops.hpp"
+#include "addr_overlap.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,6 +32,31 @@ inline bool same_addr(const AddrRef& a, const AddrRef& b) {
            a.patch_offset == b.patch_offset;
   }
   return a.addr != 0ull && a.addr == b.addr;
+}
+
+// Pre-flight Gaudi2 per-GraphExec Virtual SOB budget check before recording any op into a
+// capturing Stream so an over-budget call throws cleanly without mutating the graph.
+inline void check_capture_op_budget(const Stream& stream,
+                                    size_t need_tpc,
+                                    size_t need_mme,
+                                    const char* where,
+                                    const char* hint = nullptr) {
+  if (!stream.is_capturing()) return;
+  const size_t used_tpc = stream.captured_tpc_ops();
+  const size_t used_mme = stream.captured_mme_ops();
+  const bool tpc_over = (need_tpc > kMaxGraphTpcOps) || (used_tpc > kMaxGraphTpcOps - need_tpc);
+  const bool mme_over = (need_mme > kMaxGraphMmeOps) || (used_mme > kMaxGraphMmeOps - need_mme);
+  if (tpc_over || mme_over) {
+    std::ostringstream oss;
+    oss << where << ": capture Virtual SOB budget exceeded before recording "
+        << "(need tpc=" << need_tpc << ", mme_acts=" << need_mme
+        << "; already captured tpc=" << used_tpc << "/" << kMaxGraphTpcOps
+        << ", mme_acts=" << used_mme << "/" << kMaxGraphMmeOps << ")";
+    if (hint && hint[0] != '\0') {
+      oss << "; " << hint;
+    }
+    throw std::runtime_error(oss.str());
+  }
 }
 
 inline uint32_t div_ceil(uint32_t a, uint32_t b) {
