@@ -41,10 +41,19 @@ check_streams() {
   fi
 
   if [ -n "$require_needed" ]; then
-    if ! printf '%s\n' "$needed_out" | grep -E "$require_needed" >/dev/null 2>&1; then
-      echo "FAIL: required direct DT_NEEDED missing ($require_needed)" >&2
-      return 1
-    fi
+    # Support multiple newline-separated --require-needed patterns; EVERY pattern must match.
+    old_ifs="$IFS"
+    IFS='
+'
+    for req_pat in $require_needed; do
+      [ -z "$req_pat" ] && continue
+      if ! printf '%s\n' "$needed_out" | grep -E "$req_pat" >/dev/null 2>&1; then
+        IFS="$old_ifs"
+        echo "FAIL: required direct DT_NEEDED missing ($req_pat)" >&2
+        return 1
+      fi
+    done
+    IFS="$old_ifs"
   fi
 
   return 0
@@ -100,8 +109,65 @@ run_self_test() {
     exit 1
   fi
 
-  echo "check_elf_deps.sh --self-test PASSED (all 6 positive/negative assertions)"
+  # 7. Multiple --require-needed patterns: EVERY pattern must match (first missing MUST fail!)
+  multi_needed=" 0x0000000000000001 (NEEDED) Shared library: [libgaudirt_ops.so]
+ 0x0000000000000001 (NEEDED) Shared library: [libgaudirt.so]
+ 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]"
+  req_both="libgaudirt_ops\.so
+libgaudirt\.so"
+  check_streams "$good_ldd" "$multi_needed" "$forbid_all" "$forbid_dir" "$req_both"
+  req_first_missing="libnonexistent_first\.so
+libgaudirt\.so"
+  if check_streams "$good_ldd" "$multi_needed" "$forbid_all" "$forbid_dir" "$req_first_missing" 2>/dev/null; then
+    echo "SELF-TEST FAIL: missing first of multiple --require-needed patterns was not rejected" >&2
+    exit 1
+  fi
+
+  # 8. CLI flag parser accumulates repeated --require-needed / --forbid-needed / --forbid-ldd
+  parse_cli_flags --forbid-ldd "a" --forbid-ldd "b" --forbid-needed "c" --forbid-needed "d" \
+                  --require-needed "first\.so" --require-needed "second\.so"
+  if [ "$forbid_ldd" != "a|b" ] || [ "$forbid_needed" != "c|d" ]; then
+    echo "SELF-TEST FAIL: repeated --forbid-* flags were not accumulated ($forbid_ldd / $forbid_needed)" >&2
+    exit 1
+  fi
+  if check_streams "$good_ldd" " 0x0000000000000001 (NEEDED) Shared library: [second.so]" "" "" "$require_needed" 2>/dev/null; then
+    echo "SELF-TEST FAIL: CLI parser dropped first repeated --require-needed flag" >&2
+    exit 1
+  fi
+
+  echo "check_elf_deps.sh --self-test PASSED (all 8 positive/negative assertions)"
   exit 0
+}
+
+parse_cli_flags() {
+  forbid_ldd=""
+  forbid_needed=""
+  require_needed=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --forbid-ldd)
+        if [ -n "$forbid_ldd" ]; then forbid_ldd="${forbid_ldd}|$2"; else forbid_ldd="$2"; fi
+        shift 2
+        ;;
+      --forbid-needed)
+        if [ -n "$forbid_needed" ]; then forbid_needed="${forbid_needed}|$2"; else forbid_needed="$2"; fi
+        shift 2
+        ;;
+      --require-needed)
+        if [ -n "$require_needed" ]; then
+          require_needed="${require_needed}
+$2"
+        else
+          require_needed="$2"
+        fi
+        shift 2
+        ;;
+      *)
+        echo "Unknown option: $1" >&2
+        exit 2
+        ;;
+    esac
+  done
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -115,30 +181,7 @@ fi
 
 elf_path="$1"
 shift
-forbid_ldd=""
-forbid_needed=""
-require_needed=""
-
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --forbid-ldd)
-      forbid_ldd="$2"
-      shift 2
-      ;;
-    --forbid-needed)
-      forbid_needed="$2"
-      shift 2
-      ;;
-    --require-needed)
-      require_needed="$2"
-      shift 2
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      exit 2
-      ;;
-  esac
-done
+parse_cli_flags "$@"
 
 if [ ! -f "$elf_path" ]; then
   echo "FAIL: ELF file not found: $elf_path" >&2

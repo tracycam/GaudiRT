@@ -37,6 +37,7 @@ add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
 # Guard 2b (host-only): L2 pure-host SHA-256 + TPC-C Codegen IR/emitter + FlashInfer AttentionPlan + KernelCache pipe tests.
 add_executable(test_00_ops_host_unit
   tests/test_00_ops_host_unit.cpp
+  src/mme_desc.cpp
   src/ops/sha256.cpp
   src/ops/codegen.cpp
   src/ops/attention_plan.cpp
@@ -45,6 +46,7 @@ add_executable(test_00_ops_host_unit
 )
 target_include_directories(test_00_ops_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/src/ops
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )

@@ -375,9 +375,13 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
 //   OCP MXFP4 (E2M1 nibbles paired along K: low nibble -> 2*kp, high nibble -> 2*kp+1;
 //              group-32 E8M0 uint8 scales along K; requires H % 32 == 0 && I % 32 == 0):
 //     w13       : {2*I, H/2,  E_local} UINT8
-//     w13_scale : {2*I, H/32, E_local} UINT8 (exact OCP E8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
+//     w13_scale : {2*I, H/32, E_local} UINT8 (OCP E8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
 //     w2        : {H,   I/2,  E_local} UINT8
-//     w2_scale  : {H,   I/32, E_local} UINT8 (exact OCP E8M0)
+//     w2_scale  : {H,   I/32, E_local} UINT8 (OCP E8M0)
+//     Numerical domain: for batch-invariant semantics across VpuStreaming (cnt=1/2/4+) and
+//     HybridMme, dequantized non-zero weights must lie in normal finite BF16 [2^-126, 1.9921875*2^127]
+//     (guaranteed for all 16 E2M1 codes when u in [2..252], and for |E2M1| >= 2.0 when u == 0).
+//     Subnormal weights 0 < |w| < 2^-126 flush to 0 on BF16-materialized paths (VPU cnt>=4, HybridMme).
 void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         const MoePlan& plan,
                         AddrRef x_bf16,

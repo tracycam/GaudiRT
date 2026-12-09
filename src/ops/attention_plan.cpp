@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/attention_plan.hpp"
 
+#include "gaudirt/graph.hpp"
+#include "gaudirt/mme_desc.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -86,6 +89,9 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   if (!std::isfinite(cfg.scale) || !std::isfinite(cfg.softcap)) {
     throw std::invalid_argument("AttentionPlan: scale and softcap must be finite");
   }
+  if (cfg.use_custom_scale && cfg.scale < 0.0f) {
+    throw std::invalid_argument("AttentionPlan: explicit custom scale must be >= 0.0");
+  }
   if (sram_capacity_bytes < 64ull * 1024ull) {
     throw std::invalid_argument("AttentionPlan: sram_capacity_bytes too small");
   }
@@ -95,9 +101,13 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   p.gqa_group_size = cfg.num_q_heads / cfg.num_kv_heads;
   p.tile_q = std::min(cfg.tile_q, cfg.q_len);
   p.tile_k = cfg.tile_k;
-  p.effective_scale =
-      (cfg.scale > 0.0f) ? cfg.scale
-                         : (1.0f / std::sqrt(static_cast<float>(cfg.head_dim)));
+  if (cfg.use_custom_scale) {
+    p.effective_scale = cfg.scale;
+  } else {
+    p.effective_scale =
+        (cfg.scale > 0.0f) ? cfg.scale
+                           : (1.0f / std::sqrt(static_cast<float>(cfg.head_dim)));
+  }
 
   for (uint32_t qs = 0; qs < cfg.q_len; qs += p.tile_q) {
     p.q_tiles.push_back(AttentionTileRange{qs, std::min(p.tile_q, cfg.q_len - qs)});
@@ -195,6 +205,70 @@ AttentionKvTileWindow AttentionPlan::active_kv_tile_range(uint32_t qt) const {
     return AttentionKvTileWindow{0u, 1u};
   }
   return AttentionKvTileWindow{first, end};
+}
+
+uint32_t AttentionPlan::total_work_units() const {
+  if (head_groups_per_pass == 0u || q_tiles.empty()) return 0u;
+  const uint32_t head_passes = div_ceil_u32(cfg.num_kv_heads, head_groups_per_pass);
+  return head_passes * static_cast<uint32_t>(q_tiles.size());
+}
+
+AttentionUnitBudget AttentionPlan::work_unit_budget(uint32_t unit_idx) const {
+  const uint32_t total = total_work_units();
+  if (unit_idx >= total) {
+    throw std::out_of_range("AttentionPlan::work_unit_budget: invalid unit index");
+  }
+  const uint32_t num_q = static_cast<uint32_t>(q_tiles.size());
+  const uint32_t hk_base = (unit_idx / num_q) * head_groups_per_pass;
+  const uint32_t qt = unit_idx % num_q;
+
+  const uint32_t d = cfg.head_dim;
+  const uint32_t tk = tile_k;
+  const uint32_t G = gqa_group_size;
+  const uint32_t cur_kv_heads = std::min(head_groups_per_pass, cfg.num_kv_heads - hk_base);
+  const uint32_t cur_q = q_tiles[qt].len;
+  const uint32_t folded_m = G * cur_q;
+  const uint32_t n_kt = active_kv_tile_range(qt).count();
+  const bool multi_kv_tile = (n_kt > 1u);
+
+  AttentionUnitBudget b{};
+  b.tpc_ops = 2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
+
+  // 256B-aligned dummy addresses matching SRAM tile alignment for exact MME activation counts.
+  GemmParams qk{};
+  qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
+  qk.M = folded_m; qk.N = tk; qk.K = d;
+  qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
+  qk.trans_b = true;
+  qk.batch = cur_kv_heads;
+  qk.stride_a = static_cast<int64_t>(folded_m) * d;
+  qk.stride_b = static_cast<int64_t>(tk) * d;
+  qk.stride_c = static_cast<int64_t>(folded_m) * tk;
+
+  GemmParams pv{};
+  pv.addr_a = 0x100000ull; pv.addr_b = 0x200000ull; pv.addr_c = 0x300000ull;
+  pv.M = folded_m; pv.N = d; pv.K = tk;
+  pv.dtype_in = DType::BF16; pv.dtype_out = DType::FP32;
+  pv.trans_b = false;
+  pv.batch = cur_kv_heads;
+  pv.stride_a = static_cast<int64_t>(folded_m) * tk;
+  pv.stride_b = static_cast<int64_t>(tk) * d;
+  pv.stride_c = static_cast<int64_t>(folded_m) * d;
+
+  const size_t acts_per_kv = count_gemm_activations(qk) + count_gemm_activations(pv);
+  b.mme_acts = static_cast<size_t>(n_kt) * acts_per_kv;
+  return b;
+}
+
+bool AttentionPlan::fits_graph_unit_budget() const {
+  const uint32_t total = total_work_units();
+  for (uint32_t u = 0u; u < total; ++u) {
+    const auto ub = work_unit_budget(u);
+    if (ub.tpc_ops > kMaxGraphTpcOps || ub.mme_acts > kMaxGraphMmeOps) {
+      return false;
+    }
+  }
+  return true;
 }
 
 size_t AttentionPlan::paged_gather_index_count() const {

@@ -121,72 +121,15 @@ std::string dtype_tag(DType dt) {
   }
 }
 
-struct AttentionUnitBudget {
-  size_t tpc_ops = 0;
-  size_t mme_acts = 0;
-};
-
-AttentionUnitBudget compute_attention_unit_budget(const AttentionPlan& plan,
-                                                  uint32_t hk_base,
-                                                  uint32_t qt) {
-  const auto& cfg = plan.cfg;
-  const uint32_t d = cfg.head_dim;
-  const uint32_t tk = plan.tile_k;
-  const uint32_t G = plan.gqa_group_size;
-  const uint32_t cur_kv_heads = std::min(plan.head_groups_per_pass, cfg.num_kv_heads - hk_base);
-  const uint32_t cur_q = plan.q_tiles[qt].len;
-  const uint32_t folded_m = G * cur_q;
-  const auto kv_win = plan.active_kv_tile_range(qt);
-  const uint32_t n_kt = kv_win.count();
-  const bool multi_kv_tile = (n_kt > 1u);
-
-  AttentionUnitBudget b{};
-  b.tpc_ops = 2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
-
-  // Use 256B-aligned dummy addresses matching SRAM tile alignment to obtain the
-  // exact hardware activation count from the MME descriptor generator.
-  GemmParams qk{};
-  qk.addr_a = 0x100000ull; qk.addr_b = 0x200000ull; qk.addr_c = 0x300000ull;
-  qk.M = folded_m; qk.N = tk; qk.K = d;
-  qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32;
-  qk.trans_b = true;
-  qk.batch = cur_kv_heads;
-  qk.stride_a = static_cast<int64_t>(folded_m) * d;
-  qk.stride_b = static_cast<int64_t>(tk) * d;
-  qk.stride_c = static_cast<int64_t>(folded_m) * tk;
-
-  GemmParams pv{};
-  pv.addr_a = 0x100000ull; pv.addr_b = 0x200000ull; pv.addr_c = 0x300000ull;
-  pv.M = folded_m; pv.N = d; pv.K = tk;
-  pv.dtype_in = DType::BF16; pv.dtype_out = DType::FP32;
-  pv.trans_b = false;
-  pv.batch = cur_kv_heads;
-  pv.stride_a = static_cast<int64_t>(folded_m) * tk;
-  pv.stride_b = static_cast<int64_t>(tk) * d;
-  pv.stride_c = static_cast<int64_t>(folded_m) * d;
-
-  const size_t acts_per_kv = count_gemm_activations(qk) + count_gemm_activations(pv);
-  b.mme_acts = static_cast<size_t>(n_kt) * acts_per_kv;
-  return b;
-}
-
-uint32_t attention_total_work_units(const AttentionPlan& plan) {
-  const uint32_t head_passes = div_ceil(plan.cfg.num_kv_heads, plan.head_groups_per_pass);
-  return head_passes * static_cast<uint32_t>(plan.q_tiles.size());
-}
-
 void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
                                          size_t& tpc_ops,
                                          size_t& mme_acts,
                                          uint32_t unit_begin = 0u,
                                          uint32_t unit_end = std::numeric_limits<uint32_t>::max()) {
-  const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
-  const uint32_t total_units = attention_total_work_units(plan);
+  const uint32_t total_units = plan.total_work_units();
   const uint32_t u_end = std::min(unit_end, total_units);
   for (uint32_t u = unit_begin; u < u_end; ++u) {
-    const uint32_t hk_base = (u / num_q) * plan.head_groups_per_pass;
-    const uint32_t qt = u % num_q;
-    const auto b = compute_attention_unit_budget(plan, hk_base, qt);
+    const auto b = plan.work_unit_budget(u);
     tpc_ops += b.tpc_ops;
     mme_acts += b.mme_acts;
   }
@@ -226,7 +169,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   if (!has_addr(q) || !has_addr(k_or_kcache) || !has_addr(v_or_vcache) || !has_addr(out)) {
     throw std::invalid_argument("SRAM Attention: null device address");
   }
-  const uint32_t total_units = attention_total_work_units(plan);
+  const uint32_t total_units = plan.total_work_units();
   const uint32_t u_end = std::min(unit_end, total_units);
   if (unit_begin >= u_end) {
     throw std::invalid_argument("SRAM Attention: empty work unit range");
@@ -1259,8 +1202,7 @@ namespace {
 
 std::vector<std::pair<uint32_t, uint32_t>> partition_attention_work_units(
     const AttentionPlan& plan) {
-  const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
-  const uint32_t total_units = attention_total_work_units(plan);
+  const uint32_t total_units = plan.total_work_units();
   std::vector<std::pair<uint32_t, uint32_t>> ranges;
   uint32_t seg_begin = 0u;
   while (seg_begin < total_units) {
@@ -1268,9 +1210,7 @@ std::vector<std::pair<uint32_t, uint32_t>> partition_attention_work_units(
     size_t seg_mme = 0u;
     uint32_t seg_end = seg_begin;
     while (seg_end < total_units) {
-      const uint32_t hk_base = (seg_end / num_q) * plan.head_groups_per_pass;
-      const uint32_t qt = seg_end % num_q;
-      const auto ub = compute_attention_unit_budget(plan, hk_base, qt);
+      const auto ub = plan.work_unit_budget(seg_end);
       if (ub.tpc_ops > kMaxGraphTpcOps || ub.mme_acts > kMaxGraphMmeOps) {
         std::ostringstream oss;
         oss << "CompiledAttention: single Q-tile unit u=" << seg_end
@@ -1466,12 +1406,9 @@ CompiledAttention CompiledAttention::compile_batch_paged(Stream& stream, KernelC
 
   for (size_t ri = 0; ri < plan.requests.size(); ++ri) {
     const auto& rp = plan.requests[ri];
-    const uint32_t num_q = static_cast<uint32_t>(rp.q_tiles.size());
-    const uint32_t total_u = attention_total_work_units(rp);
+    const uint32_t total_u = rp.total_work_units();
     for (uint32_t u = 0; u < total_u; ++u) {
-      const uint32_t hk_base = (u / num_q) * rp.head_groups_per_pass;
-      const uint32_t qt = u % num_q;
-      const auto ub = compute_attention_unit_budget(rp, hk_base, qt);
+      const auto ub = rp.work_unit_budget(u);
       push_unit(ri, u, ub.tpc_ops, ub.mme_acts);
     }
   }

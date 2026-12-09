@@ -204,12 +204,8 @@ struct Stream::Impl {
     }
   }
 
-  void wait_target(uint64_t target, uint64_t timeout_us = 10'000'000ULL) {
+  void mark_completed(uint64_t target) {
     if (target <= completed_target) return;
-    const int rc = scal_completion_group_wait(cg, target, timeout_us);
-    if (rc != SCAL_SUCCESS) {
-      throw_rc("scal_completion_group_wait", rc);
-    }
     completed_target = target;
     auto it = inflight_tickets.begin();
     while (it != inflight_tickets.end() && it->target <= completed_target) {
@@ -218,6 +214,28 @@ struct Stream::Impl {
     if (it != inflight_tickets.begin()) {
       inflight_tickets.erase(inflight_tickets.begin(), it);
     }
+  }
+
+  void wait_target(uint64_t target, uint64_t timeout_us = 10'000'000ULL) {
+    if (target <= completed_target) return;
+    const int rc = scal_completion_group_wait(cg, target, timeout_us);
+    if (rc != SCAL_SUCCESS) {
+      throw_rc("scal_completion_group_wait", rc);
+    }
+    mark_completed(target);
+  }
+
+  bool poll_target(uint64_t target) {
+    if (target <= completed_target) return true;
+    const int rc = scal_completion_group_wait(cg, target, /*timeout=*/0);
+    if (rc == SCAL_SUCCESS) {
+      mark_completed(target);
+      return true;
+    }
+    if (rc == SCAL_TIMED_OUT) {
+      return false;
+    }
+    throw_rc("scal_completion_group_wait(poll)", rc);
   }
 
   uint64_t bump_target(uint64_t delta = 1) {
@@ -682,6 +700,18 @@ Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
 // -----------------------------------------------------------------------------
 // Event (Move-safe weak reference to Stream::Impl)
 // -----------------------------------------------------------------------------
+bool Event::is_complete() const {
+  if (!valid_ || target_ == 0) return true;
+  if (auto s = impl_.lock()) {
+    return s->poll_target(target_);
+  }
+  if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
+    throw std::runtime_error(
+        "Event::is_complete() failed: originating Stream failed to drain during destruction");
+  }
+  return true;
+}
+
 void Event::sync(uint64_t timeout_us) const {
   if (!valid_ || target_ == 0) return;
   if (auto sp = impl_.lock()) {

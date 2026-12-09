@@ -524,6 +524,35 @@ void test_attention_and_argmax_plan() {
     CHECK(hnd_ok, "HND paged gather indices match (page * num_kv_heads + h) * page_size + off");
     CHECK(expect_throws([&] { (void)BatchAttentionPlan::plan(shared_hnd, reqs, 16u, 500u); }),
           "HND paged gather rejects max_slots not divisible by page_size");
+
+    // Explicit custom scale (incl. 0.0f) vs auto 1/sqrt(D), plus L2 single-source graph budget!
+    AttentionConfig sc_cfg = shared;
+    sc_cfg.q_len = 64; sc_cfg.kv_len = 128;
+    const auto p_auto = AttentionPlan::plan(sc_cfg);
+    CHECK(std::fabs(p_auto.effective_scale - (1.0f / std::sqrt(128.0f))) < 1e-6f,
+          "Auto sm_scale uses 1/sqrt(head_dim)");
+    sc_cfg.use_custom_scale = true;
+    sc_cfg.scale = 0.0f;
+    const auto p_zero = AttentionPlan::plan(sc_cfg);
+    CHECK(p_zero.effective_scale == 0.0f,
+          "Explicit use_custom_scale=true with scale=0.0 preserves exact 0.0");
+    sc_cfg.scale = -0.25f;
+    CHECK(expect_throws([&] { (void)AttentionPlan::plan(sc_cfg); }),
+          "Explicit negative custom scale is rejected");
+
+    // L2 single-source graph unit budget (TPC <= 1023 AND MME acts <= 8191)
+    AttentionConfig big_cfg = shared;
+    big_cfg.q_len = 1; big_cfg.kv_len = 40960; big_cfg.q_start_offset = 40959;
+    big_cfg.tile_q = 1; big_cfg.tile_k = 128;  // 320 active KV tiles -> 2 + 320*4 = 1282 > 1023 TPC ops!
+    const auto p_over = AttentionPlan::plan(big_cfg);
+    CHECK(p_over.total_work_units() == 1u &&
+              p_over.work_unit_budget(0u).tpc_ops == 1282u &&
+              !p_over.fits_graph_unit_budget(),
+          "L2 AttentionPlan::fits_graph_unit_budget rejects >1023 TPC ops per unit");
+    big_cfg.tile_k = 512;  // 80 KV tiles -> 2 + 80*4 = 322 <= 1023
+    const auto p_ok = AttentionPlan::plan(big_cfg);
+    CHECK(p_ok.fits_graph_unit_budget() && p_ok.work_unit_budget(0u).mme_acts > 0u,
+          "L2 AttentionPlan::fits_graph_unit_budget accepts 512-tile 40K decode unit");
   }
 
   // Overflow-free plan_argmax + INT32_MAX sentinel boundary tests!

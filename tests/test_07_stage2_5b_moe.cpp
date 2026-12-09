@@ -1780,7 +1780,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                             hx, hids, hws, hw13, hsc13, hw2, hsc2, 1e-3, 1e-2);
     }
     // BF16-materialized paths (VPU cnt4 & HybridMme): verify all 8 normal-BF16 codes {±2..±6}
-    // at u==0 via dual-table lut32 (subnormal <2^-126 weights hit HW BF16 FTZ as expected).
+    // at u==0 via dual-table lut32 (subnormal <2^-126 weights hit HW BF16 FTZ as documented).
     {
       constexpr uint32_t T = 4u;
       std::vector<uint16_t> hx(T * H, f32_to_bf16(0.0f));
@@ -1793,6 +1793,18 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       run_exact_mxfp4_check("4a-2. E8M0 u==0 (|w|>=2^-126) HybridMme", T, H, I, E, K,
                             MoeExecMode::HybridMme, DType::FP32,
                             hx, hids, hws, hw13, hsc13, hw2_norm, hsc2, 1e-3, 1e-2);
+
+      // Batch-invariant contract lower boundary: E8M0 u==2 (2^-125) makes ALL 16 E2M1 codes
+      // (incl. +-0.5 -> +-2^-126) normal finite BF16 across VPU T=1/2/4 and HybridMme!
+      std::vector<uint8_t> hsc13_u2((H / 32u) * N13, 2u);
+      std::vector<uint16_t> hx_u2(T * H, f32_to_bf16(0.0f));
+      for (uint32_t t = 0; t < T; ++t) hx_u2[t * H + 0] = f32_to_bf16(std::ldexp(1.0f, 120));
+      run_exact_mxfp4_check("4a-2b. E8M0 u==2 (all 16 codes) VPU T=4", T, H, I, E, K,
+                            MoeExecMode::VpuStreaming, DType::FP32,
+                            hx_u2, hids, hws, hw13, hsc13_u2, hw2, hsc2, 1e-3, 1e-2);
+      run_exact_mxfp4_check("4a-2b. E8M0 u==2 (all 16 codes) HybridMme", T, H, I, E, K,
+                            MoeExecMode::HybridMme, DType::FP32,
+                            hx_u2, hids, hws, hw13, hsc13_u2, hw2, hsc2, 1e-3, 1e-2);
     }
   }
 

@@ -26,8 +26,9 @@ struct AttentionConfig {
   uint32_t tile_q = 256;
   uint32_t tile_k = 256;
 
-  float scale = 0.0f;       // <= 0 => auto 1.0f / sqrt(head_dim)
-  float softcap = 0.0f;     // <= 0 => disabled (softcap * tanh(s / softcap))
+  float scale = 0.0f;            // Used directly when use_custom_scale==true (incl. 0.0f); else <=0 => 1/sqrt(D)
+  bool use_custom_scale = false; // Distinguishes explicit scale (e.g. 0.0f) from auto 1/sqrt(head_dim)
+  float softcap = 0.0f;          // <= 0 => disabled (softcap * tanh(s / softcap))
   bool causal = true;
   int32_t window_size = 0;  // <= 0 => disabled; > 0 => attends [q - window + 1 .. q] (intersected with causal)
   uint32_t q_start_offset = 0;  // Global token index of query[0] (e.g. kv_len - q_len in decode)
@@ -46,6 +47,13 @@ struct AttentionKvTileWindow {
   uint32_t first = 0;
   uint32_t end = 0;  // exclusive
   constexpr uint32_t count() const { return end - first; }
+};
+
+// Exact Gaudi2 hardware Virtual SOB op budget for a single Attention work unit
+// (one head-group pass x one Q-tile), computed via L1 count_gemm_activations().
+struct AttentionUnitBudget {
+  size_t tpc_ops = 0;
+  size_t mme_acts = 0;
 };
 
 // Single source of truth for 48 MiB SRAM workspace offsets inside AttentionPlan.
@@ -95,6 +103,13 @@ struct AttentionPlan {
   uint32_t active_kv_tiles_for_q_tile(uint32_t qt) const {
     return active_kv_tile_range(qt).count();
   }
+
+  // Single source of truth for Gaudi2 GraphExec work-unit budgeting (TPC + exact MME activations).
+  uint32_t total_work_units() const;
+  AttentionUnitBudget work_unit_budget(uint32_t unit_idx) const;
+  // True iff every individual work unit fits within Gaudi2 per-GraphExec Virtual SOB limits
+  // (kMaxGraphTpcOps and kMaxGraphMmeOps), i.e., compilable by CompiledAttention into >=1 segments.
+  bool fits_graph_unit_budget() const;
 
   // Total int32 elements in the paged KV gather index buffer:
   //   [num_kv_tiles, num_kv_heads, tile_k]

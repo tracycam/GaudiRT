@@ -74,10 +74,14 @@
     float64 _r1 = v_f32_reduce_nolut_max(_m1);                                                      \
     float64 _r2 = v_f32_reduce_nolut_max(_m2);                                                      \
     float64 _r3 = v_f32_reduce_nolut_max(_m3);                                                      \
-    v_f32_st_tnsr((int5){0, (r_) + 0, 0, 0, 0}, tile_max, _r0 * scale);                             \
-    v_f32_st_tnsr((int5){0, (r_) + 1, 0, 0, 0}, tile_max, _r1 * scale);                             \
-    v_f32_st_tnsr((int5){0, (r_) + 2, 0, 0, 0}, tile_max, _r2 * scale);                             \
-    v_f32_st_tnsr((int5){0, (r_) + 3, 0, 0, 0}, tile_max, _r3 * scale);                             \
+    const float64 _tm0 = (MASKED) ? v_f32_sel_eq_f32_b(_r0, neg_inf, neg_inf, _r0 * scale) : (_r0 * scale); \
+    const float64 _tm1 = (MASKED) ? v_f32_sel_eq_f32_b(_r1, neg_inf, neg_inf, _r1 * scale) : (_r1 * scale); \
+    const float64 _tm2 = (MASKED) ? v_f32_sel_eq_f32_b(_r2, neg_inf, neg_inf, _r2 * scale) : (_r2 * scale); \
+    const float64 _tm3 = (MASKED) ? v_f32_sel_eq_f32_b(_r3, neg_inf, neg_inf, _r3 * scale) : (_r3 * scale); \
+    v_f32_st_tnsr((int5){0, (r_) + 0, 0, 0, 0}, tile_max, _tm0);                                    \
+    v_f32_st_tnsr((int5){0, (r_) + 1, 0, 0, 0}, tile_max, _tm1);                                    \
+    v_f32_st_tnsr((int5){0, (r_) + 2, 0, 0, 0}, tile_max, _tm2);                                    \
+    v_f32_st_tnsr((int5){0, (r_) + 3, 0, 0, 0}, tile_max, _tm3);                                    \
     float64 _sr0 = (MASKED) ? v_f32_sel_eq_f32_b(_r0, neg_inf, 0.0f, _r0) : _r0;                    \
     float64 _sr1 = (MASKED) ? v_f32_sel_eq_f32_b(_r1, neg_inf, 0.0f, _r1) : _r1;                    \
     float64 _sr2 = (MASKED) ? v_f32_sel_eq_f32_b(_r2, neg_inf, 0.0f, _r2) : _r2;                    \
@@ -157,7 +161,8 @@
         v_bf16_st_tnsr((int5){_c, (r_), 0, 0, 0}, probs, (bfloat128)0);                             \
       }                                                                                             \
     }                                                                                               \
-    v_f32_st_tnsr((int5){0, (r_), 0, 0, 0}, tile_max, _raw * scale);                                \
+    const float64 _tm = (MASKED) ? v_f32_sel_eq_f32_b(_raw, neg_inf, neg_inf, _raw * scale) : (_raw * scale); \
+    v_f32_st_tnsr((int5){0, (r_), 0, 0, 0}, tile_max, _tm);                                         \
     v_f32_st_tnsr((int5){0, (r_), 0, 0, 0}, tile_sum, v_f32_reduce_nolut_add(_s0 + _s1));           \
   } while (0)
 

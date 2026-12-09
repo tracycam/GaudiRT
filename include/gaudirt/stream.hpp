@@ -99,6 +99,10 @@ class Event {
  public:
   Event() = default;
   bool valid() const { return valid_; }
+  // Non-blocking completion check against the originating Stream's completion group.
+  // Returns true if the event is invalid, target==0, already completed, or the Stream
+  // was cleanly destroyed after draining; throws if the Stream failed to drain.
+  bool is_complete() const;
   void sync(uint64_t timeout_us = 10'000'000ULL) const;
 
  private:

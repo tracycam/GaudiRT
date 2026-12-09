@@ -11,7 +11,15 @@ namespace gaudirt::ops {
 enum class MoeQuantMode : uint8_t {
   BF16 = 0,          // Canonical {2*I, H, E_local} & {H, I, E_local} BF16 weights
   BlockFP8_128 = 1,  // Canonical FP8_143 weights + 128x128 FP32 block scales
-  MXFP4 = 2,         // Canonical OCP MXFP4 {N, K/2, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales
+  // Canonical OCP MXFP4 {N, K/2, E_local} u8 + {N, K/32, E_local} u8 E8M0 scales.
+  // Batch-invariant Gaudi2 BF16-normal weight contract across VpuStreaming (T=1/2/4+) & HybridMme:
+  //   - E8M0 u in [2..252]: ALL 16 E2M1 codes produce normal finite BF16 weights.
+  //   - Extreme scales u in {0, 1, 253, 254}: exact on BF16-materialized paths (VPU cnt>=4 &
+  //     HybridMme) whenever |E2M1| * 2^(u-127) stays in normal finite BF16 [2^-126, 1.9921875*2^127];
+  //     subnormal weights (0 < |w| < 2^-126) flush to 0 under Gaudi2 BF16 FTZ/DAZ and >=2^128
+  //     overflow to +/-Inf (whereas VPU cnt<=2 accumulates unscaled in FP32 before scaling).
+  //   - u == 255: OCP NaN scale (propagates NaN).
+  MXFP4 = 2,
 };
 
 enum class MoeScoringMode : uint8_t {
