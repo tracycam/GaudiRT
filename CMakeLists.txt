@@ -116,6 +116,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/moe_plan.cpp
     src/ops/kernel_cache.cpp
     src/ops/ops.cpp
+    src/ops/moe.cpp
   )
   target_link_libraries(gaudirt_ops PUBLIC gaudirt)
   target_compile_definitions(gaudirt_ops PRIVATE
