@@ -117,6 +117,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/kernel_cache.cpp
     src/ops/ops.cpp
     src/ops/moe.cpp
+    src/ops/conv1d.cpp
   )
   target_link_libraries(gaudirt_ops PUBLIC gaudirt)
   target_compile_definitions(gaudirt_ops PRIVATE
@@ -159,6 +160,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_mxfp4.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/conv1d/causal_conv1d_common.h"
   )
 
   function(gaudirt_add_tpc_kernel target_var src_rel out_rel)
@@ -208,6 +210,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_link_libraries(test_07_stage2_5b_moe PRIVATE gaudirt_ops)
   target_include_directories(test_07_stage2_5b_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_07_stage2_5b_moe PRIVATE -Wall -Wextra)
+
+  add_executable(test_08_stage2_5b_linear_ssm tests/test_08_stage2_5b_linear_ssm.cpp)
+  target_link_libraries(test_08_stage2_5b_linear_ssm PRIVATE gaudirt_ops)
+  target_include_directories(test_08_stage2_5b_linear_ssm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_08_stage2_5b_linear_ssm PRIVATE -Wall -Wextra)
 
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels
@@ -283,6 +290,11 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/moe/moe_dequant_mxfp4_to_fp8.c       moe/moe_dequant_mxfp4_to_fp8.o)
     gaudirt_aot_kernel(kernels/moe/moe_cast_bf16_to_f32_ovf.c       moe/moe_cast_bf16_to_f32_ovf.o)
     gaudirt_aot_kernel(kernels/moe/moe_quant_bf16_to_fp8_ovf.c      moe/moe_quant_bf16_to_fp8_ovf.o)
+    # L2 Curated Stage 2.5b Causal Conv1d AOT Gaudi2 Kernels (all 0-LUT)
+    gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_prefill.c       conv1d/causal_conv1d_prefill_wf32.o)
+    gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_prefill.c       conv1d/causal_conv1d_prefill_wbf16.o -DCONV_W_BF16)
+    gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wf32.o)
+    gaudirt_aot_kernel(kernels/conv1d/causal_conv1d_update.c        conv1d/causal_conv1d_update_wbf16.o -DCONV_W_BF16)
 
     add_custom_target(gaudirt_aot_kernels ALL DEPENDS ${AOT_OBJS})
     add_dependencies(gaudirt_ops gaudirt_aot_kernels)
@@ -304,6 +316,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_07_stage2_5b_moe
       COMMAND test_07_stage2_5b_moe ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_08_stage2_5b_linear_ssm
+      COMMAND test_08_stage2_5b_linear_ssm ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()

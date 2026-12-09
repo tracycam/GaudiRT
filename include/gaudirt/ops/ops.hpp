@@ -414,4 +414,49 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                AddrRef residual, AddrRef out,
                AddrRef hbm_workspace = AddrRef{});
 
+// =============================================================================
+// Stage 2.5b: True In-Place Causal Conv1d (Prefill + Decode Update)
+// =============================================================================
+// Canonical FCD-first layouts (all 256B cache-line coalesced along `dim`):
+//   x, out     : [num_tokens, dim] (prefill) or [batch_size, dim] (update) BF16
+//                (must not alias each other)
+//   weight     : [width, dim] FP32 or BF16 (`weight_dtype`)
+//   bias       : [dim] same dtype as `weight` (pass AddrRef{} if unused)
+//   conv_state : [num_slots, state_len, dim] BF16 (true in-place ReadWrite;
+//                requires state_len >= width - 1; causal history occupies trailing
+//                `width - 1` rows [state_len - (width - 1) .. state_len - 1])
+// Valid non-pad slot indices within a single call must be distinct.
+// Slots with `slot < 0 || slot == pad_slot_id || slot >= num_slots` never read or
+// write `conv_state` and write 0 to `out`.
+struct CausalConv1dConfig {
+  uint32_t dim = 0;          // Channel dimension (FCD)
+  uint32_t width = 4;        // Causal FIR kernel width in [2, 16]
+  uint32_t state_len = 3;    // Stored history rows per slot in [width - 1, 64]
+  uint32_t num_slots = 0;    // Total slots in conv_state pool
+  bool apply_silu = true;    // Fused 0-LUT SiLU epilogue
+  int32_t pad_slot_id = -1;  // Sentinel slot ID skipped cleanly
+  DType weight_dtype = DType::FP32;  // FP32 or BF16 for weight (and optional bias)
+};
+
+// Variable-length packed causal Conv1d prefill with true in-place conv_state update:
+//   query_start_loc   : [batch_size + 1] INT32 (cumulative token offsets in [0, num_tokens])
+//   cache_indices     : [batch_size] INT32 (slot ID per sequence)
+//   has_initial_state : [batch_size] INT32 (0 = zero-init history, != 0 = read conv_state[slot])
+void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
+                           const CausalConv1dConfig& cfg,
+                           AddrRef x, AddrRef weight, AddrRef bias,
+                           AddrRef query_start_loc, AddrRef cache_indices,
+                           AddrRef has_initial_state,
+                           AddrRef conv_state, AddrRef out,
+                           uint32_t num_tokens, uint32_t batch_size);
+
+// Single-step decode causal Conv1d with true in-place conv_state left-shift & update:
+//   state_indices : [batch_size] INT32 (slot ID per request)
+void causal_conv1d_update(Stream& stream, KernelCache& cache,
+                          const CausalConv1dConfig& cfg,
+                          AddrRef x, AddrRef weight, AddrRef bias,
+                          AddrRef state_indices,
+                          AddrRef conv_state, AddrRef out,
+                          uint32_t batch_size);
+
 }  // namespace gaudirt::ops

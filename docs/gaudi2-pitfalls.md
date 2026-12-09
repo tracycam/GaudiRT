@@ -274,6 +274,23 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   4. **Explicit `HybridMme` vs `VpuStreaming` contract**: Document in `include/gaudirt/ops/moe_plan.hpp` that `VpuStreaming` preserves the full 254-octave per-32-K OCP E8M0 range, whereas single-column `FP8_143` `HybridMme` preserves exact normal + RHNE subnormal precision across `s >= smax - 17` per column (groups with `s < smax - 17` underflow cleanly to `0x00`).
 - **Verification**: [kernels/common/tpc_math_safe.h](../kernels/common/tpc_math_safe.h), [kernels/moe/tpc_moe_mxfp4.h](../kernels/moe/tpc_moe_mxfp4.h), [kernels/moe/moe_mxfp4_scan_scales.c](../kernels/moe/moe_mxfp4_scan_scales.c), [kernels/moe/moe_dequant_mxfp4_to_fp8.c](../kernels/moe/moe_dequant_mxfp4_to_fp8.c), [kernels/moe/moe_dequant_fp8_to_fp8.c](../kernels/moe/moe_dequant_fp8_to_fp8.c), [kernels/moe/moe_mme_act_f32_to_fp8.c](../kernels/moe/moe_mme_act_f32_to_fp8.c), [kernels/moe/moe_mme_scatter_acc.c](../kernels/moe/moe_mme_scatter_acc.c), [kernels/moe/moe_quant_bf16_to_fp8_ovf.c](../kernels/moe/moe_quant_bf16_to_fp8_ovf.c), [kernels/moe/moe_router_gemv_t1_bf16.c](../kernels/moe/moe_router_gemv_t1_bf16.c), [kernels/quant/fp8_row_quant_bf16.c](../kernels/quant/fp8_row_quant_bf16.c), [tests/test_07_stage2_5b_moe.cpp](../tests/test_07_stage2_5b_moe.cpp); Mod 2 silicon (`56/56` AOT `ver=20, specialFunctionUsed=0`, `79/79` `test_07` & `13/13` CTest PASS): `4a-2c` bit-exact 3D/4D subnormals (`0x06/0x03/0x02/0x01/0x00 + neg`), 52-tile fast/slow scan+dequant coherence (`0x86/0x7F` from zeroed buffer), `x_large == 0` end-to-end subnormal `moe_routed_experts`; `4a-4a/4b` `BlockFP8 w2_scale=2^127+2^126` & `act_scale=4.27` finite PASS; `4a-5a/5b/5c` exact single-rounding `0x3b5a → 0x39`; MXFP4 `HybridMme` jumped to `T=32 631.7 µs` (unifying all 3 formats on `avg >= 2` crossover), `T=64 685.0 µs`, `T=128 742.8 µs`, `T=256 867.5 µs / 22.44T` (beating BF16 `905.0 µs`), `T=512 1,147.7 µs / 33.92T` (`1.78 ms` skew, `1.61×` faster than BF16 `2.86 ms`).
 
+---
+
+## 24. `tpc-clang` Nested-Diamond Predicate Miscompilation & Same-Tensor `ld_tnsr`/`st_tnsr` VLIW Reordering
+
+- **Symptom**:
+  1. In `causal_conv1d_update.c` / `causal_conv1d_prefill.c` with repeated inline `if (ch_cnt == 128) { v_bf16_st_tnsr(...); } else { v_bf16_st_tnsr_partial(...); }` helpers inside outer `if (has_bias)` / `if (width == 4)` branches, TPC cores 3..7 silently dropped `st_tnsr` writes (leaving pre-filled `NaN` in `out` and unmodified `conv_state`) while cores 0..2 succeeded on the identical kernel binary.
+  2. On true in-place `ReadWrite` tensors (`conv_state`), `tpc-clang` reordered `st_tnsr 0x4, row0, h1` **above** `ld_tnsr %V2, 0x4, row0` in the same basic block, corrupting `h0` with `h1`.
+  3. Empty GCC inline assembly `__asm__ __volatile__("" ::: "memory")` crashes `tpc-clang` 2.7.33 with `SIGSEGV` (`exit 139`) in `AsmPrinter::GetBlockAddressSymbol`.
+- **Root Cause**:
+  1. `tpc-clang`'s if-conversion pass emitted `st_tnsr 0x5, %I14, %V12, %SP8` reading an **uninitialized `%SP8` predicate register** along the `has_bias && ch_cnt == 128` CFG edge, so execution depended on stale `%SP8` left by previous kernels on each TPC core.
+  2. `tpc-clang` runs with `-mllvm -dontAnalysis=1` and assumes `ld_tnsr` and `st_tnsr` intrinsics do not alias even when targeting the same tensor ID (`0x4`).
+- **Hard Rule**:
+  1. Never nest repeated `if (ch_cnt == 128)` full-vs-partial helper diamonds inside complex TPC control flow; split once at the outer tile level (`if (ch_cnt == 128) { /* unconditional full vector */ } else { /* unconditional partial */ }`).
+  2. For true in-place `TensorDesc::read_write` TPC kernels, strictly separate **Read-All** → **Compute / Write-Other-Output** → **Write-All-InPlace** across distinct basic blocks or `#pragma clang loop unroll(disable)` loops (never interleave `ld_tnsr` and `st_tnsr` to the same tensor in one basic block, and never use inline `asm`).
+- **Verification**: [kernels/conv1d/causal_conv1d_common.h](../kernels/conv1d/causal_conv1d_common.h), [kernels/conv1d/causal_conv1d_prefill.c](../kernels/conv1d/causal_conv1d_prefill.c), [kernels/conv1d/causal_conv1d_update.c](../kernels/conv1d/causal_conv1d_update.c), [tests/test_08_stage2_5b_linear_ssm.cpp](../tests/test_08_stage2_5b_linear_ssm.cpp); Mod 2 silicon (`60/60` AOT `ver=20, specialFunctionUsed=0`, `0` warnings, `test_08` 22/22 checks PASS with `0` bit diffs on all states, NaN canaries, and `prefill(12)` vs `prefill(2)+prefill(8,init=1)+2x update(1)` continuity).
+
+
 
 
 
