@@ -467,6 +467,19 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
 // DeltaDecayMode, DeltaRuleConfig, DeltaWySramLayout, and DeltaRulePlan live in
 // "gaudirt/ops/linear_attn_plan.hpp".
 
+// Fused 0-LUT GDN gate preparation (Codegen-powered; Eager, Capture & PatchSlot):
+//   out_log_decay[t, h] = -exp(a_log[h]) * softplus(a_raw[t, h] + dt_bias[h])  (FP32)
+//   out_beta[t, h]      = sigmoid(b_raw[t, h])                                 (FP32)
+//   a_raw, b_raw : [num_tokens, num_v_heads] (raw_dtype: FP32 or BF16)
+//   a_log, dt_bias : [num_v_heads] (param_dtype: BF16 or FP32)
+void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
+                              AddrRef a_raw, AddrRef b_raw,
+                              AddrRef a_log, AddrRef dt_bias,
+                              AddrRef out_log_decay, AddrRef out_beta,
+                              uint32_t num_tokens, uint32_t num_v_heads,
+                              DType raw_dtype = DType::FP32,
+                              DType param_dtype = DType::BF16);
+
 // Unified variable-length DeltaRule token-by-token recurrence (Scalar GDN & PerKey KDA):
 //   q, k              : [num_tokens, num_k_heads, head_k_dim] BF16
 //   v, out            : [num_tokens, num_v_heads, head_v_dim] BF16 (out must not alias q/k/v)

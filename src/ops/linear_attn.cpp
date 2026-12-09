@@ -14,6 +14,8 @@ using detail::check_capture_op_budget;
 using detail::check_tpc_dim_i32;
 using detail::checked_mul_u64;
 using detail::div_ceil;
+using detail::dtype_tag;
+using detail::get_cached_spec;
 using detail::has_addr;
 using detail::make_row_launch;
 using detail::reject_same_domain_overlap;
@@ -124,6 +126,39 @@ void register_delta_capture_disjoint(Stream& stream, const DeltaOperandSpans& sp
 }
 
 }  // namespace
+
+void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
+                              AddrRef a_raw, AddrRef b_raw,
+                              AddrRef a_log, AddrRef dt_bias,
+                              AddrRef out_log_decay, AddrRef out_beta,
+                              uint32_t num_tokens, uint32_t num_v_heads,
+                              DType raw_dtype, DType param_dtype) {
+  check_tpc_dim_i32(num_tokens, "delta_rule_prepare_gates", "num_tokens");
+  check_tpc_dim_i32(num_v_heads, "delta_rule_prepare_gates", "num_v_heads");
+  if ((raw_dtype != DType::FP32 && raw_dtype != DType::BF16) ||
+      (param_dtype != DType::FP32 && param_dtype != DType::BF16)) {
+    throw std::invalid_argument(
+        "delta_rule_prepare_gates: raw_dtype and param_dtype must be FP32 or BF16");
+  }
+  const std::string key =
+      "delta_prepare_gates_" + dtype_tag(raw_dtype) + "_" + dtype_tag(param_dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder pb(key);
+    Val a = pb.input(raw_dtype, Broadcast::Full2D);
+    Val b = pb.input(raw_dtype, Broadcast::Full2D);
+    Val alog = pb.input(param_dtype, Broadcast::ColVec);
+    Val dtb = pb.input(param_dtype, Broadcast::ColVec);
+    Val log_decay = pb.mul(pb.neg(pb.exp(alog)), pb.softplus(pb.add(a, dtb)));
+    Val beta = pb.sigmoid(b);
+    pb.output(log_decay, DType::FP32);
+    pb.output(beta, DType::FP32);
+    return pb.build();
+  });
+  launch_pointwise(stream, cache, spec,
+                   {a_raw, b_raw, a_log, dt_bias},
+                   {out_log_decay, out_beta},
+                   num_tokens, num_v_heads);
+}
 
 void delta_rule_recurrent(Stream& stream, KernelCache& cache,
                           const DeltaRuleConfig& cfg,

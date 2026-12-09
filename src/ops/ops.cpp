@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -393,6 +394,19 @@ void launch_row_reduce(
   launch_row_reduce(stream, cache, spec, in_descs, out_descs, rows, srfs);
 }
 
+uint32_t output_cacheline_row_mult(const std::vector<TensorDesc>& outputs) {
+  uint32_t mult = 1u;
+  for (const auto& t : outputs) {
+    if (t.ndims < 2u || t.dims[0] == 0u) continue;
+    const uint64_t row_bytes = static_cast<uint64_t>(t.dims[0]) * dtype_size(t.dtype);
+    const uint32_t g = static_cast<uint32_t>(std::gcd<uint64_t>(256ull, row_bytes));
+    const uint32_t m = 256u / std::max(1u, g);
+    mult = std::lcm(mult, m);
+    if (mult >= 256u) return 256u;
+  }
+  return mult;
+}
+
 void launch_pointwise(
     Stream& stream,
     KernelCache& cache,
@@ -419,7 +433,18 @@ void launch_pointwise(
   tensors.insert(tensors.end(), outputs.begin(), outputs.end());
 
   const uint32_t col_blocks = div_ceil(cols, 128u);
-  TpcLaunchParams lp = make_2d_tile_launch(col_blocks, rows);
+  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  TpcLaunchParams lp{};
+  if (row_mult == 1u) {
+    lp = make_2d_tile_launch(col_blocks, rows);
+  } else {
+    // Non-256B-aligned row stride: never split a row across cores and align per-core
+    // row chunks to `row_mult` so adjacent TPC cores never share a 256B L1 cacheline.
+    const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
+    const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+    lp.grid = {col_blocks, rows, 1u, 1u, 1u};
+    lp.box = {col_blocks, box_r, 1u, 1u, 1u};
+  }
   lp.srfs = srfs;
   stream.tpc(kern, tensors, lp);
 }
@@ -447,7 +472,16 @@ void launch_row_reduce(
   tensors.insert(tensors.end(), inputs.begin(), inputs.end());
   tensors.insert(tensors.end(), outputs.begin(), outputs.end());
 
-  TpcLaunchParams lp = make_row_launch(rows);
+  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  TpcLaunchParams lp{};
+  if (row_mult == 1u) {
+    lp = make_row_launch(rows);
+  } else {
+    const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
+    const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+    lp.grid = {rows, 1u, 1u, 1u, 1u};
+    lp.box = {box_r, 1u, 1u, 1u, 1u};
+  }
   lp.srfs = srfs;
   stream.tpc(kern, tensors, lp);
 }

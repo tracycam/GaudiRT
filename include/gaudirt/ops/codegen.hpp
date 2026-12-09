@@ -125,6 +125,7 @@ enum class IrOp : uint8_t {
   GeluTanh,
   GeluErf,
   Relu,
+  Softplus,
   CastBf16,
   CastFp16,
   CastFp8E4m3,
@@ -196,6 +197,7 @@ class PointwiseBuilder {
   Val gelu_tanh(Val a);
   Val gelu_erf(Val a);
   Val relu(Val a);
+  Val softplus(Val a);
 
   // Explicit precision boundary cast (rounds to BF16/FP16/FP8_143 grid in FP32 VRF; FP32 is no-op).
   Val cast(Val a, DType target_dtype);
@@ -255,6 +257,7 @@ class RowReduceBuilder {
   Val gelu_tanh(Val a);
   Val gelu_erf(Val a);
   Val relu(Val a);
+  Val softplus(Val a);
 
   // Explicit precision boundary cast (e.g. bf16(x + residual) before RMSNorm).
   Val cast(Val a, DType target_dtype);

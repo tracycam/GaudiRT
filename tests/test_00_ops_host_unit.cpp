@@ -1322,6 +1322,22 @@ void test_delta_rule_plan() {
     CHECK(!detail::same_domain_ranges_overlap(AddrRef{0x10000ull}, 2048u, make_slot(1u, 1u, 0), 2048u),
           "Fixed vs patched defer aliasing to L0 launch-time guard");
   }
+
+  // 7. PointwiseBuilder::softplus emits single-source 0-LUT tpc_softplus_f32_safe.
+  {
+    PointwiseBuilder pb("test_gdn_gates");
+    Val a = pb.input(DType::FP32, Broadcast::Full2D);
+    Val b = pb.input(DType::FP32, Broadcast::Full2D);
+    Val alog = pb.input(DType::BF16, Broadcast::ColVec);
+    Val dtb = pb.input(DType::BF16, Broadcast::ColVec);
+    pb.output(pb.mul(pb.neg(pb.exp(alog)), pb.softplus(pb.add(a, dtb))), DType::FP32);
+    pb.output(pb.sigmoid(b), DType::FP32);
+    const auto spec = pb.build();
+    CHECK(spec.num_inputs == 4u && spec.num_outputs == 2u &&
+              spec.source.find("tpc_softplus_f32_safe") != std::string::npos &&
+              spec.source.find("tpc_sigmoid_f32_safe") != std::string::npos,
+          "PointwiseBuilder::softplus emits 0-LUT GDN gate kernel");
+  }
 }
 
 }  // namespace

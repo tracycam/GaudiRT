@@ -218,6 +218,7 @@ std::string emit_op_expr(IrOp op, const std::string& a, const std::string& b,
     case IrOp::GeluTanh:    return "tpc_gelu_tanh_f32_safe(" + a + ")";
     case IrOp::GeluErf:     return "tpc_gelu_erf_f32_safe(" + a + ")";
     case IrOp::Relu:        return "v_f32_max_b(" + a + ", 0.0f)";
+    case IrOp::Softplus:    return "tpc_softplus_f32_safe(" + a + ", 1.0f, 20.0f)";
     case IrOp::CastFp8E4m3: return "tpc_round_f32_to_e4m3(" + a + ", 240.0f)";
     default:
       throw std::logic_error("Unexpected IrOp in emit_op_expr");
@@ -358,6 +359,7 @@ void mark_deps(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::GeluTanh:
     case IrOp::GeluErf:
     case IrOp::Relu:
+    case IrOp::Softplus:
     case IrOp::CastBf16:
     case IrOp::CastFp16:
     case IrOp::CastFp8E4m3:
@@ -533,6 +535,7 @@ PW_UNARY(silu, Silu)
 PW_UNARY(gelu_tanh, GeluTanh)
 PW_UNARY(gelu_erf, GeluErf)
 PW_UNARY(relu, Relu)
+PW_UNARY(softplus, Softplus)
 
 #undef PW_UNARY
 #undef PW_BINARY
@@ -726,6 +729,7 @@ RR_UNARY(silu, Silu)
 RR_UNARY(gelu_tanh, GeluTanh)
 RR_UNARY(gelu_erf, GeluErf)
 RR_UNARY(relu, Relu)
+RR_UNARY(softplus, Softplus)
 
 #undef RR_UNARY
 #undef RR_BINARY

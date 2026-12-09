@@ -1032,6 +1032,54 @@ void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& c
   }
 
   // ---------------------------------------------------------------------------
+  // 2b-3. Codegen delta_rule_prepare_gates at T=512, Hv=48 (non-256B row stride
+  //       = 192 B, exercising 256B cacheline-safe row_mult=4 dispatch & softplus)
+  // ---------------------------------------------------------------------------
+  {
+    constexpr uint32_t T = 512u, Hv = 48u;
+    std::vector<float> ha(T * Hv), hb(T * Hv);
+    std::vector<uint16_t> halog(Hv), hdtb(Hv);
+    for (size_t i = 0; i < ha.size(); ++i) {
+      ha[i] = det_val(i, 811u, 6.0f);
+      hb[i] = det_val(i, 812u, 6.0f);
+    }
+    for (uint32_t h = 0; h < Hv; ++h) {
+      halog[h] = f32_to_bf16(det_val(h, 813u, 4.0f));
+      hdtb[h] = f32_to_bf16(det_val(h, 814u, 5.0f));
+    }
+    std::vector<double> ref_g(T * Hv), ref_b(T * Hv);
+    for (uint32_t t = 0; t < T; ++t) {
+      for (uint32_t h = 0; h < Hv; ++h) {
+        const double al = static_cast<double>(bf16_to_f32(halog[h]));
+        const double db = static_cast<double>(bf16_to_f32(hdtb[h]));
+        const double x = static_cast<double>(ha[t * Hv + h]) + db;
+        const double sp = (x > 20.0) ? x : std::log1p(std::exp(x));
+        ref_g[t * Hv + h] = -std::exp(al) * sp;
+        const double bv = static_cast<double>(hb[t * Hv + h]);
+        ref_b[t * Hv + h] = 1.0 / (1.0 + std::exp(-bv));
+      }
+    }
+    auto d_a = dev.alloc_hbm(ha.size() * 4u, 256), d_b = dev.alloc_hbm(hb.size() * 4u, 256);
+    auto d_al = dev.alloc_hbm(Hv * 2u, 256), d_db = dev.alloc_hbm(Hv * 2u, 256);
+    auto d_g = dev.alloc_hbm(ha.size() * 4u, 256), d_bt = dev.alloc_hbm(hb.size() * 4u, 256);
+    dev.copy_h2d(d_a.dev_addr, ha.data(), ha.size() * 4u);
+    dev.copy_h2d(d_b.dev_addr, hb.data(), hb.size() * 4u);
+    dev.copy_h2d(d_al.dev_addr, halog.data(), Hv * 2u);
+    dev.copy_h2d(d_db.dev_addr, hdtb.data(), Hv * 2u);
+    dev.memset_u32(d_g.dev_addr, 0x7FC01234u, ha.size() * 4u);
+    dev.memset_u32(d_bt.dev_addr, 0x7FC01234u, hb.size() * 4u);
+    delta_rule_prepare_gates(stream, cache, d_a.dev_addr, d_b.dev_addr,
+                             d_al.dev_addr, d_db.dev_addr, d_g.dev_addr, d_bt.dev_addr,
+                             T, Hv, DType::FP32, DType::BF16);
+    stream.sync();
+    std::vector<float> got_g(T * Hv), got_b(T * Hv);
+    dev.copy_d2h(got_g.data(), d_g.dev_addr, ha.size() * 4u);
+    dev.copy_d2h(got_b.data(), d_bt.dev_addr, hb.size() * 4u);
+    check_f32_vs_f64("2b-3 delta_rule_prepare_gates T=512 Hv=48 [g]", got_g, ref_g, 1e-4, 2e-5);
+    check_f32_vs_f64("2b-3 delta_rule_prepare_gates T=512 Hv=48 [beta]", got_b, ref_b, 1e-5, 2e-5);
+  }
+
+  // ---------------------------------------------------------------------------
   // 2c. Multi-step continuity + PatchSlot hot-patch (Scalar & PerKey):
   //     1-shot recurrent(9) vs recurrent(4,init=0) + recurrent(4,init=1) + decode(1,init=1)
   // ---------------------------------------------------------------------------
