@@ -162,6 +162,25 @@ struct Stream::Impl {
     inflight_tickets.reserve(64);
   }
 
+  void quarantine_after_drain_failure() noexcept {
+    if (drain_failed) {
+      drain_failed->store(true, std::memory_order_release);
+    }
+    if (owned_slot >= 0) {
+      dev.impl().fault_stream_slot(owned_slot);
+      owned_slot = -1;
+    }
+    completed_target = expected_target;
+    pending_waits.clear();
+    pending_waits_covered_target = 0;
+    hbm_stage_buf.reset();
+    auto& q = quarantine_slot.bundle();
+    q.ring = std::move(ring_buf);
+    q.hbm_ring = std::move(hbm_ring_buf);
+    q.tickets = std::move(inflight_tickets);
+    dev.impl().quarantine_stream(quarantine_slot);
+  }
+
   ~Impl() noexcept {
     // Only release in-flight device buffers and the physical SCAL queue slot
     // after a verified clean drain. If draining fails (timeout or driver error),
@@ -199,19 +218,7 @@ struct Stream::Impl {
           }
         },
         [&]() noexcept {
-          if (drain_failed) {
-            drain_failed->store(true, std::memory_order_release);
-          }
-          if (owned_slot >= 0) {
-            dev.impl().fault_stream_slot(owned_slot);
-            owned_slot = -1;
-          }
-          hbm_stage_buf.reset();
-          auto& q = quarantine_slot.bundle();
-          q.ring = std::move(ring_buf);
-          q.hbm_ring = std::move(hbm_ring_buf);
-          q.tickets = std::move(inflight_tickets);
-          dev.impl().quarantine_stream(quarantine_slot);
+          quarantine_after_drain_failure();
         });
   }
 
@@ -1090,6 +1097,12 @@ void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
     throw std::logic_error("record_captured_comm_step requires active Compute capture");
   }
   GraphInternalAccess::add_comm_step(*si.capture_graph, step);
+}
+
+void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
+  if (s.impl_) {
+    s.impl_->quarantine_after_drain_failure();
+  }
 }
 
 // -----------------------------------------------------------------------------

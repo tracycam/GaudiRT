@@ -147,6 +147,8 @@ struct Comm::Impl {
   std::array<PeerConn, kMaxWorldSize> peers{};
 
   Buffer rtr_dummy_buf;
+  // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
+  detail::QuarantineSlot<QuarantinedStream> rtr_quarantine_slot;
 
   // 3 * kNumSyncSlots contiguous GP SOBs + 1 GP monitor in SM dcore 1 (NetworkDcore1).
   detail::SobRef sob_base{};
@@ -176,32 +178,53 @@ struct Comm::Impl {
   }
 
   ~Impl() noexcept {
-    try {
-      comm_stream.sync();
-    } catch (...) {
-    }
-    try {
-      auto& tr = dev.impl().hbl_transport();
-      for (uint32_t p = 0u; p < world_size; ++p) {
-        if (p == rank) continue;
-        for (int l = 0; l < peers[p].num_links; ++l) {
-          tr.destroy_qp(peers[p].links[static_cast<size_t>(l)]);
-        }
-      }
-    } catch (...) {
-    }
-    try {
-      auto& sp = dev.impl().sync_pool();
-      if (gp_mon.valid()) {
-        sp.free_mon(gp_mon);
-        gp_mon = {};
-      }
-      if (sob_base.valid()) {
-        sp.free_sob(sob_base, static_cast<uint32_t>(3u * kNumSyncSlots));
-        sob_base = {};
-      }
-    } catch (...) {
-    }
+    // Only return GP SOBs/Monitor to the shared SyncPool, destroy QPs, and release
+    // rtr_dummy_buf after a verified clean drain. If draining fails (e.g. peer timeout),
+    // permanently isolate SOBs/Monitor/QPs/rtr_dummy_buf and fault the comm_stream slot
+    // (zero heap allocations, strictly noexcept) so no subsequent Comm on this Device
+    // can ever reuse hardware sync resources still targeted by in-flight work.
+    detail::finalize_stream_drain(
+        /*has_pending_work=*/true, "Comm",
+        [&]() {
+          comm_stream.sync();
+        },
+        [&]() noexcept {
+          try {
+            auto& tr = dev.impl().hbl_transport();
+            for (uint32_t p = 0u; p < world_size; ++p) {
+              if (p == rank) continue;
+              for (int l = 0; l < peers[p].num_links; ++l) {
+                tr.destroy_qp(peers[p].links[static_cast<size_t>(l)]);
+              }
+            }
+          } catch (...) {
+          }
+          try {
+            auto& sp = dev.impl().sync_pool();
+            if (gp_mon.valid()) {
+              sp.free_mon(gp_mon);
+              gp_mon = {};
+            }
+            if (sob_base.valid()) {
+              sp.free_sob(sob_base, static_cast<uint32_t>(3u * kNumSyncSlots));
+              sob_base = {};
+            }
+          } catch (...) {
+          }
+          rtr_dummy_buf.reset();
+        },
+        [&]() noexcept {
+          gp_mon = {};
+          sob_base = {};
+          for (uint32_t p = 0u; p < world_size; ++p) {
+            for (int l = 0; l < peers[p].num_links; ++l) {
+              peers[p].links[static_cast<size_t>(l)] = {};
+            }
+          }
+          rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
+          dev.impl().quarantine_stream(rtr_quarantine_slot);
+          StreamInternalAccess::fault_and_quarantine(comm_stream);
+        });
   }
 
   detail::SobRef slot_rtr_sob(size_t s) const noexcept {

@@ -99,6 +99,7 @@ struct StreamInternalAccess {
   static detail::LongSoRef event_long_so(const Event& ev);
   static uint32_t hw_wait_fence_id(const Stream& s);
   static void record_captured_comm_step(Stream& compute_stream, const CommStep& step);
+  static void fault_and_quarantine(Stream& s) noexcept;
 };
 
 struct CommInternalAccess {

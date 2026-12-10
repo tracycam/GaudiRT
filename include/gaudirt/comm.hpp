@@ -89,6 +89,14 @@ class Comm {
   // BF16 Sum AllReduce (`count` total elements; count >= world_size).
   // Supports in-place (send == recv) on Compute & comm.stream(), or disjoint out-of-place
   // on Compute streams (Eager & composite GraphExec with PatchSlot hot-patching).
+  // Numerical contract:
+  //   - Within any single all_reduce() call, ALL ranks receive bit-identical BF16 results
+  //     (0 bit diffs across ranks: each partition is reduced on one owning rank and then
+  //     broadcast verbatim to all peers).
+  //   - Across separate runs (e.g., Eager vs GraphExec) for world_size >= 3, hardware
+  //     NIC BF16 ADD reduces (world_size - 1) concurrent peers in network arrival order;
+  //     due to floating-point non-associativity, separate runs may differ by O(1 BF16 ULP
+  //     of operand magnitude). For world_size == 2, reduction order is unique and bit-exact.
   void all_reduce(Stream& stream,
                   AddrRef send,
                   AddrRef recv,
@@ -100,6 +108,8 @@ class Comm {
   // this rank's reduced `recv_count`-element shard).
   // Supports canonical in-place (recv == send + rank * recv_count * elem_bytes) on Compute
   // & comm.stream(), or disjoint out-of-place on Compute streams (Eager & Capture).
+  // Numerical contract: for world_size >= 3, concurrent peer hardware NIC BF16 ADD executes
+  // in network arrival order (O(1 BF16 ULP of operand magnitude) variance across runs).
   void reduce_scatter(Stream& stream,
                       AddrRef send,
                       AddrRef recv,

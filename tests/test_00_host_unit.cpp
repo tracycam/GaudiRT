@@ -1652,6 +1652,66 @@ int main() {
       CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 2u) == 0x3000400ull);
       CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 3u) == 0x4000400ull);
     }
+
+    // 11. Comm teardown drain-failure quarantine invariant:
+    //     When Comm::Impl::~Impl() fails to drain comm_stream, SyncPool GP SOBs & Monitor
+    //     MUST NOT be returned to the shared pool, rtr_dummy MUST be quarantined with 0 heap
+    //     allocations, and a subsequent Comm on the same Device MUST get disjoint SOB/Mon IDs!
+    {
+      SyncPool sp;
+      sp.init_mock();
+      SobRef comm1_sobs = sp.alloc_sob(SyncDomain::NetworkDcore1, 24u);
+      MonRef comm1_mon  = sp.alloc_mon(SyncDomain::NetworkDcore1, 1u);
+      CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
+      CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
+
+      std::mutex q_mu;
+      std::list<std::shared_ptr<int>> device_quarantine;
+      QuarantineSlot<std::shared_ptr<int>> rtr_qslot;
+      auto rtr_buf = std::make_shared<int>(42);
+      std::weak_ptr<int> rtr_obs = rtr_buf;
+      bool qp_destroyed = false;
+
+      size_t allocs_on_fault = 999u;
+      const bool drained = finalize_stream_drain(
+          /*has_pending_work=*/true, "Comm",
+          []() { throw std::runtime_error("simulated Comm drain timeout"); },
+          [&]() noexcept {
+            qp_destroyed = true;
+            sp.free_mon(comm1_mon);
+            sp.free_sob(comm1_sobs, 24u);
+            rtr_buf.reset();
+          },
+          [&]() noexcept {
+            const size_t before = g_host_alloc_count;
+            g_fail_host_allocs = true;
+            comm1_mon = {};
+            comm1_sobs = {};
+            rtr_qslot.bundle() = std::move(rtr_buf);
+            rtr_qslot.commit_into(q_mu, device_quarantine);
+            g_fail_host_allocs = false;
+            allocs_on_fault = g_host_alloc_count - before;
+          });
+
+      CHECK(!drained && !qp_destroyed);
+      CHECK(allocs_on_fault == 0u);
+      CHECK(device_quarantine.size() == 1u && !rtr_obs.expired());
+      // Shared SyncPool retains comm1's 24 SOBs & 1 Monitor permanently isolated!
+      CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
+      CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
+
+      // A newly created Comm on the same Device gets strictly disjoint SOBs & Monitor!
+      SobRef comm2_sobs = sp.alloc_sob(SyncDomain::NetworkDcore1, 24u);
+      MonRef comm2_mon  = sp.alloc_mon(SyncDomain::NetworkDcore1, 1u);
+      CHECK(comm2_sobs.so_idx >= 24u || comm2_sobs.so_idx != 0u);
+      CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 48u);
+      CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 2u);
+      CHECK(comm2_mon.mon_idx != 0u);
+      sp.free_mon(comm2_mon);
+      sp.free_sob(comm2_sobs, 24u);
+      CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
+      CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm) ===\n");
