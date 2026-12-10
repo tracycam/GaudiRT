@@ -631,12 +631,51 @@ struct Comm::Impl {
                           wait_refs, num_wait_refs);
   }
 
-  // Unified front-end dispatcher for all 4 public collective methods (Comm::stream(),
-  // Compute Capture -> composite GraphExec, and Compute Eager -> hardware fence).
+  void validate_static_wqe_budget(CommOpKind kind, size_t count, DType dtype) const {
+    if (count == 0u) return;
+    const char* name = comm_op_name(kind);
+    const size_t eb = dtype_size(dtype);
+    size_t chunk_len[8]{};
+    bool is_two_phase = false;
+    if (kind == CommOpKind::AllReduce) {
+      size_t off[8]{};
+      detail::split_chunks_bf16(count, world_size, off, chunk_len);
+      is_two_phase = true;
+    } else {
+      const size_t chunk_bytes = checked_mul_bytes(count, eb, name);
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        chunk_len[r] = chunk_bytes;
+      }
+    }
+    int peer_nlinks[8]{};
+    uint32_t peer_wq[8]{};
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      peer_nlinks[p] = peers[p].num_links;
+      uint32_t min_wq = kQpWqSize;
+      for (int l = 0; l < peers[p].num_links; ++l) {
+        if (peers[p].links[static_cast<size_t>(l)].wq_size > 0u) {
+          min_wq = std::min(min_wq, peers[p].links[static_cast<size_t>(l)].wq_size);
+        }
+      }
+      peer_wq[p] = min_wq;
+    }
+    detail::validate_static_collective_wqe_budget(
+        name, is_two_phase, rank, world_size, chunk_len, peer_nlinks, peer_wq);
+  }
+
+  // Unified front-end dispatcher for all 4 public collective methods:
+  //   Phase A: Pure zero-side-effect pre-flight validation (device, dtype/op, geometry,
+  //            static QP/SOB WQE budget, stream & capture-attachment ownership,
+  //            PatchSlot ownership, EDMA segment budget, Eager registered addresses).
+  //   Phase B: Commit (only after ALL preconditions pass -> strict atomicity!).
   void dispatch_public_collective(const std::shared_ptr<Impl>& self_sp,
                                   Stream& stream, CommOpKind kind,
                                   AddrRef send, AddrRef recv,
                                   size_t count, DType dtype, ReduceOp op) {
+    // -------------------------------------------------------------------------
+    // Phase A: Pure Pre-Flight Validation (ZERO mutations to any Stream/Graph)
+    // -------------------------------------------------------------------------
     const char* name = comm_op_name(kind);
     if (StreamInternalAccess::device(stream).impl().device_uid != dev.impl().device_uid) {
       throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
@@ -695,6 +734,11 @@ struct Comm::Impl {
       is_canonical_inplace = false;
     }
 
+    // Static QP depth & 15-bit GP SOB capacity check BEFORE any EDMA / Graph / NIC touch.
+    validate_static_wqe_budget(kind, count, dtype);
+
+    const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
+
     // 1. Explicit logical Comm stream (Eager overlap OR Fork-Join single-graph capture!).
     if (stream.kind() == StreamKind::Comm) {
       if (&stream != &comm_stream) {
@@ -709,9 +753,9 @@ struct Comm::Impl {
             std::string(name) +
             " on comm.stream(): requires canonical in-place layout; use a Compute stream for out-of-place");
       }
-      if (StreamInternalAccess::is_comm_capture_attached(stream)) {
-        // Fork-Join capture on comm.stream(): supports PatchSlot hot-patching & true
-        // hardware Compute || Comm overlap inside the origin Compute stream's GraphExec!
+      if (comm_att_gid != 0u) {
+        // Phase B (Forked capture): record_forked_comm_step validates PatchSlots & graph
+        // liveness before mutating stream state (strong exception safety).
         CommStep step{};
         step.comm_wp = self_sp;
         step.comm_identity = this;
@@ -743,12 +787,52 @@ struct Comm::Impl {
 
     // 2. Compute Stream Capture -> composite single GraphExec (supports PatchSlot hot-patching!).
     if (stream.is_capturing()) {
+      const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(stream);
+      if (comm_att_gid != 0u && comm_att_gid != comp_gid) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot capture collective while this Comm's stream() is attached to another active capture");
+      }
+      // Pre-validate PatchSlot ownership, disjointness, and EDMA segment budget BEFORE
+      // mutating the capture Graph (zero pollution on failure!).
+      StreamInternalAccess::validate_capture_addr_ref(stream, send);
+      StreamInternalAccess::validate_capture_addr_ref(stream, recv);
+      const bool needs_self_copy = (!is_canonical_inplace && self_copy_bytes > 0u);
+      AddrRef self_dst{}, self_src{};
       if (!is_canonical_inplace) {
+        const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
+        const detail::Interval iv_r = detail::Interval::make(recv, recv_bytes);
+        if (iv_s.domain == iv_r.domain && iv_s.overlaps_same_domain(iv_r)) {
+          throw std::invalid_argument(
+              "Disjointness violation: overlapping intervals within the same address domain");
+        }
+        if (needs_self_copy) {
+          self_dst = checked_addr_add(recv, self_dst_off, name);
+          self_src = checked_addr_add(send, self_src_off, name);
+          const size_t edma_needed =
+              detail::plan_edma_linear_ops(self_dst, self_src, self_copy_bytes).size();
+          // Joining an existing same-graph Comm frontier seals the current segment first.
+          const bool will_join_before_edma =
+              (comm_att_gid == comp_gid &&
+               StreamInternalAccess::comm_has_unjoined_frontier(stream, comm_stream));
+          const size_t cur_edma =
+              will_join_before_edma ? 0u : StreamInternalAccess::pending_edma_ops(stream);
+          if (cur_edma + edma_needed > 1023u) {
+            throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+          }
+        }
+      }
+
+      // Phase B (Commit Capture): all preconditions verified!
+      if (!is_canonical_inplace) {
+        if (needs_self_copy && comm_att_gid == comp_gid) {
+          // Mixed Fork -> Sequential out-of-place: wait for comm_stream's upstream Comm
+          // frontier BEFORE local Compute EDMA reads `send` / writes `recv`!
+          StreamInternalAccess::join_comm_frontier_into_compute(stream, comm_stream);
+        }
         stream.require_disjoint(send, send_bytes, recv, recv_bytes);
-        if (self_copy_bytes > 0u) {
-          stream.edma_copy(checked_addr_add(recv, self_dst_off, name),
-                           checked_addr_add(send, self_src_off, name),
-                           self_copy_bytes);
+        if (needs_self_copy) {
+          stream.edma_copy(self_dst, self_src, self_copy_bytes);
         }
       }
       CommStep step{};
@@ -763,7 +847,7 @@ struct Comm::Impl {
       step.recv_bytes = recv_bytes;
       step.dtype = dtype;
       step.op = op;
-      StreamInternalAccess::record_captured_comm_step(stream, std::move(step));
+      StreamInternalAccess::record_captured_comm_step(stream, comm_stream, std::move(step));
       return;
     }
 
@@ -771,11 +855,25 @@ struct Comm::Impl {
     if (send.is_patched() || recv.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
+    if (comm_att_gid != 0u) {
+      throw std::logic_error(
+          std::string(name) +
+          ": cannot execute collective while this Comm's stream() is attached to an active capture");
+    }
     validate_collective_addrs(kind, send.addr, recv.addr, count, dtype, op);
-    if (!is_canonical_inplace && self_copy_bytes > 0u) {
-      stream.edma_copy(checked_addr_add(recv, self_dst_off, name),
-                       checked_addr_add(send, self_src_off, name),
-                       self_copy_bytes);
+    const bool needs_self_copy = (!is_canonical_inplace && self_copy_bytes > 0u);
+    AddrRef self_dst{}, self_src{};
+    if (needs_self_copy) {
+      self_dst = checked_addr_add(recv, self_dst_off, name);
+      self_src = checked_addr_add(send, self_src_off, name);
+      if (detail::plan_edma_linear_ops(self_dst, self_src, self_copy_bytes).size() > 1023u) {
+        throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
+      }
+    }
+
+    // Phase B (Commit Eager): all preconditions verified -> zero partial writes on error!
+    if (needs_self_copy) {
+      stream.edma_copy(self_dst, self_src, self_copy_bytes);
     }
     Event ev_comm = CommInternalAccess::launch_comm_step(
         self_sp, stream, kind, send.addr, recv.addr, count, dtype, op,

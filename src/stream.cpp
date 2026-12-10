@@ -1141,17 +1141,98 @@ uint32_t StreamInternalAccess::hw_wait_fence_id(const Stream& s) {
   return require_live(s.impl_).hw_wait_fence_id;
 }
 
+uint64_t StreamInternalAccess::capture_graph_id(const Stream& s) {
+  const auto& si = require_live(s.impl_);
+  return si.capture_graph ? GraphInternalAccess::graph_id(*si.capture_graph) : 0u;
+}
+
+uint64_t StreamInternalAccess::comm_attached_graph_id(const Stream& comm_stream) {
+  return comm_stream.impl_ ? comm_stream.impl_->attached_capture_graph_id : 0u;
+}
+
+bool StreamInternalAccess::is_comm_capture_attached(const Stream& comm_stream) {
+  return comm_attached_graph_id(comm_stream) != 0u;
+}
+
+void StreamInternalAccess::validate_capture_addr_ref(const Stream& compute_stream,
+                                                     const AddrRef& ref) {
+  const auto& si = require_live(compute_stream.impl_);
+  if (si.kind != StreamKind::Compute || !si.capture_graph) {
+    throw std::logic_error("validate_capture_addr_ref requires active Compute capture");
+  }
+  GraphInternalAccess::validate_addr_ref(*si.capture_graph, ref);
+}
+
+size_t StreamInternalAccess::pending_edma_ops(const Stream& compute_stream) {
+  const auto& si = require_live(compute_stream.impl_);
+  if (si.kind != StreamKind::Compute || !si.capture_graph) return 0u;
+  return GraphInternalAccess::pending_edma_ops(*si.capture_graph);
+}
+
+bool StreamInternalAccess::comm_has_unjoined_frontier(const Stream& compute_stream,
+                                                      const Stream& comm_stream) {
+  const auto& si = require_live(compute_stream.impl_);
+  if (si.kind != StreamKind::Compute || !si.capture_graph || !comm_stream.impl_) {
+    return false;
+  }
+  const auto& ci = *comm_stream.impl_;
+  const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
+  if (ci.attached_capture_graph_id != gid) return false;
+  auto needs_join = [&](int32_t step_idx) {
+    return GraphInternalAccess::is_comm_launch_step(*si.capture_graph, step_idx) &&
+           !GraphInternalAccess::is_comm_step_already_joined(*si.capture_graph, step_idx);
+  };
+  if (ci.attached_last_comm_step >= 0 && needs_join(ci.attached_last_comm_step)) {
+    return true;
+  }
+  for (int32_t w : ci.attached_pending_waits) {
+    if (needs_join(w)) return true;
+  }
+  return false;
+}
+
+void StreamInternalAccess::join_comm_frontier_into_compute(Stream& compute_stream,
+                                                           Stream& comm_stream) {
+  auto& si = require_live(compute_stream.impl_);
+  auto& ci = require_live(comm_stream.impl_);
+  if (si.kind != StreamKind::Compute || !si.capture_graph) {
+    throw std::logic_error("join_comm_frontier_into_compute requires active Compute capture");
+  }
+  const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
+  if (ci.attached_capture_graph_id != gid) return;
+
+  if (ci.attached_last_comm_step >= 0 &&
+      GraphInternalAccess::is_comm_launch_step(*si.capture_graph, ci.attached_last_comm_step)) {
+    (void)GraphInternalAccess::add_compute_wait_comm_step(*si.capture_graph,
+                                                          ci.attached_last_comm_step);
+  }
+  for (int32_t w : ci.attached_pending_waits) {
+    if (GraphInternalAccess::is_comm_launch_step(*si.capture_graph, w)) {
+      (void)GraphInternalAccess::add_compute_wait_comm_step(*si.capture_graph, w);
+    }
+  }
+  ci.attached_pending_waits.clear();
+}
+
 void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
+                                                     Stream& comm_stream,
                                                      CommStep step) {
   auto& si = require_live(compute_stream.impl_);
   if (si.kind != StreamKind::Compute || !si.capture_graph) {
     throw std::logic_error("record_captured_comm_step requires active Compute capture");
   }
-  GraphInternalAccess::add_sequential_comm_step(*si.capture_graph, std::move(step));
-}
-
-bool StreamInternalAccess::is_comm_capture_attached(const Stream& comm_stream) {
-  return comm_stream.impl_ && comm_stream.impl_->attached_capture_graph_id != 0u;
+  const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
+  const bool same_graph_attached =
+      (comm_stream.impl_ && comm_stream.impl_->attached_capture_graph_id == gid);
+  if (same_graph_attached) {
+    step.wait_steps = comm_stream.impl_->attached_pending_waits;
+  }
+  const int32_t c_idx =
+      GraphInternalAccess::add_sequential_comm_step(*si.capture_graph, std::move(step));
+  if (same_graph_attached) {
+    comm_stream.impl_->attached_pending_waits.clear();
+    comm_stream.impl_->attached_last_comm_step = c_idx;
+  }
 }
 
 void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep step) {

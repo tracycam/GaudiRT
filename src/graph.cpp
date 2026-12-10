@@ -1126,7 +1126,7 @@ struct Graph::Impl {
     return static_cast<int32_t>(sealed_segments.size() - 1u);
   }
 
-  void add_sequential_comm_step(CommStep step) {
+  int32_t add_sequential_comm_step(CommStep step) {
     // Validate BEFORE mutating sealed_segments.
     if (step.device_uid != 0u && bound_device_uid != 0u &&
         bound_device_uid != step.device_uid) {
@@ -1136,9 +1136,17 @@ struct Graph::Impl {
     validate_addr_ref(step.send);
     validate_addr_ref(step.recv);
     (void)seal_compute_segment();
-    step.wait_steps = compute_frontier();
+    // Preserve any pre-populated wait_steps (e.g. same-graph mixed Fork/Sequential
+    // pending Comm waits on comm.stream()) AND merge compute_frontier().
+    for (int32_t w : compute_frontier()) {
+      if (std::find(step.wait_steps.begin(), step.wait_steps.end(), w) ==
+          step.wait_steps.end()) {
+        step.wait_steps.push_back(w);
+      }
+    }
     const int32_t c_idx = add_comm_launch_step(std::move(step));
     (void)add_compute_wait_comm_step(c_idx);
+    return c_idx;
   }
 
   void verify_fork_join_closed() const {
@@ -1190,6 +1198,14 @@ uint64_t GraphInternalAccess::graph_id(const Graph& g) {
   return g.impl_->graph_id;
 }
 
+void GraphInternalAccess::validate_addr_ref(const Graph& g, const AddrRef& ref) {
+  g.impl_->validate_addr_ref(ref);
+}
+
+size_t GraphInternalAccess::pending_edma_ops(const Graph& g) {
+  return g.impl_->edma_ops.size();
+}
+
 int32_t GraphInternalAccess::seal_compute_segment(Graph& g) {
   return g.impl_->seal_compute_segment();
 }
@@ -1202,6 +1218,10 @@ bool GraphInternalAccess::is_comm_launch_step(const Graph& g, int32_t step_idx) 
   return g.impl_->is_comm_launch_step(step_idx);
 }
 
+bool GraphInternalAccess::is_comm_step_already_joined(const Graph& g, int32_t step_idx) {
+  return g.impl_->is_comm_step_already_joined(step_idx);
+}
+
 int32_t GraphInternalAccess::add_comm_launch_step(Graph& g, CommStep step) {
   return g.impl_->add_comm_launch_step(std::move(step));
 }
@@ -1210,8 +1230,8 @@ int32_t GraphInternalAccess::add_compute_wait_comm_step(Graph& g, int32_t wait_c
   return g.impl_->add_compute_wait_comm_step(wait_comm_step);
 }
 
-void GraphInternalAccess::add_sequential_comm_step(Graph& g, CommStep step) {
-  g.impl_->add_sequential_comm_step(std::move(step));
+int32_t GraphInternalAccess::add_sequential_comm_step(Graph& g, CommStep step) {
+  return g.impl_->add_sequential_comm_step(std::move(step));
 }
 
 Graph::Graph() : impl_(std::make_unique<Impl>()) {}

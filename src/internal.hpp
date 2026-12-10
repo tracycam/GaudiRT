@@ -105,8 +105,14 @@ struct StreamInternalAccess {
   static detail::LongSoRef event_long_so(const Event& ev);
   static detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> collect_frontier(const Stream& s);
   static uint32_t hw_wait_fence_id(const Stream& s);
-  static void record_captured_comm_step(Stream& compute_stream, CommStep step);
+  static uint64_t capture_graph_id(const Stream& s);
+  static uint64_t comm_attached_graph_id(const Stream& comm_stream);
   static bool is_comm_capture_attached(const Stream& comm_stream);
+  static void validate_capture_addr_ref(const Stream& compute_stream, const AddrRef& ref);
+  static size_t pending_edma_ops(const Stream& compute_stream);
+  static bool comm_has_unjoined_frontier(const Stream& compute_stream, const Stream& comm_stream);
+  static void join_comm_frontier_into_compute(Stream& compute_stream, Stream& comm_stream);
+  static void record_captured_comm_step(Stream& compute_stream, Stream& comm_stream, CommStep step);
   static void record_forked_comm_step(Stream& comm_stream, CommStep step);
   static void fault_and_quarantine(Stream& s) noexcept;
 };
@@ -134,12 +140,15 @@ struct CommInternalAccess {
 
 struct GraphInternalAccess {
   static uint64_t graph_id(const Graph& g);
+  static void validate_addr_ref(const Graph& g, const AddrRef& ref);
+  static size_t pending_edma_ops(const Graph& g);
   static int32_t seal_compute_segment(Graph& g);
   static std::vector<int32_t> compute_frontier(const Graph& g);
   static bool is_comm_launch_step(const Graph& g, int32_t step_idx);
+  static bool is_comm_step_already_joined(const Graph& g, int32_t step_idx);
   static int32_t add_comm_launch_step(Graph& g, CommStep step);
   static int32_t add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step);
-  static void add_sequential_comm_step(Graph& g, CommStep step);
+  static int32_t add_sequential_comm_step(Graph& g, CommStep step);
 };
 
 enum class PatchSlotKind : uint8_t {

@@ -282,6 +282,82 @@ inline void comm_fence_ids(uint32_t comm_stream_idx,
   p2  = base + 3u;
 }
 
+// Static, allocation-free per-link QP depth & 15-bit GP SOB capacity validator
+// shared by Eager and Capture pre-flight checks BEFORE any device or graph mutation.
+// `chunk_len[r]` gives rank r's shard byte length (AllReduce: split_chunks_bf16;
+// RS/AG/A2A: uniform chunk_bytes for all r in [0, world_size)).
+inline void validate_static_collective_wqe_budget(
+    const char* op_name,
+    bool is_two_phase,
+    uint32_t rank,
+    uint32_t world_size,
+    const size_t chunk_len[8],
+    const int peer_num_links[8],
+    const uint32_t peer_wq_size[8],
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+  auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
+    return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
+  };
+  auto striped_wqe_count_u64 = [&](size_t bytes, int max_links) noexcept -> uint64_t {
+    size_t off[3]{}, len[3]{};
+    const int nl = stripe_bytes(bytes, max_links, off, len);
+    uint64_t total = 0ull;
+    for (int l = 0; l < nl; ++l) {
+      total += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+    }
+    return total;
+  };
+
+  uint64_t p1_tx = 0ull, p1_rx = 0ull;
+  uint64_t p2_tx = 0ull, p2_rx = 0ull;
+  for (uint32_t p = 0u; p < world_size; ++p) {
+    if (p == rank) continue;
+    const int nlinks = peer_num_links[p];
+    const uint32_t wq_cap = peer_wq_size[p];
+    uint64_t link_wqes[3] = {1ull, 0ull, 0ull};  // Phase 0 RTR = 1 WQE on link 0
+
+    // Phase 1 TX (send chunk_len[p] to peer p) & RX (receive chunk_len[rank] from peer p)
+    {
+      size_t off[3]{}, len[3]{};
+      const int nl = stripe_bytes(chunk_len[p], nlinks, off, len);
+      for (int l = 0; l < nl; ++l) {
+        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+        link_wqes[l] += nw;
+        p1_tx += nw;
+      }
+      p1_rx += striped_wqe_count_u64(chunk_len[rank], nlinks);
+    }
+
+    // Optional Phase 2 (AllReduce AllGather): TX chunk_len[rank] -> peer p, RX chunk_len[p]
+    if (is_two_phase) {
+      size_t off[3]{}, len[3]{};
+      const int nl = stripe_bytes(chunk_len[rank], nlinks, off, len);
+      for (int l = 0; l < nl; ++l) {
+        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+        link_wqes[l] += nw;
+        p2_tx += nw;
+      }
+      p2_rx += striped_wqe_count_u64(chunk_len[p], nlinks);
+    }
+
+    for (int l = 0; l < nlinks; ++l) {
+      if (wq_cap <= 4u || link_wqes[l] >= static_cast<uint64_t>(wq_cap - 4u)) {
+        throw std::invalid_argument(
+            std::string(op_name) + ": single collective requires more WQEs (" +
+            std::to_string(link_wqes[l]) + ") than QP depth (" +
+            std::to_string(wq_cap) + ")");
+      }
+    }
+  }
+
+  const uint64_t exp_p1 = p1_rx + p1_tx;
+  const uint64_t exp_p2 = p2_rx + p2_tx;
+  if (exp_p1 == 0ull || exp_p1 > 0x7FFFull || exp_p2 > 0x7FFFull) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": message exceeds 15-bit GP SOB WQE count");
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Collective Registered Buffer Table (Zero Silent Staging — Fail-Fast Lookup)
 // -----------------------------------------------------------------------------

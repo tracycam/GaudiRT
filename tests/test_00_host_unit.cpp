@@ -2062,6 +2062,32 @@ int main() {
         merge_dedup_alias_pairs(seg_pairs, g_pairs);
         CHECK(seg_pairs.size() == 1u);
       }
+
+      // 13d. Static Comm WQE/GP-SOB budget validator (QP depth & 15-bit SOB limit)
+      {
+        int nlinks[8]{3, 3, 3, 3, 3, 3, 3, 3};
+        uint32_t wq512[8]{512, 512, 512, 512, 512, 512, 512, 512};
+        size_t off[8]{}, len[8]{};
+        // Normal 64 MiB 2-card AllReduce fits easily (32 MiB/shard -> 16 WQEs/phase -> < 508).
+        split_chunks_bf16(32u * 1024u * 1024u, 2u, off, len);
+        validate_static_collective_wqe_budget("AllReduce", true, 0u, 2u, len, nlinks, wq512);
+
+        // Huge 4 GiB/shard 2-card AllReduce (~1366 WQEs/link) exceeds 512 QP depth -> throws!
+        size_t huge_len[8]{};
+        huge_len[0] = 4ull * 1024ull * 1024ull * 1024ull;
+        huge_len[1] = 4ull * 1024ull * 1024ull * 1024ull;
+        CHECK(throws_invalid([&] {
+          validate_static_collective_wqe_budget("AllReduce", true, 0u, 2u, huge_len, nlinks, wq512);
+        }));
+
+        // 8-card with deep QP (16384) hitting 15-bit GP SOB limit (> 32767 WQEs/phase) -> throws!
+        uint32_t wq16k[8]{16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
+        size_t sob_ovf[8]{};
+        for (int r = 0; r < 8; ++r) sob_ovf[r] = 6ull * 1024ull * 1024ull * 1024ull;  // 3072 WQEs/peer * 7 * 2 > 32767
+        CHECK(throws_invalid([&] {
+          validate_static_collective_wqe_budget("AllToAll", false, 0u, 8u, sob_ovf, nlinks, wq16k);
+        }));
+      }
     }
   }
 

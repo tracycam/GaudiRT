@@ -1692,6 +1692,176 @@ int main(int argc, char** argv) {
                           "(0 submits, sentinels intact, disjoint replay exact)!\n");
             }
           }
+
+          // 6f: Two-phase Comm pre-flight atomicity (zero EDMA side effects on reject) +
+          //     mixed Fork (Comm A) -> Comm B handoff -> same-graph sequential OOP Comm B!
+          {
+            Stream compute1(dev, StreamKind::Compute, 1);
+
+            constexpr size_t kSmallCnt = 4096u;  // 8 KiB
+            Buffer d_s_reg = dev.alloc_hbm(kSmallCnt * 2u, 256u);
+            Buffer d_r_reg = dev.alloc_hbm(kSmallCnt * 2u, 256u);
+            dev.memset_u32(d_s_reg.addr(), 0x3F803F80u, d_s_reg.size);
+            comm->register_buffer(d_s_reg.addr(), d_s_reg.size);
+            comm->register_buffer(d_r_reg.addr(), d_r_reg.size);
+
+            // Attach comm->stream() to compute (Compute 0) active capture!
+            compute.begin_capture();
+            comm->stream().wait(compute.record());
+
+            // 6f-1: Eager out-of-place AllReduce on compute1 MUST reject BEFORE local EDMA!
+            fill_bf16_nan(dev, d_r_reg);
+            bool threw_eager_att = false;
+            try {
+              comm->all_reduce(compute1, d_s_reg.addr(), d_r_reg.addr(), kSmallCnt,
+                               DType::BF16, ReduceOp::Sum);
+            } catch (const std::logic_error&) {
+              threw_eager_att = true;
+            }
+            compute1.sync();
+            if (!threw_eager_att) {
+              throw std::runtime_error(
+                  "Test 6f-1: Eager OOP AR on compute1 while comm attached to compute0 did not throw!");
+            }
+            std::vector<uint16_t> r_chk(kSmallCnt);
+            dev.copy_d2h(r_chk.data(), d_r_reg.addr(), d_r_reg.size);
+            for (size_t i = 0u; i < kSmallCnt; ++i) {
+              if (r_chk[i] != kBf16NaN) {
+                throw std::runtime_error(
+                    "Test 6f-1: rejected Eager OOP AR corrupted recv sentinel via premature EDMA (idx=" +
+                    std::to_string(i) + ")");
+              }
+            }
+
+            // 6f-2: Cross-capture OOP AllReduce on compute1 MUST reject with 0 captured EDMA ops!
+            compute1.begin_capture();
+            bool threw_cap_att = false;
+            try {
+              comm->all_reduce(compute1, d_s_reg.addr(), d_r_reg.addr(), kSmallCnt,
+                               DType::BF16, ReduceOp::Sum);
+            } catch (const std::logic_error&) {
+              threw_cap_att = true;
+            }
+            const size_t edma_after_att_reject = compute1.captured_edma_ops();
+            compute1.abort_capture();
+            if (!threw_cap_att || edma_after_att_reject != 0u) {
+              throw std::runtime_error(
+                  "Test 6f-2: cross-capture OOP AR failed atomicity (threw=" +
+                  std::to_string(threw_cap_att) + " edma=" +
+                  std::to_string(edma_after_att_reject) + ")");
+            }
+
+            // Cleanly end compute0 capture so comm->stream() detaches.
+            compute.abort_capture();
+
+            // 6f-3: Static WQE QP-depth overflow & EDMA segment-budget overflow in Capture
+            //       MUST reject BEFORE writing require_disjoint() or edma_copy()!
+            compute1.begin_capture();
+            bool threw_static_wqe = false;
+            try {
+              constexpr size_t kHugeBf16 = 4ull * 1024ull * 1024ull * 1024ull;  // 8 GiB -> >512 WQEs/link
+              comm->all_reduce(compute1, d_s_reg.addr(), d_r_reg.addr(), kHugeBf16,
+                               DType::BF16, ReduceOp::Sum);
+            } catch (const std::invalid_argument&) {
+              threw_static_wqe = true;
+            }
+            const size_t edma_after_wqe_reject = compute1.captured_edma_ops();
+            compute1.abort_capture();
+            if (!threw_static_wqe || edma_after_wqe_reject != 0u) {
+              throw std::runtime_error("Test 6f-3a: static WQE overflow did not fail cleanly before EDMA!");
+            }
+
+            compute1.begin_capture();
+            AddrRef p_s = compute1.param_addr(d_s_reg.addr());
+            AddrRef p_r = compute1.param_addr(d_r_reg.addr());
+            for (int e = 0; e < 1023; ++e) {
+              compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
+            }
+            bool threw_edma_budget = false;
+            try {
+              comm->all_reduce(compute1, p_s, p_r, kSmallCnt, DType::BF16, ReduceOp::Sum);
+            } catch (const std::runtime_error&) {
+              threw_edma_budget = true;
+            }
+            const size_t edma_after_budget_reject = compute1.captured_edma_ops();
+            // Compiling compute1 now MUST still allow aliasing p_s==p_r (proving require_disjoint
+            // was NOT leaked into Graph when EDMA segment budget check failed!).
+            GraphExec g_unpolluted = compute1.end_capture();
+            g_unpolluted.set_addr(p_s, d_s_reg.addr());
+            g_unpolluted.set_addr(p_r, d_s_reg.addr());
+            compute1.launch(g_unpolluted);
+            compute1.sync();
+            if (!threw_edma_budget || edma_after_budget_reject != 1023u) {
+              throw std::runtime_error("Test 6f-3b: EDMA segment budget pre-flight failed!");
+            }
+
+            oob.barrier(rank);
+            comm->unregister_buffer(d_s_reg.addr());
+            comm->unregister_buffer(d_r_reg.addr());
+
+            // 6f-4: Positive mixed Fork (Comm A -> 16 MiB AR on d_send) -> Comm B waits on Comm A ->
+            //       same-graph sequential OUT-OF-PLACE Comm B (d_send -> d_recv)!
+            //       Local EDMA self-copy MUST wait for Comm A before reading d_send!
+            auto comm_b = Comm::create(dev, ccfg);
+            constexpr uint32_t kM = 2048u, kN = 4096u, kK = 128u;
+            const size_t big_cnt = static_cast<size_t>(kM) * kN;  // 16 MiB
+            Buffer d_ga = dev.alloc_hbm(static_cast<size_t>(kM) * kK * 2u, 256u);
+            Buffer d_gb = dev.alloc_hbm(static_cast<size_t>(kN) * kK * 2u, 256u);
+            Buffer d_send = dev.alloc_hbm(big_cnt * 2u, 256u);
+            Buffer d_recv = dev.alloc_hbm(big_cnt * 2u, 256u);
+            const uint16_t ga_v = f32_to_bf16(1.0f);
+            const uint16_t gb_v = f32_to_bf16(rank == 0 ? (1.0f / 128.0f) : (2.0f / 128.0f));
+            dev.memset_u32(d_ga.addr(), (static_cast<uint32_t>(ga_v) << 16) | ga_v, d_ga.size);
+            dev.memset_u32(d_gb.addr(), (static_cast<uint32_t>(gb_v) << 16) | gb_v, d_gb.size);
+            comm->register_buffer(d_send.addr(), d_send.size);
+            comm_b->register_buffer(d_send.addr(), d_send.size);
+            comm_b->register_buffer(d_recv.addr(), d_recv.size);
+
+            GemmParams gp_mix{};
+            gp_mix.addr_a = d_ga.addr(); gp_mix.addr_b = d_gb.addr(); gp_mix.addr_c = d_send.addr();
+            gp_mix.M = kM; gp_mix.N = kN; gp_mix.K = kK;
+            gp_mix.dtype_in = DType::BF16; gp_mix.dtype_out = DType::BF16; gp_mix.trans_b = true;
+
+            compute.begin_capture();
+            compute.gemm(gp_mix);  // rank 0 writes 1.0f, rank 1 writes 2.0f into d_send
+            Event ev_m0 = compute.record();
+            comm->stream().wait(ev_m0);
+            comm->all_reduce(comm->stream(), d_send.addr(), d_send.addr(), big_cnt,
+                             DType::BF16, ReduceOp::Sum);  // d_send -> 3.0f on both ranks (~500 us)
+            Event ev_ca = comm->stream().record();
+            comm_b->stream().wait(ev_ca);  // Comm B waits on Comm A; compute has NOT joined Comm A!
+            // Sequential out-of-place Comm B on compute: local EDMA MUST wait for Comm A!
+            comm_b->all_reduce(compute, d_send.addr(), d_recv.addr(), big_cnt,
+                               DType::BF16, ReduceOp::Sum);  // d_recv -> 3.0f + 3.0f = 6.0f!
+            GraphExec g_mixed = compute.end_capture();
+
+            fill_bf16_nan(dev, d_send);
+            fill_bf16_nan(dev, d_recv);
+            oob.barrier(rank);
+            compute.launch(g_mixed);
+            compute.sync();
+
+            std::vector<uint16_t> got_mix(big_cnt);
+            dev.copy_d2h(got_mix.data(), d_recv.addr(), d_recv.size);
+            const uint16_t exp6 = f32_to_bf16(6.0f);
+            for (size_t i = 0u; i < big_cnt; ++i) {
+              if (got_mix[i] != exp6) {
+                throw std::runtime_error(
+                    "Test 6f-4: mixed Fork(Comm A) -> Comm B sequential OOP mismatch at idx " +
+                    std::to_string(i) + " (got=" + std::to_string(bf16_to_f32(got_mix[i])) +
+                    ", expected=6.0)");
+              }
+            }
+            oob.barrier(rank);
+            comm_b->unregister_buffer(d_recv.addr());
+            comm_b->unregister_buffer(d_send.addr());
+            comm->unregister_buffer(d_send.addr());
+            if (rank == 0) {
+              std::printf("  [PASS] Two-phase Comm pre-flight (Eager/Capture reject with 0 EDMA & "
+                          "intact sentinels, static WQE & EDMA-budget guards) + mixed Fork(Comm A) "
+                          "-> Comm B sequential 16 MiB OOP (exact 6.0 across all 8M elems)!\n");
+            }
+          }
         }
 
         // =====================================================================
