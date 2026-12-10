@@ -133,10 +133,35 @@ struct Stream::Impl {
   detail::SobRef comm_long_so{};
   volatile uint32_t* sm3_objs = nullptr;
 
-  // Pending cross-stream hardware waits whose completion is guaranteed once
-  // `expected_target` advances past `pending_waits_covered_target` (or drained in sync()).
-  std::vector<Event> pending_waits;
-  uint64_t pending_waits_covered_target = 0;
+  // Bounded flat-leaf cross-stream wait frontier (at most one latest target per
+  // distinct physical producer queue on this Device, <= kNumPhysicalQueueSlots = 14).
+  // Each entry tracks its own `covered_target` once subsequent work on this Stream
+  // orders after it, and is pruned automatically when `completed_target >= covered_target`.
+  detail::PendingWaitFrontier<Event, detail::kNumPhysicalQueueSlots> pending_waits;
+
+  void merge_pending_wait_flattened(const Event& ev) {
+    if (!ev.valid()) return;
+    if (ev.target_ != 0u && ev.long_so_sm_base_ != 0u) {
+      Event leaf = ev;
+      leaf.extra_deps_.reset();
+      pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
+                               ev.long_so_idx_, ev.target_, std::move(leaf));
+    }
+    if (ev.extra_deps_) {
+      for (const auto& dep : *ev.extra_deps_) {
+        merge_pending_wait_flattened(dep);
+      }
+    }
+  }
+
+  detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> collect_frontier() const {
+    detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> out;
+    out.merge(current_long_so());
+    pending_waits.collect_uncovered_long_sos(out, [](const Event& e) {
+      return StreamInternalAccess::event_long_so(e);
+    });
+    return out;
+  }
 
   // Lazy zero-PDMA 8 MiB host_shared ring buffer for MME/TPC eager & hot-patched ops.
   Buffer ring_buf;
@@ -198,7 +223,6 @@ struct Stream::Impl {
     }
     completed_target = expected_target;
     pending_waits.clear();
-    pending_waits_covered_target = 0;
     hbm_stage_buf.reset();
     auto& q = quarantine_slot.bundle();
     q.ring = std::move(ring_buf);
@@ -224,8 +248,8 @@ struct Stream::Impl {
           if (expected_target > completed_target) {
             wait_target(expected_target);
           }
-          for (const auto& w : pending_waits) {
-            w.sync();
+          for (const auto& entry : pending_waits.entries()) {
+            entry.ev.sync();
           }
           pending_waits.clear();
         },
@@ -436,11 +460,7 @@ struct Stream::Impl {
   void mark_completed(uint64_t target) {
     if (target <= completed_target) return;
     completed_target = target;
-    if (!pending_waits.empty() && pending_waits_covered_target > 0 &&
-        completed_target >= pending_waits_covered_target) {
-      pending_waits.clear();
-      pending_waits_covered_target = 0;
-    }
+    pending_waits.prune_completed(completed_target);
     auto it = inflight_tickets.begin();
     while (it != inflight_tickets.end() && it->target <= completed_target) {
       ++it;
@@ -515,9 +535,7 @@ struct Stream::Impl {
       wait_target(drain_to);
     }
     expected_target += delta;
-    if (!pending_waits.empty() && pending_waits_covered_target == 0) {
-      pending_waits_covered_target = expected_target;
-    }
+    pending_waits.cover_uncovered(expected_target);
     const int rc = scal_completion_group_set_expected_ctr(cg, expected_target);
     if (rc != SCAL_SUCCESS) {
       throw_rc("scal_completion_group_set_expected_ctr", rc);
@@ -1089,16 +1107,12 @@ uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream) 
   si.push_lbw_write(si.comm_long_so.mmio_addr(), detail::encode_sob_add(1, /*is_long=*/true));
   si.submit();
   ++si.expected_target;
-  if (!si.pending_waits.empty() && si.pending_waits_covered_target == 0) {
-    si.pending_waits_covered_target = si.expected_target;
-  }
+  si.pending_waits.cover_uncovered(si.expected_target);
   return si.expected_target;
 }
 
 void StreamInternalAccess::record_pending_wait(Stream& s, Event ev) {
-  auto& si = require_live(s.impl_);
-  si.pending_waits.push_back(std::move(ev));
-  si.pending_waits_covered_target = 0;
+  require_live(s.impl_).merge_pending_wait_flattened(ev);
 }
 
 void StreamInternalAccess::wait_target(Stream& s, uint64_t target, uint64_t timeout_us) {
@@ -1116,6 +1130,11 @@ detail::LongSoRef StreamInternalAccess::current_long_so(const Stream& s) {
 detail::LongSoRef StreamInternalAccess::event_long_so(const Event& ev) {
   return detail::LongSoRef{ev.long_so_sm_base_, ev.long_so_sm_idx_,
                            ev.long_so_idx_, ev.target_};
+}
+
+detail::LongSoFrontier<detail::kNumPhysicalQueueSlots>
+StreamInternalAccess::collect_frontier(const Stream& s) {
+  return require_live(s.impl_).collect_frontier();
 }
 
 uint32_t StreamInternalAccess::hw_wait_fence_id(const Stream& s) {
@@ -1554,39 +1573,15 @@ void Stream::launch(const GraphExec& exec) {
     }
   }
 
-  // Snapshot Compute stream's pre-launch Long SO & uncovered pending_waits so any
-  // entry-forked CommLaunch (no preceding Compute segment inside this GraphExec)
-  // remains strictly ordered after prior work on this Compute stream (including
-  // previous async back-to-back launches of this same GraphExec).
-  const detail::LongSoRef entry_compute_so = s.current_long_so();
-  std::array<detail::LongSoRef, kMaxCompositeTotalSteps> entry_wait_sos{};
-  size_t num_entry_wait_sos = 0u;
-  if (!s.pending_waits.empty() && s.pending_waits_covered_target == 0u) {
-    for (const auto& pw : s.pending_waits) {
-      const detail::LongSoRef lso = StreamInternalAccess::event_long_so(pw);
-      if (lso.valid() && num_entry_wait_sos < entry_wait_sos.size()) {
-        entry_wait_sos[num_entry_wait_sos++] = lso;
-      }
-    }
-  }
+  // Snapshot Compute stream's pre-launch bounded synchronization frontier (own Long SO +
+  // all uncovered distinct producer Long SOs, <= kNumPhysicalQueueSlots = 14) so any
+  // entry-forked CommLaunch remains strictly ordered after all prior work on this stream.
+  const auto entry_frontier = s.collect_frontier();
 
   // Execute all Compute, CommLaunch, and ComputeWaitComm steps with ZERO host waits
   // and true hardware Compute || Comm concurrency across Fork-Join regions.
   std::array<detail::LongSoRef, kMaxCompositeTotalSteps> step_long_so{};
   std::array<Event, kMaxCompositeTotalSteps> step_comm_ev{};
-  auto append_dedup_wait = [](std::array<detail::LongSoRef, kMaxCompositeTotalSteps>& arr,
-                              size_t& cnt, const detail::LongSoRef& ref) {
-    if (!ref.valid()) return;
-    for (size_t k = 0u; k < cnt; ++k) {
-      if (arr[k].sm_idx == ref.sm_idx && arr[k].so_idx == ref.so_idx) {
-        if (ref.target > arr[k].target) arr[k].target = ref.target;
-        return;
-      }
-    }
-    if (cnt < arr.size()) {
-      arr[cnt++] = ref;
-    }
-  };
 
   for (size_t i = 0; i < ex.steps.size(); ++i) {
     const auto& step = ex.steps[i];
@@ -1594,27 +1589,23 @@ void Stream::launch(const GraphExec& exec) {
       launch_single_compute_seg(*step.compute_seg, exec_sp);
       step_long_so[i] = s.current_long_so();
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
-      std::array<detail::LongSoRef, kMaxCompositeTotalSteps> wait_refs{};
-      size_t num_waits = 0u;
+      detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
       for (int32_t w : step.comm_step.wait_steps) {
         const size_t wu = static_cast<size_t>(w);
         if (ex.steps[wu].kind == GraphStep::Kind::Compute) {
           waits_on_in_graph_compute = true;
         }
-        append_dedup_wait(wait_refs, num_waits, step_long_so[wu]);
+        wait_refs.merge(step_long_so[wu]);
       }
       if (!waits_on_in_graph_compute) {
-        append_dedup_wait(wait_refs, num_waits, entry_compute_so);
-        for (size_t k = 0u; k < num_entry_wait_sos; ++k) {
-          append_dedup_wait(wait_refs, num_waits, entry_wait_sos[k]);
-        }
+        wait_refs.merge_from(entry_frontier);
       }
       Event ev_comm = CommInternalAccess::enqueue_comm_step_async(
           resolved_comms[i].comm_sp, step.comm_step.kind,
           resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
           step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
-          wait_refs.data(), num_waits);
+          wait_refs.data(), wait_refs.size());
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
     } else {
@@ -1629,8 +1620,7 @@ void Stream::launch(const GraphExec& exec) {
         }
       }
       if (!has_later_compute) {
-        s.pending_waits.push_back(step_comm_ev[w]);
-        s.pending_waits_covered_target = 0;
+        s.merge_pending_wait_flattened(step_comm_ev[w]);
       }
     }
   }
@@ -1718,8 +1708,9 @@ Event Stream::record() {
   }
   const detail::LongSoRef lso = s.current_long_so();
   std::shared_ptr<std::vector<Event>> extra_deps;
-  if (!s.pending_waits.empty() && s.pending_waits_covered_target == 0u) {
-    extra_deps = std::make_shared<std::vector<Event>>(s.pending_waits);
+  auto uncovered = s.pending_waits.uncovered_events();
+  if (!uncovered.empty()) {
+    extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
   }
   return Event(impl_, s.drain_failed, s.expected_target,
                s.dev.impl().device_uid,
@@ -1830,8 +1821,10 @@ void Stream::wait(const Event& ev) {
         const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
                                     ev.long_so_idx_, ev.target_};
         self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
-        self.pending_waits.push_back(ev);
-        self.pending_waits_covered_target = 0;
+        Event leaf = ev;
+        leaf.extra_deps_.reset();
+        self.pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
+                                      ev.long_so_idx_, ev.target_, std::move(leaf));
       }
     }
   }
@@ -1848,11 +1841,10 @@ void Stream::sync(uint64_t timeout_us) {
     s.wait_target(s.expected_target, timeout_us);
   }
   if (!s.pending_waits.empty()) {
-    for (const auto& w : s.pending_waits) {
-      w.sync(timeout_us);
+    for (const auto& entry : s.pending_waits.entries()) {
+      entry.ev.sync(timeout_us);
     }
     s.pending_waits.clear();
-    s.pending_waits_covered_target = 0;
   }
 }
 

@@ -1944,6 +1944,106 @@ int main() {
         CHECK(analyze_fork_join_races(s_direct).empty());
       }
     }
+
+    // 13. Bounded Flat-Leaf Stream Synchronization Frontier (kNumPhysicalQueueSlots = 14)
+    {
+      auto throws_logic = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::logic_error&) {
+          return true;
+        }
+      };
+
+      // 13a. LongSoFrontier<14>: 48 waits on producer A + 1 on producer B -> exact {A@48, B@1}.
+      //      Stale lower target on A does NOT regress A's max target.
+      {
+        LongSoFrontier<kNumPhysicalQueueSlots> f;
+        for (uint64_t t = 1u; t <= 48u; ++t) {
+          f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u, t});
+        }
+        f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1608u, 7u});
+        f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u, 12u});  // stale lower target ignored
+        f.merge(LongSoRef{0u, 3u, 1616u, 99u});               // invalid (sm_base==0) ignored
+        CHECK(f.size() == 2u);
+        CHECK(f[0].so_idx == 1600u && f[0].target == 48u);
+        CHECK(f[1].so_idx == 1608u && f[1].target == 7u);
+
+        // Fill all 14 distinct physical queues -> succeeds; 15th distinct queue -> throws logic_error!
+        for (uint32_t q = 2u; q < kNumPhysicalQueueSlots; ++q) {
+          f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u + q * 8u, q + 1u});
+        }
+        CHECK(f.size() == kNumPhysicalQueueSlots);
+        CHECK(throws_logic([&] {
+          f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u + 14u * 8u, 1u});
+        }));
+      }
+
+      // 13b. PendingWaitFrontier flat-leaf invariant + exact counterexample:
+      //      e1 = B@5; B waits on C@1 (B target unchanged); e2 = B@5 + extra_deps[C@1].
+      //      Merging e1 then e2 MUST retain BOTH B@5 and C@1 as flat leaves (zero nesting)!
+      {
+        struct MockEvent {
+          uint64_t dev_uid = 1;
+          uint32_t sm_idx = 3;
+          uint32_t so_idx = 0;
+          uint64_t target = 0;
+          std::vector<MockEvent> extra_deps;
+        };
+        auto flatten_into = [](auto&& self_fn,
+                               PendingWaitFrontier<MockEvent, kNumPhysicalQueueSlots>& dst,
+                               const MockEvent& ev) -> void {
+          if (ev.target > 0u) {
+            MockEvent leaf = ev;
+            leaf.extra_deps.clear();
+            dst.merge_leaf(ev.dev_uid, ev.sm_idx, ev.so_idx, ev.target, std::move(leaf));
+          }
+          for (const auto& dep : ev.extra_deps) {
+            self_fn(self_fn, dst, dep);
+          }
+        };
+
+        // 48 waits on A + 1 wait on B -> bounded to 2 entries!
+        PendingWaitFrontier<MockEvent, kNumPhysicalQueueSlots> pw;
+        for (uint64_t t = 1u; t <= 48u; ++t) {
+          flatten_into(flatten_into, pw, MockEvent{1u, 3u, 1600u, t, {}});
+        }
+        flatten_into(flatten_into, pw, MockEvent{1u, 3u, 1608u, 5u, {}});
+        CHECK(pw.size() == 2u);
+
+        // Cover {A@48, B@5} with stream target 10, then wait on e2 = B@5 + [C@1]!
+        pw.cover_uncovered(10u);
+        CHECK(pw.uncovered_events().empty());
+        MockEvent e2{1u, 3u, 1608u, 5u, {MockEvent{1u, 3u, 1616u, 1u, {}}}};
+        flatten_into(flatten_into, pw, e2);
+        CHECK(pw.size() == 3u);
+
+        // Uncovered frontier MUST contain ONLY C@1 (A@48 and B@5 stay covered by target 10),
+        // and every stored leaf has empty extra_deps (strictly flat)!
+        const auto uncov = pw.uncovered_events();
+        CHECK(uncov.size() == 1u);
+        CHECK(uncov[0].so_idx == 1616u && uncov[0].target == 1u && uncov[0].extra_deps.empty());
+        for (const auto& e : pw.entries()) {
+          CHECK(e.ev.extra_deps.empty());
+        }
+
+        // Pruning completed_target=10 removes A@48 and B@5 while preserving uncovered C@1!
+        pw.prune_completed(10u);
+        CHECK(pw.size() == 1u);
+        CHECK(pw.entries()[0].so_idx == 1616u && pw.entries()[0].target == 1u);
+
+        // Raising B to target 6 (> covered target 5) resets B's covered_target to 0!
+        flatten_into(flatten_into, pw, MockEvent{1u, 3u, 1608u, 5u, {}});
+        pw.cover_uncovered(11u);
+        flatten_into(flatten_into, pw, MockEvent{1u, 3u, 1608u, 6u, {}});
+        LongSoFrontier<kNumPhysicalQueueSlots> lso_f;
+        pw.collect_uncovered_long_sos(lso_f, [](const MockEvent& m) {
+          return LongSoRef{kDcoreSmBases[3], m.sm_idx, m.so_idx, m.target};
+        });
+        CHECK(lso_f.size() == 1u && lso_f[0].so_idx == 1608u && lso_f[0].target == 6u);
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin) ===\n");

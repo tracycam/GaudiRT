@@ -3,10 +3,13 @@
 // register encoders. Strictly internal to libgaudirt (never exposed in public headers).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace gaudirt::detail {
@@ -47,6 +50,139 @@ struct LongSoRef {
   uint64_t target = 0;
 
   constexpr bool valid() const noexcept { return sm_base != 0 && target > 0; }
+};
+
+// Total physical SCAL queue slots per Gaudi2 Device (single source of truth):
+//   0..1: compute0..1, 2..3: pdma_tx0..1, 4..5: pdma_rx0..1, 6..13: scaleout_send4..11.
+// Each physical queue persists a single monotonic 60-bit SM3 Long SO across Stream
+// lifetimes (faulted slots are permanently retired), bounding distinct same-device
+// hardware completion signals to at most kNumPhysicalQueueSlots.
+inline constexpr size_t kNumPhysicalQueueSlots = 14u;
+
+// Bounded stack-resident vector-clock frontier of distinct same-device Long SO targets.
+// Merges duplicate producers (sm_idx, so_idx) on insert keeping max(target), and fails
+// fast with std::logic_error if distinct producers ever exceed MaxProducers (never drops).
+template <size_t MaxProducers = kNumPhysicalQueueSlots>
+class LongSoFrontier {
+ public:
+  void merge(const LongSoRef& ref) {
+    if (!ref.valid()) return;
+    for (size_t i = 0u; i < size_; ++i) {
+      if (refs_[i].sm_idx == ref.sm_idx && refs_[i].so_idx == ref.so_idx) {
+        if (ref.target > refs_[i].target) {
+          refs_[i].target = ref.target;
+        }
+        return;
+      }
+    }
+    if (size_ >= MaxProducers) {
+      throw std::logic_error(
+          "LongSoFrontier: distinct producer Long SO count exceeded physical queue capacity");
+    }
+    refs_[size_++] = ref;
+  }
+
+  void merge_from(const LongSoFrontier& other) {
+    for (size_t i = 0u; i < other.size_; ++i) {
+      merge(other.refs_[i]);
+    }
+  }
+
+  const LongSoRef* data() const noexcept { return refs_.data(); }
+  size_t size() const noexcept { return size_; }
+  bool empty() const noexcept { return size_ == 0u; }
+  void clear() noexcept { size_ = 0u; }
+  const LongSoRef& operator[](size_t i) const noexcept { return refs_[i]; }
+
+ private:
+  std::array<LongSoRef, MaxProducers> refs_{};
+  size_t size_ = 0u;
+};
+
+// Bounded per-Stream pending cross-stream wait frontier holding ONLY flat leaf events
+// (one entry per distinct producer (device_uid, sm_idx, so_idx), keeping max(target)
+// and tracking per-entry `covered_target` once subsequent stream work orders after it).
+template <typename LeafEventT, size_t MaxProducers = kNumPhysicalQueueSlots>
+class PendingWaitFrontier {
+ public:
+  struct Entry {
+    uint64_t device_uid = 0;
+    uint32_t sm_idx = 0;
+    uint32_t so_idx = 0;
+    uint64_t target = 0;
+    LeafEventT ev{};
+    uint64_t covered_target = 0;
+  };
+
+  PendingWaitFrontier() { entries_.reserve(MaxProducers); }
+
+  void merge_leaf(uint64_t device_uid, uint32_t sm_idx, uint32_t so_idx,
+                  uint64_t target, LeafEventT leaf) {
+    if (target == 0u) return;
+    for (auto& e : entries_) {
+      if (e.device_uid == device_uid && e.sm_idx == sm_idx && e.so_idx == so_idx) {
+        if (target > e.target) {
+          e.target = target;
+          e.ev = std::move(leaf);
+          e.covered_target = 0u;
+        }
+        return;
+      }
+    }
+    if (entries_.size() >= MaxProducers) {
+      throw std::logic_error(
+          "PendingWaitFrontier: distinct producer count exceeded physical queue capacity");
+    }
+    entries_.push_back(
+        Entry{device_uid, sm_idx, so_idx, target, std::move(leaf), /*covered_target=*/0u});
+  }
+
+  void cover_uncovered(uint64_t stream_target) noexcept {
+    if (stream_target == 0u) return;
+    for (auto& e : entries_) {
+      if (e.covered_target == 0u) {
+        e.covered_target = stream_target;
+      }
+    }
+  }
+
+  void prune_completed(uint64_t completed_target) noexcept {
+    entries_.erase(
+        std::remove_if(entries_.begin(), entries_.end(),
+                       [completed_target](const Entry& e) {
+                         return e.covered_target > 0u &&
+                                completed_target >= e.covered_target;
+                       }),
+        entries_.end());
+  }
+
+  std::vector<LeafEventT> uncovered_events() const {
+    std::vector<LeafEventT> out;
+    for (const auto& e : entries_) {
+      if (e.covered_target == 0u) {
+        out.push_back(e.ev);
+      }
+    }
+    return out;
+  }
+
+  template <typename ToLongSoFn>
+  void collect_uncovered_long_sos(LongSoFrontier<MaxProducers>& out,
+                                  ToLongSoFn&& to_lso) const {
+    for (const auto& e : entries_) {
+      if (e.covered_target == 0u) {
+        out.merge(to_lso(e.ev));
+      }
+    }
+  }
+
+  const std::vector<Entry>& entries() const noexcept { return entries_; }
+  bool empty() const noexcept { return entries_.empty(); }
+  size_t size() const noexcept { return entries_.size(); }
+  void clear() noexcept { entries_.clear(); }
+
+ private:
+  std::vector<Entry> entries_;
 };
 
 // Gaudi2 Sync Manager OBJS MMIO bases & register offsets (specs/gaudi2/asic_reg).

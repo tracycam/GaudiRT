@@ -103,6 +103,7 @@ struct StreamInternalAccess {
   static bool poll_target(Stream& s, uint64_t target);
   static detail::LongSoRef current_long_so(const Stream& s);
   static detail::LongSoRef event_long_so(const Event& ev);
+  static detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> collect_frontier(const Stream& s);
   static uint32_t hw_wait_fence_id(const Stream& s);
   static void record_captured_comm_step(Stream& compute_stream, CommStep step);
   static bool is_comm_capture_attached(const Stream& comm_stream);
@@ -209,8 +210,8 @@ struct Device::Impl {
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
   //   4: pdma_rx0, 5: pdma_rx1 (internal),
   //   6..13: scaleout_send4..11 (up to 8 concurrent Comm streams per Device).
-  mutable detail::QueueSlotTable<14> queue_slots;
-  mutable std::array<PhysicalQueueState, 14> physical_queues;
+  mutable detail::QueueSlotTable<detail::kNumPhysicalQueueSlots> queue_slots;
+  mutable std::array<PhysicalQueueState, detail::kNumPhysicalQueueSlots> physical_queues;
 
   // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
   mutable std::mutex sync_pool_mu;

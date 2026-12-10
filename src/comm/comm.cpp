@@ -824,10 +824,10 @@ Event CommInternalAccess::launch_comm_step(const std::shared_ptr<Comm::Impl>& im
                                            uint64_t send_addr, uint64_t recv_addr,
                                            size_t count, DType dtype, ReduceOp op,
                                            bool defer_compute_wait_submit) {
-  const detail::LongSoRef prod_ref = StreamInternalAccess::current_long_so(compute_stream);
+  const auto frontier = StreamInternalAccess::collect_frontier(compute_stream);
   Event ev_comm = enqueue_comm_step_async(
       impl, kind, send_addr, recv_addr, count, dtype, op,
-      prod_ref.valid() ? &prod_ref : nullptr, prod_ref.valid() ? 1u : 0u);
+      frontier.data(), frontier.size());
 
   const detail::LongSoRef comm_ref = StreamInternalAccess::event_long_so(ev_comm);
   if (comm_ref.valid()) {

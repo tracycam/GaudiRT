@@ -1498,6 +1498,128 @@ int main(int argc, char** argv) {
                           "fixed-race & unjoined-Fork rejection + clean Eager recovery!\n");
             }
           }
+
+          // 6d: Bounded Frontier (>48 waits on producer A + in-flight producer B) ->
+          //     Entry-Forked Single-Graph AND Eager Comm::all_reduce(compute) ordering proof!
+          {
+            Stream dma_tx(dev, StreamKind::DmaH2D, 0);
+            Stream compute1(dev, StreamKind::Compute, 1);
+
+            constexpr uint32_t kHeavy = 4096u;
+            constexpr uint32_t kProd = 256u;
+            const size_t prod_cnt = static_cast<size_t>(kProd) * kProd;
+
+            HostBuffer h_slow = dev.alloc_host_pinned(32u * 1024u * 1024u);
+            std::memset(h_slow.host_ptr, 0, h_slow.size);
+            Buffer d_slow = dev.alloc_hbm(h_slow.size, 256u);
+
+            Buffer d_ha = dev.alloc_hbm(static_cast<size_t>(kHeavy) * kHeavy * 2u, 256u);
+            Buffer d_hb = dev.alloc_hbm(static_cast<size_t>(kHeavy) * kHeavy * 2u, 256u);
+            Buffer d_hc = dev.alloc_hbm(static_cast<size_t>(kHeavy) * kHeavy * 2u, 256u);
+            dev.memset_u32(d_ha.addr(), 0x3C003C00u, d_ha.size);  // tiny finite BF16
+            dev.memset_u32(d_hb.addr(), 0x3C003C00u, d_hb.size);
+
+            Buffer d_pa = dev.alloc_hbm(prod_cnt * 2u, 256u);
+            Buffer d_pb = dev.alloc_hbm(prod_cnt * 2u, 256u);
+            Buffer d_ar = dev.alloc_hbm(prod_cnt * 2u, 256u);
+            const uint16_t a_val = f32_to_bf16(1.0f);
+            const uint16_t b_val = f32_to_bf16(rank == 0 ? (1.0f / 256.0f) : (2.0f / 256.0f));
+            dev.memset_u32(d_pa.addr(), (static_cast<uint32_t>(a_val) << 16) | a_val, d_pa.size);
+            dev.memset_u32(d_pb.addr(), (static_cast<uint32_t>(b_val) << 16) | b_val, d_pb.size);
+            comm->register_buffer(d_ar.addr(), d_ar.size);
+
+            GemmParams gp_heavy{};
+            gp_heavy.addr_a = d_ha.addr(); gp_heavy.addr_b = d_hb.addr(); gp_heavy.addr_c = d_hc.addr();
+            gp_heavy.M = kHeavy; gp_heavy.N = kHeavy; gp_heavy.K = kHeavy;
+            gp_heavy.dtype_in = DType::BF16; gp_heavy.dtype_out = DType::BF16; gp_heavy.trans_b = true;
+
+            GemmParams gp_prod{};
+            gp_prod.addr_a = d_pa.addr(); gp_prod.addr_b = d_pb.addr(); gp_prod.addr_c = d_ar.addr();
+            gp_prod.M = kProd; gp_prod.N = kProd; gp_prod.K = kProd;
+            gp_prod.dtype_in = DType::BF16; gp_prod.dtype_out = DType::BF16; gp_prod.trans_b = true;
+
+            // Entry-forked single-graph: CommLaunch has NO preceding Compute segment inside GraphExec.
+            compute.begin_capture();
+            Event e0 = compute.record();
+            comm->stream().wait(e0);
+            comm->all_reduce(comm->stream(), d_ar.addr(), d_ar.addr(), prod_cnt, DType::BF16, ReduceOp::Sum);
+            compute.wait(comm->stream().record());
+            GraphExec g_entry_fork = compute.end_capture();
+
+            const uint16_t wrong_u16 = f32_to_bf16(-8.0f);
+            const uint32_t wrong_pat = (static_cast<uint32_t>(wrong_u16) << 16) | wrong_u16;
+            const uint16_t exp_u16 = f32_to_bf16(3.0f);
+
+            // 6d-1: 50 waits on in-flight producer A (DmaH2D) + 1 wait on in-flight producer B
+            //       (compute1 running 4 heavy GEMMs before writing d_ar) -> launch g_entry_fork!
+            dev.memset_u32(d_ar.addr(), wrong_pat, d_ar.size);
+            oob.barrier(rank);
+
+            dma_tx.copy_h2d(d_slow.addr(), h_slow.dev_addr, d_slow.size);
+            Event ev_a = dma_tx.record();
+            for (int wi = 0; wi < 50; ++wi) {
+              compute.wait(ev_a);
+            }
+            for (int hi = 0; hi < 4; ++hi) {
+              compute1.gemm(gp_heavy);
+            }
+            compute1.gemm(gp_prod);
+            Event ev_b = compute1.record();
+            const bool b_inflight_entry = !ev_b.is_complete();
+            compute.wait(ev_b);
+            compute.launch(g_entry_fork);
+            compute.sync();
+            dma_tx.sync();
+            compute1.sync();
+
+            if (!b_inflight_entry) {
+              throw std::runtime_error("Test 6d-1: producer B completed before entry-fork launch");
+            }
+            std::vector<uint16_t> got_6d(prod_cnt);
+            dev.copy_d2h(got_6d.data(), d_ar.addr(), d_ar.size);
+            for (size_t i = 0u; i < prod_cnt; ++i) {
+              if (got_6d[i] != exp_u16) {
+                throw std::runtime_error(
+                    "Test 6d-1: entry-forked Comm missed producer B after 50 waits on producer A (idx=" +
+                    std::to_string(i) + ")");
+              }
+            }
+
+            // 6d-2: In-flight producer B -> compute.wait(ev_b) -> Eager Comm::all_reduce(compute)
+            //       with ZERO intervening Compute ops!
+            dev.memset_u32(d_ar.addr(), wrong_pat, d_ar.size);
+            oob.barrier(rank);
+
+            for (int hi = 0; hi < 4; ++hi) {
+              compute1.gemm(gp_heavy);
+            }
+            compute1.gemm(gp_prod);
+            Event ev_b2 = compute1.record();
+            const bool b_inflight_eager = !ev_b2.is_complete();
+            compute.wait(ev_b2);
+            comm->all_reduce(compute, d_ar.addr(), d_ar.addr(), prod_cnt, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            compute1.sync();
+
+            if (!b_inflight_eager) {
+              throw std::runtime_error("Test 6d-2: producer B completed before Eager Comm launch");
+            }
+            dev.copy_d2h(got_6d.data(), d_ar.addr(), d_ar.size);
+            for (size_t i = 0u; i < prod_cnt; ++i) {
+              if (got_6d[i] != exp_u16) {
+                throw std::runtime_error(
+                    "Test 6d-2: Eager Comm::all_reduce(compute) missed in-flight producer B (idx=" +
+                    std::to_string(i) + ")");
+              }
+            }
+
+            oob.barrier(rank);
+            comm->unregister_buffer(d_ar.addr());
+            if (rank == 0) {
+              std::printf("  [PASS] Bounded frontier (50x A + in-flight B -> entry-fork GraphExec & "
+                          "in-flight B -> Eager Comm): 0 bit diffs across both ranks!\n");
+            }
+          }
         }
 
         // =====================================================================
