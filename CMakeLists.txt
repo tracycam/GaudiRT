@@ -12,10 +12,16 @@ option(GAUDIRT_BUILD_DEVICE "Build Gaudi2 device runtime and silicon tests (requ
 enable_testing()
 find_package(Threads REQUIRED)
 
-# Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops) must NEVER leak vendor/HW/Synapse headers.
+# Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops + L3a C11 ABI) must NEVER leak vendor/HW/Synapse/Torch/Python headers.
 add_test(
   NAME test_00_clean_public_headers
-  COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
+  COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch|Python\\.h|pybind11' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
+)
+
+# Guard 1a (host-only): L3a C11 ABI header must parse cleanly under a strict C11 compiler.
+add_test(
+  NAME test_00_clean_c_api_header
+  COMMAND sh -c "! grep -rnE 'namespace ' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h && cc -std=c11 -Wall -Wextra -Werror -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h"
 )
 
 # Guard 1b (host-only): Negative/positive self-test of ELF dependency guard script.
@@ -137,21 +143,38 @@ if(GAUDIRT_BUILD_DEVICE)
   )
   target_compile_options(gaudirt_ops PRIVATE -Wall -Wextra)
 
-  # Guard 3: libgaudirt.so and libgaudirt_ops.so must NEVER link Synapse, HCL, TPCFuser, or Torch.
-  # Additionally, libgaudirt_ops.so must directly require libgaudirt.so and NEVER directly link libscal/libhl-thunk.
+  # L3a Shared Native Execution Runtime C11 ABI (Context/Buffer/Graph/Lease/ExternalPin).
+  # Strict architectural boundary: links ONLY public `gaudirt_ops` + `gaudirt` (zero Torch, zero Python, zero SCAL/hl-thunk).
+  add_library(gaudirt_c SHARED
+    src/c_api/gaudirt_c.cpp
+  )
+  target_link_libraries(gaudirt_c PUBLIC gaudirt_ops gaudirt)
+  target_compile_options(gaudirt_c PRIVATE -Wall -Wextra)
+
+  # Guard 3: libgaudirt.so, libgaudirt_ops.so, and libgaudirt_c.so must NEVER link Synapse, HCL, TPCFuser, Torch, or Python.
+  # Additionally, libgaudirt_ops.so and libgaudirt_c.so must NEVER directly link libscal/libhl-thunk.
   add_test(
     NAME test_00_ldd_zero_synapse
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
       $<TARGET_FILE:gaudirt>
-      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
-      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
   )
   add_test(
     NAME test_00_ldd_ops_zero_synapse
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
       $<TARGET_FILE:gaudirt_ops>
-      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch"
-      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libscal|libhl-thunk"
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libscal|libhl-thunk"
+      --require-needed "libgaudirt\\.so"
+  )
+  add_test(
+    NAME test_00_ldd_c_zero_synapse
+    COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
+      $<TARGET_FILE:gaudirt_c>
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libscal|libhl-thunk"
+      --require-needed "libgaudirt_ops\\.so"
       --require-needed "libgaudirt\\.so"
   )
 

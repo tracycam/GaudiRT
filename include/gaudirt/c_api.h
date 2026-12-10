@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure C11 Shared Native Execution Runtime ABI for GaudiRT v2.0 (L3a).
+// Single source of truth for single-card shared Context, ref-counted Device/Stream/
+// KernelCache/SramArena ownership, async-deferred HBM Buffer lifecycle, external
+// host owner pinning, exclusive workspace leases, and composable outer GraphExec
+// capture & hot-patched replay across peer frontends (e.g., FlashInferGaudi, PrivateUse1).
+//
+// Strictly self-contained C11 header: depends ONLY on <stddef.h> and <stdint.h>.
+// Zero C++, Python, framework, or vendor headers.
+#ifndef GAUDIRT_C_API_H_
+#define GAUDIRT_C_API_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum grt_status_t {
+  GRT_OK = 0,
+  GRT_ERR_INVALID_ARG = -1,
+  GRT_ERR_RUNTIME = -2,
+  GRT_ERR_UNSUPPORTED = -3,
+} grt_status_t;
+
+// Optional release callback for pinning unmanaged/foreign host tensor owners across
+// async Compute submissions and captured graphs without leaking Python/Torch into C11 ABI.
+typedef void (*grt_release_fn_t)(void* opaque);
+
+// Device address reference mirroring gaudirt::AddrRef:
+//   - Fixed device address : patch_id == 0, graph_id == 0, patch_offset == 0, addr == dev_ptr (0 = absent)
+//   - Patchable graph slot : patch_id > 0, graph_id > 0, patch_offset == byte offset from patched base
+typedef struct grt_addr_t {
+  uint64_t addr;
+  uint64_t graph_id;
+  uint32_t patch_id;
+  int64_t patch_offset;
+} grt_addr_t;
+
+// Operand byte span tracked per op for PatchSlot minimum-capacity validation and in-flight pinning.
+typedef struct grt_operand_span_t {
+  grt_addr_t addr;
+  size_t bytes;
+} grt_operand_span_t;
+
+typedef struct grt_graph_stats_t {
+  uint64_t num_mme_ops;
+  uint64_t num_tpc_ops;
+  uint64_t num_edma_ops;
+  uint64_t num_virtual_sob_waits;
+  uint64_t immutable_blob_bytes;
+  uint64_t patched_blob_bytes;
+  uint64_t peak_capture_sram_bytes;
+} grt_graph_stats_t;
+
+typedef struct grt_context_t grt_context_t;
+typedef struct grt_buffer_t grt_buffer_t;
+typedef struct grt_graph_t grt_graph_t;
+typedef struct grt_lease_t grt_lease_t;
+
+// Thread-local error message from the most recent failing grt_* C API call.
+const char* grt_last_error(void);
+
+// =============================================================================
+// Shared Single-Card Native Execution Context
+// =============================================================================
+
+int32_t grt_context_create(uint32_t module_id,
+                           const char* aot_dir,
+                           const char* include_dir,
+                           const char* cache_dir,
+                           grt_context_t** out_ctx);
+
+// Retains an additional shared handle to the exact same native Device, Compute Stream,
+// KernelCache, SramArena, and buffer lifetime registry (for zero-copy peer frontend interop).
+int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx);
+
+// Releases one handle; drains the Compute Stream only when the final context handle closes.
+void grt_context_destroy(grt_context_t* ctx);
+
+uint64_t grt_context_id(const grt_context_t* ctx);
+uint32_t grt_context_module_id(const grt_context_t* ctx);
+uint32_t grt_context_handle_count(const grt_context_t* ctx);
+
+int32_t grt_context_sync(grt_context_t* ctx);
+
+// Monotonic submission sequence counter and non-blocking completion poll (also reaps retired buffers).
+uint64_t grt_context_last_submit_seq(const grt_context_t* ctx);
+uint64_t grt_context_poll_completed_seq(grt_context_t* ctx);
+
+uint64_t grt_context_sram_capacity(const grt_context_t* ctx);
+uint64_t grt_context_sram_used(const grt_context_t* ctx);
+uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx);
+uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx);
+
+int32_t grt_context_is_capturing(const grt_context_t* ctx);
+// Monotonic non-zero ID of the currently active capture (0 when not capturing).
+uint64_t grt_context_capture_id(const grt_context_t* ctx);
+uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx);
+uint64_t grt_context_captured_mme_ops(const grt_context_t* ctx);
+
+// Pins an unmanaged external host owner to either the active capture (when expected_capture_id > 0)
+// or the most recent Eager submission (when expected_capture_id == 0).
+// On GRT_OK, ownership transfers to the native context and release_fn(opaque) is invoked once
+// the owning graph/submission completes; on error, release_fn is NOT invoked.
+int32_t grt_context_pin_external(grt_context_t* ctx,
+                                 uint64_t expected_capture_id,
+                                 void* opaque,
+                                 grt_release_fn_t release_fn);
+
+// Records operand read/write byte spans for an op just emitted on ctx's Compute Stream.
+// In capture mode: records PatchSlot min_required_bytes, fixed buffer ownership, and peak SRAM.
+// In eager mode: records an async Event on the Compute Stream retaining all touched managed buffers.
+int32_t grt_context_track_op(grt_context_t* ctx,
+                             const grt_operand_span_t* read_spans,
+                             size_t num_reads,
+                             const grt_operand_span_t* write_spans,
+                             size_t num_writes,
+                             size_t op_sram_bytes);
+
+// =============================================================================
+// Managed Async-Deferred HBM Buffers & Synchronized Transfers
+// =============================================================================
+
+int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_buf);
+
+// Releases caller's buffer handle; underlying HBM remains allocated until all in-flight ops complete.
+void grt_buffer_free(grt_buffer_t* buf);
+
+uint64_t grt_buffer_addr(const grt_buffer_t* buf);
+size_t grt_buffer_size(const grt_buffer_t* buf);
+
+// Synchronous host<->device transfers; automatically wait for in-flight Compute dependencies
+// on the target address range before overwriting (H2D/memset) or reading back (D2H).
+int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
+int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes);
+int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
+
+// Asynchronous device-to-device copy on ctx's Compute Stream via 5xEDMA (works in Eager & Capture).
+int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, size_t bytes);
+
+// =============================================================================
+// Generic Exclusive Workspace Lease & Capture Topology Epoch Guard
+// =============================================================================
+
+// Claims exclusive ownership of [addr, addr + bytes) on ctx so concurrent planners or
+// unrelated host writes cannot silently corrupt metadata resident in that interval.
+int32_t grt_lease_create(grt_context_t* ctx,
+                         uint64_t addr,
+                         size_t bytes,
+                         grt_lease_t** out_lease);
+
+// Resizes the claimed interval at the same base address; if bump_epoch != 0, increments
+// topology_epoch so any outer GraphExec bound to the prior epoch fails fast before launch.
+int32_t grt_lease_update(grt_lease_t* lease, size_t new_bytes, uint32_t bump_epoch);
+
+// Returns current monotonic topology_epoch of a live lease (0 if null).
+uint64_t grt_lease_epoch(const grt_lease_t* lease);
+
+// Drains any in-flight Compute uses of this lease's range (plus optional wider drain_bytes)
+// and copies host bytes into the lease's base address (bypassing self-overlap checks).
+int32_t grt_lease_wait_and_copy_h2d(grt_lease_t* lease,
+                                    const void* src,
+                                    size_t copy_bytes,
+                                    size_t drain_bytes);
+
+// Attaches the active capture to `lease` at its current topology_epoch; verified before every
+// grt_graph_launch() of the resulting graph.
+int32_t grt_lease_attach_to_capture(grt_context_t* ctx, grt_lease_t* lease);
+
+// Marks lease invalid for future outer-graph launches, drains any in-flight uses of its range,
+// and releases the exclusive interval claim.
+void grt_lease_destroy(grt_lease_t* lease);
+
+// =============================================================================
+// Composable Outer Single-Graph Stream Capture & Hot-Patched Replay
+// =============================================================================
+
+int32_t grt_capture_begin(grt_context_t* ctx);
+
+int32_t grt_capture_param_addr(grt_context_t* ctx,
+                               uint64_t initial_addr,
+                               grt_addr_t* out_param);
+
+int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph);
+
+void grt_capture_abort(grt_context_t* ctx);
+
+// Updates a root PatchParam slot address after validating against the slot's recorded minimum
+// required byte span. On error, prior binding stays intact so the graph remains launchable.
+// If external_release_fn != NULL, pins external_opaque across every launch using this binding.
+int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
+                                   grt_addr_t param,
+                                   uint64_t new_addr,
+                                   size_t buffer_bytes,
+                                   void* external_opaque,
+                                   grt_release_fn_t external_release_fn);
+
+int32_t grt_graph_set_addr(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr);
+
+uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param);
+
+int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph);
+
+int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats);
+
+void grt_graph_destroy(grt_graph_t* graph);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+#endif  // GAUDIRT_C_API_H_

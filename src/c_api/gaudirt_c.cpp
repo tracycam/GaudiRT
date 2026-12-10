@@ -1,0 +1,1278 @@
+// SPDX-License-Identifier: Apache-2.0
+// Single-source L3a Shared Native Execution Runtime implementation (libgaudirt_c.so).
+// Owns ref-counted Device/Stream/KernelCache/SramArena contexts, async-deferred HBM buffers,
+// external host owner pinning, exclusive address-range leases, and composable outer GraphExec
+// capture & hot-patched replay. Zero Python, zero Torch, zero vendor headers.
+#include "gaudirt/c_api.h"
+#include "gaudirt/c_interop.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <exception>
+#include <limits>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_last_error;
+std::atomic<uint64_t> g_next_context_id{1ull};
+std::atomic<uint64_t> g_next_capture_id{1ull};
+
+constexpr size_t kMaxInflightSubmissions = 256u;
+
+void clear_last_error() noexcept {
+  g_last_error.clear();
+}
+
+void set_last_error(const std::string& msg) noexcept {
+  g_last_error = msg;
+}
+
+struct UnsupportedError : public std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+int32_t translate_exception(const std::exception& e) noexcept {
+  set_last_error(e.what());
+  if (dynamic_cast<const UnsupportedError*>(&e) != nullptr) {
+    return GRT_ERR_UNSUPPORTED;
+  }
+  if (dynamic_cast<const std::invalid_argument*>(&e) != nullptr ||
+      dynamic_cast<const std::out_of_range*>(&e) != nullptr) {
+    return GRT_ERR_INVALID_ARG;
+  }
+  return GRT_ERR_RUNTIME;
+}
+
+inline bool intervals_overlap_u64(uint64_t a0, size_t a_len,
+                                  uint64_t b0, size_t b_len) noexcept {
+  if (a_len == 0u || b_len == 0u) return false;
+  const uint64_t a_end = (a_len > std::numeric_limits<uint64_t>::max() - a0)
+                             ? std::numeric_limits<uint64_t>::max()
+                             : (a0 + a_len);
+  const uint64_t b_end = (b_len > std::numeric_limits<uint64_t>::max() - b0)
+                             ? std::numeric_limits<uint64_t>::max()
+                             : (b0 + b_len);
+  return a0 < b_end && b0 < a_end;
+}
+
+inline size_t checked_add_sz(size_t a, size_t b, const char* what) {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    throw std::invalid_argument(std::string(what) + ": byte size overflow");
+  }
+  return a + b;
+}
+
+struct ExternalPin {
+  void* opaque = nullptr;
+  grt_release_fn_t release_fn = nullptr;
+
+  ExternalPin(void* opq, grt_release_fn_t fn) noexcept
+      : opaque(opq), release_fn(fn) {}
+  ExternalPin(const ExternalPin&) = delete;
+  ExternalPin& operator=(const ExternalPin&) = delete;
+
+  ~ExternalPin() noexcept {
+    if (release_fn) {
+      try {
+        release_fn(opaque);
+      } catch (...) {
+      }
+    }
+  }
+};
+
+struct GrtLeaseState {
+  std::atomic<uint64_t> topology_epoch{1ull};
+  std::atomic<bool> alive{true};
+  uint64_t addr = 0;
+  size_t bytes = 0;
+};
+
+struct RecordedLeaseDep {
+  std::weak_ptr<GrtLeaseState> lease;
+  uint64_t expected_epoch = 0;
+};
+
+struct GrtContextImpl;
+
+struct GrtBufferImpl {
+  std::weak_ptr<GrtContextImpl> owner_weak;
+  gaudirt::Buffer buf;
+  uint64_t base_addr = 0;
+  size_t size = 0;
+  gaudirt::Event last_write_ev;
+  gaudirt::Event last_use_ev;
+
+  GrtBufferImpl(std::weak_ptr<GrtContextImpl> owner, gaudirt::Buffer b)
+      : owner_weak(std::move(owner)),
+        buf(std::move(b)),
+        base_addr(buf.addr()),
+        size(buf.size) {}
+
+  ~GrtBufferImpl();
+};
+
+void push_unique_buf(std::vector<std::shared_ptr<GrtBufferImpl>>& dst,
+                     std::shared_ptr<GrtBufferImpl> sp) {
+  if (!sp) return;
+  for (const auto& cur : dst) {
+    if (cur.get() == sp.get()) return;
+  }
+  dst.push_back(std::move(sp));
+}
+
+size_t managed_avail_bytes(const std::shared_ptr<GrtBufferImpl>& buf, uint64_t addr) noexcept {
+  if (!buf || addr < buf->base_addr) return 0u;
+  const uint64_t off = addr - buf->base_addr;
+  return (off < buf->size) ? static_cast<size_t>(buf->size - off) : 0u;
+}
+
+struct LiveBufEntry {
+  const GrtBufferImpl* tag = nullptr;
+  std::weak_ptr<GrtBufferImpl> wp;
+};
+
+struct ActiveLeaseClaim {
+  const GrtLeaseState* owner = nullptr;
+  uint64_t addr = 0;
+  size_t bytes = 0;
+};
+
+struct InflightSubmission {
+  uint64_t seq = 0;
+  gaudirt::Event ev;
+  std::vector<std::shared_ptr<GrtBufferImpl>> keep_buffers;
+  std::vector<std::shared_ptr<ExternalPin>> keep_externals;
+  std::vector<gaudirt::Buffer> temp_buffers;
+};
+
+struct TrackedPatchSlot {
+  gaudirt::PatchSlot slot{};
+  uint64_t current_addr = 0;
+  size_t bound_bytes = 0;
+  size_t min_required_bytes = 0;
+  std::shared_ptr<GrtBufferImpl> bound_buf;
+  std::shared_ptr<ExternalPin> bound_ext;
+  bool is_write = false;
+  bool touched = false;
+};
+
+struct ActiveCaptureState {
+  uint64_t capture_id = 0;
+  size_t peak_sram_bytes = 0;
+  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_read_bufs;
+  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
+  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::vector<RecordedLeaseDep> recorded_leases;
+  std::unordered_map<uint32_t, TrackedPatchSlot> patches;
+
+  void reset() noexcept {
+    capture_id = 0;
+    peak_sram_bytes = 0;
+    fixed_read_bufs.clear();
+    fixed_write_bufs.clear();
+    fixed_exts.clear();
+    recorded_leases.clear();
+    patches.clear();
+  }
+};
+
+struct GrtContextImpl {
+  uint64_t context_id = 0;
+  uint32_t module_id = 0;
+  std::atomic<uint32_t> handle_refcount{1u};
+
+  std::unique_ptr<gaudirt::Device> dev;
+  gaudirt::Stream stream;
+  gaudirt::ops::KernelCache cache;
+  gaudirt::SramArena sram;
+
+  std::map<uint64_t, LiveBufEntry> live_buffers;
+  size_t hbm_allocated_bytes = 0;
+  size_t hbm_peak_bytes = 0;
+
+  std::vector<ActiveLeaseClaim> active_leases;
+  ActiveCaptureState capture;
+
+  std::deque<InflightSubmission> inflight;
+  uint64_t submit_seq = 0;
+  uint64_t completed_seq = 0;
+  gaudirt::Event last_compute_ev;
+
+  GrtContextImpl(uint32_t mod_id, gaudirt::ops::KernelCacheOptions opts)
+      : context_id(g_next_context_id.fetch_add(1ull, std::memory_order_relaxed)),
+        module_id(mod_id),
+        dev(gaudirt::Device::open(mod_id)),
+        stream(*dev, gaudirt::StreamKind::Compute, 0u),
+        cache(*dev, std::move(opts)),
+        sram(dev->sram_arena()) {}
+
+  ~GrtContextImpl() {
+    try {
+      if (stream.is_capturing()) {
+        stream.abort_capture();
+      }
+      capture.reset();
+      stream.sync();
+    } catch (...) {
+    }
+    completed_seq = submit_seq;
+    inflight.clear();
+    live_buffers.clear();
+    hbm_allocated_bytes = 0u;
+  }
+
+  void unregister_buffer(uint64_t addr, size_t bytes, const GrtBufferImpl* tag) noexcept {
+    auto it = live_buffers.find(addr);
+    if (it != live_buffers.end() && it->second.tag == tag) {
+      live_buffers.erase(it);
+    }
+    hbm_allocated_bytes =
+        (hbm_allocated_bytes >= bytes) ? (hbm_allocated_bytes - bytes) : 0u;
+  }
+
+  std::vector<std::shared_ptr<GrtBufferImpl>> find_overlapping_buffers(
+      uint64_t addr, size_t bytes) {
+    std::vector<std::shared_ptr<GrtBufferImpl>> out;
+    if (addr == 0ull || bytes == 0u || live_buffers.empty()) return out;
+    const uint64_t end = (bytes > std::numeric_limits<uint64_t>::max() - addr)
+                             ? std::numeric_limits<uint64_t>::max()
+                             : (addr + bytes);
+    auto it = live_buffers.upper_bound(addr);
+    if (it != live_buffers.begin()) --it;
+    while (it != live_buffers.end() && it->first < end) {
+      if (auto sp = it->second.wp.lock()) {
+        if (intervals_overlap_u64(sp->base_addr, sp->size, addr, bytes)) {
+          out.push_back(std::move(sp));
+        }
+        ++it;
+      } else {
+        it = live_buffers.erase(it);
+      }
+    }
+    return out;
+  }
+
+  std::shared_ptr<GrtBufferImpl> find_containing_buffer(uint64_t addr) {
+    auto hits = find_overlapping_buffers(addr, 1u);
+    return hits.empty() ? nullptr : std::move(hits.front());
+  }
+
+  bool has_active_lease_overlap(uint64_t addr, size_t bytes,
+                                const GrtLeaseState* ignore_owner = nullptr) const {
+    for (const auto& c : active_leases) {
+      if (c.owner == ignore_owner) continue;
+      if (intervals_overlap_u64(c.addr, c.bytes, addr, bytes)) return true;
+    }
+    return false;
+  }
+
+  void release_lease_claim(const GrtLeaseState* owner) noexcept {
+    active_leases.erase(
+        std::remove_if(active_leases.begin(), active_leases.end(),
+                       [owner](const ActiveLeaseClaim& c) { return c.owner == owner; }),
+        active_leases.end());
+  }
+
+  void update_lease_claim(const GrtLeaseState* owner, uint64_t addr, size_t bytes) {
+    release_lease_claim(owner);
+    if (bytes > 0u) {
+      active_leases.push_back(ActiveLeaseClaim{owner, addr, bytes});
+    }
+  }
+
+  void reap_completed() {
+    while (!inflight.empty() && inflight.front().ev.is_complete()) {
+      completed_seq = inflight.front().seq;
+      inflight.pop_front();
+    }
+  }
+
+  void wait_for_readback(uint64_t addr, size_t bytes) {
+    auto bufs = find_overlapping_buffers(addr, bytes);
+    if (!bufs.empty()) {
+      for (const auto& b : bufs) {
+        if (b->last_write_ev.valid()) b->last_write_ev.sync();
+      }
+    } else if (last_compute_ev.valid()) {
+      last_compute_ev.sync();
+    }
+    reap_completed();
+  }
+
+  void wait_for_host_write(uint64_t addr, size_t bytes) {
+    auto bufs = find_overlapping_buffers(addr, bytes);
+    if (!bufs.empty()) {
+      for (const auto& b : bufs) {
+        if (b->last_use_ev.valid()) b->last_use_ev.sync();
+      }
+    } else if (last_compute_ev.valid()) {
+      last_compute_ev.sync();
+    }
+    reap_completed();
+  }
+
+  gaudirt::Event record_submission(const std::vector<uint64_t>& read_addrs,
+                                   const std::vector<uint64_t>& write_addrs,
+                                   std::vector<gaudirt::Buffer> temp_bufs = {}) {
+    gaudirt::Event ev = stream.record();
+    ++submit_seq;
+    last_compute_ev = ev;
+
+    std::vector<std::shared_ptr<GrtBufferImpl>> kept;
+    auto retain_addr = [&](uint64_t addr, bool is_write) {
+      if (addr == 0ull) return;
+      if (auto sp = find_containing_buffer(addr)) {
+        sp->last_use_ev = ev;
+        if (is_write) sp->last_write_ev = ev;
+        push_unique_buf(kept, std::move(sp));
+      }
+    };
+    for (uint64_t a : read_addrs) retain_addr(a, /*is_write=*/false);
+    for (uint64_t a : write_addrs) retain_addr(a, /*is_write=*/true);
+
+    inflight.push_back(InflightSubmission{
+        submit_seq, ev, std::move(kept), {}, std::move(temp_bufs)});
+    reap_completed();
+    if (inflight.size() > kMaxInflightSubmissions) {
+      if (inflight.front().ev.valid()) inflight.front().ev.sync();
+      reap_completed();
+    }
+    return ev;
+  }
+
+  gaudirt::Event record_graph_submission(
+      const std::vector<std::shared_ptr<GrtBufferImpl>>& fixed_reads,
+      const std::vector<std::shared_ptr<GrtBufferImpl>>& fixed_writes,
+      const std::vector<std::shared_ptr<ExternalPin>>& fixed_exts,
+      const std::unordered_map<uint32_t, TrackedPatchSlot>& patches) {
+    gaudirt::Event ev = stream.record();
+    ++submit_seq;
+    last_compute_ev = ev;
+
+    std::vector<std::shared_ptr<GrtBufferImpl>> kept;
+    std::vector<std::shared_ptr<ExternalPin>> kept_exts = fixed_exts;
+    auto retain_buf = [&](const std::shared_ptr<GrtBufferImpl>& sp, bool is_write) {
+      if (!sp) return;
+      sp->last_use_ev = ev;
+      if (is_write) sp->last_write_ev = ev;
+      push_unique_buf(kept, sp);
+    };
+    for (const auto& b : fixed_reads) retain_buf(b, /*is_write=*/false);
+    for (const auto& b : fixed_writes) retain_buf(b, /*is_write=*/true);
+    for (const auto& kv : patches) {
+      const auto& ps = kv.second;
+      if (ps.bound_buf) {
+        retain_buf(ps.bound_buf, ps.is_write);
+      } else if (ps.current_addr != 0ull) {
+        retain_buf(find_containing_buffer(ps.current_addr), ps.is_write);
+      }
+      if (ps.bound_ext) {
+        kept_exts.push_back(ps.bound_ext);
+      }
+    }
+
+    inflight.push_back(InflightSubmission{
+        submit_seq, ev, std::move(kept), std::move(kept_exts), {}});
+    reap_completed();
+    if (inflight.size() > kMaxInflightSubmissions) {
+      if (inflight.front().ev.valid()) inflight.front().ev.sync();
+      reap_completed();
+    }
+    return ev;
+  }
+
+  void track_op_operands(const grt_operand_span_t* read_spans, size_t num_reads,
+                         const grt_operand_span_t* write_spans, size_t num_writes,
+                         size_t op_sram_bytes) {
+    if (stream.is_capturing()) {
+      capture.peak_sram_bytes = std::max(capture.peak_sram_bytes, sram.used() + op_sram_bytes);
+      auto track_one = [&](const grt_operand_span_t& sp, bool is_write) {
+        const grt_addr_t& r = sp.addr;
+        if (r.patch_id != 0u) {
+          if (r.patch_offset < 0ll) {
+            throw std::invalid_argument("PatchParam byte offset must be >= 0");
+          }
+          auto it = capture.patches.find(r.patch_id);
+          if (it != capture.patches.end()) {
+            it->second.touched = true;
+            if (is_write) it->second.is_write = true;
+            const size_t need = checked_add_sz(
+                static_cast<size_t>(r.patch_offset), sp.bytes, "PatchParam span");
+            if (need > it->second.min_required_bytes) {
+              it->second.min_required_bytes = need;
+            }
+          }
+        } else if (r.addr != 0ull) {
+          if (auto buf = find_containing_buffer(r.addr)) {
+            if (is_write) {
+              push_unique_buf(capture.fixed_write_bufs, std::move(buf));
+            } else {
+              push_unique_buf(capture.fixed_read_bufs, std::move(buf));
+            }
+          }
+        }
+      };
+      for (size_t i = 0; i < num_reads; ++i) track_one(read_spans[i], /*is_write=*/false);
+      for (size_t i = 0; i < num_writes; ++i) track_one(write_spans[i], /*is_write=*/true);
+      return;
+    }
+
+    std::vector<uint64_t> reads;
+    std::vector<uint64_t> writes;
+    reads.reserve(num_reads);
+    writes.reserve(num_writes);
+    for (size_t i = 0; i < num_reads; ++i) {
+      if (read_spans[i].addr.addr != 0ull) reads.push_back(read_spans[i].addr.addr);
+    }
+    for (size_t i = 0; i < num_writes; ++i) {
+      if (write_spans[i].addr.addr != 0ull) writes.push_back(write_spans[i].addr.addr);
+    }
+    record_submission(reads, writes);
+  }
+
+  void sync() {
+    stream.sync();
+    completed_seq = submit_seq;
+    inflight.clear();
+  }
+};
+
+GrtBufferImpl::~GrtBufferImpl() {
+  if (auto sp = owner_weak.lock()) {
+    sp->unregister_buffer(base_addr, size, this);
+  }
+}
+
+}  // namespace
+
+struct grt_context_t {
+  std::shared_ptr<GrtContextImpl> impl;
+};
+
+struct grt_buffer_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  std::shared_ptr<GrtBufferImpl> impl;
+};
+
+struct grt_lease_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  std::shared_ptr<GrtBufferImpl> pinned_buf;
+  std::shared_ptr<GrtLeaseState> state;
+
+  ~grt_lease_t() {
+    if (state) {
+      state->alive.store(false, std::memory_order_release);
+    }
+    if (owner && state) {
+      if (state->addr != 0ull && state->bytes > 0u) {
+        try {
+          owner->wait_for_host_write(state->addr, state->bytes);
+        } catch (...) {
+        }
+      }
+      owner->release_lease_claim(state.get());
+      try {
+        owner->reap_completed();
+      } catch (...) {
+      }
+    }
+  }
+};
+
+struct grt_graph_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  gaudirt::GraphExec exec;
+  size_t peak_capture_sram_bytes = 0;
+  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_read_bufs;
+  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
+  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::vector<RecordedLeaseDep> recorded_leases;
+  std::unordered_map<uint32_t, TrackedPatchSlot> patches;
+};
+
+// =============================================================================
+// C++20 Peer Frontend Interop Bridge (`gaudirt/c_interop.hpp`)
+// =============================================================================
+
+namespace gaudirt::capi {
+
+namespace {
+GrtContextImpl& require_ctx(grt_context_t* ctx, const char* fn) {
+  if (!ctx || !ctx->impl) {
+    throw std::invalid_argument(std::string(fn) + ": grt_context_t is null");
+  }
+  return *ctx->impl;
+}
+}  // namespace
+
+Device& device(grt_context_t* ctx) {
+  return *require_ctx(ctx, "gaudirt::capi::device").dev;
+}
+
+Stream& stream(grt_context_t* ctx) {
+  return require_ctx(ctx, "gaudirt::capi::stream").stream;
+}
+
+ops::KernelCache& kernel_cache(grt_context_t* ctx) {
+  return require_ctx(ctx, "gaudirt::capi::kernel_cache").cache;
+}
+
+SramArena& sram_arena(grt_context_t* ctx) {
+  return require_ctx(ctx, "gaudirt::capi::sram_arena").sram;
+}
+
+Event record_submission(grt_context_t* ctx,
+                        const std::vector<uint64_t>& read_addrs,
+                        const std::vector<uint64_t>& write_addrs,
+                        std::vector<Buffer> temp_bufs) {
+  return require_ctx(ctx, "gaudirt::capi::record_submission")
+      .record_submission(read_addrs, write_addrs, std::move(temp_bufs));
+}
+
+void track_op(grt_context_t* ctx,
+              const std::vector<grt_operand_span_t>& read_spans,
+              const std::vector<grt_operand_span_t>& write_spans,
+              size_t op_sram_bytes) {
+  require_ctx(ctx, "gaudirt::capi::track_op")
+      .track_op_operands(read_spans.data(), read_spans.size(),
+                         write_spans.data(), write_spans.size(),
+                         op_sram_bytes);
+}
+
+void wait_for_host_write(grt_context_t* ctx, uint64_t addr, size_t bytes) {
+  require_ctx(ctx, "gaudirt::capi::wait_for_host_write").wait_for_host_write(addr, bytes);
+}
+
+void wait_for_readback(grt_context_t* ctx, uint64_t addr, size_t bytes) {
+  require_ctx(ctx, "gaudirt::capi::wait_for_readback").wait_for_readback(addr, bytes);
+}
+
+}  // namespace gaudirt::capi
+
+// =============================================================================
+// Pure C11 Shared Native Runtime ABI (`gaudirt/c_api.h`)
+// =============================================================================
+
+extern "C" {
+
+const char* grt_last_error(void) {
+  return g_last_error.c_str();
+}
+
+int32_t grt_context_create(uint32_t module_id,
+                           const char* aot_dir,
+                           const char* include_dir,
+                           const char* cache_dir,
+                           grt_context_t** out_ctx) {
+  clear_last_error();
+  if (!out_ctx) {
+    set_last_error("grt_context_create: out_ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_ctx = nullptr;
+  try {
+    gaudirt::ops::KernelCacheOptions opts{};
+    if (aot_dir && aot_dir[0] != '\0') opts.aot_kernel_dir = aot_dir;
+    if (include_dir && include_dir[0] != '\0') opts.include_dir = include_dir;
+    if (cache_dir && cache_dir[0] != '\0') opts.jit_cache_dir = cache_dir;
+    auto impl = std::make_shared<GrtContextImpl>(module_id, std::move(opts));
+    *out_ctx = new grt_context_t{std::move(impl)};
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_ctx) {
+    set_last_error("grt_context_retain: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_ctx = nullptr;
+  try {
+    ctx->impl->handle_refcount.fetch_add(1u, std::memory_order_relaxed);
+    *out_ctx = new grt_context_t{ctx->impl};
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    ctx->impl->handle_refcount.fetch_sub(1u, std::memory_order_relaxed);
+    return translate_exception(e);
+  }
+}
+
+void grt_context_destroy(grt_context_t* ctx) {
+  if (!ctx) return;
+  if (ctx->impl) {
+    const uint32_t prev = ctx->impl->handle_refcount.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev == 1u) {
+      try {
+        if (ctx->impl->stream.is_capturing()) {
+          ctx->impl->stream.abort_capture();
+          ctx->impl->capture.reset();
+        }
+        ctx->impl->sync();
+      } catch (...) {
+      }
+    }
+  }
+  delete ctx;
+}
+
+uint64_t grt_context_id(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? ctx->impl->context_id : 0ull;
+}
+
+uint32_t grt_context_module_id(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? ctx->impl->module_id : 0u;
+}
+
+uint32_t grt_context_handle_count(const grt_context_t* ctx) {
+  return (ctx && ctx->impl)
+             ? ctx->impl->handle_refcount.load(std::memory_order_acquire)
+             : 0u;
+}
+
+int32_t grt_context_sync(grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_context_sync: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    ctx->impl->sync();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+uint64_t grt_context_last_submit_seq(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? ctx->impl->submit_seq : 0ull;
+}
+
+uint64_t grt_context_poll_completed_seq(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return 0ull;
+  try {
+    ctx->impl->reap_completed();
+  } catch (...) {
+  }
+  return ctx->impl->completed_seq;
+}
+
+uint64_t grt_context_sram_capacity(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->sram.capacity()) : 0ull;
+}
+
+uint64_t grt_context_sram_used(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->sram.used()) : 0ull;
+}
+
+uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->hbm_allocated_bytes) : 0ull;
+}
+
+uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->hbm_peak_bytes) : 0ull;
+}
+
+int32_t grt_context_is_capturing(const grt_context_t* ctx) {
+  return (ctx && ctx->impl && ctx->impl->stream.is_capturing()) ? 1 : 0;
+}
+
+uint64_t grt_context_capture_id(const grt_context_t* ctx) {
+  return (ctx && ctx->impl && ctx->impl->stream.is_capturing())
+             ? ctx->impl->capture.capture_id
+             : 0ull;
+}
+
+uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->stream.captured_tpc_ops()) : 0ull;
+}
+
+uint64_t grt_context_captured_mme_ops(const grt_context_t* ctx) {
+  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->stream.captured_mme_ops()) : 0ull;
+}
+
+int32_t grt_context_pin_external(grt_context_t* ctx,
+                                 uint64_t expected_capture_id,
+                                 void* opaque,
+                                 grt_release_fn_t release_fn) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !release_fn) {
+    set_last_error("grt_context_pin_external: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    if (expected_capture_id != 0ull) {
+      if (!c.stream.is_capturing() || c.capture.capture_id != expected_capture_id) {
+        throw std::invalid_argument(
+            "grt_context_pin_external: expected_capture_id does not match active capture");
+      }
+      c.capture.fixed_exts.push_back(std::make_shared<ExternalPin>(opaque, release_fn));
+      return GRT_OK;
+    }
+    if (c.stream.is_capturing()) {
+      throw std::invalid_argument(
+          "grt_context_pin_external: context is capturing; pass active capture_id");
+    }
+    auto pin = std::make_shared<ExternalPin>(opaque, release_fn);
+    if (!c.inflight.empty()) {
+      c.inflight.back().keep_externals.push_back(std::move(pin));
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_context_track_op(grt_context_t* ctx,
+                             const grt_operand_span_t* read_spans,
+                             size_t num_reads,
+                             const grt_operand_span_t* write_spans,
+                             size_t num_writes,
+                             size_t op_sram_bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_context_track_op: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if ((num_reads > 0u && !read_spans) || (num_writes > 0u && !write_spans)) {
+    set_last_error("grt_context_track_op: null span array with non-zero count");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    ctx->impl->track_op_operands(read_spans, num_reads, write_spans, num_writes, op_sram_bytes);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_buf) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_buf) {
+    set_last_error("grt_buffer_alloc: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_buf = nullptr;
+  try {
+    if (bytes == 0u) {
+      throw std::invalid_argument("grt_buffer_alloc: bytes must be > 0");
+    }
+    auto& c = *ctx->impl;
+    c.reap_completed();
+    auto bimpl = std::make_shared<GrtBufferImpl>(ctx->impl, c.dev->alloc_hbm(bytes));
+    c.live_buffers[bimpl->base_addr] = LiveBufEntry{bimpl.get(), bimpl};
+    c.hbm_allocated_bytes += bimpl->size;
+    if (c.hbm_allocated_bytes > c.hbm_peak_bytes) {
+      c.hbm_peak_bytes = c.hbm_allocated_bytes;
+    }
+    *out_buf = new grt_buffer_t{ctx->impl, std::move(bimpl)};
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_buffer_free(grt_buffer_t* buf) {
+  if (!buf) return;
+  auto owner = buf->owner;
+  delete buf;
+  if (owner) {
+    try {
+      owner->reap_completed();
+    } catch (...) {
+    }
+  }
+}
+
+uint64_t grt_buffer_addr(const grt_buffer_t* buf) {
+  return (buf && buf->impl) ? buf->impl->base_addr : 0ull;
+}
+
+size_t grt_buffer_size(const grt_buffer_t* buf) {
+  return (buf && buf->impl) ? buf->impl->size : 0u;
+}
+
+int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && !src)) {
+    set_last_error("grt_copy_h2d: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (bytes > 0u) {
+      auto& c = *ctx->impl;
+      if (c.has_active_lease_overlap(dst_addr, bytes)) {
+        throw std::invalid_argument(
+            "grt_copy_h2d: destination overlaps an active exclusive workspace lease");
+      }
+      c.wait_for_host_write(dst_addr, bytes);
+      c.dev->copy_h2d(dst_addr, src, bytes);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && !dst)) {
+    set_last_error("grt_copy_d2h: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (bytes > 0u) {
+      auto& c = *ctx->impl;
+      c.wait_for_readback(src_addr, bytes);
+      c.dev->copy_d2h(dst, src_addr, bytes);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || dst_addr == 0ull) {
+    set_last_error("grt_memset_u32: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (bytes > 0u) {
+      auto& c = *ctx->impl;
+      if (c.has_active_lease_overlap(dst_addr, bytes)) {
+        throw std::invalid_argument(
+            "grt_memset_u32: destination overlaps an active exclusive workspace lease");
+      }
+      c.wait_for_host_write(dst_addr, bytes);
+      c.dev->memset_u32(dst_addr, value, bytes);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || src_addr == 0ull))) {
+    set_last_error("grt_copy_d2d: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (bytes == 0u || dst_addr == src_addr) return GRT_OK;
+    auto& c = *ctx->impl;
+    if (c.has_active_lease_overlap(dst_addr, bytes)) {
+      throw std::invalid_argument(
+          "grt_copy_d2d: destination overlaps an active exclusive workspace lease");
+    }
+    // Chunk into <= 512 MiB 2D EDMA transfers (rows striped across all 5 EDMA engines).
+    constexpr size_t kMaxChunk = 512ull * 1024ull * 1024ull;
+    constexpr uint32_t kRowStripe = 4096u;
+    size_t off = 0u;
+    while (off < bytes) {
+      const size_t rem = bytes - off;
+      const size_t chunk = std::min(rem, kMaxChunk);
+      const size_t full_rows = chunk / kRowStripe;
+      if (full_rows > 0u) {
+        gaudirt::EdmaCopy2DParams ep{};
+        ep.dst = gaudirt::AddrRef(dst_addr + off);
+        ep.src = gaudirt::AddrRef(src_addr + off);
+        ep.row_bytes = kRowStripe;
+        ep.rows = static_cast<uint32_t>(full_rows);
+        c.stream.edma_copy_2d(ep);
+        off += full_rows * kRowStripe;
+      } else {
+        gaudirt::EdmaCopy2DParams ep{};
+        ep.dst = gaudirt::AddrRef(dst_addr + off);
+        ep.src = gaudirt::AddrRef(src_addr + off);
+        ep.row_bytes = static_cast<uint32_t>(chunk);
+        ep.rows = 1u;
+        c.stream.edma_copy_2d(ep);
+        off += chunk;
+      }
+    }
+    const grt_operand_span_t rd{grt_addr_t{src_addr, 0ull, 0u, 0ll}, bytes};
+    const grt_operand_span_t wr{grt_addr_t{dst_addr, 0ull, 0u, 0ll}, bytes};
+    c.track_op_operands(&rd, 1u, &wr, 1u, 0u);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_lease_create(grt_context_t* ctx,
+                         uint64_t addr,
+                         size_t bytes,
+                         grt_lease_t** out_lease) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_lease || addr == 0ull) {
+    set_last_error("grt_lease_create: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_lease = nullptr;
+  try {
+    auto& c = *ctx->impl;
+    if (bytes > 0u && c.has_active_lease_overlap(addr, bytes)) {
+      throw std::invalid_argument(
+          "grt_lease_create: workspace range overlaps an active exclusive lease; "
+          "give concurrent owners disjoint workspace buffers or byte_slice() ranges, "
+          "or destroy the previous owner first");
+    }
+    auto st = std::make_shared<GrtLeaseState>();
+    st->addr = addr;
+    st->bytes = bytes;
+    if (bytes > 0u) {
+      c.active_leases.push_back(ActiveLeaseClaim{st.get(), addr, bytes});
+    }
+    auto handle = std::make_unique<grt_lease_t>();
+    handle->owner = ctx->impl;
+    handle->pinned_buf = c.find_containing_buffer(addr);
+    handle->state = std::move(st);
+    *out_lease = handle.release();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_lease_update(grt_lease_t* lease, size_t new_bytes, uint32_t bump_epoch) {
+  clear_last_error();
+  if (!lease || !lease->owner || !lease->state) {
+    set_last_error("grt_lease_update: null lease");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *lease->owner;
+    if (new_bytes > 0u &&
+        c.has_active_lease_overlap(lease->state->addr, new_bytes, lease->state.get())) {
+      throw std::invalid_argument(
+          "grt_lease_update: resized workspace range overlaps another active exclusive lease");
+    }
+    lease->state->bytes = new_bytes;
+    c.update_lease_claim(lease->state.get(), lease->state->addr, new_bytes);
+    if (bump_epoch != 0u) {
+      lease->state->topology_epoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+uint64_t grt_lease_epoch(const grt_lease_t* lease) {
+  return (lease && lease->state) ? lease->state->topology_epoch.load(std::memory_order_acquire) : 0ull;
+}
+
+int32_t grt_lease_wait_and_copy_h2d(grt_lease_t* lease,
+                                    const void* src,
+                                    size_t copy_bytes,
+                                    size_t drain_bytes) {
+  clear_last_error();
+  if (!lease || !lease->owner || !lease->state || (copy_bytes > 0u && !src)) {
+    set_last_error("grt_lease_wait_and_copy_h2d: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *lease->owner;
+    const size_t to_drain = std::max(drain_bytes, std::max(copy_bytes, lease->state->bytes));
+    if (to_drain > 0u) {
+      c.wait_for_host_write(lease->state->addr, to_drain);
+    }
+    if (copy_bytes > 0u) {
+      c.dev->copy_h2d(lease->state->addr, src, copy_bytes);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_lease_attach_to_capture(grt_context_t* ctx, grt_lease_t* lease) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !lease || !lease->owner || !lease->state) {
+    set_last_error("grt_lease_attach_to_capture: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (ctx->impl.get() != lease->owner.get()) {
+      throw std::invalid_argument(
+          "grt_lease_attach_to_capture: lease belongs to a different native GaudiContext");
+    }
+    auto& c = *ctx->impl;
+    if (!c.stream.is_capturing()) {
+      throw std::invalid_argument("grt_lease_attach_to_capture: context is not capturing");
+    }
+    c.capture.recorded_leases.push_back(RecordedLeaseDep{
+        lease->state, lease->state->topology_epoch.load(std::memory_order_acquire)});
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_lease_destroy(grt_lease_t* lease) {
+  delete lease;
+}
+
+int32_t grt_capture_begin(grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_capture_begin: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    c.stream.begin_capture();
+    c.capture.reset();
+    c.capture.capture_id = g_next_capture_id.fetch_add(1ull, std::memory_order_relaxed);
+    c.capture.peak_sram_bytes = c.sram.used();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_capture_param_addr(grt_context_t* ctx,
+                               uint64_t initial_addr,
+                               grt_addr_t* out_param) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_param) {
+    set_last_error("grt_capture_param_addr: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    gaudirt::AddrRef ref = c.stream.param_addr(initial_addr);
+    TrackedPatchSlot ps{};
+    ps.slot = ref.slot();
+    ps.current_addr = initial_addr;
+    if (initial_addr != 0ull) {
+      ps.bound_buf = c.find_containing_buffer(initial_addr);
+    }
+    c.capture.patches[ref.patch_id] = std::move(ps);
+
+    out_param->addr = ref.addr;
+    out_param->graph_id = ref.graph_id;
+    out_param->patch_id = ref.patch_id;
+    out_param->patch_offset = ref.patch_offset;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_graph) {
+    set_last_error("grt_capture_end: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_graph = nullptr;
+  try {
+    auto& c = *ctx->impl;
+    ActiveCaptureState cap = std::move(c.capture);
+    c.capture.reset();
+    gaudirt::GraphExec exec = c.stream.end_capture();
+
+    auto g = std::make_unique<grt_graph_t>();
+    g->owner = ctx->impl;
+    g->exec = std::move(exec);
+    g->peak_capture_sram_bytes = cap.peak_sram_bytes;
+    g->fixed_read_bufs = std::move(cap.fixed_read_bufs);
+    g->fixed_write_bufs = std::move(cap.fixed_write_bufs);
+    g->fixed_exts = std::move(cap.fixed_exts);
+    g->recorded_leases = std::move(cap.recorded_leases);
+    g->patches = std::move(cap.patches);
+    *out_graph = g.release();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_capture_abort(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return;
+  ctx->impl->stream.abort_capture();
+  ctx->impl->capture.reset();
+}
+
+int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
+                                   grt_addr_t param,
+                                   uint64_t new_addr,
+                                   size_t buffer_bytes,
+                                   void* external_opaque,
+                                   grt_release_fn_t external_release_fn) {
+  clear_last_error();
+  if (!graph || !graph->owner) {
+    set_last_error("grt_graph_set_addr_checked: null graph");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (param.patch_id == 0u || param.graph_id == 0ull) {
+      throw std::invalid_argument("grt_graph_set_addr: param is not a valid PatchParam");
+    }
+    if (param.patch_offset != 0ll) {
+      throw std::invalid_argument(
+          "grt_graph_set_addr: must bind the root PatchParam (patch_offset == 0), not a sliced view");
+    }
+    auto it = graph->patches.find(param.patch_id);
+    if (it == graph->patches.end() || it->second.slot.graph_id != param.graph_id) {
+      throw std::invalid_argument("grt_graph_set_addr: PatchParam does not belong to this graph");
+    }
+
+    auto managed = (new_addr != 0ull) ? graph->owner->find_containing_buffer(new_addr) : nullptr;
+    const size_t req_bytes = it->second.min_required_bytes;
+    if (req_bytes > 0u) {
+      if (new_addr == 0ull) {
+        throw std::invalid_argument("grt_graph_set_addr: cannot bind null address to active PatchSlot");
+      }
+      if (managed) {
+        const size_t m_avail = managed_avail_bytes(managed, new_addr);
+        const size_t eff_avail = (buffer_bytes > 0u) ? std::min(m_avail, buffer_bytes) : m_avail;
+        if (eff_avail < req_bytes) {
+          std::ostringstream oss;
+          oss << "grt_graph_set_addr: buffer too small for PatchSlot #" << param.patch_id
+              << " (have " << eff_avail << " bytes, graph requires >= " << req_bytes << " bytes)";
+          throw std::invalid_argument(oss.str());
+        }
+      } else if (buffer_bytes > 0u && buffer_bytes < req_bytes) {
+        std::ostringstream oss;
+        oss << "grt_graph_set_addr: external buffer too small for PatchSlot #" << param.patch_id
+            << " (have " << buffer_bytes << " bytes, graph requires >= " << req_bytes << " bytes)";
+        throw std::invalid_argument(oss.str());
+      }
+    }
+
+    const gaudirt::PatchSlot slot{param.graph_id, param.patch_id};
+    graph->exec.set_addr(slot, new_addr);
+
+    it->second.current_addr = new_addr;
+    it->second.bound_bytes = buffer_bytes;
+    it->second.bound_buf = std::move(managed);
+    it->second.bound_ext = external_release_fn
+                               ? std::make_shared<ExternalPin>(external_opaque, external_release_fn)
+                               : nullptr;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_graph_set_addr(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr) {
+  return grt_graph_set_addr_checked(graph, param, new_addr, 0u, nullptr, nullptr);
+}
+
+uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param) {
+  if (!graph || param.patch_id == 0u) return 0ull;
+  auto it = graph->patches.find(param.patch_id);
+  if (it == graph->patches.end() || it->second.slot.graph_id != param.graph_id) return 0ull;
+  return static_cast<uint64_t>(it->second.min_required_bytes);
+}
+
+int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !graph || !graph->owner) {
+    set_last_error("grt_graph_launch: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (graph->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_graph_launch: graph belongs to a different native GaudiContext");
+    }
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      throw std::runtime_error("grt_graph_launch: cannot launch GraphExec during active capture");
+    }
+
+    // 1. Verify all attached workspace leases remain alive at their captured topology epoch.
+    for (const auto& dep : graph->recorded_leases) {
+      auto lease = dep.lease.lock();
+      if (!lease || !lease->alive.load(std::memory_order_acquire)) {
+        throw std::runtime_error(
+            "grt_graph_launch: recorded workspace lease was destroyed or released; "
+            "re-capture outer graph");
+      }
+      const uint64_t cur_epoch = lease->topology_epoch.load(std::memory_order_acquire);
+      if (cur_epoch != dep.expected_epoch) {
+        std::ostringstream oss;
+        oss << "grt_graph_launch: recorded workspace lease topology changed (captured epoch="
+            << dep.expected_epoch << ", current epoch=" << cur_epoch
+            << "); structural updates require re-capturing the outer graph";
+        throw std::runtime_error(oss.str());
+      }
+    }
+
+    // 2. Verify all touched PatchSlots hold valid buffers covering their full required byte span.
+    for (const auto& kv : graph->patches) {
+      const auto& ps = kv.second;
+      if (!ps.touched || ps.min_required_bytes == 0u) continue;
+      if (ps.current_addr == 0ull) {
+        std::ostringstream oss;
+        oss << "grt_graph_launch: PatchSlot #" << kv.first << " is unbound (addr == 0)";
+        throw std::invalid_argument(oss.str());
+      }
+      if (ps.bound_buf) {
+        const size_t m_avail = managed_avail_bytes(ps.bound_buf, ps.current_addr);
+        const size_t eff_avail = (ps.bound_bytes > 0u) ? std::min(m_avail, ps.bound_bytes) : m_avail;
+        if (eff_avail < ps.min_required_bytes) {
+          std::ostringstream oss;
+          oss << "grt_graph_launch: PatchSlot #" << kv.first << " bound buffer too small (have "
+              << eff_avail << " bytes, graph requires >= " << ps.min_required_bytes << " bytes)";
+          throw std::invalid_argument(oss.str());
+        }
+      } else if (ps.bound_bytes > 0u && ps.bound_bytes < ps.min_required_bytes) {
+        std::ostringstream oss;
+        oss << "grt_graph_launch: PatchSlot #" << kv.first << " external buffer too small (have "
+            << ps.bound_bytes << " bytes, graph requires >= " << ps.min_required_bytes << " bytes)";
+        throw std::invalid_argument(oss.str());
+      }
+    }
+
+    c.stream.launch(graph->exec);
+    c.record_graph_submission(
+        graph->fixed_read_bufs, graph->fixed_write_bufs, graph->fixed_exts, graph->patches);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats) {
+  clear_last_error();
+  if (!graph || !out_stats) {
+    set_last_error("grt_graph_stats: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  out_stats->num_mme_ops = static_cast<uint64_t>(graph->exec.num_mme_ops());
+  out_stats->num_tpc_ops = static_cast<uint64_t>(graph->exec.num_tpc_ops());
+  out_stats->num_edma_ops = static_cast<uint64_t>(graph->exec.num_edma_ops());
+  out_stats->num_virtual_sob_waits = static_cast<uint64_t>(graph->exec.num_virtual_sob_waits());
+  out_stats->immutable_blob_bytes = static_cast<uint64_t>(graph->exec.immutable_blob_bytes());
+  out_stats->patched_blob_bytes = static_cast<uint64_t>(graph->exec.patched_blob_bytes());
+  out_stats->peak_capture_sram_bytes = static_cast<uint64_t>(graph->peak_capture_sram_bytes);
+  return GRT_OK;
+}
+
+void grt_graph_destroy(grt_graph_t* graph) {
+  delete graph;
+}
+
+}  // extern "C"
