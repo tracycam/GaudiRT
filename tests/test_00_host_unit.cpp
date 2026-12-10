@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <list>
 #include <memory>
@@ -954,29 +956,106 @@ int main() {
     ntb_fp8.N = 252;
     CHECK(build_gemm_activations(ntb_fp8).size() == 2u);  // Unaligned FP8: K-chunked!
 
-    // 6g. Dual-blob atomic patching (Compute + EDMA sharing one PatchSlot)
-    std::vector<uint8_t> comp_blob(16, 0xAA);
+    // 6g. Tri-domain atomic patching (MME + TPC + EDMA sharing one PatchSlot)
+    std::vector<uint8_t> mme_blob(16, 0x99);
+    std::vector<uint8_t> tpc_blob(16, 0xAA);
     std::vector<uint8_t> edma_blob(16, 0xBB);
-    std::vector<AddrPatchTarget> dual_patches = {
-        AddrPatchTarget{1, 0, 0, 4, PatchBlobKind::Compute},
+    std::array<std::vector<uint8_t>*, kNumEngineBlobDomains> tri_blobs{
+        &mme_blob, &tpc_blob, &edma_blob};
+    std::vector<AddrPatchTarget> tri_patches = {
+        AddrPatchTarget{1, 512, 0, 4, PatchBlobKind::Mme},
+        AddrPatchTarget{1, 0, 0, 4, PatchBlobKind::Tpc},
         AddrPatchTarget{1, -4096, 8, 12, PatchBlobKind::Edma},
     };
-    auto dual_bounds = build_slot_offset_bounds(2, dual_patches);
-    apply_addr_patches_atomic(comp_blob, &edma_blob, 1, 8192ull, dual_bounds[1], dual_patches);
-    uint64_t cv = 0, ev = 0;
-    std::memcpy(&cv, comp_blob.data() + 0, 8);
+    auto tri_bounds = build_slot_offset_bounds(2, tri_patches);
+    apply_addr_patches_atomic(tri_blobs, 1, 8192ull, tri_bounds[1], tri_patches);
+    uint64_t mv = 0, tv = 0, ev = 0;
+    std::memcpy(&mv, mme_blob.data() + 0, 8);
+    std::memcpy(&tv, tpc_blob.data() + 0, 8);
     std::memcpy(&ev, edma_blob.data() + 8, 8);
-    CHECK(cv == 8192ull && ev == 4096ull);
+    CHECK(mv == 8704ull && tv == 8192ull && ev == 4096ull);
 
-    const auto comp_snap = comp_blob;
+    const auto mme_snap = mme_blob;
+    const auto tpc_snap = tpc_blob;
     const auto edma_snap = edma_blob;
-    bool threw_dual = false;
+    bool threw_tri = false;
     try {
-      apply_addr_patches_atomic(comp_blob, &edma_blob, 1, 2048ull, dual_bounds[1], dual_patches);
+      apply_addr_patches_atomic(tri_blobs, 1, 2048ull, tri_bounds[1], tri_patches);
     } catch (const std::invalid_argument&) {
-      threw_dual = true;
+      threw_tri = true;
     }
-    CHECK(threw_dual && comp_blob == comp_snap && edma_blob == edma_snap);
+    CHECK(threw_tri && mme_blob == mme_snap && tpc_blob == tpc_snap && edma_blob == edma_snap);
+
+    // 6h. Host NUMA sysfs parser & ScopedNumaPreferred RAII policy guard
+    CHECK(parse_numa_node_string("0\n") == 0);
+    CHECK(parse_numa_node_string(" 1\r\n") == 1);
+    CHECK(parse_numa_node_string("7") == 7);
+    CHECK(parse_numa_node_string("-1\n") == -1);
+    CHECK(parse_numa_node_string("") == -1);
+    CHECK(parse_numa_node_string("   \n") == -1);
+    CHECK(parse_numa_node_string("abc") == -1);
+    CHECK(parse_numa_node_string("0abc") == -1);
+    CHECK(parse_numa_node_string("1024") == -1);
+
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_root =
+          fs::temp_directory_path() / ("gaudirt_numa_test_" + std::to_string(std::rand()));
+      const fs::path dev0 = tmp_root / "0000:19:00.0";
+      const fs::path dev1 = tmp_root / "0000:81:00.0";
+      fs::create_directories(dev0);
+      fs::create_directories(dev1);
+      { std::ofstream f(dev0 / "numa_node"); f << "0\n"; }
+      { std::ofstream f(dev1 / "numa_node"); f << "-1\n"; }
+
+      CHECK(read_pci_numa_node("0000:19:00.0", tmp_root.c_str()) == 0);
+      CHECK(read_pci_numa_node("0000:81:00.0", tmp_root.c_str()) == -1);
+      CHECK(read_pci_numa_node("0000:ff:00.0", tmp_root.c_str()) == -1);
+      CHECK(read_pci_numa_node(nullptr, tmp_root.c_str()) == -1);
+      CHECK(read_pci_numa_node("", tmp_root.c_str()) == -1);
+      fs::remove_all(tmp_root);
+    }
+
+    {
+      // Invalid node is always an inactive no-op.
+      ScopedNumaPreferred noop_neg(-1);
+      CHECK(!noop_neg.active());
+      ScopedNumaPreferred noop_oob(kMaxSupportedNumaNodes);
+      CHECK(!noop_oob.active());
+#if defined(__linux__) && defined(SYS_get_mempolicy)
+      int mode_before = -1;
+      const long rc_before =
+          ::syscall(SYS_get_mempolicy, &mode_before, nullptr, 0UL, nullptr, 0UL);
+      {
+        ScopedNumaPreferred guard0(0);
+        // If active, thread must be in MPOL_PREFERRED(1) inside scope.
+        if (guard0.active()) {
+          int mode_in = -1;
+          CHECK(::syscall(SYS_get_mempolicy, &mode_in, nullptr, 0UL, nullptr, 0UL) == 0);
+          CHECK(mode_in == 1);
+        }
+      }
+      if (rc_before == 0) {
+        int mode_after = -1;
+        CHECK(::syscall(SYS_get_mempolicy, &mode_after, nullptr, 0UL, nullptr, 0UL) == 0);
+        CHECK(mode_after == mode_before);
+      }
+      // flush_host_dma_if_remote_numa: no-op on null/zero/unknown/matching node, flushes on mismatch.
+      alignas(64) uint8_t dma_line[128]{};
+      CHECK(!flush_host_dma_if_remote_numa(nullptr, 64u, 0));
+      CHECK(!flush_host_dma_if_remote_numa(dma_line, 0u, 0));
+      CHECK(!flush_host_dma_if_remote_numa(dma_line, 64u, -1));
+#if defined(__x86_64__) || defined(_M_X64)
+      unsigned cur_cpu = 0u, cur_node = 0u;
+      if (::getcpu(&cur_cpu, &cur_node) == 0) {
+        CHECK(!flush_host_dma_if_remote_numa(dma_line, sizeof(dma_line),
+                                             static_cast<int32_t>(cur_node)));
+        CHECK(flush_host_dma_if_remote_numa(dma_line, sizeof(dma_line),
+                                            static_cast<int32_t>(cur_node) + 1));
+      }
+#endif
+#endif
+    }
   }
 
   // 7. Stage 2.5a L0/L1 TPC Guards: 24-box limit, enable_two_boxes, and SFU-LUT ELF rejection

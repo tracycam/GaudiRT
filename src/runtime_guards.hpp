@@ -2,10 +2,13 @@
 #pragma once
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -14,23 +17,37 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "gaudirt/types.hpp"
 
 namespace gaudirt::detail {
 
-// Selects which patched descriptor blob an AddrPatchTarget lives inside.
+// Selects which engine group's patched static descriptor blob an AddrPatchTarget lives in.
+// Gaudi2 Engine ARCs (MME, TPC, EDMA) maintain independent static CQ base registers
+// (CQ_PTR_HI), so separating all 3 domains keeps unpatched engine descriptors in HBM.
 enum class PatchBlobKind : uint8_t {
-  Compute = 0,  // MME/TPC patched blob (zero-PDMA host_shared ring)
-  Edma = 1,     // EDMA patched blob (hbm_shared ring; EDMA QMAN cannot read PCIe)
+  Mme  = 0,  // MME patched blob (zero-PDMA host_shared ring)
+  Tpc  = 1,  // TPC patched blob (zero-PDMA host_shared ring)
+  Edma = 2,  // EDMA patched blob (hbm_shared ring; EDMA QMAN cannot read PCIe)
 };
 
-// Patch target records inside `patched_blobs` for zero-recompile hot updates.
+inline constexpr size_t kNumEngineBlobDomains = 3u;
+
+// Patch target records inside per-engine patched descriptor blobs for zero-recompile updates.
 struct AddrPatchTarget {
   uint32_t patch_id = 0;
   int64_t byte_offset = 0;
   size_t lo_word_off = 0;  // Byte offset of 32-bit addr_lo inside target patched blob
   size_t hi_word_off = 0;  // Byte offset of 32-bit addr_hi inside target patched blob
-  PatchBlobKind target_blob = PatchBlobKind::Compute;
+  PatchBlobKind target_blob = PatchBlobKind::Tpc;
 };
 
 struct SrfPatchTarget {
@@ -86,11 +103,11 @@ inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
 }
 
 // Atomically validate [min_offset, max_offset] and patch all targets for `patch_id`
-// across compute and/or EDMA patched descriptor blobs.
+// across MME, TPC, and EDMA patched descriptor blobs.
 // Strong exception guarantee: if any derived address underflows, overflows, or
-// resolves to 0, ZERO bytes of either blob are modified.
+// resolves to 0, ZERO bytes of any blob are modified.
 inline void apply_addr_patches_atomic(
-    std::vector<uint8_t>& compute_blob, std::vector<uint8_t>* edma_blob,
+    const std::array<std::vector<uint8_t>*, kNumEngineBlobDomains>& blobs,
     uint32_t patch_id, uint64_t new_base_addr,
     const SlotOffsetBounds& bounds,
     const std::vector<AddrPatchTarget>& patches) {
@@ -111,15 +128,11 @@ inline void apply_addr_patches_atomic(
   // Phase 2: All derived offsets are proven in [1, UINT64_MAX]; commit writes.
   for (const auto& t : patches) {
     if (t.patch_id != patch_id) continue;
-    uint8_t* base = nullptr;
-    if (t.target_blob == PatchBlobKind::Edma) {
-      if (!edma_blob) {
-        throw std::logic_error("EDMA AddrPatchTarget requires non-null edma_blob");
-      }
-      base = edma_blob->data();
-    } else {
-      base = compute_blob.data();
+    const size_t dom = static_cast<size_t>(t.target_blob);
+    if (dom >= kNumEngineBlobDomains || !blobs[dom]) {
+      throw std::logic_error("AddrPatchTarget references missing engine blob domain");
     }
+    uint8_t* base = blobs[dom]->data();
     const uint64_t val = apply_signed_offset(new_base_addr, t.byte_offset);
     const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFull);
     const uint32_t hi = static_cast<uint32_t>(val >> 32);
@@ -132,7 +145,128 @@ inline void apply_addr_patches_atomic(
     std::vector<uint8_t>& blob, uint32_t patch_id, uint64_t new_base_addr,
     const SlotOffsetBounds& bounds,
     const std::vector<AddrPatchTarget>& patches) {
-  apply_addr_patches_atomic(blob, nullptr, patch_id, new_base_addr, bounds, patches);
+  std::array<std::vector<uint8_t>*, kNumEngineBlobDomains> blobs{&blob, &blob, &blob};
+  apply_addr_patches_atomic(blobs, patch_id, new_base_addr, bounds, patches);
+}
+
+// -----------------------------------------------------------------------------
+// Host NUMA locality helpers for device-facing DMA / host_shared allocations.
+// Zero external dependencies (no libnuma): uses sysfs + raw Linux mempolicy syscalls,
+// never overrides an explicit caller mempolicy (only activates on MPOL_DEFAULT),
+// and gracefully degrades to a no-op under seccomp/containers/non-Linux hosts.
+// -----------------------------------------------------------------------------
+inline constexpr int32_t kMaxSupportedNumaNodes = 1024;
+
+inline int32_t parse_numa_node_string(const std::string& raw) noexcept {
+  size_t pos = 0;
+  while (pos < raw.size() &&
+         (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) {
+    ++pos;
+  }
+  if (pos == raw.size()) return -1;
+  char* end = nullptr;
+  errno = 0;
+  const long val = std::strtol(raw.c_str() + pos, &end, 10);
+  if (errno != 0 || end == raw.c_str() + pos) return -1;
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+  if (*end != '\0') return -1;
+  if (val < 0 || val >= static_cast<long>(kMaxSupportedNumaNodes)) return -1;
+  return static_cast<int32_t>(val);
+}
+
+inline int32_t read_pci_numa_node(
+    const char* pci_bus_id,
+    const char* sysfs_pci_root = "/sys/bus/pci/devices") noexcept {
+  if (!pci_bus_id || pci_bus_id[0] == '\0' || !sysfs_pci_root || sysfs_pci_root[0] == '\0') {
+    return -1;
+  }
+  try {
+    const std::string path =
+        std::string(sysfs_pci_root) + "/" + pci_bus_id + "/numa_node";
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return -1;
+    std::string content;
+    std::getline(ifs, content);
+    return parse_numa_node_string(content);
+  } catch (...) {
+    return -1;
+  }
+}
+
+class ScopedNumaPreferred {
+ public:
+  explicit ScopedNumaPreferred(int32_t target_node) noexcept {
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+    constexpr int kMpolDefault = 0;
+    constexpr int kMpolPreferred = 1;
+    if (target_node < 0 || target_node >= kMaxSupportedNumaNodes) return;
+
+    int cur_mode = -1;
+    if (::syscall(SYS_get_mempolicy, &cur_mode, nullptr, 0UL, nullptr, 0UL) != 0) {
+      return;
+    }
+    // Strictly respect any explicit caller mempolicy (e.g. numactl --membind).
+    if (cur_mode != kMpolDefault) return;
+
+    constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8u;
+    constexpr size_t kMaskWords =
+        (static_cast<size_t>(kMaxSupportedNumaNodes) + kBitsPerWord - 1u) / kBitsPerWord;
+    std::array<unsigned long, kMaskWords> mask{};
+    const size_t idx = static_cast<size_t>(target_node);
+    mask[idx / kBitsPerWord] = 1UL << (idx % kBitsPerWord);
+    const unsigned long maxnode = static_cast<unsigned long>(idx + 2u);
+    if (::syscall(SYS_set_mempolicy, kMpolPreferred, mask.data(), maxnode) == 0) {
+      active_ = true;
+    }
+#else
+    (void)target_node;
+#endif
+  }
+
+  ~ScopedNumaPreferred() noexcept {
+#if defined(__linux__) && defined(SYS_set_mempolicy)
+    if (active_) {
+      constexpr int kMpolDefault = 0;
+      (void)::syscall(SYS_set_mempolicy, kMpolDefault, nullptr, 0UL);
+    }
+#endif
+  }
+
+  ScopedNumaPreferred(const ScopedNumaPreferred&) = delete;
+  ScopedNumaPreferred& operator=(const ScopedNumaPreferred&) = delete;
+
+  bool active() const noexcept { return active_; }
+
+ private:
+  bool active_ = false;
+};
+
+// When the submitting CPU thread runs on a different NUMA socket than `dev_numa`,
+// write-back stores into device-local `host_shared` memory leave Modified cachelines
+// on the remote socket, forcing two-hop cross-UPI directory snoops when all 24 TPCs
+// + 2 MMEs DMA-read descriptors. Flushing those lines out of the remote socket cache
+// avoids the snoop storm while keeping the fast path (cur_numa == dev_numa) a pure
+// ~12 ns vDSO check with zero flushes (preserving local LLC / Intel DDIO hits).
+inline bool flush_host_dma_if_remote_numa(const void* ptr, size_t bytes,
+                                          int32_t dev_numa) noexcept {
+  if (!ptr || bytes == 0u || dev_numa < 0) return false;
+#if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+  unsigned cpu = 0u, cur_node = 0u;
+  if (::getcpu(&cpu, &cur_node) != 0) return false;
+  if (static_cast<int32_t>(cur_node) == dev_numa) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63u);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+  for (uintptr_t p = base; p < end; p += 64u) {
+    _mm_clflush(reinterpret_cast<const void*>(p));
+  }
+  _mm_sfence();
+  return true;
+#else
+  (void)ptr;
+  (void)bytes;
+  (void)dev_numa;
+  return false;
+#endif
 }
 
 // Physical SCAL queue ownership & fault quarantine state machine.

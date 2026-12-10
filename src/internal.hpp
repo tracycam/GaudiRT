@@ -230,19 +230,20 @@ struct Device::Impl {
 };
 
 // Packed binary blobs + ECB dispatch metadata produced by Graph::compile() and Eager ops.
-// Static descriptors are separated per engine family so each Engine ARC group
-// receives its own UPDATE_RECIPE_BASE_V2 with optimal memory placement:
-//   - Compute (MME/TPC):
-//       immutable_blobs (base[0], HBM or write-once host_shared)
-//       patched_blobs   (base[1] or base[0], zero-PDMA host_shared Stream ring)
-//   - EDMA (Gaudi2 hardware blocks EDMA QMANs from accessing Host PCIe):
-//       edma_immutable_blobs (base[0], HBM or hbm_shared)
-//       edma_patched_blobs   (base[1] or base[0], hbm_shared Stream ring ONLY if non-empty)
+// Static descriptors are separated symmetrically per Engine ARC group
+// (0 = MME, 1 = TPC, 2 = EDMA), because each group maintains an independent static
+// CQ CQ_PTR_HI register:
+//   - Any engine group with ZERO patched ops keeps its immutable descriptors in HBM.
+//   - MME/TPC groups with patched ops place patched blobs on the zero-PDMA host_shared
+//     Stream ring (and their own immutable blobs in write-once host_shared).
+//   - EDMA (blocked from Host PCIe by hardware) places patched blobs on hbm_shared ring.
+struct EngineStaticBlobs {
+  std::vector<uint8_t> immutable;
+  std::vector<uint8_t> patched;
+};
+
 struct PackedGraph {
-  std::vector<uint8_t> immutable_blobs;
-  std::vector<uint8_t> patched_blobs;
-  std::vector<uint8_t> edma_immutable_blobs;
-  std::vector<uint8_t> edma_patched_blobs;
+  std::array<EngineStaticBlobs, detail::kNumEngineBlobDomains> blobs;
   std::vector<uint8_t> dynamic_wds;
   std::vector<uint8_t> ecb;
 
@@ -274,11 +275,10 @@ struct PackedGraph {
 };
 
 struct DispatchMeta {
-  uint64_t immutable_blobs_dev_addr = 0;       // MME/TPC base[0]: HBM or host_shared
-  uint64_t patched_blobs_dev_addr = 0;         // MME/TPC base[1]/base[0]: host_shared ring
-  uint64_t edma_immutable_blobs_dev_addr = 0;  // EDMA base[0]: HBM or hbm_shared
-  uint64_t edma_patched_blobs_dev_addr = 0;    // EDMA base[1]/base[0]: hbm_shared ring
-  uint64_t dynamic_wd_dev_addr = 0;            // Shared base[2]: hbm_shared or eager ring
+  // Indexed by detail::PatchBlobKind: 0 = MME, 1 = TPC, 2 = EDMA
+  std::array<uint64_t, detail::kNumEngineBlobDomains> imm_dev_addr{};
+  std::array<uint64_t, detail::kNumEngineBlobDomains> pat_dev_addr{};
+  uint64_t dynamic_wd_dev_addr = 0;  // Shared base[2]: hbm_shared or eager ring
   uint32_t barrier_target_all = 0;
 
   bool has_mme = false;
@@ -305,17 +305,17 @@ struct GraphExec::Impl {
   uint64_t graph_id = 0;
   uint64_t device_uid = 0;  // Device instance on which this GraphExec was compiled
 
-  Buffer immutable_blobs_buf;       // MME/TPC static base[0] (HBM or write-once host_shared)
-  Buffer edma_immutable_blobs_buf;  // EDMA static base[0] (HBM or hbm_shared)
+  Buffer hbm_immutable_buf;         // Consolidated HBM base[0] for all unpatched engine groups
+  Buffer host_immutable_buf;        // Consolidated host_shared base[0] for patched MME/TPC groups
+  Buffer edma_hbm_shared_imm_buf;   // hbm_shared base[0] when EDMA has both immutable & patched ops
   Buffer dynamic_wd_buf;            // hbm_shared (base[2])
   Buffer ecb_buf;                   // hbm_shared
   std::vector<std::shared_ptr<Buffer>> kernel_refs;  // keeps TPC .text alive until HW done
 
-  // Host templates of ONLY patched ops; snapshotted per launch into Stream rings:
-  //   - patched_blobs_cpu      -> zero-PDMA host_shared ring (MME/TPC)
-  //   - edma_patched_blobs_cpu -> hbm_shared ring (EDMA, only when non-empty)
-  std::vector<uint8_t> patched_blobs_cpu;
-  std::vector<uint8_t> edma_patched_blobs_cpu;
+  // Host templates of ONLY patched ops per engine group (0 = MME, 1 = TPC, 2 = EDMA):
+  //   - [Mme], [Tpc] -> single zero-PDMA host_shared Stream ring reservation per launch
+  //   - [Edma]       -> hbm_shared Stream ring (only when non-empty)
+  std::array<std::vector<uint8_t>, detail::kNumEngineBlobDomains> patched_blobs_cpu;
 
   DispatchMeta dispatch{};
   size_t num_mme_ops = 0;

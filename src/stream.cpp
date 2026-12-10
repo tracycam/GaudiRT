@@ -611,20 +611,22 @@ struct Stream::Impl {
       }
     };
 
-    // Program MME/TPC and EDMA recipe bases per engine group so immutable HBM
-    // EDMA descriptors never force dynamic MME/TPC descriptors off host_shared.
-    if (meta.has_mme || meta.has_tpc) {
-      uint32_t c_ng = 0;
-      uint8_t c_groups[2]{};
-      if (meta.has_mme) c_groups[c_ng++] = SCAL_MME_COMPUTE_GROUP;
-      if (meta.has_tpc) c_groups[c_ng++] = SCAL_TPC_COMPUTE_GROUP;
-      emit_update_base(meta.immutable_blobs_dev_addr,
-                       meta.patched_blobs_dev_addr, c_groups, c_ng);
-    }
-    if (meta.has_edma) {
-      const uint8_t e_groups[1] = {SCAL_EDMA_COMPUTE_GROUP};
-      emit_update_base(meta.edma_immutable_blobs_dev_addr,
-                       meta.edma_patched_blobs_dev_addr, e_groups, 1u);
+    // Program MME, TPC, and EDMA recipe bases independently per Engine ARC group so
+    // unpatched engine groups keep their static descriptors in local HBM while any
+    // patched MME/TPC group stays on the zero-PDMA host_shared ring.
+    const struct {
+      bool active;
+      size_t dom;
+      uint8_t group;
+    } engine_groups[detail::kNumEngineBlobDomains] = {
+        {meta.has_mme, static_cast<size_t>(detail::PatchBlobKind::Mme), SCAL_MME_COMPUTE_GROUP},
+        {meta.has_tpc, static_cast<size_t>(detail::PatchBlobKind::Tpc), SCAL_TPC_COMPUTE_GROUP},
+        {meta.has_edma, static_cast<size_t>(detail::PatchBlobKind::Edma), SCAL_EDMA_COMPUTE_GROUP},
+    };
+    for (const auto& eg : engine_groups) {
+      if (!eg.active) continue;
+      emit_update_base(meta.imm_dev_addr[eg.dom], meta.pat_dev_addr[eg.dom],
+                       &eg.group, 1u);
     }
 
     sched_arc_cmd_alloc_barrier_v2_t ab{};
@@ -700,8 +702,12 @@ struct Stream::Impl {
   void dispatch_eager(const PackedGraph& packed,
                       std::shared_ptr<Buffer> kernel_ref) {
     const bool use_hbm_ring = packed.has_edma;
-    const std::vector<uint8_t>& stat_vec =
-        use_hbm_ring ? packed.edma_immutable_blobs : packed.immutable_blobs;
+    const size_t dom = packed.has_edma
+                           ? static_cast<size_t>(detail::PatchBlobKind::Edma)
+                           : (packed.has_tpc
+                                  ? static_cast<size_t>(detail::PatchBlobKind::Tpc)
+                                  : static_cast<size_t>(detail::PatchBlobKind::Mme));
+    const std::vector<uint8_t>& stat_vec = packed.blobs[dom].immutable;
     const size_t stat_sz = align_up(std::max<size_t>(stat_vec.size(), 256), 256);
     const size_t wd_sz =
         align_up(std::max<size_t>(packed.dynamic_wds.size(), 256), 256);
@@ -720,16 +726,13 @@ struct Stream::Impl {
     if (use_hbm_ring) {
       upload_hbm_ring_slice(lo, total);
     } else {
+      detail::flush_host_dma_if_remote_numa(dst, total, dev.props().numa_node);
       std::atomic_thread_fence(std::memory_order_release);
     }
 
     const Buffer& active_ring = use_hbm_ring ? hbm_ring_buf : ring_buf;
     DispatchMeta meta{};
-    if (use_hbm_ring) {
-      meta.edma_immutable_blobs_dev_addr = active_ring.dev_addr + lo;
-    } else {
-      meta.immutable_blobs_dev_addr = active_ring.dev_addr + lo;
-    }
+    meta.imm_dev_addr[dom] = active_ring.dev_addr + lo;
     meta.dynamic_wd_dev_addr = active_ring.dev_addr + lo + stat_sz;
     meta.barrier_target_all = dev.props().barrier_target_all;
 
@@ -1350,31 +1353,48 @@ void Stream::launch(const GraphExec& exec) {
     }
   }
 
+  constexpr size_t kMme = static_cast<size_t>(detail::PatchBlobKind::Mme);
+  constexpr size_t kTpc = static_cast<size_t>(detail::PatchBlobKind::Tpc);
+  constexpr size_t kEdma = static_cast<size_t>(detail::PatchBlobKind::Edma);
+  auto aligned_snap = [](const std::vector<uint8_t>& v) -> size_t {
+    return v.empty() ? 0u : align_up(std::max<size_t>(v.size(), 256), 256);
+  };
+
   auto launch_single_compute_seg = [&](const GraphExec::Impl& seg,
                                        std::shared_ptr<GraphExec::Impl> keep_ref) {
     DispatchMeta meta = seg.dispatch;
     size_t host_lo = 0, host_hi = 0;
     size_t hbm_lo = 0, hbm_hi = 0;
 
-    if (!seg.patched_blobs_cpu.empty()) {
-      const size_t snap_sz =
-          align_up(std::max<size_t>(seg.patched_blobs_cpu.size(), 256), 256);
-      std::tie(host_lo, host_hi) = s.reserve_ring_slice(snap_sz);
+    const auto& mme_pat = seg.patched_blobs_cpu[kMme];
+    const auto& tpc_pat = seg.patched_blobs_cpu[kTpc];
+    const auto& edma_pat = seg.patched_blobs_cpu[kEdma];
+    const size_t mme_snap = aligned_snap(mme_pat);
+    const size_t tpc_snap = aligned_snap(tpc_pat);
+    const size_t host_snap = mme_snap + tpc_snap;
+
+    if (host_snap > 0u) {
+      std::tie(host_lo, host_hi) = s.reserve_ring_slice(host_snap);
       auto* dst = static_cast<uint8_t*>(s.ring_buf.host_ptr) + host_lo;
-      std::memcpy(dst, seg.patched_blobs_cpu.data(), seg.patched_blobs_cpu.size());
+      if (!mme_pat.empty()) {
+        std::memcpy(dst, mme_pat.data(), mme_pat.size());
+        meta.pat_dev_addr[kMme] = s.ring_buf.dev_addr + host_lo;
+      }
+      if (!tpc_pat.empty()) {
+        std::memcpy(dst + mme_snap, tpc_pat.data(), tpc_pat.size());
+        meta.pat_dev_addr[kTpc] = s.ring_buf.dev_addr + host_lo + mme_snap;
+      }
+      detail::flush_host_dma_if_remote_numa(dst, host_snap, s.dev.props().numa_node);
       std::atomic_thread_fence(std::memory_order_release);
-      meta.patched_blobs_dev_addr = s.ring_buf.dev_addr + host_lo;
     }
 
-    if (!seg.edma_patched_blobs_cpu.empty()) {
-      const size_t snap_sz =
-          align_up(std::max<size_t>(seg.edma_patched_blobs_cpu.size(), 256), 256);
+    if (!edma_pat.empty()) {
+      const size_t snap_sz = aligned_snap(edma_pat);
       std::tie(hbm_lo, hbm_hi) = s.reserve_hbm_ring_slice(snap_sz);
       auto* dst = static_cast<uint8_t*>(s.hbm_stage_buf.host_ptr) + hbm_lo;
-      std::memcpy(dst, seg.edma_patched_blobs_cpu.data(),
-                  seg.edma_patched_blobs_cpu.size());
+      std::memcpy(dst, edma_pat.data(), edma_pat.size());
       s.upload_hbm_ring_slice(hbm_lo, snap_sz);
-      meta.edma_patched_blobs_dev_addr = s.hbm_ring_buf.dev_addr + hbm_lo;
+      meta.pat_dev_addr[kEdma] = s.hbm_ring_buf.dev_addr + hbm_lo;
     }
 
     const uint64_t target = s.dispatch(meta);
@@ -1416,10 +1436,13 @@ void Stream::launch(const GraphExec& exec) {
         detail::HazardEngine::validate_runtime_aliases(seg.alias_pairs, seg.patch_bases);
         seg.addr_dirty = false;
       }
-      if (seg.patched_blobs_cpu.size() > kStreamRingBytes) {
+      const size_t host_snap =
+          aligned_snap(seg.patched_blobs_cpu[kMme]) +
+          aligned_snap(seg.patched_blobs_cpu[kTpc]);
+      if (host_snap > kStreamRingBytes) {
         throw std::runtime_error("Payload exceeds 8 MiB Stream host_shared ring buffer");
       }
-      if (seg.edma_patched_blobs_cpu.size() > kStreamHbmRingBytes) {
+      if (aligned_snap(seg.patched_blobs_cpu[kEdma]) > kStreamHbmRingBytes) {
         throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
       }
     } else {

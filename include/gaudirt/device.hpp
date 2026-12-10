@@ -90,6 +90,7 @@ class SramArena {
 
 struct DeviceProps {
   uint32_t module_id = 0;
+  int32_t numa_node = -1;  // Host PCIe NUMA node from sysfs (-1 if unavailable)
   uint64_t dram_base = 0;
   uint64_t dram_size = 0;
   uint64_t sram_base = 0;

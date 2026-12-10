@@ -232,6 +232,13 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
     throw_rc("hlthunk_get_hw_ip_info", rc);
   }
 
+  // Query this card's PCIe NUMA node so SCAL host_shared hugepages and pinned DMA
+  // staging buffers land on the socket directly wired to this accelerator.
+  char pci_bus_id[32]{};
+  if (hlthunk_get_pci_bus_id_from_fd(impl->fd, pci_bus_id, sizeof(pci_bus_id)) == 0) {
+    impl->props.numa_node = detail::read_pci_numa_node(pci_bus_id);
+  }
+
   // Gaudi2 ARC firmware configuration passed to scal_init (64 bytes copied into
   // engine_config_t + 0x6c..0xab by libscal.so).
   // Word 0 = sync_scheme_mode:
@@ -245,8 +252,11 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
                 "Gaudi2 ARC firmware config block must be 64 bytes");
   Gaudi2ArcFwConfig fw_cfg{};
 
-  rc = scal_init(impl->fd, ":/default.json", &impl->scal,
-                 reinterpret_cast<scal_arc_fw_config_handle_t>(&fw_cfg));
+  {
+    detail::ScopedNumaPreferred numa_guard(impl->props.numa_node);
+    rc = scal_init(impl->fd, ":/default.json", &impl->scal,
+                   reinterpret_cast<scal_arc_fw_config_handle_t>(&fw_cfg));
+  }
   if (rc != SCAL_SUCCESS) {
     hlthunk_close(impl->fd);
     impl->fd = -1;
@@ -348,6 +358,7 @@ Buffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
 
 HostBuffer Device::alloc_host_pinned(size_t bytes) const {
   if (bytes == 0) return {};
+  detail::ScopedNumaPreferred numa_guard(impl_->props.numa_node);
   const size_t alloc_bytes = align_up(bytes, 4096);
   void* ptr = std::aligned_alloc(4096, alloc_bytes);
   if (!ptr) {

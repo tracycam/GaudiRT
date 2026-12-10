@@ -545,6 +545,132 @@ int main(int argc, char** argv) {
     printf("  Test E (Cross-graph slot + unused slot + slot swap + aliasing + atomic set_addr) PASS!\n");
   }
 
+  // ---------------------------------------------------------------------------
+  // Test F: Symmetric per-engine-group {MME, TPC, EDMA} recipe-base isolation
+  //   F1: Immutable MME (stays in HBM) + Patched TPC (host_shared ring)
+  //   F2: Patched MME (host_shared ring) + Immutable TPC (stays in HBM)
+  //   F3: MME + TPC + EDMA all patched simultaneously with back-to-back unsynced launches
+  // ---------------------------------------------------------------------------
+  {
+    constexpr uint32_t M = 128, N = 256, K = 128;
+    constexpr size_t kOutBytes = M * N * 2;
+    std::vector<uint16_t> h_a0(M * K), h_a1(M * K), h_b(N * K);
+    std::vector<float> a0_f32(M * K), a1_f32(M * K), b_f32(N * K);
+    for (size_t i = 0; i < h_a0.size(); ++i) {
+      h_a0[i] = f32_to_bf16(static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f);
+      h_a1[i] = f32_to_bf16(static_cast<float>(static_cast<int>((i * 5 + 1) % 7) - 3) * 0.25f);
+      a0_f32[i] = bf16_to_f32(h_a0[i]);
+      a1_f32[i] = bf16_to_f32(h_a1[i]);
+    }
+    for (size_t i = 0; i < h_b.size(); ++i) {
+      h_b[i] = f32_to_bf16(static_cast<float>(static_cast<int>((i * 3) % 5) - 2) * 0.25f);
+      b_f32[i] = bf16_to_f32(h_b[i]);
+    }
+    auto d_a0 = dev->alloc_hbm(M * K * 2, 256);
+    auto d_a1 = dev->alloc_hbm(M * K * 2, 256);
+    auto d_b = dev->alloc_hbm(N * K * 2, 256);
+    auto d_mid = dev->alloc_hbm(kOutBytes, 256);
+    auto d_y0 = dev->alloc_hbm(kOutBytes, 256);
+    auto d_y1 = dev->alloc_hbm(kOutBytes, 256);
+    auto d_copy0 = dev->alloc_hbm(kOutBytes, 256);
+    auto d_copy1 = dev->alloc_hbm(kOutBytes, 256);
+    dev->copy_h2d(d_a0.dev_addr, h_a0.data(), M * K * 2);
+    dev->copy_h2d(d_a1.dev_addr, h_a1.data(), M * K * 2);
+    dev->copy_h2d(d_b.dev_addr, h_b.data(), N * K * 2);
+
+    auto verify_bf16 = [&](uint64_t addr, const std::vector<float>& af,
+                           float alpha, float beta, const char* tag) -> bool {
+      std::vector<uint16_t> h(M * N, 0);
+      std::vector<float> f(M * N);
+      dev->copy_d2h(h.data(), addr, kOutBytes);
+      if (!gaudirt::test::check_all_finite_bf16(h.data(), h.size())) return false;
+      for (size_t i = 0; i < f.size(); ++i) f[i] = bf16_to_f32(h[i]);
+      auto res = gaudirt::test::check_gemm_ref(M, N, K, true, af, b_f32, f,
+                                               0.05, 0.015, alpha, beta);
+      if (!res.ok) {
+        printf("  Test %s FAIL: max_abs=%.5g max_rel=%.5g\n", tag, res.max_abs, res.max_rel);
+        return false;
+      }
+      return true;
+    };
+
+    TpcLaunchParams lp;
+    lp.grid = {N / 128u, M, 1, 1, 1};
+    lp.box  = {N / 128u, 6u, 1, 1, 1};
+
+    // F1: Immutable MME + Patched TPC
+    stream.begin_capture();
+    AddrRef s_y = stream.param_addr();
+    SrfArg s_alpha = stream.param_srf_f32(1.0f);
+    stream.gemm({d_a0.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                 DType::BF16, DType::BF16, /*trans_b=*/true});
+    TpcLaunchParams lp1 = lp;
+    lp1.srfs = {s_alpha, SrfArg::f32(0.5f)};
+    stream.tpc(k_ep,
+               {TensorDesc::read(d_mid.dev_addr, DType::BF16, {N, M}),
+                TensorDesc::write(s_y, DType::BF16, {N, M})},
+               lp1);
+    auto ex_f1 = stream.end_capture();
+    ex_f1.set_addr(s_y, d_y0.dev_addr);
+    ex_f1.set_srf_f32(s_alpha, 2.0f);
+    stream.launch(ex_f1);
+    ex_f1.set_addr(s_y, d_y1.dev_addr);
+    ex_f1.set_srf_f32(s_alpha, -1.5f);
+    stream.launch(ex_f1);
+    stream.sync();
+    if (!verify_bf16(d_y0.dev_addr, a0_f32, 2.0f, 0.5f, "F1-0") ||
+        !verify_bf16(d_y1.dev_addr, a0_f32, -1.5f, 0.5f, "F1-1")) return 1;
+
+    // F2: Patched MME + Immutable TPC
+    stream.begin_capture();
+    AddrRef s_a = stream.param_addr();
+    stream.gemm({s_a, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                 DType::BF16, DType::BF16, /*trans_b=*/true});
+    TpcLaunchParams lp2 = lp;
+    lp2.srfs = {SrfArg::f32(1.25f), SrfArg::f32(-0.75f)};
+    stream.tpc(k_ep,
+               {TensorDesc::read(d_mid.dev_addr, DType::BF16, {N, M}),
+                TensorDesc::write(d_y0.dev_addr, DType::BF16, {N, M})},
+               lp2);
+    auto ex_f2 = stream.end_capture();
+    ex_f2.set_addr(s_a, d_a0.dev_addr);
+    stream.launch(ex_f2);
+    stream.sync();
+    if (!verify_bf16(d_y0.dev_addr, a0_f32, 1.25f, -0.75f, "F2-0")) return 1;
+    ex_f2.set_addr(s_a, d_a1.dev_addr);
+    stream.launch(ex_f2);
+    stream.sync();
+    if (!verify_bf16(d_y0.dev_addr, a1_f32, 1.25f, -0.75f, "F2-1")) return 1;
+
+    // F3: MME + TPC + EDMA all patched simultaneously, back-to-back unsynced launches
+    stream.begin_capture();
+    AddrRef s_a3 = stream.param_addr();
+    AddrRef s_y3 = stream.param_addr();
+    AddrRef s_cp = stream.param_addr();
+    stream.gemm({s_a3, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                 DType::BF16, DType::BF16, /*trans_b=*/true});
+    stream.tpc(k_ep,
+               {TensorDesc::read(d_mid.dev_addr, DType::BF16, {N, M}),
+                TensorDesc::write(s_y3, DType::BF16, {N, M})},
+               lp2);
+    stream.edma_copy(s_cp, s_y3, kOutBytes);
+    auto ex_f3 = stream.end_capture();
+    ex_f3.set_addr(s_a3, d_a0.dev_addr);
+    ex_f3.set_addr(s_y3, d_y0.dev_addr);
+    ex_f3.set_addr(s_cp, d_copy0.dev_addr);
+    stream.launch(ex_f3);
+    ex_f3.set_addr(s_a3, d_a1.dev_addr);
+    ex_f3.set_addr(s_y3, d_y1.dev_addr);
+    ex_f3.set_addr(s_cp, d_copy1.dev_addr);
+    stream.launch(ex_f3);
+    stream.sync();
+    if (!verify_bf16(d_copy0.dev_addr, a0_f32, 1.25f, -0.75f, "F3-0") ||
+        !verify_bf16(d_copy1.dev_addr, a1_f32, 1.25f, -0.75f, "F3-1")) return 1;
+
+    printf("  Test F (Per-engine {MME, TPC, EDMA} base isolation + numa_node=%d) PASS!\n",
+           dev->props().numa_node);
+  }
+
   printf("=== TEST 04 PASSED ===\n");
   return 0;
 }
