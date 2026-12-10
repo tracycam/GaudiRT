@@ -126,7 +126,8 @@ class Event {
         uint64_t device_uid,
         uint64_t long_so_sm_base,
         uint32_t long_so_sm_idx,
-        uint32_t long_so_idx)
+        uint32_t long_so_idx,
+        std::shared_ptr<std::vector<Event>> extra_deps = {})
       : impl_(std::move(impl)),
         drain_failed_(std::move(drain_failed)),
         target_(target),
@@ -134,7 +135,8 @@ class Event {
         long_so_sm_base_(long_so_sm_base),
         long_so_sm_idx_(long_so_sm_idx),
         long_so_idx_(long_so_idx),
-        valid_(true) {}
+        valid_(true),
+        extra_deps_(std::move(extra_deps)) {}
   std::weak_ptr<Stream::Impl> impl_;
   std::shared_ptr<std::atomic<bool>> drain_failed_;
   uint64_t target_ = 0;
@@ -143,6 +145,7 @@ class Event {
   uint32_t long_so_sm_idx_ = 0;
   uint32_t long_so_idx_ = 0;
   bool valid_ = false;
+  std::shared_ptr<std::vector<Event>> extra_deps_;
 };
 
 }  // namespace gaudirt

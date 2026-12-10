@@ -1109,28 +1109,38 @@ void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
 // Event (Move-safe weak reference to Stream::Impl)
 // -----------------------------------------------------------------------------
 bool Event::is_complete() const {
-  if (!valid_ || target_ == 0) return true;
-  if (auto s = impl_.lock()) {
-    return s->poll_target(target_);
+  if (!valid_) return true;
+  if (target_ != 0) {
+    if (auto s = impl_.lock()) {
+      if (!s->poll_target(target_)) return false;
+    } else if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
+      throw std::runtime_error(
+          "Event::is_complete() failed: originating Stream failed to drain during destruction");
+    }
   }
-  if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
-    throw std::runtime_error(
-        "Event::is_complete() failed: originating Stream failed to drain during destruction");
+  if (extra_deps_) {
+    for (const auto& dep : *extra_deps_) {
+      if (!dep.is_complete()) return false;
+    }
   }
   return true;
 }
 
 void Event::sync(uint64_t timeout_us) const {
-  if (!valid_ || target_ == 0) return;
-  if (auto sp = impl_.lock()) {
-    sp->wait_target(target_, timeout_us);
-    return;
+  if (!valid_) return;
+  if (target_ != 0) {
+    if (auto sp = impl_.lock()) {
+      sp->wait_target(target_, timeout_us);
+    } else if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
+      throw std::runtime_error(
+          "Event::sync() failed: originating Stream failed to drain during destruction");
+    }
   }
-  if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
-    throw std::runtime_error(
-        "Event::sync() failed: originating Stream failed to drain during destruction");
+  if (extra_deps_) {
+    for (const auto& dep : *extra_deps_) {
+      dep.sync(timeout_us);
+    }
   }
-  // Otherwise, the originating Stream was cleanly destroyed after draining all work.
 }
 
 // -----------------------------------------------------------------------------
@@ -1515,41 +1525,47 @@ Event Stream::record() {
     throw std::logic_error("Cannot record an Event while capturing a Graph");
   }
   const detail::LongSoRef lso = s.current_long_so();
+  std::shared_ptr<std::vector<Event>> extra_deps;
+  if (!s.pending_waits.empty() && s.pending_waits_covered_target == 0u) {
+    extra_deps = std::make_shared<std::vector<Event>>(s.pending_waits);
+  }
   return Event(impl_, s.drain_failed, s.expected_target,
                s.dev.impl().device_uid,
-               lso.sm_base, lso.sm_idx, lso.so_idx);
+               lso.sm_base, lso.sm_idx, lso.so_idx,
+               std::move(extra_deps));
 }
 
 void Stream::wait(const Event& ev) {
   auto& self = require_live(impl_);
-  if (!ev.valid() || ev.target_ == 0) return;
-  auto src = ev.impl_.lock();
-  if (!src) {
-    if (ev.drain_failed_ && ev.drain_failed_->load(std::memory_order_acquire)) {
-      throw std::runtime_error(
-          "Stream::wait() failed: producer Stream failed to drain during destruction");
-    }
-    return;
-  }
-  if (src.get() == &self) return;
+  if (!ev.valid()) return;
   if (self.capture_graph) {
     throw std::logic_error("Cannot wait on an external Event while capturing");
   }
-  // Fast path: producer already completed on silicon -> zero commands needed.
-  if (src->poll_target(ev.target_)) {
-    return;
+  if (ev.target_ != 0) {
+    auto src = ev.impl_.lock();
+    if (!src) {
+      if (ev.drain_failed_ && ev.drain_failed_->load(std::memory_order_acquire)) {
+        throw std::runtime_error(
+            "Stream::wait() failed: producer Stream failed to drain during destruction");
+      }
+    } else if (src.get() != &self && !src->poll_target(ev.target_)) {
+      if (ev.device_uid_ != self.dev.impl().device_uid) {
+        src->wait_target(ev.target_, 10'000'000ULL);
+      } else {
+        // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
+        const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
+                                    ev.long_so_idx_, ev.target_};
+        self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
+        self.pending_waits.push_back(ev);
+        self.pending_waits_covered_target = 0;
+      }
+    }
   }
-  // Cross-device fallback: host wait on producer Event.
-  if (ev.device_uid_ != self.dev.impl().device_uid) {
-    src->wait_target(ev.target_, 10'000'000ULL);
-    return;
+  if (ev.extra_deps_) {
+    for (const auto& dep : *ev.extra_deps_) {
+      wait(dep);
+    }
   }
-  // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
-  const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
-                              ev.long_so_idx_, ev.target_};
-  self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
-  self.pending_waits.push_back(ev);
-  self.pending_waits_covered_target = 0;
 }
 
 void Stream::sync(uint64_t timeout_us) {

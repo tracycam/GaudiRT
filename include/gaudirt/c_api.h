@@ -58,6 +58,15 @@ typedef struct grt_context_t grt_context_t;
 typedef struct grt_buffer_t grt_buffer_t;
 typedef struct grt_graph_t grt_graph_t;
 typedef struct grt_lease_t grt_lease_t;
+typedef struct grt_comm_t grt_comm_t;
+
+// Collective out-of-band allgather callback for grt_comm_create / grt_comm_register_buffer.
+// Given `elem_bytes` at `send_buf`, writes `world_size * elem_bytes` into `recv_buf`
+// ordered by rank [0 .. world_size - 1]. Must return 0 on success (non-zero = error).
+typedef int32_t (*grt_oob_allgather_fn_t)(void* user_ctx,
+                                          const void* send_buf,
+                                          void* recv_buf,
+                                          size_t elem_bytes);
 
 // Thread-local error message from the most recent failing grt_* C API call.
 const char* grt_last_error(void);
@@ -206,6 +215,35 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph);
 int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats);
 
 void grt_graph_destroy(grt_graph_t* graph);
+
+// =============================================================================
+// Minimal Multi-Card Scale-Up Communicator (Demand-Driven TP Path)
+// =============================================================================
+
+int32_t grt_comm_create(grt_context_t* ctx,
+                        uint32_t rank,
+                        uint32_t world_size,
+                        grt_oob_allgather_fn_t oob_fn,
+                        void* oob_user_ctx,
+                        grt_comm_t** out_comm);
+
+void grt_comm_destroy(grt_comm_t* comm);
+
+int32_t grt_comm_register_buffer(grt_comm_t* comm,
+                                 uint64_t dev_addr,
+                                 size_t bytes);
+
+int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
+                                   uint64_t dev_addr);
+
+// BF16 Sum AllReduce on ctx's Compute Stream (works identically in Eager and outer
+// grt_capture_begin/end GraphExec capture with PatchParam hot-patching and automatic
+// managed-buffer lifetime / readback completion tracking).
+int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
+                                     grt_context_t* ctx,
+                                     grt_addr_t send_addr,
+                                     grt_addr_t recv_addr,
+                                     size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

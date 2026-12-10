@@ -5,6 +5,7 @@
 // capture & hot-patched replay. Zero Python, zero Torch, zero vendor headers.
 #include "gaudirt/c_api.h"
 #include "gaudirt/c_interop.hpp"
+#include "gaudirt/comm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -500,6 +501,25 @@ struct grt_graph_t {
   std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
+};
+
+struct grt_comm_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  std::unique_ptr<gaudirt::Comm> comm;
+  // Keeps managed grt_buffer_t allocations alive while registered on this Comm so
+  // remote peers can never reference a freed HBM mapping.
+  std::unordered_map<uint64_t, std::shared_ptr<GrtBufferImpl>> registered_bufs;
+
+  ~grt_comm_t() {
+    if (owner) {
+      try {
+        owner->sync();
+      } catch (...) {
+      }
+    }
+    comm.reset();
+    registered_bufs.clear();
+  }
 };
 
 // =============================================================================
@@ -1285,6 +1305,117 @@ int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats) 
 
 void grt_graph_destroy(grt_graph_t* graph) {
   delete graph;
+}
+
+int32_t grt_comm_create(grt_context_t* ctx,
+                        uint32_t rank,
+                        uint32_t world_size,
+                        grt_oob_allgather_fn_t oob_fn,
+                        void* oob_user_ctx,
+                        grt_comm_t** out_comm) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !oob_fn || !out_comm) {
+    set_last_error("grt_comm_create: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_comm = nullptr;
+  try {
+    gaudirt::CommConfig cfg{};
+    cfg.rank = rank;
+    cfg.world_size = world_size;
+    cfg.oob_allgather = [oob_fn, oob_user_ctx](const void* s, void* r, size_t n) {
+      const int32_t rc = oob_fn(oob_user_ctx, s, r, n);
+      if (rc != 0) {
+        throw std::runtime_error("grt_comm oob_allgather callback failed (rc=" +
+                                 std::to_string(rc) + ")");
+      }
+    };
+    auto c = gaudirt::Comm::create(*ctx->impl->dev, cfg);
+    auto h = std::make_unique<grt_comm_t>();
+    h->owner = ctx->impl;
+    h->comm = std::move(c);
+    *out_comm = h.release();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_comm_destroy(grt_comm_t* comm) {
+  delete comm;
+}
+
+int32_t grt_comm_register_buffer(grt_comm_t* comm,
+                                 uint64_t dev_addr,
+                                 size_t bytes) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull || bytes == 0u) {
+    set_last_error("grt_comm_register_buffer: invalid argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    comm->comm->register_buffer(dev_addr, bytes);
+    if (auto sp = comm->owner->find_containing_buffer(dev_addr)) {
+      comm->registered_bufs[dev_addr] = std::move(sp);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
+                                   uint64_t dev_addr) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull) {
+    set_last_error("grt_comm_unregister_buffer: invalid argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    // Drain Compute & Comm work on this context before removing the remote VA mapping.
+    comm->owner->sync();
+    comm->comm->unregister_buffer(dev_addr);
+    comm->registered_bufs.erase(dev_addr);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
+                                     grt_context_t* ctx,
+                                     grt_addr_t send_addr,
+                                     grt_addr_t recv_addr,
+                                     size_t count) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl) {
+    set_last_error("grt_comm_all_reduce_bf16_sum: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (comm->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_comm_all_reduce_bf16_sum: comm belongs to a different native GaudiContext");
+    }
+    if (count > std::numeric_limits<size_t>::max() / 2u) {
+      throw std::invalid_argument("grt_comm_all_reduce_bf16_sum: count overflows byte size");
+    }
+    const size_t bytes = count * 2u;
+    auto to_ref = [](const grt_addr_t& a) {
+      return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
+    };
+    auto& c = *ctx->impl;
+    comm->comm->all_reduce(c.stream, to_ref(send_addr), to_ref(recv_addr),
+                           count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+    if (bytes > 0u) {
+      const grt_operand_span_t rd{send_addr, bytes};
+      const grt_operand_span_t wr{recv_addr, bytes};
+      c.track_op_operands(&rd, 1u, &wr, 1u, 0u);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
 }
 
 }  // extern "C"
