@@ -103,6 +103,9 @@ uint64_t grt_context_sram_capacity(const grt_context_t* ctx);
 uint64_t grt_context_sram_used(const grt_context_t* ctx);
 uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx);
 uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx);
+int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
+                                 uint64_t* out_free_bytes,
+                                 uint64_t* out_total_bytes);
 
 int32_t grt_context_is_capturing(const grt_context_t* ctx);
 // Monotonic non-zero ID of the currently active capture (0 when not capturing).
@@ -317,6 +320,16 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
                             grt_addr_t recv_addr,
                             size_t chunk_count,
                             grt_dtype_t dtype);
+
+// Dtype-agnostic Broadcast (`root` rank broadcasts `count` elements at `buf_addr` to all peers).
+// Works in Eager and outer Capture on Compute (`on_comm_stream == 0`) or logical Comm stream.
+int32_t grt_comm_broadcast(grt_comm_t* comm,
+                           grt_context_t* ctx,
+                           grt_addr_t buf_addr,
+                           size_t count,
+                           grt_dtype_t dtype,
+                           uint32_t root,
+                           uint32_t on_comm_stream);
 
 #ifdef __cplusplus
 }  // extern "C"

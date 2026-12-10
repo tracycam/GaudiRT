@@ -115,6 +115,9 @@ class Device {
 
   const DeviceProps& props() const;
 
+  // Query live global HBM pool free and total byte capacity (excludes SCAL/FW reserved HBM).
+  void mem_get_info(uint64_t& free_bytes, uint64_t& total_bytes) const;
+
   // Explicit memory domain allocations (RAII).
   Buffer alloc_hbm(size_t bytes, size_t alignment = 256) const;
   HostBuffer alloc_host_pinned(size_t bytes) const;

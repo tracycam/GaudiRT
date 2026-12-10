@@ -762,6 +762,26 @@ uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx) {
   return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->hbm_peak_bytes) : 0ull;
 }
 
+int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
+                                 uint64_t* out_free_bytes,
+                                 uint64_t* out_total_bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_free_bytes || !out_total_bytes) {
+    set_last_error("grt_context_hbm_mem_info: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    ctx->impl->reap_completed();
+    uint64_t free_b = 0ull, total_b = 0ull;
+    ctx->impl->dev->mem_get_info(free_b, total_b);
+    *out_free_bytes = free_b;
+    *out_total_bytes = total_b;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_context_is_capturing(const grt_context_t* ctx) {
   return (ctx && ctx->impl && ctx->impl->stream.is_capturing()) ? 1 : 0;
 }
@@ -1778,6 +1798,32 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
         /*on_comm_stream=*/false, "grt_comm_all_to_all",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
           comm->comm->all_to_all(st, s, r, chunk_count, dt);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_broadcast(grt_comm_t* comm,
+                           grt_context_t* ctx,
+                           grt_addr_t buf_addr,
+                           size_t count,
+                           grt_dtype_t dtype,
+                           uint32_t root,
+                           uint32_t on_comm_stream) {
+  if (!comm || !comm->comm) {
+    set_last_error("grt_comm_broadcast: null comm");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_broadcast");
+    const size_t eb = gaudirt::dtype_size(dt);
+    const size_t total_bytes = checked_mul_comm_sz(count, eb, "grt_comm_broadcast");
+    return run_comm_collective(
+        comm, ctx, buf_addr, total_bytes, buf_addr, total_bytes,
+        on_comm_stream != 0u, "grt_comm_broadcast",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef b, gaudirt::AddrRef /*r*/) {
+          comm->comm->broadcast(st, b, count, dt, root);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);

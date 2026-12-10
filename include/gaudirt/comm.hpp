@@ -41,21 +41,25 @@ struct CommStats {
 //     (3x100GbE per peer pair = 37.5 / 112.5 / 262.5 GB/s uni on 2 / 4 / 8 cards).
 //   - Multiple concurrent overlapping Comm instances per Device (up to 8; e.g.
 //     world_comm + tp_comm + ep_comm sharing physical NIC ports via Device transport).
-//   - Unified 4-primitive engine: all_reduce, reduce_scatter, all_gather, all_to_all.
+//   - Unified 5-primitive engine: all_reduce, reduce_scatter, all_gather, all_to_all,
+//     and broadcast.
 //
-// Collective buffer registration & lifecycle contract:
-//   - All ranks MUST call register_buffer(dev_addr, bytes) collectively in identical
-//     logical order with matching byte sizes. Peer device VAs are exchanged once at
-//     registration time.
-//   - Every send/recv address range passed to a collective (Eager or hot-patched via
-//     GraphExec::set_addr()) MUST fall within a registered buffer (sub-offsets allowed).
-//     Unregistered addresses fail fast with std::invalid_argument; GaudiRT never
-//     inserts hidden staging copies on the hot path.
+// Zero-staging memory addressing contract (zero hidden staging copies on any path):
+//   - Small Compute collectives (<= 64 KiB BF16 AllReduce & <= 64 KiB Broadcast) execute
+//     via pre-registered 1-RTT Direct-Inbox hardware rings and accept ANY valid HBM address
+//     (Eager, fixed-addr GraphExec, or hot-patched PatchSlot) without registration or OOB.
+//   - Large direct peer-to-peer RDMA collectives (> 64 KiB or comm.stream()) write directly
+//     into each peer's `recv` HBM address with zero copies:
+//       * Pre-registered buffers (`register_buffer()`) resolve peer VAs in O(1) with 0 OOB
+//         and are required for > 64 KiB hot-patched `PatchSlot` GraphExec replay.
+//       * Unregistered Eager or fixed-address GraphExec buffers resolve peer `recv` VAs
+//         automatically via a sub-microsecond same-node shared-memory exchange (cached on
+//         first launch for fixed-address GraphExec so subsequent replays incur 0 OOB).
 //   - Registered buffers MUST remain allocated and registered until all in-flight
 //     collectives referencing them complete. unregister_buffer() drains pending comm
 //     work before removing the mapping.
 //   - All ranks MUST invoke collectives in identical logical order with identical
-//     (kind, count, dtype, op) and matching collective registration entry & byte offset.
+//     (kind, count, dtype, op, root) and matching buffer sizes.
 class Comm {
  public:
   ~Comm();
@@ -135,6 +139,15 @@ class Comm {
                   AddrRef recv,
                   size_t chunk_count,
                   DType dtype = DType::BF16);
+
+  // Broadcast (`root` rank sends `count` elements at `buf` to all peers `p != root` into
+  // their `buf`). Dtype-agnostic across all GaudiRT DTypes; works on Compute streams and
+  // comm.stream() in both Eager and Capture (including PatchSlot hot-patching).
+  void broadcast(Stream& stream,
+                 AddrRef buf,
+                 size_t count,
+                 DType dtype = DType::BF16,
+                 uint32_t root = 0);
 
   CommStats stats() const;
   void reset_stats();

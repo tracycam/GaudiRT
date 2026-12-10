@@ -1299,10 +1299,45 @@ int main(int argc, char** argv) {
           t3_replay_out[rank].resize(full_elems);
           dev.copy_d2h(t3_replay_out[rank].data(), d_out.addr(), d_out.size);
 
-          // Compile-time composite budget guard: > 8 collectives in one graph MUST throw!
+          // Unbounded sequential composite GraphExec: 12 sequential collectives (> 8) in ONE
+          // single GraphExec MUST compile and execute cleanly (0 bit diffs across all ranks)!
+          {
+            Buffer d_seq = dev.alloc_hbm(4096u, 256u);  // Unregistered 2048 BF16!
+            std::vector<uint16_t> h_seq(2048u, f32_to_bf16(0.0625f));
+            dev.copy_h2d(d_seq.addr(), h_seq.data(), d_seq.size);
+            compute.begin_capture();
+            for (int k = 0; k < 12; ++k) {
+              world_comm->all_reduce(compute, d_seq.addr(), d_seq.addr(), 2048u, DType::BF16, ReduceOp::Sum);
+            }
+            // Add a captured Broadcast(root=W-1) at the tail of the same 13-collective GraphExec!
+            Buffer d_bc = dev.alloc_hbm(4096u, 256u);
+            world_comm->broadcast(compute, d_bc.addr(), 1024u, DType::INT32, W - 1u);
+            GraphExec g_seq13 = compute.end_capture();
+
+            std::vector<uint32_t> h_bc_init(1024u, rank == W - 1u ? 0xA5A55A5Au : 0u);
+            dev.copy_h2d(d_bc.addr(), h_bc_init.data(), d_bc.size);
+            world_oob.barrier(rank);
+            compute.launch(g_seq13);
+            compute.sync();
+            std::vector<uint32_t> h_bc_out(1024u, 0u);
+            dev.copy_d2h(h_bc_out.data(), d_bc.addr(), d_bc.size);
+            for (uint32_t v : h_bc_out) {
+              if (v != 0xA5A55A5Au) {
+                throw std::runtime_error("Test 3: 13-collective single GraphExec broadcast mismatch");
+              }
+            }
+          }
+
+          // Compile-time Fork-Join concurrency guard: > 8 CONCURRENT UNJOINED forked
+          // collectives on one Comm MUST still throw std::invalid_argument!
           compute.begin_capture();
-          for (int k = 0; k < 9; ++k) {
-            world_comm->all_reduce(compute, d_m2.addr(), d_m2.addr(), full_elems, DType::BF16, ReduceOp::Sum);
+          {
+            Event ev_f = compute.record();
+            world_comm->stream().wait(ev_f);
+            for (int k = 0; k < 9; ++k) {
+              world_comm->all_reduce(world_comm->stream(), d_m2.addr(), d_m2.addr(), full_elems, DType::BF16, ReduceOp::Sum);
+            }
+            compute.wait(world_comm->stream().record());
           }
           bool threw_budget = false;
           try {
@@ -1311,7 +1346,7 @@ int main(int argc, char** argv) {
             threw_budget = true;
           }
           if (!threw_budget) {
-            throw std::runtime_error("Test 3: composite graph with 9 collectives did not throw budget error");
+            throw std::runtime_error("Test 3: composite graph with 9 concurrent unjoined forked collectives did not throw");
           }
 
           world_oob.barrier(rank);

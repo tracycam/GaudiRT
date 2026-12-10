@@ -31,9 +31,11 @@ class HblTransport;
 }  // namespace detail
 
 inline constexpr uint32_t kMaxCommStreamsPerDevice = 8u;
-inline constexpr size_t kMaxCompositeComputeSegs = 16u;
-inline constexpr size_t kMaxCompositeCommSteps = 8u;
-inline constexpr size_t kMaxCompositeTotalSteps = 48u;
+// Deadlock-freedom concurrency window limits for a single composite GraphExec.
+// Sequential multi-layer graphs (e.g. 64-layer / 128-collective whole models) have
+// concurrency window == 1 and are completely unbounded in total step count.
+inline constexpr size_t kMaxConcurrentUnjoinedComms = 8u;
+inline constexpr size_t kMaxConcurrentForkComputeSegs = 16u;
 
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) {
@@ -56,6 +58,7 @@ enum class CommOpKind : uint8_t {
   ReduceScatter = 1,
   AllGather = 2,
   AllToAll = 3,
+  Broadcast = 4,
 };
 
 struct CommStep {
@@ -65,13 +68,19 @@ struct CommStep {
   CommOpKind kind = CommOpKind::AllReduce;
   AddrRef send{};
   AddrRef recv{};
-  size_t count = 0;       // total elems (AllReduce) or per-rank shard elems (RS / AG / A2A)
+  size_t count = 0;       // total elems (AllReduce/Broadcast) or per-rank shard elems (RS / AG / A2A)
   size_t send_bytes = 0;  // exact byte span read by NIC on `send`
   size_t recv_bytes = 0;  // exact byte span written by NIC on `recv`
   DType dtype = DType::BF16;
   ReduceOp op = ReduceOp::Sum;
+  uint32_t root = 0;      // Root rank when kind == CommOpKind::Broadcast
   bool use_small_inbox = false;
+  bool use_small_broadcast = false;
   uint8_t small_inbox_slot = 0;  // Fixed capture-time ring slot (0..kNumSyncSlots-1) -> 0 PatchSlots, 100% HBM descriptors!
+  // Lazily populated once on first launch for unregistered fixed-address > 64 KiB GraphExec steps
+  // (0 ns OOB on all subsequent replays, zero hidden staging copies).
+  mutable bool has_cached_peer_vas = false;
+  mutable std::array<uint64_t, 8> cached_peer_recv_vas{};
   std::vector<int32_t> wait_steps;  // Fork / predecessor step indices to hardware-wait on before launch
 };
 
@@ -114,6 +123,7 @@ struct StreamInternalAccess {
   static size_t pending_edma_ops(const Stream& compute_stream);
   static bool comm_has_unjoined_frontier(const Stream& compute_stream, const Stream& comm_stream);
   static void join_comm_frontier_into_compute(Stream& compute_stream, Stream& comm_stream);
+  static uint32_t next_comm_inbox_slot(Stream& compute_stream, const void* comm_identity);
   static void record_captured_comm_step(Stream& compute_stream, Stream& comm_stream, CommStep step);
   static void record_forked_comm_step(Stream& comm_stream, CommStep step);
   static void fault_and_quarantine(Stream& s) noexcept;
@@ -124,19 +134,30 @@ struct CommInternalAccess {
   static void validate_comm_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
                                        CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
-                                       size_t count, DType dtype, ReduceOp op);
+                                       size_t count, DType dtype, ReduceOp op,
+                                       uint32_t root, bool require_registered);
   static Event enqueue_comm_step_async(const std::shared_ptr<Comm::Impl>& impl,
                                        CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
                                        size_t count, DType dtype, ReduceOp op,
+                                       uint32_t root,
                                        const detail::LongSoRef* wait_refs,
-                                       size_t num_wait_refs);
+                                       size_t num_wait_refs,
+                                       bool* has_cached_peer_vas,
+                                       uint64_t* cached_peer_recv_vas,
+                                       bool allow_dynamic_va_exchange);
   static Event enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
                                          uint64_t send_addr, uint64_t recv_addr,
                                          size_t count, DType dtype, ReduceOp op,
                                          const detail::LongSoRef* wait_refs,
                                          size_t num_wait_refs,
                                          int32_t fixed_slot);
+  static Event enqueue_small_broadcast_async(const std::shared_ptr<Comm::Impl>& impl,
+                                             uint64_t buf_addr,
+                                             size_t count, DType dtype, uint32_t root,
+                                             const detail::LongSoRef* wait_refs,
+                                             size_t num_wait_refs,
+                                             int32_t fixed_slot);
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
   static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
@@ -145,6 +166,7 @@ struct CommInternalAccess {
                                 CommOpKind kind,
                                 uint64_t send_addr, uint64_t recv_addr,
                                 size_t count, DType dtype, ReduceOp op,
+                                uint32_t root,
                                 bool defer_compute_wait_submit);
 };
 
@@ -156,6 +178,7 @@ struct GraphInternalAccess {
   static std::vector<int32_t> compute_frontier(const Graph& g);
   static bool is_comm_launch_step(const Graph& g, int32_t step_idx);
   static bool is_comm_step_already_joined(const Graph& g, int32_t step_idx);
+  static uint32_t next_comm_inbox_slot(Graph& g, const void* comm_identity);
   static int32_t add_comm_launch_step(Graph& g, CommStep step);
   static int32_t add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step);
   static int32_t add_sequential_comm_step(Graph& g, CommStep step);
@@ -382,7 +405,19 @@ struct GraphExec::Impl {
   mutable bool addr_dirty = true;
 
   // Composite multi-step schedule (empty for pure-compute graphs -> zero-overhead single-submit path).
+  struct CompositeLaunchScratch {
+    struct ResolvedComm {
+      std::shared_ptr<Comm::Impl> comm_sp;
+      uint64_t send_addr = 0;
+      uint64_t recv_addr = 0;
+    };
+    std::vector<ResolvedComm> resolved_comms;
+    std::vector<detail::LongSoRef> step_long_so;
+    std::vector<Event> step_comm_ev;
+    std::vector<int32_t> step_inbox_comm_idx;
+  };
   std::vector<GraphStep> steps;
+  mutable CompositeLaunchScratch launch_scratch;  // Pre-sized in Graph::compile() -> 0 heap allocs per launch!
   size_t total_patched_blob_bytes = 0;  // Aggregated across steps when !steps.empty()
   bool composite_has_patches = false;
 };

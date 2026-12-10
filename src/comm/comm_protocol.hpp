@@ -358,6 +358,59 @@ inline void validate_static_collective_wqe_budget(
   }
 }
 
+// Static, allocation-free QP depth & 15-bit GP SOB validator for Broadcast(root).
+inline void validate_static_broadcast_wqe_budget(
+    uint32_t rank,
+    uint32_t world_size,
+    uint32_t root,
+    size_t bytes,
+    const int peer_num_links[8],
+    const uint32_t peer_wq_size[8],
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+  auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
+    return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
+  };
+  if (rank == root) {
+    uint64_t p1_tx = 0ull;
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      const int nlinks = peer_num_links[p];
+      const uint32_t wq_cap = peer_wq_size[p];
+      size_t off[3]{}, len[3]{};
+      const int nl = stripe_bytes(bytes, nlinks, off, len);
+      for (int l = 0; l < nl; ++l) {
+        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+        if (wq_cap <= 4u || nw >= static_cast<uint64_t>(wq_cap - 4u)) {
+          throw std::invalid_argument(
+              "Comm::broadcast: message requires more WQEs (" + std::to_string(nw) +
+              ") than QP depth (" + std::to_string(wq_cap) + ")");
+        }
+        p1_tx += nw;
+      }
+    }
+    if (p1_tx == 0ull || p1_tx > 0x7FFFull) {
+      throw std::invalid_argument(
+          "Comm::broadcast: message exceeds 15-bit GP SOB WQE count");
+    }
+  } else {
+    const int nlinks = peer_num_links[root];
+    const uint32_t wq_cap = peer_wq_size[root];
+    if (wq_cap <= 4u) {
+      throw std::invalid_argument("Comm::broadcast: invalid QP depth");
+    }
+    size_t off[3]{}, len[3]{};
+    const int nl = stripe_bytes(bytes, nlinks, off, len);
+    uint64_t p1_rx = 0ull;
+    for (int l = 0; l < nl; ++l) {
+      p1_rx += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+    }
+    if (p1_rx == 0ull || p1_rx > 0x7FFFull) {
+      throw std::invalid_argument(
+          "Comm::broadcast: message exceeds 15-bit GP SOB WQE count");
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Collective Registered Buffer Table (Zero Silent Staging — Fail-Fast Lookup)
 // -----------------------------------------------------------------------------
@@ -413,6 +466,38 @@ class RegisteredBufferTable {
       }
     }
     return false;
+  }
+
+  // Lookup result for `[local_va, local_va + bytes)` in the collective registration table.
+  enum class LookupStatus : uint8_t {
+    NotRegistered = 0,       // Completely disjoint from all registered entries
+    Hit = 1,                 // Fully covered by one registered entry -> out_peer_vas populated
+    OutOfBoundsOverflow = 2, // Partially overlaps a registered entry (sub-slice OOB!)
+  };
+
+  LookupStatus try_resolve_all_peer_vas(uint64_t local_va, size_t bytes,
+                                        uint32_t world_size,
+                                        uint64_t* out_peer_vas) const noexcept {
+    if (local_va == 0u || bytes == 0u) return LookupStatus::NotRegistered;
+    if (bytes > std::numeric_limits<uint64_t>::max() - local_va) {
+      return LookupStatus::OutOfBoundsOverflow;
+    }
+    const uint64_t end = local_va + bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+      const uint64_t e_end = e.local_va + e.bytes;
+      if (local_va < e_end && e.local_va < end) {
+        if (local_va >= e.local_va && end <= e_end && e.peer_vas.size() >= world_size) {
+          const uint64_t off = local_va - e.local_va;
+          for (uint32_t r = 0u; r < world_size; ++r) {
+            out_peer_vas[r] = e.peer_vas[r] + off;
+          }
+          return LookupStatus::Hit;
+        }
+        return LookupStatus::OutOfBoundsOverflow;
+      }
+    }
+    return LookupStatus::NotRegistered;
   }
 
   // Resolves `[local_va, local_va + bytes)` to the peer rank's corresponding device VA.

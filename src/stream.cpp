@@ -1214,6 +1214,15 @@ void StreamInternalAccess::join_comm_frontier_into_compute(Stream& compute_strea
   ci.attached_pending_waits.clear();
 }
 
+uint32_t StreamInternalAccess::next_comm_inbox_slot(Stream& compute_stream,
+                                                    const void* comm_identity) {
+  auto& si = require_live(compute_stream.impl_);
+  if (si.kind != StreamKind::Compute || !si.capture_graph) {
+    throw std::logic_error("next_comm_inbox_slot requires active Compute capture");
+  }
+  return GraphInternalAccess::next_comm_inbox_slot(*si.capture_graph, comm_identity);
+}
+
 void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
                                                      Stream& comm_stream,
                                                      CommStep step) {
@@ -1581,23 +1590,30 @@ void Stream::launch(const GraphExec& exec) {
     return;
   }
 
-  // Composite Compute + Comm GraphExec (sequential AND Fork-Join overlapped):
-  //   Pre-validate ALL Compute ring capacities AND ALL Comm registered-buffer addresses
-  //   BEFORE submitting a single command to silicon (strict fail-fast atomicity).
-  if (ex.steps.size() > kMaxCompositeTotalSteps) {
-    throw std::logic_error("GraphExec::launch(): composite step count exceeds limit");
+  // Composite Compute + Comm GraphExec (sequential AND Fork-Join overlapped, unbounded
+  // sequential layer count): pre-validate ALL Compute ring capacities AND ALL Comm
+  // addresses BEFORE submitting Step 0 (strict fail-fast atomicity, 0 heap allocs).
+  const size_t nsteps = ex.steps.size();
+  auto& sc = ex.launch_scratch;
+  if (sc.resolved_comms.size() != nsteps) {
+    sc.resolved_comms.resize(nsteps);
+    sc.step_long_so.resize(nsteps);
+    sc.step_comm_ev.resize(nsteps);
+    sc.step_inbox_comm_idx.resize(nsteps);
   }
+  struct ScratchGuard {
+    GraphExec::Impl::CompositeLaunchScratch& s;
+    ~ScratchGuard() noexcept {
+      for (auto& rc : s.resolved_comms) rc.comm_sp.reset();
+      for (auto& ev : s.step_comm_ev) ev = Event{};
+    }
+  } scratch_guard{sc};
 
-  struct ResolvedCommStep {
-    std::shared_ptr<Comm::Impl> comm_sp;
-    uint64_t send_addr = 0;
-    uint64_t recv_addr = 0;
-  };
-  std::array<ResolvedCommStep, kMaxCompositeTotalSteps> resolved_comms{};
+  auto& resolved_comms = sc.resolved_comms;
   uint64_t num_compute_segs = 0u;
   int32_t last_compute_idx = -1;
   int32_t last_compute_or_wait_idx = -1;
-  for (size_t i = 0; i < ex.steps.size(); ++i) {
+  for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       ++num_compute_segs;
@@ -1621,24 +1637,31 @@ void Stream::launch(const GraphExec& exec) {
       }
       const uint64_t sa = resolve_patched_addr(step.comm_step.send, ex.patch_bases);
       const uint64_t ra = resolve_patched_addr(step.comm_step.recv, ex.patch_bases);
+      const bool is_patched_comm =
+          step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
+      const bool require_registered =
+          !step.comm_step.use_small_inbox && !step.comm_step.use_small_broadcast && is_patched_comm;
       CommInternalAccess::validate_comm_step_addrs(
           comm_sp, step.comm_step.kind, sa, ra,
-          step.comm_step.count, step.comm_step.dtype, step.comm_step.op);
-      resolved_comms[i] = ResolvedCommStep{std::move(comm_sp), sa, ra};
+          step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
+          step.comm_step.root, require_registered);
+      resolved_comms[i] = GraphExec::Impl::CompositeLaunchScratch::ResolvedComm{
+          std::move(comm_sp), sa, ra};
     } else {
       last_compute_or_wait_idx = static_cast<int32_t>(i);
     }
   }
 
-  // Entrance backpressure BEFORE step 0: guarantees every Compute segment inside this
-  // composite GraphExec fits in the completion group ring without stalling mid-graph
-  // while a peer rank is waiting for an internal collective step.
+  // Entrance backpressure for compact graphs (<= kMaxConcurrentForkComputeSegs): keeps
+  // zero mid-graph host waits. Larger whole-model graphs (e.g. 64-layer / 128-AR single
+  // GraphExec) stream-pace automatically via Compute CG bump_target & Comm sync-slot ring.
   if (num_compute_segs > 0u) {
     const uint64_t cg_cap =
         s.cg_info.sos_num > 2 ? static_cast<uint64_t>(s.cg_info.sos_num - 2) : 1ull;
     const uint64_t max_inflight = cg_cap > 32 ? 32ull : cg_cap;
-    if (s.expected_target + num_compute_segs - s.completed_target > max_inflight) {
-      const uint64_t keep = (max_inflight > num_compute_segs) ? (max_inflight - num_compute_segs) : 0ull;
+    const uint64_t reserve = std::min<uint64_t>(num_compute_segs, kMaxConcurrentForkComputeSegs);
+    if (s.expected_target + reserve - s.completed_target > max_inflight) {
+      const uint64_t keep = (max_inflight > reserve) ? (max_inflight - reserve) : 0ull;
       const uint64_t drain_to = (s.expected_target > keep) ? (s.expected_target - keep) : s.expected_target;
       if (drain_to > s.completed_target) {
         s.wait_target(drain_to);
@@ -1651,14 +1674,15 @@ void Stream::launch(const GraphExec& exec) {
   // entry-forked CommLaunch remains strictly ordered after all prior work on this stream.
   const auto entry_frontier = s.collect_frontier();
 
-  // Execute all Compute, CommLaunch, and ComputeWaitComm steps with ZERO host waits
-  // and true hardware Compute || Comm concurrency across Fork-Join regions.
-  std::array<detail::LongSoRef, kMaxCompositeTotalSteps> step_long_so{};
-  std::array<Event, kMaxCompositeTotalSteps> step_comm_ev{};
-  std::array<int32_t, kMaxCompositeTotalSteps> step_inbox_comm_idx{};
-  step_inbox_comm_idx.fill(-1);
+  // Execute all Compute, CommLaunch, and ComputeWaitComm steps with hardware
+  // Compute || Comm concurrency across Fork-Join regions and zero heap allocations.
+  auto& step_long_so = sc.step_long_so;
+  auto& step_comm_ev = sc.step_comm_ev;
+  auto& step_inbox_comm_idx = sc.step_inbox_comm_idx;
+  std::fill(step_long_so.begin(), step_long_so.end(), detail::LongSoRef{});
+  std::fill(step_inbox_comm_idx.begin(), step_inbox_comm_idx.end(), -1);
 
-  for (size_t i = 0; i < ex.steps.size(); ++i) {
+  for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       launch_single_compute_seg(*step.compute_seg, exec_sp);
@@ -1689,17 +1713,35 @@ void Stream::launch(const GraphExec& exec) {
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot));
-        for (size_t j = i + 1u; j < ex.steps.size(); ++j) {
+        for (size_t j = i + 1u; j < nsteps; ++j) {
+          if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
+          step_inbox_comm_idx[j] = static_cast<int32_t>(i);
+          break;
+        }
+      } else if (step.comm_step.use_small_broadcast) {
+        ev_comm = CommInternalAccess::enqueue_small_broadcast_async(
+            resolved_comms[i].comm_sp,
+            resolved_comms[i].send_addr,
+            step.comm_step.count, step.comm_step.dtype, step.comm_step.root,
+            wait_refs.data(), wait_refs.size(),
+            static_cast<int32_t>(step.comm_step.small_inbox_slot));
+        for (size_t j = i + 1u; j < nsteps; ++j) {
           if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
           step_inbox_comm_idx[j] = static_cast<int32_t>(i);
           break;
         }
       } else {
+        const bool is_patched_comm =
+            step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
         ev_comm = CommInternalAccess::enqueue_comm_step_async(
             resolved_comms[i].comm_sp, step.comm_step.kind,
             resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
-            wait_refs.data(), wait_refs.size());
+            step.comm_step.root,
+            wait_refs.data(), wait_refs.size(),
+            is_patched_comm ? nullptr : &step.comm_step.has_cached_peer_vas,
+            is_patched_comm ? nullptr : step.comm_step.cached_peer_recv_vas.data(),
+            /*allow_dynamic_va_exchange=*/!is_patched_comm);
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);

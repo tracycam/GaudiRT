@@ -960,6 +960,18 @@ struct Graph::Impl {
   // Graph-wide unconditional disjointness contracts declared via require_disjoint().
   // Owned by Graph::Impl (never tied to an ephemeral per-segment HazardEngine).
   std::vector<detail::UnorderedAliasPair> graph_disjoint_pairs;
+  // Per-Comm capture-time small-inbox ring slot cursor (owned by Graph, not Comm).
+  std::vector<std::pair<const void*, uint32_t>> comm_inbox_slot_cursors;
+
+  uint32_t next_comm_inbox_slot(const void* comm_identity) {
+    for (auto& kv : comm_inbox_slot_cursors) {
+      if (kv.first == comm_identity) {
+        return kv.second++;
+      }
+    }
+    comm_inbox_slot_cursors.emplace_back(comm_identity, 1u);
+    return 0u;
+  }
 
   void validate_addr_ref(const AddrRef& ref) const {
     if (!ref.is_patched()) return;
@@ -1220,6 +1232,10 @@ bool GraphInternalAccess::is_comm_launch_step(const Graph& g, int32_t step_idx) 
 
 bool GraphInternalAccess::is_comm_step_already_joined(const Graph& g, int32_t step_idx) {
   return g.impl_->is_comm_step_already_joined(step_idx);
+}
+
+uint32_t GraphInternalAccess::next_comm_inbox_slot(Graph& g, const void* comm_identity) {
+  return g.impl_->next_comm_inbox_slot(comm_identity);
 }
 
 int32_t GraphInternalAccess::add_comm_launch_step(Graph& g, CommStep step) {
@@ -1691,25 +1707,74 @@ GraphExec Graph::compile(const Device& dev) const {
     return finalize_single_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
   }
 
-  // Composite Compute + Comm GraphExec: validate compile-time multi-collective budget
-  // so no rank can trigger mid-graph Compute CG backpressure or Comm sync-slot stalls.
+  // Composite Compute + Comm GraphExec: validate exact deadlock-freedom concurrency
+  // windows (unbounded total sequential multi-layer depth; only concurrent unjoined
+  // Fork-Join windows are bounded by hardware sync-slot & CG capacity).
   const size_t total_steps = impl_->sealed_segments.size() + (has_trailing_compute ? 1u : 0u);
-  if (num_compute_segs > kMaxCompositeComputeSegs) {
-    throw std::invalid_argument(
-        "Graph::compile(): composite graph has " + std::to_string(num_compute_segs) +
-        " compute segments (max " + std::to_string(kMaxCompositeComputeSegs) +
-        "); split multi-layer collective captures across multiple GraphExecs");
-  }
-  if (num_comm_steps > kMaxCompositeCommSteps) {
-    throw std::invalid_argument(
-        "Graph::compile(): composite graph has " + std::to_string(num_comm_steps) +
-        " collective steps (max " + std::to_string(kMaxCompositeCommSteps) +
-        "); split multi-layer collective captures across multiple GraphExecs");
-  }
-  if (total_steps > kMaxCompositeTotalSteps) {
-    throw std::invalid_argument(
-        "Graph::compile(): composite graph has " + std::to_string(total_steps) +
-        " total steps (max " + std::to_string(kMaxCompositeTotalSteps) + ")");
+  {
+    struct OpenComm {
+      size_t step_idx = 0;
+      const void* comm_id = nullptr;
+      size_t fork_compute_segs = 0;
+    };
+    std::vector<OpenComm> open_comms;
+    auto close_reachable = [&](size_t root_idx) {
+      std::vector<size_t> stack{root_idx};
+      while (!stack.empty()) {
+        const size_t cur = stack.back();
+        stack.pop_back();
+        auto it = std::find_if(open_comms.begin(), open_comms.end(),
+                               [&](const OpenComm& oc) { return oc.step_idx == cur; });
+        if (it == open_comms.end()) continue;
+        const void* cid = it->comm_id;
+        open_comms.erase(it);
+        // Joining a Comm step transitively joins all earlier open steps on the same Comm (FIFO)
+        // and any explicit predecessor Comm steps in its wait_steps.
+        if (cid != nullptr) {
+          for (const auto& oc : open_comms) {
+            if (oc.comm_id == cid && oc.step_idx < cur) {
+              stack.push_back(oc.step_idx);
+            }
+          }
+        }
+        for (int32_t w : impl_->sealed_segments[cur].comm_step.wait_steps) {
+          if (w >= 0 && static_cast<size_t>(w) < impl_->sealed_segments.size() &&
+              impl_->sealed_segments[static_cast<size_t>(w)].kind ==
+                  Impl::RecordedSegment::Kind::CommLaunch) {
+            stack.push_back(static_cast<size_t>(w));
+          }
+        }
+      }
+    };
+    for (size_t i = 0u; i < impl_->sealed_segments.size(); ++i) {
+      const auto& seg = impl_->sealed_segments[i];
+      if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+        for (auto& oc : open_comms) {
+          if (++oc.fork_compute_segs > kMaxConcurrentForkComputeSegs) {
+            throw std::invalid_argument(
+                "Graph::compile(): Fork-Join window exceeds " +
+                std::to_string(kMaxConcurrentForkComputeSegs) +
+                " concurrent Compute segments before joining Comm");
+          }
+        }
+      } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+        open_comms.push_back(OpenComm{i, seg.comm_step.comm_identity, 0u});
+        size_t same_comm_open = 0u;
+        for (const auto& oc : open_comms) {
+          if (oc.comm_id == seg.comm_step.comm_identity) ++same_comm_open;
+        }
+        if (same_comm_open > kMaxConcurrentUnjoinedComms) {
+          throw std::invalid_argument(
+              "Graph::compile(): composite graph has " + std::to_string(same_comm_open) +
+              " concurrent unjoined collective steps on one Comm (max " +
+              std::to_string(kMaxConcurrentUnjoinedComms) +
+              "); join earlier forked collectives before forking more");
+        }
+      } else if (seg.wait_comm_step >= 0 &&
+                 static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size()) {
+        close_reachable(static_cast<size_t>(seg.wait_comm_step));
+      }
+    }
   }
 
   // Run cross-stream Fork-Join concurrent interval data-race analysis BEFORE allocating
@@ -1812,6 +1877,11 @@ GraphExec Graph::compile(const Device& dev) const {
   }
   detail::dedup_alias_pairs(top->alias_pairs);
   top->addr_dirty = !top->alias_pairs.empty();
+  const size_t nsteps = top->steps.size();
+  top->launch_scratch.resolved_comms.resize(nsteps);
+  top->launch_scratch.step_long_so.resize(nsteps);
+  top->launch_scratch.step_comm_ev.resize(nsteps);
+  top->launch_scratch.step_inbox_comm_idx.resize(nsteps, -1);
 
   return GraphExec(std::move(top));
 }

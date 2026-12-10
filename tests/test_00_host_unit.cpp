@@ -2186,6 +2186,26 @@ int main() {
           CHECK(throws_invalid([] { (void)emit_comm_inbox_reduce_bf16_vliw(9u, 0u, true); }));
           CHECK(throws_invalid([] { (void)emit_comm_inbox_reduce_bf16_vliw(4u, 4u, false); }));
         }
+        // RegisteredBufferTable::try_resolve_all_peer_vas & validate_static_broadcast_wqe_budget
+        {
+          RegisteredBufferTable rbt;
+          rbt.register_entry(0x100000ull, 8192u, {0x100000ull, 0x200000ull, 0x300000ull, 0x400000ull});
+          uint64_t vas[8]{};
+          using Lookup = RegisteredBufferTable::LookupStatus;
+          CHECK(rbt.try_resolve_all_peer_vas(0x100200ull, 4096u, 4u, vas) == Lookup::Hit);
+          CHECK(vas[0] == 0x100200ull && vas[1] == 0x200200ull && vas[3] == 0x400200ull);
+          CHECK(rbt.try_resolve_all_peer_vas(0x500000ull, 4096u, 4u, vas) == Lookup::NotRegistered);
+          CHECK(rbt.try_resolve_all_peer_vas(0x101000ull, 8192u, 4u, vas) == Lookup::OutOfBoundsOverflow);
+          CHECK(rbt.try_resolve_all_peer_vas(0x0FF800ull, 4096u, 4u, vas) == Lookup::OutOfBoundsOverflow);
+
+          const int nlinks[8] = {3, 3, 3, 3, 3, 3, 3, 3};
+          const uint32_t wq[8] = {512, 512, 512, 512, 512, 512, 512, 512};
+          validate_static_broadcast_wqe_budget(0u, 4u, 0u, 64u * 1024u * 1024u, nlinks, wq);
+          validate_static_broadcast_wqe_budget(2u, 4u, 0u, 64u * 1024u * 1024u, nlinks, wq);
+          CHECK(throws_invalid([&] {
+            validate_static_broadcast_wqe_budget(0u, 4u, 0u, 4ull * 1024ull * 1024ull * 1024ull, nlinks, wq);
+          }));
+        }
       }
     }
   }

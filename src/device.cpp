@@ -361,6 +361,16 @@ Device::~Device() {
 
 const DeviceProps& Device::props() const { return impl_->props; }
 
+void Device::mem_get_info(uint64_t& free_bytes, uint64_t& total_bytes) const {
+  scal_memory_pool_info pinfo{};
+  const int rc = scal_pool_get_info(impl_->pool_hbm, &pinfo);
+  if (rc != SCAL_SUCCESS) {
+    throw_rc("scal_pool_get_info(global_hbm)", rc);
+  }
+  free_bytes = pinfo.freeSize;
+  total_bytes = pinfo.totalSize;
+}
+
 Buffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
   return impl_->alloc_from_pool(impl_->pool_hbm, bytes, alignment);
 }

@@ -548,16 +548,57 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Test 2: is_registered contract check failed");
           }
 
-          // 2a. Eager unregistered buffer -> throws std::invalid_argument!
-          bool threw_unreg = false;
-          try {
+          // 2a. Zero-staging unregistered arbitrary HBM tensors:
+          //     - <= 64 KiB (4 KiB): 1-RTT Direct-Inbox (0 registration, 0 OOB)
+          //     - > 64 KiB (128 KiB): SHM 16B VA exchange (0 staging copy, direct peer RDMA)
+          //     - Broadcast (root=0 & root=1, small 4 KiB & large 128 KiB)
+          {
+            std::vector<uint16_t> h_u4k(2048u, f32_to_bf16(rank == 0 ? 1.25f : 2.5f));
+            dev.copy_h2d(unreg.addr(), h_u4k.data(), h_u4k.size() * 2u);
+            oob.barrier(rank);
             comm->all_reduce(compute, unreg.addr(), unreg.addr(), 2048u, DType::BF16, ReduceOp::Sum);
-          } catch (const std::invalid_argument&) {
-            threw_unreg = true;
-          }
-          if (!threw_unreg) throw std::runtime_error("Test 2a: unregistered eager AR did not throw");
+            compute.sync();
+            dev.copy_d2h(h_u4k.data(), unreg.addr(), h_u4k.size() * 2u);
+            const uint16_t exp4k = f32_to_bf16(3.75f);
+            for (uint16_t v : h_u4k) {
+              if (v != exp4k) throw std::runtime_error("Test 2a: unregistered 4 KiB AR mismatch");
+            }
 
-          // 2b. Eager out-of-bounds sub-slice -> throws std::invalid_argument!
+            Buffer unreg_big = dev.alloc_hbm(128u * 1024u, 256u);
+            std::vector<uint16_t> h_u128k(65536u, f32_to_bf16(rank == 0 ? 3.0f : 4.5f));
+            dev.copy_h2d(unreg_big.addr(), h_u128k.data(), h_u128k.size() * 2u);
+            oob.barrier(rank);
+            comm->all_reduce(compute, unreg_big.addr(), unreg_big.addr(), 65536u, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            dev.copy_d2h(h_u128k.data(), unreg_big.addr(), h_u128k.size() * 2u);
+            const uint16_t exp128k = f32_to_bf16(7.5f);
+            for (uint16_t v : h_u128k) {
+              if (v != exp128k) throw std::runtime_error("Test 2a: unregistered 128 KiB AR mismatch");
+            }
+
+            // Broadcast small (4 KiB, root=1) & large (128 KiB, root=0) unregistered
+            std::vector<uint32_t> h_bc4(1024u, rank == 1 ? 0xCAFEBABEu : 0xDEADBEEFu);
+            dev.copy_h2d(unreg.addr(), h_bc4.data(), h_bc4.size() * 4u);
+            oob.barrier(rank);
+            comm->broadcast(compute, unreg.addr(), 1024u, DType::INT32, /*root=*/1u);
+            compute.sync();
+            dev.copy_d2h(h_bc4.data(), unreg.addr(), h_bc4.size() * 4u);
+            for (uint32_t v : h_bc4) {
+              if (v != 0xCAFEBABEu) throw std::runtime_error("Test 2a: unregistered 4 KiB broadcast mismatch");
+            }
+
+            std::vector<uint32_t> h_bc128(32768u, rank == 0 ? 0x13572468u : 0x0u);
+            dev.copy_h2d(unreg_big.addr(), h_bc128.data(), h_bc128.size() * 4u);
+            oob.barrier(rank);
+            comm->broadcast(compute, unreg_big.addr(), 32768u, DType::INT32, /*root=*/0u);
+            compute.sync();
+            dev.copy_d2h(h_bc128.data(), unreg_big.addr(), h_bc128.size() * 4u);
+            for (uint32_t v : h_bc128) {
+              if (v != 0x13572468u) throw std::runtime_error("Test 2a: unregistered 128 KiB broadcast mismatch");
+            }
+          }
+
+          // 2b. Eager out-of-bounds sub-slice of a registered buffer -> throws std::invalid_argument!
           bool threw_oob = false;
           try {
             comm->all_reduce(compute, reg.addr() + 4096u, reg.addr() + 4096u, 4096u, DType::BF16, ReduceOp::Sum);
@@ -575,30 +616,33 @@ int main(int argc, char** argv) {
           }
           if (!threw_ov) throw std::runtime_error("Test 2c: partial overlap AR did not throw");
 
-          // 2d. GraphExec with unregistered PatchSlot binding -> MUST fail BEFORE submitting GEMM!
-          Buffer x_tiny = dev.alloc_hbm(64u * 64u * 2u, 256u);
-          Buffer w_tiny = dev.alloc_hbm(64u * 64u * 2u, 256u);
+          // 2d. GraphExec with unregistered > 64 KiB PatchSlot binding -> MUST fail BEFORE submitting GEMM!
+          Buffer reg_big = dev.alloc_hbm(256u * 256u * 2u, 256u);
+          Buffer unreg_big = dev.alloc_hbm(256u * 256u * 2u, 256u);
+          comm->register_buffer(reg_big.addr(), reg_big.size);
+          Buffer x_tiny = dev.alloc_hbm(256u * 64u * 2u, 256u);
+          Buffer w_tiny = dev.alloc_hbm(256u * 64u * 2u, 256u);
           dev.memset_u32(x_tiny.addr(), 0x3F803F80u, x_tiny.size);
           dev.memset_u32(w_tiny.addr(), 0x3F803F80u, w_tiny.size);
-          fill_bf16_nan(dev, unreg);
+          fill_bf16_nan(dev, unreg_big);
 
           compute.begin_capture();
-          AddrRef p_mid = compute.param_addr(reg.addr());
+          AddrRef p_mid = compute.param_addr(reg_big.addr());
           GemmParams gp{};
           gp.addr_a = x_tiny.addr();
           gp.addr_b = w_tiny.addr();
           gp.addr_c = p_mid;
-          gp.M = 64u;
-          gp.N = 64u;
+          gp.M = 256u;
+          gp.N = 256u;
           gp.K = 64u;
           gp.dtype_in = DType::BF16;
           gp.dtype_out = DType::BF16;
           gp.trans_b = true;
           compute.gemm(gp);
-          comm->all_reduce(compute, p_mid, p_mid, 64u * 64u, DType::BF16, ReduceOp::Sum);
+          comm->all_reduce(compute, p_mid, p_mid, 256u * 256u, DType::BF16, ReduceOp::Sum);
           GraphExec g_guard = compute.end_capture();
 
-          g_guard.set_addr(p_mid, unreg.addr());
+          g_guard.set_addr(p_mid, unreg_big.addr());
           bool threw_graph_unreg = false;
           try {
             compute.launch(g_guard);
@@ -606,16 +650,17 @@ int main(int argc, char** argv) {
             threw_graph_unreg = true;
           }
           if (!threw_graph_unreg) {
-            throw std::runtime_error("Test 2d: unregistered GraphExec PatchSlot did not throw");
+            throw std::runtime_error("Test 2d: unregistered > 64 KiB GraphExec PatchSlot did not throw");
           }
-          // Verify pre-flight guard prevented GEMM from touching `unreg` (sentinel NaNs intact!).
-          std::vector<uint16_t> sentinel(64u * 64u);
-          dev.copy_d2h(sentinel.data(), unreg.addr(), sentinel.size() * 2u);
+          // Verify pre-flight guard prevented GEMM from touching `unreg_big` (sentinel NaNs intact!).
+          std::vector<uint16_t> sentinel(256u * 256u);
+          dev.copy_d2h(sentinel.data(), unreg_big.addr(), sentinel.size() * 2u);
           for (uint16_t v : sentinel) {
             if (v != kBf16NaN) {
-              throw std::runtime_error("Test 2d: GEMM executed despite unregistered CommStep!");
+              throw std::runtime_error("Test 2d: GEMM executed despite unregistered > 64 KiB CommStep!");
             }
           }
+          comm->unregister_buffer(reg_big.addr());
 
           // 2e. Valid sub-slice (reg + 512, 2048 BF16 elements = 4096 B) -> exact sum!
           std::vector<uint16_t> h_sub(2048u, f32_to_bf16(rank == 0 ? 1.5f : 2.25f));
