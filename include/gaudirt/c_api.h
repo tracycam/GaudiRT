@@ -237,6 +237,23 @@ int32_t grt_comm_register_buffer(grt_comm_t* comm,
 int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
                                    uint64_t dev_addr);
 
+// Returns 1 if [dev_addr, dev_addr + bytes) falls within a collectively registered buffer
+// on `comm`, else 0.
+int32_t grt_comm_is_registered(const grt_comm_t* comm,
+                               uint64_t dev_addr,
+                               size_t bytes);
+
+// Element data type tag for dtype-agnostic L3a collectives (matches gaudirt::DType).
+typedef enum grt_dtype_t {
+  GRT_DTYPE_FP32    = 0,
+  GRT_DTYPE_BF16    = 1,
+  GRT_DTYPE_FP16    = 2,
+  GRT_DTYPE_FP8_143 = 3,
+  GRT_DTYPE_FP8_152 = 4,
+  GRT_DTYPE_INT32   = 5,
+  GRT_DTYPE_UINT8   = 6,
+} grt_dtype_t;
+
 // BF16 Sum AllReduce on ctx's Compute Stream (works identically in Eager and outer
 // grt_capture_begin/end GraphExec capture with PatchParam hot-patching and automatic
 // managed-buffer lifetime / readback completion tracking).
@@ -271,6 +288,35 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
                                                     grt_addr_t send_addr,
                                                     grt_addr_t recv_addr,
                                                     size_t count);
+
+// BF16 Sum ReduceScatter (`send` holds world_size * recv_count BF16 elements; `recv` receives
+// this rank's `recv_count`-element reduced shard). Works in Eager and outer Capture on either
+// Compute (`on_comm_stream == 0`) or logical Comm stream (`on_comm_stream != 0`, in-place only).
+int32_t grt_comm_reduce_scatter_bf16_sum(grt_comm_t* comm,
+                                         grt_context_t* ctx,
+                                         grt_addr_t send_addr,
+                                         grt_addr_t recv_addr,
+                                         size_t recv_count,
+                                         uint32_t on_comm_stream);
+
+// Dtype-agnostic AllGather (`send` holds `send_count` elements; `recv` receives
+// `world_size * send_count` elements ordered by rank). Supports Compute or logical Comm stream.
+int32_t grt_comm_all_gather(grt_comm_t* comm,
+                            grt_context_t* ctx,
+                            grt_addr_t send_addr,
+                            grt_addr_t recv_addr,
+                            size_t send_count,
+                            grt_dtype_t dtype,
+                            uint32_t on_comm_stream);
+
+// Dtype-agnostic AllToAll (`send` and `recv` each hold `world_size * chunk_count` elements;
+// requires disjoint out-of-place buffers on ctx's Compute Stream; Eager & Capture).
+int32_t grt_comm_all_to_all(grt_comm_t* comm,
+                            grt_context_t* ctx,
+                            grt_addr_t send_addr,
+                            grt_addr_t recv_addr,
+                            size_t chunk_count,
+                            grt_dtype_t dtype);
 
 #ifdef __cplusplus
 }  // extern "C"

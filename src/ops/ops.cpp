@@ -865,6 +865,47 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 // =============================================================================
 // Curated Gaudi2 AOT Operators
 // =============================================================================
+void embedding(Stream& stream, KernelCache& cache,
+               AddrRef weight, AddrRef indices, AddrRef out,
+               uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
+               bool indices_are_i64) {
+  check_tpc_dim_i32(num_tokens, "embedding", "num_tokens");
+  check_tpc_dim_i32(vocab_size, "embedding", "vocab_size");
+  check_tpc_dim_i32(hidden_dim, "embedding", "hidden_dim");
+  if (!has_addr(weight) || !has_addr(indices) || !has_addr(out)) {
+    throw std::invalid_argument("embedding: null device address");
+  }
+  const uint64_t weight_bytes = static_cast<uint64_t>(vocab_size) * hidden_dim * 2ull;
+  const uint64_t idx_bytes = static_cast<uint64_t>(num_tokens) * (indices_are_i64 ? 8ull : 4ull);
+  const uint64_t out_bytes = static_cast<uint64_t>(num_tokens) * hidden_dim * 2ull;
+  stream.require_disjoint(out, static_cast<size_t>(out_bytes),
+                          weight, static_cast<size_t>(weight_bytes));
+  stream.require_disjoint(out, static_cast<size_t>(out_bytes),
+                          indices, static_cast<size_t>(idx_bytes));
+
+  const TpcKernel& kern = cache.load_aot("common/embedding_bf16");
+  const TensorDesc w_desc = TensorDesc::read(weight, DType::BF16, {hidden_dim, vocab_size});
+  const TensorDesc idx_desc = indices_are_i64
+      ? TensorDesc::read(indices, DType::INT32, {2u, num_tokens})
+      : TensorDesc::read(indices, DType::INT32, {num_tokens});
+  const TensorDesc o_desc = TensorDesc::write(out, DType::BF16, {hidden_dim, num_tokens});
+
+  const uint32_t col_blocks = div_ceil(hidden_dim, 128u);
+  const uint32_t row_mult = output_cacheline_row_mult({o_desc});
+  TpcLaunchParams lp{};
+  if (row_mult == 1u) {
+    lp = make_2d_tile_launch(col_blocks, num_tokens);
+  } else {
+    // Non-256B-aligned row stride: keep entire rows per core and align row chunks to 256B.
+    const uint32_t raw_box_r = std::max(1u, div_ceil(num_tokens, kNumTpcCores));
+    const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+    lp.grid = {col_blocks, num_tokens, 1u, 1u, 1u};
+    lp.box = {col_blocks, box_r, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(vocab_size), SrfArg(indices_are_i64 ? 1u : 0u)};
+  stream.tpc(kern, {w_desc, idx_desc, o_desc}, lp);
+}
+
 void rms_norm(Stream& stream, KernelCache& cache,
               AddrRef x, AddrRef gamma, AddrRef out,
               uint32_t rows, uint32_t cols,

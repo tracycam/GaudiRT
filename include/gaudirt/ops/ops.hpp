@@ -156,6 +156,16 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 // Curated Gaudi2 AOT Operators (zero Synapse; VLM / SIMD-handcrafted)
 // =============================================================================
 
+// BF16 Embedding table lookup supporting both INT32 (`indices_are_i64=false`) and
+// little-endian INT64 (`indices_are_i64=true`) device token indices.
+//   weight  : [vocab_size, hidden_dim] BF16
+//   indices : [num_tokens] INT32 or INT64
+//   out     : [num_tokens, hidden_dim] BF16 (must not alias weight or indices)
+void embedding(Stream& stream, KernelCache& cache,
+               AddrRef weight, AddrRef indices, AddrRef out,
+               uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
+               bool indices_are_i64 = false);
+
 // BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
 // FP32 accumulation domain: per-row sum_i(x_i^2) <= FLT_MAX (same across all rms_norm* ops).
 void rms_norm(Stream& stream, KernelCache& cache,

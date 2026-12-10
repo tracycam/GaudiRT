@@ -298,6 +298,7 @@ if(GAUDIRT_BUILD_DEVICE)
       list(APPEND AOT_OBJS "${_obj}")
     endmacro()
 
+    gaudirt_aot_kernel(kernels/common/embedding_bf16.c              common/embedding_bf16.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_bf16.c                 norm/rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/fused_add_rms_norm_bf16.c       norm/fused_add_rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16.o)
