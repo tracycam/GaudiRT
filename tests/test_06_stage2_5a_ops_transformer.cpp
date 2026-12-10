@@ -358,6 +358,60 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     verify_vec_close("Codegen Epilogue (RS+CS+Bias+Res)", from_bf16_vec(h_out), ref, 2e-2, 2e-2);
   }
 
+  // 1c-gate. Fused gated_mul_add (2D sigmoid gate + RowVec scalar gate with fused residual)
+  {
+    const uint32_t rows = 32, cols = 300;
+    std::vector<float> rx(rows * cols), rg2d(rows * cols), rg1d(rows), rres(rows * cols);
+    std::vector<float> qx, qg2d, qres;
+    for (size_t i = 0; i < rx.size(); ++i) {
+      rx[i] = det_val(9100 + i, 2.0f);
+      rg2d[i] = det_val(9200 + i, 3.0f);
+      rres[i] = det_val(9300 + i, 1.5f);
+    }
+    for (size_t i = 0; i < rg1d.size(); ++i) rg1d[i] = det_val(9400 + i, 2.5f);
+    auto hx = to_bf16_vec(rx, &qx);
+    auto hg2d = to_bf16_vec(rg2d, &qg2d);
+    auto hres = to_bf16_vec(rres, &qres);
+
+    auto dx = dev.alloc_hbm(hx.size() * 2u);
+    auto dg2d = dev.alloc_hbm(hg2d.size() * 2u);
+    auto dg1d = dev.alloc_hbm(rg1d.size() * 4u);
+    auto dres = dev.alloc_hbm(hres.size() * 2u);
+    auto dout = dev.alloc_hbm(hx.size() * 2u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 2u);
+    dev.copy_h2d(dg2d.addr(), hg2d.data(), hg2d.size() * 2u);
+    dev.copy_h2d(dg1d.addr(), rg1d.data(), rg1d.size() * 4u);
+    dev.copy_h2d(dres.addr(), hres.data(), hres.size() * 2u);
+
+    gated_mul_add(stream, cache, dx.addr(), dg2d.addr(), AddrRef{}, dout.addr(),
+                  rows, cols, /*sigmoid_gate=*/true, /*gate_is_row_scalar=*/false,
+                  DType::BF16, DType::BF16);
+    stream.sync();
+    std::vector<uint16_t> ho2d(rows * cols);
+    dev.copy_d2h(ho2d.data(), dout.addr(), ho2d.size() * 2u);
+    std::vector<double> ref2d(rows * cols);
+    for (size_t i = 0; i < ref2d.size(); ++i) {
+      ref2d[i] = static_cast<double>(qx[i]) / (1.0 + std::exp(-static_cast<double>(qg2d[i])));
+    }
+    verify_vec_close("Codegen gated_mul_add (2D sigmoid)", from_bf16_vec(ho2d), ref2d, 2e-2, 2e-2);
+
+    gated_mul_add(stream, cache, dx.addr(), dg1d.addr(), dres.addr(), dout.addr(),
+                  rows, cols, /*sigmoid_gate=*/true, /*gate_is_row_scalar=*/true,
+                  DType::BF16, DType::FP32);
+    stream.sync();
+    std::vector<uint16_t> horow(rows * cols);
+    dev.copy_d2h(horow.data(), dout.addr(), horow.size() * 2u);
+    std::vector<double> refrow(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const double g = 1.0 / (1.0 + std::exp(-static_cast<double>(rg1d[r])));
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t i = static_cast<size_t>(r) * cols + c;
+        refrow[i] = static_cast<double>(qx[i]) * g + static_cast<double>(qres[i]);
+      }
+    }
+    verify_vec_close("Codegen gated_mul_add (RowVec+res)", from_bf16_vec(horow), refrow, 2e-2, 2e-2);
+  }
+
   // 1d. 2-stage RowReduce: RowSoftmax (non-128-multiple cols=300)
   {
     const uint32_t rows = 64, cols = 300;
@@ -1462,12 +1516,14 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
     verify_vec_close(label, got, ref, 0.25, 0.10);
   }
 
-  // 2e. RoPE (in-place NeoX rd=128, partial rd=64, Interleaved rd=128)
-  for (auto [rd, neox, label] : std::vector<std::tuple<uint32_t, bool, const char*>>{
-           {128u, true, "AOT RoPE in-place NeoX (hd=128, rd=128)"},
-           {64u, true, "AOT RoPE in-place NeoX (hd=128, rd=64)"},
-           {128u, false, "AOT RoPE in-place Interleaved (hd=128)"}}) {
-    const uint32_t S = 64, Hq = 8, Hkv = 2, D = 128, max_pos = 512;
+  // 2e. RoPE (in-place NeoX hd=128 rd=128/64, Interleaved hd=128, and NeoX hd=256 rd=64/128)
+  for (auto [D, rd, neox, label] : std::vector<std::tuple<uint32_t, uint32_t, bool, const char*>>{
+           {128u, 128u, true, "AOT RoPE in-place NeoX (hd=128, rd=128)"},
+           {128u, 64u, true, "AOT RoPE in-place NeoX (hd=128, rd=64)"},
+           {128u, 128u, false, "AOT RoPE in-place Interleaved (hd=128)"},
+           {256u, 64u, true, "AOT RoPE in-place NeoX (hd=256, rd=64)"},
+           {256u, 128u, true, "AOT RoPE in-place NeoX (hd=256, rd=128)"}}) {
+    const uint32_t S = 64, Hq = 8, Hkv = 2, max_pos = 512;
     std::vector<float> rq(S * Hq * D), rk(S * Hkv * D), rcs(max_pos * rd), qq, qk, qcs;
     for (size_t i = 0; i < rq.size(); ++i) rq[i] = det_val(30000 + i, 2.0f);
     for (size_t i = 0; i < rk.size(); ++i) rk[i] = det_val(31000 + i, 2.0f);

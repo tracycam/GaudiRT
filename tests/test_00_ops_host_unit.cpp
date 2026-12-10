@@ -1643,6 +1643,23 @@ void test_gaudi2_vliw_asm() {
     const auto rbin8 = compile_codegen_vliw(rb8.build());
     CHECK(!rbin8.empty() && (rbin8.size() % 32u) == 0u,
           "8-reduction VLM-spilled RowReduce compiles cleanly with predicated VLM stores");
+
+    PointwiseBuilder pg2d("gated_mul_add_2d_host");
+    Val gx = pg2d.input(DType::BF16, Broadcast::Full2D);
+    Val gg = pg2d.input(DType::BF16, Broadcast::Full2D);
+    pg2d.output(pg2d.mul(gx, pg2d.sigmoid(gg)), DType::BF16);
+    const auto g2d_bin = compile_codegen_vliw(pg2d.build());
+    CHECK(!g2d_bin.empty() && (g2d_bin.size() % 32u) == 0u,
+          "gated_mul_add 2D sigmoid compiles cleanly via Gaudi2VliwAsm");
+
+    PointwiseBuilder pgrow("gated_mul_add_row_res_host");
+    Val rx = pgrow.input(DType::BF16, Broadcast::Full2D);
+    Val rg = pgrow.input(DType::FP32, Broadcast::RowVec);
+    Val rr = pgrow.input(DType::BF16, Broadcast::Full2D);
+    pgrow.output(pgrow.add(pgrow.mul(rx, pgrow.sigmoid(rg)), rr), DType::BF16);
+    const auto grow_bin = compile_codegen_vliw(pgrow.build());
+    CHECK(!grow_bin.empty() && (grow_bin.size() % 32u) == 0u,
+          "gated_mul_add RowVec+residual compiles cleanly via Gaudi2VliwAsm");
   }
 
   // 3. Direct VLIW emission for all Pointwise + RowReduce IR ops, dtypes, broadcasts, & VLM spill!

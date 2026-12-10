@@ -616,6 +616,40 @@ void residual_add(Stream& stream, KernelCache& cache,
   launch_pointwise(stream, cache, spec, {a, b_in}, {out}, rows, cols);
 }
 
+void gated_mul_add(Stream& stream, KernelCache& cache,
+                   AddrRef x, AddrRef gate, AddrRef residual, AddrRef out,
+                   uint32_t rows, uint32_t cols,
+                   bool sigmoid_gate, bool gate_is_row_scalar,
+                   DType dtype, DType gate_dtype) {
+  check_tpc_dim_i32(rows, "gated_mul_add", "rows");
+  check_tpc_dim_i32(cols, "gated_mul_add", "cols");
+  const bool use_res = has_addr(residual);
+  const std::string key = std::string("gated_mul_add_") +
+                          (sigmoid_gate ? "sig_" : "silu_") +
+                          (gate_is_row_scalar ? "row_" : "2d_") +
+                          (use_res ? "res_" : "nores_") +
+                          dtype_tag(dtype) + "_" + dtype_tag(gate_dtype);
+  const auto& spec = get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    Val vx = b.input(dtype, Broadcast::Full2D);
+    Val vg = b.input(gate_dtype, gate_is_row_scalar ? Broadcast::RowVec : Broadcast::Full2D);
+    Val act = sigmoid_gate ? b.sigmoid(vg) : b.silu(vg);
+    Val y = b.mul(vx, act);
+    if (use_res) {
+      Val vr = b.input(dtype, Broadcast::Full2D);
+      y = b.add(y, vr);
+    }
+    b.output(y, dtype);
+    return b.build();
+  });
+
+  if (use_res) {
+    launch_pointwise(stream, cache, spec, {x, gate, residual}, {out}, rows, cols);
+  } else {
+    launch_pointwise(stream, cache, spec, {x, gate}, {out}, rows, cols);
+  }
+}
+
 void bias_scale_residual_epilogue(
     Stream& stream, KernelCache& cache,
     AddrRef x,

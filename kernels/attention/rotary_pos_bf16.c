@@ -2,8 +2,9 @@
 // Row-parallel rotary position embedding for Q and K tensors:
 // - 2D index space {rows, 1} with mapped Q/K/positions/Q_out/K_out (24-core parallel).
 // - Hoists position clamp and cos/sin cache loads ONCE per row across all Q+K heads.
-// - Register-only 1-load/1-store (256B aligned) fast paths for head_dim == 128 with
-//   rotary_dim in {128, 96, 64} (is_neox == 1) and {128, 64} (is_neox == 0).
+// - Register-only 256B-aligned fast paths for head_dim == 128 with
+//   rotary_dim in {128, 96, 64} (is_neox == 1) and {128, 64} (is_neox == 0),
+//   and head_dim == 256 with rotary_dim in {64, 128} (is_neox == 1).
 
 #define ROTARY_APPLY_PAIR_AND_STORE(IN_TNSR, OUT_TNSR, COL_BASE, ROW, POS, HEAD_DIM, ROTARY_DIM, IS_NEOX) \
   do { \
@@ -125,6 +126,30 @@ static inline bfloat128 rot_neox_rd64(float128 f, float64 C0, float64 S0) {
   float64 p1 = v_f32_mov_dual_group_all_b(f.v1, 0xffffffff, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), f.v1);
   float64 y0 = f.v1 * C0 + p1 * S0;
   return convert_float128_to_bfloat128((float128){y0, f.v2}, SW_LINEAR | SW_RHNE);
+}
+
+static inline void apply_neox_hd256_rd64(tensor src, tensor dst, int width, int row,
+                                         float64 C0, float64 S0) {
+  for (int col = 0; col < width; col += 256) {
+    int5 p0 = {col, row, 0, 0, 0};
+    int5 p1 = {col + 128, row, 0, 0, 0};
+    float128 f0 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(p0, src), SW_LINEAR);
+    bfloat128 passthru = v_bf16_ld_tnsr_b(p1, src);
+    v_bf16_st_tnsr(p0, dst, rot_neox_rd64(f0, C0, S0));
+    v_bf16_st_tnsr(p1, dst, passthru);
+  }
+}
+
+static inline void apply_neox_hd256_rd128(tensor src, tensor dst, int width, int row,
+                                          float64 c, float64 s) {
+  for (int col = 0; col < width; col += 256) {
+    int5 p0 = {col, row, 0, 0, 0};
+    int5 p1 = {col + 128, row, 0, 0, 0};
+    float128 f0 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(p0, src), SW_LINEAR);
+    bfloat128 passthru = v_bf16_ld_tnsr_b(p1, src);
+    v_bf16_st_tnsr(p0, dst, rot_neox_rd128(f0, c, s));
+    v_bf16_st_tnsr(p1, dst, passthru);
+  }
 }
 
 static inline void apply_neox_hd128_rd64(tensor src, tensor dst, int width, int row,
@@ -304,6 +329,33 @@ void main(tensor query, tensor key, tensor positions, tensor cache,
       float64 s = v_f32_mov_dual_group_all_b(cs, 0xffffffff, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), (float64)0.0f);
       apply_inter_hd128_rd64(query, query_out, q_width, row, c, s);
       apply_inter_hd128_rd64(key, key_out, k_width, row, c, s);
+    }
+    return;
+  }
+
+  if (head_dim == 256 && is_neox == 1 && rotary_dim == 64) {
+    for (int row = r_begin; row < r_end; ++row) {
+      const int raw_pos = s_i32_ld_g(gen_addr((int5){row, 0, 0, 0, 0}, positions));
+      const int pos = s_i32_max(0, s_i32_min(raw_pos, cache_rows - 1));
+      float64 cs = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_partial_b((int5){0, pos, 0, 0, 0}, cache, 63, 0), SW_LINEAR).v1;
+      float64 C0 = v_f32_mov_dual_group_all_b(cs, 0xffffffff, 0, 1, 0, 1, MkWrA(3, 3, 3, 3), 0);
+      float64 S0 = v_f32_mov_dual_group_all_b(-cs, 0xffffffff, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), 0);
+      S0 = v_f32_mov_dual_group_all_b(cs, 0xffffffff, 0, 0, 2, 3, MkWrA(0, 0, 3, 3), S0);
+      apply_neox_hd256_rd64(query, query_out, q_width, row, C0, S0);
+      apply_neox_hd256_rd64(key, key_out, k_width, row, C0, S0);
+    }
+    return;
+  }
+
+  if (head_dim == 256 && is_neox == 1 && rotary_dim == 128) {
+    for (int row = r_begin; row < r_end; ++row) {
+      const int raw_pos = s_i32_ld_g(gen_addr((int5){row, 0, 0, 0, 0}, positions));
+      const int pos = s_i32_max(0, s_i32_min(raw_pos, cache_rows - 1));
+      float128 cs = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_b((int5){0, pos, 0, 0, 0}, cache), SW_LINEAR);
+      apply_neox_hd256_rd128(query, query_out, q_width, row, cs.v1, cs.v2);
+      apply_neox_hd256_rd128(key, key_out, k_width, row, cs.v1, cs.v2);
     }
     return;
   }

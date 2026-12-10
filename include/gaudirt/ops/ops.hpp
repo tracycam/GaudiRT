@@ -101,6 +101,19 @@ void residual_add(Stream& stream, KernelCache& cache,
                   uint32_t rows, uint32_t cols,
                   DType dtype = DType::BF16);
 
+// Fused gated-multiply + optional residual add (Codegen-powered -> Gaudi2VliwAsm):
+//   g   = gate_is_row_scalar ? gate[row] : gate[row, col]
+//   act = sigmoid_gate ? sigmoid(g) : silu(g)
+//   out = x * act [+ residual]
+// Pass AddrRef{} for unused `residual`. Supports exact in-place `out == x` or `out == residual`.
+void gated_mul_add(Stream& stream, KernelCache& cache,
+                   AddrRef x, AddrRef gate, AddrRef residual, AddrRef out,
+                   uint32_t rows, uint32_t cols,
+                   bool sigmoid_gate = true,
+                   bool gate_is_row_scalar = false,
+                   DType dtype = DType::BF16,
+                   DType gate_dtype = DType::BF16);
+
 // Fused FP8 GEMM dequant / epilogue:
 //   out = x * [row_scale] * [col_scale] + [bias] + [residual]
 // Pass AddrRef{0} for any unused optional operand; Codegen specializes the DAG.
