@@ -957,6 +957,38 @@ int main() {
     ntb_fp8.N = 252;
     CHECK(build_gemm_activations(ntb_fp8).size() == 2u);  // Unaligned FP8: K-chunked!
 
+    // 6f-2. Symmetric 128B-alignment SB occupancy guard for ReuseA & trans_b ReuseB
+    GemmParams ra{};
+    ra.addr_a = AddrRef(0x100000);
+    ra.addr_b = AddrRef(0x200000);
+    ra.addr_c = AddrRef(0x300000);
+    ra.M = 256; ra.N = 1152; ra.K = 2560;
+    ra.trans_b = true;
+    ra.dtype_in = DType::BF16;
+    ra.dtype_out = DType::BF16;
+    ra.geometry = MmeGeometry::G_2w2h;
+    CHECK(build_gemm_activations(ra).size() == 1u);  // Aligned K=2560: 1 act (64*40=2560 CLs)
+
+    GemmParams ra_unaligned_k = ra;
+    ra_unaligned_k.K = 1424;  // 1424 % 64 = 16 -> 64*23*2 = 2944 > 2560 CLs -> K-chunked!
+    CHECK(build_gemm_activations(ra_unaligned_k).size() == 2u);
+    ra_unaligned_k.K = 4304;  // Vision MLP fc2 (4304 % 64 = 16) -> 4 K-chunks (k_chunk=1280)
+    CHECK(build_gemm_activations(ra_unaligned_k).size() == 4u);
+
+    GemmParams ra_unaligned_addr = ra;
+    ra_unaligned_addr.addr_a = AddrRef(0x100040);  // +64B
+    CHECK(build_gemm_activations(ra_unaligned_addr).size() == 2u);
+
+    GemmParams ra_patched = ra;
+    ra_patched.addr_a = AddrRef(0, /*gid=*/1, /*pid=*/1, 0);
+    CHECK(build_gemm_activations(ra_patched).size() == 2u);
+
+    GemmParams rb_tb = ntb;
+    rb_tb.trans_b = true;
+    CHECK(build_gemm_activations(rb_tb).size() == 1u);  // Aligned trans_b ReuseB: 1 act
+    rb_tb.K = 2448;  // Unaligned trans_b K -> 64*39*2 = 4992 > 2560 CLs -> K-chunked!
+    CHECK(build_gemm_activations(rb_tb).size() == 2u);
+
     // 6g. Tri-domain atomic patching (MME + TPC + EDMA sharing one PatchSlot)
     std::vector<uint8_t> mme_blob(16, 0x99);
     std::vector<uint8_t> tpc_blob(16, 0xAA);
