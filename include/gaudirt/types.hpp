@@ -52,6 +52,7 @@ enum class StreamKind : uint8_t {
   Compute = 0,
   DmaH2D = 1,
   DmaD2H = 2,
+  Comm = 3,  // Logical communication stream owned by Comm (obtain via Comm::stream())
 };
 
 // Handle identifying a hot-patchable parameter slot bound to a specific Graph/GraphExec.

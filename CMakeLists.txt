@@ -30,13 +30,18 @@ add_test(
   COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh" --self-test
 )
 
-# Guard 2 (host-only): Numerical verifier + HazardEngine + MME descriptor unit tests (zero SDK required).
-add_executable(test_00_host_unit tests/test_00_host_unit.cpp src/mme_desc.cpp)
+# Guard 2 (host-only): Numerical verifier + HazardEngine + MME descriptor + SyncPool + CommProtocol unit tests (zero SDK required).
+add_executable(test_00_host_unit
+  tests/test_00_host_unit.cpp
+  src/mme_desc.cpp
+  src/hw/sync_pool.cpp
+)
 target_include_directories(test_00_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
+target_compile_definitions(test_00_host_unit PRIVATE GAUDIRT_HOST_ONLY=1)
 target_compile_options(test_00_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
 
@@ -89,15 +94,28 @@ if(GAUDIRT_BUILD_DEVICE)
     REQUIRED
   )
 
+  find_path(HBLDV_INCLUDE_DIR
+    NAMES infiniband/hbldv.h
+    PATHS
+      /opt/habanalabs/rdma-core/src/build/include
+      /opt/habanalabs/rdma-core/include
+      /usr/include/habanalabs
+      /usr/include
+    REQUIRED
+  )
+
   add_library(gaudirt SHARED
     src/device.cpp
     src/stream.cpp
     src/tpc_elf.cpp
     src/mme_desc.cpp
     src/graph.cpp
+    src/hw/sync_pool.cpp
+    src/comm/hbl_transport.cpp
+    src/comm/comm.cpp
   )
 
-  # Public include surface is 100% pure C++20 (zero scal/hlthunk/HW header leakage).
+  # Public include surface is 100% pure C++20 (zero scal/hlthunk/HW/verbs header leakage).
   target_include_directories(gaudirt
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -105,6 +123,7 @@ if(GAUDIRT_BUILD_DEVICE)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
     SYSTEM PRIVATE
       ${HLTHUNK_INCLUDE_DIR}
+      ${HBLDV_INCLUDE_DIR}
       /usr/include/drm
       /usr/include/libdrm
   )
@@ -113,6 +132,7 @@ if(GAUDIRT_BUILD_DEVICE)
     PRIVATE
       ${HLTHUNK_LIB}
       ${SCAL_LIB}
+      ${CMAKE_DL_LIBS}
       Threads::Threads
   )
 
@@ -151,14 +171,14 @@ if(GAUDIRT_BUILD_DEVICE)
   target_link_libraries(gaudirt_c PUBLIC gaudirt_ops gaudirt)
   target_compile_options(gaudirt_c PRIVATE -Wall -Wextra)
 
-  # Guard 3: libgaudirt.so, libgaudirt_ops.so, and libgaudirt_c.so must NEVER link Synapse, HCL, TPCFuser, Torch, or Python.
+  # Guard 3: libgaudirt.so, libgaudirt_ops.so, and libgaudirt_c.so must NEVER link Synapse, HCL, TPCFuser, Torch, Python, or compile-time RDMA verbs.
   # Additionally, libgaudirt_ops.so and libgaudirt_c.so must NEVER directly link libscal/libhl-thunk.
   add_test(
     NAME test_00_ldd_zero_synapse
     COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_elf_deps.sh"
       $<TARGET_FILE:gaudirt>
-      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
-      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libibverbshl|libhbl"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libibverbshl|libhbl"
   )
   add_test(
     NAME test_00_ldd_ops_zero_synapse
@@ -250,6 +270,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_link_libraries(test_08_stage2_5b_linear_ssm PRIVATE gaudirt_ops)
   target_include_directories(test_08_stage2_5b_linear_ssm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_08_stage2_5b_linear_ssm PRIVATE -Wall -Wextra)
+
+  add_executable(test_09_stage3_comm_2card tests/test_09_stage3_comm_2card.cpp)
+  target_link_libraries(test_09_stage3_comm_2card PRIVATE gaudirt_ops Threads::Threads)
+  target_include_directories(test_09_stage3_comm_2card PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_09_stage3_comm_2card PRIVATE -Wall -Wextra)
 
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels

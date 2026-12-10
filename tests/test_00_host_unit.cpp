@@ -17,9 +17,11 @@
 #include <stdexcept>
 #include <vector>
 
+#include "comm/comm_protocol.hpp"
 #include "gaudirt/mme_desc.hpp"
 #include "hazard_engine.hpp"
 #include "hw/mme_regs.hpp"
+#include "hw/sync_pool.hpp"
 #include "mme_internal.hpp"
 #include "numeric_check.hpp"
 #include "runtime_guards.hpp"
@@ -1427,6 +1429,143 @@ int main() {
     }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided) ===\n");
+  // ---------------------------------------------------------------------------
+  // Stage 3: Pure-Host SyncPool, SM Register Encoders & Comm Protocol Tests
+  // ---------------------------------------------------------------------------
+  {
+    auto throws_invalid = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+    };
+    // 1. Gaudi2 SM SOB / Monitor bitfield encodings
+    CHECK(encode_sob_set(0, false) == 0x00000000u);
+    CHECK(encode_sob_set(5, true) == ((1u << 24) | 5u));
+    CHECK(encode_sob_add(1, false) == 0x80000001u);
+    CHECK(encode_sob_add(1, true) == 0x81000001u);
+    CHECK(encode_sob_add(-1, false) == 0x8000FFFFu);
+    CHECK(encode_sob_add(-3, false) == 0x8000FFFDu);
+    CHECK(encode_mon_config(1600u, 1u, true) == (1u | (1u << 5) | (((1600u >> 11) & 0xFu) << 16)));
+    CHECK((encode_mon_config(1604u, 1u, true) & (1u << 31)) != 0u);  // LONG_HIGH_GROUP
+    CHECK(encode_mon_arm_ge(1600u, 7u) == ((200u) | (0xFEu << 8) | (7u << 17)));
+    CHECK(encode_fence_update_payload(32u) == (32u << 2));
+    CHECK(encode_fence_wait_cmd(100u, 1u) == ((100u << 5) | (1u << 12)));
+
+    // 2. SyncPool bitmap allocator (8-aligned Long SOs, 4-aligned Long Monitors, reuse, guards)
+    SyncPool pool;
+    pool.init_mock();
+    const SobRef s_gp = pool.alloc_sob(SyncDomain::NetworkDcore1, 48u);
+    CHECK(s_gp.valid() && s_gp.sm_idx == 1u && pool.sob_used(SyncDomain::NetworkDcore1) == 48u);
+    const SobRef s_long = pool.alloc_sob(SyncDomain::LongDcore3, 8u);
+    CHECK(s_long.valid() && s_long.sm_idx == 3u && (s_long.so_idx % 8u) == 0u);
+    const MonRef m_long = pool.alloc_mon(SyncDomain::LongDcore3, 4u);
+    CHECK(m_long.valid() && m_long.count == 4u && (m_long.mon_idx % 4u) == 0u);
+    pool.free_mon(m_long);
+    CHECK(pool.mon_used(SyncDomain::LongDcore3) == 0u);
+    pool.free_sob(s_gp, 48u);
+    pool.free_sob(s_long, 8u);
+    CHECK(pool.sob_used(SyncDomain::NetworkDcore1) == 0u);
+    CHECK(pool.sob_used(SyncDomain::LongDcore3) == 0u);
+
+    // 3. HLS2 8-card Scale-Up wiring symmetry: all 56 distinct (a, b) pairs have 3 symmetric links!
+    for (uint32_t a = 0; a < 8u; ++a) {
+      for (uint32_t b = 0; b < 8u; ++b) {
+        uint32_t la[3]{}, pa[3]{}, lb[3]{}, pb[3]{};
+        const int na = find_hls2_scaleup_links(a, b, la, pa);
+        if (a == b) {
+          CHECK(na == 0);
+          continue;
+        }
+        const int nb = find_hls2_scaleup_links(b, a, lb, pb);
+        CHECK(na == 3 && nb == 3);
+        for (int k = 0; k < 3; ++k) {
+          CHECK(la[k] == pb[k] && pa[k] == lb[k]);
+        }
+      }
+    }
+
+    // 3b. Dense HW-port -> IB-port map: both 24-port full mask and 21-port scale-up-only mask
+    {
+      uint32_t map24[24]{};
+      CHECK(build_hw_to_ib_port_map(0xFFFFFFULL, map24) == 24u);
+      for (uint32_t hw = 0u; hw < 24u; ++hw) {
+        CHECK(map24[hw] == hw + 1u);
+      }
+      // External ports {8, 22, 23} disabled -> 21 dense IB ports [1..21]:
+      // hw 0..7 -> ib 1..8; hw 8 -> 0; hw 9..21 -> ib 9..21 (NOT hw + 1!); hw 22,23 -> 0.
+      constexpr uint64_t kScaleUpOnlyMask = 0xFFFFFFULL & ~((1ULL << 8) | (1ULL << 22) | (1ULL << 23));
+      static_assert(kScaleUpOnlyMask == 0x3FFEFFULL, "21 scale-up ports mask");
+      uint32_t map21[24]{};
+      CHECK(build_hw_to_ib_port_map(kScaleUpOnlyMask, map21) == 21u);
+      for (uint32_t hw = 0u; hw < 8u; ++hw) CHECK(map21[hw] == hw + 1u);
+      CHECK(map21[8] == 0u);
+      for (uint32_t hw = 9u; hw <= 21u; ++hw) CHECK(map21[hw] == hw);
+      CHECK(map21[22] == 0u && map21[23] == 0u);
+    }
+
+    // 4. WQE & NIC Doorbell LBU encodings (including bare-metal uf_num == 0!)
+    CHECK(nic_db_lbu(10u, 0u, 0x10u) == kNic0Umr0DbBase + 5u * 0x80000ULL + 0x10ULL);
+    CHECK(nic_db_lbu(10u, 1u, 0x10u) == kNic0Umr0DbBase + 5u * 0x80000ULL + 0x10ULL);
+    CHECK(nic_db_lbu(11u, 3u, 0x20u) ==
+          kNic0Umr0DbBase + 5u * 0x80000ULL + 0x20000ULL + 0x1000ULL + 0x20ULL);
+    const Gaudi2SqWqe sq = encode_sq_wqe_sob(7u, 0x100000ull, 0x200000ull, 4096u,
+                                             0x1000007FFC300040ULL, 0x80000001u, kRedBf16Add);
+    CHECK((sq.data[0] & 0x1Full) == 2ull);
+    CHECK(((sq.data[0] >> 8) & 0xFFull) == 7ull);
+    CHECK(((sq.data[0] >> 16) & 0x1FFFull) == kRedBf16Add);
+    CHECK(((sq.data[0] >> 31) & 1ull) == 1ull);
+    CHECK((sq.data[0] >> 32) == 4096ull);
+    CHECK(sq.data[1] == 0x100000ull && sq.data[2] == 0x200000ull);
+    CHECK((sq.data[3] >> 62) == 1ull);
+    const Gaudi2RqWqe rq = encode_rq_wqe_local_sob(7u, 4096u, 0x1000007FFC300048ULL);
+    CHECK((rq.data[0] & 0x1Full) == 2ull);
+    CHECK(((rq.data[0] >> 8) & 0xFFull) == 7ull);
+    CHECK(((rq.data[0] >> 31) & 1ull) == 1ull);
+    CHECK(((rq.data[0] >> 32) & 0x7FFFFFFull) == (0x1000007FFC300048ULL & 0x7FFFFFFULL));
+    CHECK(((rq.data[0] >> 59) & 0x7ull) == 1ull);
+    CHECK((rq.data[0] >> 62) == 1ull);
+    CHECK(rq.data[1] == 4096ull);
+
+    // 5. Striping & Split-Half BF16 geometry
+    size_t h0 = 0, h1 = 0;
+    split_half_bf16(2048u, h0, h1);
+    CHECK(h0 == 2048u && h1 == 2048u);
+    split_half_bf16(4u, h0, h1);
+    CHECK(h0 == 4u && h1 == 4u);
+    CHECK(throws_invalid([&] { split_half_bf16(1u, h0, h1); }));
+    CHECK(throws_invalid([&] { split_half_bf16(3u, h0, h1); }));
+    size_t soff[3]{}, slen[3]{};
+    CHECK(stripe_bytes(2048u, 3, soff, slen) == 1 && slen[0] == 2048u);
+    CHECK(stripe_bytes(8u * 1024u * 1024u, 3, soff, slen) == 3);
+    CHECK(slen[0] + slen[1] + slen[2] == 8u * 1024u * 1024u);
+    CHECK((soff[1] % 128u) == 0u && (soff[2] % 128u) == 0u);
+
+    // 6. RegisteredBufferTable: exact lookup, sub-slices, overlap rejection, fail-fast unregistered
+    RegisteredBufferTable tbl;
+    tbl.register_entry(0x1000000ull, 4096u, {0x1000000ull, 0x2000000ull});
+    tbl.register_entry(0x1001000ull, 8192u, {0x1001000ull, 0x3000000ull});  // exact adjacent OK!
+    CHECK(tbl.is_registered(0x1000000ull, 4096u));
+    CHECK(tbl.is_registered(0x1000100ull, 1024u));
+    CHECK(!tbl.is_registered(0x1000F00ull, 512u));  // crosses entry boundary!
+    CHECK(tbl.resolve_peer_va(0x1000100ull, 512u, 1u) == 0x2000100ull);
+    CHECK(tbl.resolve_peer_va(0x1001200ull, 4096u, 1u) == 0x3000200ull);
+    CHECK(throws_invalid([&] {
+      tbl.register_entry(0x1000800ull, 4096u, {0x1000800ull, 0x4000000ull});  // overlap!
+    }));
+    CHECK(throws_invalid([&] {
+      (void)tbl.resolve_peer_va(0x5000000ull, 64u, 1u);  // unregistered!
+    }));
+    CHECK(throws_invalid([&] {
+      (void)tbl.resolve_peer_va(0x1000F00ull, 512u, 1u);  // out-of-bounds!
+    }));
+    tbl.unregister_entry(0x1000000ull);
+    CHECK(!tbl.is_registered(0x1000000ull, 4096u));
+    CHECK(throws_invalid([&] { tbl.unregister_entry(0x1000000ull); }));
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm) ===\n");
   return 0;
 }

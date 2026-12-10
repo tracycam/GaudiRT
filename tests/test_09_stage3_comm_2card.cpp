@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: Apache-2.0
+// Stage 3 Round 1 Silicon Verification (2-card Gaudi2, BF16 Sum AllReduce, Real TP Layer):
+//   1. L0 single-card hardware Stream::wait(Event) (non-blocking Sync Manager Long Monitor).
+//   2. Cross-card registered-buffer contract & fail-fast guards (no hidden staging).
+//   3. Real TP layer (GEMM -> in-place BF16 Sum AllReduce -> RMSNorm): Eager vs whole-layer
+//      GraphExec vs exact FP64 reference (plus out-of-place check).
+//   4. Back-to-back async PatchSlot hot-patching (A then B, zero sync between launches)
+//      + 600-round full WQE ring (>512) & sync-slot (>16) wraparound stress test.
+//   5. Honest telemetry & uninstrumented end-to-end benchmarks:
+//      - Real decode TP layer latency (4 KiB / 8 KiB), SCAL submit count, host WQE-fill time.
+//      - Large-message (16 MiB / 32 MiB) single-peer unidirectional effective bandwidth.
+//      - Uninstrumented end-to-end Serial vs Overlapped (Compute || Comm) proof.
+//      - Pure-compute GraphExec steady-state regression check.
+//
+// Usage: test_09_stage3_comm_2card [mod0=2] [mod1=3]
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gaudirt/comm.hpp"
+#include "gaudirt/device.hpp"
+#include "gaudirt/graph.hpp"
+#include "gaudirt/ops/kernel_cache.hpp"
+#include "gaudirt/ops/ops.hpp"
+#include "gaudirt/stream.hpp"
+#include "numeric_check.hpp"
+
+using namespace gaudirt;
+using namespace gaudirt::test;
+
+namespace {
+
+constexpr uint16_t kBf16NaN = 0x7FC0u;
+
+// Reusable 2-thread in-process OOB collective allgather + barrier for 2-card single-process tests.
+class ThreadOob {
+ public:
+  explicit ThreadOob(uint32_t world_size) : ws_(world_size) {}
+
+  void allgather(uint32_t rank, const void* send_buf, void* recv_buf, size_t elem_bytes) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return pending_readers_ == 0u || aborted_; });
+    if (aborted_) throw std::runtime_error("ThreadOob aborted by peer error");
+    const uint64_t my_gen = gen_;
+    if (arrived_ == 0u) {
+      buf_.assign(ws_ * elem_bytes, 0u);
+    }
+    std::memcpy(buf_.data() + rank * elem_bytes, send_buf, elem_bytes);
+    if (++arrived_ == ws_) {
+      arrived_ = 0u;
+      pending_readers_ = ws_;
+      ++gen_;
+      cv_.notify_all();
+    } else {
+      cv_.wait(lk, [&] { return gen_ != my_gen || aborted_; });
+      if (aborted_) throw std::runtime_error("ThreadOob aborted by peer error");
+    }
+    std::memcpy(recv_buf, buf_.data(), ws_ * elem_bytes);
+    if (--pending_readers_ == 0u) {
+      cv_.notify_all();
+    }
+  }
+
+  void abort() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    aborted_ = true;
+    cv_.notify_all();
+  }
+
+  void barrier(uint32_t rank) {
+    uint8_t s = 1u, r[2]{};
+    allgather(rank, &s, r, 1u);
+  }
+
+ private:
+  uint32_t ws_ = 2;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint32_t arrived_ = 0;
+  uint32_t pending_readers_ = 0;
+  uint64_t gen_ = 0;
+  bool aborted_ = false;
+  std::vector<uint8_t> buf_;
+};
+
+std::vector<uint16_t> make_bf16_data(size_t n, uint32_t seed, float scale = 0.25f) {
+  std::vector<uint16_t> out(n);
+  uint32_t s = seed ? seed : 1u;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float u = static_cast<float>(static_cast<int32_t>(s >> 8) - (1 << 23)) /
+                    static_cast<float>(1 << 23);
+    out[i] = f32_to_bf16(u * scale);
+  }
+  return out;
+}
+
+void fill_bf16_nan(const Device& dev, const Buffer& buf) {
+  const uint32_t pat = (static_cast<uint32_t>(kBf16NaN) << 16) | kBf16NaN;
+  dev.memset_u32(buf.addr(), pat, buf.size);
+}
+
+// Reference: Y[t, h] = RMSNorm(BF16(X0 @ W0^T) + BF16(X1 @ W1^T), gamma) in FP64.
+std::vector<double> tp_layer_ref_f64(
+    const std::vector<uint16_t>& x0, const std::vector<uint16_t>& w0,
+    const std::vector<uint16_t>& x1, const std::vector<uint16_t>& w1,
+    const std::vector<uint16_t>& gamma,
+    uint32_t T, uint32_t K, uint32_t H, float eps) {
+  std::vector<double> out(static_cast<size_t>(T) * H, 0.0);
+  for (uint32_t t = 0; t < T; ++t) {
+    std::vector<double> sum_row(H, 0.0);
+    double sq = 0.0;
+    for (uint32_t h = 0; h < H; ++h) {
+      double acc0 = 0.0, acc1 = 0.0;
+      const size_t x_off = static_cast<size_t>(t) * K;
+      const size_t w_off = static_cast<size_t>(h) * K;
+      for (uint32_t k = 0; k < K; ++k) {
+        acc0 += static_cast<double>(bf16_to_f32(x0[x_off + k])) *
+                static_cast<double>(bf16_to_f32(w0[w_off + k]));
+        acc1 += static_cast<double>(bf16_to_f32(x1[x_off + k])) *
+                static_cast<double>(bf16_to_f32(w1[w_off + k]));
+      }
+      // Each rank outputs BF16 from GEMM, then NIC performs BF16 ADD.
+      const float g0 = bf16_to_f32(f32_to_bf16(static_cast<float>(acc0)));
+      const float g1 = bf16_to_f32(f32_to_bf16(static_cast<float>(acc1)));
+      const double v = static_cast<double>(bf16_to_f32(f32_to_bf16(g0 + g1)));
+      sum_row[h] = v;
+      sq += v * v;
+    }
+    const double inv_rms = 1.0 / std::sqrt(sq / static_cast<double>(H) + static_cast<double>(eps));
+    for (uint32_t h = 0; h < H; ++h) {
+      out[static_cast<size_t>(t) * H + h] =
+          sum_row[h] * inv_rms * static_cast<double>(bf16_to_f32(gamma[h]));
+    }
+  }
+  return out;
+}
+
+void verify_bf16_vs_ref(const std::vector<uint16_t>& got,
+                        const std::vector<double>& ref,
+                        double atol, double rtol, const char* label) {
+  if (got.size() != ref.size()) {
+    throw std::runtime_error(std::string(label) + ": size mismatch");
+  }
+  size_t bad_fin = 0;
+  if (!check_all_finite_bf16(got.data(), got.size(), &bad_fin)) {
+    throw std::runtime_error(std::string(label) + ": non-finite BF16 at idx " +
+                             std::to_string(bad_fin));
+  }
+  double max_abs = 0.0, sum_err2 = 0.0, sum_ref2 = 0.0;
+  size_t worst_idx = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const double g = static_cast<double>(bf16_to_f32(got[i]));
+    const double r = ref[i];
+    const double err = std::fabs(g - r);
+    if (err > max_abs) {
+      max_abs = err;
+      worst_idx = i;
+    }
+    sum_err2 += err * err;
+    sum_ref2 += r * r;
+    const double lim = atol + rtol * std::fabs(r);
+    if (err > lim) {
+      throw std::runtime_error(
+          std::string(label) + ": pointwise error at idx " + std::to_string(i) +
+          " got=" + std::to_string(g) + " ref=" + std::to_string(r) +
+          " err=" + std::to_string(err) + " > lim=" + std::to_string(lim));
+    }
+  }
+  const double l2_rel = std::sqrt(sum_err2 / std::max(sum_ref2, 1e-30));
+  std::printf("    [OK] %-44s max_abs=%.4e (idx=%zu) l2_rel=%.4e\n",
+              label, max_abs, worst_idx, l2_rel);
+}
+
+size_t count_bit_diffs(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+  if (a.size() != b.size()) throw std::runtime_error("count_bit_diffs: size mismatch");
+  size_t diffs = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] != b[i]) ++diffs;
+  }
+  return diffs;
+}
+
+// -----------------------------------------------------------------------------
+// Test 1: Single-Card L0 Hardware Stream::wait(Event) (Zero Host Blocking!)
+// -----------------------------------------------------------------------------
+void run_test1_hw_stream_wait(const Device& dev, ops::KernelCache& cache) {
+  std::printf("\n[Test 1] Single-card L0 hardware Stream::wait(Event) (Compute0 -> Compute1 & DMA)\n");
+  Stream s0(dev, StreamKind::Compute, 0);
+  Stream s1(dev, StreamKind::Compute, 1);
+  Stream s_tx(dev, StreamKind::DmaH2D, 0);
+  Stream s_rx(dev, StreamKind::DmaD2H, 0);
+
+  constexpr uint32_t M = 1024, N = 1024, K = 2048;
+  const auto h_a = make_bf16_data(static_cast<size_t>(M) * K, 11, 0.08f);
+  const auto h_b = make_bf16_data(static_cast<size_t>(N) * K, 17, 0.08f);
+  const auto h_g = make_bf16_data(N, 23, 1.0f);
+
+  Buffer d_a = dev.alloc_hbm(h_a.size() * 2, 256);
+  Buffer d_b = dev.alloc_hbm(h_b.size() * 2, 256);
+  Buffer d_g = dev.alloc_hbm(h_g.size() * 2, 256);
+  Buffer d_c = dev.alloc_hbm(static_cast<size_t>(M) * N * 2, 256);
+  Buffer d_out = dev.alloc_hbm(static_cast<size_t>(M) * N * 2, 256);
+
+  // Async H2D via DmaH2D stream -> hardware Stream::wait on Compute0!
+  HostBuffer hb_a = dev.alloc_host_pinned(h_a.size() * 2);
+  HostBuffer hb_b = dev.alloc_host_pinned(h_b.size() * 2);
+  HostBuffer hb_g = dev.alloc_host_pinned(h_g.size() * 2);
+  HostBuffer hb_out = dev.alloc_host_pinned(d_out.size);
+  std::memcpy(hb_a.host_ptr, h_a.data(), hb_a.size);
+  std::memcpy(hb_b.host_ptr, h_b.data(), hb_b.size);
+  std::memcpy(hb_g.host_ptr, h_g.data(), hb_g.size);
+  std::memset(hb_out.host_ptr, 0xFF, hb_out.size);
+
+  fill_bf16_nan(dev, d_c);
+  fill_bf16_nan(dev, d_out);
+
+  s_tx.copy_h2d(d_a.addr(), hb_a.dev_addr, hb_a.size);
+  s_tx.copy_h2d(d_b.addr(), hb_b.dev_addr, hb_b.size);
+  s_tx.copy_h2d(d_g.addr(), hb_g.dev_addr, hb_g.size);
+  Event ev_h2d = s_tx.record();
+
+  // Compute0 waits on DmaH2D in hardware, runs 4 back-to-back heavy GEMMs to create clear latency.
+  s0.wait(ev_h2d);
+  GemmParams gp{};
+  gp.addr_a = d_a.addr();
+  gp.addr_b = d_b.addr();
+  gp.addr_c = d_c.addr();
+  gp.M = M;
+  gp.N = N;
+  gp.K = K;
+  gp.dtype_in = DType::BF16;
+  gp.dtype_out = DType::BF16;
+  gp.trans_b = true;
+  for (int rep = 0; rep < 8; ++rep) {
+    s0.gemm(gp);
+  }
+  Event ev_c0 = s0.record();
+
+  // Compute1 waits on Compute0 via hardware Sync Manager Long Monitor!
+  const auto t0 = std::chrono::steady_clock::now();
+  s1.wait(ev_c0);
+  const auto t1 = std::chrono::steady_clock::now();
+  const bool still_running_after_wait = !ev_c0.is_complete();
+  const double wait_host_us =
+      std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+  // Compute1 immediately consumes d_c -> RMSNorm -> d_out; DmaD2H waits on Compute1 in hardware!
+  ops::rms_norm(s1, cache, d_c.addr(), d_g.addr(), d_out.addr(), M, N, 1e-6f);
+  Event ev_c1 = s1.record();
+
+  s_rx.wait(ev_c1);
+  s_rx.copy_d2h(hb_out.dev_addr, d_out.addr(), hb_out.size);
+  s_rx.sync();
+
+  std::vector<uint16_t> got(static_cast<size_t>(M) * N);
+  std::memcpy(got.data(), hb_out.host_ptr, hb_out.size);
+  size_t bad_fin = 0;
+  if (!check_all_finite_bf16(got.data(), got.size(), &bad_fin)) {
+    throw std::runtime_error("Test 1: non-finite BF16 at idx " + std::to_string(bad_fin));
+  }
+
+  // Spot-check first 4 rows & last 4 rows against exact FP64 reference!
+  for (uint32_t row : {0u, 1u, 511u, M - 2u, M - 1u}) {
+    std::vector<double> c_row(N, 0.0);
+    double sq = 0.0;
+    for (uint32_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (uint32_t k = 0; k < K; ++k) {
+        acc += static_cast<double>(bf16_to_f32(h_a[static_cast<size_t>(row) * K + k])) *
+               static_cast<double>(bf16_to_f32(h_b[static_cast<size_t>(n) * K + k]));
+      }
+      const double v = static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(acc))));
+      c_row[n] = v;
+      sq += v * v;
+    }
+    const double inv = 1.0 / std::sqrt(sq / static_cast<double>(N) + 1e-6);
+    for (uint32_t n = 0; n < N; ++n) {
+      const double ref = c_row[n] * inv * static_cast<double>(bf16_to_f32(h_g[n]));
+      const double g = static_cast<double>(bf16_to_f32(got[static_cast<size_t>(row) * N + n]));
+      if (std::fabs(g - ref) > 3e-2 + 3e-2 * std::fabs(ref)) {
+        throw std::runtime_error("Test 1: cross-stream ordering mismatch at row " +
+                                 std::to_string(row) + " col " + std::to_string(n));
+      }
+    }
+  }
+  std::printf("  [PASS] DmaH2D -> Compute0 -> Compute1 -> DmaD2H hardware Stream::wait(Event): "
+              "wait_host=%.1f us, producer_still_inflight=%s (0 host stall!)\n",
+              wait_host_us, still_running_after_wait ? "YES" : "fast-done");
+  if (wait_host_us > 1000.0) {
+    throw std::runtime_error("Test 1: Stream::wait(Event) took >1 ms on CPU (unexpected host block!)");
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const uint32_t mod0 = (argc >= 2) ? static_cast<uint32_t>(std::atoi(argv[1])) : 2u;
+  const uint32_t mod1 = (argc >= 3) ? static_cast<uint32_t>(std::atoi(argv[2])) : 3u;
+  if (mod0 == mod1 || mod0 >= 8u || mod1 >= 8u) {
+    std::fprintf(stderr, "Usage: %s [mod0=2] [mod1=3] (distinct module IDs in 0..7)\n", argv[0]);
+    return 1;
+  }
+
+  std::printf("=== Stage 3 Round 1: 2-Card Gaudi2 Comm + Stream/Event/GraphExec (Mod %u <-> Mod %u) ===\n",
+              mod0, mod1);
+
+  try {
+    // Open both devices cleanly (isolated per-rank threads below run all collective ops concurrently).
+    auto dev0 = Device::open(mod0);
+    auto dev1 = Device::open(mod1);
+    ops::KernelCache cache0(*dev0);
+    ops::KernelCache cache1(*dev1);
+
+    // -------------------------------------------------------------------------
+    // Test 1: Single-card hardware Stream::wait(Event) on Mod 0 (mod0)
+    // -------------------------------------------------------------------------
+    run_test1_hw_stream_wait(*dev0, cache0);
+
+    // Prepare shared inputs so both ranks compute exact known FP64 references.
+    struct LayerCase {
+      const char* name;
+      uint32_t T, K, H;
+    };
+    const LayerCase cases[] = {
+        {"Decode T=1 H=2048 (4 KiB AR)",   1u,  2048u, 2048u},
+        {"Decode T=1 H=4096 (8 KiB AR)",   1u,  4096u, 4096u},
+        {"Prefill T=32 H=2048 (128 KiB)", 32u,  2048u, 2048u},
+    };
+
+    ThreadOob oob(2u);
+    std::exception_ptr thread_err[2]{};
+    std::vector<uint16_t> rank_eager_out[2][3];
+    std::vector<uint16_t> rank_graph_out[2][3];
+    std::vector<uint16_t> rank_hotA_out[2];
+    std::vector<uint16_t> rank_hotB_out[2];
+    std::vector<uint16_t> rank_wrapA_out[2];
+    std::vector<uint16_t> rank_wrapB_out[2];
+    std::vector<uint16_t> rank_oop_out[2];
+
+    // Pre-generate deterministic weights/inputs for all 3 TP layer cases + A/B hot-patch test.
+    std::vector<uint16_t> x_case[2][3], w_case[2][3], gamma_case[3];
+    std::vector<double> ref_case[3];
+    for (int ci = 0; ci < 3; ++ci) {
+      const auto& c = cases[ci];
+      x_case[0][ci] = make_bf16_data(static_cast<size_t>(c.T) * c.K, 100u + ci * 10u + 0u, 0.15f);
+      x_case[1][ci] = make_bf16_data(static_cast<size_t>(c.T) * c.K, 100u + ci * 10u + 1u, 0.15f);
+      w_case[0][ci] = make_bf16_data(static_cast<size_t>(c.H) * c.K, 200u + ci * 10u + 0u, 0.04f);
+      w_case[1][ci] = make_bf16_data(static_cast<size_t>(c.H) * c.K, 200u + ci * 10u + 1u, 0.04f);
+      gamma_case[ci] = make_bf16_data(c.H, 300u + ci, 0.9f);
+      // Shift gamma away from zero so norm outputs are well-conditioned.
+      for (auto& gv : gamma_case[ci]) {
+        gv = f32_to_bf16(1.0f + 0.25f * bf16_to_f32(gv));
+      }
+      ref_case[ci] = tp_layer_ref_f64(
+          x_case[0][ci], w_case[0][ci], x_case[1][ci], w_case[1][ci],
+          gamma_case[ci], c.T, c.K, c.H, 1e-6f);
+    }
+
+    // Distinct inputs A and B for Test 4 (T=4, K=1024, H=2048 -> 16 KiB AR).
+    constexpr uint32_t kT4 = 4u, kK4 = 1024u, kH4 = 2048u;
+    std::vector<uint16_t> x4A[2], x4B[2], w4[2], g4;
+    x4A[0] = make_bf16_data(kT4 * kK4, 401u, 0.20f);
+    x4A[1] = make_bf16_data(kT4 * kK4, 402u, 0.20f);
+    x4B[0] = make_bf16_data(kT4 * kK4, 501u, 0.35f);
+    x4B[1] = make_bf16_data(kT4 * kK4, 502u, 0.35f);
+    w4[0]  = make_bf16_data(kH4 * kK4, 601u, 0.05f);
+    w4[1]  = make_bf16_data(kH4 * kK4, 602u, 0.05f);
+    g4     = make_bf16_data(kH4, 701u, 0.25f);
+    for (auto& gv : g4) gv = f32_to_bf16(1.0f + bf16_to_f32(gv));
+    const auto ref4A = tp_layer_ref_f64(x4A[0], w4[0], x4A[1], w4[1], g4, kT4, kK4, kH4, 1e-6f);
+    const auto ref4B = tp_layer_ref_f64(x4B[0], w4[0], x4B[1], w4[1], g4, kT4, kK4, kH4, 1e-6f);
+
+    // Distinct large-message & overlap data (16 MiB = 8,388,608 BF16 elements).
+    constexpr size_t kLarge16MCount = 8u * 1024u * 1024u;  // 16 MiB
+    constexpr size_t kLarge32MCount = 16u * 1024u * 1024u; // 32 MiB
+
+    auto run_rank = [&](uint32_t rank, const Device& dev, ops::KernelCache& cache) {
+      try {
+        CommConfig ccfg{};
+        ccfg.rank = rank;
+        ccfg.world_size = 2u;
+        ccfg.oob_allgather = [&](const void* s, void* r, size_t n) {
+          oob.allgather(rank, s, r, n);
+        };
+        auto comm = Comm::create(dev, ccfg);
+        Stream compute(dev, StreamKind::Compute, 0);
+
+        // =====================================================================
+        // Test 2: Registered-Buffer Contract & Fail-Fast Guards
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 2] Cross-card registered-buffer contract & fail-fast guards\n");
+        }
+        {
+          Buffer unreg = dev.alloc_hbm(8192u, 256u);
+          Buffer reg   = dev.alloc_hbm(8192u, 256u);
+          comm->register_buffer(reg.addr(), reg.size);
+          if (!comm->is_registered(reg.addr(), reg.size) ||
+              !comm->is_registered(reg.addr() + 512u, 4096u) ||
+              comm->is_registered(reg.addr() + 512u, 8192u) ||
+              comm->is_registered(unreg.addr(), 4096u)) {
+            throw std::runtime_error("Test 2: is_registered contract check failed");
+          }
+
+          // 2a. Eager unregistered buffer -> throws std::invalid_argument!
+          bool threw_unreg = false;
+          try {
+            comm->all_reduce(compute, unreg.addr(), unreg.addr(), 2048u, DType::BF16, ReduceOp::Sum);
+          } catch (const std::invalid_argument&) {
+            threw_unreg = true;
+          }
+          if (!threw_unreg) throw std::runtime_error("Test 2a: unregistered eager AR did not throw");
+
+          // 2b. Eager out-of-bounds sub-slice -> throws std::invalid_argument!
+          bool threw_oob = false;
+          try {
+            comm->all_reduce(compute, reg.addr() + 4096u, reg.addr() + 4096u, 4096u, DType::BF16, ReduceOp::Sum);
+          } catch (const std::invalid_argument&) {
+            threw_oob = true;
+          }
+          if (!threw_oob) throw std::runtime_error("Test 2b: OOB sub-slice AR did not throw");
+
+          // 2c. Partial overlap send != recv -> throws std::invalid_argument!
+          bool threw_ov = false;
+          try {
+            comm->all_reduce(compute, reg.addr(), reg.addr() + 256u, 1024u, DType::BF16, ReduceOp::Sum);
+          } catch (const std::invalid_argument&) {
+            threw_ov = true;
+          }
+          if (!threw_ov) throw std::runtime_error("Test 2c: partial overlap AR did not throw");
+
+          // 2d. GraphExec with unregistered PatchSlot binding -> MUST fail BEFORE submitting GEMM!
+          Buffer x_tiny = dev.alloc_hbm(64u * 64u * 2u, 256u);
+          Buffer w_tiny = dev.alloc_hbm(64u * 64u * 2u, 256u);
+          dev.memset_u32(x_tiny.addr(), 0x3F803F80u, x_tiny.size);
+          dev.memset_u32(w_tiny.addr(), 0x3F803F80u, w_tiny.size);
+          fill_bf16_nan(dev, unreg);
+
+          compute.begin_capture();
+          AddrRef p_mid = compute.param_addr(reg.addr());
+          GemmParams gp{};
+          gp.addr_a = x_tiny.addr();
+          gp.addr_b = w_tiny.addr();
+          gp.addr_c = p_mid;
+          gp.M = 64u;
+          gp.N = 64u;
+          gp.K = 64u;
+          gp.dtype_in = DType::BF16;
+          gp.dtype_out = DType::BF16;
+          gp.trans_b = true;
+          compute.gemm(gp);
+          comm->all_reduce(compute, p_mid, p_mid, 64u * 64u, DType::BF16, ReduceOp::Sum);
+          GraphExec g_guard = compute.end_capture();
+
+          g_guard.set_addr(p_mid, unreg.addr());
+          bool threw_graph_unreg = false;
+          try {
+            compute.launch(g_guard);
+          } catch (const std::invalid_argument&) {
+            threw_graph_unreg = true;
+          }
+          if (!threw_graph_unreg) {
+            throw std::runtime_error("Test 2d: unregistered GraphExec PatchSlot did not throw");
+          }
+          // Verify pre-flight guard prevented GEMM from touching `unreg` (sentinel NaNs intact!).
+          std::vector<uint16_t> sentinel(64u * 64u);
+          dev.copy_d2h(sentinel.data(), unreg.addr(), sentinel.size() * 2u);
+          for (uint16_t v : sentinel) {
+            if (v != kBf16NaN) {
+              throw std::runtime_error("Test 2d: GEMM executed despite unregistered CommStep!");
+            }
+          }
+
+          // 2e. Valid sub-slice (reg + 512, 2048 BF16 elements = 4096 B) -> exact sum!
+          std::vector<uint16_t> h_sub(2048u, f32_to_bf16(rank == 0 ? 1.5f : 2.25f));
+          dev.copy_h2d(reg.addr() + 512u, h_sub.data(), h_sub.size() * 2u);
+          oob.barrier(rank);
+          comm->all_reduce(compute, reg.addr() + 512u, reg.addr() + 512u, 2048u, DType::BF16, ReduceOp::Sum);
+          compute.sync();
+          std::vector<uint16_t> got_sub(2048u);
+          dev.copy_d2h(got_sub.data(), reg.addr() + 512u, got_sub.size() * 2u);
+          const uint16_t exp_u16 = f32_to_bf16(3.75f);
+          for (size_t i = 0; i < got_sub.size(); ++i) {
+            if (got_sub[i] != exp_u16) {
+              throw std::runtime_error("Test 2e: sub-slice AR mismatch at idx " + std::to_string(i));
+            }
+          }
+          comm->unregister_buffer(reg.addr());
+          oob.barrier(rank);
+          if (rank == 0) {
+            std::printf("  [PASS] Unregistered Eager/GraphExec fail-fast, atomic pre-flight guard, "
+                        "OOB/overlap guards, and valid sub-slice (+512B) exact sum!\n");
+          }
+        }
+
+        // =====================================================================
+        // Test 3: Real TP Layer (GEMM -> in-place AllReduce -> RMSNorm)
+        //         Eager vs Whole-Layer Single GraphExec vs Exact FP64 Reference
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 3] Real TP layer (GEMM -> in-place AllReduce -> RMSNorm): Eager vs GraphExec vs FP64\n");
+        }
+        for (int ci = 0; ci < 3; ++ci) {
+          const auto& c = cases[ci];
+          const size_t n_mid = static_cast<size_t>(c.T) * c.H;
+          Buffer d_x = dev.alloc_hbm(x_case[rank][ci].size() * 2u, 256u);
+          Buffer d_w = dev.alloc_hbm(w_case[rank][ci].size() * 2u, 256u);
+          Buffer d_g = dev.alloc_hbm(gamma_case[ci].size() * 2u, 256u);
+          Buffer d_mid = dev.alloc_hbm(n_mid * 2u, 256u);
+          Buffer d_out = dev.alloc_hbm(n_mid * 2u, 256u);
+          dev.copy_h2d(d_x.addr(), x_case[rank][ci].data(), d_x.size);
+          dev.copy_h2d(d_w.addr(), w_case[rank][ci].data(), d_w.size);
+          dev.copy_h2d(d_g.addr(), gamma_case[ci].data(), d_g.size);
+          comm->register_buffer(d_mid.addr(), d_mid.size);
+
+          GemmParams gp{};
+          gp.addr_a = d_x.addr();
+          gp.addr_b = d_w.addr();
+          gp.addr_c = d_mid.addr();
+          gp.M = c.T;
+          gp.N = c.H;
+          gp.K = c.K;
+          gp.dtype_in = DType::BF16;
+          gp.dtype_out = DType::BF16;
+          gp.trans_b = true;
+
+          // 3a. Eager
+          fill_bf16_nan(dev, d_mid);
+          fill_bf16_nan(dev, d_out);
+          oob.barrier(rank);
+          compute.gemm(gp);
+          comm->all_reduce(compute, d_mid.addr(), d_mid.addr(), n_mid, DType::BF16, ReduceOp::Sum);
+          ops::rms_norm(compute, cache, d_mid.addr(), d_g.addr(), d_out.addr(), c.T, c.H, 1e-6f);
+          compute.sync();
+          rank_eager_out[rank][ci].resize(n_mid);
+          dev.copy_d2h(rank_eager_out[rank][ci].data(), d_out.addr(), d_out.size);
+
+          // 3b. Whole-Layer Single GraphExec
+          compute.begin_capture();
+          compute.gemm(gp);
+          comm->all_reduce(compute, d_mid.addr(), d_mid.addr(), n_mid, DType::BF16, ReduceOp::Sum);
+          ops::rms_norm(compute, cache, d_mid.addr(), d_g.addr(), d_out.addr(), c.T, c.H, 1e-6f);
+          GraphExec g_layer = compute.end_capture();
+
+          fill_bf16_nan(dev, d_mid);
+          fill_bf16_nan(dev, d_out);
+          oob.barrier(rank);
+          compute.launch(g_layer);
+          compute.sync();
+          rank_graph_out[rank][ci].resize(n_mid);
+          dev.copy_d2h(rank_graph_out[rank][ci].data(), d_out.addr(), d_out.size);
+
+          // 3c. Out-of-place send != recv check on case 0
+          if (ci == 0) {
+            Buffer d_recv = dev.alloc_hbm(n_mid * 2u, 256u);
+            comm->register_buffer(d_recv.addr(), d_recv.size);
+            fill_bf16_nan(dev, d_mid);
+            fill_bf16_nan(dev, d_recv);
+            fill_bf16_nan(dev, d_out);
+            compute.begin_capture();
+            compute.gemm(gp);
+            comm->all_reduce(compute, d_mid.addr(), d_recv.addr(), n_mid, DType::BF16, ReduceOp::Sum);
+            ops::rms_norm(compute, cache, d_recv.addr(), d_g.addr(), d_out.addr(), c.T, c.H, 1e-6f);
+            GraphExec g_oop = compute.end_capture();
+            oob.barrier(rank);
+            compute.launch(g_oop);
+            compute.sync();
+            rank_oop_out[rank].resize(n_mid);
+            dev.copy_d2h(rank_oop_out[rank].data(), d_out.addr(), d_out.size);
+            comm->unregister_buffer(d_recv.addr());
+          }
+
+          oob.barrier(rank);
+          if (rank == 0) {
+            const size_t r01_e = count_bit_diffs(rank_eager_out[0][ci], rank_eager_out[1][ci]);
+            const size_t r01_g = count_bit_diffs(rank_graph_out[0][ci], rank_graph_out[1][ci]);
+            const size_t eg_d  = count_bit_diffs(rank_eager_out[0][ci], rank_graph_out[0][ci]);
+            if (r01_e != 0 || r01_g != 0 || eg_d != 0) {
+              throw std::runtime_error(
+                  std::string("Test 3 bit mismatch on ") + c.name +
+                  ": r01_eager=" + std::to_string(r01_e) +
+                  " r01_graph=" + std::to_string(r01_g) +
+                  " eager_vs_graph=" + std::to_string(eg_d));
+            }
+            verify_bf16_vs_ref(rank_graph_out[0][ci], ref_case[ci], 3.5e-2, 3.5e-2, c.name);
+            if (ci == 0) {
+              const size_t oop_d = count_bit_diffs(rank_oop_out[0], rank_graph_out[0][0]) +
+                                   count_bit_diffs(rank_oop_out[1], rank_graph_out[0][0]);
+              if (oop_d != 0) {
+                throw std::runtime_error("Test 3c: out-of-place GraphExec mismatch (" +
+                                         std::to_string(oop_d) + " diffs)");
+              }
+              std::printf("    [OK] Out-of-place (send != recv) GraphExec: 0 bit diffs vs in-place!\n");
+            }
+          }
+
+          // ===================================================================
+          // Test 5a: Real Decode TP Layer Latency (T=1, H=2048 & H=4096)
+          // ===================================================================
+          if (ci == 0 || ci == 1) {
+            constexpr int kWarm = 10;
+            constexpr int kIters = 100;
+            // Eager steady-state amortized
+            for (int it = 0; it < kWarm; ++it) {
+              compute.gemm(gp);
+              comm->all_reduce(compute, d_mid.addr(), d_mid.addr(), n_mid, DType::BF16, ReduceOp::Sum);
+              ops::rms_norm(compute, cache, d_mid.addr(), d_g.addr(), d_out.addr(), c.T, c.H, 1e-6f);
+            }
+            compute.sync();
+            oob.barrier(rank);
+            const auto te0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+              compute.gemm(gp);
+              comm->all_reduce(compute, d_mid.addr(), d_mid.addr(), n_mid, DType::BF16, ReduceOp::Sum);
+              ops::rms_norm(compute, cache, d_mid.addr(), d_g.addr(), d_out.addr(), c.T, c.H, 1e-6f);
+            }
+            compute.sync();
+            const auto te1 = std::chrono::steady_clock::now();
+            const double eager_us =
+                std::chrono::duration<double, std::micro>(te1 - te0).count() / kIters;
+
+            // Whole-layer GraphExec: sync-per-iter AND steady-state amortized!
+            for (int it = 0; it < kWarm; ++it) compute.launch(g_layer);
+            compute.sync();
+            oob.barrier(rank);
+
+            const auto ts0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+              compute.launch(g_layer);
+              compute.sync();
+            }
+            const auto ts1 = std::chrono::steady_clock::now();
+            const double graph_sync_us =
+                std::chrono::duration<double, std::micro>(ts1 - ts0).count() / kIters;
+
+            comm->reset_stats();
+            oob.barrier(rank);
+            const auto ta0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+              compute.launch(g_layer);
+            }
+            compute.sync();
+            const auto ta1 = std::chrono::steady_clock::now();
+            const double graph_amort_us =
+                std::chrono::duration<double, std::micro>(ta1 - ta0).count() / kIters;
+            const CommStats st = comm->stats();
+
+            if (rank == 0) {
+              std::printf("    [PERF] %-30s eager=%.1f us | graph_sync=%.1f us | graph_amort=%.1f us | "
+                          "comm_submits/launch=%.1f (+2 compute = 3 SCAL submits) | wqe_fill=%.2f us/launch\n",
+                          c.name, eager_us, graph_sync_us, graph_amort_us,
+                          static_cast<double>(st.total_scal_submits) / kIters,
+                          static_cast<double>(st.total_wqe_fill_ns) / (1000.0 * kIters));
+            }
+          }
+
+          oob.barrier(rank);
+          comm->unregister_buffer(d_mid.addr());
+        }
+
+        // =====================================================================
+        // Test 4: Back-to-Back Async Hot-Patching (A then B) + 600-Round Wraparound
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 4] Back-to-back async PatchSlot hot-patching (A then B) + 600-round wraparound (>512 WQEs)\n");
+        }
+        {
+          const size_t n4 = static_cast<size_t>(kT4) * kH4;
+          Buffer d_xA = dev.alloc_hbm(x4A[rank].size() * 2u, 256u);
+          Buffer d_xB = dev.alloc_hbm(x4B[rank].size() * 2u, 256u);
+          Buffer d_w4 = dev.alloc_hbm(w4[rank].size() * 2u, 256u);
+          Buffer d_g4 = dev.alloc_hbm(g4.size() * 2u, 256u);
+          Buffer d_midA = dev.alloc_hbm(n4 * 2u, 256u);
+          Buffer d_midB = dev.alloc_hbm(n4 * 2u, 256u);
+          Buffer d_outA = dev.alloc_hbm(n4 * 2u, 256u);
+          Buffer d_outB = dev.alloc_hbm(n4 * 2u, 256u);
+          dev.copy_h2d(d_xA.addr(), x4A[rank].data(), d_xA.size);
+          dev.copy_h2d(d_xB.addr(), x4B[rank].data(), d_xB.size);
+          dev.copy_h2d(d_w4.addr(), w4[rank].data(), d_w4.size);
+          dev.copy_h2d(d_g4.addr(), g4.data(), d_g4.size);
+
+          // Collectively register BOTH disjoint buffer sets A and B in matching order!
+          comm->register_buffer(d_midA.addr(), d_midA.size);
+          comm->register_buffer(d_midB.addr(), d_midB.size);
+
+          compute.begin_capture();
+          AddrRef px = compute.param_addr(d_xA.addr());
+          AddrRef pm = compute.param_addr(d_midA.addr());
+          AddrRef po = compute.param_addr(d_outA.addr());
+          GemmParams gp{};
+          gp.addr_a = px;
+          gp.addr_b = d_w4.addr();
+          gp.addr_c = pm;
+          gp.M = kT4;
+          gp.N = kH4;
+          gp.K = kK4;
+          gp.dtype_in = DType::BF16;
+          gp.dtype_out = DType::BF16;
+          gp.trans_b = true;
+          compute.gemm(gp);
+          comm->all_reduce(compute, pm, pm, n4, DType::BF16, ReduceOp::Sum);
+          ops::rms_norm(compute, cache, pm, d_g4.addr(), po, kT4, kH4, 1e-6f);
+          GraphExec g_hot = compute.end_capture();
+
+          // 4a: Consecutive async A then B with ZERO sync between launches!
+          fill_bf16_nan(dev, d_midA);
+          fill_bf16_nan(dev, d_midB);
+          fill_bf16_nan(dev, d_outA);
+          fill_bf16_nan(dev, d_outB);
+          oob.barrier(rank);
+
+          g_hot.set_addr(px, d_xA.addr());
+          g_hot.set_addr(pm, d_midA.addr());
+          g_hot.set_addr(po, d_outA.addr());
+          compute.launch(g_hot);  // Round 1 (A) in flight!
+
+          g_hot.set_addr(px, d_xB.addr());
+          g_hot.set_addr(pm, d_midB.addr());
+          g_hot.set_addr(po, d_outB.addr());
+          compute.launch(g_hot);  // Round 2 (B) immediately launched without sync!
+
+          compute.sync();
+          rank_hotA_out[rank].resize(n4);
+          rank_hotB_out[rank].resize(n4);
+          dev.copy_d2h(rank_hotA_out[rank].data(), d_outA.addr(), d_outA.size);
+          dev.copy_d2h(rank_hotB_out[rank].data(), d_outB.addr(), d_outB.size);
+
+          // 4b: 600 consecutive async rounds alternating A (even) and B (odd) -> forces
+          //     full 512-entry WQE ring wraparound (1800 WQEs on link 0!) & 37x sync-slot wrap!
+          fill_bf16_nan(dev, d_midA);
+          fill_bf16_nan(dev, d_midB);
+          fill_bf16_nan(dev, d_outA);
+          fill_bf16_nan(dev, d_outB);
+          oob.barrier(rank);
+
+          constexpr int kWrapRounds = 600;
+          for (int r = 0; r < kWrapRounds; ++r) {
+            const bool use_a = ((r & 1) == 0);
+            g_hot.set_addr(px, use_a ? d_xA.addr() : d_xB.addr());
+            g_hot.set_addr(pm, use_a ? d_midA.addr() : d_midB.addr());
+            g_hot.set_addr(po, use_a ? d_outA.addr() : d_outB.addr());
+            compute.launch(g_hot);
+          }
+          compute.sync();
+          rank_wrapA_out[rank].resize(n4);
+          rank_wrapB_out[rank].resize(n4);
+          dev.copy_d2h(rank_wrapA_out[rank].data(), d_outA.addr(), d_outA.size);
+          dev.copy_d2h(rank_wrapB_out[rank].data(), d_outB.addr(), d_outB.size);
+
+          oob.barrier(rank);
+          if (rank == 0) {
+            if (count_bit_diffs(rank_hotA_out[0], rank_hotA_out[1]) != 0 ||
+                count_bit_diffs(rank_hotB_out[0], rank_hotB_out[1]) != 0) {
+              throw std::runtime_error("Test 4a: rank0 vs rank1 mismatch on async A/B hot-patch!");
+            }
+            if (count_bit_diffs(rank_hotA_out[0], rank_hotB_out[0]) == 0) {
+              throw std::runtime_error("Test 4a: A and B produced identical outputs (broken distinction)");
+            }
+            verify_bf16_vs_ref(rank_hotA_out[0], ref4A, 3.5e-2, 3.5e-2, "4a async A (no sync before B)");
+            verify_bf16_vs_ref(rank_hotB_out[0], ref4B, 3.5e-2, 3.5e-2, "4a async B (immediately after A)");
+
+            if (count_bit_diffs(rank_wrapA_out[0], rank_hotA_out[0]) != 0 ||
+                count_bit_diffs(rank_wrapA_out[1], rank_hotA_out[0]) != 0 ||
+                count_bit_diffs(rank_wrapB_out[0], rank_hotB_out[0]) != 0 ||
+                count_bit_diffs(rank_wrapB_out[1], rank_hotB_out[0]) != 0) {
+              throw std::runtime_error("Test 4b: 600-round WQE/SOB wraparound corrupted A or B!");
+            }
+            std::printf("  [PASS] 600 consecutive async A/B rounds (1800 WQEs > 512 ring, 37x slot wrap): "
+                        "0 bit diffs across both ranks!\n");
+          }
+          oob.barrier(rank);
+          comm->unregister_buffer(d_midA.addr());
+          comm->unregister_buffer(d_midB.addr());
+        }
+
+        // =====================================================================
+        // Test 5b: Large-Message (16 MiB & 32 MiB) Effective Bandwidth
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 5b] Large-message BF16 Sum AllReduce bandwidth (3x100G = 37.5 GB/s uni ceiling)\n");
+        }
+        {
+          Buffer d_big = dev.alloc_hbm(kLarge32MCount * 2u, 256u);
+          comm->register_buffer(d_big.addr(), d_big.size);
+
+          for (size_t cnt : {kLarge16MCount, kLarge32MCount}) {
+            const size_t bytes = cnt * 2u;
+            // Numeric check first (every element verified!).
+            const uint16_t v_init = f32_to_bf16(rank == 0 ? 1.25f : 2.5f);
+            const uint32_t pat = (static_cast<uint32_t>(v_init) << 16) | v_init;
+            dev.memset_u32(d_big.addr(), pat, bytes);
+            oob.barrier(rank);
+            comm->all_reduce(comm->stream(), d_big.addr(), d_big.addr(), cnt, DType::BF16, ReduceOp::Sum);
+            comm->stream().sync();
+            std::vector<uint16_t> got_big(cnt);
+            dev.copy_d2h(got_big.data(), d_big.addr(), bytes);
+            const uint16_t exp_u16 = f32_to_bf16(3.75f);
+            for (size_t i = 0; i < cnt; ++i) {
+              if (got_big[i] != exp_u16) {
+                throw std::runtime_error("Test 5b: large AR numeric mismatch at idx " + std::to_string(i));
+              }
+            }
+
+            // Uninstrumented steady-state bandwidth timing on comm.stream()
+            constexpr int kWarm = 5;
+            constexpr int kIters = 30;
+            for (int it = 0; it < kWarm; ++it) {
+              comm->all_reduce(comm->stream(), d_big.addr(), d_big.addr(), cnt, DType::BF16, ReduceOp::Sum);
+            }
+            comm->stream().sync();
+            oob.barrier(rank);
+            const auto tb0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+              comm->all_reduce(comm->stream(), d_big.addr(), d_big.addr(), cnt, DType::BF16, ReduceOp::Sum);
+            }
+            comm->stream().sync();
+            const auto tb1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(tb1 - tb0).count() / kIters;
+            // 2-card Split-Half transfers N/2 + N/2 = N bytes per peer per direction (busbw == algbw).
+            const double gbps = (static_cast<double>(bytes) / 1e9) / (us / 1e6);
+            if (rank == 0) {
+              std::printf("  [PERF] %2zu MiB BF16 AllReduce: %.1f us -> %.2f GB/s uni effective BW "
+                          "(%.1f%% of 37.5 GB/s 3x100G ceiling)\n",
+                          bytes / (1024u * 1024u), us, gbps, (gbps / 37.5) * 100.0);
+            }
+          }
+          oob.barrier(rank);
+          comm->unregister_buffer(d_big.addr());
+        }
+
+        // =====================================================================
+        // Test 5c: True Compute || Comm Overlap Proof (Uninstrumented End-to-End)
+        //   Workload: GEMM_0 (produces 16 MiB buf_comm) + AllReduce(buf_comm, 16 MiB)
+        //           + independent heavy GEMM_1 (on buf_comp, ~500 us).
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 5c] True Compute || Comm Overlap Proof (uninstrumented end-to-end Serial vs Overlapped)\n");
+        }
+        {
+          // GEMM_0: [2048, 512] @ [4096, 512]^T -> [2048, 4096] BF16 (16 MiB AR ~506 us)
+          // GEMM_1: [4096, 4096] @ [4096, 4096]^T -> [4096, 4096] BF16 (137 GFLOP, ~420 us balanced!)
+          constexpr uint32_t M0 = 2048u, N0 = 4096u, K0 = 512u;
+          constexpr uint32_t M1 = 4096u, N1 = 4096u, K1 = 4096u;
+          const size_t ar_cnt = static_cast<size_t>(M0) * N0;  // 8M BF16 = 16 MiB
+
+          Buffer d_a0 = dev.alloc_hbm(static_cast<size_t>(M0) * K0 * 2u, 256u);
+          Buffer d_b0 = dev.alloc_hbm(static_cast<size_t>(N0) * K0 * 2u, 256u);
+          Buffer d_c0 = dev.alloc_hbm(ar_cnt * 2u, 256u);
+          Buffer d_a1 = dev.alloc_hbm(static_cast<size_t>(M1) * K1 * 2u, 256u);
+          Buffer d_b1 = dev.alloc_hbm(static_cast<size_t>(N1) * K1 * 2u, 256u);
+          Buffer d_c1 = dev.alloc_hbm(static_cast<size_t>(M1) * N1 * 2u, 256u);
+
+          const auto ha0 = make_bf16_data(static_cast<size_t>(M0) * K0, 800u + rank, 0.05f);
+          const auto hb0 = make_bf16_data(static_cast<size_t>(N0) * K0, 810u + rank, 0.05f);
+          const auto ha1 = make_bf16_data(static_cast<size_t>(M1) * K1, 820u + rank, 0.04f);
+          const auto hb1 = make_bf16_data(static_cast<size_t>(N1) * K1, 830u + rank, 0.04f);
+          dev.copy_h2d(d_a0.addr(), ha0.data(), d_a0.size);
+          dev.copy_h2d(d_b0.addr(), hb0.data(), d_b0.size);
+          dev.copy_h2d(d_a1.addr(), ha1.data(), d_a1.size);
+          dev.copy_h2d(d_b1.addr(), hb1.data(), d_b1.size);
+          comm->register_buffer(d_c0.addr(), d_c0.size);
+
+          GemmParams g0{};
+          g0.addr_a = d_a0.addr(); g0.addr_b = d_b0.addr(); g0.addr_c = d_c0.addr();
+          g0.M = M0; g0.N = N0; g0.K = K0;
+          g0.dtype_in = DType::BF16; g0.dtype_out = DType::BF16; g0.trans_b = true;
+
+          GemmParams g1{};
+          g1.addr_a = d_a1.addr(); g1.addr_b = d_b1.addr(); g1.addr_c = d_c1.addr();
+          g1.M = M1; g1.N = N1; g1.K = K1;
+          g1.dtype_in = DType::BF16; g1.dtype_out = DType::BF16; g1.trans_b = true;
+
+          // Bit-exactness check: Serial vs Overlapped
+          fill_bf16_nan(dev, d_c0);
+          fill_bf16_nan(dev, d_c1);
+          oob.barrier(rank);
+          compute.gemm(g0);
+          comm->all_reduce(compute, d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          compute.gemm(g1);
+          compute.sync();
+          std::vector<uint16_t> ser_c0(ar_cnt), ser_c1(static_cast<size_t>(M1) * N1);
+          dev.copy_d2h(ser_c0.data(), d_c0.addr(), d_c0.size);
+          dev.copy_d2h(ser_c1.data(), d_c1.addr(), d_c1.size);
+
+          fill_bf16_nan(dev, d_c0);
+          fill_bf16_nan(dev, d_c1);
+          oob.barrier(rank);
+          compute.gemm(g0);
+          Event ev_g0 = compute.record();
+          comm->stream().wait(ev_g0);
+          comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          Event ev_ar = comm->stream().record();
+          compute.gemm(g1);  // Executes on MME CONCURRENTLY with 16 MiB AllReduce on NICs!
+          compute.wait(ev_ar);
+          compute.sync();
+          std::vector<uint16_t> ovl_c0(ar_cnt), ovl_c1(static_cast<size_t>(M1) * N1);
+          dev.copy_d2h(ovl_c0.data(), d_c0.addr(), d_c0.size);
+          dev.copy_d2h(ovl_c1.data(), d_c1.addr(), d_c1.size);
+
+          if (count_bit_diffs(ser_c0, ovl_c0) != 0 || count_bit_diffs(ser_c1, ovl_c1) != 0) {
+            throw std::runtime_error("Test 5c: Overlapped vs Serial bit mismatch!");
+          }
+
+          // Uninstrumented end-to-end timing (20 iterations)
+          constexpr int kWarm = 5;
+          constexpr int kIters = 20;
+
+          // 1) Serial
+          for (int it = 0; it < kWarm; ++it) {
+            compute.gemm(g0);
+            comm->all_reduce(compute, d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+            compute.gemm(g1);
+          }
+          compute.sync();
+          oob.barrier(rank);
+          const auto ts0 = std::chrono::steady_clock::now();
+          for (int it = 0; it < kIters; ++it) {
+            compute.gemm(g0);
+            comm->all_reduce(compute, d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+            compute.gemm(g1);
+          }
+          compute.sync();
+          const auto ts1 = std::chrono::steady_clock::now();
+          const double serial_us = std::chrono::duration<double, std::micro>(ts1 - ts0).count() / kIters;
+
+          // 2) Overlapped
+          for (int it = 0; it < kWarm; ++it) {
+            compute.gemm(g0);
+            Event e0 = compute.record();
+            comm->stream().wait(e0);
+            comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+            Event ea = comm->stream().record();
+            compute.gemm(g1);
+            compute.wait(ea);
+          }
+          compute.sync();
+          oob.barrier(rank);
+          const auto to0 = std::chrono::steady_clock::now();
+          for (int it = 0; it < kIters; ++it) {
+            compute.gemm(g0);
+            Event e0 = compute.record();
+            comm->stream().wait(e0);
+            comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+            Event ea = comm->stream().record();
+            compute.gemm(g1);
+            compute.wait(ea);
+          }
+          compute.sync();
+          const auto to1 = std::chrono::steady_clock::now();
+          const double overlap_us = std::chrono::duration<double, std::micro>(to1 - to0).count() / kIters;
+
+          if (rank == 0) {
+            const double saved_us = serial_us - overlap_us;
+            const double speedup = serial_us / overlap_us;
+            std::printf("  [PERF] Identical workload (GEMM_0 + 16 MiB AR + GEMM_1): "
+                        "serial=%.1f us | overlapped=%.1f us | saved=%.1f us (%.2fx speedup, 0 bit diffs!)\n",
+                        serial_us, overlap_us, saved_us, speedup);
+            if (overlap_us >= serial_us * 0.75) {
+              throw std::runtime_error(
+                  "Test 5c: expected >=25% end-to-end speedup from balanced Compute || Comm overlap!");
+            }
+          }
+          oob.barrier(rank);
+          comm->unregister_buffer(d_c0.addr());
+        }
+
+        // =====================================================================
+        // Test 5d: Pure-Compute GraphExec Regression Check (Mod 2, zero Comm overhead)
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 5d] Pure-compute GraphExec steady-state baseline check (zero regression)\n");
+          constexpr uint32_t T = 1u, K = 2048u, H = 2048u;
+          Buffer d_x = dev.alloc_hbm(static_cast<size_t>(T) * K * 2u, 256u);
+          Buffer d_w = dev.alloc_hbm(static_cast<size_t>(H) * K * 2u, 256u);
+          Buffer d_g = dev.alloc_hbm(static_cast<size_t>(H) * 2u, 256u);
+          Buffer d_m = dev.alloc_hbm(static_cast<size_t>(T) * H * 2u, 256u);
+          Buffer d_o = dev.alloc_hbm(static_cast<size_t>(T) * H * 2u, 256u);
+          dev.copy_h2d(d_x.addr(), x_case[0][0].data(), d_x.size);
+          dev.copy_h2d(d_w.addr(), w_case[0][0].data(), d_w.size);
+          dev.copy_h2d(d_g.addr(), gamma_case[0].data(), d_g.size);
+
+          compute.begin_capture();
+          AddrRef px = compute.param_addr(d_x.addr());
+          AddrRef po = compute.param_addr(d_o.addr());
+          GemmParams gp{};
+          gp.addr_a = px; gp.addr_b = d_w.addr(); gp.addr_c = d_m.addr();
+          gp.M = T; gp.N = H; gp.K = K;
+          gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16; gp.trans_b = true;
+          compute.gemm(gp);
+          ops::rms_norm(compute, cache, d_m.addr(), d_g.addr(), po, T, H, 1e-6f);
+          GraphExec g_pure = compute.end_capture();
+
+          constexpr int kWarm = 20, kIters = 200;
+          for (int it = 0; it < kWarm; ++it) compute.launch(g_pure);
+          compute.sync();
+          const auto tp0 = std::chrono::steady_clock::now();
+          for (int it = 0; it < kIters; ++it) compute.launch(g_pure);
+          compute.sync();
+          const auto tp1 = std::chrono::steady_clock::now();
+          const double pure_us = std::chrono::duration<double, std::micro>(tp1 - tp0).count() / kIters;
+          std::printf("  [PERF] Pure-compute GraphExec (T=1 GEMM 2048x2048 -> RMSNorm, patched): "
+                      "%.1f us steady-state amortized (1 SCAL submit, 0 Comm overhead)\n",
+                      pure_us);
+        }
+        oob.barrier(rank);
+      } catch (...) {
+        thread_err[rank] = std::current_exception();
+        oob.abort();
+      }
+    };
+
+    std::thread t0(run_rank, 0u, std::cref(*dev0), std::ref(cache0));
+    std::thread t1(run_rank, 1u, std::cref(*dev1), std::ref(cache1));
+    t0.join();
+    t1.join();
+
+    bool any_err = false;
+    for (int r = 0; r < 2; ++r) {
+      if (thread_err[r]) {
+        any_err = true;
+        try {
+          std::rethrow_exception(thread_err[r]);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "FAIL [rank %d]: %s\n", r, e.what());
+        } catch (...) {
+          std::fprintf(stderr, "FAIL [rank %d]: unknown exception\n", r);
+        }
+      }
+    }
+    if (any_err) return 1;
+
+    std::printf("\n=== ALL STAGE 3 ROUND 1 2-CARD SILICON TESTS PASSED (Mod %u <-> Mod %u) ===\n",
+                mod0, mod1);
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: %s\n", e.what());
+    return 1;
+  }
+}

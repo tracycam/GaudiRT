@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-host Gaudi2 RDMA WQE encoders, HLS2 scale-up wiring, 3-link striping,
+// Split-Half sizing, and collective RegisteredBufferTable (zero RDMA/SCAL headers;
+// unit-tested directly on host under Release + UBSan).
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace gaudirt::detail {
+
+// -----------------------------------------------------------------------------
+// HLS2 8-Card Scale-Up Physical Wiring (/opt/habanalabs/qual/gaudi2/bin/hls2.json)
+// Every pair (mod_a, mod_b) has 3 direct 100GbE links (37.5 GB/s uni / 75 GB/s bi).
+// External scale-out ports {8, 22, 23} have peer == -1.
+// -----------------------------------------------------------------------------
+inline constexpr int kHls2Peer[8][24] = {
+    {3, 3, 7, 3, 7, 7, 4, 4, -1, 4, 2, 2, 2, 1, 1, 1, 6, 6, 6, 5, 5, 5, -1, -1},
+    {2, 2, 6, 2, 6, 6, 5, 5, -1, 5, 7, 7, 7, 0, 0, 0, 3, 3, 3, 4, 4, 4, -1, -1},
+    {1, 1, 5, 1, 5, 5, 6, 6, -1, 6, 3, 3, 3, 4, 4, 4, 0, 0, 0, 7, 7, 7, -1, -1},
+    {0, 0, 4, 0, 4, 4, 7, 7, -1, 7, 2, 2, 2, 5, 5, 5, 1, 1, 1, 6, 6, 6, -1, -1},
+    {7, 7, 3, 7, 3, 3, 0, 0, -1, 0, 5, 5, 5, 2, 2, 2, 6, 6, 6, 1, 1, 1, -1, -1},
+    {6, 6, 2, 6, 2, 2, 1, 1, -1, 1, 4, 4, 4, 3, 3, 3, 7, 7, 7, 0, 0, 0, -1, -1},
+    {5, 5, 1, 5, 1, 1, 2, 2, -1, 2, 4, 4, 4, 7, 7, 7, 0, 0, 0, 3, 3, 3, -1, -1},
+    {4, 4, 0, 4, 0, 0, 3, 3, -1, 3, 1, 1, 1, 6, 6, 6, 5, 5, 5, 2, 2, 2, -1, -1},
+};
+
+inline constexpr int kHls2DestPort[8][24] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 16, 17, 18, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 10, 11, 12, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 10, 11, 12, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 16, 17, 18, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+    {0, 1, 2, 3, 4, 5, 6, 7, -1, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, -1, -1},
+};
+
+// Returns the number of direct HLS2 scale-up links (3 for distinct module IDs in [0..7]),
+// ordered consistently by canonical pair order so rank 0 link[k] connects directly to
+// rank 1 link[k]!
+inline int find_hls2_scaleup_links(uint32_t local_mod, uint32_t peer_mod,
+                                   uint32_t local_hw_ports[3],
+                                   uint32_t peer_hw_ports[3]) noexcept {
+  if (local_mod >= 8u || peer_mod >= 8u || local_mod == peer_mod) return 0;
+  // Sort links by the smaller module_id's port index so both endpoints pair link[k] <-> link[k].
+  struct Pair { uint32_t loc; uint32_t rem; uint32_t sort_key; };
+  Pair pairs[3]{};
+  int n = 0;
+  for (uint32_t p = 0; p < 24u && n < 3; ++p) {
+    if (kHls2Peer[local_mod][p] == static_cast<int>(peer_mod)) {
+      const uint32_t dst_p = static_cast<uint32_t>(kHls2DestPort[local_mod][p]);
+      const uint32_t key = (local_mod < peer_mod) ? p : dst_p;
+      pairs[n++] = Pair{p, dst_p, key};
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      if (pairs[j].sort_key < pairs[i].sort_key) {
+        std::swap(pairs[i], pairs[j]);
+      }
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    local_hw_ports[i] = pairs[i].loc;
+    peer_hw_ports[i] = pairs[i].rem;
+  }
+  return n;
+}
+
+// Builds the kernel driver's exact dense 0-based HW port -> 1-based IB port mapping
+// (drivers/infiniband/hw/hbl/hbl_main.c: hdev->hbl_to_ib_port_map).
+// Note: when external scale-out ports {8, 22, 23} are disabled in hw_ports_mask
+// (e.g. 0x3FFEFF = 21 active scale-up ports), IB ports are numbered densely 1..21,
+// so hw_port 9..21 map to ib_port 9..21 (NOT hw_port + 1!). Disabled ports map to 0.
+inline uint32_t build_hw_to_ib_port_map(uint64_t hw_ports_mask,
+                                        uint32_t hw_to_ib[24]) noexcept {
+  uint32_t ib_port = 0u;
+  for (uint32_t hw = 0u; hw < 24u; ++hw) {
+    if ((hw_ports_mask & (1ULL << hw)) != 0ULL) {
+      hw_to_ib[hw] = ++ib_port;
+    } else {
+      hw_to_ib[hw] = 0u;
+    }
+  }
+  return ib_port;
+}
+
+// -----------------------------------------------------------------------------
+// Gaudi2 NIC Doorbell LBU & 32B SWQ / 16B RWQ Hardware Descriptors
+// -----------------------------------------------------------------------------
+inline constexpr uint64_t kNic0Umr0DbBase = 0x1000007FFD400000ULL;
+inline constexpr uint64_t kWqeOpcodeLinear = 2ULL;
+inline constexpr uint64_t kWqeCompSob      = 1ULL;  // completion_type = 1 (SOB)
+inline constexpr uint32_t kRedBf16Add      = 1u | (0x6u << 1) | (0x0u << 5);  // 0x0D
+inline constexpr uint32_t kSuMaxWqeBytes   = 2u * 1024u * 1024u;  // 2 MiB max single WQE
+
+struct alignas(32) Gaudi2SqWqe {
+  uint64_t data[4];
+};
+struct alignas(16) Gaudi2RqWqe {
+  uint64_t data[2];
+};
+static_assert(sizeof(Gaudi2SqWqe) == 32u, "Gaudi2SqWqe must be 32 bytes");
+static_assert(sizeof(Gaudi2RqWqe) == 16u, "Gaudi2RqWqe must be 16 bytes");
+
+inline constexpr uint64_t nic_db_lbu(uint32_t hw_port, uint32_t uf_num,
+                                     uint32_t regs_off) noexcept {
+  const uint32_t db_hw = (uf_num > 0u) ? (uf_num - 1u) : 0u;
+  return kNic0Umr0DbBase +
+         static_cast<uint64_t>(hw_port / 2u) * 0x80000ULL +
+         static_cast<uint64_t>(hw_port % 2u) * 0x20000ULL +
+         static_cast<uint64_t>(db_hw / 2u) * 0x1000ULL +
+         static_cast<uint64_t>(regs_off & 0xFFFu);
+}
+
+inline constexpr Gaudi2SqWqe encode_sq_wqe_sob(uint32_t idx, uint64_t lva, uint64_t rva,
+                                               uint32_t bytes, uint64_t rsob_addr,
+                                               uint32_t sob_val, uint32_t red_cfg) noexcept {
+  Gaudi2SqWqe w{};
+  w.data[0] = kWqeOpcodeLinear |
+              (static_cast<uint64_t>(idx & 0xFFu) << 8) |
+              (static_cast<uint64_t>(red_cfg & 0x1FFFu) << 16) |
+              (1ULL << 31) |  // ackreq = 1
+              (static_cast<uint64_t>(bytes) << 32);
+  w.data[1] = lva;
+  w.data[2] = rva;
+  w.data[3] = static_cast<uint64_t>(sob_val) |
+              ((rsob_addr & 0x7FFFFFFULL) << 32) |
+              (kWqeCompSob << 62);
+  return w;
+}
+
+inline constexpr Gaudi2RqWqe encode_rq_wqe_noop(uint32_t idx, uint32_t bytes) noexcept {
+  Gaudi2RqWqe w{};
+  w.data[0] = kWqeOpcodeLinear | (static_cast<uint64_t>(idx & 0xFFu) << 8);
+  w.data[1] = static_cast<uint64_t>(bytes);
+  return w;
+}
+
+// Local sender-side ACK completion SOB write (completion_type=1, sob_command=SOB_ADD(1),
+// local_sync_object_data=1). Fires on the sender card when the peer RoCE ACK arrives,
+// proving the sender NIC has finished reading local HBM and retired this WQE!
+inline constexpr Gaudi2RqWqe encode_rq_wqe_local_sob(uint32_t idx, uint32_t bytes,
+                                                     uint64_t lsob_addr) noexcept {
+  Gaudi2RqWqe w{};
+  w.data[0] = kWqeOpcodeLinear |
+              (static_cast<uint64_t>(idx & 0xFFu) << 8) |
+              (1ULL << 31) |                           // sob_command = SOB_ADD (1)
+              ((lsob_addr & 0x7FFFFFFULL) << 32) |     // local_sync_object[26:0]
+              (1ULL << 59) |                           // local_sync_object_data = 1
+              (kWqeCompSob << 62);                     // completion_type = 1 (SOB)
+  w.data[1] = static_cast<uint64_t>(bytes);
+  return w;
+}
+
+// -----------------------------------------------------------------------------
+// 1..3-Link 128B-Aligned Striping & BF16 Split-Half Geometry
+// -----------------------------------------------------------------------------
+inline int stripe_bytes(size_t total_bytes, int max_links,
+                        size_t off[3], size_t len[3]) noexcept {
+  off[0] = off[1] = off[2] = 0;
+  len[0] = len[1] = len[2] = 0;
+  if (total_bytes == 0u) return 0;
+  const int nl = std::max(1, std::min(3, max_links));
+  if (nl == 1 || total_bytes < 4096u) {
+    len[0] = total_bytes;
+    return 1;
+  }
+  if (nl == 2) {
+    const size_t c0 = (total_bytes / 2u) & ~size_t(127u);
+    if (c0 == 0u) {
+      len[0] = total_bytes;
+      return 1;
+    }
+    len[0] = c0;
+    off[1] = c0;
+    len[1] = total_bytes - c0;
+    return 2;
+  }
+  const size_t c0 = (total_bytes / 3u) & ~size_t(127u);
+  if (c0 == 0u) {
+    len[0] = total_bytes;
+    return 1;
+  }
+  len[0] = c0;
+  off[1] = c0;
+  len[1] = c0;
+  off[2] = c0 * 2u;
+  len[2] = total_bytes - off[2];
+  return 3;
+}
+
+inline uint32_t count_striped_wqes(size_t total_bytes, int max_links,
+                                   uint32_t max_wqe_bytes = kSuMaxWqeBytes) noexcept {
+  size_t off[3]{}, len[3]{};
+  const int n = stripe_bytes(total_bytes, max_links, off, len);
+  uint32_t total = 0;
+  for (int i = 0; i < n; ++i) {
+    total += static_cast<uint32_t>((len[i] + max_wqe_bytes - 1u) / max_wqe_bytes);
+  }
+  return total;
+}
+
+// Split `count` BF16 elements (count >= 2, even) into two non-empty halves [0, h0) and [h0, N).
+// Aligns the split point to 128B when total bytes >= 256B for optimal HBM/NIC burst alignment.
+inline void split_half_bf16(size_t count, size_t& half0_bytes, size_t& half1_bytes) {
+  if (count < 2u || (count % 2u) != 0u) {
+    throw std::invalid_argument(
+        "Comm::all_reduce(BF16): count must be an even integer >= 2 (got " +
+        std::to_string(count) + ")");
+  }
+  const size_t total_bytes = count * 2u;
+  if (total_bytes >= 256u) {
+    half0_bytes = (total_bytes / 2u) & ~size_t(127u);
+    if (half0_bytes == 0u) half0_bytes = 128u;
+  } else {
+    half0_bytes = (count / 2u) * 2u;
+  }
+  half1_bytes = total_bytes - half0_bytes;
+}
+
+// -----------------------------------------------------------------------------
+// Collective Registered Buffer Table (Zero Silent Staging — Fail-Fast Lookup)
+// -----------------------------------------------------------------------------
+class RegisteredBufferTable {
+ public:
+  struct Entry {
+    uint64_t local_va = 0;
+    size_t bytes = 0;
+    std::vector<uint64_t> peer_vas;  // indexed by rank [0 .. world_size - 1]
+  };
+
+  void register_entry(uint64_t local_va, size_t bytes, std::vector<uint64_t> peer_vas) {
+    if (local_va == 0u || bytes == 0u) {
+      throw std::invalid_argument(
+          "Comm::register_buffer: dev_addr and bytes must be non-zero");
+    }
+    if (bytes > std::numeric_limits<uint64_t>::max() - local_va) {
+      throw std::invalid_argument(
+          "Comm::register_buffer: address range [dev_addr, dev_addr + bytes) overflows uint64");
+    }
+    const uint64_t end = local_va + bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+      const uint64_t e_end = e.local_va + e.bytes;
+      if (local_va < e_end && e.local_va < end) {
+        throw std::invalid_argument(
+            "Comm::register_buffer: range overlaps an already registered buffer");
+      }
+    }
+    entries_.push_back(Entry{local_va, bytes, std::move(peer_vas)});
+  }
+
+  void unregister_entry(uint64_t local_va) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->local_va == local_va) {
+        entries_.erase(it);
+        return;
+      }
+    }
+    throw std::invalid_argument(
+        "Comm::unregister_buffer: address is not registered");
+  }
+
+  bool is_registered(uint64_t local_va, size_t bytes) const noexcept {
+    if (local_va == 0u || bytes == 0u) return false;
+    if (bytes > std::numeric_limits<uint64_t>::max() - local_va) return false;
+    const uint64_t end = local_va + bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+      if (local_va >= e.local_va && end <= e.local_va + e.bytes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Resolves `[local_va, local_va + bytes)` to the peer rank's corresponding device VA.
+  // Fails fast with std::invalid_argument if unregistered or out-of-bounds.
+  uint64_t resolve_peer_va(uint64_t local_va, size_t bytes, uint32_t peer_rank,
+                           const char* role = "buffer") const {
+    if (local_va == 0u || bytes == 0u) {
+      throw std::invalid_argument(
+          std::string("Comm::all_reduce: null or empty ") + role + " address");
+    }
+    if (bytes > std::numeric_limits<uint64_t>::max() - local_va) {
+      throw std::invalid_argument(
+          std::string("Comm::all_reduce: ") + role + " address range overflows uint64");
+    }
+    const uint64_t end = local_va + bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+      if (local_va >= e.local_va && end <= e.local_va + e.bytes) {
+        if (peer_rank >= e.peer_vas.size() || e.peer_vas[peer_rank] == 0u) {
+          throw std::runtime_error(
+              std::string("Comm::all_reduce: missing peer VA for registered ") + role);
+        }
+        const uint64_t rel_off = local_va - e.local_va;
+        return e.peer_vas[peer_rank] + rel_off;
+      }
+    }
+    throw std::invalid_argument(
+        std::string("Comm::all_reduce: ") + role +
+        " range is not covered by any buffer registered via Comm::register_buffer() "
+        "(GaudiRT never inserts hidden staging copies on the hot path)");
+  }
+
+  size_t size() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return entries_.size();
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::vector<Entry> entries_;
+};
+
+}  // namespace gaudirt::detail

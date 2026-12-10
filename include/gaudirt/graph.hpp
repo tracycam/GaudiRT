@@ -183,6 +183,7 @@ class Graph {
   size_t num_edma_ops() const;
 
  private:
+  friend struct GraphInternalAccess;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

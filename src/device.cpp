@@ -116,6 +116,16 @@ SramSlice SramArena::alloc(size_t bytes, size_t alignment) {
 // -----------------------------------------------------------------------------
 // Device::Impl
 // -----------------------------------------------------------------------------
+detail::SyncPool& Device::Impl::sync_pool() const {
+  std::lock_guard<std::mutex> lk(sync_pool_mu);
+  if (!sync_pool_ptr) {
+    auto sp = std::make_unique<detail::SyncPool>();
+    sp->init_from_scal(scal);
+    sync_pool_ptr = std::move(sp);
+  }
+  return *sync_pool_ptr;
+}
+
 Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                                      size_t alignment) const {
   if (bytes == 0) return {};
@@ -276,10 +286,29 @@ Device::~Device() {
     impl_->quarantined_streams.clear();
   }
   for (auto& pq : impl_->physical_queues) {
+    if (impl_->sync_pool_ptr) {
+      if (pq.hw_long_mon.valid()) {
+        impl_->sync_pool_ptr->free_mon(pq.hw_long_mon);
+        pq.hw_long_mon = {};
+      }
+      if (pq.hw_gp_mon_d1.valid()) {
+        impl_->sync_pool_ptr->free_mon(pq.hw_gp_mon_d1);
+        pq.hw_gp_mon_d1 = {};
+      }
+      if (pq.hw_gp_mon_d2.valid()) {
+        impl_->sync_pool_ptr->free_mon(pq.hw_gp_mon_d2);
+        pq.hw_gp_mon_d2 = {};
+      }
+      if (pq.comm_long_so.valid()) {
+        impl_->sync_pool_ptr->free_sob(pq.comm_long_so, 8u);
+        pq.comm_long_so = {};
+      }
+    }
     pq.ccb_buf.reset();
     pq.ccb_host = nullptr;
     pq.initialized = false;
   }
+  impl_->sync_pool_ptr.reset();
   if (impl_->scal) {
     scal_destroy(impl_->scal);
     impl_->scal = nullptr;

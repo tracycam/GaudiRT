@@ -919,11 +919,25 @@ PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params) {
 // Graph::Impl (Single-source-of-truth HazardEngine + Kernel & Slot Ownership)
 // -----------------------------------------------------------------------------
 struct Graph::Impl {
+  struct RecordedSegment {
+    enum class Kind : uint8_t { Compute = 0, Comm = 1 };
+    Kind kind = Kind::Compute;
+    std::vector<MmeOpRec> mme_ops;
+    std::vector<TpcOpRec> tpc_ops;
+    std::vector<EdmaOpRec> edma_ops;
+    detail::HazardEngine hazard;
+    CommStep comm_step;
+  };
+
   uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
   std::vector<EdmaOpRec> edma_ops;
   detail::HazardEngine hazard;
+  std::vector<RecordedSegment> sealed_segments;
+  size_t sealed_mme_ops = 0;
+  size_t sealed_tpc_ops = 0;
+  size_t sealed_edma_ops = 0;
   std::vector<std::shared_ptr<Buffer>> kernel_refs;
 
   uint32_t next_patch_id = 1;
@@ -931,6 +945,7 @@ struct Graph::Impl {
   std::vector<uint8_t> patch_required{0};
   std::vector<uint8_t> patch_initially_bound{1};
   std::vector<uint64_t> patch_initial_bases{0};
+  std::vector<detail::SlotOffsetBounds> comm_addr_bounds{detail::SlotOffsetBounds{}};
 
   void validate_addr_ref(const AddrRef& ref) const {
     if (!ref.is_patched()) return;
@@ -960,6 +975,19 @@ struct Graph::Impl {
     if (ref.is_patched()) patch_required[ref.patch_id] = 1u;
   }
 
+  void mark_comm_addr_bounds(const AddrRef& ref) {
+    if (!ref.is_patched()) return;
+    auto& b = comm_addr_bounds[ref.patch_id];
+    if (!b.has_targets) {
+      b.min_offset = ref.patch_offset;
+      b.max_offset = ref.patch_offset;
+      b.has_targets = true;
+    } else {
+      b.min_offset = std::min(b.min_offset, ref.patch_offset);
+      b.max_offset = std::max(b.max_offset, ref.patch_offset);
+    }
+  }
+
   void mark_srf_used(const SrfArg& srf) {
     if (srf.is_patched()) patch_required[srf.patch_id] = 1u;
   }
@@ -971,7 +999,41 @@ struct Graph::Impl {
     }
     kernel_refs.push_back(buf);
   }
+
+  void add_comm_step(const CommStep& step) {
+    validate_addr_ref(step.send);
+    validate_addr_ref(step.recv);
+    if (!mme_ops.empty() || !tpc_ops.empty() || !edma_ops.empty()) {
+      RecordedSegment seg{};
+      seg.kind = RecordedSegment::Kind::Compute;
+      sealed_mme_ops += mme_ops.size();
+      sealed_tpc_ops += tpc_ops.size();
+      sealed_edma_ops += edma_ops.size();
+      seg.mme_ops = std::move(mme_ops);
+      seg.tpc_ops = std::move(tpc_ops);
+      seg.edma_ops = std::move(edma_ops);
+      seg.hazard = std::move(hazard);
+      sealed_segments.push_back(std::move(seg));
+      mme_ops.clear();
+      tpc_ops.clear();
+      edma_ops.clear();
+      hazard = detail::HazardEngine{};
+    }
+    mark_addr_used(step.send);
+    mark_addr_used(step.recv);
+    mark_comm_addr_bounds(step.send);
+    mark_comm_addr_bounds(step.recv);
+
+    RecordedSegment cseg{};
+    cseg.kind = RecordedSegment::Kind::Comm;
+    cseg.comm_step = step;
+    sealed_segments.push_back(std::move(cseg));
+  }
 };
+
+void GraphInternalAccess::add_comm_step(Graph& g, const CommStep& step) {
+  g.impl_->add_comm_step(step);
+}
 
 Graph::Graph() : impl_(std::make_unique<Impl>()) {}
 Graph::~Graph() = default;
@@ -979,12 +1041,13 @@ Graph::Graph(Graph&&) noexcept = default;
 Graph& Graph::operator=(Graph&&) noexcept = default;
 
 bool Graph::empty() const {
-  return impl_->mme_ops.empty() && impl_->tpc_ops.empty() && impl_->edma_ops.empty();
+  return impl_->sealed_segments.empty() &&
+         impl_->mme_ops.empty() && impl_->tpc_ops.empty() && impl_->edma_ops.empty();
 }
 
-size_t Graph::num_mme_ops() const { return impl_->mme_ops.size(); }
-size_t Graph::num_tpc_ops() const { return impl_->tpc_ops.size(); }
-size_t Graph::num_edma_ops() const { return impl_->edma_ops.size(); }
+size_t Graph::num_mme_ops() const { return impl_->sealed_mme_ops + impl_->mme_ops.size(); }
+size_t Graph::num_tpc_ops() const { return impl_->sealed_tpc_ops + impl_->tpc_ops.size(); }
+size_t Graph::num_edma_ops() const { return impl_->sealed_edma_ops + impl_->edma_ops.size(); }
 
 AddrRef Graph::param_addr(uint64_t initial_addr) {
   const uint32_t pid = impl_->next_patch_id++;
@@ -992,6 +1055,7 @@ AddrRef Graph::param_addr(uint64_t initial_addr) {
   impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(initial_addr != 0 ? 1u : 0u);
   impl_->patch_initial_bases.push_back(initial_addr);
+  impl_->comm_addr_bounds.push_back(detail::SlotOffsetBounds{});
   return AddrRef(initial_addr, impl_->graph_id, pid, 0);
 }
 
@@ -1001,6 +1065,7 @@ SrfArg Graph::param_srf(uint32_t initial_val) {
   impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
+  impl_->comm_addr_bounds.push_back(detail::SlotOffsetBounds{});
   return SrfArg(initial_val, impl_->graph_id, pid);
 }
 
@@ -1153,19 +1218,28 @@ void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
   }
 }
 
-GraphExec Graph::compile(const Device& dev) const {
-  if (empty()) {
-    throw std::invalid_argument("Cannot compile an empty Graph");
-  }
+namespace {
 
+std::shared_ptr<GraphExec::Impl> compile_compute_segment(
+    const Device& dev,
+    uint64_t graph_id,
+    const std::vector<MmeOpRec>& mme_ops,
+    const std::vector<TpcOpRec>& tpc_ops,
+    const std::vector<EdmaOpRec>& edma_ops,
+    const detail::HazardEngine& hazard,
+    const std::vector<std::shared_ptr<Buffer>>& kernel_refs,
+    const std::vector<PatchSlotKind>& slot_kinds,
+    const std::vector<uint8_t>& patch_required,
+    const std::vector<uint8_t>& patch_initially_bound,
+    const std::vector<uint64_t>& patch_initial_bases) {
   // Finalize the op DAG in HazardEngine (single source of truth for Pitfall #16
   // shared-TPC-SOB edges AND final completion-before-start alias pair filtering).
-  detail::FinalizedGraph finalized = impl_->hazard.finalize_graph();
-  std::vector<TpcOpRec> tpc_ops_final = impl_->tpc_ops;
+  detail::FinalizedGraph finalized = hazard.finalize_graph();
+  std::vector<TpcOpRec> tpc_ops_final = tpc_ops;
   for (size_t i = 0; i < tpc_ops_final.size(); ++i) {
     tpc_ops_final[i].wait = finalized.tpc_waits[i];
   }
-  PackedGraph packed = pack_ops(impl_->mme_ops, tpc_ops_final, impl_->edma_ops);
+  PackedGraph packed = pack_ops(mme_ops, tpc_ops_final, edma_ops);
 
   const size_t c_imm_raw_sz = packed.immutable_blobs.size();
   const size_t c_imm_sz =
@@ -1177,23 +1251,23 @@ GraphExec Graph::compile(const Device& dev) const {
   const size_t ecb_sz = packed.ecb.size();
 
   auto ex = std::make_shared<GraphExec::Impl>();
-  ex->graph_id = impl_->graph_id;
+  ex->graph_id = graph_id;
   ex->num_mme_ops = packed.num_mme_ops;
   ex->num_tpc_ops = packed.num_tpc_ops;
   ex->num_edma_ops = packed.num_edma_ops;
   ex->num_virtual_sob_waits = packed.num_virtual_sob_waits;
   ex->immutable_blob_bytes = c_imm_raw_sz + e_imm_raw_sz;
-  ex->kernel_refs = impl_->kernel_refs;
+  ex->kernel_refs = kernel_refs;
   ex->patched_blobs_cpu = std::move(packed.patched_blobs);
   ex->edma_patched_blobs_cpu = std::move(packed.edma_patched_blobs);
   ex->addr_patches = std::move(packed.addr_patches);
   ex->srf_patches = std::move(packed.srf_patches);
-  ex->slot_kinds = impl_->slot_kinds;
+  ex->slot_kinds = slot_kinds;
   ex->addr_slot_bounds = detail::build_slot_offset_bounds(
       ex->slot_kinds.size(), ex->addr_patches);
-  ex->patch_required = impl_->patch_required;
-  ex->patch_bound = impl_->patch_initially_bound;
-  ex->patch_bases = impl_->patch_initial_bases;
+  ex->patch_required = patch_required;
+  ex->patch_bound = patch_initially_bound;
+  ex->patch_bases = patch_initial_bases;
   ex->alias_pairs = std::move(finalized.alias_pairs);
   ex->addr_dirty = !ex->alias_pairs.empty();
 
@@ -1202,10 +1276,6 @@ GraphExec Graph::compile(const Device& dev) const {
   ex->dynamic_wd_buf = dev.impl().alloc_hbm_shared(wd_sz, 256);
   ex->ecb_buf = dev.impl().alloc_hbm_shared(ecb_sz, 256);
 
-  // Place MME/TPC immutable base[0]:
-  //   - Mixed compute (both immutable & patched MME/TPC): write-once host_shared
-  //     to share CQ_PTR_HI with Stream's zero-PDMA host_shared ring (base[1]).
-  //   - Pure static compute: device HBM.
   const bool c_imm_in_host = (c_imm_sz > 0 && has_compute_patched);
   if (c_imm_in_host) {
     ex->immutable_blobs_buf = dev.impl().alloc_host_shared(c_imm_sz, 256);
@@ -1217,17 +1287,12 @@ GraphExec Graph::compile(const Device& dev) const {
     ex->immutable_blobs_buf = dev.alloc_hbm(c_imm_sz, 256);
   }
 
-  // Place EDMA immutable base[0]:
-  //   - Mixed EDMA (both immutable & patched EDMA): hbm_shared to share CQ_PTR_HI
-  //     with Stream's hbm_shared ring (base[1]).
-  //   - Pure static EDMA (even alongside patched MME/TPC!): device HBM.
   if (e_imm_sz > 0) {
     ex->edma_immutable_blobs_buf =
         has_edma_patched ? dev.impl().alloc_hbm_shared(e_imm_sz, 256)
                          : dev.alloc_hbm(e_imm_sz, 256);
   }
 
-  // Upload all HBM-resident static/WD/ECB blobs once in a single staging batch.
   const size_t c_imm_hbm_sz = c_imm_in_host ? 0u : c_imm_sz;
   const size_t stage_sz = c_imm_hbm_sz + e_imm_sz + wd_sz + ecb_sz;
   auto stage = dev.alloc_host_pinned(stage_sz);
@@ -1296,8 +1361,90 @@ GraphExec Graph::compile(const Device& dev) const {
     ex->dispatch.edma_single_static_chunk = packed.edma_single_static_chunk;
     ex->dispatch.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
   }
+  return ex;
+}
 
-  return GraphExec(std::move(ex));
+void merge_slot_bounds(std::vector<detail::SlotOffsetBounds>& dst,
+                       const std::vector<detail::SlotOffsetBounds>& src) {
+  for (size_t i = 0; i < src.size() && i < dst.size(); ++i) {
+    if (!src[i].has_targets) continue;
+    if (!dst[i].has_targets) {
+      dst[i] = src[i];
+    } else {
+      dst[i].min_offset = std::min(dst[i].min_offset, src[i].min_offset);
+      dst[i].max_offset = std::max(dst[i].max_offset, src[i].max_offset);
+    }
+  }
+}
+
+}  // namespace
+
+GraphExec Graph::compile(const Device& dev) const {
+  if (empty()) {
+    throw std::invalid_argument("Cannot compile an empty Graph");
+  }
+
+  // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
+  if (impl_->sealed_segments.empty()) {
+    return GraphExec(compile_compute_segment(
+        dev, impl_->graph_id, impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops,
+        impl_->hazard, impl_->kernel_refs, impl_->slot_kinds,
+        impl_->patch_required, impl_->patch_initially_bound,
+        impl_->patch_initial_bases));
+  }
+
+  // Composite Compute + Comm GraphExec.
+  auto top = std::make_shared<GraphExec::Impl>();
+  top->graph_id = impl_->graph_id;
+  top->kernel_refs = impl_->kernel_refs;
+  top->slot_kinds = impl_->slot_kinds;
+  top->patch_required = impl_->patch_required;
+  top->patch_bound = impl_->patch_initially_bound;
+  top->patch_bases = impl_->patch_initial_bases;
+  top->addr_slot_bounds = impl_->comm_addr_bounds;
+  top->addr_dirty = false;
+
+  auto append_compute = [&](const std::vector<MmeOpRec>& mme,
+                            const std::vector<TpcOpRec>& tpc,
+                            const std::vector<EdmaOpRec>& edma,
+                            const detail::HazardEngine& hz) {
+    auto sub = compile_compute_segment(
+        dev, impl_->graph_id, mme, tpc, edma, hz, impl_->kernel_refs,
+        impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
+        impl_->patch_initial_bases);
+    top->num_mme_ops += sub->num_mme_ops;
+    top->num_tpc_ops += sub->num_tpc_ops;
+    top->num_edma_ops += sub->num_edma_ops;
+    top->num_virtual_sob_waits += sub->num_virtual_sob_waits;
+    top->immutable_blob_bytes += sub->immutable_blob_bytes;
+    const size_t pb = sub->patched_blobs_cpu.size() + sub->edma_patched_blobs_cpu.size();
+    top->total_patched_blob_bytes += pb;
+    if (pb > 0u) top->composite_has_patches = true;
+    merge_slot_bounds(top->addr_slot_bounds, sub->addr_slot_bounds);
+    GraphStep st{};
+    st.kind = GraphStep::Kind::Compute;
+    st.compute_seg = std::move(sub);
+    top->steps.push_back(std::move(st));
+  };
+
+  for (const auto& seg : impl_->sealed_segments) {
+    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+      append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
+    } else {
+      if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched()) {
+        top->composite_has_patches = true;
+      }
+      GraphStep st{};
+      st.kind = GraphStep::Kind::Comm;
+      st.comm_step = seg.comm_step;
+      top->steps.push_back(std::move(st));
+    }
+  }
+  if (!impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty()) {
+    append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
+  }
+
+  return GraphExec(std::move(top));
 }
 
 // -----------------------------------------------------------------------------
@@ -1325,19 +1472,50 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
     throw std::invalid_argument("GraphExec::set_addr requires non-zero device address");
   }
 
-  if (impl_->patch_required[slot.id]) {
-    // Strong exception safety: validates [min_offset, max_offset] before
-    // mutating any byte in either patched_blobs_cpu or edma_patched_blobs_cpu.
-    detail::apply_addr_patches_atomic(
-        impl_->patched_blobs_cpu, &impl_->edma_patched_blobs_cpu,
-        slot.id, new_base_addr, impl_->addr_slot_bounds[slot.id],
-        impl_->addr_patches);
+  if (impl_->steps.empty()) {
+    if (impl_->patch_required[slot.id]) {
+      // Strong exception safety: validates [min_offset, max_offset] before
+      // mutating any byte in either patched_blobs_cpu or edma_patched_blobs_cpu.
+      detail::apply_addr_patches_atomic(
+          impl_->patched_blobs_cpu, &impl_->edma_patched_blobs_cpu,
+          slot.id, new_base_addr, impl_->addr_slot_bounds[slot.id],
+          impl_->addr_patches);
+    }
+    impl_->patch_bases[slot.id] = new_base_addr;
+    impl_->patch_bound[slot.id] = 1u;
+    if (!impl_->alias_pairs.empty()) {
+      impl_->addr_dirty = true;
+    }
+    return;
+  }
+
+  // Composite GraphExec: validate merged offset bounds across ALL Compute & Comm steps FIRST!
+  if (impl_->patch_required[slot.id] && impl_->addr_slot_bounds[slot.id].has_targets) {
+    const uint64_t lo_addr =
+        detail::apply_signed_offset(new_base_addr, impl_->addr_slot_bounds[slot.id].min_offset);
+    (void)detail::apply_signed_offset(new_base_addr, impl_->addr_slot_bounds[slot.id].max_offset);
+    if (lo_addr == 0) {
+      throw std::invalid_argument(
+          "PatchSlot offset resolves to invalid zero device address");
+    }
+  }
+  for (auto& st : impl_->steps) {
+    if (st.kind != GraphStep::Kind::Compute) continue;
+    auto& sub = *st.compute_seg;
+    if (sub.addr_slot_bounds[slot.id].has_targets) {
+      detail::apply_addr_patches_atomic(
+          sub.patched_blobs_cpu, &sub.edma_patched_blobs_cpu,
+          slot.id, new_base_addr, sub.addr_slot_bounds[slot.id],
+          sub.addr_patches);
+    }
+    sub.patch_bases[slot.id] = new_base_addr;
+    sub.patch_bound[slot.id] = 1u;
+    if (!sub.alias_pairs.empty()) {
+      sub.addr_dirty = true;
+    }
   }
   impl_->patch_bases[slot.id] = new_base_addr;
   impl_->patch_bound[slot.id] = 1u;
-  if (!impl_->alias_pairs.empty()) {
-    impl_->addr_dirty = true;
-  }
 }
 
 void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {
@@ -1353,11 +1531,25 @@ void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {
         "PatchSlot is an address slot, not an SRF slot, in set_srf()");
   }
 
-  if (impl_->patch_required[slot.id]) {
-    uint8_t* base = impl_->patched_blobs_cpu.data();
-    for (const auto& t : impl_->srf_patches) {
-      if (t.patch_id != slot.id) continue;
-      std::memcpy(base + t.val_word_off, &new_val, sizeof(new_val));
+  if (impl_->steps.empty()) {
+    if (impl_->patch_required[slot.id]) {
+      uint8_t* base = impl_->patched_blobs_cpu.data();
+      for (const auto& t : impl_->srf_patches) {
+        if (t.patch_id != slot.id) continue;
+        std::memcpy(base + t.val_word_off, &new_val, sizeof(new_val));
+      }
+    }
+    return;
+  }
+  for (auto& st : impl_->steps) {
+    if (st.kind != GraphStep::Kind::Compute) continue;
+    auto& sub = *st.compute_seg;
+    if (!sub.patched_blobs_cpu.empty()) {
+      uint8_t* base = sub.patched_blobs_cpu.data();
+      for (const auto& t : sub.srf_patches) {
+        if (t.patch_id != slot.id) continue;
+        std::memcpy(base + t.val_word_off, &new_val, sizeof(new_val));
+      }
     }
   }
 }
@@ -1382,10 +1574,14 @@ size_t GraphExec::immutable_blob_bytes() const {
   return impl_ ? impl_->immutable_blob_bytes : 0;
 }
 size_t GraphExec::patched_blob_bytes() const {
-  return impl_ ? (impl_->patched_blobs_cpu.size() + impl_->edma_patched_blobs_cpu.size()) : 0;
+  if (!impl_) return 0;
+  if (!impl_->steps.empty()) return impl_->total_patched_blob_bytes;
+  return impl_->patched_blobs_cpu.size() + impl_->edma_patched_blobs_cpu.size();
 }
 bool GraphExec::has_patches() const {
-  return impl_ && (!impl_->patched_blobs_cpu.empty() || !impl_->edma_patched_blobs_cpu.empty());
+  if (!impl_) return false;
+  if (!impl_->steps.empty()) return impl_->composite_has_patches;
+  return !impl_->patched_blobs_cpu.empty() || !impl_->edma_patched_blobs_cpu.empty();
 }
 GraphExec::operator bool() const { return impl_ != nullptr; }
 

@@ -326,6 +326,29 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
   3. Enforce all hardware `loop` end guards and 32B-aligned 128-bit pair compression automatically inside `VliwProgram::loop_end()` and `VliwProgram::finalize()`.
 - **Verification**: [src/ops/vliw/gaudi2_isa.hpp](../src/ops/vliw/gaudi2_isa.hpp), [src/ops/vliw/vliw_program.cpp](../src/ops/vliw/vliw_program.cpp), [src/ops/vliw/vliw_dag.cpp](../src/ops/vliw/vliw_dag.cpp), [src/ops/vliw/gaudi2_vliw_math.cpp](../src/ops/vliw/gaudi2_vliw_math.cpp), [src/ops/vliw/codegen_vliw_backend.cpp](../src/ops/vliw/codegen_vliw_backend.cpp), [tests/test_00_ops_host_unit.cpp](../tests/test_00_ops_host_unit.cpp); `0/161` uncompressed + `0/196` 128-bit compressed bit mismatches vs `tpc-clang -cc1as`, pure-host Release + Debug+UBSan `4/4` PASS, Mod 2 silicon `GaudiRT` `14/14` CTest PASS (`144.28s`, 0 warnings), `FlashInferGaudi` `2/2` CTest + `24/24` pytest PASS (`11.90s`, incl. real Layer 0 `0` Eager/Graph bit diffs), and Mod 2 ABBA `1.36×–2.90×` faster runtime + `71×–143×` faster cold JIT than `tpc-clang -O2`.
 
+---
+
+## 27. Gaudi2 `hbl_ib` Dense `hbl_to_ib_port_map` (`ib_port != hw_port + 1`) & `hbldv_ucontext_attr::ports_mask`
+
+- **Symptom**: On scale-up-only Gaudi2 machines where external scale-out ports `{8, 22, 23}` are disabled (`hw_ports_mask = 0x3FFEFF`, 21 active IB ports exposed in `/sys/class/infiniband/hbl_X/ports/1..21`), assuming `ib_port = hw_port + 1` opens the **wrong physical NIC ports** (`hw_ports {11, 12, 13}` instead of `{10, 11, 12}`): CPU doorbell writes to `uf->regs_cpu_addr` send traffic on `hw_port 11` (and stray packets to unrelated peers on `hw_port 13`), while ARC `LBW_WRITE` doorbells computed for `hw_port 10` (`0xFD680000`) ring an unopened port and time out silently.
+- **Root Cause**:
+  1. In `drivers/infiniband/hw/hbl/hbl_main.c`, the kernel builds `hdev->hbl_to_ib_port_map[hw]` **densely** (`1..num_of_ports`) over only the enabled bits of `hdev->ports_mask`. When port 8 is disabled, `hw_port 0..7 -> ib_port 1..8`, `hw_port 8 -> 0`, and **`hw_port 9..21 -> ib_port 9..21`** (`ib_port == hw_port`, NOT `hw_port + 1`!).
+  2. `hbldv_ucontext_attr::ports_mask` is a **1-based IB port bitmask** (`BIT_ULL(ib_port)`), converted by `to_hbl_port_mask()`. Passing `ports_mask = 0ULL` in DV mode (`hbldv_open_device` sets `use_dvs = 1`) skips eager port init (ports remain lazy until `hbldv_set_port_ex`) and populates the authoritative 0-based `dattr.hw_ports_mask` and `dattr.num_ports` returned by `hbldv_query_device()`.
+  3. **Hardware safety**: Writing to unallocated NIC UMR doorbell slots (e.g. `UMR0_15` / `+0xF000`) causes a NIC RAZWI bus error and device reset; always derive the doorbell LBU address exclusively from the `usr_fifo_num` and `regs_offset` returned by `hbldv_create_usr_fifo()` paired with the **true 0-based `hw_port`** (`nic_db_lbu(hw_port, uf->usr_fifo_num, uf->regs_offset)`, guarding `uf_num == 0`).
+- **Hard Rule**: Always open `hbldv_open_device()` with `uattr.ports_mask = 0ULL`, query `hbldv_query_device(ctx, &dattr)`, build `hw_to_ib_port[24]` dynamically via `build_hw_to_ib_port_map(dattr.hw_ports_mask, ...)` verifying `mapped == dattr.num_ports`, pass `ib_port` to all `hbldv`/`ibv` calls, and pass the true 0-based `hw_port` to `nic_db_lbu()`.
+- **Verification**: [src/comm/comm_protocol.hpp](../src/comm/comm_protocol.hpp), [src/comm/hbl_transport.cpp](../src/comm/hbl_transport.cpp), [tests/test_00_host_unit.cpp](../tests/test_00_host_unit.cpp) (`3b` testing both `0xFFFFFF` 24-port and `0x3FFEFF` 21-port masks), and Mod 2 <-> Mod 3 silicon `test_09_stage3_comm_2card` (5/5 PASS, `0` kernel NIC/QP errors, `33.31 GB/s` 32 MiB AllReduce across all 3 direct 100GbE links).
+
+---
+
+## 28. `scaleout_send10` ARC CCB (`NOP = 4`, 256B Submit Alignment) & SM3 60-Bit Long Monitor `SW-67146` WA
+
+- **Symptom**: Submitting unpadded CCB commands to `scaleout_send10` or using `SCHED_COMPUTE_ARC_CMD_NOP` (`0xF`) stalls the scale-out scheduler ARC; arming a 60-bit Long Monitor on SM dcore 3 with a single payload (`wr_num_m1 = 0`) drops or races cross-stream wakeups under load.
+- **Root Cause**:
+  1. On Gaudi2 `scaleout_send` scheduler ARCs, `SCHED_SCALEOUT_SEND_ARC_CMD_NOP` is **`4`** (whereas Compute/PDMA `SCHED_COMPUTE_ARC_CMD_NOP` is `15`), and `scal_stream_submit` requires padding `PI` to `max(cmd_align, sub_align) = 256 B` using the stream's own NOP opcode.
+  2. Gaudi2 SM 60-bit Long Monitors (`long_sob = 1`, 4-aligned monitors `m..m+3`, 8-aligned Long SOs `so..so+3` in SM dcore 3) require the silicon **`SW-67146` workaround**: set `wr_num_m1 = 1` (2 payloads: payload 0 sends `MON_EXP_FENCE_UPDATE(fence_id)` to the consumer scheduler's `dccm_message_queue_address`; payload 1 writes `0` to DCORE0 SOB `8184`), arm upper monitors `m+3, m+2, m+1` **before** activating base `m+0`, and keep per-stream `hw_wait_fence_id` disjoint from any Comm phase fences (`100` vs `101..103`).
+- **Hard Rule**: Track `nop_opcode` and `hw_wait_fence_id` per `Stream`, pad `StreamKind::Comm` submissions to `max(cmd_align, sub_align)` bytes, allocate Long SOs (8-aligned) and Long Monitors (4-aligned) from a device-private `SyncPool`, and always emit the 2-payload `SW-67146` WA + top-down arm sequence in `emit_wait_long_so()`.
+- **Verification**: [src/hw/sync_pool.hpp](../src/hw/sync_pool.hpp), [src/hw/sync_pool.cpp](../src/hw/sync_pool.cpp), [src/stream.cpp](../src/stream.cpp), [src/comm/comm.cpp](../src/comm/comm.cpp), verified on Mod 2 / Mod 3 silicon by `test_09_stage3_comm_2card` (`1.6 µs` non-blocking `DmaH2D -> Compute0 -> Compute1 -> DmaD2H` hardware `Stream::wait(Event)`, `37.1 µs` 2-card decode TP layer, `600`-round async wraparound, and `1.60×` uninstrumented `Compute || Comm` overlap).
+
 
 
 

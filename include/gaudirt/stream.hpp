@@ -17,6 +17,7 @@ namespace gaudirt {
 
 class Event;
 class Stream;
+class Comm;
 struct StreamInternalAccess;
 
 // Unified CUDA-like Gaudi2 hardware stream:
@@ -78,9 +79,15 @@ class Stream {
 
   // --- Synchronization ---
   Event record();
-  // Stage 1 contract: same-stream or already-destroyed-stream events are no-ops;
-  // waiting on an Event from a different live Stream blocks the host thread on
-  // ev.sync() before returning (device-side cross-stream fences are planned later).
+  // Cross-stream ordering contract:
+  //   - Same-stream, invalid, already-completed, or cleanly-destroyed producer events
+  //     are no-ops.
+  //   - Waiting on an Event from a different live Stream on the SAME Device
+  //     (Compute <-> Compute, Compute <-> DmaH2D/DmaD2H, Compute/DMA <-> Comm::stream())
+  //     inserts a non-blocking device-side hardware Sync Manager dependency (zero host
+  //     blocking).
+  //   - Waiting on an Event from a different Device falls back to host ev.sync().
+  //   - Not permitted inside begin_capture() .. end_capture().
   void wait(const Event& ev);
   void sync(uint64_t timeout_us = 10'000'000ULL);
 
@@ -89,6 +96,7 @@ class Stream {
 
  private:
   friend class Event;
+  friend class Comm;
   friend struct StreamInternalAccess;
   explicit Stream(std::shared_ptr<Impl> impl);
   std::shared_ptr<Impl> impl_;
@@ -111,15 +119,29 @@ class Event {
 
  private:
   friend class Stream;
+  friend struct StreamInternalAccess;
   Event(std::weak_ptr<Stream::Impl> impl,
-        std::shared_ptr<std::atomic<bool>> drain_failed, uint64_t target)
+        std::shared_ptr<std::atomic<bool>> drain_failed,
+        uint64_t target,
+        const void* dev_tag,
+        uint64_t long_so_sm_base,
+        uint32_t long_so_sm_idx,
+        uint32_t long_so_idx)
       : impl_(std::move(impl)),
         drain_failed_(std::move(drain_failed)),
         target_(target),
+        dev_tag_(dev_tag),
+        long_so_sm_base_(long_so_sm_base),
+        long_so_sm_idx_(long_so_sm_idx),
+        long_so_idx_(long_so_idx),
         valid_(true) {}
   std::weak_ptr<Stream::Impl> impl_;
   std::shared_ptr<std::atomic<bool>> drain_failed_;
   uint64_t target_ = 0;
+  const void* dev_tag_ = nullptr;
+  uint64_t long_so_sm_base_ = 0;
+  uint32_t long_so_sm_idx_ = 0;
+  uint32_t long_so_idx_ = 0;
   bool valid_ = false;
 };
 

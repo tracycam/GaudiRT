@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 
+#include "gaudirt/comm.hpp"
 #include "gaudirt/device.hpp"
 #include "gaudirt/graph.hpp"
 #include "gaudirt/mme_desc.hpp"
@@ -21,6 +22,7 @@
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
 #include "hw/scal.h"
+#include "hw/sync_pool.hpp"
 
 namespace gaudirt {
 
@@ -37,8 +39,61 @@ struct TpcKernelAccess {
   }
 };
 
+struct CommStep {
+  std::weak_ptr<Comm::Impl> comm_wp;
+  AddrRef send{};
+  AddrRef recv{};
+  size_t count = 0;
+  DType dtype = DType::BF16;
+  ReduceOp op = ReduceOp::Sum;
+};
+
+struct GraphStep {
+  enum class Kind : uint8_t { Compute = 0, Comm = 1 };
+  Kind kind = Kind::Compute;
+  std::shared_ptr<GraphExec::Impl> compute_seg;
+  CommStep comm_step;
+};
+
 struct StreamInternalAccess {
   static Stream create_internal(const Device& dev, StreamKind kind, uint32_t index);
+  static const Device& device(const Stream& s);
+  static void emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_t data);
+  static void emit_fence_wait(Stream& s, uint32_t fence_id, uint32_t target);
+  static void emit_wait_long_so(Stream& s, const detail::LongSoRef& ref,
+                                uint32_t fence_id, bool submit_now);
+  static void emit_wait_gp_sob(Stream& s, const detail::SobRef& sob,
+                               const detail::MonRef& mon, uint16_t target,
+                               uint32_t fence_id, bool auto_dec, bool submit_now);
+  static void emit_signal_sob(Stream& s, const detail::SobRef& sob,
+                              int16_t delta, bool submit_now);
+  static void emit_reset_sob(Stream& s, const detail::SobRef& sob,
+                             uint16_t val, bool submit_now);
+  static void submit_now(Stream& s);
+  static uint64_t bump_comm_target_and_signal(Stream& comm_stream);
+  static void record_pending_wait(Stream& s, Event ev);
+  static void wait_target(Stream& s, uint64_t target, uint64_t timeout_us = 10'000'000ULL);
+  static bool poll_target(Stream& s, uint64_t target);
+  static detail::LongSoRef current_long_so(const Stream& s);
+  static detail::LongSoRef event_long_so(const Event& ev);
+  static uint32_t hw_wait_fence_id(const Stream& s);
+  static void record_captured_comm_step(Stream& compute_stream, const CommStep& step);
+};
+
+struct CommInternalAccess {
+  static std::shared_ptr<Comm::Impl> shared_impl(const Comm& c);
+  static void validate_comm_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
+                                       uint64_t send_addr, uint64_t recv_addr,
+                                       size_t count, DType dtype, ReduceOp op);
+  static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
+                                Stream& compute_stream,
+                                uint64_t send_addr, uint64_t recv_addr,
+                                size_t count, DType dtype, ReduceOp op,
+                                bool defer_compute_wait_submit);
+};
+
+struct GraphInternalAccess {
+  static void add_comm_step(Graph& g, const CommStep& step);
 };
 
 enum class PatchSlotKind : uint8_t {
@@ -83,6 +138,14 @@ struct PhysicalQueueState {
   uint32_t sub_align = 2;
   uint64_t expected_target = 0;
   uint64_t completed_target = 0;
+  uint64_t dccm_msg_q_addr = 0;
+  uint8_t nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
+  uint32_t hw_wait_fence_id = 32;
+  detail::MonRef hw_long_mon{};
+  detail::MonRef hw_gp_mon_d1{};
+  detail::MonRef hw_gp_mon_d2{};
+  detail::SobRef comm_long_so{};
+  volatile uint32_t* sm3_objs = nullptr;
   bool initialized = false;
   bool primed = false;
 };
@@ -98,9 +161,13 @@ struct Device::Impl {
 
   // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
-  //   4: pdma_rx0, 5: pdma_rx1 (internal).
-  mutable detail::QueueSlotTable<6> queue_slots;
-  mutable std::array<PhysicalQueueState, 6> physical_queues;
+  //   4: pdma_rx0, 5: pdma_rx1 (internal), 6: scaleout_send10 (Comm).
+  mutable detail::QueueSlotTable<7> queue_slots;
+  mutable std::array<PhysicalQueueState, 7> physical_queues;
+
+  // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
+  mutable std::mutex sync_pool_mu;
+  mutable std::unique_ptr<detail::SyncPool> sync_pool_ptr;
 
   // Resources quarantined after a failed ~Stream() drain so their device VAs
   // are never recycled while the Device remains open. Each Stream pre-allocates
@@ -120,6 +187,7 @@ struct Device::Impl {
   void fault_stream_slot(int slot) const noexcept;
   void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
 
+  detail::SyncPool& sync_pool() const;
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;
@@ -231,6 +299,11 @@ struct GraphExec::Impl {
   std::vector<uint64_t> patch_bases;       // current base address per addr PatchSlot
   std::vector<detail::UnorderedAliasPair> alias_pairs;
   mutable bool addr_dirty = true;
+
+  // Composite multi-step schedule (empty for pure-compute graphs -> zero-overhead single-submit path).
+  std::vector<GraphStep> steps;
+  size_t total_patched_blob_bytes = 0;  // Aggregated across steps when !steps.empty()
+  bool composite_has_patches = false;
 };
 
 // Shared packers used by both Graph::compile() and Stream eager dispatch (single source of truth).
