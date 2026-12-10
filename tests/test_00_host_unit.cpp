@@ -1791,8 +1791,161 @@ int main() {
       CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
       CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
     }
+
+    // 12. Fork-Join Single-Graph Concurrent Compute/Comm Data-Race Analyzer
+    {
+      using Kind = ForkJoinStepDesc::Kind;
+      const Interval iv_a = Interval::make(AddrRef(0x1000000ull), 4096u);
+      const Interval iv_a_partial = Interval::make(AddrRef(0x1000800ull), 4096u);
+      const Interval iv_b = Interval::make(AddrRef(0x2000000ull), 4096u);
+      const Interval iv_c = Interval::make(AddrRef(0x3000000ull), 4096u);
+      const Interval iv_s1_lo = Interval::make(AddrRef(0ull, 1u, 1u, 0), 4096u);
+      const Interval iv_s1_ov = Interval::make(AddrRef(0ull, 1u, 1u, 2048), 4096u);
+      const Interval iv_s1_hi = Interval::make(AddrRef(0ull, 1u, 1u, 4096), 4096u);
+      const Interval iv_s2    = Interval::make(AddrRef(0ull, 1u, 2u, 0), 4096u);
+
+      const int comm_tag_a = 1;
+      const int comm_tag_b = 2;
+
+      // 12a. HazardEngine::segment_reads/writes MUST survive barrier().
+      {
+        HazardEngine he;
+        (void)he.add_op(EngineKind::Mme, 1, {iv_a}, {iv_b});
+        he.barrier();
+        (void)he.add_op(EngineKind::Tpc, 1, {iv_b}, {iv_c});
+        CHECK(he.segment_reads().size() == 2u);
+        CHECK(he.segment_writes().size() == 2u);
+        CHECK(he.segment_reads()[0].exact_same(iv_a));
+        CHECK(he.segment_writes()[0].exact_same(iv_b));
+        CHECK(he.segment_writes()[1].exact_same(iv_c));
+      }
+
+      // 12b. Clean Fork-Join overlap: Compute_0(W:A) -> AR(RW:A, wait={0}) || Compute_1(W:B)
+      //      -> Join(1) -> Compute_2(R:A, R:B, W:C). Zero errors, zero alias pairs.
+      {
+        std::vector<ForkJoinStepDesc> s(5);
+        s[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s[2] = {Kind::Compute, nullptr, {}, -1, {}, {iv_b}};
+        s[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        s[4] = {Kind::Compute, nullptr, {}, -1, {iv_a, iv_b}, {iv_c}};
+        const auto pairs = analyze_fork_join_races(s);
+        CHECK(pairs.empty());
+      }
+
+      // 12c. Concurrent fixed RAW/WAR/WAW & partial overlap MUST throw std::invalid_argument!
+      {
+        // Compute_1 reads A concurrently with AR writing A (RAW/WAR)
+        std::vector<ForkJoinStepDesc> s(4);
+        s[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s[2] = {Kind::Compute, nullptr, {}, -1, {iv_a}, {iv_b}};
+        s[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        CHECK(throws_invalid([&] { (void)analyze_fork_join_races(s); }));
+
+        // Compute_1 writes partial overlap into A (WAW)
+        s[2] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a_partial}};
+        CHECK(throws_invalid([&] { (void)analyze_fork_join_races(s); }));
+
+        // Entry-forked CommLaunch (wait={}) overlapping with Compute_0 writing A
+        std::vector<ForkJoinStepDesc> s_entry(3);
+        s_entry[0] = {Kind::CommLaunch, &comm_tag_a, {}, -1, {iv_a}, {iv_a}};
+        s_entry[1] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s_entry[2] = {Kind::ComputeWaitComm, nullptr, {}, 0, {}, {}};
+        CHECK(throws_invalid([&] { (void)analyze_fork_join_races(s_entry); }));
+      }
+
+      // 12d. Concurrent Read-Read across Compute and Comm (e.g. ReduceScatter/AllGather
+      //      reading A into C while Compute reads A into B) MUST be allowed!
+      {
+        std::vector<ForkJoinStepDesc> s(4);
+        s[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_c}};
+        s[2] = {Kind::Compute, nullptr, {}, -1, {iv_a}, {iv_b}};
+        s[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        const auto pairs = analyze_fork_join_races(s);
+        CHECK(pairs.empty());
+      }
+
+      // 12e. Same PatchSlot overlapping vs disjoint slices during concurrency.
+      {
+        std::vector<ForkJoinStepDesc> s(4);
+        s[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_s1_lo}};
+        s[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_s1_lo}, {iv_s1_lo}};
+        s[2] = {Kind::Compute, nullptr, {}, -1, {}, {iv_s1_ov}};
+        s[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        CHECK(throws_invalid([&] { (void)analyze_fork_join_races(s); }));
+
+        // Non-overlapping slices [0..4096) and [4096..8192) on same PatchSlot -> SAFE!
+        s[2] = {Kind::Compute, nullptr, {}, -1, {}, {iv_s1_hi}};
+        CHECK(analyze_fork_join_races(s).empty());
+      }
+
+      // 12f. Distinct PatchSlots accessed concurrently -> emits runtime alias pair!
+      {
+        std::vector<ForkJoinStepDesc> s(5);
+        s[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_s1_lo}};
+        s[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_s1_lo}, {iv_s1_lo}};
+        s[2] = {Kind::Compute, nullptr, {}, -1, {}, {iv_s2}};
+        s[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        s[4] = {Kind::Compute, nullptr, {}, -1, {iv_s1_lo, iv_s2}, {iv_c}};
+        const auto pairs = analyze_fork_join_races(s);
+        CHECK(pairs.size() == 1u);
+        // Overlapping runtime bind (slot2 == slot1 or slot2 == slot1 + 2048) MUST throw!
+        CHECK(throws_invalid([&] {
+          HazardEngine::validate_runtime_aliases(pairs, {0ull, 0x1000000ull, 0x1000000ull});
+        }));
+        CHECK(throws_invalid([&] {
+          HazardEngine::validate_runtime_aliases(pairs, {0ull, 0x1000000ull, 0x1000800ull});
+        }));
+        // Disjoint runtime bind (slot2 == slot1 + 4096) MUST pass!
+        HazardEngine::validate_runtime_aliases(pairs, {0ull, 0x1000000ull, 0x1001000ull});
+      }
+
+      // 12g. Multi-Comm concurrency vs FIFO vs chained Join->Fork / Comm->Comm handoff.
+      {
+        // Two distinct Comms touching the SAME buffer concurrently -> MUST throw!
+        std::vector<ForkJoinStepDesc> s_race(5);
+        s_race[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s_race[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s_race[2] = {Kind::CommLaunch, &comm_tag_b, {0}, -1, {iv_a}, {iv_a}};
+        s_race[3] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        s_race[4] = {Kind::ComputeWaitComm, nullptr, {}, 2, {}, {}};
+        CHECK(throws_invalid([&] { (void)analyze_fork_join_races(s_race); }));
+
+        // Two distinct Comms touching DISJOINT buffers concurrently -> SAFE!
+        s_race[2] = {Kind::CommLaunch, &comm_tag_b, {0}, -1, {iv_b}, {iv_b}};
+        CHECK(analyze_fork_join_races(s_race).empty());
+
+        // Same Comm back-to-back on A -> strictly ordered by per-Comm FIFO -> SAFE!
+        std::vector<ForkJoinStepDesc> s_fifo(4);
+        s_fifo[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s_fifo[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s_fifo[2] = {Kind::CommLaunch, &comm_tag_a, {}, -1, {iv_a}, {iv_a}};
+        s_fifo[3] = {Kind::ComputeWaitComm, nullptr, {}, 2, {}, {}};
+        CHECK(analyze_fork_join_races(s_fifo).empty());
+
+        // Comm_a -> Join -> Fork -> Comm_b on SAME buffer A (no Compute in between;
+        // Comm_b carries compute_frontier = {0, 1}) -> ordered -> SAFE!
+        std::vector<ForkJoinStepDesc> s_chain(5);
+        s_chain[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s_chain[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s_chain[2] = {Kind::ComputeWaitComm, nullptr, {}, 1, {}, {}};
+        s_chain[3] = {Kind::CommLaunch, &comm_tag_b, {0, 1}, -1, {iv_a}, {iv_a}};
+        s_chain[4] = {Kind::ComputeWaitComm, nullptr, {}, 3, {}, {}};
+        CHECK(analyze_fork_join_races(s_chain).empty());
+
+        // Direct Comm_a -> Comm_b handoff (wait_steps = {1}) on SAME buffer A -> SAFE!
+        std::vector<ForkJoinStepDesc> s_direct(4);
+        s_direct[0] = {Kind::Compute, nullptr, {}, -1, {}, {iv_a}};
+        s_direct[1] = {Kind::CommLaunch, &comm_tag_a, {0}, -1, {iv_a}, {iv_a}};
+        s_direct[2] = {Kind::CommLaunch, &comm_tag_b, {1}, -1, {iv_a}, {iv_a}};
+        s_direct[3] = {Kind::ComputeWaitComm, nullptr, {}, 2, {}, {}};
+        CHECK(analyze_fork_join_races(s_direct).empty());
+      }
+    }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm) ===\n");
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin) ===\n");
   return 0;
 }

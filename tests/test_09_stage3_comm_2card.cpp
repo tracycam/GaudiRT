@@ -1151,6 +1151,356 @@ int main(int argc, char** argv) {
         }
 
         // =====================================================================
+        // Test 6: Single-Graph Fork-Join Compute || Comm Overlap + Race Guards
+        //   - 6a: Serial Single-Graph vs Fork-Join Single-Graph (0 bit diffs + ~1.6x speedup)
+        //   - 6b: PatchSlot Fork-Join async A/B replay + launch-time concurrent alias rejection
+        //   - 6c: Compile-time fixed concurrent race rejection + unjoined-Fork rejection
+        // =====================================================================
+        if (rank == 0) {
+          std::printf("\n[Test 6] Single-Graph Fork-Join Compute || Comm Overlap + Concurrent Race Guards\n");
+        }
+        {
+          // 6a: Same balanced workload as Test 5c + trailing RMSNorm after Join:
+          //   GEMM_0 [2048,512] -> 16 MiB AR(c0) || GEMM_1 [4096,4096] -> Join -> RMSNorm(c0 -> norm_out)
+          constexpr uint32_t M0 = 2048u, N0 = 4096u, K0 = 512u;
+          constexpr uint32_t M1 = 4096u, N1 = 4096u, K1 = 4096u;
+          const size_t ar_cnt = static_cast<size_t>(M0) * N0;  // 8M BF16 = 16 MiB
+
+          Buffer d_a0 = dev.alloc_hbm(static_cast<size_t>(M0) * K0 * 2u, 256u);
+          Buffer d_b0 = dev.alloc_hbm(static_cast<size_t>(N0) * K0 * 2u, 256u);
+          Buffer d_c0 = dev.alloc_hbm(ar_cnt * 2u, 256u);
+          Buffer d_a1 = dev.alloc_hbm(static_cast<size_t>(M1) * K1 * 2u, 256u);
+          Buffer d_b1 = dev.alloc_hbm(static_cast<size_t>(N1) * K1 * 2u, 256u);
+          Buffer d_c1 = dev.alloc_hbm(static_cast<size_t>(M1) * N1 * 2u, 256u);
+          Buffer d_gamma = dev.alloc_hbm(static_cast<size_t>(N0) * 2u, 256u);
+          Buffer d_norm = dev.alloc_hbm(ar_cnt * 2u, 256u);
+
+          const auto ha0 = make_bf16_data(static_cast<size_t>(M0) * K0, 900u + rank, 0.05f);
+          const auto hb0 = make_bf16_data(static_cast<size_t>(N0) * K0, 910u + rank, 0.05f);
+          const auto ha1 = make_bf16_data(static_cast<size_t>(M1) * K1, 920u + rank, 0.04f);
+          const auto hb1 = make_bf16_data(static_cast<size_t>(N1) * K1, 930u + rank, 0.04f);
+          const auto hgam = make_bf16_data(N0, 940u, 0.5f);
+          dev.copy_h2d(d_a0.addr(), ha0.data(), d_a0.size);
+          dev.copy_h2d(d_b0.addr(), hb0.data(), d_b0.size);
+          dev.copy_h2d(d_a1.addr(), ha1.data(), d_a1.size);
+          dev.copy_h2d(d_b1.addr(), hb1.data(), d_b1.size);
+          dev.copy_h2d(d_gamma.addr(), hgam.data(), d_gamma.size);
+          comm->register_buffer(d_c0.addr(), d_c0.size);
+
+          GemmParams g0{};
+          g0.addr_a = d_a0.addr(); g0.addr_b = d_b0.addr(); g0.addr_c = d_c0.addr();
+          g0.M = M0; g0.N = N0; g0.K = K0;
+          g0.dtype_in = DType::BF16; g0.dtype_out = DType::BF16; g0.trans_b = true;
+
+          GemmParams g1{};
+          g1.addr_a = d_a1.addr(); g1.addr_b = d_b1.addr(); g1.addr_c = d_c1.addr();
+          g1.M = M1; g1.N = N1; g1.K = K1;
+          g1.dtype_in = DType::BF16; g1.dtype_out = DType::BF16; g1.trans_b = true;
+
+          // Capture 1: Pure apples-to-apples Serial vs Fork-Join Single-Graph (GEMM_0 + 16 MiB AR || GEMM_1)
+          compute.begin_capture();
+          compute.gemm(g0);
+          comm->all_reduce(compute, d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          compute.gemm(g1);
+          GraphExec g_serial_pure = compute.end_capture();
+
+          compute.begin_capture();
+          compute.gemm(g0);
+          Event ev_fork_pure = compute.record();
+          comm->stream().wait(ev_fork_pure);
+          comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          Event ev_join_pure = comm->stream().record();
+          compute.gemm(g1);  // Overlaps on MME with 16 MiB NIC AllReduce!
+          compute.wait(ev_join_pure);
+          GraphExec g_fj_pure = compute.end_capture();
+
+          // Capture 2: Full Fork-Join Single-Graph with coalesced post-Join consumer (RMSNorm(c0))
+          compute.begin_capture();
+          compute.gemm(g0);
+          comm->all_reduce(compute, d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          compute.gemm(g1);
+          ops::rms_norm(compute, cache, d_c0.addr(), d_gamma.addr(), d_norm.addr(), M0, N0, 1e-6f);
+          GraphExec g_serial = compute.end_capture();
+
+          compute.begin_capture();
+          compute.gemm(g0);
+          Event ev_fork = compute.record();
+          {
+            bool threw_ev_sync = false;
+            try { ev_fork.sync(); } catch (const std::logic_error&) { threw_ev_sync = true; }
+            if (!threw_ev_sync) {
+              throw std::runtime_error("Test 6a: capture Event::sync() did not throw std::logic_error");
+            }
+          }
+          comm->stream().wait(ev_fork);
+          if (!comm->stream().is_capturing()) {
+            throw std::runtime_error("Test 6a: comm.stream().is_capturing() should be true after Fork");
+          }
+          comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+          Event ev_join = comm->stream().record();
+          compute.gemm(g1);  // Overlaps on MME with 16 MiB NIC AllReduce!
+          compute.wait(ev_join);
+          ops::rms_norm(compute, cache, d_c0.addr(), d_gamma.addr(), d_norm.addr(), M0, N0, 1e-6f);
+          GraphExec g_fj = compute.end_capture();
+          if (compute.is_capturing() || comm->stream().is_capturing()) {
+            throw std::runtime_error("Test 6a: streams remained capturing after end_capture()");
+          }
+
+          // Bit-exact verification: Serial Single-Graph vs Fork-Join Single-Graph (with & without post-Join RMSNorm)
+          fill_bf16_nan(dev, d_c0);
+          fill_bf16_nan(dev, d_c1);
+          fill_bf16_nan(dev, d_norm);
+          oob.barrier(rank);
+          compute.launch(g_serial);
+          compute.sync();
+          std::vector<uint16_t> ser_norm(ar_cnt), ser_c1(static_cast<size_t>(M1) * N1);
+          dev.copy_d2h(ser_norm.data(), d_norm.addr(), d_norm.size);
+          dev.copy_d2h(ser_c1.data(), d_c1.addr(), d_c1.size);
+
+          fill_bf16_nan(dev, d_c0);
+          fill_bf16_nan(dev, d_c1);
+          fill_bf16_nan(dev, d_norm);
+          oob.barrier(rank);
+          compute.launch(g_fj);
+          compute.sync();
+          std::vector<uint16_t> fj_norm(ar_cnt), fj_c1(static_cast<size_t>(M1) * N1);
+          dev.copy_d2h(fj_norm.data(), d_norm.addr(), d_norm.size);
+          dev.copy_d2h(fj_c1.data(), d_c1.addr(), d_c1.size);
+
+          if (count_bit_diffs(ser_norm, fj_norm) != 0 || count_bit_diffs(ser_c1, fj_c1) != 0) {
+            throw std::runtime_error("Test 6a: Fork-Join Single-Graph vs Serial Single-Graph bit mismatch!");
+          }
+
+          // Uninstrumented end-to-end timing (single compute.launch() per iter!)
+          constexpr int kWarm = 5;
+          constexpr int kIters = 20;
+          auto time_graph = [&](const GraphExec& gx) -> double {
+            for (int it = 0; it < kWarm; ++it) compute.launch(gx);
+            compute.sync();
+            oob.barrier(rank);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) compute.launch(gx);
+            compute.sync();
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+          };
+          const double g_ser_pure_us = time_graph(g_serial_pure);
+          const double g_fj_pure_us  = time_graph(g_fj_pure);
+          const double g_serial_us   = time_graph(g_serial);
+          const double g_fj_us       = time_graph(g_fj);
+
+          if (rank == 0) {
+            std::printf("  [PERF] Single-Graph Fork-Join (GEMM_0 + 16 MiB AR || GEMM_1): "
+                        "serial_graph=%.1f us | fork_join_graph=%.1f us | saved=%.1f us (%.2fx speedup!)\n",
+                        g_ser_pure_us, g_fj_pure_us, g_ser_pure_us - g_fj_pure_us,
+                        g_ser_pure_us / g_fj_pure_us);
+            std::printf("  [PERF] Single-Graph Fork-Join (+ coalesced post-Join RMSNorm): "
+                        "serial_graph=%.1f us | fork_join_graph=%.1f us | saved=%.1f us (%.2fx speedup, 0 bit diffs!)\n",
+                        g_serial_us, g_fj_us, g_serial_us - g_fj_us, g_serial_us / g_fj_us);
+            if (g_fj_pure_us >= g_ser_pure_us * 0.70) {
+              throw std::runtime_error(
+                  "Test 6a: expected >=30% single-graph end-to-end speedup from balanced Fork-Join overlap!");
+            }
+          }
+
+          // 6c: Compile-time fixed concurrent race rejection + Unjoined-Fork rejection
+          {
+            // Fixed concurrent race: GEMM_1 writes d_c0 concurrently with 16 MiB AR on d_c0!
+            GemmParams g1_race = g0;
+            g1_race.addr_c = d_c0.addr();
+            bool threw_fixed_race = false;
+            try {
+              compute.begin_capture();
+              compute.gemm(g0);
+              comm->stream().wait(compute.record());
+              comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+              Event ev_j = comm->stream().record();
+              compute.gemm(g1_race);  // DATA RACE against concurrent AR(d_c0)!
+              compute.wait(ev_j);
+              (void)compute.end_capture();
+            } catch (const std::invalid_argument&) {
+              threw_fixed_race = true;
+            }
+            if (!threw_fixed_race) {
+              throw std::runtime_error("Test 6c: compile-time fixed concurrent race was NOT rejected!");
+            }
+            if (compute.is_capturing() || comm->stream().is_capturing()) {
+              throw std::runtime_error("Test 6c: streams stuck capturing after fixed-race rejection!");
+            }
+
+            // Unjoined Fork: forgot compute.wait(comm->stream().record()) before end_capture()!
+            bool threw_unjoined = false;
+            try {
+              compute.begin_capture();
+              compute.gemm(g0);
+              comm->stream().wait(compute.record());
+              comm->all_reduce(comm->stream(), d_c0.addr(), d_c0.addr(), ar_cnt, DType::BF16, ReduceOp::Sum);
+              compute.gemm(g1);
+              (void)compute.end_capture();
+            } catch (const std::logic_error&) {
+              threw_unjoined = true;
+            }
+            if (!threw_unjoined) {
+              throw std::runtime_error("Test 6c: unjoined Fork was NOT rejected at end_capture()!");
+            }
+            if (compute.is_capturing() || comm->stream().is_capturing()) {
+              throw std::runtime_error("Test 6c: streams stuck capturing after unjoined-Fork rejection!");
+            }
+          }
+          oob.barrier(rank);
+          comm->unregister_buffer(d_c0.addr());
+
+          // 6b: PatchSlot Fork-Join Single-Graph async A/B replay + launch-time concurrent alias rejection!
+          {
+            constexpr uint32_t Tm = 256u, Hm = 1024u, Km = 512u;
+            const size_t nm = static_cast<size_t>(Tm) * Hm;
+
+            Buffer d_xA = dev.alloc_hbm(static_cast<size_t>(Tm) * Km * 2u, 256u);
+            Buffer d_xB = dev.alloc_hbm(static_cast<size_t>(Tm) * Km * 2u, 256u);
+            Buffer d_w0 = dev.alloc_hbm(static_cast<size_t>(Hm) * Km * 2u, 256u);
+            Buffer d_w1 = dev.alloc_hbm(static_cast<size_t>(Hm) * Km * 2u, 256u);
+            Buffer d_gm = dev.alloc_hbm(static_cast<size_t>(Hm) * 2u, 256u);
+
+            Buffer d_arA = dev.alloc_hbm(nm * 2u, 256u);
+            Buffer d_arB = dev.alloc_hbm(nm * 2u, 256u);
+            Buffer d_cpA = dev.alloc_hbm(nm * 2u, 256u);
+            Buffer d_cpB = dev.alloc_hbm(nm * 2u, 256u);
+            Buffer d_noA = dev.alloc_hbm(nm * 2u, 256u);
+            Buffer d_noB = dev.alloc_hbm(nm * 2u, 256u);
+
+            const auto hxA = make_bf16_data(static_cast<size_t>(Tm) * Km, 950u + rank, 0.08f);
+            const auto hxB = make_bf16_data(static_cast<size_t>(Tm) * Km, 960u + rank, 0.08f);
+            const auto hw0 = make_bf16_data(static_cast<size_t>(Hm) * Km, 970u + rank, 0.08f);
+            const auto hw1 = make_bf16_data(static_cast<size_t>(Hm) * Km, 980u + rank, 0.08f);
+            const auto hgm = make_bf16_data(Hm, 990u, 0.6f);
+            dev.copy_h2d(d_xA.addr(), hxA.data(), d_xA.size);
+            dev.copy_h2d(d_xB.addr(), hxB.data(), d_xB.size);
+            dev.copy_h2d(d_w0.addr(), hw0.data(), d_w0.size);
+            dev.copy_h2d(d_w1.addr(), hw1.data(), d_w1.size);
+            dev.copy_h2d(d_gm.addr(), hgm.data(), d_gm.size);
+            comm->register_buffer(d_arA.addr(), d_arA.size);
+            comm->register_buffer(d_arB.addr(), d_arB.size);
+
+            compute.begin_capture();
+            AddrRef px = compute.param_addr(d_xA.addr());
+            AddrRef par = compute.param_addr(d_arA.addr());
+            AddrRef pcp = compute.param_addr(d_cpA.addr());
+            AddrRef pno = compute.param_addr(d_noA.addr());
+
+            GemmParams gp0{};
+            gp0.addr_a = px; gp0.addr_b = d_w0.addr(); gp0.addr_c = par;
+            gp0.M = Tm; gp0.N = Hm; gp0.K = Km;
+            gp0.dtype_in = DType::BF16; gp0.dtype_out = DType::BF16; gp0.trans_b = true;
+
+            GemmParams gp1{};
+            gp1.addr_a = px; gp1.addr_b = d_w1.addr(); gp1.addr_c = pcp;
+            gp1.M = Tm; gp1.N = Hm; gp1.K = Km;
+            gp1.dtype_in = DType::BF16; gp1.dtype_out = DType::BF16; gp1.trans_b = true;
+
+            compute.gemm(gp0);
+            comm->stream().wait(compute.record());
+            comm->all_reduce(comm->stream(), par, par, nm, DType::BF16, ReduceOp::Sum);
+            Event ev_j = comm->stream().record();
+            compute.gemm(gp1);  // Concurrent with AR(par) on distinct PatchSlot pcp!
+            compute.wait(ev_j);
+            ops::rms_norm(compute, cache, par, d_gm.addr(), pno, Tm, Hm, 1e-6f);
+            GraphExec g_fj_hot = compute.end_capture();
+
+            // Negative test: bind pcp == par (concurrent race!) -> MUST throw BEFORE step 0!
+            fill_bf16_nan(dev, d_arA);
+            fill_bf16_nan(dev, d_noA);
+            const CommStats st0 = comm->stats();
+            g_fj_hot.set_addr(px, d_xA.addr());
+            g_fj_hot.set_addr(par, d_arA.addr());
+            g_fj_hot.set_addr(pcp, d_arA.addr());  // ILLEGAL concurrent alias!
+            g_fj_hot.set_addr(pno, d_noA.addr());
+            bool threw_runtime_race = false;
+            try {
+              compute.launch(g_fj_hot);
+            } catch (const std::invalid_argument&) {
+              threw_runtime_race = true;
+            }
+            const CommStats st1 = comm->stats();
+            if (!threw_runtime_race) {
+              throw std::runtime_error("Test 6b: launch-time PatchSlot concurrent alias did NOT throw!");
+            }
+            if (st1.num_all_reduces != st0.num_all_reduces ||
+                st1.total_scal_submits != st0.total_scal_submits) {
+              throw std::runtime_error("Test 6b: launch-time alias guard mutated CommStats!");
+            }
+            std::vector<uint16_t> sent(nm);
+            dev.copy_d2h(sent.data(), d_arA.addr(), d_arA.size);
+            for (uint16_t v : sent) {
+              if (v != kBf16NaN) {
+                throw std::runtime_error("Test 6b: GEMM_0 ran despite launch-time concurrent alias!");
+              }
+            }
+
+            // Positive test: Eager reference for A and B, then back-to-back async A -> B Fork-Join replay!
+            auto run_eager_ref = [&](const Buffer& dx, Buffer& dar, Buffer& dcp, Buffer& dno,
+                                     std::vector<uint16_t>& out_no, std::vector<uint16_t>& out_cp) {
+              fill_bf16_nan(dev, dar);
+              fill_bf16_nan(dev, dcp);
+              fill_bf16_nan(dev, dno);
+              oob.barrier(rank);
+              GemmParams e0 = gp0; e0.addr_a = dx.addr(); e0.addr_c = dar.addr();
+              GemmParams e1 = gp1; e1.addr_a = dx.addr(); e1.addr_c = dcp.addr();
+              compute.gemm(e0);
+              comm->all_reduce(compute, dar.addr(), dar.addr(), nm, DType::BF16, ReduceOp::Sum);
+              compute.gemm(e1);
+              ops::rms_norm(compute, cache, dar.addr(), d_gm.addr(), dno.addr(), Tm, Hm, 1e-6f);
+              compute.sync();
+              out_no.resize(nm); out_cp.resize(nm);
+              dev.copy_d2h(out_no.data(), dno.addr(), dno.size);
+              dev.copy_d2h(out_cp.data(), dcp.addr(), dcp.size);
+            };
+            std::vector<uint16_t> refA_no, refA_cp, refB_no, refB_cp;
+            run_eager_ref(d_xA, d_arA, d_cpA, d_noA, refA_no, refA_cp);
+            run_eager_ref(d_xB, d_arB, d_cpB, d_noB, refB_no, refB_cp);
+
+            fill_bf16_nan(dev, d_arA); fill_bf16_nan(dev, d_cpA); fill_bf16_nan(dev, d_noA);
+            fill_bf16_nan(dev, d_arB); fill_bf16_nan(dev, d_cpB); fill_bf16_nan(dev, d_noB);
+            oob.barrier(rank);
+
+            // Launch A then B immediately back-to-back with ZERO sync in between!
+            g_fj_hot.set_addr(px, d_xA.addr());
+            g_fj_hot.set_addr(par, d_arA.addr());
+            g_fj_hot.set_addr(pcp, d_cpA.addr());
+            g_fj_hot.set_addr(pno, d_noA.addr());
+            compute.launch(g_fj_hot);
+
+            g_fj_hot.set_addr(px, d_xB.addr());
+            g_fj_hot.set_addr(par, d_arB.addr());
+            g_fj_hot.set_addr(pcp, d_cpB.addr());
+            g_fj_hot.set_addr(pno, d_noB.addr());
+            compute.launch(g_fj_hot);
+            compute.sync();
+
+            std::vector<uint16_t> gotA_no(nm), gotA_cp(nm), gotB_no(nm), gotB_cp(nm);
+            dev.copy_d2h(gotA_no.data(), d_noA.addr(), d_noA.size);
+            dev.copy_d2h(gotA_cp.data(), d_cpA.addr(), d_cpA.size);
+            dev.copy_d2h(gotB_no.data(), d_noB.addr(), d_noB.size);
+            dev.copy_d2h(gotB_cp.data(), d_cpB.addr(), d_cpB.size);
+
+            if (count_bit_diffs(refA_no, gotA_no) != 0 || count_bit_diffs(refA_cp, gotA_cp) != 0 ||
+                count_bit_diffs(refB_no, gotB_no) != 0 || count_bit_diffs(refB_cp, gotB_cp) != 0) {
+              throw std::runtime_error("Test 6b: PatchSlot Fork-Join async A/B replay bit mismatch!");
+            }
+            if (count_bit_diffs(gotA_no, gotB_no) == 0) {
+              throw std::runtime_error("Test 6b: A and B outputs unexpectedly identical!");
+            }
+            oob.barrier(rank);
+            comm->unregister_buffer(d_arA.addr());
+            comm->unregister_buffer(d_arB.addr());
+            if (rank == 0) {
+              std::printf("  [PASS] PatchSlot Fork-Join async A/B replay (0 bit diffs), launch-time "
+                          "concurrent alias rejection (0 submits, sentinels intact), compile-time "
+                          "fixed-race & unjoined-Fork rejection + clean Eager recovery!\n");
+            }
+          }
+        }
+
+        // =====================================================================
         // Test 5d: Pure-Compute GraphExec Regression Check (Mod 2, zero Comm overhead)
         // =====================================================================
         if (rank == 0) {

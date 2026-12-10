@@ -33,6 +33,7 @@ class HblTransport;
 inline constexpr uint32_t kMaxCommStreamsPerDevice = 8u;
 inline constexpr size_t kMaxCompositeComputeSegs = 16u;
 inline constexpr size_t kMaxCompositeCommSteps = 8u;
+inline constexpr size_t kMaxCompositeTotalSteps = 48u;
 
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) {
@@ -59,20 +60,25 @@ enum class CommOpKind : uint8_t {
 
 struct CommStep {
   std::weak_ptr<Comm::Impl> comm_wp;
+  const void* comm_identity = nullptr;  // Opaque Comm::Impl* identity for per-Comm FIFO analysis
   uint64_t device_uid = 0;
   CommOpKind kind = CommOpKind::AllReduce;
   AddrRef send{};
   AddrRef recv{};
-  size_t count = 0;  // total elems (AllReduce) or per-rank shard elems (RS / AG / A2A)
+  size_t count = 0;       // total elems (AllReduce) or per-rank shard elems (RS / AG / A2A)
+  size_t send_bytes = 0;  // exact byte span read by NIC on `send`
+  size_t recv_bytes = 0;  // exact byte span written by NIC on `recv`
   DType dtype = DType::BF16;
   ReduceOp op = ReduceOp::Sum;
+  std::vector<int32_t> wait_steps;  // Fork / predecessor step indices to hardware-wait on before launch
 };
 
 struct GraphStep {
-  enum class Kind : uint8_t { Compute = 0, Comm = 1 };
+  enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2 };
   Kind kind = Kind::Compute;
   std::shared_ptr<GraphExec::Impl> compute_seg;
   CommStep comm_step;
+  int32_t wait_comm_step = -1;  // Target CommLaunch step index when kind == ComputeWaitComm
 };
 
 struct StreamInternalAccess {
@@ -98,7 +104,9 @@ struct StreamInternalAccess {
   static detail::LongSoRef current_long_so(const Stream& s);
   static detail::LongSoRef event_long_so(const Event& ev);
   static uint32_t hw_wait_fence_id(const Stream& s);
-  static void record_captured_comm_step(Stream& compute_stream, const CommStep& step);
+  static void record_captured_comm_step(Stream& compute_stream, CommStep step);
+  static bool is_comm_capture_attached(const Stream& comm_stream);
+  static void record_forked_comm_step(Stream& comm_stream, CommStep step);
   static void fault_and_quarantine(Stream& s) noexcept;
 };
 
@@ -108,6 +116,13 @@ struct CommInternalAccess {
                                        CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
                                        size_t count, DType dtype, ReduceOp op);
+  static Event enqueue_comm_step_async(const std::shared_ptr<Comm::Impl>& impl,
+                                       CommOpKind kind,
+                                       uint64_t send_addr, uint64_t recv_addr,
+                                       size_t count, DType dtype, ReduceOp op,
+                                       const detail::LongSoRef* wait_refs,
+                                       size_t num_wait_refs);
+  static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
   static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
                                 Stream& compute_stream,
                                 CommOpKind kind,
@@ -117,7 +132,13 @@ struct CommInternalAccess {
 };
 
 struct GraphInternalAccess {
-  static void add_comm_step(Graph& g, const CommStep& step);
+  static uint64_t graph_id(const Graph& g);
+  static int32_t seal_compute_segment(Graph& g);
+  static std::vector<int32_t> compute_frontier(const Graph& g);
+  static bool is_comm_launch_step(const Graph& g, int32_t step_idx);
+  static int32_t add_comm_launch_step(Graph& g, CommStep step);
+  static int32_t add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step);
+  static void add_sequential_comm_step(Graph& g, CommStep step);
 };
 
 enum class PatchSlotKind : uint8_t {
@@ -338,6 +359,9 @@ struct GraphExec::Impl {
   std::vector<GraphStep> steps;
   size_t total_patched_blob_bytes = 0;  // Aggregated across steps when !steps.empty()
   bool composite_has_patches = false;
+  // Cross-stream Fork-Join concurrent alias pairs (validated atomically before step 0).
+  std::vector<detail::UnorderedAliasPair> concurrent_alias_pairs;
+  mutable bool concurrent_addr_dirty = false;
 };
 
 // Shared packers used by both Graph::compile() and Stream eager dispatch (single source of truth).

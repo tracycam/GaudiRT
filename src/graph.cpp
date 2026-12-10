@@ -926,13 +926,14 @@ PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params) {
 // -----------------------------------------------------------------------------
 struct Graph::Impl {
   struct RecordedSegment {
-    enum class Kind : uint8_t { Compute = 0, Comm = 1 };
+    enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2 };
     Kind kind = Kind::Compute;
     std::vector<MmeOpRec> mme_ops;
     std::vector<TpcOpRec> tpc_ops;
     std::vector<EdmaOpRec> edma_ops;
     detail::HazardEngine hazard;
     CommStep comm_step;
+    int32_t wait_comm_step = -1;
   };
 
   uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
@@ -942,6 +943,8 @@ struct Graph::Impl {
   std::vector<EdmaOpRec> edma_ops;
   detail::HazardEngine hazard;
   std::vector<RecordedSegment> sealed_segments;
+  int32_t last_compute_step = -1;
+  std::vector<int32_t> pending_joined_comms;
   size_t sealed_mme_ops = 0;
   size_t sealed_tpc_ops = 0;
   size_t sealed_edma_ops = 0;
@@ -1016,11 +1019,7 @@ struct Graph::Impl {
     }
   }
 
-  void add_comm_step(const CommStep& step) {
-    bind_or_check_device(step.device_uid,
-                         "Graph: Comm belongs to a different Device than previously recorded ops");
-    validate_addr_ref(step.send);
-    validate_addr_ref(step.recv);
+  int32_t seal_compute_segment() {
     if (!mme_ops.empty() || !tpc_ops.empty() || !edma_ops.empty()) {
       RecordedSegment seg{};
       seg.kind = RecordedSegment::Kind::Compute;
@@ -1036,21 +1035,179 @@ struct Graph::Impl {
       tpc_ops.clear();
       edma_ops.clear();
       hazard = detail::HazardEngine{};
+      last_compute_step = static_cast<int32_t>(sealed_segments.size() - 1u);
+      // Any prior ComputeWaitComm runs before this newly sealed Compute segment on the
+      // FIFO Compute stream, so waiting on last_compute_step transitively covers them.
+      pending_joined_comms.clear();
     }
+    return last_compute_step;
+  }
+
+  std::vector<int32_t> compute_frontier() const {
+    std::vector<int32_t> frontier;
+    if (last_compute_step >= 0) {
+      frontier.push_back(last_compute_step);
+    }
+    for (int32_t c : pending_joined_comms) {
+      if (std::find(frontier.begin(), frontier.end(), c) == frontier.end()) {
+        frontier.push_back(c);
+      }
+    }
+    return frontier;
+  }
+
+  bool is_comm_launch_step(int32_t step_idx) const {
+    return step_idx >= 0 &&
+           static_cast<size_t>(step_idx) < sealed_segments.size() &&
+           sealed_segments[static_cast<size_t>(step_idx)].kind ==
+               RecordedSegment::Kind::CommLaunch;
+  }
+
+  bool is_comm_step_already_joined(int32_t wait_comm_step) const {
+    for (const auto& seg : sealed_segments) {
+      if (seg.kind == RecordedSegment::Kind::ComputeWaitComm &&
+          seg.wait_comm_step == wait_comm_step) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int32_t add_comm_launch_step(CommStep step) {
+    bind_or_check_device(step.device_uid,
+                         "Graph: Comm belongs to a different Device than previously recorded ops");
+    validate_addr_ref(step.send);
+    validate_addr_ref(step.recv);
+
+    std::vector<int32_t> clean_waits;
+    clean_waits.reserve(step.wait_steps.size());
+    for (int32_t w : step.wait_steps) {
+      if (w < 0 || static_cast<size_t>(w) >= sealed_segments.size()) {
+        throw std::logic_error("Graph: invalid Fork predecessor step index on CommLaunch");
+      }
+      if (std::find(clean_waits.begin(), clean_waits.end(), w) == clean_waits.end()) {
+        clean_waits.push_back(w);
+      }
+    }
+    step.wait_steps = std::move(clean_waits);
+
     mark_addr_used(step.send);
     mark_addr_used(step.recv);
     mark_comm_addr_bounds(step.send);
     mark_comm_addr_bounds(step.recv);
 
     RecordedSegment cseg{};
-    cseg.kind = RecordedSegment::Kind::Comm;
-    cseg.comm_step = step;
+    cseg.kind = RecordedSegment::Kind::CommLaunch;
+    cseg.comm_step = std::move(step);
     sealed_segments.push_back(std::move(cseg));
+    return static_cast<int32_t>(sealed_segments.size() - 1u);
+  }
+
+  int32_t add_compute_wait_comm_step(int32_t wait_comm_step) {
+    if (!is_comm_launch_step(wait_comm_step)) {
+      throw std::logic_error("Graph: ComputeWaitComm target is not a valid CommLaunch step");
+    }
+    if (is_comm_step_already_joined(wait_comm_step)) {
+      return -1;
+    }
+    (void)seal_compute_segment();
+    RecordedSegment wseg{};
+    wseg.kind = RecordedSegment::Kind::ComputeWaitComm;
+    wseg.wait_comm_step = wait_comm_step;
+    sealed_segments.push_back(std::move(wseg));
+    if (std::find(pending_joined_comms.begin(), pending_joined_comms.end(), wait_comm_step) ==
+        pending_joined_comms.end()) {
+      pending_joined_comms.push_back(wait_comm_step);
+    }
+    return static_cast<int32_t>(sealed_segments.size() - 1u);
+  }
+
+  void add_sequential_comm_step(CommStep step) {
+    // Validate BEFORE mutating sealed_segments.
+    if (step.device_uid != 0u && bound_device_uid != 0u &&
+        bound_device_uid != step.device_uid) {
+      throw std::invalid_argument(
+          "Graph: Comm belongs to a different Device than previously recorded ops");
+    }
+    validate_addr_ref(step.send);
+    validate_addr_ref(step.recv);
+    (void)seal_compute_segment();
+    step.wait_steps = compute_frontier();
+    const int32_t c_idx = add_comm_launch_step(std::move(step));
+    (void)add_compute_wait_comm_step(c_idx);
+  }
+
+  void verify_fork_join_closed() const {
+    const size_t n = sealed_segments.size();
+    if (n == 0u) return;
+    std::vector<uint8_t> joined(n, 0u);
+    for (size_t i = 0u; i < n; ++i) {
+      if (sealed_segments[i].kind == RecordedSegment::Kind::ComputeWaitComm) {
+        const int32_t w = sealed_segments[i].wait_comm_step;
+        if (w >= 0 && static_cast<size_t>(w) < n) {
+          joined[static_cast<size_t>(w)] = 1u;
+        }
+      }
+    }
+    // Propagate Join backwards over per-Comm FIFO and explicit Comm -> Comm wait_steps.
+    for (size_t i = n; i-- > 0;) {
+      if (sealed_segments[i].kind != RecordedSegment::Kind::CommLaunch || !joined[i]) {
+        continue;
+      }
+      const void* cid = sealed_segments[i].comm_step.comm_identity;
+      if (cid != nullptr) {
+        for (size_t prev = i; prev-- > 0;) {
+          if (sealed_segments[prev].kind == RecordedSegment::Kind::CommLaunch &&
+              sealed_segments[prev].comm_step.comm_identity == cid) {
+            joined[prev] = 1u;
+            break;
+          }
+        }
+      }
+      for (int32_t w : sealed_segments[i].comm_step.wait_steps) {
+        if (w >= 0 && static_cast<size_t>(w) < n &&
+            sealed_segments[static_cast<size_t>(w)].kind == RecordedSegment::Kind::CommLaunch) {
+          joined[static_cast<size_t>(w)] = 1u;
+        }
+      }
+    }
+    for (size_t i = 0u; i < n; ++i) {
+      if (sealed_segments[i].kind == RecordedSegment::Kind::CommLaunch && !joined[i]) {
+        throw std::logic_error(
+            "Stream::end_capture(): forked Comm collective was not joined back to the "
+            "capturing Compute stream (call compute.wait(comm.stream().record()) before "
+            "end_capture())");
+      }
+    }
   }
 };
 
-void GraphInternalAccess::add_comm_step(Graph& g, const CommStep& step) {
-  g.impl_->add_comm_step(step);
+uint64_t GraphInternalAccess::graph_id(const Graph& g) {
+  return g.impl_->graph_id;
+}
+
+int32_t GraphInternalAccess::seal_compute_segment(Graph& g) {
+  return g.impl_->seal_compute_segment();
+}
+
+std::vector<int32_t> GraphInternalAccess::compute_frontier(const Graph& g) {
+  return g.impl_->compute_frontier();
+}
+
+bool GraphInternalAccess::is_comm_launch_step(const Graph& g, int32_t step_idx) {
+  return g.impl_->is_comm_launch_step(step_idx);
+}
+
+int32_t GraphInternalAccess::add_comm_launch_step(Graph& g, CommStep step) {
+  return g.impl_->add_comm_launch_step(std::move(step));
+}
+
+int32_t GraphInternalAccess::add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step) {
+  return g.impl_->add_compute_wait_comm_step(wait_comm_step);
+}
+
+void GraphInternalAccess::add_sequential_comm_step(Graph& g, CommStep step) {
+  g.impl_->add_sequential_comm_step(std::move(step));
 }
 
 Graph::Graph() : impl_(std::make_unique<Impl>()) {}
@@ -1455,6 +1612,11 @@ GraphExec Graph::compile(const Device& dev) const {
         "Graph::compile(): Graph contains resources (TpcKernel/Comm) bound to a different Device");
   }
 
+  impl_->verify_fork_join_closed();
+
+  const bool has_trailing_compute =
+      !impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty();
+
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
   if (impl_->sealed_segments.empty()) {
     return GraphExec(compile_compute_segment(
@@ -1464,20 +1626,37 @@ GraphExec Graph::compile(const Device& dev) const {
         impl_->patch_initial_bases));
   }
 
-  // Composite Compute + Comm GraphExec: validate compile-time multi-collective budget
-  // so no rank can trigger mid-graph Compute CG backpressure or Comm sync-slot stalls.
   size_t num_compute_segs = 0u;
   size_t num_comm_steps = 0u;
+  size_t num_wait_steps = 0u;
   for (const auto& seg : impl_->sealed_segments) {
     if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
       ++num_compute_segs;
-    } else {
+    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
       ++num_comm_steps;
+    } else {
+      ++num_wait_steps;
     }
   }
-  if (!impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty()) {
+  if (has_trailing_compute) {
     ++num_compute_segs;
   }
+
+  // Also preserve the single-segment pure-compute fast path if the caller recorded an
+  // unused Event during capture without ever forking onto a Comm stream.
+  if (num_comm_steps == 0u && num_wait_steps == 0u && num_compute_segs == 1u &&
+      !has_trailing_compute) {
+    const auto& seg = impl_->sealed_segments[0];
+    return GraphExec(compile_compute_segment(
+        dev, impl_->graph_id, seg.mme_ops, seg.tpc_ops, seg.edma_ops,
+        seg.hazard, impl_->kernel_refs, impl_->slot_kinds,
+        impl_->patch_required, impl_->patch_initially_bound,
+        impl_->patch_initial_bases));
+  }
+
+  // Composite Compute + Comm GraphExec: validate compile-time multi-collective budget
+  // so no rank can trigger mid-graph Compute CG backpressure or Comm sync-slot stalls.
+  const size_t total_steps = impl_->sealed_segments.size() + (has_trailing_compute ? 1u : 0u);
   if (num_compute_segs > kMaxCompositeComputeSegs) {
     throw std::invalid_argument(
         "Graph::compile(): composite graph has " + std::to_string(num_compute_segs) +
@@ -1490,6 +1669,46 @@ GraphExec Graph::compile(const Device& dev) const {
         " collective steps (max " + std::to_string(kMaxCompositeCommSteps) +
         "); split multi-layer collective captures across multiple GraphExecs");
   }
+  if (total_steps > kMaxCompositeTotalSteps) {
+    throw std::invalid_argument(
+        "Graph::compile(): composite graph has " + std::to_string(total_steps) +
+        " total steps (max " + std::to_string(kMaxCompositeTotalSteps) + ")");
+  }
+
+  // Run cross-stream Fork-Join concurrent interval data-race analysis BEFORE allocating
+  // device buffers so compile-time fixed/same-slot races fail fast with zero device work.
+  std::vector<detail::ForkJoinStepDesc> fj_steps;
+  fj_steps.reserve(total_steps);
+  for (const auto& seg : impl_->sealed_segments) {
+    detail::ForkJoinStepDesc d{};
+    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+      d.kind = detail::ForkJoinStepDesc::Kind::Compute;
+      d.reads = seg.hazard.segment_reads();
+      d.writes = seg.hazard.segment_writes();
+    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+      d.kind = detail::ForkJoinStepDesc::Kind::CommLaunch;
+      d.comm_identity = seg.comm_step.comm_identity;
+      d.wait_steps = seg.comm_step.wait_steps;
+      if (seg.comm_step.send_bytes > 0u) {
+        d.reads.push_back(detail::Interval::make(seg.comm_step.send, seg.comm_step.send_bytes));
+      }
+      if (seg.comm_step.recv_bytes > 0u) {
+        d.writes.push_back(detail::Interval::make(seg.comm_step.recv, seg.comm_step.recv_bytes));
+      }
+    } else {
+      d.kind = detail::ForkJoinStepDesc::Kind::ComputeWaitComm;
+      d.wait_comm_step = seg.wait_comm_step;
+    }
+    fj_steps.push_back(std::move(d));
+  }
+  if (has_trailing_compute) {
+    detail::ForkJoinStepDesc d{};
+    d.kind = detail::ForkJoinStepDesc::Kind::Compute;
+    d.reads = impl_->hazard.segment_reads();
+    d.writes = impl_->hazard.segment_writes();
+    fj_steps.push_back(std::move(d));
+  }
+  auto concurrent_pairs = detail::analyze_fork_join_races(fj_steps);
 
   auto top = std::make_shared<GraphExec::Impl>();
   top->graph_id = impl_->graph_id;
@@ -1501,6 +1720,8 @@ GraphExec Graph::compile(const Device& dev) const {
   top->patch_bases = impl_->patch_initial_bases;
   top->addr_slot_bounds = impl_->comm_addr_bounds;
   top->addr_dirty = false;
+  top->concurrent_alias_pairs = std::move(concurrent_pairs);
+  top->concurrent_addr_dirty = !top->concurrent_alias_pairs.empty();
 
   auto append_compute = [&](const std::vector<MmeOpRec>& mme,
                             const std::vector<TpcOpRec>& tpc,
@@ -1529,17 +1750,22 @@ GraphExec Graph::compile(const Device& dev) const {
   for (const auto& seg : impl_->sealed_segments) {
     if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
       append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
-    } else {
+    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
       if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched()) {
         top->composite_has_patches = true;
       }
       GraphStep st{};
-      st.kind = GraphStep::Kind::Comm;
+      st.kind = GraphStep::Kind::CommLaunch;
       st.comm_step = seg.comm_step;
+      top->steps.push_back(std::move(st));
+    } else {
+      GraphStep st{};
+      st.kind = GraphStep::Kind::ComputeWaitComm;
+      st.wait_comm_step = seg.wait_comm_step;
       top->steps.push_back(std::move(st));
     }
   }
-  if (!impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty()) {
+  if (has_trailing_compute) {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
 
@@ -1621,6 +1847,9 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   }
   impl_->patch_bases[slot.id] = new_base_addr;
   impl_->patch_bound[slot.id] = 1u;
+  if (!impl_->concurrent_alias_pairs.empty()) {
+    impl_->concurrent_addr_dirty = true;
+  }
 }
 
 void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {

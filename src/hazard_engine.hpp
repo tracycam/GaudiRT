@@ -289,7 +289,10 @@ class HazardEngine {
     ops_.push_back(RecordedOp{engine, start_seq, end_seq, wait});
 
     // 5. Update access history (prune superseded exact-same-region records on write)
+    //    and preserve full segment-level read/write summaries (never cleared by barrier)
+    //    for cross-stream Fork-Join concurrent race analysis.
     for (const auto& w : writes) {
+      if (!w.empty()) seg_writes_.push_back(w);
       history_.erase(
           std::remove_if(history_.begin(), history_.end(),
                          [&](const AccessRec& r) { return r.region.exact_same(w); }),
@@ -297,6 +300,7 @@ class HazardEngine {
       history_.push_back(AccessRec{w, engine, cur_op_idx, end_seq, done, true});
     }
     for (const auto& r : reads) {
+      if (!r.empty()) seg_reads_.push_back(r);
       history_.push_back(AccessRec{r, engine, cur_op_idx, end_seq, done, false});
     }
 
@@ -476,8 +480,13 @@ class HazardEngine {
     }
   }
 
+  const std::vector<Interval>& segment_reads() const { return seg_reads_; }
+  const std::vector<Interval>& segment_writes() const { return seg_writes_; }
+
  private:
   std::vector<AccessRec> history_;
+  std::vector<Interval> seg_reads_;
+  std::vector<Interval> seg_writes_;
   std::vector<RecordedOp> ops_;
   std::vector<OpStamp> mme_trans_{OpStamp{}};
   std::vector<OpStamp> tpc_trans_{OpStamp{}};
@@ -486,5 +495,130 @@ class HazardEngine {
   std::vector<CandidateAliasPair> candidates_;
   std::vector<UnorderedAliasPair> forced_alias_pairs_;
 };
+
+// Pure-host Fork-Join multi-stream concurrency & data-race analyzer.
+// Given a composite Graph's ordered step list (Compute, CommLaunch, ComputeWaitComm),
+// computes the exact happens-before transitive closure across:
+//   1. Program order on the origin Compute stream (Compute & ComputeWaitComm steps)
+//   2. Per-Comm FIFO order on each distinct Comm stream (`comm_identity`)
+//   3. Fork edges (`wait_steps` on CommLaunch)
+//   4. Join edges (`wait_comm_step` on ComputeWaitComm)
+// For every pair of steps (u < v) that may execute concurrently (!happens_before[u][v]),
+// validates all read/write & write/write interval pairs:
+//   - Same-domain overlap (fixed addresses or same PatchSlot) -> throws std::invalid_argument!
+//   - Distinct-domain pairs (involving PatchSlot) -> returned for atomic pre-launch checks!
+struct ForkJoinStepDesc {
+  enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2 };
+  Kind kind = Kind::Compute;
+  const void* comm_identity = nullptr;   // Distinct per Comm instance (for CommLaunch FIFO)
+  std::vector<int32_t> wait_steps;       // Fork / barrier predecessors for CommLaunch
+  int32_t wait_comm_step = -1;           // Joined CommLaunch index for ComputeWaitComm
+  std::vector<Interval> reads;
+  std::vector<Interval> writes;
+};
+
+inline std::vector<UnorderedAliasPair> analyze_fork_join_races(
+    const std::vector<ForkJoinStepDesc>& steps) {
+  const size_t n = steps.size();
+  if (n < 2u) return {};
+
+  std::vector<std::vector<uint8_t>> hb(n, std::vector<uint8_t>(n, 0u));
+
+  // 1. Direct happens-before edges (always strictly forward u < v).
+  int32_t last_compute_stream_step = -1;
+  for (size_t i = 0; i < n; ++i) {
+    const auto& st = steps[i];
+    if (st.kind == ForkJoinStepDesc::Kind::Compute ||
+        st.kind == ForkJoinStepDesc::Kind::ComputeWaitComm) {
+      if (last_compute_stream_step >= 0) {
+        hb[static_cast<size_t>(last_compute_stream_step)][i] = 1u;
+      }
+      last_compute_stream_step = static_cast<int32_t>(i);
+      if (st.kind == ForkJoinStepDesc::Kind::ComputeWaitComm) {
+        if (st.wait_comm_step < 0 || static_cast<size_t>(st.wait_comm_step) >= i ||
+            steps[static_cast<size_t>(st.wait_comm_step)].kind !=
+                ForkJoinStepDesc::Kind::CommLaunch) {
+          throw std::logic_error("analyze_fork_join_races: invalid ComputeWaitComm target");
+        }
+        hb[static_cast<size_t>(st.wait_comm_step)][i] = 1u;
+      }
+    } else {
+      // CommLaunch: FIFO order on the same Comm stream + explicit Fork predecessors.
+      for (size_t prev = i; prev-- > 0;) {
+        if (steps[prev].kind == ForkJoinStepDesc::Kind::CommLaunch &&
+            steps[prev].comm_identity != nullptr &&
+            steps[prev].comm_identity == st.comm_identity) {
+          hb[prev][i] = 1u;
+          break;
+        }
+      }
+      for (int32_t w : st.wait_steps) {
+        if (w < 0 || static_cast<size_t>(w) >= i) {
+          throw std::logic_error("analyze_fork_join_races: invalid CommLaunch wait step");
+        }
+        hb[static_cast<size_t>(w)][i] = 1u;
+      }
+    }
+  }
+
+  // 2. Transitive closure over DAG (since all edges are u < v, single forward pass suffices).
+  for (size_t k = 0; k < n; ++k) {
+    for (size_t u = 0; u < k; ++u) {
+      if (!hb[u][k]) continue;
+      for (size_t v = k + 1u; v < n; ++v) {
+        if (hb[k][v]) hb[u][v] = 1u;
+      }
+    }
+  }
+
+  // 3. Check all concurrent pairs (u < v && !hb[u][v]) for RAW/WAR/WAW hazards.
+  std::vector<UnorderedAliasPair> out;
+  auto check_pair = [&](const Interval& a, const Interval& b) {
+    if (a.empty() || b.empty()) return;
+    if (a.domain == b.domain) {
+      if (a.overlaps_same_domain(b)) {
+        throw std::invalid_argument(
+            "Concurrent Compute/Comm data race in Fork-Join Graph: overlapping buffer "
+            "intervals accessed concurrently across Compute and Comm streams (join the "
+            "Comm event before reading/reusing the buffer, or use disjoint buffers)");
+      }
+      return;
+    }
+    if (b.key() < a.key()) {
+      out.push_back(UnorderedAliasPair{b, a});
+    } else {
+      out.push_back(UnorderedAliasPair{a, b});
+    }
+  };
+
+  for (size_t u = 0; u < n; ++u) {
+    if (steps[u].reads.empty() && steps[u].writes.empty()) continue;
+    for (size_t v = u + 1u; v < n; ++v) {
+      if (hb[u][v]) continue;
+      if (steps[v].reads.empty() && steps[v].writes.empty()) continue;
+      // W(u) vs R(v) ∪ W(v)
+      for (const auto& wu : steps[u].writes) {
+        for (const auto& rv : steps[v].reads) check_pair(wu, rv);
+        for (const auto& wv : steps[v].writes) check_pair(wu, wv);
+      }
+      // R(u) vs W(v)
+      for (const auto& ru : steps[u].reads) {
+        for (const auto& wv : steps[v].writes) check_pair(ru, wv);
+      }
+    }
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
+              return std::tuple_cat(x.a.key(), x.b.key()) <
+                     std::tuple_cat(y.a.key(), y.b.key());
+            });
+  out.erase(std::unique(out.begin(), out.end(),
+                        [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
+                          return x.a.exact_same(y.a) && x.b.exact_same(y.b);
+                        }),
+            out.end());
+  return out;
+}
 
 }  // namespace gaudirt::detail

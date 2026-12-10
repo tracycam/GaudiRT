@@ -156,6 +156,32 @@ struct Stream::Impl {
 
   // Active capture Graph when inside begin_capture() .. end_capture().
   std::unique_ptr<Graph> capture_graph;
+  // Weak handles to Comm::stream()s currently attached to this Compute stream's
+  // active Fork-Join capture (detached unconditionally on end/abort/~Impl).
+  std::vector<std::weak_ptr<Stream::Impl>> attached_comm_streams;
+
+  // Fork-Join capture-attachment state on StreamKind::Comm (active iff
+  // attached_capture_graph_id != 0):
+  std::weak_ptr<Stream::Impl> attached_capture_origin;
+  uint64_t attached_capture_graph_id = 0;
+  std::vector<int32_t> attached_pending_waits;
+  int32_t attached_last_comm_step = -1;
+
+  void clear_capture_attachment() noexcept {
+    attached_capture_origin.reset();
+    attached_capture_graph_id = 0;
+    attached_pending_waits.clear();
+    attached_last_comm_step = -1;
+  }
+
+  void detach_all_attached_comms() noexcept {
+    for (const auto& wp : attached_comm_streams) {
+      if (auto cs = wp.lock()) {
+        cs->clear_capture_attachment();
+      }
+    }
+    attached_comm_streams.clear();
+  }
 
   Impl(const Device& d, StreamKind k, uint32_t idx)
       : dev(d), kind(k), index(idx) {
@@ -182,6 +208,9 @@ struct Stream::Impl {
   }
 
   ~Impl() noexcept {
+    detach_all_attached_comms();
+    clear_capture_attachment();
+    capture_graph.reset();
     // Only release in-flight device buffers and the physical SCAL queue slot
     // after a verified clean drain. If draining fails (timeout or driver error),
     // splice all still-in-flight resources into the pre-allocated QuarantineSlot
@@ -1094,12 +1123,35 @@ uint32_t StreamInternalAccess::hw_wait_fence_id(const Stream& s) {
 }
 
 void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
-                                                     const CommStep& step) {
+                                                     CommStep step) {
   auto& si = require_live(compute_stream.impl_);
   if (si.kind != StreamKind::Compute || !si.capture_graph) {
     throw std::logic_error("record_captured_comm_step requires active Compute capture");
   }
-  GraphInternalAccess::add_comm_step(*si.capture_graph, step);
+  GraphInternalAccess::add_sequential_comm_step(*si.capture_graph, std::move(step));
+}
+
+bool StreamInternalAccess::is_comm_capture_attached(const Stream& comm_stream) {
+  return comm_stream.impl_ && comm_stream.impl_->attached_capture_graph_id != 0u;
+}
+
+void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep step) {
+  auto& si = require_live(comm_stream.impl_);
+  if (si.kind != StreamKind::Comm || si.attached_capture_graph_id == 0u) {
+    throw std::logic_error("record_forked_comm_step requires capture-attached Comm stream");
+  }
+  auto origin = si.attached_capture_origin.lock();
+  if (!origin || !origin->capture_graph ||
+      GraphInternalAccess::graph_id(*origin->capture_graph) != si.attached_capture_graph_id) {
+    si.clear_capture_attachment();
+    throw std::logic_error(
+        "Comm stream capture attachment expired (origin Compute stream ended capture)");
+  }
+  step.wait_steps = si.attached_pending_waits;
+  const int32_t c_idx =
+      GraphInternalAccess::add_comm_launch_step(*origin->capture_graph, std::move(step));
+  si.attached_pending_waits.clear();
+  si.attached_last_comm_step = c_idx;
 }
 
 void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
@@ -1113,6 +1165,10 @@ void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
 // -----------------------------------------------------------------------------
 bool Event::is_complete() const {
   if (!valid_) return true;
+  if (capture_graph_id_ != 0u) {
+    throw std::logic_error(
+        "Event::is_complete() cannot be called on a Stream Capture token Event");
+  }
   if (target_ != 0) {
     if (auto s = impl_.lock()) {
       if (!s->poll_target(target_)) return false;
@@ -1131,6 +1187,10 @@ bool Event::is_complete() const {
 
 void Event::sync(uint64_t timeout_us) const {
   if (!valid_) return;
+  if (capture_graph_id_ != 0u) {
+    throw std::logic_error(
+        "Event::sync() cannot be called on a Stream Capture token Event");
+  }
   if (target_ != 0) {
     if (auto sp = impl_.lock()) {
       sp->wait_target(target_, timeout_us);
@@ -1160,7 +1220,8 @@ Stream& Stream::operator=(Stream&&) noexcept = default;
 StreamKind Stream::kind() const { return require_live(impl_).kind; }
 
 bool Stream::is_capturing() const {
-  return require_live(impl_).capture_graph != nullptr;
+  const auto& s = require_live(impl_);
+  return s.capture_graph != nullptr || s.attached_capture_graph_id != 0u;
 }
 
 size_t Stream::captured_mme_ops() const {
@@ -1218,12 +1279,14 @@ GraphExec Stream::end_capture() {
   if (!s.capture_graph) {
     throw std::logic_error("Stream::end_capture() called without begin_capture()");
   }
+  s.detach_all_attached_comms();
   auto g = std::move(s.capture_graph);
   return g->compile(s.dev);
 }
 
 void Stream::abort_capture() noexcept {
   if (impl_) {
+    impl_->detach_all_attached_comms();
     impl_->capture_graph.reset();
   }
 }
@@ -1417,20 +1480,33 @@ void Stream::launch(const GraphExec& exec) {
     return;
   }
 
-  // Composite Compute + Comm GraphExec:
-  //   Pre-validate ALL Compute sub-segments AND ALL Comm registered-buffer addresses
-  //   BEFORE submitting a single command to silicon (strict fail-fast atomicity).
+  // Composite Compute + Comm GraphExec (sequential AND Fork-Join overlapped):
+  //   Pre-validate cross-stream Fork-Join concurrent alias pairs, ALL Compute
+  //   sub-segments, AND ALL Comm registered-buffer addresses BEFORE submitting
+  //   a single command to silicon (strict fail-fast atomicity, zero heap allocs).
+  if (ex.steps.size() > kMaxCompositeTotalSteps) {
+    throw std::logic_error("GraphExec::launch(): composite step count exceeds limit");
+  }
+  if (ex.concurrent_addr_dirty) {
+    detail::HazardEngine::validate_runtime_aliases(ex.concurrent_alias_pairs, ex.patch_bases);
+    ex.concurrent_addr_dirty = false;
+  }
+
   struct ResolvedCommStep {
     std::shared_ptr<Comm::Impl> comm_sp;
     uint64_t send_addr = 0;
     uint64_t recv_addr = 0;
   };
-  std::vector<ResolvedCommStep> resolved_comms(ex.steps.size());
+  std::array<ResolvedCommStep, kMaxCompositeTotalSteps> resolved_comms{};
   uint64_t num_compute_segs = 0u;
+  int32_t last_compute_idx = -1;
+  int32_t last_compute_or_wait_idx = -1;
   for (size_t i = 0; i < ex.steps.size(); ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       ++num_compute_segs;
+      last_compute_idx = static_cast<int32_t>(i);
+      last_compute_or_wait_idx = static_cast<int32_t>(i);
       const auto& seg = *step.compute_seg;
       if (seg.addr_dirty) {
         detail::HazardEngine::validate_runtime_aliases(seg.alias_pairs, seg.patch_bases);
@@ -1445,7 +1521,7 @@ void Stream::launch(const GraphExec& exec) {
       if (aligned_snap(seg.patched_blobs_cpu[kEdma]) > kStreamHbmRingBytes) {
         throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
       }
-    } else {
+    } else if (step.kind == GraphStep::Kind::CommLaunch) {
       auto comm_sp = step.comm_step.comm_wp.lock();
       if (!comm_sp) {
         throw std::runtime_error(
@@ -1457,6 +1533,8 @@ void Stream::launch(const GraphExec& exec) {
           comm_sp, step.comm_step.kind, sa, ra,
           step.comm_step.count, step.comm_step.dtype, step.comm_step.op);
       resolved_comms[i] = ResolvedCommStep{std::move(comm_sp), sa, ra};
+    } else {
+      last_compute_or_wait_idx = static_cast<int32_t>(i);
     }
   }
 
@@ -1476,21 +1554,82 @@ void Stream::launch(const GraphExec& exec) {
     }
   }
 
-  // Execute all Compute & Comm steps in order with ZERO host waits between segments.
+  // Snapshot Compute stream's pre-launch Long SO & uncovered pending_waits so any
+  // entry-forked CommLaunch (no preceding Compute segment inside this GraphExec)
+  // remains strictly ordered after prior work on this Compute stream (including
+  // previous async back-to-back launches of this same GraphExec).
+  const detail::LongSoRef entry_compute_so = s.current_long_so();
+  std::array<detail::LongSoRef, kMaxCompositeTotalSteps> entry_wait_sos{};
+  size_t num_entry_wait_sos = 0u;
+  if (!s.pending_waits.empty() && s.pending_waits_covered_target == 0u) {
+    for (const auto& pw : s.pending_waits) {
+      const detail::LongSoRef lso = StreamInternalAccess::event_long_so(pw);
+      if (lso.valid() && num_entry_wait_sos < entry_wait_sos.size()) {
+        entry_wait_sos[num_entry_wait_sos++] = lso;
+      }
+    }
+  }
+
+  // Execute all Compute, CommLaunch, and ComputeWaitComm steps with ZERO host waits
+  // and true hardware Compute || Comm concurrency across Fork-Join regions.
+  std::array<detail::LongSoRef, kMaxCompositeTotalSteps> step_long_so{};
+  std::array<Event, kMaxCompositeTotalSteps> step_comm_ev{};
+  auto append_dedup_wait = [](std::array<detail::LongSoRef, kMaxCompositeTotalSteps>& arr,
+                              size_t& cnt, const detail::LongSoRef& ref) {
+    if (!ref.valid()) return;
+    for (size_t k = 0u; k < cnt; ++k) {
+      if (arr[k].sm_idx == ref.sm_idx && arr[k].so_idx == ref.so_idx) {
+        if (ref.target > arr[k].target) arr[k].target = ref.target;
+        return;
+      }
+    }
+    if (cnt < arr.size()) {
+      arr[cnt++] = ref;
+    }
+  };
+
   for (size_t i = 0; i < ex.steps.size(); ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       launch_single_compute_seg(*step.compute_seg, exec_sp);
-    } else {
-      const bool next_is_compute =
-          (i + 1u < ex.steps.size() && ex.steps[i + 1u].kind == GraphStep::Kind::Compute);
-      Event ev_comm = CommInternalAccess::launch_comm_step(
-          resolved_comms[i].comm_sp, *this, step.comm_step.kind,
+      step_long_so[i] = s.current_long_so();
+    } else if (step.kind == GraphStep::Kind::CommLaunch) {
+      std::array<detail::LongSoRef, kMaxCompositeTotalSteps> wait_refs{};
+      size_t num_waits = 0u;
+      bool waits_on_in_graph_compute = false;
+      for (int32_t w : step.comm_step.wait_steps) {
+        const size_t wu = static_cast<size_t>(w);
+        if (ex.steps[wu].kind == GraphStep::Kind::Compute) {
+          waits_on_in_graph_compute = true;
+        }
+        append_dedup_wait(wait_refs, num_waits, step_long_so[wu]);
+      }
+      if (!waits_on_in_graph_compute) {
+        append_dedup_wait(wait_refs, num_waits, entry_compute_so);
+        for (size_t k = 0u; k < num_entry_wait_sos; ++k) {
+          append_dedup_wait(wait_refs, num_waits, entry_wait_sos[k]);
+        }
+      }
+      Event ev_comm = CommInternalAccess::enqueue_comm_step_async(
+          resolved_comms[i].comm_sp, step.comm_step.kind,
           resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
           step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
-          /*defer_compute_wait_submit=*/next_is_compute);
-      if (!next_is_compute) {
-        s.pending_waits.push_back(std::move(ev_comm));
+          wait_refs.data(), num_waits);
+      step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
+      step_comm_ev[i] = std::move(ev_comm);
+    } else {
+      const size_t w = static_cast<size_t>(step.wait_comm_step);
+      const detail::LongSoRef& comm_ref = step_long_so[w];
+      const bool has_later_compute = (static_cast<int32_t>(i) < last_compute_idx);
+      const bool defer_submit = (static_cast<int32_t>(i) < last_compute_or_wait_idx);
+      if (comm_ref.valid()) {
+        s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/!defer_submit);
+        if (!defer_submit) {
+          CommInternalAccess::record_trailing_compute_wait_submit(resolved_comms[w].comm_sp);
+        }
+      }
+      if (!has_later_compute) {
+        s.pending_waits.push_back(step_comm_ev[w]);
         s.pending_waits_covered_target = 0;
       }
     }
@@ -1545,7 +1684,37 @@ void Stream::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) {
 Event Stream::record() {
   auto& s = require_live(impl_);
   if (s.capture_graph) {
-    throw std::logic_error("Cannot record an Event while capturing a Graph");
+    (void)GraphInternalAccess::seal_compute_segment(*s.capture_graph);
+    auto frontier = std::make_shared<std::vector<int32_t>>(
+        GraphInternalAccess::compute_frontier(*s.capture_graph));
+    return Event(s.dev.impl().device_uid,
+                 GraphInternalAccess::graph_id(*s.capture_graph),
+                 /*capture_origin_kind=*/1u,
+                 impl_,
+                 std::move(frontier));
+  }
+  if (s.attached_capture_graph_id != 0u) {
+    auto origin = s.attached_capture_origin.lock();
+    if (!origin || !origin->capture_graph ||
+        GraphInternalAccess::graph_id(*origin->capture_graph) != s.attached_capture_graph_id) {
+      s.clear_capture_attachment();
+      throw std::logic_error(
+          "Stream::record(): Comm stream capture attachment expired");
+    }
+    auto frontier = std::make_shared<std::vector<int32_t>>();
+    if (s.attached_last_comm_step >= 0) {
+      frontier->push_back(s.attached_last_comm_step);
+    }
+    for (int32_t w : s.attached_pending_waits) {
+      if (std::find(frontier->begin(), frontier->end(), w) == frontier->end()) {
+        frontier->push_back(w);
+      }
+    }
+    return Event(s.dev.impl().device_uid,
+                 s.attached_capture_graph_id,
+                 /*capture_origin_kind=*/2u,
+                 impl_,
+                 std::move(frontier));
   }
   const detail::LongSoRef lso = s.current_long_so();
   std::shared_ptr<std::vector<Event>> extra_deps;
@@ -1561,8 +1730,90 @@ Event Stream::record() {
 void Stream::wait(const Event& ev) {
   auto& self = require_live(impl_);
   if (!ev.valid()) return;
-  if (self.capture_graph) {
-    throw std::logic_error("Cannot wait on an external Event while capturing");
+
+  auto merge_frontier = [](std::vector<int32_t>& dst, const Event& e) {
+    if (!e.capture_frontier_) return;
+    for (int32_t idx : *e.capture_frontier_) {
+      if (std::find(dst.begin(), dst.end(), idx) == dst.end()) {
+        dst.push_back(idx);
+      }
+    }
+  };
+
+  // --- Fork-Join Stream Capture Event handling ---
+  if (ev.capture_graph_id_ != 0u) {
+    // 1. Origin capturing Compute stream -> JOIN Comm frontier back into Compute!
+    if (self.capture_graph) {
+      if (ev.capture_graph_id_ != GraphInternalAccess::graph_id(*self.capture_graph)) {
+        throw std::logic_error(
+            "Stream::wait(): capture Event belongs to a different Graph capture");
+      }
+      if (auto src = ev.impl_.lock(); src.get() == &self) {
+        return;  // Same stream no-op.
+      }
+      if (ev.capture_frontier_) {
+        for (int32_t step_idx : *ev.capture_frontier_) {
+          if (GraphInternalAccess::is_comm_launch_step(*self.capture_graph, step_idx)) {
+            (void)GraphInternalAccess::add_compute_wait_comm_step(*self.capture_graph, step_idx);
+          }
+        }
+      }
+      return;
+    }
+
+    // 2. Already capture-attached Comm stream -> additional Fork or Comm -> Comm handoff.
+    if (self.attached_capture_graph_id != 0u) {
+      if (ev.capture_graph_id_ != self.attached_capture_graph_id) {
+        throw std::logic_error(
+            "Stream::wait(): cannot mix two different Graph captures on Comm::stream()");
+      }
+      auto origin = self.attached_capture_origin.lock();
+      if (!origin || !origin->capture_graph ||
+          GraphInternalAccess::graph_id(*origin->capture_graph) != self.attached_capture_graph_id) {
+        self.clear_capture_attachment();
+        throw std::logic_error(
+            "Stream::wait(): Comm stream capture attachment expired");
+      }
+      if (auto src = ev.impl_.lock(); src.get() == &self) {
+        return;  // Same stream no-op.
+      }
+      merge_frontier(self.attached_pending_waits, ev);
+      return;
+    }
+
+    // 3. Unattached stream waiting on a capture-token Event -> FORK onto Comm::stream()!
+    if (self.kind != StreamKind::Comm) {
+      throw std::logic_error(
+          "Stream::wait(): Fork-Join capture only supports forking onto Comm::stream()");
+    }
+    auto src = ev.impl_.lock();
+    std::shared_ptr<Stream::Impl> origin;
+    if (src && ev.capture_origin_kind_ == 1u) {
+      origin = src;
+    } else if (src && ev.capture_origin_kind_ == 2u) {
+      origin = src->attached_capture_origin.lock();
+    }
+    if (!origin || !origin->capture_graph ||
+        GraphInternalAccess::graph_id(*origin->capture_graph) != ev.capture_graph_id_) {
+      throw std::logic_error(
+          "Stream::wait(): cannot wait on a capture Event after capture has ended");
+    }
+    if (origin->dev.impl().device_uid != self.dev.impl().device_uid) {
+      throw std::invalid_argument(
+          "Stream::wait(): Fork-Join capture requires Comm::stream() on the same Device");
+    }
+    self.attached_capture_origin = origin;
+    self.attached_capture_graph_id = ev.capture_graph_id_;
+    self.attached_pending_waits.clear();
+    self.attached_last_comm_step = -1;
+    merge_frontier(self.attached_pending_waits, ev);
+    origin->attached_comm_streams.push_back(impl_);
+    return;
+  }
+
+  // --- Eager Event handling ---
+  if (self.capture_graph || self.attached_capture_graph_id != 0u) {
+    throw std::logic_error("Cannot wait on an external Eager Event while capturing");
   }
   if (ev.target_ != 0) {
     auto src = ev.impl_.lock();

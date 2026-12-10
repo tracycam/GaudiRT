@@ -385,7 +385,13 @@ struct Comm::Impl {
                        uint32_t p1_rx_wqes,
                        const std::vector<PeerTransfer>& p2_xfers,
                        uint32_t p2_rx_wqes,
-                       const detail::LongSoRef* wait_compute_ref) {
+                       const detail::LongSoRef* wait_refs,
+                       size_t num_wait_refs) {
+    if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
+      throw std::logic_error(
+          std::string(comm_op_name(kind)) +
+          ": cannot execute collective while this Comm's stream() is attached to an active capture");
+    }
     std::array<std::array<uint32_t, 3>, kMaxWorldSize> need_wqes{};
     // Phase 0 RTR: 1 WQE on link 0 to every peer p != rank
     for (uint32_t p = 0u; p < world_size; ++p) {
@@ -493,9 +499,14 @@ struct Comm::Impl {
         std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
 
     // Emit the entire autonomous collective into this Comm's scaleout_send ARC CCB (1 SCAL submit!).
-    if (wait_compute_ref && wait_compute_ref->valid()) {
+    const detail::LongSoRef self_lso = StreamInternalAccess::current_long_so(comm_stream);
+    for (size_t wi = 0u; wi < num_wait_refs; ++wi) {
+      const detail::LongSoRef& wref = wait_refs[wi];
+      if (!wref.valid()) continue;
+      // Same Comm stream is already strictly FIFO-ordered on hardware.
+      if (wref.sm_idx == self_lso.sm_idx && wref.so_idx == self_lso.so_idx) continue;
       StreamInternalAccess::emit_wait_long_so(
-          comm_stream, *wait_compute_ref, fence_dep, /*submit_now=*/false);
+          comm_stream, wref, fence_dep, /*submit_now=*/false);
     }
 
     ring_dbs_on_comm_arc(dbs_p0);
@@ -536,9 +547,15 @@ struct Comm::Impl {
 
   Event enqueue_collective(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
                            size_t count, DType dtype, ReduceOp op,
-                           const detail::LongSoRef* wait_compute_ref) {
+                           const detail::LongSoRef* wait_refs,
+                           size_t num_wait_refs) {
     if (count == 0u) {
       return comm_stream.record();
+    }
+    if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
+      throw std::logic_error(
+          std::string(comm_op_name(kind)) +
+          ": cannot execute collective while this Comm's stream() is attached to an active capture");
     }
     validate_collective_addrs(kind, send_addr, recv_addr, count, dtype, op);
 
@@ -610,7 +627,8 @@ struct Comm::Impl {
       }
     }
 
-    return enqueue_phases(kind, p1_xfers, p1_rx_wqes, p2_xfers, p2_rx_wqes, wait_compute_ref);
+    return enqueue_phases(kind, p1_xfers, p1_rx_wqes, p2_xfers, p2_rx_wqes,
+                          wait_refs, num_wait_refs);
   }
 
   // Unified front-end dispatcher for all 4 public collective methods (Comm::stream(),
@@ -677,14 +695,10 @@ struct Comm::Impl {
       is_canonical_inplace = false;
     }
 
-    // 1. Explicit logical Comm stream (for explicit Compute || Comm overlap via Stream::record/wait).
+    // 1. Explicit logical Comm stream (Eager overlap OR Fork-Join single-graph capture!).
     if (stream.kind() == StreamKind::Comm) {
       if (&stream != &comm_stream) {
         throw std::invalid_argument(std::string(name) + ": stream is not this Comm's stream()");
-      }
-      if (send.is_patched() || recv.is_patched()) {
-        throw std::invalid_argument(
-            std::string(name) + ": PatchSlot is only valid during Compute capture");
       }
       if (kind == CommOpKind::AllToAll) {
         throw std::invalid_argument(
@@ -695,8 +709,30 @@ struct Comm::Impl {
             std::string(name) +
             " on comm.stream(): requires canonical in-place layout; use a Compute stream for out-of-place");
       }
+      if (StreamInternalAccess::is_comm_capture_attached(stream)) {
+        // Fork-Join capture on comm.stream(): supports PatchSlot hot-patching & true
+        // hardware Compute || Comm overlap inside the origin Compute stream's GraphExec!
+        CommStep step{};
+        step.comm_wp = self_sp;
+        step.comm_identity = this;
+        step.device_uid = dev.impl().device_uid;
+        step.kind = kind;
+        step.send = send;
+        step.recv = recv;
+        step.count = count;
+        step.send_bytes = send_bytes;
+        step.recv_bytes = recv_bytes;
+        step.dtype = dtype;
+        step.op = op;
+        StreamInternalAccess::record_forked_comm_step(stream, std::move(step));
+        return;
+      }
+      if (send.is_patched() || recv.is_patched()) {
+        throw std::invalid_argument(
+            std::string(name) + ": PatchSlot is only valid during Compute capture");
+      }
       (void)enqueue_collective(kind, send.addr, recv.addr, count, dtype, op,
-                               /*wait_compute_ref=*/nullptr);
+                               /*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
       return;
     }
 
@@ -717,14 +753,17 @@ struct Comm::Impl {
       }
       CommStep step{};
       step.comm_wp = self_sp;
+      step.comm_identity = this;
       step.device_uid = dev.impl().device_uid;
       step.kind = kind;
       step.send = send;
       step.recv = recv;
       step.count = count;
+      step.send_bytes = send_bytes;
+      step.recv_bytes = recv_bytes;
       step.dtype = dtype;
       step.op = op;
-      StreamInternalAccess::record_captured_comm_step(stream, step);
+      StreamInternalAccess::record_captured_comm_step(stream, std::move(step));
       return;
     }
 
@@ -757,7 +796,26 @@ void CommInternalAccess::validate_comm_step_addrs(const std::shared_ptr<Comm::Im
                                                   CommOpKind kind,
                                                   uint64_t send_addr, uint64_t recv_addr,
                                                   size_t count, DType dtype, ReduceOp op) {
+  if (StreamInternalAccess::is_comm_capture_attached(impl->comm_stream)) {
+    throw std::logic_error(
+        "GraphExec::launch(): associated Comm stream is currently attached to an active capture");
+  }
   impl->validate_collective_addrs(kind, send_addr, recv_addr, count, dtype, op);
+}
+
+Event CommInternalAccess::enqueue_comm_step_async(const std::shared_ptr<Comm::Impl>& impl,
+                                                  CommOpKind kind,
+                                                  uint64_t send_addr, uint64_t recv_addr,
+                                                  size_t count, DType dtype, ReduceOp op,
+                                                  const detail::LongSoRef* wait_refs,
+                                                  size_t num_wait_refs) {
+  return impl->enqueue_collective(kind, send_addr, recv_addr, count, dtype, op,
+                                  wait_refs, num_wait_refs);
+}
+
+void CommInternalAccess::record_trailing_compute_wait_submit(
+    const std::shared_ptr<Comm::Impl>& impl) {
+  impl->stats.total_scal_submits += 1u;
 }
 
 Event CommInternalAccess::launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
@@ -767,8 +825,9 @@ Event CommInternalAccess::launch_comm_step(const std::shared_ptr<Comm::Impl>& im
                                            size_t count, DType dtype, ReduceOp op,
                                            bool defer_compute_wait_submit) {
   const detail::LongSoRef prod_ref = StreamInternalAccess::current_long_so(compute_stream);
-  const detail::LongSoRef* prod_ptr = prod_ref.valid() ? &prod_ref : nullptr;
-  Event ev_comm = impl->enqueue_collective(kind, send_addr, recv_addr, count, dtype, op, prod_ptr);
+  Event ev_comm = enqueue_comm_step_async(
+      impl, kind, send_addr, recv_addr, count, dtype, op,
+      prod_ref.valid() ? &prod_ref : nullptr, prod_ref.valid() ? 1u : 0u);
 
   const detail::LongSoRef comm_ref = StreamInternalAccess::event_long_so(ev_comm);
   if (comm_ref.valid()) {

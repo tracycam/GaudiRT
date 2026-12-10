@@ -87,7 +87,11 @@ class Stream {
   //     inserts a non-blocking device-side hardware Sync Manager dependency (zero host
   //     blocking).
   //   - Waiting on an Event from a different Device falls back to host ev.sync().
-  //   - Not permitted inside begin_capture() .. end_capture().
+  //   - Inside begin_capture() .. end_capture(), Fork-Join capture between the capturing
+  //     Compute stream and one or more Comm::stream()s is supported via the same
+  //     record()/wait() calls: fork with `comm.stream().wait(compute.record())`, run
+  //     independent compute alongside collectives on `comm.stream()`, and join back with
+  //     `compute.wait(comm.stream().record())` before `end_capture()`.
   void wait(const Event& ev);
   void sync(uint64_t timeout_us = 10'000'000ULL);
 
@@ -137,6 +141,17 @@ class Event {
         long_so_idx_(long_so_idx),
         valid_(true),
         extra_deps_(std::move(extra_deps)) {}
+  Event(uint64_t device_uid,
+        uint64_t capture_graph_id,
+        uint8_t capture_origin_kind,
+        std::weak_ptr<Stream::Impl> impl,
+        std::shared_ptr<std::vector<int32_t>> capture_frontier = {})
+      : impl_(std::move(impl)),
+        device_uid_(device_uid),
+        valid_(true),
+        capture_graph_id_(capture_graph_id),
+        capture_origin_kind_(capture_origin_kind),
+        capture_frontier_(std::move(capture_frontier)) {}
   std::weak_ptr<Stream::Impl> impl_;
   std::shared_ptr<std::atomic<bool>> drain_failed_;
   uint64_t target_ = 0;
@@ -146,6 +161,10 @@ class Event {
   uint32_t long_so_idx_ = 0;
   bool valid_ = false;
   std::shared_ptr<std::vector<Event>> extra_deps_;
+  // Non-zero only for Fork-Join capture tokens (zero overhead on Eager events).
+  uint64_t capture_graph_id_ = 0;
+  uint8_t capture_origin_kind_ = 0;  // 0 = Eager, 1 = Compute, 2 = Comm
+  std::shared_ptr<std::vector<int32_t>> capture_frontier_;
 };
 
 }  // namespace gaudirt
