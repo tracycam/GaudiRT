@@ -17,7 +17,9 @@ namespace gaudirt {
 
 class Stream;
 
-// Gaudi2 hardware per-GraphExec Virtual SOB limits (13-bit MME, 10-bit TPC, 10-bit EDMA).
+// Gaudi2 hardware per-Compute-segment Virtual SOB limits (13-bit MME, 10-bit TPC, 10-bit EDMA).
+// A single Graph transparently seals consecutive Compute segments when deeper models exceed
+// one segment's Virtual SOB capacity, while any single atomic op exceeding these limits fails fast.
 inline constexpr size_t kMaxGraphMmeOps = 8191u;
 inline constexpr size_t kMaxGraphTpcOps = 1023u;
 inline constexpr size_t kMaxGraphEdmaOps = 1023u;
@@ -168,6 +170,12 @@ class Graph {
 
   // Explicit full cross-engine hardware Virtual SOB barrier (escape hatch for indirect/aliased ops).
   void barrier();
+
+  // Reserve room in the active open Compute segment for an atomic multi-op unit
+  // (e.g. SRAM-pipelined L2 attention/DeltaRule/MoE block). Throws fail-fast before
+  // mutating the Graph if the single unit itself exceeds per-segment hardware limits
+  // (kMaxGraph{Mme,Tpc,Edma}Ops); otherwise seals the prior Compute segment if needed.
+  void reserve_segment(size_t need_mme, size_t need_tpc, size_t need_edma);
 
   // Declare an unconditional logical non-aliasing contract between [a, a + a_bytes)
   // and [b, b + b_bytes) across the whole GraphExec (survives SOB ordering & barrier()).

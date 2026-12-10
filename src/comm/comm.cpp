@@ -1356,16 +1356,8 @@ struct Comm::Impl {
         if (!use_small_inbox) {
           sc = prepare_self_copy(is_canonical_inplace, send, recv,
                                  self_src_off, self_dst_off, self_copy_bytes, name);
-          if (sc.needed) {
-            // Joining an existing same-graph Comm frontier seals the current segment first.
-            const bool will_join_before_edma =
-                (comm_att_gid == comp_gid &&
-                 StreamInternalAccess::comm_has_unjoined_frontier(stream, comm_stream));
-            const size_t cur_edma =
-                will_join_before_edma ? 0u : StreamInternalAccess::pending_edma_ops(stream);
-            if (cur_edma + sc.edma_ops > 1023u) {
-              throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
-            }
+          if (sc.needed && sc.edma_ops > kMaxGraphEdmaOps) {
+            throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
           }
         }
       }

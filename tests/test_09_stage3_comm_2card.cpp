@@ -1819,26 +1819,38 @@ int main(int argc, char** argv) {
             compute1.begin_capture();
             AddrRef p_s = compute1.param_addr(d_s_reg.addr());
             AddrRef p_r = compute1.param_addr(d_r_reg.addr());
-            for (int e = 0; e < 1023; ++e) {
-              compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
-            }
-            // Out-of-place AllToAll requires 1 local EDMA op -> must reject BEFORE require_disjoint().
-            bool threw_edma_budget = false;
+            compute1.edma_copy(p_r, p_s, 256u);
+            // Static WQE overflow on out-of-place AllToAll must reject BEFORE require_disjoint().
+            bool threw_a2a_wqe = false;
             try {
-              comm->all_to_all(compute1, p_s, p_r, kSmallCnt / 2u, DType::BF16);
-            } catch (const std::runtime_error&) {
-              threw_edma_budget = true;
+              constexpr size_t kHugeBf16 = 4ull * 1024ull * 1024ull * 1024ull;
+              comm->all_to_all(compute1, p_s, p_r, kHugeBf16, DType::BF16);
+            } catch (const std::invalid_argument&) {
+              threw_a2a_wqe = true;
             }
-            const size_t edma_after_budget_reject = compute1.captured_edma_ops();
+            const size_t edma_after_reject = compute1.captured_edma_ops();
             // Compiling compute1 now MUST still allow aliasing p_s==p_r (proving require_disjoint
-            // was NOT leaked into Graph when EDMA segment budget check failed!).
+            // was NOT leaked into Graph when Phase A validation failed!).
             GraphExec g_unpolluted = compute1.end_capture();
             g_unpolluted.set_addr(p_s, d_s_reg.addr());
             g_unpolluted.set_addr(p_r, d_s_reg.addr());
             compute1.launch(g_unpolluted);
             compute1.sync();
-            if (!threw_edma_budget || edma_after_budget_reject != 1023u) {
-              throw std::runtime_error("Test 6f-3b: EDMA segment budget pre-flight failed!");
+            if (!threw_a2a_wqe || edma_after_reject != 1u) {
+              throw std::runtime_error("Test 6f-3b: AllToAll Phase A pre-flight polluted Graph!");
+            }
+
+            // 6f-3c: 1023 prior EDMA ops + out-of-place AllToAll (1 local EDMA op) MUST
+            // transparently auto-seal into 2 Compute segments without hitting 1023 cap.
+            compute1.begin_capture();
+            for (int e = 0; e < 1023; ++e) {
+              compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
+            }
+            comm->all_to_all(compute1, d_s_reg.addr(), d_r_reg.addr(), kSmallCnt / 2u, DType::BF16);
+            const size_t edma_after_autoseg = compute1.captured_edma_ops();
+            GraphExec g_autoseg = compute1.end_capture();
+            if (edma_after_autoseg != 1024u || g_autoseg.num_edma_ops() != 1024u) {
+              throw std::runtime_error("Test 6f-3c: EDMA auto-segmentation did not record 1024 ops!");
             }
 
             oob.barrier(rank);

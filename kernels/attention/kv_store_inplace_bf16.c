@@ -8,11 +8,15 @@
 //     slots[t]         : page * page_size + off
 //   HND mode (hnd_page_size > 0):
 //     k_cache, v_cache : [head_dim, max_slots * num_kv_heads] (BF16, ReadWrite)
-//     slots[t]         : page * num_kv_heads * page_size + off
-//     destination row  : slots[t] + h * hnd_page_size
+//     hnd_logical_slots == 0:
+//       slots[t]       : page * num_kv_heads * page_size + off
+//     hnd_logical_slots != 0:
+//       slots[t]       : page * page_size + off (layout-agnostic token slot)
+//       base_row       : (slot / page_size) * num_kv_heads * page_size + (slot % page_size)
+//     destination row  : base_row + h * hnd_page_size
 // Index space: {num_kv_heads, num_tokens}.
 void main(tensor key, tensor value, tensor slots, tensor k_cache, tensor v_cache,
-          int hnd_page_size) {
+          int hnd_page_size, int hnd_logical_slots, int hnd_page_shift) {
   const int d = get_dim_size(key, 0);
   const int kv_heads = get_dim_size(key, 1);
   const int num_tokens = get_dim_size(key, 2);
@@ -72,9 +76,36 @@ void main(tensor key, tensor value, tensor slots, tensor k_cache, tensor v_cache
       }
     }
   } else {
+    const int page_mask = hnd_page_size - 1;
     for (int t = begin[1]; t < t_end; ++t) {
-      const int base_row = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, slots));
-      if (base_row < 0) continue;
+      const int raw_slot = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, slots));
+      if (raw_slot < 0) continue;
+      int base_row = raw_slot;
+      if (hnd_logical_slots != 0) {
+        if (hnd_page_shift >= 0) {
+          const int page = raw_slot >> hnd_page_shift;
+          const int off = raw_slot & page_mask;
+          base_row = ((page * kv_heads) << hnd_page_shift) + off;
+        } else {
+          int rem = raw_slot;
+          int page = 0;
+          int d_shift = hnd_page_size;
+          int q_bit = 1;
+          while (d_shift <= (rem >> 1)) {
+            d_shift <<= 1;
+            q_bit <<= 1;
+          }
+          while (q_bit > 0) {
+            if (rem >= d_shift) {
+              rem -= d_shift;
+              page += q_bit;
+            }
+            d_shift >>= 1;
+            q_bit >>= 1;
+          }
+          base_row = page * kv_heads * hnd_page_size + rem;
+        }
+      }
 
       if (d == 128) {
         for (int h = begin[0]; h < h_end; ++h) {

@@ -1059,6 +1059,23 @@ struct Graph::Impl {
     return last_compute_step;
   }
 
+  void ensure_segment_capacity(size_t need_mme, size_t need_tpc, size_t need_edma,
+                               const char* where) {
+    if (need_mme > kMaxGraphMmeOps || need_tpc > kMaxGraphTpcOps ||
+        need_edma > kMaxGraphEdmaOps) {
+      throw std::runtime_error(
+          std::string(where) + ": single op exceeds per-segment Virtual SOB limit (need mme=" +
+          std::to_string(need_mme) + "/" + std::to_string(kMaxGraphMmeOps) +
+          ", tpc=" + std::to_string(need_tpc) + "/" + std::to_string(kMaxGraphTpcOps) +
+          ", edma=" + std::to_string(need_edma) + "/" + std::to_string(kMaxGraphEdmaOps) + ")");
+    }
+    if (mme_ops.size() + need_mme > kMaxGraphMmeOps ||
+        tpc_ops.size() + need_tpc > kMaxGraphTpcOps ||
+        edma_ops.size() + need_edma > kMaxGraphEdmaOps) {
+      (void)seal_compute_segment();
+    }
+  }
+
   std::vector<int32_t> compute_frontier() const {
     std::vector<int32_t> frontier;
     if (last_compute_step >= 0) {
@@ -1214,10 +1231,6 @@ void GraphInternalAccess::validate_addr_ref(const Graph& g, const AddrRef& ref) 
   g.impl_->validate_addr_ref(ref);
 }
 
-size_t GraphInternalAccess::pending_edma_ops(const Graph& g) {
-  return g.impl_->edma_ops.size();
-}
-
 int32_t GraphInternalAccess::seal_compute_segment(Graph& g) {
   return g.impl_->seal_compute_segment();
 }
@@ -1228,10 +1241,6 @@ std::vector<int32_t> GraphInternalAccess::compute_frontier(const Graph& g) {
 
 bool GraphInternalAccess::is_comm_launch_step(const Graph& g, int32_t step_idx) {
   return g.impl_->is_comm_launch_step(step_idx);
-}
-
-bool GraphInternalAccess::is_comm_step_already_joined(const Graph& g, int32_t step_idx) {
-  return g.impl_->is_comm_step_already_joined(step_idx);
 }
 
 uint32_t GraphInternalAccess::next_comm_inbox_slot(Graph& g, const void* comm_identity) {
@@ -1294,6 +1303,10 @@ void Graph::barrier() {
   impl_->hazard.barrier();
 }
 
+void Graph::reserve_segment(size_t need_mme, size_t need_tpc, size_t need_edma) {
+  impl_->ensure_segment_capacity(need_mme, need_tpc, need_edma, "Graph::reserve_segment");
+}
+
 void Graph::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes) {
   if (a_bytes == 0u || b_bytes == 0u) return;
   impl_->validate_addr_ref(a);
@@ -1317,8 +1330,8 @@ void Graph::add_gemm(const GemmParams& params) {
 
   const GemmResolvedLayout lay = resolve_gemm_layout(params);
   auto acts = build_gemm_activations(params);
-  if (impl_->mme_ops.size() + acts.size() > 8191u) {
-    throw std::runtime_error("Graph exceeds 8191 MME virtual SOB limit");
+  if (acts.size() > kMaxGraphMmeOps) {
+    throw std::runtime_error("Single GEMM exceeds 8191 MME virtual SOB limit");
   }
 
   const detail::Interval c_iv = detail::Interval::make(params.addr_c, lay.c_span_bytes);
@@ -1331,6 +1344,8 @@ void Graph::add_gemm(const GemmParams& params) {
     reads.push_back(c_iv);
   }
   std::vector<detail::Interval> writes = {c_iv};
+
+  impl_->ensure_segment_capacity(acts.size(), 0u, 0u, "Graph::add_gemm");
 
   const detail::OpStamp wait = impl_->hazard.add_op(
       detail::EngineKind::Mme, static_cast<uint16_t>(acts.size()), reads, writes);
@@ -1357,9 +1372,6 @@ void Graph::add_tpc(const TpcKernel& kernel,
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
   detail::validate_tpc_launch_grid(params);
-  if (impl_->tpc_ops.size() >= 1023u) {
-    throw std::runtime_error("Graph exceeds 1023 TPC virtual SOB limit");
-  }
   const uint64_t k_uid = TpcKernelAccess::device_uid(kernel);
   if (impl_->bound_device_uid != 0u && k_uid != 0u && impl_->bound_device_uid != k_uid) {
     throw std::invalid_argument(
@@ -1381,6 +1393,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
       writes.push_back(iv);
     }
   }
+
+  impl_->ensure_segment_capacity(0u, 1u, 0u, "Graph::add_tpc");
 
   const detail::OpStamp wait =
       impl_->hazard.add_op(detail::EngineKind::Tpc, 1u, reads, writes);
@@ -1405,12 +1419,13 @@ void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   impl_->validate_addr_ref(src);
 
   auto ops = build_edma_linear_ops(dst, src, bytes);
-  if (impl_->edma_ops.size() + ops.size() > 1023u) {
-    throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+  if (ops.size() > kMaxGraphEdmaOps) {
+    throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
   }
 
   std::vector<detail::Interval> reads = {detail::Interval::make(src, bytes)};
   std::vector<detail::Interval> writes = {detail::Interval::make(dst, bytes)};
+  impl_->ensure_segment_capacity(0u, 0u, ops.size(), "Graph::add_edma_copy");
   const detail::OpStamp wait = impl_->hazard.add_op(
       detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
 
@@ -1429,12 +1444,13 @@ void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
 
   size_t src_span = 0, dst_span = 0;
   auto ops = build_edma_2d_ops(params, src_span, dst_span);
-  if (impl_->edma_ops.size() + ops.size() > 1023u) {
-    throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+  if (ops.size() > kMaxGraphEdmaOps) {
+    throw std::runtime_error("Single edma_copy_2d exceeds 1023 EDMA virtual SOB limit");
   }
 
   std::vector<detail::Interval> reads = {detail::Interval::make(params.src, src_span)};
   std::vector<detail::Interval> writes = {detail::Interval::make(params.dst, dst_span)};
+  impl_->ensure_segment_capacity(0u, 0u, ops.size(), "Graph::add_edma_copy_2d");
   const detail::OpStamp wait = impl_->hazard.add_op(
       detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
 

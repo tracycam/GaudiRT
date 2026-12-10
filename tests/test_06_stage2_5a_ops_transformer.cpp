@@ -2310,6 +2310,101 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
         std::snprintf(lbl, sizeof(lbl), "3g-hnd-layerB. CompiledBatchPaged req#%zu", r);
         verify_vec_close(lbl, got_slice, ref2, 2.5e-2, 2.5e-2);
       }
+
+      // 3g-hnd-logical: verify HND logical_slots=true (page*page_size + off) bit-exact vs
+      // pre-scaled HND, plus head_dim=256 (pow2 page_size=64) and non-pow2 page_size=12 with -1 skips.
+      {
+        auto dkc_log = dev.alloc_hbm(dkc.size);
+        auto dvc_log = dev.alloc_hbm(dvc.size);
+        dev.memset_u32(dkc_log.addr(), 0, dkc_log.size);
+        dev.memset_u32(dvc_log.addr(), 0, dvc_log.size);
+        kv_store_inplace(stream, cache, dk.addr(), dv.addr(), dslots.addr(),
+                         dkc_log.addr(), dvc_log.addr(), total_kv_tokens,
+                         shared.num_kv_heads, shared.head_dim, max_slots,
+                         KvLayout::HND, page_size, /*logical_slots=*/true);
+        stream.sync();
+        std::vector<uint16_t> h_k_ref(dkc.size / 2u), h_k_got(dkc.size / 2u);
+        std::vector<uint16_t> h_v_ref(dvc.size / 2u), h_v_got(dvc.size / 2u);
+        dev.copy_d2h(h_k_ref.data(), dkc_hnd.addr(), dkc.size);
+        dev.copy_d2h(h_k_got.data(), dkc_log.addr(), dkc.size);
+        dev.copy_d2h(h_v_ref.data(), dvc_hnd.addr(), dvc.size);
+        dev.copy_d2h(h_v_got.data(), dvc_log.addr(), dvc.size);
+        size_t log_diffs = 0u;
+        for (size_t i = 0; i < h_k_ref.size(); ++i) {
+          if (h_k_ref[i] != h_k_got[i] || h_v_ref[i] != h_v_got[i]) ++log_diffs;
+        }
+        if (log_diffs != 0u) {
+          fail_msg("3g-hnd-logical. HND logical_slots parity vs pre-scaled",
+                   ("diffs=" + std::to_string(log_diffs)).c_str());
+        }
+
+        // Case A: Dh=256, pow2 page_size=64, H_kv=4; Case B: Dh=128, non-pow2 page_size=12, H_kv=4.
+        struct HndCase { const char* name; uint32_t d; uint32_t hkv; uint32_t ps; uint32_t npages; };
+        const HndCase cases[2] = {
+            {"Dh=256/ps=64", 256u, 4u, 64u, 10u},
+            {"Dh=128/ps=12", 128u, 4u, 12u, 10u},
+        };
+        for (const auto& tc : cases) {
+          const uint32_t ntok = 19u;
+          const uint32_t c_max_slots = tc.npages * tc.ps;
+          std::vector<int32_t> h_sl(ntok);
+          for (uint32_t t = 0; t < ntok; ++t) {
+            if (t % 5u == 2u) {
+              h_sl[t] = -1;  // padded token must be skipped cleanly
+            } else {
+              const uint32_t pg = (t * 3u + 1u) % tc.npages;
+              const uint32_t off = (t * 7u + 3u) % tc.ps;
+              h_sl[t] = static_cast<int32_t>(pg * tc.ps + off);
+            }
+          }
+          std::vector<uint16_t> h_ki(static_cast<size_t>(ntok) * tc.hkv * tc.d);
+          std::vector<uint16_t> h_vi(h_ki.size());
+          for (size_t i = 0; i < h_ki.size(); ++i) {
+            h_ki[i] = static_cast<uint16_t>(0x3C00u + (i % 997u));
+            h_vi[i] = static_cast<uint16_t>(0x4000u + ((i * 3u) % 991u));
+          }
+          const size_t c_elems = static_cast<size_t>(c_max_slots) * tc.hkv * tc.d;
+          std::vector<uint16_t> ref_k(c_elems, 0x7F01u), ref_v(c_elems, 0x7F02u);
+          for (uint32_t t = 0; t < ntok; ++t) {
+            if (h_sl[t] < 0) continue;
+            const uint32_t pg = static_cast<uint32_t>(h_sl[t]) / tc.ps;
+            const uint32_t off = static_cast<uint32_t>(h_sl[t]) % tc.ps;
+            for (uint32_t h = 0; h < tc.hkv; ++h) {
+              const size_t dst_row = (static_cast<size_t>(pg) * tc.hkv + h) * tc.ps + off;
+              const size_t src_row = static_cast<size_t>(t) * tc.hkv + h;
+              std::memcpy(&ref_k[dst_row * tc.d], &h_ki[src_row * tc.d], tc.d * 2u);
+              std::memcpy(&ref_v[dst_row * tc.d], &h_vi[src_row * tc.d], tc.d * 2u);
+            }
+          }
+          auto d_ki = dev.alloc_hbm(h_ki.size() * 2u);
+          auto d_vi = dev.alloc_hbm(h_vi.size() * 2u);
+          auto d_sl = dev.alloc_hbm(h_sl.size() * 4u);
+          auto d_kc = dev.alloc_hbm(c_elems * 2u);
+          auto d_vc = dev.alloc_hbm(c_elems * 2u);
+          dev.copy_h2d(d_ki.addr(), h_ki.data(), h_ki.size() * 2u);
+          dev.copy_h2d(d_vi.addr(), h_vi.data(), h_vi.size() * 2u);
+          dev.copy_h2d(d_sl.addr(), h_sl.data(), h_sl.size() * 4u);
+          dev.memset_u32(d_kc.addr(), 0x7F017F01u, c_elems * 2u);
+          dev.memset_u32(d_vc.addr(), 0x7F027F02u, c_elems * 2u);
+          kv_store_inplace(stream, cache, d_ki.addr(), d_vi.addr(), d_sl.addr(),
+                           d_kc.addr(), d_vc.addr(), ntok, tc.hkv, tc.d, c_max_slots,
+                           KvLayout::HND, tc.ps, /*logical_slots=*/true);
+          stream.sync();
+          std::vector<uint16_t> got_k(c_elems), got_v(c_elems);
+          dev.copy_d2h(got_k.data(), d_kc.addr(), c_elems * 2u);
+          dev.copy_d2h(got_v.data(), d_vc.addr(), c_elems * 2u);
+          size_t diffs = 0u;
+          for (size_t i = 0; i < c_elems; ++i) {
+            if (got_k[i] != ref_k[i] || got_v[i] != ref_v[i]) ++diffs;
+          }
+          if (diffs != 0u) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "%s diffs=%zu/%zu", tc.name, diffs, c_elems);
+            fail_msg("3g-hnd-logical", msg);
+          }
+        }
+        std::printf("  [PASS] 3g-hnd-logical. HND logical_slots=true (parity + Dh=256/ps=64 + Dh=128/ps=12 + -1 skip, 0 diffs)\n");
+      }
     }
 
     // 3g-multiseg: Multi-segment CompiledAttention::compile_batch_paged (exceeding 1023 TPC ops)

@@ -1163,34 +1163,6 @@ void StreamInternalAccess::validate_capture_addr_ref(const Stream& compute_strea
   GraphInternalAccess::validate_addr_ref(*si.capture_graph, ref);
 }
 
-size_t StreamInternalAccess::pending_edma_ops(const Stream& compute_stream) {
-  const auto& si = require_live(compute_stream.impl_);
-  if (si.kind != StreamKind::Compute || !si.capture_graph) return 0u;
-  return GraphInternalAccess::pending_edma_ops(*si.capture_graph);
-}
-
-bool StreamInternalAccess::comm_has_unjoined_frontier(const Stream& compute_stream,
-                                                      const Stream& comm_stream) {
-  const auto& si = require_live(compute_stream.impl_);
-  if (si.kind != StreamKind::Compute || !si.capture_graph || !comm_stream.impl_) {
-    return false;
-  }
-  const auto& ci = *comm_stream.impl_;
-  const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
-  if (ci.attached_capture_graph_id != gid) return false;
-  auto needs_join = [&](int32_t step_idx) {
-    return GraphInternalAccess::is_comm_launch_step(*si.capture_graph, step_idx) &&
-           !GraphInternalAccess::is_comm_step_already_joined(*si.capture_graph, step_idx);
-  };
-  if (ci.attached_last_comm_step >= 0 && needs_join(ci.attached_last_comm_step)) {
-    return true;
-  }
-  for (int32_t w : ci.attached_pending_waits) {
-    if (needs_join(w)) return true;
-  }
-  return false;
-}
-
 void StreamInternalAccess::join_comm_frontier_into_compute(Stream& compute_stream,
                                                            Stream& comm_stream) {
   auto& si = require_live(compute_stream.impl_);
@@ -1331,6 +1303,13 @@ StreamKind Stream::kind() const { return require_live(impl_).kind; }
 bool Stream::is_capturing() const {
   const auto& s = require_live(impl_);
   return s.capture_graph != nullptr || s.attached_capture_graph_id != 0u;
+}
+
+void Stream::reserve_capture_segment(size_t need_mme, size_t need_tpc, size_t need_edma) {
+  auto& s = require_live(impl_);
+  if (s.capture_graph) {
+    s.capture_graph->reserve_segment(need_mme, need_tpc, need_edma);
+  }
 }
 
 size_t Stream::captured_mme_ops() const {

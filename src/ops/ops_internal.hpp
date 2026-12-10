@@ -36,29 +36,27 @@ inline bool same_addr(const AddrRef& a, const AddrRef& b) {
   return a.addr != 0ull && a.addr == b.addr;
 }
 
-// Pre-flight Gaudi2 per-GraphExec Virtual SOB budget check before recording any op into a
-// capturing Stream so an over-budget call throws cleanly without mutating the graph.
-inline void check_capture_op_budget(const Stream& stream,
+// Pre-flight Gaudi2 per-segment Virtual SOB budget check before recording an atomic L2 op
+// into a capturing Stream. Fails fast before mutation if the single op exceeds one hardware
+// segment (kMaxGraphTpcOps / kMaxGraphMmeOps); otherwise auto-seals the prior Compute segment
+// when remaining segment headroom is insufficient so the op records atomically into one segment.
+inline void check_capture_op_budget(Stream& stream,
                                     size_t need_tpc,
                                     size_t need_mme,
                                     const char* where,
                                     const char* hint = nullptr) {
   if (!stream.is_capturing()) return;
-  const size_t used_tpc = stream.captured_tpc_ops();
-  const size_t used_mme = stream.captured_mme_ops();
-  const bool tpc_over = (need_tpc > kMaxGraphTpcOps) || (used_tpc > kMaxGraphTpcOps - need_tpc);
-  const bool mme_over = (need_mme > kMaxGraphMmeOps) || (used_mme > kMaxGraphMmeOps - need_mme);
-  if (tpc_over || mme_over) {
+  if (need_tpc > kMaxGraphTpcOps || need_mme > kMaxGraphMmeOps) {
     std::ostringstream oss;
     oss << where << ": capture Virtual SOB budget exceeded before recording "
-        << "(need tpc=" << need_tpc << ", mme_acts=" << need_mme
-        << "; already captured tpc=" << used_tpc << "/" << kMaxGraphTpcOps
-        << ", mme_acts=" << used_mme << "/" << kMaxGraphMmeOps << ")";
+        << "(single op needs tpc=" << need_tpc << "/" << kMaxGraphTpcOps
+        << ", mme_acts=" << need_mme << "/" << kMaxGraphMmeOps << ")";
     if (hint && hint[0] != '\0') {
       oss << "; " << hint;
     }
     throw std::runtime_error(oss.str());
   }
+  stream.reserve_capture_segment(need_mme, need_tpc, /*need_edma=*/0u);
 }
 
 inline uint32_t div_ceil(uint32_t a, uint32_t b) {

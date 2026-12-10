@@ -65,8 +65,12 @@ class Stream {
   // Idempotent no-op when not capturing (noexcept, safe in RAII unwind).
   void abort_capture() noexcept;
   bool is_capturing() const;
-  // Current hardware op/activation counts already recorded in the active capture
-  // (0 when not capturing). Use against kMaxGraph{Mme,Tpc,Edma}Ops for pre-flight checks.
+  // Reserve room in the active capture Compute segment for an atomic multi-op unit
+  // (no-op when not capturing). Throws fail-fast before mutation if the single unit
+  // exceeds per-segment Virtual SOB limits; otherwise seals the prior segment if needed.
+  void reserve_capture_segment(size_t need_mme, size_t need_tpc, size_t need_edma);
+  // Total hardware op/activation counts recorded in the active capture across all segments
+  // (0 when not capturing).
   size_t captured_mme_ops() const;
   size_t captured_tpc_ops() const;
   size_t captured_edma_ops() const;

@@ -1912,63 +1912,65 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
 
     SramArena sram = dev.sram_arena();
 
-    // (a) TPC budget boundary: pre-fill 1004 TPC ops (+1 MME) -> 19 left < 20 required!
+    // (a) Single over-budget DeltaRulePlan (total_mme_ops > kMaxGraphMmeOps or total_tpc_ops > kMaxGraphTpcOps)
+    //     MUST still throw fail-fast BEFORE recording any op (leaving BOTH counters & SRAM untouched).
+    DeltaRulePlan over_tpc_plan = plan;
+    over_tpc_plan.total_tpc_ops = kMaxGraphTpcOps + 1u;
+    DeltaRulePlan over_mme_plan = plan;
+    over_mme_plan.total_mme_ops = kMaxGraphMmeOps + 1u;
+
+    stream.begin_capture();
+    stream.gemm(filler_gemm);
+    causal_conv1d_update(stream, cache, ccfg, aq, ak, AddrRef{}, acid, assm, aout, 1u);
+    const size_t tpc_before_a = stream.captured_tpc_ops();
+    const size_t mme_before_a = stream.captured_mme_ops();
+    const bool threw_tpc = expect_budget_error([&] {
+      delta_rule_prefill_wy(stream, cache, sram, over_tpc_plan,
+                            aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
+    });
+    const bool threw_mme = expect_budget_error([&] {
+      delta_rule_prefill_wy(stream, cache, sram, over_mme_plan,
+                            aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
+    });
+    const bool untouched_a = (stream.captured_tpc_ops() == tpc_before_a) &&
+                             (stream.captured_mme_ops() == mme_before_a) &&
+                             (tpc_before_a == 1u) && (mme_before_a > 0u) &&
+                             (sram.used() == 0u);
+    stream.abort_capture();
+
+    // (b) Deep-model auto-segmentation: pre-fill 1004 TPC ops -> remaining headroom (19) < 20.
+    //     Graph transparently seals Compute segment 0 and records DeltaRule WY atomically
+    //     into Compute segment 1 (total_tpc = 1004 + 20 = 1024 > kMaxGraphTpcOps)!
     stream.begin_capture();
     stream.gemm(filler_gemm);
     const size_t fill_tpc = kMaxGraphTpcOps - plan.total_tpc_ops + 1u;  // 1004
     for (size_t i = 0; i < fill_tpc; ++i) {
       causal_conv1d_update(stream, cache, ccfg, aq, ak, AddrRef{}, acid, assm, aout, 1u);
     }
-    const size_t tpc_before_a = stream.captured_tpc_ops();
-    const size_t mme_before_a = stream.captured_mme_ops();
-    const bool threw_tpc = expect_budget_error([&] {
-      delta_rule_prefill_wy(stream, cache, sram, plan,
-                            aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
-    });
-    const bool untouched_a = (stream.captured_tpc_ops() == tpc_before_a) &&
-                             (stream.captured_mme_ops() == mme_before_a) &&
-                             (tpc_before_a == fill_tpc) && (mme_before_a > 0u) &&
-                             (sram.used() == 0u);
-    stream.abort_capture();
-
-    // (b) MME budget boundary: pre-fill MME ops leaving < plan.total_mme_ops (+1 TPC)!
-    GemmParams big_filler{};
-    big_filler.addr_a = aq; big_filler.addr_b = ak; big_filler.addr_c = aout;
-    big_filler.M = 2048u; big_filler.N = 2048u; big_filler.K = 64u; big_filler.batch = 1u;
-    big_filler.dtype_in = DType::BF16; big_filler.dtype_out = DType::FP32;
-    const size_t step_mme = count_gemm_activations(big_filler);
-    stream.begin_capture();
-    causal_conv1d_update(stream, cache, ccfg, aq, ak, AddrRef{}, acid, assm, aout, 1u);
-    while (stream.captured_mme_ops() + step_mme <= kMaxGraphMmeOps &&
-           (kMaxGraphMmeOps - stream.captured_mme_ops()) >= plan.total_mme_ops) {
-      stream.gemm(big_filler);
-    }
-    while ((kMaxGraphMmeOps - stream.captured_mme_ops()) >= plan.total_mme_ops) {
-      stream.gemm(filler_gemm);
-    }
     const size_t tpc_before_b = stream.captured_tpc_ops();
     const size_t mme_before_b = stream.captured_mme_ops();
-    const bool threw_mme = expect_budget_error([&] {
+    bool auto_seg_ok = false;
+    try {
       delta_rule_prefill_wy(stream, cache, sram, plan,
                             aq, ak, av, adec, abet, aqsl, acid, aini, assm, aout);
-    });
-    const bool untouched_b = (stream.captured_tpc_ops() == tpc_before_b) &&
-                             (stream.captured_mme_ops() == mme_before_b) &&
-                             (tpc_before_b == 1u) &&
-                             ((kMaxGraphMmeOps - mme_before_b) < plan.total_mme_ops) &&
-                             (sram.used() == 0u);
+      auto_seg_ok = (stream.captured_tpc_ops() == tpc_before_b + plan.total_tpc_ops) &&
+                    (stream.captured_mme_ops() == mme_before_b + plan.total_mme_ops) &&
+                    (sram.used() == 0u);
+    } catch (...) {
+      auto_seg_ok = false;
+    }
     stream.abort_capture();
 
-    if (!threw_tpc || !untouched_a || !threw_mme || !untouched_b) {
-      fail_msg("3c-4 DeltaWY pre-flight capture budget",
+    if (!threw_tpc || !threw_mme || !untouched_a || !auto_seg_ok) {
+      fail_msg("3c-4 DeltaWY pre-flight capture budget & auto-seg",
                "tpc_threw=" + std::to_string(threw_tpc) +
-               " tpc_ok=" + std::to_string(untouched_a) +
                " mme_threw=" + std::to_string(threw_mme) +
-               " mme_ok=" + std::to_string(untouched_b));
+               " untouched=" + std::to_string(untouched_a) +
+               " auto_seg_ok=" + std::to_string(auto_seg_ok));
     } else {
-      std::printf("    PASS %-44s TPC (%zu/%zu) & MME (%zu/%zu) untouched on reject\n",
-                  "3c-4 DeltaWY pre-flight capture budget",
-                  tpc_before_a, kMaxGraphTpcOps, mme_before_b, kMaxGraphMmeOps);
+      std::printf("    PASS %-44s single-op reject + auto-seg (%zu+%zu TPC)\n",
+                  "3c-4 DeltaWY capture budget & auto-seg",
+                  tpc_before_b, plan.total_tpc_ops);
     }
   }
 

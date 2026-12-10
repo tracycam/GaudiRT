@@ -43,7 +43,7 @@ void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
   }
 }
 
-void check_capture_attention_budget(const Stream& stream,
+void check_capture_attention_budget(Stream& stream,
                                     size_t need_tpc,
                                     size_t need_mme,
                                     const char* where) {
@@ -1090,13 +1090,15 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef k_cache, AddrRef v_cache,
                       uint32_t num_tokens, uint32_t num_kv_heads,
                       uint32_t head_dim, uint32_t max_slots,
-                      KvLayout kv_layout, uint32_t page_size) {
+                      KvLayout kv_layout, uint32_t page_size,
+                      bool logical_slots) {
   check_tpc_dim_i32(num_tokens, "kv_store_inplace", "num_tokens");
   check_tpc_dim_i32(num_kv_heads, "kv_store_inplace", "num_kv_heads");
   check_tpc_dim_i32(head_dim, "kv_store_inplace", "head_dim");
   check_tpc_dim_i32(max_slots, "kv_store_inplace", "max_slots");
   const bool is_hnd = (kv_layout == KvLayout::HND);
   uint32_t hnd_cap = 0u;
+  int32_t hnd_page_shift = -1;
   if (is_hnd) {
     if (page_size == 0u || (max_slots % page_size) != 0u) {
       throw std::invalid_argument(
@@ -1105,10 +1107,15 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
     const uint64_t cap64 = static_cast<uint64_t>(max_slots) * num_kv_heads;
     check_tpc_dim_i32(cap64, "kv_store_inplace", "max_slots * num_kv_heads");
     hnd_cap = static_cast<uint32_t>(cap64);
+    if ((page_size & (page_size - 1u)) == 0u) {
+      hnd_page_shift = __builtin_ctz(page_size);
+    }
   }
   const TpcKernel& kern = cache.load_aot("attention/kv_store_inplace_bf16");
   TpcLaunchParams lp = make_2d_tile_launch(num_kv_heads, num_tokens);
-  lp.srfs = {SrfArg(is_hnd ? page_size : 0u)};
+  lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
+             SrfArg((is_hnd && logical_slots) ? 1 : 0),
+             SrfArg(hnd_page_shift)};
   const TensorDesc k_desc = is_hnd
       ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, hnd_cap})
       : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots});
