@@ -59,6 +59,7 @@ typedef struct grt_buffer_t grt_buffer_t;
 typedef struct grt_graph_t grt_graph_t;
 typedef struct grt_lease_t grt_lease_t;
 typedef struct grt_comm_t grt_comm_t;
+typedef struct grt_event_t grt_event_t;
 
 // Collective out-of-band allgather callback for grt_comm_create / grt_comm_register_buffer.
 // Given `elem_bytes` at `send_buf`, writes `world_size * elem_bytes` into `recv_buf`
@@ -244,6 +245,32 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
                                      grt_addr_t send_addr,
                                      grt_addr_t recv_addr,
                                      size_t count);
+
+// =============================================================================
+// Cross-Stream Events & Fork-Join Compute || Comm Overlap (Eager & Capture)
+// =============================================================================
+// Works identically in Eager mode and inside grt_capture_begin() .. grt_capture_end():
+//   1. grt_event_record_compute(ctx, &ev_fork)
+//   2. grt_comm_wait_event(comm, ev_fork)
+//   3. grt_comm_all_reduce_bf16_sum_on_comm_stream(comm, ctx, send, recv, count)
+//   4. grt_event_record_comm(comm, &ev_join)
+//   5. ... independent Compute ops on ctx run concurrently with NIC ...
+//   6. grt_stream_wait_event(ctx, ev_join)
+int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event);
+int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event);
+int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event);
+int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event);
+int32_t grt_event_sync(const grt_event_t* event);
+void grt_event_destroy(grt_event_t* event);
+
+// BF16 Sum AllReduce on comm's dedicated logical Comm stream (canonical in-place only).
+// Supports Eager async Compute || Comm overlap and Fork-Join single-graph capture
+// (when comm is attached via grt_comm_wait_event() during active capture on ctx).
+int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
+                                                    grt_context_t* ctx,
+                                                    grt_addr_t send_addr,
+                                                    grt_addr_t recv_addr,
+                                                    size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

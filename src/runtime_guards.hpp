@@ -440,8 +440,8 @@ inline uint32_t checked_edma_u32(uint64_t val, const char* what) {
   return static_cast<uint32_t>(val);
 }
 
-inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
-                                                    size_t bytes) {
+template <typename Fn>
+inline void for_each_edma_linear_chunk(AddrRef dst, AddrRef src, size_t bytes, Fn&& fn) {
   if (bytes == 0) {
     throw std::invalid_argument("edma_copy bytes must be > 0");
   }
@@ -452,7 +452,6 @@ inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
       (!src.is_patched() && bytes > std::numeric_limits<uint64_t>::max() - src.addr)) {
     throw std::invalid_argument("edma_copy fixed address range overflows 64-bit address space");
   }
-  std::vector<EdmaOpPlan> ops;
   size_t off = 0u;
   for (;;) {
     if (off > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
@@ -460,16 +459,32 @@ inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
     }
     const size_t rem = bytes - off;
     const uint32_t len = static_cast<uint32_t>(std::min(kEdmaMaxLinearChunk, rem));
-    EdmaOpPlan rec{};
-    rec.dst = dst + static_cast<int64_t>(off);
-    rec.src = src + static_cast<int64_t>(off);
-    rec.row_bytes = len;
-    rec.rows = 1u;
-    rec.is_2d = false;
-    ops.push_back(rec);
+    fn(dst + static_cast<int64_t>(off), src + static_cast<int64_t>(off), len);
     if (rem <= kEdmaMaxLinearChunk) break;
     off += kEdmaMaxLinearChunk;
   }
+}
+
+inline size_t count_edma_linear_ops(AddrRef dst, AddrRef src, size_t bytes) {
+  size_t count = 0u;
+  for_each_edma_linear_chunk(dst, src, bytes,
+                             [&](const AddrRef&, const AddrRef&, uint32_t) { ++count; });
+  return count;
+}
+
+inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
+                                                    size_t bytes) {
+  std::vector<EdmaOpPlan> ops;
+  for_each_edma_linear_chunk(dst, src, bytes,
+                             [&](const AddrRef& d, const AddrRef& s, uint32_t len) {
+                               EdmaOpPlan rec{};
+                               rec.dst = d;
+                               rec.src = s;
+                               rec.row_bytes = len;
+                               rec.rows = 1u;
+                               rec.is_2d = false;
+                               ops.push_back(rec);
+                             });
   return ops;
 }
 

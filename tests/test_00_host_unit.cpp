@@ -2116,6 +2116,10 @@ int main() {
         // Exact EDMA multi-chunk reproducer: PatchSlot + (INT64_MAX - 128), 1 GiB + 256 B ->
         // second 1 GiB chunk MUST throw std::invalid_argument with zero signed-overflow UB!
         constexpr size_t kOneGiBPlus256 = (1024ull * 1024ull * 1024ull) + 256u;
+        CHECK(count_edma_linear_ops(p_ok, p_ok, kOneGiBPlus256) == 2u);
+        CHECK(throws_invalid([&] {
+          (void)count_edma_linear_ops(p_hi, p_ok, kOneGiBPlus256);
+        }));
         CHECK(throws_invalid([&] {
           (void)plan_edma_linear_ops(p_hi, p_ok, kOneGiBPlus256);
         }));

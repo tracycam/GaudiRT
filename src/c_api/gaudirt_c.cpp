@@ -114,12 +114,31 @@ struct GrtBufferImpl {
   size_t size = 0;
   gaudirt::Event last_write_ev;
   gaudirt::Event last_use_ev;
+  // Secondary stream events (populated only by async Comm-stream ops; zero alloc on Compute).
+  std::vector<gaudirt::Event> comm_write_evs;
+  std::vector<gaudirt::Event> comm_use_evs;
 
   GrtBufferImpl(std::weak_ptr<GrtContextImpl> owner, gaudirt::Buffer b)
       : owner_weak(std::move(owner)),
         buf(std::move(b)),
         base_addr(buf.addr()),
         size(buf.size) {}
+
+  static void push_comm_ev(std::vector<gaudirt::Event>& evs, const gaudirt::Event& ev) {
+    evs.erase(std::remove_if(evs.begin(), evs.end(),
+                             [](const gaudirt::Event& e) {
+                               return !e.valid() || e.is_complete();
+                             }),
+              evs.end());
+    if (ev.valid()) evs.push_back(ev);
+  }
+
+  static void drain_evs(std::vector<gaudirt::Event>& evs) {
+    for (auto& e : evs) {
+      if (e.valid()) e.sync();
+    }
+    evs.clear();
+  }
 
   ~GrtBufferImpl();
 };
@@ -210,6 +229,7 @@ struct GrtContextImpl {
   uint64_t submit_seq = 0;
   uint64_t completed_seq = 0;
   gaudirt::Event last_compute_ev;
+  std::vector<gaudirt::Event> last_comm_evs;
 
   GrtContextImpl(uint32_t mod_id, gaudirt::ops::KernelCacheOptions opts)
       : context_id(g_next_context_id.fetch_add(1ull, std::memory_order_relaxed)),
@@ -226,6 +246,10 @@ struct GrtContextImpl {
       }
       capture.reset();
       stream.sync();
+      for (auto& sub : inflight) {
+        if (sub.ev.valid()) sub.ev.sync();
+      }
+      GrtBufferImpl::drain_evs(last_comm_evs);
     } catch (...) {
     }
     completed_seq = submit_seq;
@@ -305,9 +329,11 @@ struct GrtContextImpl {
     if (!bufs.empty()) {
       for (const auto& b : bufs) {
         if (b->last_write_ev.valid()) b->last_write_ev.sync();
+        GrtBufferImpl::drain_evs(b->comm_write_evs);
       }
-    } else if (last_compute_ev.valid()) {
-      last_compute_ev.sync();
+    } else {
+      if (last_compute_ev.valid()) last_compute_ev.sync();
+      GrtBufferImpl::drain_evs(last_comm_evs);
     }
     reap_completed();
   }
@@ -317,26 +343,39 @@ struct GrtContextImpl {
     if (!bufs.empty()) {
       for (const auto& b : bufs) {
         if (b->last_use_ev.valid()) b->last_use_ev.sync();
+        GrtBufferImpl::drain_evs(b->comm_use_evs);
       }
-    } else if (last_compute_ev.valid()) {
-      last_compute_ev.sync();
+    } else {
+      if (last_compute_ev.valid()) last_compute_ev.sync();
+      GrtBufferImpl::drain_evs(last_comm_evs);
     }
     reap_completed();
   }
 
-  gaudirt::Event record_submission(const std::vector<uint64_t>& read_addrs,
-                                   const std::vector<uint64_t>& write_addrs,
-                                   std::vector<gaudirt::Buffer> temp_bufs = {}) {
-    gaudirt::Event ev = stream.record();
+  gaudirt::Event record_submission_on_stream(gaudirt::Stream& target_stream,
+                                             bool is_comm_stream,
+                                             const std::vector<uint64_t>& read_addrs,
+                                             const std::vector<uint64_t>& write_addrs,
+                                             std::vector<gaudirt::Buffer> temp_bufs = {}) {
+    gaudirt::Event ev = target_stream.record();
     ++submit_seq;
-    last_compute_ev = ev;
+    if (is_comm_stream) {
+      GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
+    } else {
+      last_compute_ev = ev;
+    }
 
     std::vector<std::shared_ptr<GrtBufferImpl>> kept;
     auto retain_addr = [&](uint64_t addr, bool is_write) {
       if (addr == 0ull) return;
       if (auto sp = find_containing_buffer(addr)) {
-        sp->last_use_ev = ev;
-        if (is_write) sp->last_write_ev = ev;
+        if (is_comm_stream) {
+          GrtBufferImpl::push_comm_ev(sp->comm_use_evs, ev);
+          if (is_write) GrtBufferImpl::push_comm_ev(sp->comm_write_evs, ev);
+        } else {
+          sp->last_use_ev = ev;
+          if (is_write) sp->last_write_ev = ev;
+        }
         push_unique_buf(kept, std::move(sp));
       }
     };
@@ -351,6 +390,13 @@ struct GrtContextImpl {
       reap_completed();
     }
     return ev;
+  }
+
+  gaudirt::Event record_submission(const std::vector<uint64_t>& read_addrs,
+                                   const std::vector<uint64_t>& write_addrs,
+                                   std::vector<gaudirt::Buffer> temp_bufs = {}) {
+    return record_submission_on_stream(stream, /*is_comm_stream=*/false,
+                                       read_addrs, write_addrs, std::move(temp_bufs));
   }
 
   gaudirt::Event record_graph_submission(
@@ -445,6 +491,10 @@ struct GrtContextImpl {
 
   void sync() {
     stream.sync();
+    for (auto& sub : inflight) {
+      if (sub.ev.valid()) sub.ev.sync();
+    }
+    GrtBufferImpl::drain_evs(last_comm_evs);
     completed_seq = submit_seq;
     inflight.clear();
   }
@@ -501,6 +551,11 @@ struct grt_graph_t {
   std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
+};
+
+struct grt_event_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  gaudirt::Event ev;
 };
 
 struct grt_comm_t {
@@ -1411,6 +1466,141 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
       const grt_operand_span_t rd{send_addr, bytes};
       const grt_operand_span_t wr{recv_addr, bytes};
       c.track_op_operands(&rd, 1u, &wr, 1u, 0u);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_event) {
+    set_last_error("grt_event_record_compute: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_event = nullptr;
+  try {
+    gaudirt::Event ev = ctx->impl->stream.record();
+    *out_event = new grt_event_t{ctx->impl, std::move(ev)};
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !out_event) {
+    set_last_error("grt_event_record_comm: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_event = nullptr;
+  try {
+    gaudirt::Event ev = comm->comm->stream().record();
+    *out_event = new grt_event_t{comm->owner, std::move(ev)};
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !event) {
+    set_last_error("grt_stream_wait_event: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    ctx->impl->stream.wait(event->ev);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !event) {
+    set_last_error("grt_comm_wait_event: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    comm->comm->stream().wait(event->ev);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_event_sync(const grt_event_t* event) {
+  clear_last_error();
+  if (!event) {
+    set_last_error("grt_event_sync: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    event->ev.sync();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_event_destroy(grt_event_t* event) {
+  delete event;
+}
+
+int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
+                                                    grt_context_t* ctx,
+                                                    grt_addr_t send_addr,
+                                                    grt_addr_t recv_addr,
+                                                    size_t count) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl) {
+    set_last_error("grt_comm_all_reduce_bf16_sum_on_comm_stream: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (comm->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_comm_all_reduce_bf16_sum_on_comm_stream: comm belongs to a different native GaudiContext");
+    }
+    if (count > std::numeric_limits<size_t>::max() / 2u) {
+      throw std::invalid_argument(
+          "grt_comm_all_reduce_bf16_sum_on_comm_stream: count overflows byte size");
+    }
+    auto& c = *ctx->impl;
+    auto& comm_stream = comm->comm->stream();
+    const bool ctx_cap = c.stream.is_capturing();
+    const bool comm_cap = comm_stream.is_capturing();
+    if (ctx_cap && !comm_cap) {
+      throw std::logic_error(
+          "grt_comm_all_reduce_bf16_sum_on_comm_stream: comm stream is not attached to the active "
+          "capture; call grt_comm_wait_event(comm, ev_fork) after grt_event_record_compute(ctx) first");
+    }
+    if (!ctx_cap && comm_cap) {
+      throw std::logic_error(
+          "grt_comm_all_reduce_bf16_sum_on_comm_stream: comm stream is attached to another active capture");
+    }
+    const size_t bytes = count * 2u;
+    auto to_ref = [](const grt_addr_t& a) {
+      return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
+    };
+    comm->comm->all_reduce(comm_stream, to_ref(send_addr), to_ref(recv_addr),
+                           count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+    if (bytes > 0u) {
+      if (ctx_cap) {
+        const grt_operand_span_t rd{send_addr, bytes};
+        const grt_operand_span_t wr{recv_addr, bytes};
+        c.track_op_operands(&rd, 1u, &wr, 1u, 0u);
+      } else {
+        std::vector<uint64_t> reads;
+        std::vector<uint64_t> writes;
+        if (send_addr.addr != 0ull) reads.push_back(send_addr.addr);
+        if (recv_addr.addr != 0ull) writes.push_back(recv_addr.addr);
+        c.record_submission_on_stream(comm_stream, /*is_comm_stream=*/true, reads, writes);
+      }
     }
     return GRT_OK;
   } catch (const std::exception& e) {

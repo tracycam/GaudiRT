@@ -64,6 +64,28 @@ inline AddrRef checked_addr_add(const AddrRef& base, size_t byte_off, const char
   return base + static_cast<int64_t>(byte_off);
 }
 
+struct SelfCopyPlan {
+  bool needed = false;
+  AddrRef dst{};
+  AddrRef src{};
+  size_t bytes = 0u;
+  size_t edma_ops = 0u;
+};
+
+inline SelfCopyPlan prepare_self_copy(bool is_canonical_inplace,
+                                      const AddrRef& send, const AddrRef& recv,
+                                      size_t self_src_off, size_t self_dst_off,
+                                      size_t self_copy_bytes, const char* op_name) {
+  SelfCopyPlan sc{};
+  if (is_canonical_inplace || self_copy_bytes == 0u) return sc;
+  sc.needed = true;
+  sc.dst = checked_addr_add(recv, self_dst_off, op_name);
+  sc.src = checked_addr_add(send, self_src_off, op_name);
+  sc.bytes = self_copy_bytes;
+  sc.edma_ops = detail::count_edma_linear_ops(sc.dst, sc.src, sc.bytes);
+  return sc;
+}
+
 inline bool same_addr_ref(const AddrRef& a, const AddrRef& b) noexcept {
   if (a.is_patched() != b.is_patched()) return false;
   if (!a.is_patched()) return a.addr == b.addr;
@@ -793,8 +815,7 @@ struct Comm::Impl {
       // mutating the capture Graph (zero pollution on failure!).
       StreamInternalAccess::validate_capture_addr_ref(stream, send);
       StreamInternalAccess::validate_capture_addr_ref(stream, recv);
-      const bool needs_self_copy = (!is_canonical_inplace && self_copy_bytes > 0u);
-      AddrRef self_dst{}, self_src{};
+      SelfCopyPlan sc{};
       if (!is_canonical_inplace) {
         const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
         const detail::Interval iv_r = detail::Interval::make(recv, recv_bytes);
@@ -802,18 +823,16 @@ struct Comm::Impl {
           throw std::invalid_argument(
               "Disjointness violation: overlapping intervals within the same address domain");
         }
-        if (needs_self_copy) {
-          self_dst = checked_addr_add(recv, self_dst_off, name);
-          self_src = checked_addr_add(send, self_src_off, name);
-          const size_t edma_needed =
-              detail::plan_edma_linear_ops(self_dst, self_src, self_copy_bytes).size();
+        sc = prepare_self_copy(is_canonical_inplace, send, recv,
+                               self_src_off, self_dst_off, self_copy_bytes, name);
+        if (sc.needed) {
           // Joining an existing same-graph Comm frontier seals the current segment first.
           const bool will_join_before_edma =
               (comm_att_gid == comp_gid &&
                StreamInternalAccess::comm_has_unjoined_frontier(stream, comm_stream));
           const size_t cur_edma =
               will_join_before_edma ? 0u : StreamInternalAccess::pending_edma_ops(stream);
-          if (cur_edma + edma_needed > 1023u) {
+          if (cur_edma + sc.edma_ops > 1023u) {
             throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
           }
         }
@@ -821,14 +840,14 @@ struct Comm::Impl {
 
       // Phase B (Commit Capture): all preconditions verified!
       if (!is_canonical_inplace) {
-        if (needs_self_copy && comm_att_gid == comp_gid) {
+        if (sc.needed && comm_att_gid == comp_gid) {
           // Mixed Fork -> Sequential out-of-place: wait for comm_stream's upstream Comm
           // frontier BEFORE local Compute EDMA reads `send` / writes `recv`!
           StreamInternalAccess::join_comm_frontier_into_compute(stream, comm_stream);
         }
         stream.require_disjoint(send, send_bytes, recv, recv_bytes);
-        if (needs_self_copy) {
-          stream.edma_copy(self_dst, self_src, self_copy_bytes);
+        if (sc.needed) {
+          stream.edma_copy(sc.dst, sc.src, sc.bytes);
         }
       }
       CommStep step{};
@@ -857,24 +876,20 @@ struct Comm::Impl {
           ": cannot execute collective while this Comm's stream() is attached to an active capture");
     }
     validate_collective_addrs(kind, send.addr, recv.addr, count, dtype, op);
-    const bool needs_self_copy = (!is_canonical_inplace && self_copy_bytes > 0u);
-    AddrRef self_dst{}, self_src{};
-    if (needs_self_copy) {
-      self_dst = checked_addr_add(recv, self_dst_off, name);
-      self_src = checked_addr_add(send, self_src_off, name);
-      if (detail::plan_edma_linear_ops(self_dst, self_src, self_copy_bytes).size() > 1023u) {
-        throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
-      }
+    const SelfCopyPlan sc = prepare_self_copy(
+        is_canonical_inplace, send, recv, self_src_off, self_dst_off, self_copy_bytes, name);
+    if (sc.needed && sc.edma_ops > 1023u) {
+      throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
     }
 
     // Phase B (Commit Eager): all preconditions verified -> zero partial writes on error!
-    if (needs_self_copy) {
+    if (sc.needed) {
       // Same ordering invariant as Capture: local Compute EDMA is the first consumer of
       // `send`/`recv`, so `stream` MUST inherit `comm_stream`'s full hardware frontier
       // (prior work on comm_stream + any cross-stream waits such as Comm A -> Comm B)
       // before running edma_copy(). Zero overhead when comm_stream is idle.
       stream.wait(comm_stream.record());
-      stream.edma_copy(self_dst, self_src, self_copy_bytes);
+      stream.edma_copy(sc.dst, sc.src, sc.bytes);
     }
     Event ev_comm = CommInternalAccess::launch_comm_step(
         self_sp, stream, kind, send.addr, recv.addr, count, dtype, op,
