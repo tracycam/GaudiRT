@@ -123,14 +123,14 @@ class Event {
   Event(std::weak_ptr<Stream::Impl> impl,
         std::shared_ptr<std::atomic<bool>> drain_failed,
         uint64_t target,
-        const void* dev_tag,
+        uint64_t device_uid,
         uint64_t long_so_sm_base,
         uint32_t long_so_sm_idx,
         uint32_t long_so_idx)
       : impl_(std::move(impl)),
         drain_failed_(std::move(drain_failed)),
         target_(target),
-        dev_tag_(dev_tag),
+        device_uid_(device_uid),
         long_so_sm_base_(long_so_sm_base),
         long_so_sm_idx_(long_so_sm_idx),
         long_so_idx_(long_so_idx),
@@ -138,7 +138,7 @@ class Event {
   std::weak_ptr<Stream::Impl> impl_;
   std::shared_ptr<std::atomic<bool>> drain_failed_;
   uint64_t target_ = 0;
-  const void* dev_tag_ = nullptr;
+  uint64_t device_uid_ = 0;
   uint64_t long_so_sm_base_ = 0;
   uint32_t long_so_sm_idx_ = 0;
   uint32_t long_so_idx_ = 0;

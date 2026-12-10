@@ -930,6 +930,7 @@ struct Graph::Impl {
   };
 
   uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
+  uint64_t bound_device_uid = 0;  // Bound on first TpcKernel or CommStep (0 = device-agnostic)
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
   std::vector<EdmaOpRec> edma_ops;
@@ -1000,7 +1001,18 @@ struct Graph::Impl {
     kernel_refs.push_back(buf);
   }
 
+  void bind_or_check_device(uint64_t uid, const char* err_msg) {
+    if (uid == 0u) return;
+    if (bound_device_uid == 0u) {
+      bound_device_uid = uid;
+    } else if (bound_device_uid != uid) {
+      throw std::invalid_argument(err_msg);
+    }
+  }
+
   void add_comm_step(const CommStep& step) {
+    bind_or_check_device(step.device_uid,
+                         "Graph: Comm belongs to a different Device than previously recorded ops");
     validate_addr_ref(step.send);
     validate_addr_ref(step.recv);
     if (!mme_ops.empty() || !tpc_ops.empty() || !edma_ops.empty()) {
@@ -1138,6 +1150,11 @@ void Graph::add_tpc(const TpcKernel& kernel,
   if (impl_->tpc_ops.size() >= 1023u) {
     throw std::runtime_error("Graph exceeds 1023 TPC virtual SOB limit");
   }
+  const uint64_t k_uid = TpcKernelAccess::device_uid(kernel);
+  if (impl_->bound_device_uid != 0u && k_uid != 0u && impl_->bound_device_uid != k_uid) {
+    throw std::invalid_argument(
+        "Graph::add_tpc(): TpcKernel belongs to a different Device than previously recorded ops");
+  }
 
   for (const auto& t : tensors) impl_->validate_addr_ref(t.addr);
   for (const auto& s : params.srfs) impl_->validate_srf_arg(s);
@@ -1160,6 +1177,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
 
   for (const auto& t : tensors) impl_->mark_addr_used(t.addr);
   for (const auto& s : params.srfs) impl_->mark_srf_used(s);
+  impl_->bind_or_check_device(k_uid,
+      "Graph::add_tpc(): TpcKernel belongs to a different Device than previously recorded ops");
   impl_->retain_kernel(TpcKernelAccess::code_buf(kernel));
 
   TpcOpRec op{};
@@ -1252,6 +1271,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
 
   auto ex = std::make_shared<GraphExec::Impl>();
   ex->graph_id = graph_id;
+  ex->device_uid = dev.impl().device_uid;
   ex->num_mme_ops = packed.num_mme_ops;
   ex->num_tpc_ops = packed.num_tpc_ops;
   ex->num_edma_ops = packed.num_edma_ops;
@@ -1383,6 +1403,10 @@ GraphExec Graph::compile(const Device& dev) const {
   if (empty()) {
     throw std::invalid_argument("Cannot compile an empty Graph");
   }
+  if (impl_->bound_device_uid != 0u && impl_->bound_device_uid != dev.impl().device_uid) {
+    throw std::invalid_argument(
+        "Graph::compile(): Graph contains resources (TpcKernel/Comm) bound to a different Device");
+  }
 
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
   if (impl_->sealed_segments.empty()) {
@@ -1396,6 +1420,7 @@ GraphExec Graph::compile(const Device& dev) const {
   // Composite Compute + Comm GraphExec.
   auto top = std::make_shared<GraphExec::Impl>();
   top->graph_id = impl_->graph_id;
+  top->device_uid = dev.impl().device_uid;
   top->kernel_refs = impl_->kernel_refs;
   top->slot_kinds = impl_->slot_kinds;
   top->patch_required = impl_->patch_required;

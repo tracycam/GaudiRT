@@ -37,10 +37,14 @@ struct TpcKernelAccess {
   static std::shared_ptr<Buffer> code_buf(const TpcKernel& k) {
     return k.code_buf_;
   }
+  static uint64_t device_uid(const TpcKernel& k) {
+    return k.device_uid_;
+  }
 };
 
 struct CommStep {
   std::weak_ptr<Comm::Impl> comm_wp;
+  uint64_t device_uid = 0;
   AddrRef send{};
   AddrRef recv{};
   size_t count = 0;
@@ -152,6 +156,7 @@ struct PhysicalQueueState {
 
 // Private implementation of Device.
 struct Device::Impl {
+  uint64_t device_uid = 0;  // Monotonic per-Device::open() identity (ABA-free)
   int fd = -1;
   scal_handle_t scal = nullptr;
   scal_pool_handle_t pool_hbm = nullptr;
@@ -270,6 +275,7 @@ struct DispatchMeta {
 
 struct GraphExec::Impl {
   uint64_t graph_id = 0;
+  uint64_t device_uid = 0;  // Device instance on which this GraphExec was compiled
 
   Buffer immutable_blobs_buf;       // MME/TPC static base[0] (HBM or write-once host_shared)
   Buffer edma_immutable_blobs_buf;  // EDMA static base[0] (HBM or hbm_shared)

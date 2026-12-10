@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/tpc_elf.hpp"
+#include "internal.hpp"
 #include "tpc_elf_parse.hpp"
 
 #include <cstring>
@@ -43,6 +44,7 @@ TpcKernel TpcKernel::load_raw_text(const Device& dev, const uint8_t* text_bytes,
   std::memcpy(padded.data(), text_bytes, text_size);
 
   TpcKernel kern;
+  kern.device_uid_ = dev.impl().device_uid;
   kern.code_size_ = text_size;
   kern.small_vlm_ = small_vlm;
   kern.code_buf_ = std::make_shared<Buffer>(dev.alloc_hbm(padded_size, 256));

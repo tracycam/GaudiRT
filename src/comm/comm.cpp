@@ -589,7 +589,7 @@ bool Comm::is_registered(uint64_t dev_addr, size_t bytes) const {
 void Comm::all_reduce(Stream& stream, AddrRef send, AddrRef recv,
                       size_t count, DType dtype, ReduceOp op) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
-  if (&StreamInternalAccess::device(stream).impl() != &impl_->dev.impl()) {
+  if (StreamInternalAccess::device(stream).impl().device_uid != impl_->dev.impl().device_uid) {
     throw std::invalid_argument("Comm::all_reduce: Stream belongs to a different Device");
   }
   if (dtype != DType::BF16) {
@@ -639,6 +639,7 @@ void Comm::all_reduce(Stream& stream, AddrRef send, AddrRef recv,
     }
     CommStep step{};
     step.comm_wp = impl_;
+    step.device_uid = impl_->dev.impl().device_uid;
     step.send = send;
     step.recv = recv;
     step.count = count;

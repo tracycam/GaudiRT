@@ -1204,6 +1204,13 @@ void Stream::tpc(const TpcKernel& kernel,
   if (s.kind != StreamKind::Compute) {
     throw std::logic_error("tpc() requires a Compute stream");
   }
+  if (!kernel) {
+    throw std::invalid_argument("Invalid TpcKernel");
+  }
+  if (TpcKernelAccess::device_uid(kernel) != s.dev.impl().device_uid) {
+    throw std::invalid_argument(
+        "Stream::tpc(): TpcKernel was loaded on a different Device");
+  }
   if (s.capture_graph) {
     s.capture_graph->add_tpc(kernel, tensors, params);
     return;
@@ -1287,6 +1294,12 @@ void Stream::launch(const GraphExec& exec) {
 
   auto exec_sp = exec.shared_impl();
   const auto& ex = *exec_sp;
+
+  // 0. Enforce Device ownership BEFORE any PatchSlot, alias, comm, or hardware submit.
+  if (ex.device_uid != s.dev.impl().device_uid) {
+    throw std::invalid_argument(
+        "Stream::launch(): GraphExec was compiled for a different Device");
+  }
 
   // 1. Only PatchSlots actually referenced by an op must be bound before launch.
   for (size_t pid = 1; pid < ex.patch_required.size(); ++pid) {
@@ -1454,7 +1467,7 @@ Event Stream::record() {
   }
   const detail::LongSoRef lso = s.current_long_so();
   return Event(impl_, s.drain_failed, s.expected_target,
-               static_cast<const void*>(&s.dev.impl()),
+               s.dev.impl().device_uid,
                lso.sm_base, lso.sm_idx, lso.so_idx);
 }
 
@@ -1478,7 +1491,7 @@ void Stream::wait(const Event& ev) {
     return;
   }
   // Cross-device fallback: host wait on producer Event.
-  if (ev.dev_tag_ != static_cast<const void*>(&self.dev.impl())) {
+  if (ev.device_uid_ != self.dev.impl().device_uid) {
     src->wait_target(ev.target_, 10'000'000ULL);
     return;
   }

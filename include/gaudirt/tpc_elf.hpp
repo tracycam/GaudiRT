@@ -40,6 +40,7 @@ class TpcKernel {
  private:
   friend struct TpcKernelAccess;
   std::shared_ptr<Buffer> code_buf_;
+  uint64_t device_uid_ = 0;
   size_t code_size_ = 0;
   bool small_vlm_ = false;
 };

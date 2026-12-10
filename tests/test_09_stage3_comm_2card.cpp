@@ -303,6 +303,138 @@ void run_test1_hw_stream_wait(const Device& dev, ops::KernelCache& cache) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Test 1b: Unified L0 Cross-Device Handle Ownership Invariant (device_uid)
+//   Verifies Stream::launch(GraphExec), Stream::tpc(TpcKernel), and Graph::compile(dev)
+//   reject cross-device handles BEFORE emitting any command while preserving same-device
+//   multi-stream (compute0 -> compute1) replay.
+// -----------------------------------------------------------------------------
+void run_test1b_cross_device_handle_guards(const Device& dev0, const Device& dev1,
+                                           ops::KernelCache& cache0,
+                                           ops::KernelCache& cache1) {
+  std::printf("\n[Test 1b] Cross-device L0 handle ownership guards (GraphExec, TpcKernel, Graph::compile)\n");
+  Stream s0_c0(dev0, StreamKind::Compute, 0);
+  Stream s0_c1(dev0, StreamKind::Compute, 1);
+  Stream s1_c0(dev1, StreamKind::Compute, 0);
+
+  constexpr uint32_t T = 4u, H = 256u;
+  const size_t elems = static_cast<size_t>(T) * H;
+  const auto h_x = make_bf16_data(elems, 901u, 0.5f);
+  const auto h_g = make_bf16_data(H, 902u, 0.25f);
+  std::vector<uint16_t> h_g_pos = h_g;
+  for (auto& v : h_g_pos) v = f32_to_bf16(1.0f + bf16_to_f32(v));
+
+  Buffer d0_x = dev0.alloc_hbm(elems * 2u, 256u);
+  Buffer d0_g = dev0.alloc_hbm(H * 2u, 256u);
+  Buffer d0_out = dev0.alloc_hbm(elems * 2u, 256u);
+  Buffer d1_out = dev1.alloc_hbm(elems * 2u, 256u);
+  dev0.copy_h2d(d0_x.addr(), h_x.data(), d0_x.size);
+  dev0.copy_h2d(d0_g.addr(), h_g_pos.data(), d0_g.size);
+
+  // 1. Pure-compute GraphExec compiled on dev0 -> MUST reject launch on dev1!
+  s0_c0.begin_capture();
+  ops::rms_norm(s0_c0, cache0, d0_x.addr(), d0_g.addr(), d0_out.addr(), T, H, 1e-6f);
+  GraphExec exec0 = s0_c0.end_capture();
+
+  fill_bf16_nan(dev0, d0_out);
+  fill_bf16_nan(dev1, d1_out);
+  bool threw_wrong_dev_launch = false;
+  try {
+    s1_c0.launch(exec0);
+  } catch (const std::invalid_argument&) {
+    threw_wrong_dev_launch = true;
+  }
+  if (!threw_wrong_dev_launch) {
+    throw std::runtime_error("Test 1b: dev1 stream accepted pure-compute GraphExec compiled on dev0");
+  }
+  // Output NaN sentinels on BOTH devices MUST remain untouched!
+  std::vector<uint16_t> s0_chk(elems), s1_chk(elems);
+  dev0.copy_d2h(s0_chk.data(), d0_out.addr(), d0_out.size);
+  dev1.copy_d2h(s1_chk.data(), d1_out.addr(), d1_out.size);
+  for (size_t i = 0; i < elems; ++i) {
+    if (s0_chk[i] != kBf16NaN || s1_chk[i] != kBf16NaN) {
+      throw std::runtime_error("Test 1b: wrong-device launch mutated output sentinel");
+    }
+  }
+
+  // Same GraphExec MUST succeed on dev0 compute0 AND on dev0 compute1 with identical output!
+  s0_c0.launch(exec0);
+  s0_c0.sync();
+  std::vector<uint16_t> out_c0(elems);
+  dev0.copy_d2h(out_c0.data(), d0_out.addr(), d0_out.size);
+
+  fill_bf16_nan(dev0, d0_out);
+  s0_c1.launch(exec0);
+  s0_c1.sync();
+  std::vector<uint16_t> out_c1(elems);
+  dev0.copy_d2h(out_c1.data(), d0_out.addr(), d0_out.size);
+  if (count_bit_diffs(out_c0, out_c1) != 0u) {
+    throw std::runtime_error("Test 1b: dev0 compute0 vs compute1 replay mismatch");
+  }
+  size_t bad_fin = 0;
+  if (!check_all_finite_bf16(out_c0.data(), out_c0.size(), &bad_fin)) {
+    throw std::runtime_error("Test 1b: non-finite output after valid dev0 replay");
+  }
+
+  // 2. Cross-device TpcKernel guards: Eager Stream::tpc, Capture Stream::tpc, & Graph::compile(dev1)
+  const TpcKernel& kern_dev0 = cache0.load_aot("norm/rms_norm_bf16");
+  (void)cache1;
+  const std::vector<TensorDesc> dummy_tds = {
+      TensorDesc::read(d0_x.addr(), DType::BF16, {H, T, 1u, 1u, 1u}),
+      TensorDesc::read(d0_g.addr(), DType::BF16, {H, 1u, 1u, 1u, 1u}),
+      TensorDesc::write(d0_out.addr(), DType::BF16, {H, T, 1u, 1u, 1u}),
+  };
+  TpcLaunchParams lp{};
+  lp.grid = {1u, T, 1u, 1u, 1u};
+  lp.box = {1u, T, 1u, 1u, 1u};
+  lp.srfs = {SrfArg(H), SrfArg(T), SrfArg::f32(1e-6f), SrfArg::f32(0.0f)};
+
+  // 2a. Eager wrong-device TpcKernel on dev1 stream
+  bool threw_eager_tpc = false;
+  try {
+    s1_c0.tpc(kern_dev0, dummy_tds, lp);
+  } catch (const std::invalid_argument&) {
+    threw_eager_tpc = true;
+  }
+  if (!threw_eager_tpc) {
+    throw std::runtime_error("Test 1b: dev1 eager Stream::tpc accepted dev0 TpcKernel");
+  }
+
+  // 2b. Capture wrong-device TpcKernel on dev1 stream (fails atomically with 0 ops recorded)
+  s1_c0.begin_capture();
+  bool threw_cap_tpc = false;
+  try {
+    s1_c0.tpc(kern_dev0, dummy_tds, lp);
+  } catch (const std::invalid_argument&) {
+    threw_cap_tpc = true;
+  }
+  const size_t cap_tpc_after = s1_c0.captured_tpc_ops();
+  s1_c0.abort_capture();
+  if (!threw_cap_tpc || cap_tpc_after != 0u) {
+    throw std::runtime_error("Test 1b: dev1 capture Stream::tpc accepted dev0 TpcKernel or mutated capture");
+  }
+
+  // 2c. Standalone Graph::add_tpc(kern_dev0) -> Graph::compile(dev1) MUST throw; compile(dev0) OK!
+  Graph g_tpc;
+  g_tpc.add_tpc(kern_dev0, dummy_tds, lp);
+  bool threw_compile = false;
+  try {
+    (void)g_tpc.compile(dev1);
+  } catch (const std::invalid_argument&) {
+    threw_compile = true;
+  }
+  if (!threw_compile) {
+    throw std::runtime_error("Test 1b: Graph::compile(dev1) accepted Graph with dev0 TpcKernel");
+  }
+  GraphExec exec_ok = g_tpc.compile(dev0);
+  if (!exec_ok) {
+    throw std::runtime_error("Test 1b: Graph::compile(dev0) unexpectedly failed");
+  }
+
+  std::printf("  [PASS] Cross-device GraphExec launch, Eager/Capture TpcKernel, and Graph::compile rejected "
+              "(sentinels untouched; same-device compute0 & compute1 replay bit-exact!)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -327,6 +459,7 @@ int main(int argc, char** argv) {
     // Test 1: Single-card hardware Stream::wait(Event) on Mod 0 (mod0)
     // -------------------------------------------------------------------------
     run_test1_hw_stream_wait(*dev0, cache0);
+    run_test1b_cross_device_handle_guards(*dev0, *dev1, cache0, cache1);
 
     // Prepare shared inputs so both ranks compute exact known FP64 references.
     struct LayerCase {
@@ -341,6 +474,7 @@ int main(int argc, char** argv) {
 
     ThreadOob oob(2u);
     std::exception_ptr thread_err[2]{};
+    const GraphExec* shared_composite_graph[2]{nullptr, nullptr};
     std::vector<uint16_t> rank_eager_out[2][3];
     std::vector<uint16_t> rank_graph_out[2][3];
     std::vector<uint16_t> rank_hotA_out[2];
@@ -556,6 +690,46 @@ int main(int argc, char** argv) {
 
           fill_bf16_nan(dev, d_mid);
           fill_bf16_nan(dev, d_out);
+
+          // Cross-device composite GraphExec ownership check on case 0:
+          // launching peer's composite (Compute + Comm) GraphExec on our stream MUST throw
+          // before submitting a single Compute or Comm command or touching sentinels!
+          if (ci == 0) {
+            shared_composite_graph[rank] = &g_layer;
+            oob.barrier(rank);
+            const CommStats st_before = comm->stats();
+            bool threw_wrong_comp = false;
+            try {
+              compute.launch(*shared_composite_graph[rank ^ 1u]);
+            } catch (const std::invalid_argument&) {
+              threw_wrong_comp = true;
+            }
+            const CommStats st_after = comm->stats();
+            if (!threw_wrong_comp) {
+              throw std::runtime_error(
+                  "Test 3b: Stream::launch accepted peer device's composite GraphExec");
+            }
+            if (st_after.num_all_reduces != st_before.num_all_reduces ||
+                st_after.total_scal_submits != st_before.total_scal_submits) {
+              throw std::runtime_error(
+                  "Test 3b: wrong-device composite launch mutated CommStats");
+            }
+            std::vector<uint16_t> mid_chk(n_mid), out_chk(n_mid);
+            dev.copy_d2h(mid_chk.data(), d_mid.addr(), d_mid.size);
+            dev.copy_d2h(out_chk.data(), d_out.addr(), d_out.size);
+            for (size_t i = 0; i < n_mid; ++i) {
+              if (mid_chk[i] != kBf16NaN || out_chk[i] != kBf16NaN) {
+                throw std::runtime_error(
+                    "Test 3b: wrong-device composite launch corrupted output/mid NaN sentinel");
+              }
+            }
+            oob.barrier(rank);
+            shared_composite_graph[rank] = nullptr;
+            if (rank == 0) {
+              std::printf("    [OK] Cross-device composite GraphExec rejected (0 submits, sentinels intact)\n");
+            }
+          }
+
           oob.barrier(rank);
           compute.launch(g_layer);
           compute.sync();

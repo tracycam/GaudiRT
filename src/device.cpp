@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/device.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -196,7 +197,9 @@ Stream& Device::Impl::get_sys_rx(const Device& dev) const {
 Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 std::unique_ptr<Device> Device::open(uint32_t module_id) {
+  static std::atomic<uint64_t> g_next_device_uid{1};
   auto impl = std::make_unique<Impl>();
+  impl->device_uid = g_next_device_uid.fetch_add(1, std::memory_order_relaxed);
   impl->props.module_id = module_id;
 
   impl->fd = hlthunk_open_by_module_id(module_id);
