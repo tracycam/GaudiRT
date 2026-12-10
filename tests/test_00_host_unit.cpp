@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "comm/comm_inbox_vliw.hpp"
 #include "comm/comm_protocol.hpp"
 #include "gaudirt/mme_desc.hpp"
 #include "hazard_engine.hpp"
@@ -2162,6 +2163,28 @@ int main() {
             covered_rows += op.rows;
           }
           CHECK(covered_rows == static_cast<uint64_t>(test_rows));
+        }
+        // 1-RTT Direct-Inbox VLIW kernel emission (all world_size 2..8, all ranks, inplace & oop)
+        {
+          for (uint32_t ws = 2u; ws <= 8u; ++ws) {
+            for (uint32_t r = 0u; r < ws; ++r) {
+              // Verify peer_slot_for is a strict bijection onto [0 .. ws - 2].
+              std::vector<uint8_t> seen(ws - 1u, 0u);
+              for (uint32_t p = 0u; p < ws; ++p) {
+                if (p == r) continue;
+                const uint32_t ps = peer_slot_for(r, p);
+                CHECK(ps < ws - 1u && seen[ps] == 0u);
+                seen[ps] = 1u;
+              }
+              for (bool ip : {true, false}) {
+                const auto code = emit_comm_inbox_reduce_bf16_vliw(ws, r, ip);
+                CHECK(!code.empty() && (code.size() % 32u) == 0u && code.size() < 4096u);
+              }
+            }
+          }
+          CHECK(throws_invalid([] { (void)emit_comm_inbox_reduce_bf16_vliw(1u, 0u, true); }));
+          CHECK(throws_invalid([] { (void)emit_comm_inbox_reduce_bf16_vliw(9u, 0u, true); }));
+          CHECK(throws_invalid([] { (void)emit_comm_inbox_reduce_bf16_vliw(4u, 4u, false); }));
         }
       }
     }

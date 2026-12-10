@@ -1777,9 +1777,10 @@ int main(int argc, char** argv) {
             for (int e = 0; e < 1023; ++e) {
               compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
             }
+            // Out-of-place AllToAll requires 1 local EDMA op -> must reject BEFORE require_disjoint().
             bool threw_edma_budget = false;
             try {
-              comm->all_reduce(compute1, p_s, p_r, kSmallCnt, DType::BF16, ReduceOp::Sum);
+              comm->all_to_all(compute1, p_s, p_r, kSmallCnt / 2u, DType::BF16);
             } catch (const std::runtime_error&) {
               threw_edma_budget = true;
             }

@@ -70,6 +70,8 @@ struct CommStep {
   size_t recv_bytes = 0;  // exact byte span written by NIC on `recv`
   DType dtype = DType::BF16;
   ReduceOp op = ReduceOp::Sum;
+  bool use_small_inbox = false;
+  uint8_t small_inbox_slot = 0;  // Fixed capture-time ring slot (0..kNumSyncSlots-1) -> 0 PatchSlots, 100% HBM descriptors!
   std::vector<int32_t> wait_steps;  // Fork / predecessor step indices to hardware-wait on before launch
 };
 
@@ -129,6 +131,14 @@ struct CommInternalAccess {
                                        size_t count, DType dtype, ReduceOp op,
                                        const detail::LongSoRef* wait_refs,
                                        size_t num_wait_refs);
+  static Event enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
+                                         uint64_t send_addr, uint64_t recv_addr,
+                                         size_t count, DType dtype, ReduceOp op,
+                                         const detail::LongSoRef* wait_refs,
+                                         size_t num_wait_refs,
+                                         int32_t fixed_slot);
+  static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
+                                        const detail::LongSoRef& lso);
   static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
   static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
                                 Stream& compute_stream,
@@ -240,9 +250,11 @@ struct Device::Impl {
 
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
+  static constexpr size_t kPersistentDmaStageBytes = 1024u * 1024u;
   mutable std::mutex dma_mu;
   mutable std::unique_ptr<Stream> sys_tx;
   mutable std::unique_ptr<Stream> sys_rx;
+  mutable HostBuffer dma_stage;
 
   void acquire_stream_slot(int slot, const char* name) const;
   int acquire_first_free_comm_slot() const;
@@ -258,6 +270,7 @@ struct Device::Impl {
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256) const;
   Stream& get_sys_tx(const Device& dev) const;
   Stream& get_sys_rx(const Device& dev) const;
+  HostBuffer& get_dma_stage(const Device& dev) const;
 };
 
 // Packed binary blobs + ECB dispatch metadata produced by Graph::compile() and Eager ops.

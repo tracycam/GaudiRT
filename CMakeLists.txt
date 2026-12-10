@@ -35,6 +35,7 @@ add_executable(test_00_host_unit
   tests/test_00_host_unit.cpp
   src/mme_desc.cpp
   src/hw/sync_pool.cpp
+  src/ops/vliw/vliw_program.cpp
 )
 target_include_directories(test_00_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -111,6 +112,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/mme_desc.cpp
     src/graph.cpp
     src/hw/sync_pool.cpp
+    src/ops/vliw/vliw_program.cpp
     src/comm/hbl_transport.cpp
     src/comm/comm.cpp
   )
@@ -143,7 +145,6 @@ if(GAUDIRT_BUILD_DEVICE)
   add_library(gaudirt_ops SHARED
     src/ops/sha256.cpp
     src/ops/codegen.cpp
-    src/ops/vliw/vliw_program.cpp
     src/ops/vliw/vliw_dag.cpp
     src/ops/vliw/gaudi2_vliw_math.cpp
     src/ops/vliw/codegen_vliw_backend.cpp

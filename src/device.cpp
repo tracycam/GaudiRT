@@ -208,6 +208,13 @@ Stream& Device::Impl::get_sys_rx(const Device& dev) const {
   return *sys_rx;
 }
 
+HostBuffer& Device::Impl::get_dma_stage(const Device& dev) const {
+  if (!dma_stage) {
+    dma_stage = dev.alloc_host_pinned(kPersistentDmaStageBytes);
+  }
+  return dma_stage;
+}
+
 // -----------------------------------------------------------------------------
 // Device
 // -----------------------------------------------------------------------------
@@ -344,6 +351,8 @@ Device::~Device() {
     scal_destroy(impl_->scal);
     impl_->scal = nullptr;
   }
+  // Unmap persistent pinned DMA staging buffer after SCAL teardown and before closing fd.
+  impl_->dma_stage.reset();
   if (impl_->fd >= 0) {
     hlthunk_close(impl_->fd);
     impl_->fd = -1;
@@ -389,6 +398,15 @@ Stream Device::create_stream(StreamKind kind, uint32_t index) const {
 void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
                       size_t bytes) const {
   if (bytes == 0) return;
+  if (bytes <= Impl::kPersistentDmaStageBytes) {
+    std::lock_guard<std::mutex> lk(impl_->dma_mu);
+    HostBuffer& stage = impl_->get_dma_stage(*this);
+    std::memcpy(stage.host_ptr, src_host, bytes);
+    Stream& tx = impl_->get_sys_tx(*this);
+    tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+    tx.sync();
+    return;
+  }
   auto stage = alloc_host_pinned(bytes);
   std::memcpy(stage.host_ptr, src_host, bytes);
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
@@ -399,6 +417,15 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
 
 void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
   if (bytes == 0) return;
+  if (bytes <= Impl::kPersistentDmaStageBytes) {
+    std::lock_guard<std::mutex> lk(impl_->dma_mu);
+    HostBuffer& stage = impl_->get_dma_stage(*this);
+    Stream& rx = impl_->get_sys_rx(*this);
+    rx.copy_d2h(stage.dev_addr, src_dev, bytes);
+    rx.sync();
+    std::memcpy(dst_host, stage.host_ptr, bytes);
+    return;
+  }
   auto stage = alloc_host_pinned(bytes);
   {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);

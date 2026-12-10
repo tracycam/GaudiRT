@@ -1655,12 +1655,19 @@ void Stream::launch(const GraphExec& exec) {
   // and true hardware Compute || Comm concurrency across Fork-Join regions.
   std::array<detail::LongSoRef, kMaxCompositeTotalSteps> step_long_so{};
   std::array<Event, kMaxCompositeTotalSteps> step_comm_ev{};
+  std::array<int32_t, kMaxCompositeTotalSteps> step_inbox_comm_idx{};
+  step_inbox_comm_idx.fill(-1);
 
   for (size_t i = 0; i < ex.steps.size(); ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       launch_single_compute_seg(*step.compute_seg, exec_sp);
       step_long_so[i] = s.current_long_so();
+      if (step_inbox_comm_idx[i] >= 0) {
+        const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
+        CommInternalAccess::record_inbox_consumer_lso(
+            resolved_comms[ci].comm_sp, step_long_so[i]);
+      }
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
       detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
@@ -1674,11 +1681,26 @@ void Stream::launch(const GraphExec& exec) {
       if (!waits_on_in_graph_compute) {
         wait_refs.merge_from(entry_frontier);
       }
-      Event ev_comm = CommInternalAccess::enqueue_comm_step_async(
-          resolved_comms[i].comm_sp, step.comm_step.kind,
-          resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
-          step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
-          wait_refs.data(), wait_refs.size());
+      Event ev_comm;
+      if (step.comm_step.use_small_inbox) {
+        ev_comm = CommInternalAccess::enqueue_small_inbox_async(
+            resolved_comms[i].comm_sp,
+            resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
+            step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
+            wait_refs.data(), wait_refs.size(),
+            static_cast<int32_t>(step.comm_step.small_inbox_slot));
+        for (size_t j = i + 1u; j < ex.steps.size(); ++j) {
+          if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
+          step_inbox_comm_idx[j] = static_cast<int32_t>(i);
+          break;
+        }
+      } else {
+        ev_comm = CommInternalAccess::enqueue_comm_step_async(
+            resolved_comms[i].comm_sp, step.comm_step.kind,
+            resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
+            step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
+            wait_refs.data(), wait_refs.size());
+      }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
     } else {

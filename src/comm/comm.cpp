@@ -22,6 +22,7 @@
 #include <immintrin.h>
 #endif
 
+#include "comm/comm_inbox_vliw.hpp"
 #include "comm/comm_protocol.hpp"
 #include "comm/hbl_transport.hpp"
 #include "internal.hpp"
@@ -36,6 +37,34 @@ constexpr uint32_t kMaxWorldSize = 8u;
 constexpr size_t kNumSyncSlots = 8u;
 constexpr uint32_t kQpWqSize = 512u;
 constexpr uint32_t kRtrMsgBytes = 16u;
+// Small-message 1-RTT Direct-Inbox BF16 AllReduce (zero RTR, zero AG, FP32 deterministic sum).
+constexpr size_t kSmallArMaxBytes = 65536u;
+constexpr uint32_t kSmallArStrideElems = static_cast<uint32_t>(kSmallArMaxBytes / 2u);
+constexpr size_t kSmallArSingleLinkBytes = 16384u;
+
+template <typename T, size_t InlineCap>
+struct SmallVec {
+  std::array<T, InlineCap> buf{};
+  size_t len = 0u;
+  std::vector<T> overflow;
+
+  void push_back(const T& v) {
+    if (overflow.empty() && len < InlineCap) {
+      buf[len++] = v;
+    } else {
+      if (overflow.empty()) {
+        overflow.reserve(InlineCap * 2u);
+        overflow.insert(overflow.end(), buf.begin(), buf.begin() + static_cast<ptrdiff_t>(len));
+      }
+      overflow.push_back(v);
+    }
+  }
+  const T* data() const noexcept { return overflow.empty() ? buf.data() : overflow.data(); }
+  size_t size() const noexcept { return overflow.empty() ? len : overflow.size(); }
+  bool empty() const noexcept { return size() == 0u; }
+  const T* begin() const noexcept { return data(); }
+  const T* end() const noexcept { return data() + size(); }
+};
 
 inline void host_wqe_sfence() noexcept {
   std::atomic_thread_fence(std::memory_order_release);
@@ -109,6 +138,7 @@ struct HandshakePacket {
   // qpn[peer_rank][link] = local QP number created to talk to `peer_rank` on link `link`.
   uint32_t qpn[kMaxWorldSize][3]{};
   uint64_t rtr_dummy_va = 0;
+  uint64_t inbox_va = 0;
   uint64_t rtr_sob_addr[kNumSyncSlots]{};
   uint64_t p1_sob_addr[kNumSyncSlots]{};
   uint64_t p2_sob_addr[kNumSyncSlots]{};
@@ -135,6 +165,7 @@ struct Comm::Impl {
     int num_links = 0;
     std::array<detail::QpLink, 3> links{};
     uint64_t rtr_dummy_va = 0;
+    uint64_t inbox_va = 0;
     std::array<uint64_t, kNumSyncSlots> rtr_sob_addr{};
     std::array<uint64_t, kNumSyncSlots> p1_sob_addr{};
     std::array<uint64_t, kNumSyncSlots> p2_sob_addr{};
@@ -165,6 +196,16 @@ struct Comm::Impl {
   std::array<PeerConn, kMaxWorldSize> peers{};
 
   Buffer rtr_dummy_buf;
+  // Pre-allocated ring inbox for 1-RTT small-message BF16 AllReduce:
+  // [kNumSyncSlots, world_size - 1, kSmallArMaxBytes] bytes.
+  Buffer inbox_buf;
+  TpcKernel small_ar_inplace_kern;
+  TpcKernel small_ar_oop_kern;
+  // Most recent Compute-stream Long SO that consumed an inbox slot on this rank.
+  // Merged into the very next collective's hardware wait frontier so even arbitrary
+  // cross-stream mixtures (Compute 0 -> Compute 1 / comm.stream()) strictly order
+  // inbox consumption before any peer can advance by 2 rounds and reuse a slot.
+  detail::LongSoRef prev_inbox_consumer_lso{};
   // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
   detail::QuarantineSlot<QuarantinedStream> rtr_quarantine_slot;
 
@@ -177,6 +218,14 @@ struct Comm::Impl {
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> posted_wqes{};
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> retired_wqes{};
   uint64_t seq = 0;
+  // Last sync slot [0..kNumSyncSlots-1] used by any collective on this Comm (-1 = none).
+  // Any small-inbox collective with `slot != last_used_slot` is mathematically race-free
+  // without Phase 0 RTR because every peer's arrival in the intervening round proves its
+  // prior TPC inbox consumption completed. Only back-to-back reuse of the exact same slot
+  // (e.g. single-AR GraphExec replayed repeatedly) emits a 16B Phase 0 RTR.
+  int32_t last_used_slot = -1;
+  uint64_t capture_slot_graph_id = 0;
+  uint32_t capture_slot_cursor = 0;
 
   detail::RegisteredBufferTable reg_table;
   CommStats stats{};
@@ -230,6 +279,7 @@ struct Comm::Impl {
           } catch (...) {
           }
           rtr_dummy_buf.reset();
+          inbox_buf.reset();
         },
         [&]() noexcept {
           gp_mon = {};
@@ -240,6 +290,7 @@ struct Comm::Impl {
             }
           }
           rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
+          rtr_quarantine_slot.bundle().hbm_ring = std::move(inbox_buf);
           dev.impl().quarantine_stream(rtr_quarantine_slot);
           StreamInternalAccess::fault_and_quarantine(comm_stream);
         });
@@ -364,10 +415,11 @@ struct Comm::Impl {
     }
   }
 
+  template <typename DbContainer>
   static void write_wqe(detail::QpLink& ql, uint64_t lva, uint64_t rva, uint32_t bytes,
                         uint64_t rsob_addr, uint32_t red_cfg,
                         uint64_t local_ack_sob_addr,
-                        std::vector<PendingDb>& dbs) noexcept {
+                        DbContainer& dbs) {
     const uint32_t idx = ql.sq_pi & ql.wq_mask;
     const detail::Gaudi2SqWqe sq = detail::encode_sq_wqe_sob(
         idx, lva, rva, bytes, rsob_addr, detail::encode_sob_add(1, false), red_cfg);
@@ -387,11 +439,162 @@ struct Comm::Impl {
     dbs.push_back(PendingDb{ql.db_lbu, ql.sq_pi, ql.local_qpn});
   }
 
-  void ring_dbs_on_comm_arc(const std::vector<PendingDb>& dbs) {
+  template <typename DbContainer>
+  void ring_dbs_on_comm_arc(const DbContainer& dbs) {
     for (const auto& db : dbs) {
       StreamInternalAccess::emit_lbw_write(comm_stream, db.db_lbu + 0ULL, db.sq_pi);
       StreamInternalAccess::emit_lbw_write(comm_stream, db.db_lbu + 4ULL, db.qpn);
     }
+  }
+
+  void emit_comm_wait_frontier(const detail::LongSoRef* wait_refs, size_t num_wait_refs) {
+    detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> merged;
+    for (size_t wi = 0u; wi < num_wait_refs; ++wi) {
+      merged.merge(wait_refs[wi]);
+    }
+    if (prev_inbox_consumer_lso.valid()) {
+      merged.merge(prev_inbox_consumer_lso);
+    }
+    const detail::LongSoRef self_lso = StreamInternalAccess::current_long_so(comm_stream);
+    for (size_t wi = 0u; wi < merged.size(); ++wi) {
+      const detail::LongSoRef& wref = merged.data()[wi];
+      if (!wref.valid()) continue;
+      // Same Comm stream is already strictly FIFO-ordered on hardware.
+      if (wref.sm_idx == self_lso.sm_idx && wref.so_idx == self_lso.so_idx) continue;
+      StreamInternalAccess::emit_wait_long_so(
+          comm_stream, wref, fence_dep, /*submit_now=*/false);
+    }
+  }
+
+  void emit_small_inbox_reduce_tpc(Stream& compute_stream,
+                                   AddrRef send, AddrRef recv,
+                                   size_t count, bool is_inplace,
+                                   SrfArg slot_base_srf) const {
+    const uint32_t c32 = static_cast<uint32_t>(count);
+    const uint32_t inbox_rows = static_cast<uint32_t>(kNumSyncSlots * (world_size - 1u));
+    std::vector<TensorDesc> descs;
+    descs.reserve(is_inplace ? 2u : 3u);
+    descs.push_back(TensorDesc::contiguous(
+        send, DType::BF16, is_inplace ? Access::ReadWrite : Access::Read, {c32}));
+    descs.push_back(TensorDesc::read(
+        AddrRef(inbox_buf.dev_addr), DType::BF16, {kSmallArStrideElems, inbox_rows}));
+    if (!is_inplace) {
+      descs.push_back(TensorDesc::write(recv, DType::BF16, {c32}));
+    }
+
+    const uint32_t n_tiles = (c32 + 127u) / 128u;
+    const uint32_t box_x = std::max<uint32_t>(1u, (n_tiles + 23u) / 24u);
+    TpcLaunchParams lp{};
+    lp.grid = {n_tiles, 1u, 1u, 1u, 1u};
+    lp.box = {box_x, 1u, 1u, 1u, 1u};
+    lp.srfs = {slot_base_srf};
+    lp.small_vlm = true;
+    compute_stream.tpc(is_inplace ? small_ar_inplace_kern : small_ar_oop_kern, descs, lp);
+  }
+
+  // Unified 2..8-card 1-RTT Direct-Inbox small-message BF16 AllReduce NIC push:
+  // Zero Phase 2 AllGather, zero heap allocations, and zero Phase 0 RTR whenever
+  // `slot != last_used_slot` (true for all Eager calls and all multi-AR GraphExecs).
+  // When `fixed_slot >= 0` (captured GraphExec), the TPC reducer embeds `slot_base`
+  // as an immutable constant SRF so all Compute descriptors stay in on-card HBM.
+  Event enqueue_small_inbox(uint64_t send_addr, uint64_t recv_addr,
+                            size_t count, DType dtype, ReduceOp op,
+                            const detail::LongSoRef* wait_refs,
+                            size_t num_wait_refs,
+                            int32_t fixed_slot,
+                            uint32_t* out_slot_base = nullptr) {
+    if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
+      throw std::logic_error(
+          "Comm::all_reduce: cannot execute collective while this Comm's stream() is attached to an active capture");
+    }
+    validate_collective_addrs(CommOpKind::AllReduce, send_addr, recv_addr, count, dtype, op);
+
+    const size_t slot =
+        (fixed_slot >= 0)
+            ? (static_cast<size_t>(fixed_slot) % kNumSyncSlots)
+            : static_cast<size_t>((last_used_slot + 1) % static_cast<int32_t>(kNumSyncSlots));
+    const bool need_rtr = (static_cast<int32_t>(slot) == last_used_slot);
+
+    const size_t bytes = count * 2u;
+    const int max_l = (bytes <= kSmallArSingleLinkBytes) ? 1 : 3;
+    size_t off[3]{}, len[3]{};
+    const int nl = detail::stripe_bytes(bytes, max_l, off, len);
+    const uint32_t wqes_per_peer = static_cast<uint32_t>(nl);
+
+    std::array<std::array<uint32_t, 3>, kMaxWorldSize> need_wqes{};
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      if (need_rtr) need_wqes[p][0] += 1u;
+      for (int l = 0; l < nl; ++l) {
+        need_wqes[p][static_cast<size_t>(l)] += 1u;
+      }
+    }
+    ensure_wqe_and_slot_capacity(need_wqes);
+
+    last_used_slot = static_cast<int32_t>(slot);
+    ++seq;
+    if (out_slot_base) {
+      *out_slot_base = static_cast<uint32_t>(slot * (world_size - 1u));
+    }
+
+    const detail::SobRef loc_rtr = slot_rtr_sob(slot);
+    const detail::SobRef loc_p1 = slot_p1_sob(slot);
+    const uint32_t exp_rtr = world_size - 1u;
+    const uint32_t exp_p1 = 2u * (world_size - 1u) * wqes_per_peer;
+
+    SmallVec<PendingDb, 8> dbs_p0;
+    if (need_rtr) {
+      for (uint32_t step = 1u; step < world_size; ++step) {
+        const uint32_t p = (rank + step) % world_size;
+        write_wqe(peers[p].links[0], rtr_dummy_buf.dev_addr, peers[p].rtr_dummy_va,
+                  kRtrMsgBytes, peers[p].rtr_sob_addr[slot], /*red_cfg=*/0u,
+                  /*local_ack_sob_addr=*/0u, dbs_p0);
+      }
+    }
+
+    SmallVec<PendingDb, 32> dbs_p1;
+    for (uint32_t step = 1u; step < world_size; ++step) {
+      const uint32_t p = (rank + step) % world_size;
+      const uint32_t dst_row =
+          static_cast<uint32_t>(slot * (world_size - 1u)) + detail::peer_slot_for(p, rank);
+      const uint64_t rva_base =
+          peers[p].inbox_va + static_cast<uint64_t>(dst_row) * kSmallArMaxBytes;
+      for (int l = 0; l < nl; ++l) {
+        write_wqe(peers[p].links[static_cast<size_t>(l)],
+                  send_addr + off[l], rva_base + off[l],
+                  static_cast<uint32_t>(len[l]),
+                  peers[p].p1_sob_addr[slot], /*red_cfg=*/0u,
+                  loc_p1.mmio_addr(), dbs_p1);
+      }
+    }
+    host_wqe_sfence();
+
+    emit_comm_wait_frontier(wait_refs, num_wait_refs);
+    if (need_rtr) {
+      ring_dbs_on_comm_arc(dbs_p0);
+      StreamInternalAccess::emit_wait_gp_sob(
+          comm_stream, loc_rtr, gp_mon, static_cast<uint16_t>(exp_rtr), fence_rtr,
+          /*auto_dec=*/true, /*submit_now=*/false);
+    }
+    ring_dbs_on_comm_arc(dbs_p1);
+    StreamInternalAccess::emit_wait_gp_sob(
+        comm_stream, loc_p1, gp_mon, static_cast<uint16_t>(exp_p1), fence_p1,
+        /*auto_dec=*/true, /*submit_now=*/false);
+
+    const uint64_t target = StreamInternalAccess::bump_comm_target_and_signal(comm_stream);
+
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      for (int l = 0; l < peers[p].num_links; ++l) {
+        const size_t li = static_cast<size_t>(l);
+        posted_wqes[p][li] += need_wqes[p][li];
+      }
+    }
+    inflight_rounds.push_back(RoundRecord{target, posted_wqes});
+    stats.num_all_reduces += 1u;
+    stats.num_collectives += 1u;
+    stats.total_scal_submits += 1u;
+    return comm_stream.record();
   }
 
   // Unified 1-phase (RS / AG / A2A) and 2-phase (AllReduce) direct full-mesh RDMA engine.
@@ -399,9 +602,9 @@ struct Comm::Impl {
   // Every data phase carries local RoCE ACK completion into its GP SOB so completion proves
   // BOTH remote arrival into local recv AND full local NIC retirement of send reads.
   Event enqueue_phases(CommOpKind kind,
-                       const std::vector<PeerTransfer>& p1_xfers,
+                       const SmallVec<PeerTransfer, 8>& p1_xfers,
                        uint32_t p1_rx_wqes,
-                       const std::vector<PeerTransfer>& p2_xfers,
+                       const SmallVec<PeerTransfer, 8>& p2_xfers,
                        uint32_t p2_rx_wqes,
                        const detail::LongSoRef* wait_refs,
                        size_t num_wait_refs) {
@@ -450,7 +653,9 @@ struct Comm::Impl {
 
     ensure_wqe_and_slot_capacity(need_wqes);
 
-    const size_t slot = static_cast<size_t>(seq % kNumSyncSlots);
+    const size_t slot =
+        static_cast<size_t>((last_used_slot + 1) % static_cast<int32_t>(kNumSyncSlots));
+    last_used_slot = static_cast<int32_t>(slot);
     ++seq;
 
     const detail::SobRef loc_rtr = slot_rtr_sob(slot);
@@ -458,10 +663,8 @@ struct Comm::Impl {
     const detail::SobRef loc_p2  = slot_p2_sob(slot);
 
     const auto wqe_t0 = std::chrono::steady_clock::now();
-    std::vector<PendingDb> dbs_p0, dbs_p1, dbs_p2;
-    dbs_p0.reserve(exp_rtr);
-    dbs_p1.reserve(p1_tx_wqes);
-    dbs_p2.reserve(p2_tx_wqes);
+    SmallVec<PendingDb, 8> dbs_p0;
+    SmallVec<PendingDb, 32> dbs_p1, dbs_p2;
 
     // Phase 0: 16B RTR to all peers in cyclic order -> peer rtr_sob[slot] += 1.
     for (uint32_t step = 1u; step < world_size; ++step) {
@@ -517,15 +720,7 @@ struct Comm::Impl {
         std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
 
     // Emit the entire autonomous collective into this Comm's scaleout_send ARC CCB (1 SCAL submit!).
-    const detail::LongSoRef self_lso = StreamInternalAccess::current_long_so(comm_stream);
-    for (size_t wi = 0u; wi < num_wait_refs; ++wi) {
-      const detail::LongSoRef& wref = wait_refs[wi];
-      if (!wref.valid()) continue;
-      // Same Comm stream is already strictly FIFO-ordered on hardware.
-      if (wref.sm_idx == self_lso.sm_idx && wref.so_idx == self_lso.so_idx) continue;
-      StreamInternalAccess::emit_wait_long_so(
-          comm_stream, wref, fence_dep, /*submit_now=*/false);
-    }
+    emit_comm_wait_frontier(wait_refs, num_wait_refs);
 
     ring_dbs_on_comm_arc(dbs_p0);
     StreamInternalAccess::emit_wait_gp_sob(
@@ -578,15 +773,13 @@ struct Comm::Impl {
     validate_collective_addrs(kind, send_addr, recv_addr, count, dtype, op);
 
     const size_t eb = dtype_size(dtype);
-    std::vector<PeerTransfer> p1_xfers, p2_xfers;
+    SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
     uint32_t p1_rx_wqes = 0u, p2_rx_wqes = 0u;
-    p1_xfers.reserve(world_size - 1u);
 
     if (kind == CommOpKind::AllReduce) {
       size_t off[8]{}, len[8]{};
       detail::split_chunks_bf16(count, world_size, off, len);
       const size_t total_bytes = count * 2u;
-      p2_xfers.reserve(world_size - 1u);
 
       const uint32_t w_own = detail::count_striped_wqes(len[rank], 3);
       for (uint32_t step = 1u; step < world_size; ++step) {
@@ -803,6 +996,12 @@ struct Comm::Impl {
           std::string(name) + ": requires a Compute stream or Comm::stream()");
     }
 
+    const bool use_small_inbox =
+        (kind == CommOpKind::AllReduce &&
+         stream.kind() == StreamKind::Compute &&
+         dtype == DType::BF16 && op == ReduceOp::Sum &&
+         count > 0u && send_bytes <= kSmallArMaxBytes);
+
     // 2. Compute Stream Capture -> composite single GraphExec (supports PatchSlot hot-patching!).
     if (stream.is_capturing()) {
       const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(stream);
@@ -823,17 +1022,19 @@ struct Comm::Impl {
           throw std::invalid_argument(
               "Disjointness violation: overlapping intervals within the same address domain");
         }
-        sc = prepare_self_copy(is_canonical_inplace, send, recv,
-                               self_src_off, self_dst_off, self_copy_bytes, name);
-        if (sc.needed) {
-          // Joining an existing same-graph Comm frontier seals the current segment first.
-          const bool will_join_before_edma =
-              (comm_att_gid == comp_gid &&
-               StreamInternalAccess::comm_has_unjoined_frontier(stream, comm_stream));
-          const size_t cur_edma =
-              will_join_before_edma ? 0u : StreamInternalAccess::pending_edma_ops(stream);
-          if (cur_edma + sc.edma_ops > 1023u) {
-            throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+        if (!use_small_inbox) {
+          sc = prepare_self_copy(is_canonical_inplace, send, recv,
+                                 self_src_off, self_dst_off, self_copy_bytes, name);
+          if (sc.needed) {
+            // Joining an existing same-graph Comm frontier seals the current segment first.
+            const bool will_join_before_edma =
+                (comm_att_gid == comp_gid &&
+                 StreamInternalAccess::comm_has_unjoined_frontier(stream, comm_stream));
+            const size_t cur_edma =
+                will_join_before_edma ? 0u : StreamInternalAccess::pending_edma_ops(stream);
+            if (cur_edma + sc.edma_ops > 1023u) {
+              throw std::runtime_error("Graph exceeds 1023 EDMA virtual SOB limit");
+            }
           }
         }
       }
@@ -862,7 +1063,23 @@ struct Comm::Impl {
       step.recv_bytes = recv_bytes;
       step.dtype = dtype;
       step.op = op;
-      StreamInternalAccess::record_captured_comm_step(stream, comm_stream, std::move(step));
+      if (use_small_inbox) {
+        if (capture_slot_graph_id != comp_gid) {
+          capture_slot_graph_id = comp_gid;
+          capture_slot_cursor = 0u;
+        }
+        const uint32_t fixed_slot =
+            capture_slot_cursor % static_cast<uint32_t>(kNumSyncSlots);
+        const uint32_t slot_base = fixed_slot * (world_size - 1u);
+        step.use_small_inbox = true;
+        step.small_inbox_slot = fixed_slot;
+        StreamInternalAccess::record_captured_comm_step(stream, comm_stream, std::move(step));
+        ++capture_slot_cursor;
+        emit_small_inbox_reduce_tpc(stream, send, recv, count, is_canonical_inplace,
+                                    SrfArg(slot_base));
+      } else {
+        StreamInternalAccess::record_captured_comm_step(stream, comm_stream, std::move(step));
+      }
       return;
     }
 
@@ -876,6 +1093,26 @@ struct Comm::Impl {
           ": cannot execute collective while this Comm's stream() is attached to an active capture");
     }
     validate_collective_addrs(kind, send.addr, recv.addr, count, dtype, op);
+
+    if (use_small_inbox) {
+      const auto frontier = StreamInternalAccess::collect_frontier(stream);
+      uint32_t slot_base = 0u;
+      Event ev_comm = enqueue_small_inbox(
+          send.addr, recv.addr, count, dtype, op,
+          frontier.data(), frontier.size(), /*fixed_slot=*/-1, &slot_base);
+      const detail::LongSoRef comm_ref = StreamInternalAccess::event_long_so(ev_comm);
+      if (comm_ref.valid()) {
+        StreamInternalAccess::emit_wait_long_so(
+            stream, comm_ref,
+            StreamInternalAccess::hw_wait_fence_id(stream),
+            /*submit_now=*/false);
+      }
+      emit_small_inbox_reduce_tpc(
+          stream, send, recv, count, is_canonical_inplace, SrfArg(slot_base));
+      prev_inbox_consumer_lso = StreamInternalAccess::current_long_so(stream);
+      return;
+    }
+
     const SelfCopyPlan sc = prepare_self_copy(
         is_canonical_inplace, send, recv, self_src_off, self_dst_off, self_copy_bytes, name);
     if (sc.needed && sc.edma_ops > 1023u) {
@@ -925,6 +1162,23 @@ Event CommInternalAccess::enqueue_comm_step_async(const std::shared_ptr<Comm::Im
                                                   size_t num_wait_refs) {
   return impl->enqueue_collective(kind, send_addr, recv_addr, count, dtype, op,
                                   wait_refs, num_wait_refs);
+}
+
+Event CommInternalAccess::enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
+                                                    uint64_t send_addr, uint64_t recv_addr,
+                                                    size_t count, DType dtype, ReduceOp op,
+                                                    const detail::LongSoRef* wait_refs,
+                                                    size_t num_wait_refs,
+                                                    int32_t fixed_slot) {
+  return impl->enqueue_small_inbox(send_addr, recv_addr, count, dtype, op,
+                                   wait_refs, num_wait_refs, fixed_slot, nullptr);
+}
+
+void CommInternalAccess::record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
+                                                   const detail::LongSoRef& lso) {
+  if (lso.valid()) {
+    impl->prev_inbox_consumer_lso = lso;
+  }
 }
 
 void CommInternalAccess::record_trailing_compute_wait_submit(
@@ -1023,6 +1277,17 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   impl->gp_mon = sp.alloc_mon(detail::SyncDomain::NetworkDcore1, 1u);
   impl->rtr_dummy_buf = dev.alloc_hbm(64u, 256u);
   dev.memset_u32(impl->rtr_dummy_buf.dev_addr, 0u, 64u);
+  const size_t inbox_bytes = kNumSyncSlots * (cfg.world_size - 1u) * kSmallArMaxBytes;
+  impl->inbox_buf = dev.alloc_hbm(inbox_bytes, 256u);
+  dev.memset_u32(impl->inbox_buf.dev_addr, 0u, inbox_bytes);
+  {
+    const auto code_ip = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, true);
+    const auto code_oop = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, false);
+    impl->small_ar_inplace_kern =
+        TpcKernel::load_raw_text(dev, code_ip.data(), code_ip.size(), /*small_vlm=*/true);
+    impl->small_ar_oop_kern =
+        TpcKernel::load_raw_text(dev, code_oop.data(), code_oop.size(), /*small_vlm=*/true);
+  }
 
   // Zero all 3 * kNumSyncSlots GP SOBs via this Comm's scaleout_send ARC and sync once.
   for (size_t s = 0; s < kNumSyncSlots; ++s) {
@@ -1044,6 +1309,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     }
   }
   my_hs.rtr_dummy_va = impl->rtr_dummy_buf.dev_addr;
+  my_hs.inbox_va = impl->inbox_buf.dev_addr;
   for (size_t s = 0; s < kNumSyncSlots; ++s) {
     my_hs.rtr_sob_addr[s] = impl->slot_rtr_sob(s).mmio_addr();
     my_hs.p1_sob_addr[s]  = impl->slot_p1_sob(s).mmio_addr();
@@ -1059,6 +1325,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     auto& pc = impl->peers[p];
     const HandshakePacket& peer_hs = all_hs[p];
     pc.rtr_dummy_va = peer_hs.rtr_dummy_va;
+    pc.inbox_va = peer_hs.inbox_va;
     for (size_t s = 0; s < kNumSyncSlots; ++s) {
       pc.rtr_sob_addr[s] = peer_hs.rtr_sob_addr[s];
       pc.p1_sob_addr[s]  = peer_hs.p1_sob_addr[s];
