@@ -816,6 +816,10 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      if (c.stream.is_capturing()) {
+        throw std::runtime_error(
+            "grt_copy_h2d: host-to-device PDMA copy is not allowed during active Stream Capture");
+      }
       if (c.has_active_lease_overlap(dst_addr, bytes)) {
         throw std::invalid_argument(
             "grt_copy_h2d: destination overlaps an active exclusive workspace lease");
@@ -838,6 +842,10 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      if (c.stream.is_capturing()) {
+        throw std::runtime_error(
+            "grt_copy_d2h: device-to-host PDMA readback is not allowed during active Stream Capture");
+      }
       c.wait_for_readback(src_addr, bytes);
       c.dev->copy_d2h(dst, src_addr, bytes);
     }
@@ -856,6 +864,10 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      if (c.stream.is_capturing()) {
+        throw std::runtime_error(
+            "grt_memset_u32: PDMA memset is not allowed during active Stream Capture");
+      }
       if (c.has_active_lease_overlap(dst_addr, bytes)) {
         throw std::invalid_argument(
             "grt_memset_u32: destination overlaps an active exclusive workspace lease");
