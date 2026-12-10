@@ -141,6 +141,47 @@ struct UnorderedAliasPair {
   Interval b;
 };
 
+// Enforce same-domain disjointness immediately and canonicalize distinct-domain pairs.
+// Returns true iff a distinct-domain pair was appended to `dst`.
+inline bool add_disjoint_pair(const Interval& a, const Interval& b,
+                              std::vector<UnorderedAliasPair>& dst) {
+  if (a.empty() || b.empty()) return false;
+  if (a.domain == b.domain) {
+    if (a.overlaps_same_domain(b)) {
+      throw std::invalid_argument(
+          "Disjointness violation: overlapping intervals within the same address domain");
+    }
+    return false;
+  }
+  if (b.key() < a.key()) {
+    dst.push_back(UnorderedAliasPair{b, a});
+  } else {
+    dst.push_back(UnorderedAliasPair{a, b});
+  }
+  return true;
+}
+
+inline void dedup_alias_pairs(std::vector<UnorderedAliasPair>& pairs) {
+  std::sort(pairs.begin(), pairs.end(),
+            [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
+              return std::tuple_cat(x.a.key(), x.b.key()) <
+                     std::tuple_cat(y.a.key(), y.b.key());
+            });
+  pairs.erase(
+      std::unique(pairs.begin(), pairs.end(),
+                  [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
+                    return x.a.exact_same(y.a) && x.b.exact_same(y.b);
+                  }),
+      pairs.end());
+}
+
+inline void merge_dedup_alias_pairs(std::vector<UnorderedAliasPair>& dst,
+                                    const std::vector<UnorderedAliasPair>& src) {
+  if (src.empty()) return;
+  dst.insert(dst.end(), src.begin(), src.end());
+  dedup_alias_pairs(dst);
+}
+
 struct AccessRec {
   Interval region;
   EngineKind engine = EngineKind::Mme;
@@ -319,19 +360,7 @@ class HazardEngine {
   // SRAM Virtual SOBs yet whose outputs/states must remain disjoint from inputs
   // even across distinct PatchSlots). Survives SOB ordering and barrier().
   void add_disjoint_requirement(const Interval& a, const Interval& b) {
-    if (a.empty() || b.empty()) return;
-    if (a.domain == b.domain) {
-      if (a.overlaps_same_domain(b)) {
-        throw std::invalid_argument(
-            "Disjointness violation: overlapping intervals within the same address domain");
-      }
-      return;
-    }
-    if (b.key() < a.key()) {
-      forced_alias_pairs_.push_back(UnorderedAliasPair{b, a});
-    } else {
-      forced_alias_pairs_.push_back(UnorderedAliasPair{a, b});
-    }
+    (void)add_disjoint_pair(a, b, forced_alias_pairs_);
   }
 
   // Finalize the op DAG into the exact hardware wait schedule + consistent alias pairs:
@@ -436,17 +465,7 @@ class HazardEngine {
       out.alias_pairs.push_back(fp);
     }
 
-    std::sort(out.alias_pairs.begin(), out.alias_pairs.end(),
-              [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-                return std::tuple_cat(x.a.key(), x.b.key()) <
-                       std::tuple_cat(y.a.key(), y.b.key());
-              });
-    out.alias_pairs.erase(
-        std::unique(out.alias_pairs.begin(), out.alias_pairs.end(),
-                    [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-                      return x.a.exact_same(y.a) && x.b.exact_same(y.b);
-                    }),
-        out.alias_pairs.end());
+    dedup_alias_pairs(out.alias_pairs);
     return out;
   }
 
@@ -608,16 +627,7 @@ inline std::vector<UnorderedAliasPair> analyze_fork_join_races(
     }
   }
 
-  std::sort(out.begin(), out.end(),
-            [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-              return std::tuple_cat(x.a.key(), x.b.key()) <
-                     std::tuple_cat(y.a.key(), y.b.key());
-            });
-  out.erase(std::unique(out.begin(), out.end(),
-                        [](const UnorderedAliasPair& x, const UnorderedAliasPair& y) {
-                          return x.a.exact_same(y.a) && x.b.exact_same(y.b);
-                        }),
-            out.end());
+  dedup_alias_pairs(out);
   return out;
 }
 

@@ -669,6 +669,102 @@ int main(int argc, char** argv) {
 
     printf("  Test F (Per-engine {MME, TPC, EDMA} base isolation + numa_node=%d) PASS!\n",
            dev->props().numa_node);
+
+    // -------------------------------------------------------------------------
+    // Test G: Graph-wide require_disjoint() survival after record() & standalone slots
+    //   G1: gemm(A, B, C) -> record() -> require_disjoint(A, B) -> end_capture()
+    //       (A and B are read-only PatchSlots, so ONLY require_disjoint rejects A==B!)
+    //   G2: Two PatchSlots P1, P2 referenced ONLY by require_disjoint(P1, P2) ->
+    //       unbound P1 fails via patch_required, P1==P2 fails via alias guard, disjoint OK!
+    // -------------------------------------------------------------------------
+    {
+      constexpr uint32_t kBf16NaN32 = 0x7FC07FC0u;
+      auto check_all_nan = [&](uint64_t addr, size_t bytes, const char* tag) -> bool {
+        std::vector<uint32_t> h(bytes / 4u, 0u);
+        dev->copy_d2h(h.data(), addr, bytes);
+        for (uint32_t w : h) {
+          if (w != kBf16NaN32) {
+            printf("  Test %s FAIL: sentinel corrupted (got 0x%08x)\n", tag, w);
+            return false;
+          }
+        }
+        return true;
+      };
+
+      // G1: trailing require_disjoint(A, B) AFTER record() sealed the single GEMM segment!
+      stream.begin_capture();
+      AddrRef p_a = stream.param_addr(d_a0.dev_addr);
+      AddrRef p_b = stream.param_addr(d_b.dev_addr);
+      stream.gemm({p_a, p_b, d_mid.dev_addr, M, N, K,
+                   DType::BF16, DType::BF16, /*trans_b=*/true});
+      (void)stream.record();  // Seals GEMM segment before require_disjoint()!
+      stream.require_disjoint(p_a, d_a0.size, p_b, d_b.size);
+      auto ex_g1 = stream.end_capture();
+
+      dev->memset_u32(d_mid.dev_addr, kBf16NaN32, kOutBytes);
+      ex_g1.set_addr(p_a, d_a0.dev_addr);
+      ex_g1.set_addr(p_b, d_a0.dev_addr);  // Alias two read-only inputs -> MUST throw!
+      bool threw_g1 = false;
+      try {
+        stream.launch(ex_g1);
+      } catch (const std::invalid_argument&) {
+        threw_g1 = true;
+      }
+      if (!threw_g1) {
+        printf("  Test G1 FAIL: trailing require_disjoint() after record() was lost!\n");
+        return 1;
+      }
+      if (!check_all_nan(d_mid.dev_addr, kOutBytes, "G1-sentinel")) return 1;
+
+      ex_g1.set_addr(p_b, d_b.dev_addr);
+      stream.launch(ex_g1);
+      stream.sync();
+      if (!verify_bf16(d_mid.dev_addr, a0_f32, 1.0f, 0.0f, "G1-disjoint")) return 1;
+
+      // G2: Two PatchSlots referenced ONLY by require_disjoint() (zero op uses)
+      stream.begin_capture();
+      AddrRef only_p1 = stream.param_addr(0);  // initially unbound!
+      AddrRef only_p2 = stream.param_addr(0);
+      stream.gemm({d_a0.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                   DType::BF16, DType::BF16, /*trans_b=*/true});
+      (void)stream.record();
+      stream.require_disjoint(only_p1, 256u, only_p2, 256u);
+      auto ex_g2 = stream.end_capture();
+
+      dev->memset_u32(d_mid.dev_addr, kBf16NaN32, kOutBytes);
+      bool threw_g2_unbound = false;
+      try {
+        stream.launch(ex_g2);
+      } catch (const std::logic_error&) {
+        threw_g2_unbound = true;
+      }
+      if (!threw_g2_unbound) {
+        printf("  Test G2 FAIL: unbound standalone require_disjoint PatchSlot was not rejected!\n");
+        return 1;
+      }
+      if (!check_all_nan(d_mid.dev_addr, kOutBytes, "G2-unbound-sentinel")) return 1;
+
+      ex_g2.set_addr(only_p1, d_a0.dev_addr);
+      ex_g2.set_addr(only_p2, d_a0.dev_addr + 128u);  // partial overlap!
+      bool threw_g2_alias = false;
+      try {
+        stream.launch(ex_g2);
+      } catch (const std::invalid_argument&) {
+        threw_g2_alias = true;
+      }
+      if (!threw_g2_alias) {
+        printf("  Test G2 FAIL: overlapping standalone require_disjoint PatchSlots were not rejected!\n");
+        return 1;
+      }
+      if (!check_all_nan(d_mid.dev_addr, kOutBytes, "G2-alias-sentinel")) return 1;
+
+      ex_g2.set_addr(only_p2, d_a0.dev_addr + 256u);  // exact adjacent disjoint -> OK!
+      stream.launch(ex_g2);
+      stream.sync();
+      if (!verify_bf16(d_mid.dev_addr, a0_f32, 1.0f, 0.0f, "G2-disjoint")) return 1;
+
+      printf("  Test G (Graph-wide require_disjoint after record() + standalone PatchSlots) PASS!\n");
+    }
   }
 
   printf("=== TEST 04 PASSED ===\n");

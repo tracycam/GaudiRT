@@ -955,7 +955,11 @@ struct Graph::Impl {
   std::vector<uint8_t> patch_required{0};
   std::vector<uint8_t> patch_initially_bound{1};
   std::vector<uint64_t> patch_initial_bases{0};
-  std::vector<detail::SlotOffsetBounds> comm_addr_bounds{detail::SlotOffsetBounds{}};
+  // Offset bounds for non-Compute-op references (Comm steps & explicit require_disjoint()).
+  std::vector<detail::SlotOffsetBounds> extra_addr_bounds{detail::SlotOffsetBounds{}};
+  // Graph-wide unconditional disjointness contracts declared via require_disjoint().
+  // Owned by Graph::Impl (never tied to an ephemeral per-segment HazardEngine).
+  std::vector<detail::UnorderedAliasPair> graph_disjoint_pairs;
 
   void validate_addr_ref(const AddrRef& ref) const {
     if (!ref.is_patched()) return;
@@ -985,9 +989,9 @@ struct Graph::Impl {
     if (ref.is_patched()) patch_required[ref.patch_id] = 1u;
   }
 
-  void mark_comm_addr_bounds(const AddrRef& ref) {
+  void mark_extra_addr_bounds(const AddrRef& ref) {
     if (!ref.is_patched()) return;
-    auto& b = comm_addr_bounds[ref.patch_id];
+    auto& b = extra_addr_bounds[ref.patch_id];
     if (!b.has_targets) {
       b.min_offset = ref.patch_offset;
       b.max_offset = ref.patch_offset;
@@ -1093,8 +1097,8 @@ struct Graph::Impl {
 
     mark_addr_used(step.send);
     mark_addr_used(step.recv);
-    mark_comm_addr_bounds(step.send);
-    mark_comm_addr_bounds(step.recv);
+    mark_extra_addr_bounds(step.send);
+    mark_extra_addr_bounds(step.recv);
 
     RecordedSegment cseg{};
     cseg.kind = RecordedSegment::Kind::CommLaunch;
@@ -1230,7 +1234,7 @@ AddrRef Graph::param_addr(uint64_t initial_addr) {
   impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(initial_addr != 0 ? 1u : 0u);
   impl_->patch_initial_bases.push_back(initial_addr);
-  impl_->comm_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   return AddrRef(initial_addr, impl_->graph_id, pid, 0);
 }
 
@@ -1240,7 +1244,7 @@ SrfArg Graph::param_srf(uint32_t initial_val) {
   impl_->patch_required.push_back(0u);
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
-  impl_->comm_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   return SrfArg(initial_val, impl_->graph_id, pid);
 }
 
@@ -1260,7 +1264,14 @@ void Graph::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_byte
   impl_->validate_addr_ref(b);
   const detail::Interval iv_a = detail::Interval::make(a, a_bytes);
   const detail::Interval iv_b = detail::Interval::make(b, b_bytes);
-  impl_->hazard.add_disjoint_requirement(iv_a, iv_b);
+  if (detail::add_disjoint_pair(iv_a, iv_b, impl_->graph_disjoint_pairs)) {
+    // Distinct-domain pair requires runtime address resolution at launch(); mark both
+    // PatchSlots required and track their offset bounds atomically in set_addr().
+    impl_->mark_addr_used(a);
+    impl_->mark_addr_used(b);
+    impl_->mark_extra_addr_bounds(a);
+    impl_->mark_extra_addr_bounds(b);
+  }
 }
 
 void Graph::add_gemm(const GemmParams& params) {
@@ -1617,13 +1628,23 @@ GraphExec Graph::compile(const Device& dev) const {
   const bool has_trailing_compute =
       !impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty();
 
+  auto finalize_single_compute = [&](const std::vector<MmeOpRec>& mme,
+                                     const std::vector<TpcOpRec>& tpc,
+                                     const std::vector<EdmaOpRec>& edma,
+                                     const detail::HazardEngine& hz) -> GraphExec {
+    auto ex = compile_compute_segment(
+        dev, impl_->graph_id, mme, tpc, edma, hz, impl_->kernel_refs,
+        impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
+        impl_->patch_initial_bases);
+    merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
+    detail::merge_dedup_alias_pairs(ex->alias_pairs, impl_->graph_disjoint_pairs);
+    ex->addr_dirty = !ex->alias_pairs.empty();
+    return GraphExec(std::move(ex));
+  };
+
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
   if (impl_->sealed_segments.empty()) {
-    return GraphExec(compile_compute_segment(
-        dev, impl_->graph_id, impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops,
-        impl_->hazard, impl_->kernel_refs, impl_->slot_kinds,
-        impl_->patch_required, impl_->patch_initially_bound,
-        impl_->patch_initial_bases));
+    return finalize_single_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
 
   size_t num_compute_segs = 0u;
@@ -1647,11 +1668,7 @@ GraphExec Graph::compile(const Device& dev) const {
   if (num_comm_steps == 0u && num_wait_steps == 0u && num_compute_segs == 1u &&
       !has_trailing_compute) {
     const auto& seg = impl_->sealed_segments[0];
-    return GraphExec(compile_compute_segment(
-        dev, impl_->graph_id, seg.mme_ops, seg.tpc_ops, seg.edma_ops,
-        seg.hazard, impl_->kernel_refs, impl_->slot_kinds,
-        impl_->patch_required, impl_->patch_initially_bound,
-        impl_->patch_initial_bases));
+    return finalize_single_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
   }
 
   // Composite Compute + Comm GraphExec: validate compile-time multi-collective budget
@@ -1718,10 +1735,11 @@ GraphExec Graph::compile(const Device& dev) const {
   top->patch_required = impl_->patch_required;
   top->patch_bound = impl_->patch_initially_bound;
   top->patch_bases = impl_->patch_initial_bases;
-  top->addr_slot_bounds = impl_->comm_addr_bounds;
-  top->addr_dirty = false;
-  top->concurrent_alias_pairs = std::move(concurrent_pairs);
-  top->concurrent_addr_dirty = !top->concurrent_alias_pairs.empty();
+  top->addr_slot_bounds = impl_->extra_addr_bounds;
+  top->alias_pairs = std::move(concurrent_pairs);
+  top->alias_pairs.insert(top->alias_pairs.end(),
+                          impl_->graph_disjoint_pairs.begin(),
+                          impl_->graph_disjoint_pairs.end());
 
   auto append_compute = [&](const std::vector<MmeOpRec>& mme,
                             const std::vector<TpcOpRec>& tpc,
@@ -1741,6 +1759,10 @@ GraphExec Graph::compile(const Device& dev) const {
     top->total_patched_blob_bytes += pb;
     if (pb > 0u) top->composite_has_patches = true;
     merge_slot_bounds(top->addr_slot_bounds, sub->addr_slot_bounds);
+    top->alias_pairs.insert(top->alias_pairs.end(),
+                            sub->alias_pairs.begin(), sub->alias_pairs.end());
+    sub->alias_pairs.clear();
+    sub->addr_dirty = false;
     GraphStep st{};
     st.kind = GraphStep::Kind::Compute;
     st.compute_seg = std::move(sub);
@@ -1768,6 +1790,8 @@ GraphExec Graph::compile(const Device& dev) const {
   if (has_trailing_compute) {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
+  detail::dedup_alias_pairs(top->alias_pairs);
+  top->addr_dirty = !top->alias_pairs.empty();
 
   return GraphExec(std::move(top));
 }
@@ -1841,14 +1865,11 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
     }
     sub.patch_bases[slot.id] = new_base_addr;
     sub.patch_bound[slot.id] = 1u;
-    if (!sub.alias_pairs.empty()) {
-      sub.addr_dirty = true;
-    }
   }
   impl_->patch_bases[slot.id] = new_base_addr;
   impl_->patch_bound[slot.id] = 1u;
-  if (!impl_->concurrent_alias_pairs.empty()) {
-    impl_->concurrent_addr_dirty = true;
+  if (!impl_->alias_pairs.empty()) {
+    impl_->addr_dirty = true;
   }
 }
 

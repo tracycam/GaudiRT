@@ -1486,29 +1486,25 @@ void Stream::launch(const GraphExec& exec) {
     if (hbm_hi > hbm_lo) s.hbm_ring_head = hbm_hi;
   };
 
+  // 2. Validate the unified graph-wide non-aliasing contract (all Compute segments +
+  //    Fork-Join concurrent pairs + explicit Graph::require_disjoint()) ONCE whenever
+  //    bound addresses changed, atomically BEFORE submitting Step 0.
+  if (ex.addr_dirty) {
+    detail::HazardEngine::validate_runtime_aliases(ex.alias_pairs, ex.patch_bases);
+    ex.addr_dirty = false;
+  }
+
   // Pure-compute fast path (zero overhead vs single-segment GraphExec).
   if (ex.steps.empty()) {
-    // 2. Validate exact unordered cross-domain alias pairs once whenever bound
-    //    addresses changed (allows swapping two slots without false intermediate
-    //    rejection; zero scan cost when only set_srf() changed or replaying).
-    if (ex.addr_dirty) {
-      detail::HazardEngine::validate_runtime_aliases(ex.alias_pairs, ex.patch_bases);
-      ex.addr_dirty = false;
-    }
     launch_single_compute_seg(ex, std::move(exec_sp));
     return;
   }
 
   // Composite Compute + Comm GraphExec (sequential AND Fork-Join overlapped):
-  //   Pre-validate cross-stream Fork-Join concurrent alias pairs, ALL Compute
-  //   sub-segments, AND ALL Comm registered-buffer addresses BEFORE submitting
-  //   a single command to silicon (strict fail-fast atomicity, zero heap allocs).
+  //   Pre-validate ALL Compute ring capacities AND ALL Comm registered-buffer addresses
+  //   BEFORE submitting a single command to silicon (strict fail-fast atomicity).
   if (ex.steps.size() > kMaxCompositeTotalSteps) {
     throw std::logic_error("GraphExec::launch(): composite step count exceeds limit");
-  }
-  if (ex.concurrent_addr_dirty) {
-    detail::HazardEngine::validate_runtime_aliases(ex.concurrent_alias_pairs, ex.patch_bases);
-    ex.concurrent_addr_dirty = false;
   }
 
   struct ResolvedCommStep {
@@ -1527,10 +1523,6 @@ void Stream::launch(const GraphExec& exec) {
       last_compute_idx = static_cast<int32_t>(i);
       last_compute_or_wait_idx = static_cast<int32_t>(i);
       const auto& seg = *step.compute_seg;
-      if (seg.addr_dirty) {
-        detail::HazardEngine::validate_runtime_aliases(seg.alias_pairs, seg.patch_bases);
-        seg.addr_dirty = false;
-      }
       const size_t host_snap =
           aligned_snap(seg.patched_blobs_cpu[kMme]) +
           aligned_snap(seg.patched_blobs_cpu[kTpc]);

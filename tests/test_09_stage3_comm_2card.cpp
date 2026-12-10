@@ -1620,6 +1620,78 @@ int main(int argc, char** argv) {
                           "in-flight B -> Eager Comm): 0 bit diffs across both ranks!\n");
             }
           }
+
+          // 6e: Composite Graph-wide trailing require_disjoint() AFTER Comm (no trailing Compute!)
+          {
+            constexpr uint32_t kD = 128u;
+            const size_t cnt = static_cast<size_t>(kD) * kD;
+            Buffer d_a = dev.alloc_hbm(cnt * 2u, 256u);
+            Buffer d_b = dev.alloc_hbm(cnt * 2u, 256u);
+            Buffer d_c = dev.alloc_hbm(cnt * 2u, 256u);
+            const uint16_t va = f32_to_bf16(1.0f);
+            const uint16_t vb = f32_to_bf16(rank == 0 ? (1.0f / 128.0f) : (2.0f / 128.0f));
+            dev.memset_u32(d_a.addr(), (static_cast<uint32_t>(va) << 16) | va, d_a.size);
+            dev.memset_u32(d_b.addr(), (static_cast<uint32_t>(vb) << 16) | vb, d_b.size);
+            comm->register_buffer(d_c.addr(), d_c.size);
+
+            compute.begin_capture();
+            AddrRef pa = compute.param_addr(d_a.addr());
+            AddrRef pb = compute.param_addr(d_b.addr());
+            GemmParams gp{};
+            gp.addr_a = pa; gp.addr_b = pb; gp.addr_c = d_c.addr();
+            gp.M = kD; gp.N = kD; gp.K = kD;
+            gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16; gp.trans_b = true;
+            compute.gemm(gp);
+            comm->all_reduce(compute, d_c.addr(), d_c.addr(), cnt, DType::BF16, ReduceOp::Sum);
+            // Trailing require_disjoint() after Comm with NO trailing Compute segment!
+            compute.require_disjoint(pa, d_a.size, pb, d_b.size);
+            GraphExec g_tail_rd = compute.end_capture();
+
+            fill_bf16_nan(dev, d_c);
+            const CommStats st0 = comm->stats();
+            g_tail_rd.set_addr(pa, d_a.addr());
+            g_tail_rd.set_addr(pb, d_a.addr());  // Alias read-only A & B -> MUST throw!
+            bool threw_tail = false;
+            try {
+              compute.launch(g_tail_rd);
+            } catch (const std::invalid_argument&) {
+              threw_tail = true;
+            }
+            const CommStats st1 = comm->stats();
+            if (!threw_tail) {
+              throw std::runtime_error("Test 6e: composite trailing require_disjoint() was lost!");
+            }
+            if (st1.num_all_reduces != st0.num_all_reduces ||
+                st1.total_scal_submits != st0.total_scal_submits) {
+              throw std::runtime_error("Test 6e: rejected composite launch mutated CommStats!");
+            }
+            std::vector<uint16_t> chk(cnt);
+            dev.copy_d2h(chk.data(), d_c.addr(), d_c.size);
+            for (uint16_t v : chk) {
+              if (v != kBf16NaN) {
+                throw std::runtime_error("Test 6e: GEMM executed despite trailing require_disjoint()!");
+              }
+            }
+
+            // Rebind disjoint -> launches cleanly and sums to exact 3.0f!
+            g_tail_rd.set_addr(pb, d_b.addr());
+            oob.barrier(rank);
+            compute.launch(g_tail_rd);
+            compute.sync();
+            dev.copy_d2h(chk.data(), d_c.addr(), d_c.size);
+            const uint16_t exp3 = f32_to_bf16(3.0f);
+            for (size_t i = 0u; i < cnt; ++i) {
+              if (chk[i] != exp3) {
+                throw std::runtime_error("Test 6e: disjoint replay mismatch at idx " + std::to_string(i));
+              }
+            }
+            oob.barrier(rank);
+            comm->unregister_buffer(d_c.addr());
+            if (rank == 0) {
+              std::printf("  [PASS] Composite trailing require_disjoint() after Comm enforced atomically "
+                          "(0 submits, sentinels intact, disjoint replay exact)!\n");
+            }
+          }
         }
 
         // =====================================================================

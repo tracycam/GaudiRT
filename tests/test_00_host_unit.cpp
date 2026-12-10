@@ -2043,6 +2043,25 @@ int main() {
         });
         CHECK(lso_f.size() == 1u && lso_f[0].so_idx == 1608u && lso_f[0].target == 6u);
       }
+
+      // 13c. Graph-wide disjoint helper add_disjoint_pair & merge_dedup_alias_pairs
+      {
+        const Interval iv_p1 = Interval::make(AddrRef(0ull, 1u, 1u, 0), 256u);
+        const Interval iv_p1_ov = Interval::make(AddrRef(0ull, 1u, 1u, 128), 256u);
+        const Interval iv_p1_disj = Interval::make(AddrRef(0ull, 1u, 1u, 256), 256u);
+        const Interval iv_p2 = Interval::make(AddrRef(0ull, 1u, 2u, 0), 256u);
+        std::vector<UnorderedAliasPair> g_pairs;
+        CHECK(throws_invalid([&] { (void)add_disjoint_pair(iv_p1, iv_p1_ov, g_pairs); }));
+        CHECK(!add_disjoint_pair(iv_p1, iv_p1_disj, g_pairs));
+        CHECK(g_pairs.empty());
+        CHECK(add_disjoint_pair(iv_p2, iv_p1, g_pairs));
+        CHECK(g_pairs.size() == 1u);
+        // Merge duplicate in reversed order -> still 1 canonical deduplicated pair.
+        std::vector<UnorderedAliasPair> seg_pairs;
+        CHECK(add_disjoint_pair(iv_p1, iv_p2, seg_pairs));
+        merge_dedup_alias_pairs(seg_pairs, g_pairs);
+        CHECK(seg_pairs.size() == 1u);
+      }
     }
   }
 

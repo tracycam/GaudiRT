@@ -350,9 +350,12 @@ struct GraphExec::Impl {
   std::vector<SrfPatchTarget> srf_patches;
   std::vector<detail::SlotOffsetBounds> addr_slot_bounds;  // indexed by patch_id (1-based)
   std::vector<PatchSlotKind> slot_kinds;   // indexed by patch_id (1-based)
-  std::vector<uint8_t> patch_required;     // 1 iff referenced by at least one op
+  std::vector<uint8_t> patch_required;     // 1 iff referenced by any op or require_disjoint()
   std::vector<uint8_t> patch_bound;        // 1 iff non-zero address bound
   std::vector<uint64_t> patch_bases;       // current base address per addr PatchSlot
+  // Unified graph-wide non-aliasing contract (all Compute segments + Fork-Join
+  // concurrent pairs + explicit Graph::require_disjoint()), validated once atomically
+  // before Step 0 whenever bound PatchSlot addresses change.
   std::vector<detail::UnorderedAliasPair> alias_pairs;
   mutable bool addr_dirty = true;
 
@@ -360,9 +363,6 @@ struct GraphExec::Impl {
   std::vector<GraphStep> steps;
   size_t total_patched_blob_bytes = 0;  // Aggregated across steps when !steps.empty()
   bool composite_has_patches = false;
-  // Cross-stream Fork-Join concurrent alias pairs (validated atomically before step 0).
-  std::vector<detail::UnorderedAliasPair> concurrent_alias_pairs;
-  mutable bool concurrent_addr_dirty = false;
 };
 
 // Shared packers used by both Graph::compile() and Stream eager dispatch (single source of truth).
