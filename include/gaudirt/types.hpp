@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace gaudirt {
@@ -76,6 +77,26 @@ struct AddrRef {
       : addr(initial_addr), graph_id(gid), patch_id(pid), patch_offset(off) {}
 
   constexpr AddrRef operator+(int64_t byte_off) const {
+    if (!is_patched()) {
+      if (byte_off >= 0) {
+        const uint64_t pos = static_cast<uint64_t>(byte_off);
+        if (addr > std::numeric_limits<uint64_t>::max() - pos) {
+          throw std::invalid_argument("AddrRef fixed address overflows 64-bit address space");
+        }
+        return AddrRef(addr + pos, 0, 0, 0);
+      }
+      const uint64_t mag = 0ull - static_cast<uint64_t>(byte_off);
+      if (mag > addr) {
+        throw std::invalid_argument("AddrRef fixed address underflows 0");
+      }
+      return AddrRef(addr - mag, 0, 0, 0);
+    }
+    if (byte_off > 0 && patch_offset > std::numeric_limits<int64_t>::max() - byte_off) {
+      throw std::invalid_argument("AddrRef PatchSlot offset overflows int64_t");
+    }
+    if (byte_off < 0 && patch_offset < std::numeric_limits<int64_t>::min() - byte_off) {
+      throw std::invalid_argument("AddrRef PatchSlot offset underflows int64_t");
+    }
     return AddrRef(addr + static_cast<uint64_t>(byte_off),
                    graph_id, patch_id, patch_offset + byte_off);
   }

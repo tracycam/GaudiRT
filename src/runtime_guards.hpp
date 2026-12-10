@@ -448,13 +448,18 @@ inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
   if ((!dst.is_patched() && dst.addr == 0) || (!src.is_patched() && src.addr == 0)) {
     throw std::invalid_argument("edma_copy fixed addresses must be non-zero");
   }
+  if ((!dst.is_patched() && bytes > std::numeric_limits<uint64_t>::max() - dst.addr) ||
+      (!src.is_patched() && bytes > std::numeric_limits<uint64_t>::max() - src.addr)) {
+    throw std::invalid_argument("edma_copy fixed address range overflows 64-bit address space");
+  }
   std::vector<EdmaOpPlan> ops;
-  for (size_t off = 0; off < bytes; off += kEdmaMaxLinearChunk) {
+  size_t off = 0u;
+  for (;;) {
     if (off > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
       throw std::invalid_argument("edma_copy byte offset exceeds int64_t range");
     }
-    const uint32_t len =
-        static_cast<uint32_t>(std::min(kEdmaMaxLinearChunk, bytes - off));
+    const size_t rem = bytes - off;
+    const uint32_t len = static_cast<uint32_t>(std::min(kEdmaMaxLinearChunk, rem));
     EdmaOpPlan rec{};
     rec.dst = dst + static_cast<int64_t>(off);
     rec.src = src + static_cast<int64_t>(off);
@@ -462,6 +467,8 @@ inline std::vector<EdmaOpPlan> plan_edma_linear_ops(AddrRef dst, AddrRef src,
     rec.rows = 1u;
     rec.is_2d = false;
     ops.push_back(rec);
+    if (rem <= kEdmaMaxLinearChunk) break;
+    off += kEdmaMaxLinearChunk;
   }
   return ops;
 }
@@ -496,8 +503,19 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
       static_cast<uint64_t>(rows - 1u) * eff_src_stride + row_bytes;
   const uint64_t dst_span64 =
       static_cast<uint64_t>(rows - 1u) * eff_dst_stride + row_bytes;
+  if ((!src.is_patched() && src_span64 > std::numeric_limits<uint64_t>::max() - src.addr) ||
+      (!dst.is_patched() && dst_span64 > std::numeric_limits<uint64_t>::max() - dst.addr)) {
+    throw std::invalid_argument("edma_copy_2d fixed address range overflows 64-bit address space");
+  }
   src_span_out = static_cast<size_t>(src_span64);
   dst_span_out = static_cast<size_t>(dst_span64);
+
+  auto checked_add_u64 = [](const AddrRef& base, uint64_t off) -> AddrRef {
+    if (off > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::invalid_argument("edma_copy_2d byte offset exceeds int64_t range");
+    }
+    return base + static_cast<int64_t>(off);
+  };
 
   const uint64_t max_stride = std::max<uint64_t>(eff_src_stride, eff_dst_stride);
   std::vector<EdmaOpPlan> ops;
@@ -509,8 +527,8 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
     for (uint32_t r = 0; r < rows; ++r) {
       const uint64_t s_off = static_cast<uint64_t>(r) * eff_src_stride;
       const uint64_t d_off = static_cast<uint64_t>(r) * eff_dst_stride;
-      auto row_ops = plan_edma_linear_ops(dst + static_cast<int64_t>(d_off),
-                                          src + static_cast<int64_t>(s_off),
+      auto row_ops = plan_edma_linear_ops(checked_add_u64(dst, d_off),
+                                          checked_add_u64(src, s_off),
                                           row_bytes);
       ops.insert(ops.end(), row_ops.begin(), row_ops.end());
     }
@@ -527,15 +545,15 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
     const uint64_t s_off = static_cast<uint64_t>(r0) * eff_src_stride;
     const uint64_t d_off = static_cast<uint64_t>(r0) * eff_dst_stride;
     if (r_cnt == 1u) {
-      auto row_ops = plan_edma_linear_ops(dst + static_cast<int64_t>(d_off),
-                                          src + static_cast<int64_t>(s_off),
+      auto row_ops = plan_edma_linear_ops(checked_add_u64(dst, d_off),
+                                          checked_add_u64(src, s_off),
                                           row_bytes);
       ops.insert(ops.end(), row_ops.begin(), row_ops.end());
       continue;
     }
     EdmaOpPlan rec{};
-    rec.dst = dst + static_cast<int64_t>(d_off);
-    rec.src = src + static_cast<int64_t>(s_off);
+    rec.dst = checked_add_u64(dst, d_off);
+    rec.src = checked_add_u64(src, s_off);
     rec.row_bytes = row_bytes;
     rec.rows = r_cnt;
     rec.src_stride = eff_src_stride;

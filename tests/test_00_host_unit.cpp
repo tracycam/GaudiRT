@@ -2088,6 +2088,55 @@ int main() {
           validate_static_collective_wqe_budget("AllToAll", false, 0u, 8u, sob_ovf, nlinks, wq16k);
         }));
       }
+
+      // 13e. Checked AddrRef::operator+ & EDMA chunk planner overflow/underflow guards (zero UB)
+      {
+        constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+        constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+        constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+
+        const AddrRef p_hi(0x100000ull, 1u, 1u, kI64Max - 128);
+        const AddrRef p_lo(0x100000ull, 1u, 1u, kI64Min + 128);
+        const AddrRef p_ok(0x200000ull, 1u, 2u, 0);
+
+        // Exact boundary succeeds; +129 overflows int64_t cleanly with std::invalid_argument.
+        CHECK((p_hi + 128).patch_offset == kI64Max);
+        CHECK(throws_invalid([&] { (void)(p_hi + 129); }));
+        CHECK((p_lo + (-128)).patch_offset == kI64Min);
+        CHECK(throws_invalid([&] { (void)(p_lo + (-129)); }));
+
+        // Fixed-address overflow & underflow rejected (patch_offset stays 0 on fixed AddrRef).
+        const AddrRef f_hi(kU64Max - 64ull);
+        CHECK((f_hi + 64).addr == kU64Max && (f_hi + 64).patch_offset == 0);
+        CHECK(throws_invalid([&] { (void)(f_hi + 65); }));
+        const AddrRef f_lo(64ull);
+        CHECK((f_lo + (-64)).addr == 0ull && (f_lo + (-64)).patch_offset == 0);
+        CHECK(throws_invalid([&] { (void)(f_lo + (-65)); }));
+
+        // Exact EDMA multi-chunk reproducer: PatchSlot + (INT64_MAX - 128), 1 GiB + 256 B ->
+        // second 1 GiB chunk MUST throw std::invalid_argument with zero signed-overflow UB!
+        constexpr size_t kOneGiBPlus256 = (1024ull * 1024ull * 1024ull) + 256u;
+        CHECK(throws_invalid([&] {
+          (void)plan_edma_linear_ops(p_hi, p_ok, kOneGiBPlus256);
+        }));
+        CHECK(throws_invalid([&] {
+          (void)plan_edma_linear_ops(p_ok, p_hi, kOneGiBPlus256);
+        }));
+        // Fixed-address single-chunk wraparound rejected upfront in planner.
+        CHECK(throws_invalid([&] {
+          (void)plan_edma_linear_ops(AddrRef(kU64Max - 128ull), AddrRef(0x100000ull), 256u);
+        }));
+        // 2D multi-chunk & large-stride row lowering overflowing PatchSlot offset rejected cleanly.
+        size_t s_sp = 0u, d_sp = 0u;
+        // Case A: rows > max_rows_per_op (4*stride <= UINT32_MAX, max_rows_per_op = 5, rows = 6)
+        CHECK(throws_invalid([&] {
+          (void)plan_edma_2d_ops(p_hi, p_ok, 128u, 6u, 0x3FFFFFFFu, 256u, s_sp, d_sp);
+        }));
+        // Case B: 4*stride > UINT32_MAX row-by-row lowering (row 1 adds +0x80000000)
+        CHECK(throws_invalid([&] {
+          (void)plan_edma_2d_ops(p_hi, p_ok, 128u, 2u, 0x80000000u, 256u, s_sp, d_sp);
+        }));
+      }
     }
   }
 

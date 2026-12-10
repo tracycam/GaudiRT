@@ -61,11 +61,7 @@ inline AddrRef checked_addr_add(const AddrRef& base, size_t byte_off, const char
   if (byte_off > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
     throw std::invalid_argument(std::string(op_name) + ": byte offset exceeds int64_t range");
   }
-  const int64_t off_s = static_cast<int64_t>(byte_off);
-  if (base.is_patched() && base.patch_offset > std::numeric_limits<int64_t>::max() - off_s) {
-    throw std::invalid_argument(std::string(op_name) + ": PatchSlot offset overflows int64_t");
-  }
-  return base + off_s;
+  return base + static_cast<int64_t>(byte_off);
 }
 
 inline bool same_addr_ref(const AddrRef& a, const AddrRef& b) noexcept {
@@ -873,6 +869,11 @@ struct Comm::Impl {
 
     // Phase B (Commit Eager): all preconditions verified -> zero partial writes on error!
     if (needs_self_copy) {
+      // Same ordering invariant as Capture: local Compute EDMA is the first consumer of
+      // `send`/`recv`, so `stream` MUST inherit `comm_stream`'s full hardware frontier
+      // (prior work on comm_stream + any cross-stream waits such as Comm A -> Comm B)
+      // before running edma_copy(). Zero overhead when comm_stream is idle.
+      stream.wait(comm_stream.record());
       stream.edma_copy(self_dst, self_src, self_copy_bytes);
     }
     Event ev_comm = CommInternalAccess::launch_comm_step(

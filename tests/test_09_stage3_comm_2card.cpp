@@ -1822,44 +1822,99 @@ int main(int argc, char** argv) {
             gp_mix.M = kM; gp_mix.N = kN; gp_mix.K = kK;
             gp_mix.dtype_in = DType::BF16; gp_mix.dtype_out = DType::BF16; gp_mix.trans_b = true;
 
+            // Exact SAME operator sequence executed in BOTH Capture (Graph) and Eager!
+            auto run_mixed_ops = [&]() {
+              compute.gemm(gp_mix);  // rank 0 writes 1.0f, rank 1 writes 2.0f into d_send
+              Event ev_m0 = compute.record();
+              comm->stream().wait(ev_m0);
+              comm->all_reduce(comm->stream(), d_send.addr(), d_send.addr(), big_cnt,
+                               DType::BF16, ReduceOp::Sum);  // d_send -> 3.0f on both ranks (~500 us)
+              Event ev_ca = comm->stream().record();
+              comm_b->stream().wait(ev_ca);  // Comm B waits on Comm A; compute has NOT joined Comm A!
+              // Out-of-place Comm B on compute: local EDMA MUST inherit Comm B's frontier (Comm A)!
+              comm_b->all_reduce(compute, d_send.addr(), d_recv.addr(), big_cnt,
+                                 DType::BF16, ReduceOp::Sum);  // d_recv -> 3.0f + 3.0f = 6.0f!
+            };
+
             compute.begin_capture();
-            compute.gemm(gp_mix);  // rank 0 writes 1.0f, rank 1 writes 2.0f into d_send
-            Event ev_m0 = compute.record();
-            comm->stream().wait(ev_m0);
-            comm->all_reduce(comm->stream(), d_send.addr(), d_send.addr(), big_cnt,
-                             DType::BF16, ReduceOp::Sum);  // d_send -> 3.0f on both ranks (~500 us)
-            Event ev_ca = comm->stream().record();
-            comm_b->stream().wait(ev_ca);  // Comm B waits on Comm A; compute has NOT joined Comm A!
-            // Sequential out-of-place Comm B on compute: local EDMA MUST wait for Comm A!
-            comm_b->all_reduce(compute, d_send.addr(), d_recv.addr(), big_cnt,
-                               DType::BF16, ReduceOp::Sum);  // d_recv -> 3.0f + 3.0f = 6.0f!
+            run_mixed_ops();
             GraphExec g_mixed = compute.end_capture();
 
+            std::vector<uint16_t> got_mix(big_cnt);
+            const uint16_t exp6 = f32_to_bf16(6.0f);
+            auto verify_all_6 = [&](const char* mode, int round) {
+              dev.copy_d2h(got_mix.data(), d_recv.addr(), d_recv.size);
+              for (size_t i = 0u; i < big_cnt; ++i) {
+                if (got_mix[i] != exp6) {
+                  throw std::runtime_error(
+                      std::string("Test 6f-4 (") + mode + " round " + std::to_string(round) +
+                      "): mixed Fork(Comm A) -> Comm B OOP mismatch at idx " +
+                      std::to_string(i) + " (got=" + std::to_string(bf16_to_f32(got_mix[i])) +
+                      ", expected=6.0)");
+                }
+              }
+            };
+
+            // Verify 4 rounds in Graph AND 4 rounds in Eager (all 8,388,608 BF16 elements per rank!)
+            for (int r = 0; r < 4; ++r) {
+              fill_bf16_nan(dev, d_send);
+              fill_bf16_nan(dev, d_recv);
+              oob.barrier(rank);
+              compute.launch(g_mixed);
+              compute.sync();
+              verify_all_6("Graph", r);
+            }
+            for (int r = 0; r < 4; ++r) {
+              fill_bf16_nan(dev, d_send);
+              fill_bf16_nan(dev, d_recv);
+              oob.barrier(rank);
+              run_mixed_ops();
+              compute.sync();
+              verify_all_6("Eager", r);
+            }
+            // Also verify 4 consecutive unsynced Eager rounds back-to-back!
             fill_bf16_nan(dev, d_send);
             fill_bf16_nan(dev, d_recv);
             oob.barrier(rank);
-            compute.launch(g_mixed);
-            compute.sync();
-
-            std::vector<uint16_t> got_mix(big_cnt);
-            dev.copy_d2h(got_mix.data(), d_recv.addr(), d_recv.size);
-            const uint16_t exp6 = f32_to_bf16(6.0f);
-            for (size_t i = 0u; i < big_cnt; ++i) {
-              if (got_mix[i] != exp6) {
-                throw std::runtime_error(
-                    "Test 6f-4: mixed Fork(Comm A) -> Comm B sequential OOP mismatch at idx " +
-                    std::to_string(i) + " (got=" + std::to_string(bf16_to_f32(got_mix[i])) +
-                    ", expected=6.0)");
-              }
+            for (int r = 0; r < 4; ++r) {
+              run_mixed_ops();
             }
+            compute.sync();
+            verify_all_6("Eager-b2b", 3);
+
+            // Uninstrumented steady-state latency of Eager vs Graph on identical mixed 16 MiB workload
+            constexpr int kMixWarm = 5;
+            constexpr int kMixIters = 20;
+            for (int it = 0; it < kMixWarm; ++it) run_mixed_ops();
+            compute.sync();
+            oob.barrier(rank);
+            const auto tme0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kMixIters; ++it) run_mixed_ops();
+            compute.sync();
+            const auto tme1 = std::chrono::steady_clock::now();
+            const double mix_eager_us =
+                std::chrono::duration<double, std::micro>(tme1 - tme0).count() / kMixIters;
+
+            for (int it = 0; it < kMixWarm; ++it) compute.launch(g_mixed);
+            compute.sync();
+            oob.barrier(rank);
+            const auto tmg0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < kMixIters; ++it) compute.launch(g_mixed);
+            compute.sync();
+            const auto tmg1 = std::chrono::steady_clock::now();
+            const double mix_graph_us =
+                std::chrono::duration<double, std::micro>(tmg1 - tmg0).count() / kMixIters;
+
             oob.barrier(rank);
             comm_b->unregister_buffer(d_recv.addr());
             comm_b->unregister_buffer(d_send.addr());
             comm->unregister_buffer(d_send.addr());
             if (rank == 0) {
+              std::printf("  [PERF] Mixed 16 MiB Fork(Comm A) -> Comm B OOP (exact 6.0 across 8M elems): "
+                          "eager=%.1f us | graph=%.1f us (4+4 rounds + 4x b2b Eager: 0 bit diffs!)\n",
+                          mix_eager_us, mix_graph_us);
               std::printf("  [PASS] Two-phase Comm pre-flight (Eager/Capture reject with 0 EDMA & "
-                          "intact sentinels, static WQE & EDMA-budget guards) + mixed Fork(Comm A) "
-                          "-> Comm B sequential 16 MiB OOP (exact 6.0 across all 8M elems)!\n");
+                          "intact sentinels, static WQE & EDMA-budget guards) + Eager/Graph mixed OOP parity!\n");
             }
           }
         }
