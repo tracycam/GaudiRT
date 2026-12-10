@@ -167,11 +167,81 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   return p;
 }
 
+AttentionPlan AttentionPlan::plan_auto(const AttentionConfig& base_cfg,
+                                       size_t sram_capacity_bytes) {
+  if (base_cfg.q_len == 0u || base_cfg.kv_len == 0u) {
+    throw std::invalid_argument("AttentionPlan::plan_auto: q_len and kv_len must be > 0");
+  }
+  const uint32_t req_tq = base_cfg.tile_q;
+  const uint32_t req_tk = base_cfg.tile_k;
+  if (req_tq > 0u && req_tk > 0u) {
+    return AttentionPlan::plan(base_cfg, sram_capacity_bytes);
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> cands;
+  auto add = [&](uint32_t tq, uint32_t tk) {
+    tq = std::max(1u, std::min(tq, base_cfg.q_len));
+    for (const auto& p : cands) {
+      if (p.first == tq && p.second == tk) return;
+    }
+    cands.emplace_back(tq, tk);
+  };
+  if (req_tq > 0u) {
+    for (uint32_t tk : {1024u, 512u, 256u, 128u}) add(req_tq, tk);
+  } else if (req_tk > 0u) {
+    for (uint32_t tq : {512u, 256u, 128u, 64u, 32u, 16u, 1u}) add(tq, req_tk);
+  } else if (base_cfg.q_len == 1u) {
+    uint32_t cap_tk = 1024u;
+    if (base_cfg.kv_len <= 128u) cap_tk = 128u;
+    else if (base_cfg.kv_len <= 256u) cap_tk = 256u;
+    else if (base_cfg.kv_len <= 512u) cap_tk = 512u;
+    for (uint32_t tk : {1024u, 512u, 256u, 128u}) {
+      if (tk <= cap_tk) add(1u, tk);
+    }
+    add(1u, 1024u);
+  } else {
+    if (base_cfg.q_len >= 512u && base_cfg.kv_len >= 512u) {
+      for (auto [tq, tk] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+               {512u, 512u}, {256u, 512u}, {256u, 256u}, {128u, 256u},
+               {128u, 128u}, {64u, 128u}, {32u, 128u}}) add(tq, tk);
+    } else if (base_cfg.kv_len >= 512u) {
+      for (auto [tq, tk] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+               {256u, 512u}, {256u, 256u}, {128u, 512u}, {128u, 256u},
+               {128u, 128u}, {64u, 128u}, {32u, 128u}}) add(tq, tk);
+    } else if (base_cfg.kv_len <= 128u) {
+      for (uint32_t tq : {256u, 128u, 64u, 32u, 16u}) add(tq, 128u);
+    } else {
+      for (auto [tq, tk] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+               {256u, 256u}, {128u, 256u}, {128u, 128u}, {64u, 128u},
+               {32u, 128u}, {16u, 128u}}) add(tq, tk);
+    }
+    add(64u, 1024u);
+    add(16u, 1024u);
+    add(1u, 1024u);
+  }
+  for (const auto& [tq, tk] : cands) {
+    AttentionConfig probe = base_cfg;
+    probe.tile_q = tq;
+    probe.tile_k = tk;
+    try {
+      auto ap = AttentionPlan::plan(probe, sram_capacity_bytes);
+      if (ap.fits_graph_unit_budget()) return ap;
+    } catch (const std::invalid_argument&) {
+    }
+  }
+  throw std::invalid_argument(
+      "AttentionPlan::plan_auto: no (tile_q, tile_k) fits remaining SRAM and GraphExec unit budget");
+}
+
 AttentionKvTileWindow AttentionPlan::active_kv_tile_range(uint32_t qt) const {
   if (qt >= q_tiles.size()) {
     throw std::out_of_range("AttentionPlan::active_kv_tile_range: invalid q_tile index");
   }
   const uint32_t n_kv = static_cast<uint32_t>(kv_tiles.size());
+  if (cfg.dynamic_kv_len) {
+    // Device-dynamic seq_len can take any value in [0, cfg.kv_len] at runtime: keep every KV
+    // tile in the compiled bucket and let runtime gather/softmax skip empty/masked tiles.
+    return AttentionKvTileWindow{0u, n_kv};
+  }
   uint32_t first = 0u;
   uint32_t end = n_kv;
 

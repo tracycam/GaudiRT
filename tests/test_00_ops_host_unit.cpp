@@ -569,6 +569,38 @@ void test_attention_and_argmax_plan() {
     const auto p_ok = AttentionPlan::plan(big_cfg);
     CHECK(p_ok.fits_graph_unit_budget() && p_ok.work_unit_budget(0u).mme_acts > 0u,
           "L2 AttentionPlan::fits_graph_unit_budget accepts 512-tile 40K decode unit");
+
+    // Device-dynamic bucket plan: NEVER statically culls KV tiles even under causal + sliding window!
+    AttentionConfig dyn_cfg = shared;
+    dyn_cfg.q_len = 1;
+    dyn_cfg.kv_len = 1024;
+    dyn_cfg.tile_q = 1;
+    dyn_cfg.tile_k = 128;
+    dyn_cfg.causal = true;
+    dyn_cfg.window_size = 128;
+    dyn_cfg.q_start_offset = 1023;
+    dyn_cfg.dynamic_kv_len = false;
+    const auto p_static_win = AttentionPlan::plan(dyn_cfg);
+    CHECK(p_static_win.active_kv_tile_range(0u).count() < 8u,
+          "Static sliding-window decode culls old KV tiles");
+    dyn_cfg.dynamic_kv_len = true;
+    const auto p_dyn_win = AttentionPlan::plan(dyn_cfg);
+    CHECK(p_dyn_win.active_kv_tile_range(0u).first == 0u &&
+              p_dyn_win.active_kv_tile_range(0u).end == 8u &&
+              p_dyn_win.sram_layout.has_running_state &&
+              p_dyn_win.estimated_tpc_ops == 2u + 8u * 4u &&
+              p_dyn_win.estimated_mme_ops == 8u * 2u,
+          "Dynamic bucket plan retains all 8 KV tiles + running state + exact SOB counts");
+
+    // L2 AttentionPlan::plan_auto selects 1x1024 single-tile decode for kv_bucket=1024
+    AttentionConfig auto_cfg = dyn_cfg;
+    auto_cfg.tile_q = 0;
+    auto_cfg.tile_k = 0;
+    const auto p_auto_dyn = AttentionPlan::plan_auto(auto_cfg);
+    CHECK(p_auto_dyn.tile_q == 1u && p_auto_dyn.tile_k == 1024u &&
+              p_auto_dyn.kv_tiles.size() == 1u && !p_auto_dyn.sram_layout.has_running_state &&
+              p_auto_dyn.estimated_tpc_ops == 5u,
+          "AttentionPlan::plan_auto picks 1x1024 single-tile decode (5 TPC ops) for kv_bucket=1024");
   }
 
   // Overflow-free plan_argmax + INT32_MAX sentinel boundary tests!

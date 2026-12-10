@@ -50,6 +50,23 @@ void check_capture_attention_budget(const Stream& stream,
       "increase tile_q/tile_k (e.g. 512x512) or split across GraphExecs");
 }
 
+struct DynamicPagedMeta {
+  bool enabled = false;
+  AddrRef block_table{};
+  AddrRef seq_len{};
+  uint32_t page_size = 0u;
+  uint32_t max_num_pages = 0u;
+  uint32_t max_blocks_per_seq = 0u;
+  bool derive_q_start = true;
+};
+
+int32_t pow2_shift_or_neg1(uint32_t v) noexcept {
+  if (v == 0u || (v & (v - 1u)) != 0u) return -1;
+  int32_t sh = 0;
+  while ((v >> sh) > 1u) ++sh;
+  return sh;
+}
+
 void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram,
                              const AttentionPlan& plan,
                              AddrRef q,
@@ -61,7 +78,8 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
                              AddrRef out,
                              bool check_capture_budget = true,
                              uint32_t unit_begin = 0u,
-                             uint32_t unit_end = std::numeric_limits<uint32_t>::max()) {
+                             uint32_t unit_end = std::numeric_limits<uint32_t>::max(),
+                             const DynamicPagedMeta& dyn = {}) {
   const auto& cfg = plan.cfg;
   if (!has_addr(q) || !has_addr(k_or_kcache) || !has_addr(v_or_vcache) || !has_addr(out)) {
     throw std::invalid_argument("SRAM Attention: null device address");
@@ -76,9 +94,33 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
     accumulate_sram_attention_hw_budget(plan, need_tpc, need_mme, unit_begin, u_end);
     check_capture_attention_budget(
         stream, need_tpc, need_mme,
-        is_paged ? "paged_attention_sram" : "flash_attention_sram");
+        dyn.enabled ? "paged_attention_dynamic_sram"
+                    : (is_paged ? "paged_attention_sram" : "flash_attention_sram"));
   }
-  if (is_paged) {
+  if (dyn.enabled) {
+    if (!cfg.dynamic_kv_len) {
+      throw std::invalid_argument(
+          "paged_attention_dynamic_sram: bucket_plan.cfg.dynamic_kv_len must be true");
+    }
+    if (!has_addr(dyn.block_table) || !has_addr(dyn.seq_len)) {
+      throw std::invalid_argument(
+          "paged_attention_dynamic_sram: null block_tables or seq_lens device address");
+    }
+    if (cfg.head_dim != 64u && cfg.head_dim != 128u && cfg.head_dim != 256u) {
+      throw std::invalid_argument(
+          "paged_attention_dynamic_sram: kv_gather_paged requires head_dim in {64, 128, 256}");
+    }
+    if (dyn.page_size == 0u || dyn.max_num_pages == 0u || dyn.max_blocks_per_seq == 0u) {
+      throw std::invalid_argument(
+          "paged_attention_dynamic_sram: page_size, max_num_pages, and max_blocks_per_seq must be > 0");
+    }
+    check_tpc_dim_i32(static_cast<uint64_t>(dyn.max_num_pages) * dyn.page_size,
+                      "paged_attention_dynamic_sram", "max_num_pages * page_size");
+    check_tpc_dim_i32(static_cast<uint64_t>(dyn.max_blocks_per_seq) * dyn.page_size,
+                      "paged_attention_dynamic_sram", "max_blocks_per_seq * page_size");
+    max_slots = dyn.max_num_pages * dyn.page_size;
+    is_paged = true;
+  } else if (is_paged) {
     if (!has_addr(gather_indices)) {
       throw std::invalid_argument("paged_attention_sram: null gather_indices");
     }
@@ -93,11 +135,16 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
   const TpcKernel& k_pack = cache.load_aot("attention/sram_pack_tile_bf16");
   const TpcKernel& k_softmax = cache.load_aot(
-      cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
-                         : "attention/sram_online_softmax_bf16");
+      dyn.enabled
+          ? (cfg.softcap > 0.0f ? "attention/sram_online_softmax_dyn_softcap_bf16"
+                                : "attention/sram_online_softmax_dyn_bf16")
+          : (cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
+                                : "attention/sram_online_softmax_bf16"));
   const TpcKernel& k_merge = cache.load_aot("attention/sram_online_merge_f32");
   const TpcKernel& k_finalize = cache.load_aot("attention/sram_online_finalize_bf16");
-  const TpcKernel* k_gather = is_paged ? &cache.load_aot("attention/kv_gather_3d_bf16") : nullptr;
+  const TpcKernel* k_gather =
+      dyn.enabled ? &cache.load_aot("attention/kv_gather_paged_bf16")
+                  : (is_paged ? &cache.load_aot("attention/kv_gather_3d_bf16") : nullptr);
 
   const size_t sram_mark = sram.mark();
   struct SramGuard {
@@ -160,11 +207,19 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   stream.require_disjoint(out, out_bytes, q, q_src_desc.byte_span());
   stream.require_disjoint(out, out_bytes, k_or_kcache, k_src_desc.byte_span());
   stream.require_disjoint(out, out_bytes, v_or_vcache, v_src_desc.byte_span());
-  if (is_paged) {
+  if (dyn.enabled) {
+    stream.require_disjoint(
+        out, out_bytes, dyn.block_table,
+        static_cast<size_t>(dyn.max_blocks_per_seq) * sizeof(int32_t));
+    stream.require_disjoint(out, out_bytes, dyn.seq_len, sizeof(int32_t));
+  } else if (is_paged) {
     const size_t gather_bytes =
         static_cast<size_t>(plan.kv_tiles.size()) * cfg.num_kv_heads * tk * sizeof(int32_t);
     stream.require_disjoint(out, out_bytes, gather_indices, gather_bytes);
   }
+  const int32_t dyn_page_shift = dyn.enabled ? pow2_shift_or_neg1(dyn.page_size) : -1;
+  const uint32_t dyn_max_kv_len =
+      dyn.enabled ? std::min(cfg.kv_len, dyn.max_blocks_per_seq * dyn.page_size) : 0u;
 
   const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
   const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
@@ -202,7 +257,30 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         const bool is_first_tile = (kt == kv_win.first);
 
         // 2. Stage/Gather K_tile and V_tile into 48 MiB SRAM [D, tile_k, cur_kv_heads].
-        if (is_paged) {
+        if (dyn.enabled) {
+          const TensorDesc bt_desc = TensorDesc::read(
+              dyn.block_table, DType::INT32, {dyn.max_blocks_per_seq});
+          const TensorDesc sl_desc = TensorDesc::read(dyn.seq_len, DType::INT32, {1u});
+          TpcLaunchParams lp = make_2d_tile_launch(tk / 64u, cur_kv_heads);
+          lp.srfs = {
+              SrfArg(kr.start),
+              SrfArg(dyn.page_size),
+              SrfArg(static_cast<uint32_t>(dyn_page_shift)),
+              SrfArg(cfg.num_kv_heads),
+              SrfArg(hk_base),
+              SrfArg(kv_is_nhd ? 0u : 1u),
+              SrfArg(dyn.max_num_pages),
+              SrfArg(dyn_max_kv_len),
+          };
+          stream.tpc(*k_gather,
+                     {k_src_desc, bt_desc, sl_desc,
+                      TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                     lp);
+          stream.tpc(*k_gather,
+                     {v_src_desc, bt_desc, sl_desc,
+                      TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                     lp);
+        } else if (is_paged) {
           const int64_t idx_byte_off =
               static_cast<int64_t>((static_cast<size_t>(kt) * cfg.num_kv_heads + hk_base) * tk) *
               static_cast<int64_t>(sizeof(int32_t));
@@ -261,22 +339,45 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         {
           const uint32_t total_rows = cur_q * cur_q_heads;
           TpcLaunchParams lp = make_row_launch(div_ceil(total_rows, 64u));
-          lp.srfs = {
-              SrfArg::f32(plan.effective_scale),
-              SrfArg::f32(cfg.softcap),
-              SrfArg(cfg.q_start_offset + qr.start),
-              SrfArg(kr.start),
-              SrfArg(kr.len),
-              SrfArg(cfg.causal ? 1u : 0u),
-              SrfArg(win_srf),
-              SrfArg(cur_q),
-          };
-          stream.tpc(k_softmax,
-                     {TensorDesc::read(scores_sram, DType::FP32, {tk, total_rows}),
-                      TensorDesc::write(probs_sram, DType::BF16, {tk, total_rows}),
-                      TensorDesc::write(tile_max_sram, DType::FP32, {1u, total_rows}),
-                      TensorDesc::write(tile_sum_sram, DType::FP32, {1u, total_rows})},
-                     lp);
+          if (dyn.enabled) {
+            lp.srfs = {
+                SrfArg::f32(plan.effective_scale),
+                SrfArg::f32(cfg.softcap),
+                SrfArg(cfg.q_start_offset + qr.start),
+                SrfArg(kr.start),
+                SrfArg(cfg.q_len),
+                SrfArg(cfg.causal ? 1u : 0u),
+                SrfArg(win_srf),
+                SrfArg(cur_q),
+                SrfArg(qr.start),
+                SrfArg(dyn.derive_q_start ? 1u : 0u),
+                SrfArg(dyn_max_kv_len),
+            };
+            stream.tpc(k_softmax,
+                       {TensorDesc::read(scores_sram, DType::FP32, {tk, total_rows}),
+                        TensorDesc::write(probs_sram, DType::BF16, {tk, total_rows}),
+                        TensorDesc::write(tile_max_sram, DType::FP32, {1u, total_rows}),
+                        TensorDesc::write(tile_sum_sram, DType::FP32, {1u, total_rows}),
+                        TensorDesc::read(dyn.seq_len, DType::INT32, {1u})},
+                       lp);
+          } else {
+            lp.srfs = {
+                SrfArg::f32(plan.effective_scale),
+                SrfArg::f32(cfg.softcap),
+                SrfArg(cfg.q_start_offset + qr.start),
+                SrfArg(kr.start),
+                SrfArg(kr.len),
+                SrfArg(cfg.causal ? 1u : 0u),
+                SrfArg(win_srf),
+                SrfArg(cur_q),
+            };
+            stream.tpc(k_softmax,
+                       {TensorDesc::read(scores_sram, DType::FP32, {tk, total_rows}),
+                        TensorDesc::write(probs_sram, DType::BF16, {tk, total_rows}),
+                        TensorDesc::write(tile_max_sram, DType::FP32, {1u, total_rows}),
+                        TensorDesc::write(tile_sum_sram, DType::FP32, {1u, total_rows})},
+                       lp);
+          }
         }
 
         // 5. MME 3D BMM in 48 MiB SRAM: tile_pv = probs_sram @ V_sram (BF16 -> FP32).
@@ -1171,6 +1272,140 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                             max_slots,
                             out_packed + q_off_bytes,
                             /*check_capture_budget=*/false);
+  }
+}
+
+void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                                  const AttentionPlan& bucket_plan,
+                                  uint32_t batch_size,
+                                  AddrRef q_packed,
+                                  AddrRef k_cache, AddrRef v_cache,
+                                  AddrRef block_tables, uint32_t max_blocks_per_seq,
+                                  AddrRef seq_lens,
+                                  uint32_t page_size, uint32_t max_num_pages,
+                                  AddrRef out_packed,
+                                  bool derive_q_start) {
+  const auto& cfg = bucket_plan.cfg;
+  if (batch_size == 0u) {
+    throw std::invalid_argument("paged_attention_dynamic_sram: batch_size must be > 0");
+  }
+  if (!cfg.dynamic_kv_len) {
+    throw std::invalid_argument(
+        "paged_attention_dynamic_sram: bucket_plan.cfg.dynamic_kv_len must be true");
+  }
+  if (batch_size > 1u &&
+      (cfg.q_layout != KvLayout::NHD || cfg.out_layout != KvLayout::NHD)) {
+    throw std::invalid_argument(
+        "paged_attention_dynamic_sram: batch_size > 1 requires NHD q_layout and out_layout");
+  }
+  if (!has_addr(q_packed) || !has_addr(k_cache) || !has_addr(v_cache) ||
+      !has_addr(block_tables) || !has_addr(seq_lens) || !has_addr(out_packed)) {
+    throw std::invalid_argument("paged_attention_dynamic_sram: null device address");
+  }
+  if (cfg.head_dim != 64u && cfg.head_dim != 128u && cfg.head_dim != 256u) {
+    throw std::invalid_argument(
+        "paged_attention_dynamic_sram: kv_gather_paged requires head_dim in {64, 128, 256}");
+  }
+  if (page_size == 0u || max_num_pages == 0u || max_blocks_per_seq == 0u) {
+    throw std::invalid_argument(
+        "paged_attention_dynamic_sram: page_size, max_num_pages, and max_blocks_per_seq must be > 0");
+  }
+  const uint64_t max_slots64 = static_cast<uint64_t>(max_num_pages) * page_size;
+  check_tpc_dim_i32(max_slots64, "paged_attention_dynamic_sram", "max_num_pages * page_size");
+  check_tpc_dim_i32(max_slots64 * cfg.num_kv_heads,
+                    "paged_attention_dynamic_sram", "max_slots * num_kv_heads");
+  check_tpc_dim_i32(static_cast<uint64_t>(max_blocks_per_seq) * page_size,
+                    "paged_attention_dynamic_sram", "max_blocks_per_seq * page_size");
+  if (sram.remaining() < bucket_plan.sram_bytes_required) {
+    throw std::invalid_argument(
+        "paged_attention_dynamic_sram: insufficient remaining SRAM for AttentionPlan");
+  }
+
+  auto checked_mul_u64 = [](uint64_t a, uint64_t b, const char* what) -> uint64_t {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) {
+      throw std::overflow_error(std::string("paged_attention_dynamic_sram: overflow in ") + what);
+    }
+    return a * b;
+  };
+  const uint64_t q_req_bytes_u64 = checked_mul_u64(
+      checked_mul_u64(cfg.q_len, cfg.num_q_heads, "q_req_bytes"),
+      static_cast<uint64_t>(cfg.head_dim) * 2ull, "q_req_bytes");
+  const uint64_t total_q_bytes_u64 = checked_mul_u64(q_req_bytes_u64, batch_size, "total_q_bytes");
+  const uint64_t bt_req_bytes_u64 =
+      static_cast<uint64_t>(max_blocks_per_seq) * sizeof(int32_t);
+  const uint64_t total_bt_bytes_u64 = checked_mul_u64(bt_req_bytes_u64, batch_size, "total_bt_bytes");
+  const uint64_t total_sl_bytes_u64 =
+      static_cast<uint64_t>(batch_size) * sizeof(int32_t);
+  const uint64_t kv_bytes_u64 = checked_mul_u64(
+      max_slots64 * cfg.num_kv_heads,
+      static_cast<uint64_t>(cfg.head_dim) * 2ull, "kv_bytes");
+  constexpr uint64_t kMaxSpan = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  if (total_q_bytes_u64 > kMaxSpan || total_bt_bytes_u64 > kMaxSpan ||
+      total_sl_bytes_u64 > kMaxSpan || kv_bytes_u64 > kMaxSpan) {
+    throw std::overflow_error("paged_attention_dynamic_sram: tensor byte span exceeds INT64_MAX");
+  }
+
+  if (stream.is_capturing()) {
+    size_t per_req_tpc = 0u, per_req_mme = 0u;
+    accumulate_sram_attention_hw_budget(bucket_plan, per_req_tpc, per_req_mme);
+    const uint64_t need_tpc = checked_mul_u64(per_req_tpc, batch_size, "capture_tpc_budget");
+    const uint64_t need_mme = checked_mul_u64(per_req_mme, batch_size, "capture_mme_budget");
+    check_capture_attention_budget(
+        stream, static_cast<size_t>(need_tpc), static_cast<size_t>(need_mme),
+        "paged_attention_dynamic_sram");
+  }
+
+  // Preload AOT kernels and validate full-batch address offsets + disjointness BEFORE emitting
+  // any device ops so invalid calls never leave a half-recorded capture or partial execution.
+  (void)cache.load_aot("attention/sram_pack_tile_bf16");
+  (void)cache.load_aot(cfg.softcap > 0.0f ? "attention/sram_online_softmax_dyn_softcap_bf16"
+                                          : "attention/sram_online_softmax_dyn_bf16");
+  (void)cache.load_aot("attention/sram_online_merge_f32");
+  (void)cache.load_aot("attention/sram_online_finalize_bf16");
+  (void)cache.load_aot("attention/kv_gather_paged_bf16");
+
+  const size_t total_q_bytes = static_cast<size_t>(total_q_bytes_u64);
+  const size_t total_bt_bytes = static_cast<size_t>(total_bt_bytes_u64);
+  const size_t total_sl_bytes = static_cast<size_t>(total_sl_bytes_u64);
+  const size_t kv_bytes = static_cast<size_t>(kv_bytes_u64);
+  if (batch_size > 1u) {
+    // Validate last-element AddrRef arithmetic up front (prevents mid-loop overflow).
+    const int64_t last_b = static_cast<int64_t>(batch_size - 1u);
+    (void)(q_packed + last_b * static_cast<int64_t>(q_req_bytes_u64));
+    (void)(out_packed + last_b * static_cast<int64_t>(q_req_bytes_u64));
+    (void)(block_tables + last_b * static_cast<int64_t>(bt_req_bytes_u64));
+    (void)(seq_lens + last_b * static_cast<int64_t>(sizeof(int32_t)));
+  }
+  // Enforce full-batch non-aliasing (catches cross-request overlap like out[0] vs q[1]).
+  stream.require_disjoint(out_packed, total_q_bytes, q_packed, total_q_bytes);
+  stream.require_disjoint(out_packed, total_q_bytes, k_cache, kv_bytes);
+  stream.require_disjoint(out_packed, total_q_bytes, v_cache, kv_bytes);
+  stream.require_disjoint(out_packed, total_q_bytes, block_tables, total_bt_bytes);
+  stream.require_disjoint(out_packed, total_q_bytes, seq_lens, total_sl_bytes);
+
+  const int64_t q_req_bytes = static_cast<int64_t>(q_req_bytes_u64);
+  const int64_t bt_req_bytes = static_cast<int64_t>(bt_req_bytes_u64);
+  for (uint32_t b = 0u; b < batch_size; ++b) {
+    DynamicPagedMeta dyn{};
+    dyn.enabled = true;
+    dyn.block_table = block_tables + static_cast<int64_t>(b) * bt_req_bytes;
+    dyn.seq_len = seq_lens + static_cast<int64_t>(b) * static_cast<int64_t>(sizeof(int32_t));
+    dyn.page_size = page_size;
+    dyn.max_num_pages = max_num_pages;
+    dyn.max_blocks_per_seq = max_blocks_per_seq;
+    dyn.derive_q_start = derive_q_start;
+    const int64_t q_off = static_cast<int64_t>(b) * q_req_bytes;
+    run_sram_attention_core(stream, cache, sram, bucket_plan,
+                            q_packed + q_off,
+                            /*is_paged=*/true,
+                            k_cache, v_cache,
+                            /*gather_indices=*/AddrRef{},
+                            /*max_slots=*/0u,
+                            out_packed + q_off,
+                            /*check_capture_budget=*/false,
+                            /*unit_begin=*/0u,
+                            /*unit_end=*/std::numeric_limits<uint32_t>::max(),
+                            dyn);
   }
 }
 

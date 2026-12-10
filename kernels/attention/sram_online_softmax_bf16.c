@@ -168,9 +168,17 @@
 
 #endif  // !SOFTMAX_SOFTCAP
 
+#ifdef DYN_KV_META
+void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
+          tensor seq_len_t,
+          float scale, float softcap, int q_start, int k_start,
+          int q_len_total, int causal, int window_size, int tile_q,
+          int qr_start, int derive_q_start, int max_kv_len) {
+#else
 void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
           float scale, float softcap, int q_start, int k_start,
           int valid_keys, int causal, int window_size, int tile_q) {
+#endif
   const int tile_k = get_dim_size(scores, 0);
   const int total_rows = get_dim_size(scores, 1);
   const int5 begin = get_index_space_offset();
@@ -181,13 +189,33 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
   const int row_end = s_i32_min(end[0] * 64, total_rows);
   if (row_begin >= row_end) return;
 
+#ifdef DYN_KV_META
+  const int raw_kv_len = s_i32_ld_g(gen_addr((int5){0, 0, 0, 0, 0}, seq_len_t));
+  const int dyn_kv_len = s_i32_min(s_i32_max(raw_kv_len, 0), max_kv_len);
+  const int valid_keys = s_i32_min(s_i32_max(dyn_kv_len - k_start, 0), tile_k);
+  const int eff_q_start =
+      (derive_q_start != 0) ? (s_i32_max(dyn_kv_len - q_len_total, 0) + qr_start) : q_start;
+  if (valid_keys <= 0) {
+    for (int r = row_begin; r < row_end; ++r) {
+      for (int c = 0; c < tile_k; c += 128) {
+        v_bf16_st_tnsr((int5){c, r, 0, 0, 0}, probs, (bfloat128)0);
+      }
+      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, tile_max, (float64)neg_inf);
+      v_f32_st_tnsr((int5){0, r, 0, 0, 0}, tile_sum, (float64)0.0f);
+    }
+    return;
+  }
+#else
+  const int eff_q_start = q_start;
+#endif
+
 #ifndef SOFTMAX_SOFTCAP
   (void)softcap;
   const float scale_l2 = scale * TPC_LOG2E_F32;
   const int64 lanes = (int64)read_lane_id_4b_b();
   const int all_unmasked =
       (window_size <= 0) && (valid_keys >= tile_k) &&
-      ((causal == 0) || (q_start >= k_start + tile_k - 1));
+      ((causal == 0) || (eff_q_start >= k_start + tile_k - 1));
 
   if (all_unmasked) {
     int r = row_begin;
@@ -204,7 +232,7 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
   int r = row_begin;
   while (r < row_end) {
     if (r + 3 < row_end && local_r + 3 < tile_q) {
-      const int qp0 = q_start + local_r;
+      const int qp0 = eff_q_start + local_r;
       local_r += 4;
       if (local_r == tile_q) local_r = 0;
 
@@ -240,7 +268,7 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
       continue;
     }
 
-    const int q_pos = q_start + local_r;
+    const int q_pos = eff_q_start + local_r;
     if (++local_r == tile_q) local_r = 0;
     int row_hi = s_i32_min(valid_keys, tile_k);
     if (causal != 0 || window_size > 0) row_hi = s_i32_min(row_hi, q_pos - k_start + 1);
@@ -265,7 +293,7 @@ void main(tensor scores, tensor probs, tensor tile_max, tensor tile_sum,
   int local_r = row_begin % tile_q;
 
   for (int r = row_begin; r < row_end; ++r) {
-    const int q_pos = q_start + local_r;
+    const int q_pos = eff_q_start + local_r;
     if (++local_r == tile_q) local_r = 0;
 
     int row_hi = s_i32_min(valid_keys, tile_k);

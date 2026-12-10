@@ -286,6 +286,24 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                                 AddrRef flat_gather_indices, uint32_t max_slots,
                                 AddrRef out_packed);
 
+// Device-Dynamic Bucketed Paged Attention (vLLM / SGLang / FlashInfer CUDA-Graph aligned):
+// reads `block_tables` (`[batch_size, max_blocks_per_seq]` INT32) and `seq_lens` (`[batch_size]`
+// INT32) directly on device inside 48 MiB SRAM Attention. Graph topology depends ONLY on
+// `(batch_size, bucket_plan.cfg.q_len, bucket_plan.cfg.kv_len)` — zero host index expansion
+// and zero graph re-capture as `seq_lens` grow or physical page IDs change within the bucket.
+// `bucket_plan.cfg.dynamic_kv_len` MUST be true. When `derive_q_start == true` (default),
+// each request's causal/window query start position is derived dynamically as `max(0, seq_len - q_len)`.
+void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                                  const AttentionPlan& bucket_plan,
+                                  uint32_t batch_size,
+                                  AddrRef q_packed,
+                                  AddrRef k_cache, AddrRef v_cache,
+                                  AddrRef block_tables, uint32_t max_blocks_per_seq,
+                                  AddrRef seq_lens,
+                                  uint32_t page_size, uint32_t max_num_pages,
+                                  AddrRef out_packed,
+                                  bool derive_q_start = true);
+
 // Compiled standalone SRAM Attention executable spanning 1..N GraphExec segments.
 // Automatically partitions work units across segments to satisfy Gaudi2 per-GraphExec
 // Virtual SOB limits (kMaxGraphTpcOps=1023 and kMaxGraphMmeOps=8191 simultaneously),

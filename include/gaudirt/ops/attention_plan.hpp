@@ -32,6 +32,9 @@ struct AttentionConfig {
   bool causal = true;
   int32_t window_size = 0;  // <= 0 => disabled; > 0 => attends [q - window + 1 .. q] (intersected with causal)
   uint32_t q_start_offset = 0;  // Global token index of query[0] (e.g. kv_len - q_len in decode)
+  // When true, `kv_len` specifies the static graph capacity bucket (`kv_bucket_len`) while
+  // per-request effective KV lengths are read from device `seq_lens` at runtime (no static KV-tile culling).
+  bool dynamic_kv_len = false;
 
   KvLayout q_layout = KvLayout::HND;
   KvLayout kv_layout = KvLayout::HND;
@@ -95,6 +98,11 @@ struct AttentionPlan {
   // Compute an SRAM-safe execution plan; fails fast if even 1 KV head group exceeds SRAM.
   static AttentionPlan plan(const AttentionConfig& cfg,
                             size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+
+  // Auto-select optimal (tile_q, tile_k) fitting `sram_capacity_bytes` and per-GraphExec
+  // unit SOB limits (respecting non-zero cfg.tile_q / cfg.tile_k as explicit overrides).
+  static AttentionPlan plan_auto(const AttentionConfig& cfg,
+                                 size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
 
   // Active KV tile range [first, end) for Q-tile `qt` after causal + sliding-window early skip.
   AttentionKvTileWindow active_kv_tile_range(uint32_t qt) const;
