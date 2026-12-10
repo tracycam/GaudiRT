@@ -209,6 +209,53 @@ inline uint32_t count_striped_wqes(size_t total_bytes, int max_links,
   return total;
 }
 
+// Partition `count` BF16 elements (count >= world_size, world_size in [2, 8]) into
+// `world_size` non-empty byte slices [off[r], off[r] + len[r]).
+// Aligns the first (world_size - 1) split boundaries to 128B when total_bytes >= 128 * world_size
+// for optimal HBM/NIC burst alignment; falls back to even element splits for small messages.
+inline void split_chunks_bf16(size_t count, uint32_t world_size,
+                              size_t off[8], size_t len[8]) {
+  for (uint32_t r = 0u; r < 8u; ++r) {
+    off[r] = 0u;
+    len[r] = 0u;
+  }
+  if (world_size < 2u || world_size > 8u) {
+    throw std::invalid_argument(
+        "Comm: world_size must be in [2, 8] (got " + std::to_string(world_size) + ")");
+  }
+  if (count < world_size) {
+    throw std::invalid_argument(
+        "Comm::all_reduce(BF16): count must be >= world_size (" +
+        std::to_string(world_size) + ", got " + std::to_string(count) + ")");
+  }
+  if (count > std::numeric_limits<size_t>::max() / 2u) {
+    throw std::invalid_argument("Comm::all_reduce(BF16): count overflows byte size");
+  }
+  const size_t total_bytes = count * 2u;
+  if (total_bytes >= 128u * static_cast<size_t>(world_size)) {
+    size_t chunk = (total_bytes / world_size) & ~size_t(127u);
+    if (chunk == 0u) chunk = 128u;
+    size_t cur = 0u;
+    for (uint32_t r = 0u; r + 1u < world_size; ++r) {
+      off[r] = cur;
+      len[r] = chunk;
+      cur += chunk;
+    }
+    off[world_size - 1u] = cur;
+    len[world_size - 1u] = total_bytes - cur;
+  } else {
+    const size_t q = count / world_size;
+    const size_t rem = count % world_size;
+    size_t cur = 0u;
+    for (uint32_t r = 0u; r < world_size; ++r) {
+      const size_t elems = q + (r < rem ? 1u : 0u);
+      off[r] = cur;
+      len[r] = elems * 2u;
+      cur += len[r];
+    }
+  }
+}
+
 // Split `count` BF16 elements (count >= 2, even) into two non-empty halves [0, h0) and [h0, N).
 // Aligns the split point to 128B when total bytes >= 256B for optimal HBM/NIC burst alignment.
 inline void split_half_bf16(size_t count, size_t& half0_bytes, size_t& half1_bytes) {
@@ -217,14 +264,22 @@ inline void split_half_bf16(size_t count, size_t& half0_bytes, size_t& half1_byt
         "Comm::all_reduce(BF16): count must be an even integer >= 2 (got " +
         std::to_string(count) + ")");
   }
-  const size_t total_bytes = count * 2u;
-  if (total_bytes >= 256u) {
-    half0_bytes = (total_bytes / 2u) & ~size_t(127u);
-    if (half0_bytes == 0u) half0_bytes = 128u;
-  } else {
-    half0_bytes = (count / 2u) * 2u;
-  }
-  half1_bytes = total_bytes - half0_bytes;
+  size_t off[8]{}, len[8]{};
+  split_chunks_bf16(count, 2u, off, len);
+  half0_bytes = len[0];
+  half1_bytes = len[1];
+}
+
+// Disjoint 7-bit hardware scheduler ARC fence block per Comm stream index [0..7].
+// Keeps [0..31] for SCAL internal, [32..63] for Compute/PDMA, [64..127] for 8 Comm streams.
+inline void comm_fence_ids(uint32_t comm_stream_idx,
+                           uint32_t& dep, uint32_t& rtr,
+                           uint32_t& p1, uint32_t& p2) noexcept {
+  const uint32_t base = 64u + (comm_stream_idx & 7u) * 8u;
+  dep = base + 0u;
+  rtr = base + 1u;
+  p1  = base + 2u;
+  p2  = base + 3u;
 }
 
 // -----------------------------------------------------------------------------
@@ -290,11 +345,11 @@ class RegisteredBufferTable {
                            const char* role = "buffer") const {
     if (local_va == 0u || bytes == 0u) {
       throw std::invalid_argument(
-          std::string("Comm::all_reduce: null or empty ") + role + " address");
+          std::string("Comm: null or empty ") + role + " address");
     }
     if (bytes > std::numeric_limits<uint64_t>::max() - local_va) {
       throw std::invalid_argument(
-          std::string("Comm::all_reduce: ") + role + " address range overflows uint64");
+          std::string("Comm: ") + role + " address range overflows uint64");
     }
     const uint64_t end = local_va + bytes;
     std::lock_guard<std::mutex> lk(mu_);
@@ -302,14 +357,14 @@ class RegisteredBufferTable {
       if (local_va >= e.local_va && end <= e.local_va + e.bytes) {
         if (peer_rank >= e.peer_vas.size() || e.peer_vas[peer_rank] == 0u) {
           throw std::runtime_error(
-              std::string("Comm::all_reduce: missing peer VA for registered ") + role);
+              std::string("Comm: missing peer VA for registered ") + role);
         }
         const uint64_t rel_off = local_va - e.local_va;
         return e.peer_vas[peer_rank] + rel_off;
       }
     }
     throw std::invalid_argument(
-        std::string("Comm::all_reduce: ") + role +
+        std::string("Comm: ") + role +
         " range is not covered by any buffer registered via Comm::register_buffer() "
         "(GaudiRT never inserts hidden staging copies on the hot path)");
   }

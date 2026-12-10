@@ -26,6 +26,14 @@
 
 namespace gaudirt {
 
+namespace detail {
+class HblTransport;
+}  // namespace detail
+
+inline constexpr uint32_t kMaxCommStreamsPerDevice = 8u;
+inline constexpr size_t kMaxCompositeComputeSegs = 16u;
+inline constexpr size_t kMaxCompositeCommSteps = 8u;
+
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) {
     return static_cast<scal_buffer_handle_t>(b.handle_);
@@ -42,12 +50,20 @@ struct TpcKernelAccess {
   }
 };
 
+enum class CommOpKind : uint8_t {
+  AllReduce = 0,
+  ReduceScatter = 1,
+  AllGather = 2,
+  AllToAll = 3,
+};
+
 struct CommStep {
   std::weak_ptr<Comm::Impl> comm_wp;
   uint64_t device_uid = 0;
+  CommOpKind kind = CommOpKind::AllReduce;
   AddrRef send{};
   AddrRef recv{};
-  size_t count = 0;
+  size_t count = 0;  // total elems (AllReduce) or per-rank shard elems (RS / AG / A2A)
   DType dtype = DType::BF16;
   ReduceOp op = ReduceOp::Sum;
 };
@@ -61,6 +77,7 @@ struct GraphStep {
 
 struct StreamInternalAccess {
   static Stream create_internal(const Device& dev, StreamKind kind, uint32_t index);
+  static Stream create_comm_stream(const Device& dev);
   static const Device& device(const Stream& s);
   static void emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_t data);
   static void emit_fence_wait(Stream& s, uint32_t fence_id, uint32_t target);
@@ -87,10 +104,12 @@ struct StreamInternalAccess {
 struct CommInternalAccess {
   static std::shared_ptr<Comm::Impl> shared_impl(const Comm& c);
   static void validate_comm_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
+                                       CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
                                        size_t count, DType dtype, ReduceOp op);
   static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
                                 Stream& compute_stream,
+                                CommOpKind kind,
                                 uint64_t send_addr, uint64_t recv_addr,
                                 size_t count, DType dtype, ReduceOp op,
                                 bool defer_compute_wait_submit);
@@ -166,13 +185,19 @@ struct Device::Impl {
 
   // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
-  //   4: pdma_rx0, 5: pdma_rx1 (internal), 6: scaleout_send10 (Comm).
-  mutable detail::QueueSlotTable<7> queue_slots;
-  mutable std::array<PhysicalQueueState, 7> physical_queues;
+  //   4: pdma_rx0, 5: pdma_rx1 (internal),
+  //   6..13: scaleout_send4..11 (up to 8 concurrent Comm streams per Device).
+  mutable detail::QueueSlotTable<14> queue_slots;
+  mutable std::array<PhysicalQueueState, 14> physical_queues;
 
   // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
   mutable std::mutex sync_pool_mu;
   mutable std::unique_ptr<detail::SyncPool> sync_pool_ptr;
+
+  // Lazy shared RDMA transport (dlopen'd libibverbshl/libhbl) so overlapping Comm
+  // instances on the same Device share ONE ibv_context/ibv_pd/per-port CQ+USR_FIFO.
+  mutable std::mutex hbl_mu;
+  mutable std::unique_ptr<detail::HblTransport> hbl_transport_ptr;
 
   // Resources quarantined after a failed ~Stream() drain so their device VAs
   // are never recycled while the Device remains open. Each Stream pre-allocates
@@ -188,11 +213,13 @@ struct Device::Impl {
   mutable std::unique_ptr<Stream> sys_rx;
 
   void acquire_stream_slot(int slot, const char* name) const;
+  int acquire_first_free_comm_slot() const;
   void release_stream_slot(int slot) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
   void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
 
   detail::SyncPool& sync_pool() const;
+  detail::HblTransport& hbl_transport() const;
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;

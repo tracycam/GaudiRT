@@ -1417,7 +1417,33 @@ GraphExec Graph::compile(const Device& dev) const {
         impl_->patch_initial_bases));
   }
 
-  // Composite Compute + Comm GraphExec.
+  // Composite Compute + Comm GraphExec: validate compile-time multi-collective budget
+  // so no rank can trigger mid-graph Compute CG backpressure or Comm sync-slot stalls.
+  size_t num_compute_segs = 0u;
+  size_t num_comm_steps = 0u;
+  for (const auto& seg : impl_->sealed_segments) {
+    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+      ++num_compute_segs;
+    } else {
+      ++num_comm_steps;
+    }
+  }
+  if (!impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty()) {
+    ++num_compute_segs;
+  }
+  if (num_compute_segs > kMaxCompositeComputeSegs) {
+    throw std::invalid_argument(
+        "Graph::compile(): composite graph has " + std::to_string(num_compute_segs) +
+        " compute segments (max " + std::to_string(kMaxCompositeComputeSegs) +
+        "); split multi-layer collective captures across multiple GraphExecs");
+  }
+  if (num_comm_steps > kMaxCompositeCommSteps) {
+    throw std::invalid_argument(
+        "Graph::compile(): composite graph has " + std::to_string(num_comm_steps) +
+        " collective steps (max " + std::to_string(kMaxCompositeCommSteps) +
+        "); split multi-layer collective captures across multiple GraphExecs");
+  }
+
   auto top = std::make_shared<GraphExec::Impl>();
   top->graph_id = impl_->graph_id;
   top->device_uid = dev.impl().device_uid;

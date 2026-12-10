@@ -27,7 +27,8 @@ struct CommConfig {
 };
 
 struct CommStats {
-  uint64_t num_all_reduces = 0;
+  uint64_t num_all_reduces = 0;     // Number of AllReduce operations executed
+  uint64_t num_collectives = 0;     // Total collective ops (AR + RS + AG + A2A)
   uint64_t total_scal_submits = 0;  // Actual scheduler stream submissions emitted by Comm
   uint64_t total_wqe_fill_ns = 0;   // Cumulative host CPU time filling NIC descriptors
 };
@@ -35,14 +36,18 @@ struct CommStats {
 // Direct bare-metal multi-card Gaudi2 collective communicator integrated with
 // Stream, Event, and GraphExec (zero Synapse, zero HCL, zero compile-time RDMA deps).
 //
-// Round 1 scope:
-//   - Same-node 2-card scale-up (world_size == 2), DType::BF16, ReduceOp::Sum AllReduce.
+// Stage 3 Round 2 scope:
+//   - Same-node direct full-mesh HLS2 scale-up for any world_size in [2, 8]
+//     (3x100GbE per peer pair = 37.5 / 112.5 / 262.5 GB/s uni on 2 / 4 / 8 cards).
+//   - Multiple concurrent overlapping Comm instances per Device (up to 8; e.g.
+//     world_comm + tp_comm + ep_comm sharing physical NIC ports via Device transport).
+//   - Unified 4-primitive engine: all_reduce, reduce_scatter, all_gather, all_to_all.
 //
 // Collective buffer registration & lifecycle contract:
 //   - All ranks MUST call register_buffer(dev_addr, bytes) collectively in identical
 //     logical order with matching byte sizes. Peer device VAs are exchanged once at
 //     registration time.
-//   - Every send/recv address range passed to all_reduce() (Eager or hot-patched via
+//   - Every send/recv address range passed to a collective (Eager or hot-patched via
 //     GraphExec::set_addr()) MUST fall within a registered buffer (sub-offsets allowed).
 //     Unregistered addresses fail fast with std::invalid_argument; GaudiRT never
 //     inserts hidden staging copies on the hot path.
@@ -50,7 +55,7 @@ struct CommStats {
 //     collectives referencing them complete. unregister_buffer() drains pending comm
 //     work before removing the mapping.
 //   - All ranks MUST invoke collectives in identical logical order with identical
-//     (count, dtype, op) and matching collective registration entry & byte offset.
+//     (kind, count, dtype, op) and matching collective registration entry & byte offset.
 class Comm {
  public:
   ~Comm();
@@ -67,11 +72,11 @@ class Comm {
   // Logical communication stream owned by this Comm (StreamKind::Comm).
   // Supports standard Stream::record(), Stream::wait(Event), and Stream::sync().
   //   - Operations enqueued on comm.stream() execute strictly FIFO on the NICs and
-  //     may overlap concurrently with Compute/DMA streams on the same Device.
+  //     may overlap concurrently with Compute/DMA streams and other Comm streams.
   //   - Same-device Stream::wait(Event) between Compute/DMA and comm.stream() is
   //     device-side hardware synchronized (zero host blocking).
-  //   - Completion of a collective on comm.stream() guarantees both:
-  //       (a) the reduced result is fully visible in local recv HBM, and
+  //   - Completion guarantees both:
+  //       (a) remote writes are fully visible in local recv HBM, and
   //       (b) the local NIC has finished reading local send HBM and received peer ACKs,
   //           so subsequent in-place ops or buffer reuse are race-free.
   Stream& stream();
@@ -81,19 +86,45 @@ class Comm {
   void unregister_buffer(uint64_t dev_addr);
   bool is_registered(uint64_t dev_addr, size_t bytes) const;
 
-  // BF16 Sum AllReduce (in-place send == recv, or disjoint out-of-place on Compute streams).
-  // Works identically in:
-  //   - Eager mode on a Compute stream (hardware Compute -> Comm -> Compute fence, 0 host wait).
-  //   - Eager mode on comm.stream() (explicit overlap with Compute via Stream::record/wait).
-  //   - Stream Capture mode on a Compute stream (whole-layer single GraphExec with PatchSlot
-  //     hot-patching; stream.launch(exec) executes Compute & Comm segments with zero host waits
-  //     between segments).
+  // BF16 Sum AllReduce (`count` total elements; count >= world_size).
+  // Supports in-place (send == recv) on Compute & comm.stream(), or disjoint out-of-place
+  // on Compute streams (Eager & composite GraphExec with PatchSlot hot-patching).
   void all_reduce(Stream& stream,
                   AddrRef send,
                   AddrRef recv,
                   size_t count,
                   DType dtype = DType::BF16,
                   ReduceOp op = ReduceOp::Sum);
+
+  // BF16 Sum ReduceScatter (`send` holds world_size * recv_count elements; `recv` receives
+  // this rank's reduced `recv_count`-element shard).
+  // Supports canonical in-place (recv == send + rank * recv_count * elem_bytes) on Compute
+  // & comm.stream(), or disjoint out-of-place on Compute streams (Eager & Capture).
+  void reduce_scatter(Stream& stream,
+                      AddrRef send,
+                      AddrRef recv,
+                      size_t recv_count,
+                      DType dtype = DType::BF16,
+                      ReduceOp op = ReduceOp::Sum);
+
+  // AllGather (`send` holds `send_count` elements; `recv` receives `world_size * send_count`
+  // elements ordered by rank). Dtype-agnostic across all GaudiRT DTypes.
+  // Supports canonical in-place (send == recv + rank * send_count * elem_bytes) on Compute
+  // & comm.stream(), or disjoint out-of-place on Compute streams (Eager & Capture).
+  void all_gather(Stream& stream,
+                  AddrRef send,
+                  AddrRef recv,
+                  size_t send_count,
+                  DType dtype = DType::BF16);
+
+  // AllToAll (`send` and `recv` each hold `world_size * chunk_count` elements; rank r sends
+  // chunk p to peer p's slot r). Dtype-agnostic; requires disjoint out-of-place send != recv
+  // on a Compute stream (Eager & Capture; self-chunk copied via Compute EDMA).
+  void all_to_all(Stream& stream,
+                  AddrRef send,
+                  AddrRef recv,
+                  size_t chunk_count,
+                  DType dtype = DType::BF16);
 
   CommStats stats() const;
   void reset_stats();

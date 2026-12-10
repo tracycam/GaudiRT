@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include "comm/comm_protocol.hpp"
@@ -23,6 +24,11 @@ struct QpLink {
   uint64_t db_lbu = 0;
 };
 
+// Device-shared thread-safe bare-metal Gaudi2 RDMA transport.
+// Lazily owned by Device::Impl so arbitrary overlapping Comm instances on the
+// same card share ONE ibv_context/ibv_pd/per-port CQ+USR_FIFO while each Comm
+// creates independent QPs on the physical ports connecting its peers.
+// Control-plane calls lock mu_; hot-path WQE/doorbell ops touch only QpLink (lock-free).
 class HblTransport {
  public:
   HblTransport() = default;
@@ -44,8 +50,12 @@ class HblTransport {
   void destroy_qp(QpLink& ql) noexcept;
 
  private:
-  void ensure_port_ready(uint32_t hw_port, uint32_t wq_size);
+  // Caller must hold mu_.
+  void close_locked() noexcept;
+  uint32_t hw_to_ib_port_locked(uint32_t hw_port) const;
+  void ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size);
 
+  mutable std::mutex mu_;
   std::string ib_dev_name_;
   void* ctx_ = nullptr;
   void* pd_ = nullptr;

@@ -1564,6 +1564,94 @@ int main() {
     tbl.unregister_entry(0x1000000ull);
     CHECK(!tbl.is_registered(0x1000000ull, 4096u));
     CHECK(throws_invalid([&] { tbl.unregister_entry(0x1000000ull); }));
+
+    // 7. Stage 3 Round 2: split_chunks_bf16 for W in {2, 3, 4, 8}
+    {
+      for (uint32_t ws : {2u, 3u, 4u, 8u}) {
+        // Minimum count == ws, count == ws + 1, exact 128B-aligned boundary 64*ws,
+        // non-multiple large 2048+3, and 32 MiB (16,777,216 BF16).
+        const size_t counts[] = {
+            ws, ws + 1u, static_cast<size_t>(64u) * ws - 1u,
+            static_cast<size_t>(64u) * ws, 2051u, 16u * 1024u * 1024u};
+        for (size_t cnt : counts) {
+          size_t off[8]{}, len[8]{};
+          split_chunks_bf16(cnt, ws, off, len);
+          size_t sum = 0u;
+          for (uint32_t r = 0u; r < ws; ++r) {
+            CHECK(off[r] == sum);
+            CHECK(len[r] > 0u && (len[r] % 2u) == 0u);
+            if (cnt * 2u >= 128u * ws && r + 1u < ws) {
+              CHECK((off[r] % 128u) == 0u && (len[r] % 128u) == 0u);
+            }
+            sum += len[r];
+          }
+          CHECK(sum == cnt * 2u);
+          for (uint32_t r = ws; r < 8u; ++r) {
+            CHECK(off[r] == 0u && len[r] == 0u);
+          }
+        }
+        size_t off[8]{}, len[8]{};
+        CHECK(throws_invalid([&] { split_chunks_bf16(ws - 1u, ws, off, len); }));
+      }
+      size_t off[8]{}, len[8]{};
+      CHECK(throws_invalid([&] { split_chunks_bf16(16u, 1u, off, len); }));
+      CHECK(throws_invalid([&] { split_chunks_bf16(16u, 9u, off, len); }));
+      CHECK(throws_invalid([&] {
+        split_chunks_bf16(std::numeric_limits<size_t>::max() / 2u + 1u, 4u, off, len);
+      }));
+    }
+
+    // 8. Stage 3 Round 2: disjoint 7-bit fence blocks across all 8 Comm streams
+    {
+      uint8_t used[128]{};
+      for (uint32_t idx = 0u; idx < 8u; ++idx) {
+        uint32_t dep = 0, rtr = 0, p1 = 0, p2 = 0;
+        comm_fence_ids(idx, dep, rtr, p1, p2);
+        const uint32_t ids[4] = {dep, rtr, p1, p2};
+        for (uint32_t id : ids) {
+          CHECK(id >= 64u && id <= 127u);
+          CHECK(used[id] == 0u);
+          used[id] = 1u;
+        }
+      }
+    }
+
+    // 9. Stage 3 Round 2: QueueSlotTable::acquire_first_free across 8 Comm slots [6..13]
+    {
+      auto throws_runtime = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::runtime_error&) {
+          return true;
+        }
+      };
+      QueueSlotTable<14> qtab;
+      for (int expect = 6; expect <= 13; ++expect) {
+        CHECK(qtab.acquire_first_free(6, 13, "Comm") == expect);
+      }
+      CHECK(throws_runtime([&] { (void)qtab.acquire_first_free(6, 13, "Comm"); }));
+      qtab.release_clean(8);
+      CHECK(qtab.acquire_first_free(6, 13, "Comm") == 8);
+      qtab.mark_faulted(9);
+      CHECK(throws_runtime([&] { (void)qtab.acquire_first_free(6, 13, "Comm"); }));
+      qtab.release_clean(10);
+      CHECK(qtab.acquire_first_free(6, 13, "Comm") == 10);
+      for (int s = 6; s <= 13; ++s) {
+        if (s != 9) qtab.release_clean(s);
+      }
+    }
+
+    // 10. Stage 3 Round 2: 4-rank RegisteredBufferTable peer VA resolution
+    {
+      RegisteredBufferTable tbl4;
+      tbl4.register_entry(0x1000000ull, 65536u,
+                          {0x1000000ull, 0x2000000ull, 0x3000000ull, 0x4000000ull});
+      CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 0u) == 0x1000400ull);
+      CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 1u) == 0x2000400ull);
+      CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 2u) == 0x3000400ull);
+      CHECK(tbl4.resolve_peer_va(0x1000400ull, 1024u, 3u) == 0x4000400ull);
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm) ===\n");

@@ -276,6 +276,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_09_stage3_comm_2card PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_09_stage3_comm_2card PRIVATE -Wall -Wextra)
 
+  add_executable(test_10_stage3_comm_multicard tests/test_10_stage3_comm_multicard.cpp)
+  target_link_libraries(test_10_stage3_comm_multicard PRIVATE gaudirt_ops Threads::Threads)
+  target_include_directories(test_10_stage3_comm_multicard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_10_stage3_comm_multicard PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)

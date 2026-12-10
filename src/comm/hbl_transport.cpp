@@ -138,7 +138,8 @@ std::string HblTransport::resolve_ib_dev_name(int hlthunk_fd) {
 }
 
 void HblTransport::open(const std::string& ib_dev_name, int core_fd) {
-  close();
+  std::lock_guard<std::mutex> lk(mu_);
+  close_locked();
   HblApi& api = hbl_api();
   api.ensure_loaded();
 
@@ -205,6 +206,11 @@ void HblTransport::open(const std::string& ib_dev_name, int core_fd) {
 }
 
 void HblTransport::close() noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  close_locked();
+}
+
+void HblTransport::close_locked() noexcept {
   if (!ctx_ && !pd_) return;
   HblApi& api = hbl_api();
   for (int p = 0; p < 24; ++p) {
@@ -238,6 +244,11 @@ void HblTransport::close() noexcept {
 }
 
 uint32_t HblTransport::hw_to_ib_port(uint32_t hw_port) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return hw_to_ib_port_locked(hw_port);
+}
+
+uint32_t HblTransport::hw_to_ib_port_locked(uint32_t hw_port) const {
   if (hw_port >= 24u || hw_to_ib_port_[hw_port] == 0u) {
     throw std::invalid_argument(
         "HblTransport: physical NIC hw_port " + std::to_string(hw_port) +
@@ -246,10 +257,16 @@ uint32_t HblTransport::hw_to_ib_port(uint32_t hw_port) const {
   return hw_to_ib_port_[hw_port];
 }
 
-void HblTransport::ensure_port_ready(uint32_t hw_port, uint32_t wq_size) {
+void HblTransport::ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size) {
   if (!ctx_) throw std::logic_error("HblTransport: not open");
-  const uint32_t ib_port = hw_to_ib_port(hw_port);
-  if ((configured_hw_ports_mask_ & (1ULL << hw_port)) != 0ULL) return;
+  const uint32_t ib_port = hw_to_ib_port_locked(hw_port);
+  if ((configured_hw_ports_mask_ & (1ULL << hw_port)) != 0ULL) {
+    if (wq_size > port_wq_size_[hw_port]) {
+      throw std::invalid_argument(
+          "HblTransport: requested wq_size exceeds initialized port WQ depth");
+    }
+    return;
+  }
 
   HblApi& api = hbl_api();
   auto* ctx = static_cast<struct ibv_context*>(ctx_);
@@ -257,7 +274,8 @@ void HblTransport::ensure_port_ready(uint32_t hw_port, uint32_t wq_size) {
   struct hbldv_port_ex_attr pa{};
   pa.port_num = ib_port;
   pa.caps = HBLDV_PORT_CAP_ADVANCED;
-  pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqs = 8u;
+  // Support up to 16 concurrent QPs per physical NIC port for overlapping sub-communicators.
+  pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqs = 16u;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].max_num_of_wqes_in_wq = wq_size;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].mem_id = HBLDV_MEM_HOST;
   pa.wq_arr_attr[HBLDV_WQ_ARRAY_TYPE_GENERIC].swq_granularity = HBLDV_SWQE_GRAN_32B;
@@ -302,8 +320,9 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
   if (wq_size == 0u || (wq_size & (wq_size - 1u)) != 0u) {
     throw std::invalid_argument("HblTransport: wq_size must be a power of 2");
   }
-  ensure_port_ready(hw_port, wq_size);
-  const uint32_t ib_port = hw_to_ib_port(hw_port);
+  std::lock_guard<std::mutex> lk(mu_);
+  ensure_port_ready_locked(hw_port, wq_size);
+  const uint32_t ib_port = hw_to_ib_port_locked(hw_port);
 
   HblApi& api = hbl_api();
   out_qp = QpLink{};
@@ -346,7 +365,8 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
       int(IBV_QP_STATE) | int(IBV_QP_PKEY_INDEX) | int(IBV_QP_PORT) | int(IBV_QP_ACCESS_FLAGS),
       &hqa);
   if (rc != 0) {
-    destroy_qp(out_qp);
+    (void)api.destroy_qp(qp);
+    out_qp = QpLink{};
     throw std::runtime_error("HblTransport: modify_qp(INIT, hw_port=" +
                              std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
                              ") failed (rc=" + std::to_string(rc) + ")");
@@ -355,7 +375,8 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
   struct hbldv_query_qp_attr qqa{};
   rc = api.dv_query_qp(qp, &qqa);
   if (rc != 0) {
-    destroy_qp(out_qp);
+    (void)api.destroy_qp(qp);
+    out_qp = QpLink{};
     throw std::runtime_error("HblTransport: query_qp(INIT, hw_port=" +
                              std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
                              ") failed (rc=" + std::to_string(rc) + ")");
@@ -364,6 +385,7 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
 }
 
 void HblTransport::connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn) {
+  std::lock_guard<std::mutex> lk(mu_);
   if (!ql.qp) throw std::logic_error("HblTransport::connect_qp_scaleup: null QP");
   HblApi& api = hbl_api();
   auto* qp = static_cast<struct ibv_qp*>(ql.qp);
@@ -439,6 +461,7 @@ void HblTransport::connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn) {
 }
 
 void HblTransport::destroy_qp(QpLink& ql) noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
   if (ql.qp) {
     HblApi& api = hbl_api();
     if (api.destroy_qp) {

@@ -349,11 +349,22 @@ Verified on Intel Gaudi2 (HL-225) silicon and ARC firmware BFMs. Each entry reco
 - **Hard Rule**: Track `nop_opcode` and `hw_wait_fence_id` per `Stream`, pad `StreamKind::Comm` submissions to `max(cmd_align, sub_align)` bytes, allocate Long SOs (8-aligned) and Long Monitors (4-aligned) from a device-private `SyncPool`, and always emit the 2-payload `SW-67146` WA + top-down arm sequence in `emit_wait_long_so()`.
 - **Verification**: [src/hw/sync_pool.hpp](../src/hw/sync_pool.hpp), [src/hw/sync_pool.cpp](../src/hw/sync_pool.cpp), [src/stream.cpp](../src/stream.cpp), [src/comm/comm.cpp](../src/comm/comm.cpp), verified on Mod 2 / Mod 3 silicon by `test_09_stage3_comm_2card` (`1.6 µs` non-blocking `DmaH2D -> Compute0 -> Compute1 -> DmaD2H` hardware `Stream::wait(Event)`, `37.1 µs` 2-card decode TP layer, `600`-round async wraparound, and `1.60×` uninstrumented `Compute || Comm` overlap).
 
+---
 
+## 29. Multi-`Comm` Shared `scaleout_send` Scheduler ARC Fence Space, `Device`-Owned `HblTransport`, & Multi-Port NIC `HW BF16 ADD` Atomicity
 
-
-
-
-
-
-
+- **Symptom**:
+  1. Opening two overlapping `Comm` instances on the same Gaudi2 card (e.g. `world_4` + `tp_2`) with separate `hbldv_open_device()` contexts fails with `EBUSY` on `hbldv_set_port_ex` because a physical NIC port's WQ array can only be configured once per card.
+  2. Assigning the same hardware fence IDs (e.g. `100..103`) to two `scaleout_send*` streams (`scaleout_send4`, `scaleout_send5`) causes cross-stream fence clobbering and hangs when both `Comm`s execute concurrently.
+  3. Allocating `16` sync slots × `3` GP SOBs (`48` SOBs/Comm) exhausts SM dcore 1's real `256`-entry `network_gp_sos` pool (`5 × 48 = 240`, `6 × 48 = 288 > 256`) before reaching `8` concurrent `Comm`s.
+  4. In canonical in-place `ReduceScatter` (`recv = send + rank * chunk_bytes`), calling `resolve_peer_va(recv_addr, chunk_bytes, p)` resolves `peer_send + rank * chunk_bytes` (the sender's shard offset!) instead of `peer_send + p * chunk_bytes` (the peer's own shard offset!).
+- **Root Cause** (verified directly on 4-card & 7-card Gaudi2 silicon):
+  1. **All 12 `scaleout_send0..11` SCAL streams share ONE `scaleout_send` scheduler ARC**: their `stream_info.scheduler_handle` and `dccm_message_queue_address` are identical, so their 7-bit hardware fence IDs `[0..127]` share one namespace (`[0..31]` SCAL internal, `[32..63]` Compute/PDMA, leaving `[64..127]` = **8 disjoint 8-fence blocks** `64 + idx * 8 + {0,1,2,3}` for up to 8 concurrent `Comm` streams `scaleout_send4..11`).
+  2. **One `HblTransport` per `Device` cleanly multiplexes QPs per physical port**: hoisting a thread-safe `HblTransport` lazily into `Device::Impl` with `max_num_of_wqs = 16` per port allows multiple overlapping `Comm` instances (`world + tp + ep`) to create independent QPs (`qpns = 1, 2, 3, ...`) on the exact same physical NIC port sharing its `ibv_context`, `ibv_pd`, `cq`, and `usr_fifo`.
+  3. **Real SM dcore 1 & 3 pool limits**: `NetworkDcore1` exposes `256` GP SOBs / `384` GP monitors (`8` sync slots × `3` GP SOBs = `24` SOBs/Comm → `8 × 24 = 192 <= 256`); `LongDcore3` exposes `320` SOBs (`40` 8-aligned Long SOs) / `128` monitors (`32` 4-aligned Long Monitors).
+  4. **Multi-port concurrent NIC `HW BF16 ADD` is HBM-RMW atomic** (verified with 0 / 8,388,608 mismatches across 10 rounds under 3 simultaneous peers = 9×100GbE hammering the exact same 16 MiB HBM buffer, and across 7-card 18×100GbE full-mesh): this enables 1-phase direct full-mesh `ReduceScatter` and 2-phase fused `AllReduce` without ring hops or TPC staging. Because 3+ peers arrive in arbitrary network order, IEEE BF16 addition is non-associative across runs (causing up to O(1 ULP of operand scale) variance when values cancel near `0.0`), whereas within a single `AllReduce` Phase 2 broadcasts every finalized chunk bit-identically (`0` cross-rank bit diffs across all `W` ranks).
+  5. **Canonical in-place `ReduceScatter` peer VA**: when `recv_addr == send_addr + rank * chunk_bytes`, peer `p`'s destination is `resolve_peer_va(send_addr, W * chunk_bytes, p) + p * chunk_bytes` (whereas disjoint out-of-place resolves `resolve_peer_va(recv_addr, chunk_bytes, p)`).
+- **Hard Rule**:
+  1. Own one thread-safe `HblTransport` lazily on `Device::Impl` (destroyed before `scal_destroy` / `hlthunk_close`), acquire `StreamKind::Comm` slots atomically via `QueueSlotTable::acquire_first_free(6, 13, "Comm")`, and bind each slot `idx in [0..7]` to disjoint fence block `64 + idx * 8 + {0,1,2,3}` and `kNumSyncSlots = 8` (`24` GP SOBs/Comm).
+  2. Enforce compile-time composite graph budgets (`<= 16` compute segments, `<= 8` collectives) and drain prior Compute CG rounds at `Stream::launch()` entrance BEFORE step 0 so no rank can stall mid-composite-graph while a peer waits for an internal collective.
+- **Verification**: [src/comm/hbl_transport.cpp](../src/comm/hbl_transport.cpp), [src/comm/comm.cpp](../src/comm/comm.cpp), [src/stream.cpp](../src/stream.cpp), [src/graph.cpp](../src/graph.cpp), [tests/test_00_host_unit.cpp](../tests/test_00_host_unit.cpp), and [tests/test_10_stage3_comm_multicard.cpp](../tests/test_10_stage3_comm_multicard.cpp) verified on 2-card (`Mod 2..3`), 4-card (`Mod 2..5`: `world_4 + tp_2 + ep_2` concurrent overlap `0` bit diffs, `94.22 GB/s` 64 MiB AR = `83.8%`, `35.8 µs` TP decode), and 7-card (`Mod 1..7`: `177.22 GB/s` 64 MiB AR = `78.8%` of `225 GB/s`, `37.9 µs` TP decode, 3-collective 24× replay) with `0` kernel NIC/QP errors.

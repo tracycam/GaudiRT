@@ -164,6 +164,24 @@ class QueueSlotTable {
     slots_[static_cast<size_t>(slot)] = QueueSlotState::Owned;
   }
 
+  // Atomically acquires the lowest-index Free slot in [first_slot, last_slot_inclusive].
+  int acquire_first_free(int first_slot, int last_slot_inclusive, const char* family_name) {
+    if (first_slot < 0 || last_slot_inclusive < first_slot ||
+        static_cast<size_t>(last_slot_inclusive) >= N) {
+      throw std::invalid_argument("Invalid physical stream slot range");
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int s = first_slot; s <= last_slot_inclusive; ++s) {
+      if (slots_[static_cast<size_t>(s)] == QueueSlotState::Free) {
+        slots_[static_cast<size_t>(s)] = QueueSlotState::Owned;
+        return s;
+      }
+    }
+    throw std::runtime_error(
+        std::string("All physical Gaudi2 queues in family '") + family_name +
+        "' are currently owned or faulted");
+  }
+
   void release_clean(int slot) noexcept {
     if (slot < 0 || static_cast<size_t>(slot) >= N) return;
     std::lock_guard<std::mutex> lk(mu_);

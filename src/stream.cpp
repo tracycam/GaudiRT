@@ -71,9 +71,9 @@ void resolve_stream_slot_and_names(StreamKind kind, uint32_t index,
       cg_name = "pdma_rx_completion_queue" + std::to_string(index);
       return;
     case StreamKind::Comm:
-      if (index == 0u && allow_internal) {
-        slot_out = 6;
-        stream_name = "scaleout_send10";
+      if (index < kMaxCommStreamsPerDevice && allow_internal) {
+        slot_out = 6 + static_cast<int>(index);  // 6..13
+        stream_name = "scaleout_send" + std::to_string(4u + index);
         cg_name.clear();
         return;
       }
@@ -801,14 +801,17 @@ namespace {
 std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
                                                  StreamKind kind,
                                                  uint32_t index,
-                                                 bool allow_internal) {
+                                                 bool allow_internal,
+                                                 bool slot_preacquired = false) {
   int slot = -1;
   std::string stream_name, cg_name;
   resolve_stream_slot_and_names(kind, index, allow_internal, slot, stream_name,
                                 cg_name);
 
   auto impl = std::make_shared<Stream::Impl>(dev, kind, index);
-  dev.impl().acquire_stream_slot(slot, stream_name.c_str());
+  if (!slot_preacquired) {
+    dev.impl().acquire_stream_slot(slot, stream_name.c_str());
+  }
   impl->owned_slot = slot;
   impl->queue_name = stream_name;
 
@@ -824,7 +827,8 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
       pq.cg = nullptr;
       pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for scaleout_send ARC
       pq.nop_opcode = SCHED_SCALEOUT_SEND_ARC_CMD_NOP;
-      pq.hw_wait_fence_id = 100u;
+      // Disjoint 8-fence hardware block per Comm stream: [64..71], [72..79], ..., [120..127]
+      pq.hw_wait_fence_id = 64u + index * 8u;
     } else {
       pq.nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
       pq.hw_wait_fence_id = 32u + static_cast<uint32_t>(slot);
@@ -981,6 +985,19 @@ Stream::Impl& require_live(const std::shared_ptr<Stream::Impl>& p) {
 Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
                                              uint32_t index) {
   return Stream(create_stream_impl(dev, kind, index, /*allow_internal=*/true));
+}
+
+Stream StreamInternalAccess::create_comm_stream(const Device& dev) {
+  const int slot = dev.impl().acquire_first_free_comm_slot();
+  const uint32_t comm_idx = static_cast<uint32_t>(slot - 6);
+  try {
+    return Stream(create_stream_impl(dev, StreamKind::Comm, comm_idx,
+                                     /*allow_internal=*/true,
+                                     /*slot_preacquired=*/true));
+  } catch (...) {
+    dev.impl().release_stream_slot(slot);
+    throw;
+  }
 }
 
 const Device& StreamInternalAccess::device(const Stream& s) {
@@ -1366,9 +1383,11 @@ void Stream::launch(const GraphExec& exec) {
     uint64_t recv_addr = 0;
   };
   std::vector<ResolvedCommStep> resolved_comms(ex.steps.size());
+  uint64_t num_compute_segs = 0u;
   for (size_t i = 0; i < ex.steps.size(); ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
+      ++num_compute_segs;
       const auto& seg = *step.compute_seg;
       if (seg.addr_dirty) {
         detail::HazardEngine::validate_runtime_aliases(seg.alias_pairs, seg.patch_bases);
@@ -1389,8 +1408,25 @@ void Stream::launch(const GraphExec& exec) {
       const uint64_t sa = resolve_patched_addr(step.comm_step.send, ex.patch_bases);
       const uint64_t ra = resolve_patched_addr(step.comm_step.recv, ex.patch_bases);
       CommInternalAccess::validate_comm_step_addrs(
-          comm_sp, sa, ra, step.comm_step.count, step.comm_step.dtype, step.comm_step.op);
+          comm_sp, step.comm_step.kind, sa, ra,
+          step.comm_step.count, step.comm_step.dtype, step.comm_step.op);
       resolved_comms[i] = ResolvedCommStep{std::move(comm_sp), sa, ra};
+    }
+  }
+
+  // Entrance backpressure BEFORE step 0: guarantees every Compute segment inside this
+  // composite GraphExec fits in the completion group ring without stalling mid-graph
+  // while a peer rank is waiting for an internal collective step.
+  if (num_compute_segs > 0u) {
+    const uint64_t cg_cap =
+        s.cg_info.sos_num > 2 ? static_cast<uint64_t>(s.cg_info.sos_num - 2) : 1ull;
+    const uint64_t max_inflight = cg_cap > 32 ? 32ull : cg_cap;
+    if (s.expected_target + num_compute_segs - s.completed_target > max_inflight) {
+      const uint64_t keep = (max_inflight > num_compute_segs) ? (max_inflight - num_compute_segs) : 0ull;
+      const uint64_t drain_to = (s.expected_target > keep) ? (s.expected_target - keep) : s.expected_target;
+      if (drain_to > s.completed_target) {
+        s.wait_target(drain_to);
+      }
     }
   }
 
@@ -1403,7 +1439,7 @@ void Stream::launch(const GraphExec& exec) {
       const bool next_is_compute =
           (i + 1u < ex.steps.size() && ex.steps[i + 1u].kind == GraphStep::Kind::Compute);
       Event ev_comm = CommInternalAccess::launch_comm_step(
-          resolved_comms[i].comm_sp, *this,
+          resolved_comms[i].comm_sp, *this, step.comm_step.kind,
           resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
           step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
           /*defer_compute_wait_submit=*/next_is_compute);

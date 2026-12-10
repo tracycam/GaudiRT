@@ -10,6 +10,7 @@
 
 #include <hlthunk.h>
 
+#include "comm/hbl_transport.hpp"
 #include "internal.hpp"
 
 namespace gaudirt {
@@ -127,6 +128,17 @@ detail::SyncPool& Device::Impl::sync_pool() const {
   return *sync_pool_ptr;
 }
 
+detail::HblTransport& Device::Impl::hbl_transport() const {
+  std::lock_guard<std::mutex> lk(hbl_mu);
+  if (!hbl_transport_ptr) {
+    auto tr = std::make_unique<detail::HblTransport>();
+    const std::string ib_name = detail::HblTransport::resolve_ib_dev_name(fd);
+    tr->open(ib_name, fd);
+    hbl_transport_ptr = std::move(tr);
+  }
+  return *hbl_transport_ptr;
+}
+
 Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                                      size_t alignment) const {
   if (bytes == 0) return {};
@@ -160,6 +172,11 @@ Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment) const {
 
 void Device::Impl::acquire_stream_slot(int slot, const char* name) const {
   queue_slots.acquire(slot, name);
+}
+
+int Device::Impl::acquire_first_free_comm_slot() const {
+  return queue_slots.acquire_first_free(6, 6 + static_cast<int>(kMaxCommStreamsPerDevice) - 1,
+                                        "scaleout_send");
 }
 
 void Device::Impl::release_stream_slot(int slot) const noexcept {
@@ -311,6 +328,7 @@ Device::~Device() {
     pq.ccb_host = nullptr;
     pq.initialized = false;
   }
+  impl_->hbl_transport_ptr.reset();
   impl_->sync_pool_ptr.reset();
   if (impl_->scal) {
     scal_destroy(impl_->scal);
