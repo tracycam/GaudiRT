@@ -20,7 +20,7 @@
 
 GaudiRT talks directly to Gaudi2's **2×MME, 24×TPC, 5×EDMA, and 48 MiB on-chip SRAM** through `libhl-thunk.so` and `libscal.so` alone — with **zero `libSynapse.so`**, **zero `libhcl.so`**, **zero `libtorch`**, and **zero vendor headers** in the public API.
 
-Looking for Python bindings and FlashInfer-style Paged Attention? See the companion repo **[FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi)** (Apache 2.0).
+Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the companion repos **[FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi)** and **[torch-gaudirt](https://github.com/tracycam/torch-gaudirt)** (Apache 2.0).
 
 ---
 
@@ -39,7 +39,7 @@ Looking for Python bindings and FlashInfer-style Paged Attention? See the compan
 ┌──────────────────────────────────────────────────────────────────────┐
 │ L3  Python / Frameworks (separate repos)                             │
 │     • FlashInferGaudi (C11 ABI + zero-dep Python ctypes, Apache-2.0) │
-│     • torch-gaudirt (planned PrivateUse1 sharing the same L3 context)│
+│     • torch-gaudirt (PrivateUse1 'gaudi' peer sharing libgaudirt_c)  │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L2  libgaudirt_ops.so — Programmable LLM Ops & Direct VLIW Codegen   │
 │     • Gaudi2VliwAsm: 4-layer zero-clang VLIW assembler + DAG JIT     │
