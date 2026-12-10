@@ -268,7 +268,7 @@ uint32_t VliwProgram::max_in_flight_cycle() const {
   uint32_t m = static_cast<uint32_t>(bundles_.size());
   auto upd = [&](const RegState& r) {
     if (r.written) {
-      m = std::max(m, std::max(r.ready_main, r.write_done));
+      m = std::max(m, std::max({r.ready_main, r.ready_alt, r.write_done}));
     }
   };
   for (const auto& r : vreg_) upd(r);
@@ -326,7 +326,16 @@ void VliwProgram::emit_epilogue() {
     throw std::logic_error("VliwProgram::emit_epilogue: unclosed hardware loop(s)");
   }
   fence_all();
-  // 4 safety NOPs before { halt; halt }, followed by 6 trailing NOPs.
+  if (used_st_g_) {
+    // Gaudi2 TPC scalar `st_g` writes to the write-back scalar L1 D-cache;
+    // flush to HBM before halting (matches tpc-clang epilogue).
+    const uint32_t fc = find_slot_cycle(
+        SlotKind::Store, static_cast<uint32_t>(bundles_.size()),
+        false, 0u, Pred::always(), true);
+    place_store(fc, make::st_cache_flush());
+    bundles_[fc].no_compress = true;
+  }
+  // Safety NOPs before { halt; halt }, followed by 6 trailing NOPs.
   const uint32_t base = static_cast<uint32_t>(bundles_.size());
   const uint32_t halt_c = base + 2u;
   ensure_bundle(halt_c + 6u);
@@ -590,7 +599,7 @@ void VliwProgram::emit_spu_s(const SpuSlot& sl, SReg dst,
   if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
   record_pred_read(p, c);
   record_write(sreg_[dst.idx], c, s_lat, lat::kSpuToStMmio, s_lat, s_lat, false);
-  note_loop_write_s(dst.idx, c + s_lat);
+  note_loop_write_s(dst.idx, c + std::max(s_lat, lat::kSpuToStMmio));
 }
 
 void VliwProgram::emit_spu_cmp(const SpuSlot& sl, SpReg dst, SReg a, SReg b) {
@@ -907,6 +916,7 @@ void VliwProgram::st_mmio(uint32_t mmio_addr, SReg src) {
 void VliwProgram::ld_g(SReg dst, AdReg ad, Pred p) {
   const LoadSlot sl = make::ld_g(dst, ad, p);
   uint32_t min_c = std::max({adreg_[ad.idx].ready_main, pred_read_ready(p),
+                             last_scalar_mem_,
                              min_write_cycle(sreg_[dst.idx], lat::kLdScalar, false)});
   if (!p.is_always()) min_c = std::max(min_c, sreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
@@ -916,18 +926,22 @@ void VliwProgram::ld_g(SReg dst, AdReg ad, Pred p) {
   record_pred_read(p, c);
   record_write(sreg_[dst.idx], c, lat::kLdScalar, lat::kSpuToStMmio,
                lat::kLdScalar, lat::kLdScalar, false);
-  note_loop_write_s(dst.idx, c + lat::kLdScalar);
+  note_loop_write_s(dst.idx, c + lat::kSpuToStMmio);
+  last_scalar_mem_ = std::max(last_scalar_mem_, c + 1u);
 }
 
 void VliwProgram::st_g(AdReg ad, SReg src, Pred p) {
   const StoreSlot sl = make::st_g(ad, src, p);
-  const uint32_t min_c = std::max({adreg_[ad.idx].ready_main, sreg_[src.idx].ready_main,
-                                   pred_read_ready(p)});
+  // Gaudi2 TPC scalar SPU/LD -> st_g requires 7 cycles (`ready_alt`, verified vs tpc-clang).
+  const uint32_t min_c = std::max({adreg_[ad.idx].ready_main, sreg_[src.idx].ready_alt,
+                                   pred_read_ready(p), last_scalar_mem_});
   const uint32_t c = find_slot_cycle(SlotKind::Store, min_c, false, 0u, p, true);
   place_store(c, sl);
   record_read(adreg_[ad.idx], c);
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
   record_pred_read(p, c);
+  last_scalar_mem_ = std::max(last_scalar_mem_, c + 1u);
+  used_st_g_ = true;
 }
 
 void VliwProgram::ld_tnsr(VReg dst, uint32_t tid, IReg coord, uint8_t flags, Pred p) {

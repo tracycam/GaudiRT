@@ -524,6 +524,35 @@ static inline float64 tpc_log1p_unit_f32_safe(float64 u) {
   return 2.0f * s * poly;
 }
 
+// Pure-VPU IEEE-754 natural logarithm (0 LUTs, DAZ-immune subnormal handling, +/-0/<0/+/-inf/NaN).
+static inline float64 tpc_log_f32_safe(float64 x) {
+  uint64 xbits = (uint64)x;
+  uint64 xabs = xbits & 0x7fffffffu;
+  int64 is_sub = v_i32_sel_less_u32_b(xabs, 0x00800000u, (int64)1, (int64)0);
+  uint64 sub_safe = v_u32_sel_eq_u32_b(xabs, 0u, 1u, xabs);
+  float64 sub_f = v_convert_i32_to_f32_b((int64)sub_safe, SW_RHNE);
+  float64 safe = v_f32_sel_grt_f32_b(x, 0.0f, x, 1.0f);
+  float64 safe_norm = v_f32_sel_eq_i32_b(is_sub, (int64)1, sub_f, safe);
+  int64 adj = v_i32_add_b((int64)safe_norm, (int64)0x004afb0d);
+  int64 e_i = v_i32_sub_b((int64)v_u32_shr_b((uint64)adj, 23), (int64)127);
+  float64 m = (float64)v_i32_sub_b((int64)safe_norm, v_i32_shl_b(e_i, 23));
+  int64 e_true = v_i32_sel_eq_i32_b(is_sub, (int64)1, v_i32_sub_b(e_i, (int64)149), e_i);
+  float64 s = (m - 1.0f) * tpc_rcp_nonneg_f32(m + 1.0f);
+  float64 s2 = s * s;
+  float64 p = (1.0f / 9.0f);
+  p = v_f32_mac_b(p, s2, 1.0f / 7.0f, 0);
+  p = v_f32_mac_b(p, s2, 1.0f / 5.0f, 0);
+  p = v_f32_mac_b(p, s2, 1.0f / 3.0f, 0);
+  p = v_f32_mac_b(p, s2, 1.0f, 0);
+  float64 ln_m = (2.0f * s) * p;
+  float64 ef = v_convert_i32_to_f32_b(e_true, SW_RHNE);
+  float64 res = v_f32_mac_b(ef, TPC_LN2_HI_F32, v_f32_mac_b(ef, TPC_LN2_LO_F32, ln_m, 0), 0);
+  res = v_f32_sel_eq_u32_b(xabs, 0u, (float64)(uint64)0xff800000u, res);
+  res = v_f32_sel_less_f32_b(x, 0.0f, (float64)(uint64)0x7fc00000u, res);
+  res = v_f32_sel_eq_u32_b(xbits, 0x7f800000u, x, res);
+  return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, x, res);
+}
+
 // Pure-VPU numerically stable softplus(x, beta, threshold) (0 LUTs).
 static inline float64 tpc_softplus_f32_safe(float64 x, float beta, float threshold) {
   float64 z = x * beta;

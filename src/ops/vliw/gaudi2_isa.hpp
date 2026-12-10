@@ -293,6 +293,7 @@ enum class StoreOp : uint8_t {
   StG             = 0x06,
   StLV            = 0x07,
   StTnsr          = 0x0b,
+  CacheFlush      = 0x14,
   CacheInvalidate = 0x15,
   Nop             = 0x1f,
 };
@@ -1255,6 +1256,12 @@ inline LoadSlot ld_mov_st_partial_reg(SReg src, Pred pred = Pred::always()) {
 }
 
 // --- STORE Builders ---
+inline StoreSlot st_cache_flush() {
+  StoreSlot s{};
+  s.op = StoreOp::CacheFlush;
+  return s;
+}
+
 inline StoreSlot st_cache_invalidate_lu() {
   StoreSlot s{};
   s.op = StoreOp::CacheInvalidate;

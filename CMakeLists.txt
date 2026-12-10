@@ -56,6 +56,7 @@ add_executable(test_00_ops_host_unit
   src/ops/vliw/vliw_dag.cpp
   src/ops/vliw/gaudi2_vliw_math.cpp
   src/ops/vliw/codegen_vliw_backend.cpp
+  src/ops/vliw/indexing_vliw.cpp
   src/ops/attention_plan.cpp
   src/ops/moe_plan.cpp
   src/ops/linear_attn_plan.cpp
@@ -148,11 +149,13 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/vliw/vliw_dag.cpp
     src/ops/vliw/gaudi2_vliw_math.cpp
     src/ops/vliw/codegen_vliw_backend.cpp
+    src/ops/vliw/indexing_vliw.cpp
     src/ops/attention_plan.cpp
     src/ops/moe_plan.cpp
     src/ops/linear_attn_plan.cpp
     src/ops/kernel_cache.cpp
     src/ops/ops.cpp
+    src/ops/ops_indexing.cpp
     src/ops/moe.cpp
     src/ops/conv1d.cpp
     src/ops/linear_attn.cpp

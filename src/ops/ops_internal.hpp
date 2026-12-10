@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace gaudirt::ops::detail {
 
@@ -140,12 +142,41 @@ inline TpcLaunchParams make_2d_tile_launch(uint32_t dim0, uint32_t dim1) {
   return lp;
 }
 
+inline uint32_t output_cacheline_row_mult(const std::vector<TensorDesc>& outputs) {
+  uint32_t mult = 1u;
+  for (const auto& t : outputs) {
+    if (t.ndims < 2u || t.dims[0] == 0u) continue;
+    const uint64_t row_bytes = static_cast<uint64_t>(t.dims[0]) * dtype_size(t.dtype);
+    const uint32_t g = static_cast<uint32_t>(std::gcd<uint64_t>(256ull, row_bytes));
+    const uint32_t m = 256u / std::max(1u, g);
+    mult = std::lcm(mult, m);
+    if (mult >= 256u) return 256u;
+  }
+  return mult;
+}
+
+inline TpcLaunchParams make_cacheline_row_launch(uint32_t rows,
+                                                 const std::vector<TensorDesc>& outputs) {
+  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  if (row_mult == 1u) {
+    return make_row_launch(rows);
+  }
+  const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
+  const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+  TpcLaunchParams lp{};
+  lp.grid = {rows, 1u, 1u, 1u, 1u};
+  lp.box = {box_r, 1u, 1u, 1u, 1u};
+  return lp;
+}
+
 inline std::string dtype_tag(DType dt) {
   switch (dt) {
     case DType::BF16:    return "bf16";
     case DType::FP16:    return "fp16";
     case DType::FP32:    return "fp32";
     case DType::FP8_143: return "fp8_143";
+    case DType::INT32:   return "i32";
+    case DType::UINT8:   return "u8";
     default:
       throw std::invalid_argument("Unsupported L2 ops DType");
   }

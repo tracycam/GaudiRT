@@ -301,10 +301,12 @@ class VliwProgram {
   std::array<uint32_t, 256> vlm_last_write_{};
   std::array<uint32_t, 256> vlm_last_read_{};
 
-  // Strict tensor memory ordering barrier (prevents load/store reordering across aliased stores).
+  // Strict tensor & scalar global memory ordering barriers.
   uint32_t last_tnsr_store_ = 0;
   uint32_t last_tnsr_load_ = 0;
+  uint32_t last_scalar_mem_ = 0;
   uint32_t last_mmio_op_ = 0;
+  bool used_st_g_ = false;
 
   // Labels & fixups
   std::vector<uint32_t> label_pos_;  // UINT32_MAX = unbound

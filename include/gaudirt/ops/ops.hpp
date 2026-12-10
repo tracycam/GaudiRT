@@ -166,6 +166,72 @@ void embedding(Stream& stream, KernelCache& cache,
                uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
                bool indices_are_i64 = false);
 
+// =============================================================================
+// General Indexing & Sequence Primitives (Pure Gaudi2VliwAsm, zero tpc-clang)
+// =============================================================================
+
+// General 2D row gather:
+//   src     : [num_src_rows, src_row_stride] (default src_row_stride = row_elems * src_col_stride)
+//   indices : [num_out_rows] INT32 (or little-endian INT64 when indices_are_i64=true)
+//   out     : [num_out_rows, row_elems]
+// Fast 256-byte vectorized copy when src_col_stride == 1 && rshift_i32 == 0 (all dtypes:
+// BF16, FP16, FP32, INT32, FP8_143, UINT8); strided INT32 + optional right-shift path when
+// src_col_stride > 1 || rshift_i32 > 0 (e.g. device-side req_to_token -> block_table extraction).
+// Negative indices leave `out[r]` untouched when `skip_negative=true`; otherwise OOB writes 0.
+void row_gather(Stream& stream, KernelCache& cache,
+                AddrRef src, AddrRef indices, AddrRef out,
+                uint32_t num_out_rows, uint32_t num_src_rows, uint32_t row_elems,
+                DType dtype = DType::BF16,
+                bool indices_are_i64 = false,
+                bool skip_negative = false,
+                uint32_t src_col_stride = 1u,
+                uint32_t src_row_stride = 0u,
+                uint32_t rshift_i32 = 0u);
+
+// General 2D row scatter (unifies index_put_(dim=0), state-pool copy, and state-pool zeroing):
+//   src     : [num_in_rows, row_elems] (ignored / may be null when fill_zero=true)
+//   indices : [num_in_rows] INT32 (or little-endian INT64 when indices_are_i64=true)
+//   dst     : [num_dst_rows, row_elems] (ReadWrite)
+// Out-of-range indices (< 0 or >= num_dst_rows) are skipped cleanly without modifying `dst`.
+void row_scatter(Stream& stream, KernelCache& cache,
+                 AddrRef src, AddrRef indices, AddrRef dst,
+                 uint32_t num_in_rows, uint32_t num_dst_rows, uint32_t row_elems,
+                 DType dtype = DType::BF16,
+                 bool indices_are_i64 = false,
+                 bool fill_zero = false);
+
+// 2D dim=1 gather: out[r, c] = (0 <= idx < src_cols) ? src[r, idx] : 0.
+void gather_dim1(Stream& stream, KernelCache& cache,
+                 AddrRef src, AddrRef indices, AddrRef out,
+                 uint32_t rows, uint32_t src_cols, uint32_t out_cols,
+                 DType dtype = DType::FP32,
+                 bool indices_are_i64 = false);
+
+// 2D dim=1 scatter: dst[r, idx] = fill_scalar ? scalar_bits : src[r, c] (OOB skipped).
+void scatter_dim1(Stream& stream, KernelCache& cache,
+                  AddrRef src, AddrRef indices, AddrRef dst,
+                  uint32_t rows, uint32_t src_cols, uint32_t dst_cols,
+                  DType dtype = DType::FP32,
+                  bool indices_are_i64 = false,
+                  bool fill_scalar = false,
+                  uint32_t scalar_bits = 0u);
+
+// Prefix sum along the last dimension of [rows, cols] (INT32, FP32, BF16; supports out == in).
+void cumsum_last_dim(Stream& stream, KernelCache& cache,
+                     AddrRef in, AddrRef out,
+                     uint32_t rows, uint32_t cols,
+                     DType dtype = DType::INT32,
+                     bool exclusive = false);
+
+// Per-row exact Top-K along the last dimension of [rows, cols] (BF16 or FP32):
+//   out_values  : [rows, k] (same dtype as in)
+//   out_indices : [rows, k] INT32 (deterministic smallest-index tie-breaking)
+void row_topk(Stream& stream, KernelCache& cache,
+              AddrRef in, AddrRef out_values, AddrRef out_indices,
+              uint32_t rows, uint32_t cols, uint32_t k,
+              DType dtype = DType::FP32,
+              bool largest = true);
+
 // BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
 // FP32 accumulation domain: per-row sum_i(x_i^2) <= FLT_MAX (same across all rms_norm* ops).
 void rms_norm(Stream& stream, KernelCache& cache,

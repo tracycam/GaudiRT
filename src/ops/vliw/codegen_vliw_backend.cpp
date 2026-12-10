@@ -70,7 +70,8 @@ constexpr SpReg kSpCond{1};       // General branch / Tile-1 valid predicate (`c
 
 bool is_reduce_op(IrOp op) {
   return op == IrOp::ReduceSum || op == IrOp::ReduceSumSq ||
-         op == IrOp::ReduceMax || op == IrOp::ReduceAbsMax;
+         op == IrOp::ReduceMax || op == IrOp::ReduceMin ||
+         op == IrOp::ReduceAbsMax;
 }
 
 bool is_heavy_math_op(IrOp op) {
@@ -78,6 +79,7 @@ bool is_heavy_math_op(IrOp op) {
     case IrOp::GeluErf:
     case IrOp::Tanh:
     case IrOp::Softplus:
+    case IrOp::Log:
     case IrOp::Rcp:
     case IrOp::Div:
     case IrOp::Sqrt:
@@ -91,6 +93,7 @@ bool is_heavy_math_op(IrOp op) {
 bool is_transcendental_op(IrOp op) {
   switch (op) {
     case IrOp::Exp:
+    case IrOp::Log:
     case IrOp::Sigmoid:
     case IrOp::Silu:
     case IrOp::GeluTanh:
@@ -121,10 +124,17 @@ void mark_deps_rec(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::Div:
     case IrOp::Min:
     case IrOp::Max:
+    case IrOp::CmpEq:
+    case IrOp::CmpNe:
+    case IrOp::CmpLt:
+    case IrOp::CmpLe:
+    case IrOp::CmpGt:
+    case IrOp::CmpGe:
       mark_deps_rec(nodes, n.a, needed);
       mark_deps_rec(nodes, n.b, needed);
       return;
     case IrOp::Clamp:
+    case IrOp::Where:
       mark_deps_rec(nodes, n.a, needed);
       mark_deps_rec(nodes, n.b, needed);
       mark_deps_rec(nodes, n.c, needed);
@@ -324,20 +334,20 @@ class CodegenVliwCompiler {
     for (uint32_t i = 0; i < nodes.size(); ++i) {
       if (!vec_mask[i] || !nodes[i].is_vec || nodes[i].op != IrOp::Input) continue;
       const auto& inp = inputs[nodes[i].a];
-      const bool is_f32 = (inp.dtype == DType::FP32);
+      const bool is_4b = (inp.dtype == DType::FP32 || inp.dtype == DType::INT32);
       switch (inp.bcast) {
         case Broadcast::Full2D:
         case Broadcast::SplitHalf0:
           cn.need_full_lo = true;
-          if (is_f32) cn.need_full_hi = true;
+          if (is_4b) cn.need_full_hi = true;
           break;
         case Broadcast::ColVec:
           cn.need_col_lo = true;
-          if (is_f32) cn.need_col_hi = true;
+          if (is_4b) cn.need_col_hi = true;
           break;
         case Broadcast::SplitHalf1:
           cn.need_sh1_lo = true;
-          if (is_f32) cn.need_sh1_hi = true;
+          if (is_4b) cn.need_sh1_hi = true;
           break;
         case Broadcast::RowVec:
           break;
@@ -347,7 +357,7 @@ class CodegenVliwCompiler {
       for (const auto& o : spec_.ir.outputs) {
         if (o.is_row_scalar) continue;
         cn.need_full_lo = true;
-        if (o.dtype == DType::FP32) cn.need_full_hi = true;
+        if (o.dtype == DType::FP32 || o.dtype == DType::INT32) cn.need_full_hi = true;
       }
     }
     return cn;
@@ -408,6 +418,7 @@ class CodegenVliwCompiler {
       case IrOp::Clamp:      return b.v_min_f32(b.v_max_f32(a, bv), cv);
       case IrOp::Relu:       return b.v_max_f32_imm(a, 0.0f);
       case IrOp::Exp:        return v_exp_f32_safe(b, a);
+      case IrOp::Log:        return v_log_f32_safe(b, a);
       case IrOp::Rcp:        return v_rcp_f32_safe(b, a);
       case IrOp::Rsqrt:      return v_rsqrt_f32_safe(b, a);
       case IrOp::Sqrt:       return v_sqrt_f32_safe(b, a);
@@ -417,6 +428,20 @@ class CodegenVliwCompiler {
       case IrOp::GeluTanh:   return v_gelu_tanh_f32_safe(b, a);
       case IrOp::GeluErf:    return v_gelu_erf_f32_safe(b, a);
       case IrOp::Softplus:   return v_softplus_f32_safe(b, a, 1.0f, 20.0f);
+      case IrOp::CmpEq:
+        return b.v_sel(VpuOp::SelEq, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
+      case IrOp::CmpNe:
+        return b.v_sel(VpuOp::SelEq, OpType::F32, a, bv, b.v_const_f32(0.0f), b.v_const_f32(1.0f));
+      case IrOp::CmpLt:
+        return b.v_sel(VpuOp::SelLess, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
+      case IrOp::CmpLe:
+        return b.v_sel(VpuOp::SelLeq, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
+      case IrOp::CmpGt:
+        return b.v_sel(VpuOp::SelGrt, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
+      case IrOp::CmpGe:
+        return b.v_sel(VpuOp::SelGeq, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
+      case IrOp::Where:
+        return b.v_sel_bi(VpuOp::SelEq, OpType::F32, a, 0u, cv, bv);
       case IrOp::CastFp8E4m3:return v_round_f32_to_e4m3(b, a, 240.0f);
       case IrOp::CastBf16: {
         VId pk = b.v_convert_f32_to_bf16_all(a, a);
@@ -451,6 +476,14 @@ class CodegenVliwCompiler {
       case DType::FP32:
         return VPair{b.ld_tnsr(inp.tensor_idx, c_lo, ld_sw::kNone),
                      b.ld_tnsr(inp.tensor_idx, c_hi, ld_sw::kNone)};
+      case DType::INT32:
+        return VPair{b.v_convert_i32_to_f32(b.ld_tnsr(inp.tensor_idx, c_lo, ld_sw::kNone)),
+                     b.v_convert_i32_to_f32(b.ld_tnsr(inp.tensor_idx, c_hi, ld_sw::kNone))};
+      case DType::UINT8: {
+        VId raw = b.ld_tnsr(inp.tensor_idx, c_lo,
+                            static_cast<uint8_t>(ld_sw::kUnpack | ld_sw::kUnpck8To16));
+        return v_u8_unpack_to_f32(b, raw);
+      }
       case DType::FP8_143: {
         VId raw = b.ld_tnsr(inp.tensor_idx, c_lo,
                             static_cast<uint8_t>(ld_sw::kUnpack | ld_sw::kUnpck8To16));
@@ -480,6 +513,23 @@ class CodegenVliwCompiler {
         b.st_tnsr(out_tid, tc.full_lo, v_lo, st_sw::kNone, pred);
         b.st_tnsr(out_tid, tc.full_hi, v_hi, st_sw::kNone, pred);
         break;
+      case DType::INT32:
+        b.st_tnsr(out_tid, tc.full_lo, b.v_convert_f32_to_i32(v_lo), st_sw::kNone, pred);
+        b.st_tnsr(out_tid, tc.full_hi, b.v_convert_f32_to_i32(v_hi), st_sw::kNone, pred);
+        break;
+      case DType::UINT8: {
+        VId v_u8 = v_f32_pair_pack_to_u8(b, v_lo, v_hi);
+        if (!fp8_partial_set) {
+          b.s_sub_i32(kSTmp0, kSCols, c_reg);
+          b.s_min_i32_imm(kSTmp0, kSTmp0, 128);
+          b.s_add_i32_imm(kSTmp0, kSTmp0, -1);
+          b.s_and_i32_imm(kSTmp0, kSTmp0, 0xffu);
+          b.mov_st_partial_reg(kSTmp0, pred);
+          fp8_partial_set = true;
+        }
+        b.st_tnsr(out_tid, tc.full_lo, v_u8, st_sw::kPartial, pred);
+        break;
+      }
       case DType::FP8_143: {
         VId v_fp8 = v_f32_pair_pack_to_fp8(b, v_lo, v_hi);
         if (!fp8_partial_set) {
@@ -581,9 +631,20 @@ class CodegenVliwCompiler {
           blk.gen_addr(ad, inp.tensor_idx, kIRow);
         }
         blk.ld_g(kSTmp0, ad);
-        if (inp.dtype == DType::BF16) blk.s_convert_bf16_to_f32(kSTmp0, kSTmp0);
-        else if (inp.dtype == DType::FP16) blk.s_convert_f16_to_f32(kSTmp0, kSTmp0);
-        res = blk.v_mov_vs(kSTmp0, OpType::F32);
+        if (inp.dtype == DType::BF16) {
+          blk.s_convert_bf16_to_f32(kSTmp0, kSTmp0);
+          res = blk.v_mov_vs(kSTmp0, OpType::F32);
+        } else if (inp.dtype == DType::FP16) {
+          blk.s_convert_f16_to_f32(kSTmp0, kSTmp0);
+          res = blk.v_mov_vs(kSTmp0, OpType::F32);
+        } else if (inp.dtype == DType::INT32) {
+          res = blk.v_convert_i32_to_f32(blk.v_mov_vs(kSTmp0, OpType::I32));
+        } else if (inp.dtype == DType::UINT8) {
+          blk.s_and_i32_imm(kSTmp0, kSTmp0, 0xffu);
+          res = blk.v_convert_i32_to_f32(blk.v_mov_vs(kSTmp0, OpType::I32));
+        } else {
+          res = blk.v_mov_vs(kSTmp0, OpType::F32);
+        }
       } else if (n.op == IrOp::ScalarSrf) {
         res = blk.v_mov_vs(SReg{static_cast<uint8_t>(n.a)}, OpType::F32);
       } else if (n.op == IrOp::ConstF32) {
@@ -596,8 +657,11 @@ class CodegenVliwCompiler {
       } else {
         const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
                             n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                            n.op == IrOp::Clamp);
-        const bool has_c = (n.op == IrOp::Clamp);
+                            n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
+                            n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
+                            n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
+                            n.op == IrOp::Clamp || n.op == IrOp::Where);
+        const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
         VId va = get_scalar(n.a);
         VId vb = has_b ? get_scalar(n.b) : va;
         VId vc = has_c ? get_scalar(n.c) : va;
@@ -689,8 +753,11 @@ class CodegenVliwCompiler {
 
       const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
                           n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                          n.op == IrOp::Clamp);
-      const bool has_c = (n.op == IrOp::Clamp);
+                          n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
+                          n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
+                          n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
+                          n.op == IrOp::Clamp || n.op == IrOp::Where);
+      const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
       std::array<VId, 4> va{}, vb{}, vc{};
       get_wave(n.a, va);
       if (has_b) get_wave(n.b, vb);
@@ -741,6 +808,7 @@ class CodegenVliwCompiler {
           if (acc_s.kind == PersistSlot::Kind::Vrf) {
             const AccOp aop = (rn.op == IrOp::ReduceSum)   ? AccOp::Add
                             : (rn.op == IrOp::ReduceSumSq) ? AccOp::MacSq
+                            : (rn.op == IrOp::ReduceMin)   ? AccOp::Min
                                                            : AccOp::Max;
             blk.acc_update(acc_s.vreg, val, aop, p);
           } else {
@@ -750,13 +818,16 @@ class CodegenVliwCompiler {
             VId nxt{};
             if (rn.op == IrOp::ReduceSum)        nxt = blk.v_add_f32(old, val);
             else if (rn.op == IrOp::ReduceSumSq) nxt = blk.v_mac_f32(old, val, val);
+            else if (rn.op == IrOp::ReduceMin)   nxt = blk.v_min_f32(old, val);
             else                                 nxt = blk.v_max_f32(old, val);
             blk.st_l_v(acc_s.vlm_off, nxt, p);
           }
         };
 
         if (masked_tail) {
-          const uint32_t pad_bits = (rn.op == IrOp::ReduceMax) ? 0xff800000u : 0u;
+          const uint32_t pad_bits = (rn.op == IrOp::ReduceMax) ? 0xff800000u
+                                  : (rn.op == IrOp::ReduceMin) ? 0x7f800000u
+                                                               : 0u;
           VId v_pad = blk.v_const_u32(pad_bits, OpType::F32);
           VId mlo = blk.v_sel_s(VpuOp::SelLess, OpType::I32, lane_lo, kSCols, va[0], v_pad);
           VId mhi = blk.v_sel_s(VpuOp::SelLess, OpType::I32, lane_hi, kSCols, va[1], v_pad);
@@ -949,7 +1020,9 @@ class CodegenVliwCompiler {
       for (uint32_t rid : reds) {
         const uint32_t slo = persist_.alloc_slot(/*is_acc=*/true);
         const uint32_t shi = persist_.alloc_slot(/*is_acc=*/true);
-        const uint32_t init_bits = (nodes[rid].op == IrOp::ReduceMax) ? 0xff800000u : 0u;
+        const uint32_t init_bits = (nodes[rid].op == IrOp::ReduceMax) ? 0xff800000u
+                                 : (nodes[rid].op == IrOp::ReduceMin) ? 0x7f800000u
+                                                                      : 0u;
         const auto& sl = persist_.get(slo);
         const auto& sh = persist_.get(shi);
         if (sl.kind == PersistSlot::Kind::Vrf) {
@@ -1006,7 +1079,9 @@ class CodegenVliwCompiler {
           VId vhi = read_persistent(b_red, acc_slots[ri].second, pc);
           VId combined = (op == IrOp::ReduceSum || op == IrOp::ReduceSumSq)
                              ? v_reduce_nolut_add(b_red, rmasks, b_red.v_add_f32(vlo, vhi))
-                             : v_reduce_nolut_max(b_red, rmasks, b_red.v_max_f32(vlo, vhi));
+                             : (op == IrOp::ReduceMin)
+                                   ? v_reduce_nolut_min(b_red, rmasks, b_red.v_min_f32(vlo, vhi))
+                                   : v_reduce_nolut_max(b_red, rmasks, b_red.v_max_f32(vlo, vhi));
           const uint32_t dst_slot = persist_.alloc_slot(/*is_acc=*/false);
           scalar_slot_[rid] = dst_slot;
           write_persistent(b_red, dst_slot, combined);
@@ -1034,6 +1109,12 @@ class CodegenVliwCompiler {
       for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
         if (outputs[oi].is_row_scalar) {
           VId rv = read_persistent(b_sout, scalar_slot_[outputs[oi].val_id], pc);
+          if (outputs[oi].dtype == DType::INT32) {
+            rv = b_sout.v_convert_f32_to_i32(rv);
+          } else if (outputs[oi].dtype == DType::UINT8) {
+            rv = b_sout.v_convert_f32_to_i32(
+                b_sout.v_min_f32_imm(b_sout.v_max_f32_imm(rv, 0.0f), 255.0f));
+          }
           b_sout.st_tnsr(spec_.num_inputs + oi, kIRow, rv, st_sw::kNone);
         } else {
           has_2d_outputs = true;

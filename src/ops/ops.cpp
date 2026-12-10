@@ -22,7 +22,9 @@ using detail::has_addr;
 using detail::kMaxTpcDimI32;
 using detail::kNumTpcCores;
 using detail::make_2d_tile_launch;
+using detail::make_cacheline_row_launch;
 using detail::make_row_launch;
+using detail::output_cacheline_row_mult;
 using detail::same_addr;
 
 namespace {
@@ -493,19 +495,6 @@ void launch_row_reduce(
   for (const auto& b : bound.inputs) in_descs.push_back(binding_to_tensor_desc(b));
   for (const auto& b : bound.outputs) out_descs.push_back(binding_to_tensor_desc(b));
   launch_row_reduce(stream, cache, spec, in_descs, out_descs, rows, srfs);
-}
-
-uint32_t output_cacheline_row_mult(const std::vector<TensorDesc>& outputs) {
-  uint32_t mult = 1u;
-  for (const auto& t : outputs) {
-    if (t.ndims < 2u || t.dims[0] == 0u) continue;
-    const uint64_t row_bytes = static_cast<uint64_t>(t.dims[0]) * dtype_size(t.dtype);
-    const uint32_t g = static_cast<uint32_t>(std::gcd<uint64_t>(256ull, row_bytes));
-    const uint32_t m = 256u / std::max(1u, g);
-    mult = std::lcm(mult, m);
-    if (mult >= 256u) return 256u;
-  }
-  return mult;
 }
 
 void launch_pointwise(

@@ -32,6 +32,7 @@
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
 #include "vliw/gaudi2_isa.hpp"
+#include "vliw/indexing_vliw.hpp"
 #include "vliw/vliw_dag.hpp"
 #include "vliw/vliw_program.hpp"
 
@@ -1793,6 +1794,107 @@ void test_gaudi2_vliw_asm() {
   }
 }
 
+void test_vliw_extended_codegen_and_indexing() {
+  std::printf("[8] Extended VLIW Codegen (log/cmp/where/reduce_min/INT32/UINT8) & Indexing VLIW...\n");
+
+  // 8a. Pointwise: log + all 6 compares + where + INT32 & UINT8 (Full2D, RowVec, ColVec)
+  {
+    PointwiseBuilder pb("ext_pw_cmp_where_log");
+    Val a = pb.input(DType::FP32, Broadcast::Full2D);
+    Val b = pb.input(DType::INT32, Broadcast::ColVec);
+    Val m = pb.input(DType::UINT8, Broadcast::RowVec);
+    Val c_eq = pb.cmp_eq(a, b);
+    Val c_ne = pb.cmp_ne(a, b);
+    Val c_lt = pb.cmp_lt(a, b);
+    Val c_le = pb.cmp_le(a, b);
+    Val c_gt = pb.cmp_gt(a, b);
+    Val c_ge = pb.cmp_ge(a, b);
+    Val lg = pb.log(pb.max(a, pb.constant(1e-6f)));
+    Val sel = pb.where(m, pb.add(lg, c_eq),
+                       pb.add(c_ne, pb.add(c_lt, pb.add(c_le, pb.add(c_gt, c_ge)))));
+    pb.output(sel, DType::FP32);
+    pb.output(c_gt, DType::UINT8);
+    pb.output(b, DType::INT32);
+    const auto spec = pb.build();
+    const auto text = compile_codegen_vliw(spec);
+    CHECK(!text.empty() && (text.size() % 32u) == 0u,
+          "Extended Pointwise (log/cmp/where/INT32/UINT8) emits valid 32B-aligned VLIW binary");
+    const auto bound = resolve_codegen_tensors(
+        spec, {AddrRef{0x100000}, AddrRef{0x200000}, AddrRef{0x300000}},
+        {AddrRef{0x400000}, AddrRef{0x500000}, AddrRef{0x600000}}, 16u, 192u);
+    CHECK(bound.inputs.size() == 3u && bound.outputs.size() == 3u &&
+              bound.outputs[1].dtype == DType::UINT8 && bound.outputs[2].dtype == DType::INT32,
+          "resolve_codegen_tensors binds INT32/UINT8 tensors cleanly");
+  }
+
+  // 8b. RowReduce: reduce_min + log_softmax + UINT8/INT32 row-scalar outputs
+  {
+    RowReduceBuilder rb("ext_rr_min_logsoftmax_u8");
+    Val x = rb.input(DType::BF16, Broadcast::Full2D);
+    Val u = rb.input(DType::UINT8, Broadcast::Full2D);
+    Val mx = rb.reduce_max(x);
+    Val mn = rb.reduce_min(x);
+    Val ex = rb.exp(rb.sub(x, mx));
+    Val lse = rb.add(mx, rb.log(rb.reduce_sum(ex)));
+    Val any_u = rb.cmp_gt(rb.reduce_max(u), rb.constant(0.0f));
+    rb.output_2d(rb.sub(x, lse), DType::BF16);
+    rb.output_row_scalar(mn, DType::FP32);
+    rb.output_row_scalar(any_u, DType::UINT8);
+    rb.output_row_scalar(rb.reduce_sum(u), DType::INT32);
+    const auto spec = rb.build();
+    const auto text = compile_codegen_vliw(spec);
+    CHECK(!text.empty() && (text.size() % 32u) == 0u,
+          "Extended RowReduce (reduce_min/log_softmax/UINT8+INT32 row scalars) emits valid VLIW");
+  }
+
+  // 8c. All 6 pure-VLIW indexing & sequence primitives across parameter matrix
+  for (uint32_t epv : {64u, 128u, 256u}) {
+    for (bool i64 : {false, true}) {
+      for (bool skip : {false, true}) {
+        const auto bin = vliw::emit_row_gather_vec_vliw(epv, i64, skip);
+        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+              "emit_row_gather_vec_vliw emits valid 32B-aligned VLIW");
+      }
+      for (bool fz : {false, true}) {
+        const auto bin = vliw::emit_row_scatter_vec_vliw(epv, i64, fz);
+        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+              "emit_row_scatter_vec_vliw emits valid 32B-aligned VLIW");
+      }
+    }
+  }
+  for (bool i64 : {false, true}) {
+    for (bool skip : {false, true}) {
+      for (uint32_t sh : {0u, 4u}) {
+        const auto bin = vliw::emit_row_gather_strided_i32_vliw(i64, skip, sh);
+        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+              "emit_row_gather_strided_i32_vliw emits valid 32B-aligned VLIW");
+      }
+    }
+    const auto g1 = vliw::emit_gather_dim1_vliw(i64);
+    CHECK(!g1.empty() && (g1.size() % 32u) == 0u,
+          "emit_gather_dim1_vliw emits valid 32B-aligned VLIW");
+    for (bool fs : {false, true}) {
+      const auto s1 = vliw::emit_scatter_dim1_vliw(i64, fs);
+      CHECK(!s1.empty() && (s1.size() % 32u) == 0u,
+            "emit_scatter_dim1_vliw emits valid 32B-aligned VLIW");
+    }
+  }
+  for (DType dt : {DType::INT32, DType::FP32, DType::BF16}) {
+    for (bool excl : {false, true}) {
+      const auto cs = vliw::emit_cumsum_last_dim_vliw(dt, excl);
+      CHECK(!cs.empty() && (cs.size() % 32u) == 0u,
+            "emit_cumsum_last_dim_vliw emits valid 32B-aligned VLIW");
+    }
+  }
+  for (DType dt : {DType::FP32, DType::BF16}) {
+    for (bool largest : {true, false}) {
+      const auto tk = vliw::emit_row_topk_vliw(dt, largest);
+      CHECK(!tk.empty() && (tk.size() % 32u) == 0u,
+            "emit_row_topk_vliw emits valid 32B-aligned VLIW");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1804,6 +1906,7 @@ int main() {
   test_kernel_cache_pipe_safety();
   test_delta_rule_plan();
   test_gaudi2_vliw_asm();
+  test_vliw_extended_codegen_and_indexing();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

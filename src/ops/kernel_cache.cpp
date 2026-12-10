@@ -555,16 +555,14 @@ const TpcKernel& KernelCache::compile_or_get(
   return *mit->second;
 }
 
-const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& spec) {
-  const char* env_be = std::getenv("GAUDIRT_CODEGEN_BACKEND");
-  const bool force_clang = (env_be != nullptr && std::string_view(env_be) == "tpc-clang");
-  // Fall back to tpc-clang if explicitly requested, if IR is absent (hand-built spec),
-  // or if kernel uses > 20 SRF arguments.
-  if (force_clang || spec.ir.outputs.size() != spec.num_outputs || spec.num_srfs > 20u) {
-    return compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+const TpcKernel& KernelCache::compile_or_get_vliw(
+    const std::string& cache_key,
+    const std::function<std::vector<uint8_t>()>& emit_text_fn,
+    bool small_vlm) {
+  if (cache_key.empty() || !emit_text_fn) {
+    throw std::invalid_argument("KernelCache::compile_or_get_vliw: empty key or emitter");
   }
-
-  const std::string mem_key = "vliw:" + spec.canonical_hash;
+  const std::string mem_key = "vliw:" + cache_key;
   SingleFlightGuard mem_guard{mu_, cv_, in_flight_mem_, mem_key, false};
   {
     std::unique_lock<std::mutex> lk(mu_);
@@ -581,12 +579,26 @@ const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& sp
     }
   }
 
-  const std::vector<uint8_t> text = compile_codegen_vliw(spec);
+  const std::vector<uint8_t> text = emit_text_fn();
   auto loaded = std::make_shared<TpcKernel>(
-      TpcKernel::load_raw_text(dev_, text.data(), text.size(), /*small_vlm=*/false));
+      TpcKernel::load_raw_text(dev_, text.data(), text.size(), small_vlm));
   std::lock_guard<std::mutex> lk(mu_);
   auto [it, inserted] = mem_cache_.emplace(mem_key, std::move(loaded));
   return *it->second;
+}
+
+const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& spec) {
+  const char* env_be = std::getenv("GAUDIRT_CODEGEN_BACKEND");
+  const bool force_clang = (env_be != nullptr && std::string_view(env_be) == "tpc-clang");
+  // Fall back to tpc-clang if explicitly requested, if IR is absent (hand-built spec),
+  // or if kernel uses > 20 SRF arguments.
+  if (force_clang || spec.ir.outputs.size() != spec.num_outputs || spec.num_srfs > 20u) {
+    return compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+  }
+  return compile_or_get_vliw(
+      spec.canonical_hash,
+      [&]() { return compile_codegen_vliw(spec); },
+      /*small_vlm=*/false);
 }
 
 size_t KernelCache::memory_cache_size() const {

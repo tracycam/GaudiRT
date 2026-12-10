@@ -107,6 +107,19 @@ VId v_reduce_nolut_max(VliwBlock& b, const ReduceMasks& m, VId src) {
   return v;
 }
 
+VId v_reduce_nolut_min(VliwBlock& b, const ReduceMasks& m, VId src) {
+  if (!m.has_reduce_masks) {
+    throw std::logic_error("v_reduce_nolut_min: ReduceMasks not initialized for reduction");
+  }
+  VId v = b.v_min_f32(src, b.v_mov_dg_all(src, 1, 0, 3, 2, 3, 3, 3, 3));
+  v = b.v_min_f32(v, b.v_mov_dg_all(v, 2, 3, 0, 1, 3, 3, 3, 3));
+  v = b.v_min_f32(v, b.v_mov_g(v, 0x3u, 0xfu));
+  v = b.v_min_f32(v, b.v_shuffle_f32(v, b.bind_vreg(m.shuf1)));
+  v = b.v_min_f32(v, b.v_shuffle_f32(v, b.bind_vreg(m.shuf2)));
+  v = b.v_min_f32(v, b.v_shuffle_f32(v, b.bind_vreg(m.shuf4)));
+  return v;
+}
+
 // =============================================================================
 // Exact 0-LUT Pure-VPU Single-Vector SSA Math Primitives
 // =============================================================================
@@ -131,6 +144,47 @@ VId v_exp_f32_safe(VliwBlock& b, VId x) {
   VId res = b.v_add_i32(mant, b.v_shl_i32_imm(ni, 23u));
   return b.v_sel_bi(VpuOp::SelLess, OpType::F32, x, float_to_u32(-87.33654475f),
                     b.v_const_f32(0.0f), res);
+}
+
+VId v_log_f32_safe(VliwBlock& b, VId x) {
+  // Exact 0-LUT IEEE-754 natural logarithm (DAZ-immune subnormal handling via i32->f32
+  // bit-cast trick, identical to v_rcp_f32_safe; handles +/-0, <0, +/-inf, NaN):
+  // range-reduce mantissa to [sqrt(0.5), sqrt(2)], s = (m - 1) / (m + 1) (|s| <= 0.1716),
+  // ln(m) = 2*s*(1 + s^2/3 + s^4/5 + s^6/7 + s^8/9).
+  VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
+  VId c_one_i = b.v_const_u32(1u, OpType::I32);
+  VId c_zero_i = b.v_const_u32(0u, OpType::I32);
+  VId is_sub = b.v_sel_bi(VpuOp::SelLess, OpType::U32, xabs, 0x00800000u, c_one_i, c_zero_i);
+  VId sub_safe = b.v_sel_bi(VpuOp::SelEq, OpType::U32, xabs, 0u, c_one_i, xabs);
+  VId sub_f = b.v_convert_i32_to_f32(sub_safe);  // exact m * 2^149 (bypasses Gaudi2 DAZ)
+  VId safe_pos = b.v_sel_bi(VpuOp::SelGrt, OpType::F32, x, 0u, x, b.v_const_f32(1.0f));
+  VId safe_norm = b.v_sel_bi(VpuOp::SelEq, OpType::I32, is_sub, 1u, sub_f, safe_pos);
+  VId adj = b.v_add_i32_imm(safe_norm, 0x004afb0d);
+  VId e_raw = b.v_shr_u32_imm(adj, 23u);
+  VId e_i = b.v_sub_i32_imm(e_raw, 127);
+  VId m = b.v_sub_i32(safe_norm, b.v_shl_i32_imm(e_i, 23u));
+  VId e_true = b.v_sel_bi(VpuOp::SelEq, OpType::I32, is_sub, 1u,
+                          b.v_sub_i32_imm(e_i, 149), e_i);
+  VId s = b.v_mul_f32(b.v_sub_f32_imm(m, 1.0f),
+                      v_rcp_nonneg_f32(b, b.v_add_f32_imm(m, 1.0f)));
+  VId s2 = b.v_mul_f32(s, s);
+  VId p = b.v_const_fresh_f32(1.0f / 9.0f);
+  p = b.v_mac_f32(b.v_const_fresh_f32(1.0f / 7.0f), p, s2);
+  p = b.v_mac_f32(b.v_const_fresh_f32(1.0f / 5.0f), p, s2);
+  p = b.v_mac_f32(b.v_const_fresh_f32(1.0f / 3.0f), p, s2);
+  p = b.v_mac_f32(b.v_const_fresh_f32(1.0f), p, s2);
+  VId ln_m = b.v_mul_f32(b.v_mul_f32_imm(s, 2.0f), p);
+  VId ef = b.v_convert_i32_to_f32(e_true);
+  VId res = b.v_mac_f32_imm(ln_m, ef, kLn2Lo);
+  res = b.v_mac_f32_imm(res, ef, kLn2Hi);
+  // Boundary semantics: +/-0 -> -inf, x < 0 (incl. -inf) -> qNaN, +inf -> +inf, NaN -> NaN.
+  res = b.v_sel_bi(VpuOp::SelEq, OpType::U32, xabs, 0u,
+                   b.v_const_u32(0xff800000u, OpType::F32), res);
+  res = b.v_sel_bi(VpuOp::SelLess, OpType::F32, x, 0u,
+                   b.v_const_u32(0x7fc00000u, OpType::F32), res);
+  res = b.v_sel_bi(VpuOp::SelEq, OpType::U32, x, 0x7f800000u, x, res);
+  res = b.v_sel_bi(VpuOp::SelGrt, OpType::U32, xabs, 0x7f800000u, x, res);
+  return res;
 }
 
 VId v_rcp_nonneg_f32(VliwBlock& b, VId x) {
@@ -393,6 +447,49 @@ VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi) {
   VId vz = b.v_const_u32(0u, OpType::I32);
   VId pk = b.v_pack_stride2(OpType::F8_143, f8_raw, 0u);
   pk = b.v_pack_stride2(OpType::F8_143, f8_raw, 1u, pk);
+  VId out = b.v_mov_dg_all(pk, 1, 2, 3, 0, 2, 1, 0, 0, 0xffffffffu, vpu_sw::kMovDgAll, pk);
+  out = b.v_mov_dg_single(out, 3, 1, false, true, 0xffffffffu, out);
+  out = b.v_mov_dg_all(vz, 1, 3, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, out);
+  out = b.v_mov_dg_all(vz, 0, 2, 1, 3, 0, 0, 2, 2, 0xffffffffu, vpu_sw::kMovDgAll, out);
+  return out;
+}
+
+VPair v_u8_unpack_to_f32(VliwBlock& b, VId raw_u8) {
+  // Exact 0..255 byte unpack reusing the verified 8->16 unpack-linear shuffle + BF16 128+n trick.
+  VId up = b.v_unpack_bf16_stride2(raw_u8, 0u);
+  up = b.v_unpack_bf16_stride2(raw_u8, 1u, up);
+  VId lin = b.v_mov_dg_all(up, 0, 0, 1, 1, 3, 3, 3, 3, 0x33333333u, vpu_sw::kMovDgUnpack0);
+  lin = b.v_mov_dg_all(up, 2, 2, 3, 3, 3, 3, 3, 3, 0xccccccccu, vpu_sw::kMovDgUnpack1, lin);
+
+  VId lo7_bf = b.v_or_u32_imm(b.v_and_u32_imm(lin, 0x007f007fu), 0x43004300u);
+  VId hi1_bf = b.v_or_u32_imm(b.v_shr_u32_imm(b.v_and_u32_imm(lin, 0x00800080u), 7u), 0x43004300u);
+  VPair lo7 = b.v_convert_bf16_to_f32_all(lo7_bf);
+  VPair hi1 = b.v_convert_bf16_to_f32_all(hi1_bf);
+  VId out_lo = b.v_mac_f32_imm(b.v_sub_f32_imm(lo7.lo, 128.0f),
+                               b.v_sub_f32_imm(hi1.lo, 128.0f), 128.0f);
+  VId out_hi = b.v_mac_f32_imm(b.v_sub_f32_imm(lo7.hi, 128.0f),
+                               b.v_sub_f32_imm(hi1.hi, 128.0f), 128.0f);
+  return VPair{out_lo, out_hi};
+}
+
+VId v_f32_pair_pack_to_u8(VliwBlock& b, VId lo, VId hi) {
+  // Exact 0..255 linear byte pack reusing verified 16-bit & 8-bit stride-2 lane packers.
+  VId ilo = b.v_convert_f32_to_i32(b.v_min_f32_imm(b.v_max_f32_imm(lo, 0.0f), 255.0f));
+  VId ihi = b.v_convert_f32_to_i32(b.v_min_f32_imm(b.v_max_f32_imm(hi, 0.0f), 255.0f));
+
+  VId p0 = b.v_pack_stride2(OpType::BF16, ilo, 0u);
+  p0 = b.v_pack_stride2(OpType::BF16, ilo, 1u, p0);
+  VId p1 = b.v_pack_stride2(OpType::BF16, ihi, 0u);
+  p1 = b.v_pack_stride2(OpType::BF16, ihi, 1u, p1);
+
+  VId u16_128 = b.v_mov_dg_all(p0, 1, 2, 3, 0, 2, 1, 0, 0, 0xffffffffu, vpu_sw::kMovDgAll, p0);
+  u16_128 = b.v_mov_dg_single(u16_128, 3, 1, false, true, 0xffffffffu, u16_128);
+  u16_128 = b.v_mov_dg_all(p1, 1, 3, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, u16_128);
+  u16_128 = b.v_mov_dg_all(p1, 0, 2, 1, 3, 0, 0, 2, 2, 0xffffffffu, vpu_sw::kMovDgAll, u16_128);
+
+  VId vz = b.v_const_u32(0u, OpType::I32);
+  VId pk = b.v_pack_stride2(OpType::F8_143, u16_128, 0u);
+  pk = b.v_pack_stride2(OpType::F8_143, u16_128, 1u, pk);
   VId out = b.v_mov_dg_all(pk, 1, 2, 3, 0, 2, 1, 0, 0, 0xffffffffu, vpu_sw::kMovDgAll, pk);
   out = b.v_mov_dg_single(out, 3, 1, false, true, 0xffffffffu, out);
   out = b.v_mov_dg_all(vz, 1, 3, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, out);

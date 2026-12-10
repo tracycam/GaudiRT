@@ -93,6 +93,7 @@ enum class IrOp : uint8_t {
   Max,
   Clamp,
   Exp,
+  Log,
   Rcp,
   Rsqrt,
   Sqrt,
@@ -103,12 +104,20 @@ enum class IrOp : uint8_t {
   GeluErf,
   Relu,
   Softplus,
+  CmpEq,
+  CmpNe,
+  CmpLt,
+  CmpLe,
+  CmpGt,
+  CmpGe,
+  Where,
   CastBf16,
   CastFp16,
   CastFp8E4m3,
   ReduceSum,
   ReduceSumSq,
   ReduceMax,
+  ReduceMin,
   ReduceAbsMax,
 };
 
@@ -204,6 +213,7 @@ class PointwiseBuilder {
   Val max(Val a, Val b);
   Val clamp(Val x, Val lo, Val hi);
   Val exp(Val a);
+  Val log(Val a);
   Val rcp(Val a);
   Val rsqrt(Val a);
   Val sqrt(Val a);
@@ -214,6 +224,14 @@ class PointwiseBuilder {
   Val gelu_erf(Val a);
   Val relu(Val a);
   Val softplus(Val a);
+  // Comparisons returning 1.0f (true) or 0.0f (false), and ternary select (`cond != 0 ? x : y`).
+  Val cmp_eq(Val a, Val b);
+  Val cmp_ne(Val a, Val b);
+  Val cmp_lt(Val a, Val b);
+  Val cmp_le(Val a, Val b);
+  Val cmp_gt(Val a, Val b);
+  Val cmp_ge(Val a, Val b);
+  Val where(Val cond, Val x_true, Val y_false);
 
   // Explicit precision boundary cast (rounds to BF16/FP16/FP8_143 grid in FP32 VRF; FP32 is no-op).
   Val cast(Val a, DType target_dtype);
@@ -264,6 +282,7 @@ class RowReduceBuilder {
   Val max(Val a, Val b);
   Val clamp(Val x, Val lo, Val hi);
   Val exp(Val a);
+  Val log(Val a);
   Val rcp(Val a);
   Val rsqrt(Val a);
   Val sqrt(Val a);
@@ -274,6 +293,13 @@ class RowReduceBuilder {
   Val gelu_erf(Val a);
   Val relu(Val a);
   Val softplus(Val a);
+  Val cmp_eq(Val a, Val b);
+  Val cmp_ne(Val a, Val b);
+  Val cmp_lt(Val a, Val b);
+  Val cmp_le(Val a, Val b);
+  Val cmp_gt(Val a, Val b);
+  Val cmp_ge(Val a, Val b);
+  Val where(Val cond, Val x_true, Val y_false);
 
   // Explicit precision boundary cast (e.g. bf16(x + residual) before RMSNorm).
   Val cast(Val a, DType target_dtype);
@@ -282,6 +308,7 @@ class RowReduceBuilder {
   Val reduce_sum(Val v);
   Val reduce_sum_sq(Val v);
   Val reduce_max(Val v);
+  Val reduce_min(Val v);
   Val reduce_absmax(Val v);
 
   void output_2d(Val v, DType dtype);

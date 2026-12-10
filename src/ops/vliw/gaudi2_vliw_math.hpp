@@ -33,12 +33,14 @@ struct ReduceMasks {
 // Must be called outside the row loop; pins 1 VRF (or 4 VRFs when `need_reduce` is true).
 ReduceMasks emit_reduce_masks_init(VliwProgram& p, VrfPool& pool, bool need_reduce);
 
-// Exact 0-LUT 64-lane horizontal sum or max broadcast to all 64 lanes.
+// Exact 0-LUT 64-lane horizontal sum, max, or min broadcast to all 64 lanes.
 VId v_reduce_nolut_add(VliwBlock& b, const ReduceMasks& m, VId src);
 VId v_reduce_nolut_max(VliwBlock& b, const ReduceMasks& m, VId src);
+VId v_reduce_nolut_min(VliwBlock& b, const ReduceMasks& m, VId src);
 
 // Exact 0-LUT single-vector SSA VPU math primitives.
 VId v_exp_f32_safe(VliwBlock& b, VId x);
+VId v_log_f32_safe(VliwBlock& b, VId x);
 VId v_rcp_nonneg_f32(VliwBlock& b, VId x);
 VId v_rcp_f32_safe(VliwBlock& b, VId x);
 VId v_rsqrt_f32_safe(VliwBlock& b, VId x);
@@ -56,5 +58,9 @@ VId v_round_f32_to_e4m3(VliwBlock& b, VId x, float max_val = 240.0f);
 VPair v_fp8_unpack_to_f32(VliwBlock& b, VId raw_fp8);
 // `v_f32_pair_pack_to_fp8`: linear {lo, hi} FP32 -> single-rounded packed minifloat256.
 VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi);
+
+// Exact UINT8 / bool (0..255) linear load unpack & linear store pack helpers (0 new opcodes).
+VPair v_u8_unpack_to_f32(VliwBlock& b, VId raw_u8);
+VId v_f32_pair_pack_to_u8(VliwBlock& b, VId lo, VId hi);
 
 }  // namespace gaudirt::ops::vliw

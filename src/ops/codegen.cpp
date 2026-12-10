@@ -30,6 +30,8 @@ void validate_codegen_dtype(DType dt, bool allow_fp8, const char* where) {
     case DType::BF16:
     case DType::FP16:
     case DType::FP32:
+    case DType::INT32:
+    case DType::UINT8:
       return;
     case DType::FP8_143:
       if (allow_fp8) return;
@@ -123,6 +125,20 @@ void emit_vec_load(std::ostringstream& os, const char* ind, uint32_t id,
          << ind << "float64 v" << id << "_hi = v_f32_ld_tnsr_b((int5){"
          << col_expr << " + 64, " << row_expr << ", 0, 0, 0}, " << tname << ");\n";
       break;
+    case DType::INT32:
+      os << ind << "float64 v" << id << "_lo = v_convert_i32_to_f32_b(v_i32_ld_tnsr_b((int5){"
+         << col_expr << ", " << row_expr << ", 0, 0, 0}, " << tname << "));\n"
+         << ind << "float64 v" << id << "_hi = v_convert_i32_to_f32_b(v_i32_ld_tnsr_b((int5){"
+         << col_expr << " + 64, " << row_expr << ", 0, 0, 0}, " << tname << "));\n";
+      break;
+    case DType::UINT8:
+      os << ind << "uchar256 _u" << id << " = v_u8_ld_tnsr_b((int5){"
+         << col_expr << ", " << row_expr << ", 0, 0, 0}, " << tname
+         << ", SW_UNPACK | SW_UNPCK_8_TO_16, 0, 1);\n"
+         << ind << "ushort128 _us" << id << " = v_u16_and_b((ushort128)_u" << id << ", (ushort)0xffu);\n"
+         << ind << "float64 v" << id << "_lo = v_convert_i32_to_f32_b(v_convert_u16_to_i32_b(_us" << id << ", 0));\n"
+         << ind << "float64 v" << id << "_hi = v_convert_i32_to_f32_b(v_convert_u16_to_i32_b(_us" << id << ", 1));\n";
+      break;
     case DType::FP8_143:
       os << ind << "minifloat256 _p" << id << " = v_f8_ld_tnsr_b((int5){"
          << col_expr << ", " << row_expr << ", 0, 0, 0}, " << tname
@@ -155,6 +171,16 @@ void emit_row_scalar_load(std::ostringstream& os, const char* ind, uint32_t id,
          << " = (float64)(float)s_f16_ld_g(gen_addr((int5){0, r, 0, 0, 0}, "
          << tname << "));\n";
       break;
+    case DType::INT32:
+      os << ind << "float64 sc" << id
+         << " = (float64)(float)s_i32_ld_g(gen_addr((int5){0, r, 0, 0, 0}, "
+         << tname << "));\n";
+      break;
+    case DType::UINT8:
+      os << ind << "float64 sc" << id
+         << " = (float64)(float)(s_i32_ld_g(gen_addr((int5){0, r, 0, 0, 0}, "
+         << tname << ")) & 0xff);\n";
+      break;
     default:
       throw std::invalid_argument("Unsupported Codegen RowVec DType");
   }
@@ -177,6 +203,22 @@ void emit_vec_store(std::ostringstream& os, const char* ind, uint32_t out_idx,
     case DType::FP32:
       os << ind << "v_f32_st_tnsr((int5){c, r, 0, 0, 0}, " << tname << ", " << lo << ");\n"
          << ind << "v_f32_st_tnsr((int5){c + 64, r, 0, 0, 0}, " << tname << ", " << hi << ");\n";
+      break;
+    case DType::INT32:
+      os << ind << "v_i32_st_tnsr((int5){c, r, 0, 0, 0}, " << tname << ", v_convert_f32_to_i32_b(" << lo << "));\n"
+         << ind << "v_i32_st_tnsr((int5){c + 64, r, 0, 0, 0}, " << tname << ", v_convert_f32_to_i32_b(" << hi << "));\n";
+      break;
+    case DType::UINT8:
+      os << ind << "{\n"
+         << ind << "  int64 _ilo = v_convert_f32_to_i32_b(v_f32_min_b(v_f32_max_b(" << lo
+         << ", 0.0f), 255.0f), SW_RHNE);\n"
+         << ind << "  int64 _ihi = v_convert_f32_to_i32_b(v_f32_min_b(v_f32_max_b(" << hi
+         << ", 0.0f), 255.0f), SW_RHNE);\n"
+         << ind << "  short128 _s128 = v_convert_int128_to_short128((int128){_ilo, _ihi}, SW_LINEAR);\n"
+         << ind << "  uchar256 _u = v_convert_short256_to_uchar256((short256){_s128, (short128)0}, SW_LINEAR);\n"
+         << ind << "  const char _cnt = (char)(s_i32_min(128, cols - c) - 1);\n"
+         << ind << "  v_u8_st_tnsr_partial((int5){c, r, 0, 0, 0}, " << tname << ", _u, _cnt, 0);\n"
+         << ind << "}\n";
       break;
     case DType::FP8_143:
       // Single-rounding FP32 -> E4M3 via tpc_round_f32_to_e4m3 (zero FP32->BF16->E4M3 double rounding).
@@ -209,6 +251,7 @@ std::string emit_op_expr(IrOp op, const std::string& a, const std::string& b,
     case IrOp::Max:         return "v_f32_max_b(" + a + ", " + b + ")";
     case IrOp::Clamp:       return "v_f32_min_b(v_f32_max_b(" + a + ", " + b + "), " + c + ")";
     case IrOp::Exp:         return "tpc_exp_f32_safe(" + a + ")";
+    case IrOp::Log:         return "tpc_log_f32_safe(" + a + ")";
     case IrOp::Rcp:         return "tpc_rcp_f32_safe(" + a + ")";
     case IrOp::Rsqrt:       return "tpc_rsqrt_f32_safe(" + a + ")";
     case IrOp::Sqrt:        return "tpc_sqrt_f32_safe(" + a + ")";
@@ -219,6 +262,13 @@ std::string emit_op_expr(IrOp op, const std::string& a, const std::string& b,
     case IrOp::GeluErf:     return "tpc_gelu_erf_f32_safe(" + a + ")";
     case IrOp::Relu:        return "v_f32_max_b(" + a + ", 0.0f)";
     case IrOp::Softplus:    return "tpc_softplus_f32_safe(" + a + ", 1.0f, 20.0f)";
+    case IrOp::CmpEq:       return "v_f32_sel_eq_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
+    case IrOp::CmpNe:       return "v_f32_sel_eq_f32_b(" + a + ", " + b + ", (float64)0.0f, (float64)1.0f)";
+    case IrOp::CmpLt:       return "v_f32_sel_less_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
+    case IrOp::CmpLe:       return "v_f32_sel_leq_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
+    case IrOp::CmpGt:       return "v_f32_sel_grt_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
+    case IrOp::CmpGe:       return "v_f32_sel_geq_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
+    case IrOp::Where:       return "v_f32_sel_eq_f32_b(" + a + ", (float64)0.0f, " + c + ", " + b + ")";
     case IrOp::CastFp8E4m3: return "tpc_round_f32_to_e4m3(" + a + ", 240.0f)";
     default:
       throw std::logic_error("Unexpected IrOp in emit_op_expr");
@@ -315,7 +365,7 @@ std::string build_canonical_key(CodegenKind kind,
                                 const std::vector<IrNode>& nodes,
                                 const std::vector<IrOutput>& outputs) {
   std::ostringstream k;
-  k << "cg_v3|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
+  k << "cg_v4|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
     << "|srf=" << n_srfs << "|in:";
   for (const auto& i : inputs) {
     k << static_cast<int>(i.dtype) << "," << static_cast<int>(i.bcast) << ","
@@ -350,6 +400,7 @@ void mark_deps(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::Neg:
     case IrOp::Abs:
     case IrOp::Exp:
+    case IrOp::Log:
     case IrOp::Rcp:
     case IrOp::Rsqrt:
     case IrOp::Sqrt:
@@ -366,6 +417,7 @@ void mark_deps(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::ReduceSum:
     case IrOp::ReduceSumSq:
     case IrOp::ReduceMax:
+    case IrOp::ReduceMin:
     case IrOp::ReduceAbsMax:
       mark_deps(nodes, n.a, needed);
       return;
@@ -375,10 +427,17 @@ void mark_deps(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::Div:
     case IrOp::Min:
     case IrOp::Max:
+    case IrOp::CmpEq:
+    case IrOp::CmpNe:
+    case IrOp::CmpLt:
+    case IrOp::CmpLe:
+    case IrOp::CmpGt:
+    case IrOp::CmpGe:
       mark_deps(nodes, n.a, needed);
       mark_deps(nodes, n.b, needed);
       return;
     case IrOp::Clamp:
+    case IrOp::Where:
       mark_deps(nodes, n.a, needed);
       mark_deps(nodes, n.b, needed);
       mark_deps(nodes, n.c, needed);
@@ -526,6 +585,7 @@ Val PointwiseBuilder::div(Val a, Val b) {
 PW_UNARY(neg, Neg)
 PW_UNARY(abs, Abs)
 PW_UNARY(exp, Exp)
+PW_UNARY(log, Log)
 PW_UNARY(rcp, Rcp)
 PW_UNARY(rsqrt, Rsqrt)
 PW_UNARY(sqrt, Sqrt)
@@ -536,6 +596,12 @@ PW_UNARY(gelu_tanh, GeluTanh)
 PW_UNARY(gelu_erf, GeluErf)
 PW_UNARY(relu, Relu)
 PW_UNARY(softplus, Softplus)
+PW_BINARY(cmp_eq, CmpEq)
+PW_BINARY(cmp_ne, CmpNe)
+PW_BINARY(cmp_lt, CmpLt)
+PW_BINARY(cmp_le, CmpLe)
+PW_BINARY(cmp_gt, CmpGt)
+PW_BINARY(cmp_ge, CmpGe)
 
 #undef PW_UNARY
 #undef PW_BINARY
@@ -544,6 +610,12 @@ Val PointwiseBuilder::clamp(Val x, Val lo, Val hi) {
   check_val(x); check_val(lo); check_val(hi);
   const bool iv = nodes_[x.id].is_vec || nodes_[lo.id].is_vec || nodes_[hi.id].is_vec;
   return push_node(IrNode{IrOp::Clamp, x.id, lo.id, hi.id, 0.0f, 0, iv});
+}
+
+Val PointwiseBuilder::where(Val cond, Val x_true, Val y_false) {
+  check_val(cond); check_val(x_true); check_val(y_false);
+  const bool iv = nodes_[cond.id].is_vec || nodes_[x_true.id].is_vec || nodes_[y_false.id].is_vec;
+  return push_node(IrNode{IrOp::Where, cond.id, x_true.id, y_false.id, 0.0f, 0, iv});
 }
 
 Val PointwiseBuilder::cast(Val a, DType target_dtype) {
@@ -723,6 +795,7 @@ Val RowReduceBuilder::div(Val a, Val b) {
 RR_UNARY(neg, Neg)
 RR_UNARY(abs, Abs)
 RR_UNARY(exp, Exp)
+RR_UNARY(log, Log)
 RR_UNARY(rcp, Rcp)
 RR_UNARY(rsqrt, Rsqrt)
 RR_UNARY(sqrt, Sqrt)
@@ -733,6 +806,12 @@ RR_UNARY(gelu_tanh, GeluTanh)
 RR_UNARY(gelu_erf, GeluErf)
 RR_UNARY(relu, Relu)
 RR_UNARY(softplus, Softplus)
+RR_BINARY(cmp_eq, CmpEq)
+RR_BINARY(cmp_ne, CmpNe)
+RR_BINARY(cmp_lt, CmpLt)
+RR_BINARY(cmp_le, CmpLe)
+RR_BINARY(cmp_gt, CmpGt)
+RR_BINARY(cmp_ge, CmpGe)
 
 #undef RR_UNARY
 #undef RR_BINARY
@@ -743,6 +822,14 @@ Val RowReduceBuilder::clamp(Val x, Val lo, Val hi) {
                               std::max(nodes_[lo.id].stage, nodes_[hi.id].stage));
   const bool iv = nodes_[x.id].is_vec || nodes_[lo.id].is_vec || nodes_[hi.id].is_vec;
   return push_node(IrNode{IrOp::Clamp, x.id, lo.id, hi.id, 0.0f, st, iv});
+}
+
+Val RowReduceBuilder::where(Val cond, Val x_true, Val y_false) {
+  check_val(cond); check_val(x_true); check_val(y_false);
+  const uint8_t st = std::max(nodes_[cond.id].stage,
+                              std::max(nodes_[x_true.id].stage, nodes_[y_false.id].stage));
+  const bool iv = nodes_[cond.id].is_vec || nodes_[x_true.id].is_vec || nodes_[y_false.id].is_vec;
+  return push_node(IrNode{IrOp::Where, cond.id, x_true.id, y_false.id, 0.0f, st, iv});
 }
 
 Val RowReduceBuilder::cast(Val a, DType target_dtype) {
@@ -766,6 +853,7 @@ Val RowReduceBuilder::push_reduce(IrOp op, Val v) {
 Val RowReduceBuilder::reduce_sum(Val v)    { return push_reduce(IrOp::ReduceSum, v); }
 Val RowReduceBuilder::reduce_sum_sq(Val v) { return push_reduce(IrOp::ReduceSumSq, v); }
 Val RowReduceBuilder::reduce_max(Val v)    { return push_reduce(IrOp::ReduceMax, v); }
+Val RowReduceBuilder::reduce_min(Val v)    { return push_reduce(IrOp::ReduceMin, v); }
 Val RowReduceBuilder::reduce_absmax(Val v) { return push_reduce(IrOp::ReduceAbsMax, v); }
 
 void RowReduceBuilder::output_2d(Val v, DType dtype) {
@@ -780,8 +868,9 @@ void RowReduceBuilder::output_row_scalar(Val v, DType dtype) {
     throw std::invalid_argument(
         "RowReduceBuilder::output_row_scalar requires a row-uniform scalar Val");
   }
-  if (dtype != DType::FP32) {
-    throw std::invalid_argument("RowReduceBuilder::output_row_scalar requires DType::FP32");
+  if (dtype != DType::FP32 && dtype != DType::INT32 && dtype != DType::UINT8) {
+    throw std::invalid_argument(
+        "RowReduceBuilder::output_row_scalar requires DType::FP32, INT32, or UINT8");
   }
   outputs_.push_back(IrOutput{v.id, dtype, true});
 }
@@ -802,7 +891,8 @@ CodegenKernelSpec RowReduceBuilder::build() const {
   std::vector<uint32_t> red_s1, red_s2;
   auto is_red_op = [](IrOp op) {
     return op == IrOp::ReduceSum || op == IrOp::ReduceSumSq ||
-           op == IrOp::ReduceMax || op == IrOp::ReduceAbsMax;
+           op == IrOp::ReduceMax || op == IrOp::ReduceMin ||
+           op == IrOp::ReduceAbsMax;
   };
   for (uint32_t i = 0; i < nodes_.size(); ++i) {
     if (!needed[i] || !is_red_op(nodes_[i].op)) continue;
@@ -868,7 +958,9 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       const IrNode& rn = nodes_[rid];
       const std::string alo = node_ref(nodes_, rn.a, "_lo");
       const std::string ahi = node_ref(nodes_, rn.a, "_hi");
-      const char* pad = (rn.op == IrOp::ReduceMax) ? "neg_inf" : "0.0f";
+      const char* pad = (rn.op == IrOp::ReduceMax) ? "neg_inf"
+                      : (rn.op == IrOp::ReduceMin) ? "(-neg_inf)"
+                                                   : "0.0f";
       os << "      {\n";
       if (masked_tail) {
         os << "        float64 _mlo = v_f32_sel_less_i32_b(lanes + c, cols, " << alo << ", " << pad << ");\n"
@@ -886,6 +978,9 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       } else if (rn.op == IrOp::ReduceMax) {
         os << "        _acc" << rid << "_lo = v_f32_max_b(_acc" << rid << "_lo, _mlo);\n"
            << "        _acc" << rid << "_hi = v_f32_max_b(_acc" << rid << "_hi, _mhi);\n";
+      } else if (rn.op == IrOp::ReduceMin) {
+        os << "        _acc" << rid << "_lo = v_f32_min_b(_acc" << rid << "_lo, _mlo);\n"
+           << "        _acc" << rid << "_hi = v_f32_min_b(_acc" << rid << "_hi, _mhi);\n";
       } else if (rn.op == IrOp::ReduceAbsMax) {
         os << "        _acc" << rid << "_lo = v_f32_max_b(_acc" << rid
            << "_lo, (float64)((uint64)_mlo & 0x7fffffffu));\n"
@@ -902,7 +997,9 @@ CodegenKernelSpec RowReduceBuilder::build() const {
     for (uint32_t rid : reds) mark_deps(nodes_, nodes_[rid].a, pass_need);
 
     for (uint32_t rid : reds) {
-      const char* init = (nodes_[rid].op == IrOp::ReduceMax) ? "neg_inf" : "0.0f";
+      const char* init = (nodes_[rid].op == IrOp::ReduceMax) ? "neg_inf"
+                       : (nodes_[rid].op == IrOp::ReduceMin) ? "(-neg_inf)"
+                                                             : "0.0f";
       os << "    float64 _acc" << rid << "_lo = (float64)" << init
          << ", _acc" << rid << "_hi = (float64)" << init << ";\n";
     }
@@ -919,6 +1016,9 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       if (op == IrOp::ReduceSum || op == IrOp::ReduceSumSq) {
         os << "    float64 sc" << rid << " = v_f32_reduce_nolut_add(_acc" << rid
            << "_lo + _acc" << rid << "_hi);\n";
+      } else if (op == IrOp::ReduceMin) {
+        os << "    float64 sc" << rid << " = -v_f32_reduce_nolut_max(-v_f32_min_b(_acc" << rid
+           << "_lo, _acc" << rid << "_hi));\n";
       } else {
         os << "    float64 sc" << rid << " = v_f32_reduce_nolut_max(v_f32_max_b(_acc" << rid
            << "_lo, _acc" << rid << "_hi));\n";
@@ -943,8 +1043,17 @@ CodegenKernelSpec RowReduceBuilder::build() const {
   bool has_2d_outputs = false;
   for (uint32_t oi = 0; oi < outputs_.size(); ++oi) {
     if (outputs_[oi].is_row_scalar) {
-      os << "    v_f32_st_tnsr((int5){0, r, 0, 0, 0}, out" << oi
-         << ", sc" << outputs_[oi].val_id << ");\n";
+      if (outputs_[oi].dtype == DType::INT32) {
+        os << "    v_i32_st_tnsr((int5){0, r, 0, 0, 0}, out" << oi
+           << ", v_convert_f32_to_i32_b(sc" << outputs_[oi].val_id << ", SW_RHNE));\n";
+      } else if (outputs_[oi].dtype == DType::UINT8) {
+        os << "    v_u8_st_tnsr((int5){0, r, 0, 0, 0}, out" << oi
+           << ", (uchar256)v_convert_f32_to_i32_b(v_f32_min_b(v_f32_max_b(sc"
+           << outputs_[oi].val_id << ", 0.0f), 255.0f), SW_RHNE));\n";
+      } else {
+        os << "    v_f32_st_tnsr((int5){0, r, 0, 0, 0}, out" << oi
+           << ", sc" << outputs_[oi].val_id << ");\n";
+      }
     } else {
       has_2d_outputs = true;
     }

@@ -1447,6 +1447,8 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
           prog.v_add_f32(op.v_phys, op.v_phys, sr[0], op.pred);
         } else if (op.acc_op == AccOp::MacSq) {
           prog.v_mac_f32(op.v_phys, sr[0], sr[0], /*neg=*/false, op.pred);
+        } else if (op.acc_op == AccOp::Min) {
+          prog.v_min_f32(op.v_phys, op.v_phys, sr[0], op.pred);
         } else {
           prog.v_max_f32(op.v_phys, op.v_phys, sr[0], op.pred);
         }

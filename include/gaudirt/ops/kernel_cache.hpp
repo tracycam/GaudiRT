@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -82,6 +83,13 @@ class KernelCache {
   // VLIW machine-code backend (zero tpc-clang subprocess, zero disk I/O).
   // Set env `GAUDIRT_CODEGEN_BACKEND=tpc-clang` to route through `compile_or_get()`.
   const TpcKernel& compile_or_get_codegen(const CodegenKernelSpec& spec);
+
+  // Compile (or fetch cached) a pure in-memory Gaudi2 VLIW machine-code kernel
+  // (zero tpc-clang subprocess, zero disk I/O, thread-safe single-flight).
+  const TpcKernel& compile_or_get_vliw(
+      const std::string& cache_key,
+      const std::function<std::vector<uint8_t>()>& emit_text_fn,
+      bool small_vlm = false);
 
   // Compute the exact content-addressed SHA-256 artifact key used for disk caching
   // by running Stage 1 preprocessing with this KernelCache's compiler & include_dir.

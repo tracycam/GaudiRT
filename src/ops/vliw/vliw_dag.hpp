@@ -40,6 +40,7 @@ enum class AccOp : uint8_t {
   Add,
   MacSq,
   Max,
+  Min,
 };
 
 class VliwBlock {

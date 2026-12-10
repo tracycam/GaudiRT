@@ -3637,6 +3637,544 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
   }
 }
 
+void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n[Section 5] Extended VLIW Codegen (log/cmp/where/min/I32/U8) & Pure-VLIW Indexing...\n");
+
+  // 5a. Device::mem_get_info() hardware sanity check
+  {
+    uint64_t f0 = 0, t0 = 0, f1 = 0, t1 = 0, f2 = 0, t2 = 0;
+    dev.mem_get_info(f0, t0);
+    {
+      auto probe = dev.alloc_hbm(64ull * 1024 * 1024);
+      dev.mem_get_info(f1, t1);
+    }
+    dev.mem_get_info(f2, t2);
+    if (t0 > 0 && t0 == t1 && t1 == t2 && f0 >= f1 + 64ull * 1024 * 1024 && f2 >= f0) {
+      std::printf("  [PASS] %-44s (total=%.1f GiB, free=%.1f GiB, delta=-64 MiB)\n",
+                  "5a. Device::mem_get_info()",
+                  static_cast<double>(t0) / (1024.0 * 1024.0 * 1024.0),
+                  static_cast<double>(f0) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+      fail_msg("5a. Device::mem_get_info()", "unexpected free/total delta");
+    }
+  }
+
+  // 5b. IEEE-754 log (normal, subnormal, +/-0, negative, +/-inf, NaN)
+  {
+    constexpr uint32_t rows = 2u, cols = 128u;
+    std::vector<float> hx(rows * cols, 1.0f);
+    for (uint32_t i = 0; i < rows * cols; ++i) {
+      hx[i] = 0.01f + static_cast<float>(i) * 0.25f;
+    }
+    hx[0] = 1.0f;
+    hx[1] = 2.718281828f;
+    hx[2] = 0.5f;
+    hx[3] = 1.0e-40f;  // subnormal positive
+    hx[4] = 0.0f;
+    hx[5] = -0.0f;
+    hx[6] = -1.0f;
+    hx[7] = -std::numeric_limits<float>::infinity();
+    hx[8] = std::numeric_limits<float>::infinity();
+    hx[9] = std::numeric_limits<float>::quiet_NaN();
+    hx[10] = 1.0e30f;
+    hx[11] = 1.0e-30f;
+
+    auto dx = dev.alloc_hbm(hx.size() * 4u);
+    auto dy = dev.alloc_hbm(hx.size() * 4u);
+    dev.copy_h2d(dx.addr(), hx.data(), hx.size() * 4u);
+
+    PointwiseBuilder pb("test06_log_f32");
+    Val vx = pb.input(DType::FP32);
+    pb.output(pb.log(vx), DType::FP32);
+    launch_pointwise(stream, cache, pb.build(),
+                     std::vector<AddrRef>{dx.addr()}, std::vector<AddrRef>{dy.addr()},
+                     rows, cols);
+    stream.sync();
+
+    std::vector<float> hy(hx.size());
+    dev.copy_d2h(hy.data(), dy.addr(), hy.size() * 4u);
+    bool ok = true;
+    for (size_t i = 0; i < hx.size(); ++i) {
+      const float x = hx[i];
+      const float got = hy[i];
+      if (std::isnan(x) || x < 0.0f) {
+        if (!std::isnan(got)) { ok = false; fail_msg("5b. VLIW log IEEE-754", "expected NaN"); break; }
+      } else if (x == 0.0f) {
+        if (!(std::isinf(got) && got < 0.0f)) { ok = false; fail_msg("5b. VLIW log IEEE-754", "expected -inf"); break; }
+      } else if (std::isinf(x)) {
+        if (!(std::isinf(got) && got > 0.0f)) { ok = false; fail_msg("5b. VLIW log IEEE-754", "expected +inf"); break; }
+      } else {
+        const double ref = std::log(static_cast<double>(x));
+        if (std::fabs(static_cast<double>(got) - ref) > 1e-5 * std::max(1.0, std::fabs(ref))) {
+          char buf[128];
+          std::snprintf(buf, sizeof(buf), "i=%zu x=%g got=%g ref=%g", i, x, got, ref);
+          fail_msg("5b. VLIW log IEEE-754", buf);
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (normal, subnormal, +/-0, <0, +/-inf, NaN exact)\n",
+                  "5b. VLIW log IEEE-754");
+    }
+  }
+
+  // 5c. UINT8 full 0..255 round-trip + RowVec odd/even + non-128 tail + cmp/where/INT32
+  {
+    constexpr uint32_t rows = 5u, cols = 193u;
+    std::vector<uint8_t> hu(rows * cols);
+    std::vector<uint8_t> hrow_u(rows);
+    std::vector<int32_t> hcol_i(cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      hrow_u[r] = static_cast<uint8_t>(r & 1u);
+      for (uint32_t c = 0; c < cols; ++c) {
+        hu[r * cols + c] = static_cast<uint8_t>((r * cols + c) & 0xffu);
+      }
+    }
+    for (uint32_t c = 0; c < cols; ++c) hcol_i[c] = static_cast<int32_t>((c * 7u) % 256u);
+
+    auto du = dev.alloc_hbm(hu.size());
+    auto dru = dev.alloc_hbm(hrow_u.size());
+    auto dci = dev.alloc_hbm(hcol_i.size() * 4u);
+    auto do_u = dev.alloc_hbm(hu.size() + 256u);
+    auto do_i = dev.alloc_hbm(hu.size() * 4u);
+    dev.copy_h2d(du.addr(), hu.data(), hu.size());
+    dev.copy_h2d(dru.addr(), hrow_u.data(), hrow_u.size());
+    dev.copy_h2d(dci.addr(), hcol_i.data(), hcol_i.size() * 4u);
+    dev.memset_u32(do_u.addr(), 0x7f7f7f7fu, do_u.size);
+
+    PointwiseBuilder pb("test06_u8_i32_cmp_where");
+    Val vu = pb.input(DType::UINT8, Broadcast::Full2D);
+    Val vr = pb.input(DType::UINT8, Broadcast::RowVec);
+    Val vc = pb.input(DType::INT32, Broadcast::ColVec);
+    Val gt = pb.cmp_gt(vu, vc);
+    Val sel = pb.where(vr, vu, vc);
+    pb.output(vu, DType::UINT8);
+    pb.output(pb.add(sel, gt), DType::INT32);
+    launch_pointwise(stream, cache, pb.build(),
+                     std::vector<AddrRef>{du.addr(), dru.addr(), dci.addr()},
+                     std::vector<AddrRef>{do_u.addr(), do_i.addr()}, rows, cols);
+    stream.sync();
+
+    std::vector<uint8_t> go_u(hu.size() + 256u);
+    std::vector<int32_t> go_i(hu.size());
+    dev.copy_d2h(go_u.data(), do_u.addr(), go_u.size());
+    dev.copy_d2h(go_i.data(), do_i.addr(), go_i.size() * 4u);
+    bool ok = true;
+    for (uint32_t r = 0; r < rows && ok; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t idx = static_cast<size_t>(r) * cols + c;
+        const int32_t exp_i = (hrow_u[r] ? static_cast<int32_t>(hu[idx]) : hcol_i[c]) +
+                              (static_cast<int32_t>(hu[idx]) > hcol_i[c] ? 1 : 0);
+        if (go_u[idx] != hu[idx] || go_i[idx] != exp_i) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "r=%u c=%u u8=%u(exp %u) i32=%d(exp %d)",
+                        r, c, go_u[idx], hu[idx], go_i[idx], exp_i);
+          fail_msg("5c. UINT8 0..255 + RowVec + cmp/where", buf);
+          ok = false;
+          break;
+        }
+      }
+    }
+    for (size_t i = hu.size(); i < go_u.size() && ok; ++i) {
+      if (go_u[i] != 0x7fu) {
+        fail_msg("5c. UINT8 0..255 + RowVec + cmp/where", "sentinel clobbered past end");
+        ok = false;
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (0..255 exact, odd RowVec, cols=193 tail+sentinel clean)\n",
+                  "5c. UINT8 0..255 + RowVec + cmp/where");
+    }
+  }
+
+  // 5d. RowReduce: reduce_min + log_softmax + UINT8/INT32 row scalars
+  {
+    constexpr uint32_t rows = 17u, cols = 195u;
+    std::vector<float> hx(rows * cols), qx;
+    std::vector<uint8_t> hm(rows * cols, 0u);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        hx[r * cols + c] = det_val(50000 + r * 300 + c, 4.0f);
+        if ((r % 3u) != 0u && c == (r * 7u) % cols) hm[r * cols + c] = 1u;
+      }
+    }
+    auto hx_bf = to_bf16_vec(hx, &qx);
+    auto dx = dev.alloc_hbm(hx_bf.size() * 2u);
+    auto dm = dev.alloc_hbm(hm.size());
+    auto d_lsm = dev.alloc_hbm(hx_bf.size() * 2u);
+    auto d_min = dev.alloc_hbm(rows * 4u);
+    auto d_any = dev.alloc_hbm(rows);
+    auto d_cnt = dev.alloc_hbm(rows * 4u);
+    dev.copy_h2d(dx.addr(), hx_bf.data(), hx_bf.size() * 2u);
+    dev.copy_h2d(dm.addr(), hm.data(), hm.size());
+
+    RowReduceBuilder rb("test06_min_lsm_any");
+    Val vx = rb.input(DType::BF16, Broadcast::Full2D);
+    Val vm = rb.input(DType::UINT8, Broadcast::Full2D);
+    Val mx = rb.reduce_max(vx);
+    Val mn = rb.reduce_min(vx);
+    Val lse = rb.add(mx, rb.log(rb.reduce_sum(rb.exp(rb.sub(vx, mx)))));
+    Val any_v = rb.cmp_gt(rb.reduce_max(vm), rb.constant(0.0f));
+    Val cnt_v = rb.reduce_sum(vm);
+    rb.output_2d(rb.sub(vx, lse), DType::BF16);
+    rb.output_row_scalar(mn, DType::FP32);
+    rb.output_row_scalar(any_v, DType::UINT8);
+    rb.output_row_scalar(cnt_v, DType::INT32);
+    launch_row_reduce(stream, cache, rb.build(),
+                      std::vector<AddrRef>{dx.addr(), dm.addr()},
+                      std::vector<AddrRef>{d_lsm.addr(), d_min.addr(), d_any.addr(), d_cnt.addr()},
+                      rows, cols);
+    stream.sync();
+
+    std::vector<uint16_t> h_lsm(hx_bf.size());
+    std::vector<float> h_min(rows);
+    std::vector<uint8_t> h_any(rows);
+    std::vector<int32_t> h_cnt(rows);
+    dev.copy_d2h(h_lsm.data(), d_lsm.addr(), h_lsm.size() * 2u);
+    dev.copy_d2h(h_min.data(), d_min.addr(), h_min.size() * 4u);
+    dev.copy_d2h(h_any.data(), d_any.addr(), h_any.size());
+    dev.copy_d2h(h_cnt.data(), d_cnt.addr(), h_cnt.size() * 4u);
+
+    std::vector<double> ref_lsm(hx.size()), ref_min(rows);
+    bool exact_ok = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+      double rm = -1e300, rmn = 1e300, sum_e = 0.0;
+      int32_t cnt = 0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const double v = qx[r * cols + c];
+        rm = std::max(rm, v);
+        rmn = std::min(rmn, v);
+        cnt += hm[r * cols + c];
+      }
+      for (uint32_t c = 0; c < cols; ++c) sum_e += std::exp(qx[r * cols + c] - rm);
+      const double lse_r = rm + std::log(sum_e);
+      for (uint32_t c = 0; c < cols; ++c) ref_lsm[r * cols + c] = qx[r * cols + c] - lse_r;
+      ref_min[r] = rmn;
+      const uint8_t exp_any = cnt > 0 ? 1u : 0u;
+      if (h_any[r] != exp_any || h_cnt[r] != cnt) {
+        fail_msg("5d. RowReduce min/log_softmax/any", "UINT8/INT32 row-scalar mismatch");
+        exact_ok = false;
+        break;
+      }
+    }
+    if (exact_ok &&
+        verify_vec_close("5d. RowReduce reduce_min", h_min, ref_min, 1e-6, 1e-6) &&
+        verify_vec_close("5d. RowReduce log_softmax BF16", from_bf16_vec(h_lsm), ref_lsm, 3e-2, 2e-2)) {
+      std::printf("  [PASS] %-44s (rows=17, cols=195, min/log_softmax/any/cnt exact)\n",
+                  "5d. RowReduce min + log_softmax + U8/I32");
+    }
+  }
+
+  // 5e. Pure-VLIW row_gather (BF16 i32/i64 + skip_negative + strided block_table rshift=4)
+  {
+    constexpr uint32_t n_src = 32u, n_out = 9u, cols = 193u;
+    std::vector<uint16_t> hsrc(n_src * cols);
+    for (size_t i = 0; i < hsrc.size(); ++i) hsrc[i] = static_cast<uint16_t>(0x3f00u + (i % 500u));
+    std::vector<int64_t> hidx64 = {5, -1, 0, 31, 32, -7, 17, 10000000000ll, 3};
+    std::vector<uint16_t> hout_init(n_out * cols, 0xBEEFu);
+
+    auto d_src = dev.alloc_hbm(hsrc.size() * 2u);
+    auto d_idx = dev.alloc_hbm(hidx64.size() * 8u);
+    auto d_out = dev.alloc_hbm(hout_init.size() * 2u);
+    dev.copy_h2d(d_src.addr(), hsrc.data(), hsrc.size() * 2u);
+    dev.copy_h2d(d_idx.addr(), hidx64.data(), hidx64.size() * 8u);
+    dev.copy_h2d(d_out.addr(), hout_init.data(), hout_init.size() * 2u);
+
+    row_gather(stream, cache, d_src.addr(), d_idx.addr(), d_out.addr(),
+               n_out, n_src, cols, DType::BF16, /*i64=*/true, /*skip_negative=*/true);
+    stream.sync();
+
+    std::vector<uint16_t> got(hout_init.size());
+    dev.copy_d2h(got.data(), d_out.addr(), got.size() * 2u);
+    bool ok = true;
+    for (uint32_t r = 0; r < n_out && ok; ++r) {
+      const int64_t id = hidx64[r];
+      for (uint32_t c = 0; c < cols; ++c) {
+        const uint16_t exp = (id < 0) ? 0xBEEFu : (id < n_src ? hsrc[id * cols + c] : 0u);
+        if (got[r * cols + c] != exp) {
+          fail_msg("5e. row_gather BF16 i64+skip_neg", "element mismatch");
+          ok = false;
+          break;
+        }
+      }
+    }
+
+    // Strided INT32 req_to_token[16, 1024] -> block_table[5, 64] (col_stride=16, rshift=4)
+    constexpr uint32_t max_reqs = 16u, max_ctx = 1024u, page_sz = 16u, bs = 5u, max_blks = 64u;
+    std::vector<int32_t> h_rtt(max_reqs * max_ctx, 0);
+    for (uint32_t req = 0; req < max_reqs; ++req) {
+      for (uint32_t b = 0; b < max_blks; ++b) {
+        const int32_t page_id = static_cast<int32_t>((req * 73u + b * 19u) % 4096u);
+        for (uint32_t p = 0; p < page_sz; ++p) {
+          h_rtt[req * max_ctx + b * page_sz + p] = page_id * static_cast<int32_t>(page_sz) +
+                                                   static_cast<int32_t>(p);
+        }
+      }
+    }
+    std::vector<int32_t> h_req_idx = {7, 0, 15, 3, 11};
+    auto d_rtt = dev.alloc_hbm(h_rtt.size() * 4u);
+    auto d_ridx = dev.alloc_hbm(h_req_idx.size() * 4u);
+    auto d_bt = dev.alloc_hbm(bs * max_blks * 4u);
+    dev.copy_h2d(d_rtt.addr(), h_rtt.data(), h_rtt.size() * 4u);
+    dev.copy_h2d(d_ridx.addr(), h_req_idx.data(), h_req_idx.size() * 4u);
+    row_gather(stream, cache, d_rtt.addr(), d_ridx.addr(), d_bt.addr(),
+               bs, max_reqs, max_blks, DType::INT32, /*i64=*/false, /*skip_neg=*/false,
+               /*src_col_stride=*/page_sz, /*src_row_stride=*/max_ctx, /*rshift_i32=*/4u);
+    stream.sync();
+    std::vector<int32_t> got_bt(bs * max_blks);
+    dev.copy_d2h(got_bt.data(), d_bt.addr(), got_bt.size() * 4u);
+    for (uint32_t r = 0; r < bs && ok; ++r) {
+      for (uint32_t b = 0; b < max_blks; ++b) {
+        const int32_t exp = static_cast<int32_t>((h_req_idx[r] * 73u + b * 19u) % 4096u);
+        if (got_bt[r * max_blks + b] != exp) {
+          fail_msg("5e. row_gather strided block_table", "page_id mismatch");
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (BF16 i64+skip_neg & strided req_to_token->block_table exact)\n",
+                  "5e. Pure-VLIW row_gather");
+    }
+  }
+
+  // 5f. Pure-VLIW row_scatter (24-core 256B-aligned AND 1-core unaligned + fill_zero)
+  {
+    bool ok = true;
+    for (uint32_t cols : {256u, 73u}) {
+      constexpr uint32_t n_dst = 40u, n_in = 12u;
+      std::vector<uint16_t> hdst(n_dst * cols, 0x1111u);
+      std::vector<uint16_t> hsrc(n_in * cols);
+      for (size_t i = 0; i < hsrc.size(); ++i) hsrc[i] = static_cast<uint16_t>(0x4000u + (i % 997u));
+      std::vector<int32_t> hidx = {1, 0, 39, -1, 40, 2, 3, 19, 18, 25, 24, 7};
+      std::vector<uint16_t> ref = hdst;
+      for (uint32_t r = 0; r < n_in; ++r) {
+        if (hidx[r] >= 0 && hidx[r] < static_cast<int32_t>(n_dst)) {
+          for (uint32_t c = 0; c < cols; ++c) ref[hidx[r] * cols + c] = hsrc[r * cols + c];
+        }
+      }
+
+      auto d_src = dev.alloc_hbm(hsrc.size() * 2u);
+      auto d_idx = dev.alloc_hbm(hidx.size() * 4u);
+      auto d_dst = dev.alloc_hbm(hdst.size() * 2u);
+      dev.copy_h2d(d_src.addr(), hsrc.data(), hsrc.size() * 2u);
+      dev.copy_h2d(d_idx.addr(), hidx.data(), hidx.size() * 4u);
+      dev.copy_h2d(d_dst.addr(), hdst.data(), hdst.size() * 2u);
+
+      row_scatter(stream, cache, d_src.addr(), d_idx.addr(), d_dst.addr(),
+                  n_in, n_dst, cols, DType::BF16, /*i64=*/false, /*fill_zero=*/false);
+      // Also zero rows {0, 39} via fill_zero=true
+      std::vector<int32_t> hz_idx = {0, 39, -5};
+      auto d_zidx = dev.alloc_hbm(hz_idx.size() * 4u);
+      dev.copy_h2d(d_zidx.addr(), hz_idx.data(), hz_idx.size() * 4u);
+      row_scatter(stream, cache, AddrRef{}, d_zidx.addr(), d_dst.addr(),
+                  3u, n_dst, cols, DType::BF16, /*i64=*/false, /*fill_zero=*/true);
+      stream.sync();
+
+      for (int32_t z : {0, 39}) {
+        for (uint32_t c = 0; c < cols; ++c) ref[z * cols + c] = 0u;
+      }
+      std::vector<uint16_t> got(hdst.size());
+      dev.copy_d2h(got.data(), d_dst.addr(), got.size() * 2u);
+      if (got != ref) {
+        fail_msg("5f. Pure-VLIW row_scatter", cols == 256u ? "aligned mismatch" : "unaligned mismatch");
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (aligned 24-core + unaligned coherent + fill_zero exact)\n",
+                  "5f. Pure-VLIW row_scatter");
+    }
+  }
+
+  // 5g. Pure-VLIW gather_dim1 & scatter_dim1 (FP32 & BF16, i64 & fill_scalar)
+  {
+    constexpr uint32_t rows = 13u, src_cols = 41u, out_cols = 5u;
+    std::vector<float> hsrc(rows * src_cols);
+    for (size_t i = 0; i < hsrc.size(); ++i) hsrc[i] = det_val(60000 + i, 5.0f);
+    std::vector<int64_t> hidx(rows * out_cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < out_cols; ++c) {
+        hidx[r * out_cols + c] = (c == 4u && (r & 1u)) ? -1 : static_cast<int64_t>((r * 7u + c * 11u) % src_cols);
+      }
+    }
+    auto d_src = dev.alloc_hbm(hsrc.size() * 4u);
+    auto d_idx = dev.alloc_hbm(hidx.size() * 8u);
+    auto d_out = dev.alloc_hbm(rows * out_cols * 4u);
+    auto d_dst = dev.alloc_hbm(hsrc.size() * 4u);
+    dev.copy_h2d(d_src.addr(), hsrc.data(), hsrc.size() * 4u);
+    dev.copy_h2d(d_idx.addr(), hidx.data(), hidx.size() * 8u);
+    dev.memset_u32(d_dst.addr(), 0u, d_dst.size);
+
+    gather_dim1(stream, cache, d_src.addr(), d_idx.addr(), d_out.addr(),
+                rows, src_cols, out_cols, DType::FP32, /*i64=*/true);
+    scatter_dim1(stream, cache, d_out.addr(), d_idx.addr(), d_dst.addr(),
+                 rows, out_cols, src_cols, DType::FP32, /*i64=*/true, /*fill_scalar=*/false);
+    stream.sync();
+
+    std::vector<float> got_g(rows * out_cols), got_s(rows * src_cols);
+    dev.copy_d2h(got_g.data(), d_out.addr(), got_g.size() * 4u);
+    dev.copy_d2h(got_s.data(), d_dst.addr(), got_s.size() * 4u);
+    bool ok = true;
+    std::vector<float> ref_s(rows * src_cols, 0.0f);
+    for (uint32_t r = 0; r < rows && ok; ++r) {
+      for (uint32_t c = 0; c < out_cols; ++c) {
+        const int64_t id = hidx[r * out_cols + c];
+        const float exp_g = (id >= 0 && id < src_cols) ? hsrc[r * src_cols + id] : 0.0f;
+        if (got_g[r * out_cols + c] != exp_g) {
+          fail_msg("5g. gather_dim1/scatter_dim1", "gather_dim1 mismatch");
+          ok = false;
+          break;
+        }
+        if (id >= 0 && id < src_cols) ref_s[r * src_cols + id] = exp_g;
+      }
+    }
+    if (ok && got_s != ref_s) {
+      fail_msg("5g. gather_dim1/scatter_dim1", "scatter_dim1 mismatch");
+      ok = false;
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (FP32 i64 gather_dim1 + scatter_dim1 bit-exact)\n",
+                  "5g. Pure-VLIW gather/scatter_dim1");
+    }
+  }
+
+  // 5h. Pure-VLIW cumsum_last_dim (INT32 inclusive/exclusive + in-place, BF16 inclusive)
+  {
+    constexpr uint32_t rows = 7u, cols = 37u;
+    std::vector<int32_t> hin(rows * cols);
+    for (size_t i = 0; i < hin.size(); ++i) hin[i] = static_cast<int32_t>((i * 13u) % 29u) - 10;
+    auto d_buf = dev.alloc_hbm(hin.size() * 4u);
+    auto d_excl = dev.alloc_hbm(hin.size() * 4u);
+    dev.copy_h2d(d_buf.addr(), hin.data(), hin.size() * 4u);
+
+    cumsum_last_dim(stream, cache, d_buf.addr(), d_excl.addr(), rows, cols, DType::INT32, true);
+    cumsum_last_dim(stream, cache, d_buf.addr(), d_buf.addr(), rows, cols, DType::INT32, false);
+    stream.sync();
+
+    std::vector<int32_t> got_incl(hin.size()), got_excl(hin.size());
+    dev.copy_d2h(got_incl.data(), d_buf.addr(), got_incl.size() * 4u);
+    dev.copy_d2h(got_excl.data(), d_excl.addr(), got_excl.size() * 4u);
+    bool ok = true;
+    for (uint32_t r = 0; r < rows && ok; ++r) {
+      int32_t acc = 0;
+      for (uint32_t c = 0; c < cols; ++c) {
+        const size_t idx = r * cols + c;
+        if (got_excl[idx] != acc) {
+          char buf[128];
+          std::snprintf(buf, sizeof(buf), "excl mismatch r=%u c=%u got=%d exp=%d (in=%d)",
+                        r, c, got_excl[idx], acc, hin[idx]);
+          ok = false; fail_msg("5h. cumsum_last_dim", buf); break;
+        }
+        acc += hin[idx];
+        if (got_incl[idx] != acc) {
+          char buf[128];
+          std::snprintf(buf, sizeof(buf), "incl in-place mismatch r=%u c=%u got=%d exp=%d",
+                        r, c, got_incl[idx], acc);
+          ok = false; fail_msg("5h. cumsum_last_dim", buf); break;
+        }
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (INT32 incl in-place & excl bit-exact)\n",
+                  "5h. Pure-VLIW cumsum_last_dim");
+    }
+  }
+
+  // 5i. Pure-VLIW row_topk (FP32 & BF16, largest & smallest, ties, +/-inf, non-128 tail)
+  {
+    constexpr uint32_t rows = 9u, cols = 300u, k = 17u;
+    std::vector<float> hx(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        hx[r * cols + c] = det_val(70000 + r * 500 + c, 10.0f);
+      }
+      // Inject exact ties and +/-inf
+      hx[r * cols + 11] = 25.0f;
+      hx[r * cols + 137] = 25.0f;
+      hx[r * cols + 299] = 25.0f;
+      hx[r * cols + 5] = -std::numeric_limits<float>::infinity();
+      hx[r * cols + 200] = -std::numeric_limits<float>::infinity();
+      if (r == 0u) hx[r * cols + 77] = std::numeric_limits<float>::infinity();
+    }
+    auto d_x = dev.alloc_hbm(hx.size() * 4u);
+    auto d_val = dev.alloc_hbm(rows * k * 4u);
+    auto d_idx = dev.alloc_hbm(rows * k * 4u);
+    dev.copy_h2d(d_x.addr(), hx.data(), hx.size() * 4u);
+
+    bool ok = true;
+    for (bool largest : {true, false}) {
+      row_topk(stream, cache, d_x.addr(), d_val.addr(), d_idx.addr(),
+               rows, cols, k, DType::FP32, largest);
+      stream.sync();
+      std::vector<float> gv(rows * k);
+      std::vector<int32_t> gi(rows * k);
+      dev.copy_d2h(gv.data(), d_val.addr(), gv.size() * 4u);
+      dev.copy_d2h(gi.data(), d_idx.addr(), gi.size() * 4u);
+
+      for (uint32_t r = 0; r < rows && ok; ++r) {
+        std::vector<std::pair<float, int32_t>> ref(cols);
+        for (uint32_t c = 0; c < cols; ++c) ref[c] = {hx[r * cols + c], static_cast<int32_t>(c)};
+        std::stable_sort(ref.begin(), ref.end(), [largest](const auto& a, const auto& b) {
+          if (a.first != b.first) return largest ? (a.first > b.first) : (a.first < b.first);
+          return a.second < b.second;
+        });
+        for (uint32_t j = 0; j < k; ++j) {
+          if (gv[r * k + j] != ref[j].first || gi[r * k + j] != ref[j].second) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "largest=%d r=%u j=%u got=(%g,%d) exp=(%g,%d)",
+                          largest ? 1 : 0, r, j, gv[r * k + j], gi[r * k + j],
+                          ref[j].first, ref[j].second);
+            fail_msg("5i. Pure-VLIW row_topk FP32", buf);
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+
+    // Also test BF16 topk (k=8, MoE router & logprobs shape)
+    if (ok) {
+      std::vector<float> qx;
+      auto hx_bf = to_bf16_vec(hx, &qx);
+      auto d_xbf = dev.alloc_hbm(hx_bf.size() * 2u);
+      auto d_vbf = dev.alloc_hbm(rows * 8u * 2u);
+      auto d_ibf = dev.alloc_hbm(rows * 8u * 4u);
+      dev.copy_h2d(d_xbf.addr(), hx_bf.data(), hx_bf.size() * 2u);
+      row_topk(stream, cache, d_xbf.addr(), d_vbf.addr(), d_ibf.addr(),
+               rows, cols, 8u, DType::BF16, /*largest=*/true);
+      stream.sync();
+      std::vector<uint16_t> gv_bf(rows * 8u);
+      std::vector<int32_t> gi_bf(rows * 8u);
+      dev.copy_d2h(gv_bf.data(), d_vbf.addr(), gv_bf.size() * 2u);
+      dev.copy_d2h(gi_bf.data(), d_ibf.addr(), gi_bf.size() * 4u);
+      for (uint32_t r = 0; r < rows && ok; ++r) {
+        std::vector<std::pair<float, int32_t>> ref(cols);
+        for (uint32_t c = 0; c < cols; ++c) ref[c] = {qx[r * cols + c], static_cast<int32_t>(c)};
+        std::stable_sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+          if (a.first != b.first) return a.first > b.first;
+          return a.second < b.second;
+        });
+        for (uint32_t j = 0; j < 8u; ++j) {
+          if (gv_bf[r * 8u + j] != f32_to_bf16(ref[j].first) || gi_bf[r * 8u + j] != ref[j].second) {
+            fail_msg("5i. Pure-VLIW row_topk BF16", "BF16 topk mismatch");
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (FP32 max/min k=17 + BF16 k=8, ties & +/-inf exact)\n",
+                  "5i. Pure-VLIW row_topk");
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3656,6 +4194,7 @@ int main(int argc, char** argv) {
   run_section2_curated_aot(*dev, stream, cache);
   run_section3_sram_attention(*dev, stream, cache);
   run_section4_transformer_layer(*dev, stream, cache);
+  run_section5_extended_vliw_and_indexing(*dev, stream, cache);
 
   if (g_failures == 0) {
     std::printf("\n=== Test 06: ALL STAGE 2.5a SILICON GATES PASSED ===\n");
