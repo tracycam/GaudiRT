@@ -2136,6 +2136,29 @@ int main() {
         CHECK(throws_invalid([&] {
           (void)plan_edma_2d_ops(p_hi, p_ok, 128u, 2u, 0x80000000u, 256u, s_sp, d_sp);
         }));
+
+        // 2D row cursor wraparound regression: rows=3,000,000,000, row_bytes=1, stride=2
+        // (max_rows_per_op = 2,684,354,555 -> old uint32_t r0 += max_rows_per_op wrapped!).
+        for (uint32_t test_rows : {3000000000u, std::numeric_limits<uint32_t>::max()}) {
+          const AddrRef dst_base(0x100000000ull);
+          const AddrRef src_base(0x400000000ull);
+          size_t sp_s = 0u, sp_d = 0u;
+          const auto ops = plan_edma_2d_ops(dst_base, src_base, 1u, test_rows, 2u, 2u, sp_s, sp_d);
+          CHECK(ops.size() == 2u);
+          const uint64_t exp_span = static_cast<uint64_t>(test_rows - 1u) * 2ull + 1ull;
+          CHECK(sp_s == exp_span && sp_d == exp_span);
+          uint64_t covered_rows = 0u;
+          for (const auto& op : ops) {
+            CHECK(op.is_2d);
+            CHECK(op.row_bytes == 1u);
+            CHECK(op.src_stride == 2u && op.dst_stride == 2u);
+            CHECK(op.dst.addr == dst_base.addr + covered_rows * 2ull);
+            CHECK(op.src.addr == src_base.addr + covered_rows * 2ull);
+            CHECK(op.rows > 0u);
+            covered_rows += op.rows;
+          }
+          CHECK(covered_rows == static_cast<uint64_t>(test_rows));
+        }
       }
     }
   }

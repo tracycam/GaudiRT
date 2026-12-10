@@ -540,10 +540,12 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
   const uint32_t max_rows_per_op = static_cast<uint32_t>(
       std::min<uint64_t>(UINT32_MAX, max_rows_per_eng * kEdmaComputeEngines));
 
-  for (uint32_t r0 = 0; r0 < rows; r0 += max_rows_per_op) {
-    const uint32_t r_cnt = std::min(max_rows_per_op, rows - r0);
-    const uint64_t s_off = static_cast<uint64_t>(r0) * eff_src_stride;
-    const uint64_t d_off = static_cast<uint64_t>(r0) * eff_dst_stride;
+  for (uint64_t r0 = 0; r0 < rows;) {
+    const uint32_t r_cnt = static_cast<uint32_t>(
+        std::min<uint64_t>(max_rows_per_op, static_cast<uint64_t>(rows) - r0));
+    const uint64_t s_off = r0 * eff_src_stride;
+    const uint64_t d_off = r0 * eff_dst_stride;
+    r0 += r_cnt;
     if (r_cnt == 1u) {
       auto row_ops = plan_edma_linear_ops(checked_add_u64(dst, d_off),
                                           checked_add_u64(src, s_off),
