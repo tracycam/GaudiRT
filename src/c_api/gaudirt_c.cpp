@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <limits>
@@ -31,6 +32,13 @@ std::atomic<uint64_t> g_next_context_id{1ull};
 std::atomic<uint64_t> g_next_capture_id{1ull};
 
 constexpr size_t kMaxInflightSubmissions = 256u;
+constexpr size_t kAsyncTxRingBytes = 8u * 1024u * 1024u;  // 8 MiB pinned H2D staging ring
+constexpr size_t kAsyncRxRingBytes = 4u * 1024u * 1024u;  // 4 MiB pinned D2H staging ring
+constexpr size_t kMaxPendingH2DBatch = 28u;               // 4 x 7 PDMA_BATCH_TRANSFER chunks
+
+inline size_t align_up_64(size_t v) noexcept {
+  return (v + 63u) & ~size_t{63u};
+}
 
 void clear_last_error() noexcept {
   g_last_error.clear();
@@ -254,6 +262,33 @@ struct ActiveCaptureState {
   }
 };
 
+struct PendingH2DEntry {
+  uint64_t src_host_dev_va = 0;
+  uint64_t dst_dev_addr = 0;
+  size_t bytes = 0;
+  size_t ring_lo = 0;
+  size_t ring_hi = 0;
+  std::shared_ptr<GrtBufferImpl> dst_buf;
+};
+
+struct TxTicket {
+  size_t ring_lo = 0;
+  size_t ring_hi = 0;
+  gaudirt::Event ev;
+  std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+};
+
+struct PendingD2H {
+  uint64_t seq = 0;
+  size_t ring_lo = 0;
+  size_t ring_hi = 0;
+  void* dst_ptr = nullptr;
+  size_t bytes = 0;
+  gaudirt::Event ev;
+  std::shared_ptr<ExternalPin> dst_pin;
+  std::shared_ptr<GrtBufferImpl> keep_src_buf;
+};
+
 struct GrtContextImpl {
   uint64_t context_id = 0;
   uint32_t module_id = 0;
@@ -263,6 +298,13 @@ struct GrtContextImpl {
   gaudirt::Stream stream;
   gaudirt::ops::KernelCache cache;
   gaudirt::SramArena sram;
+  // Lazy dedicated hardware PDMA streams & pinned rings (destroyed before `dev`).
+  std::unique_ptr<gaudirt::Stream> h2d_stream;
+  std::unique_ptr<gaudirt::Stream> d2h_stream;
+  gaudirt::HostBuffer tx_ring;
+  size_t tx_ring_head = 0;
+  gaudirt::HostBuffer rx_ring;
+  size_t rx_ring_head = 0;
 
   std::map<uint64_t, LiveBufEntry> live_buffers;
   size_t hbm_allocated_bytes = 0;
@@ -276,6 +318,15 @@ struct GrtContextImpl {
   uint64_t completed_seq = 0;
   gaudirt::Event last_compute_ev;
   std::vector<gaudirt::Event> last_comm_evs;
+
+  std::vector<PendingH2DEntry> pending_h2d;
+  std::deque<TxTicket> tx_tickets;
+  gaudirt::Event last_h2d_ev;
+
+  std::deque<PendingD2H> pending_d2h;
+  uint64_t d2h_submit_seq = 0;
+  uint64_t d2h_flushed_seq = 0;
+  gaudirt::Event last_d2h_ev;
 
   GrtContextImpl(uint32_t mod_id, gaudirt::ops::KernelCacheOptions opts)
       : context_id(g_next_context_id.fetch_add(1ull, std::memory_order_relaxed)),
@@ -291,7 +342,11 @@ struct GrtContextImpl {
         stream.abort_capture();
       }
       capture.reset();
+      flush_pending_h2d();
       stream.sync();
+      if (h2d_stream) h2d_stream->sync();
+      if (d2h_stream) d2h_stream->sync();
+      flush_pending_d2h_up_to(d2h_submit_seq);
       for (auto& sub : inflight) {
         if (sub.ev.valid()) sub.ev.sync();
       }
@@ -299,9 +354,170 @@ struct GrtContextImpl {
     } catch (...) {
     }
     completed_seq = submit_seq;
+    pending_h2d.clear();
+    tx_tickets.clear();
+    pending_d2h.clear();
     inflight.clear();
+    last_h2d_ev = {};
+    last_d2h_ev = {};
+    last_compute_ev = {};
+    tx_ring.reset();
+    rx_ring.reset();
+    h2d_stream.reset();
+    d2h_stream.reset();
     live_buffers.clear();
     hbm_allocated_bytes = 0u;
+  }
+
+  void ensure_h2d_resources() {
+    if (!h2d_stream) {
+      h2d_stream = std::make_unique<gaudirt::Stream>(*dev, gaudirt::StreamKind::DmaH2D, 0u);
+    }
+    if (!tx_ring) {
+      tx_ring = dev->alloc_host_pinned(kAsyncTxRingBytes);
+      tx_ring_head = 0u;
+    }
+  }
+
+  void ensure_d2h_resources() {
+    if (!d2h_stream) {
+      d2h_stream = std::make_unique<gaudirt::Stream>(*dev, gaudirt::StreamKind::DmaD2H, 0u);
+    }
+    if (!rx_ring) {
+      rx_ring = dev->alloc_host_pinned(kAsyncRxRingBytes);
+      rx_ring_head = 0u;
+    }
+  }
+
+  void reap_tx_tickets() {
+    while (!tx_tickets.empty() && tx_tickets.front().ev.is_complete()) {
+      tx_tickets.pop_front();
+    }
+  }
+
+  void materialize_d2h_front() noexcept {
+    PendingD2H item = std::move(pending_d2h.front());
+    pending_d2h.pop_front();
+    if (item.bytes > 0u && item.dst_ptr && rx_ring.host_ptr) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      std::memcpy(item.dst_ptr,
+                  static_cast<const uint8_t*>(rx_ring.host_ptr) + item.ring_lo,
+                  item.bytes);
+    }
+    d2h_flushed_seq = item.seq;
+    // item.dst_pin & item.keep_src_buf release automatically here after memcpy completes.
+  }
+
+  void reap_completed_d2h_nonblocking() {
+    while (!pending_d2h.empty() && pending_d2h.front().ev.is_complete()) {
+      materialize_d2h_front();
+    }
+  }
+
+  void flush_pending_d2h_up_to(uint64_t target_seq) {
+    if (target_seq == 0ull || target_seq <= d2h_flushed_seq) {
+      reap_completed_d2h_nonblocking();
+      return;
+    }
+    while (!pending_d2h.empty() && pending_d2h.front().seq <= target_seq) {
+      if (pending_d2h.front().ev.valid()) {
+        pending_d2h.front().ev.sync();
+      }
+      materialize_d2h_front();
+    }
+    reap_completed_d2h_nonblocking();
+  }
+
+  void flush_pending_h2d() {
+    if (pending_h2d.empty()) return;
+    ensure_h2d_resources();
+    std::atomic_thread_fence(std::memory_order_release);
+
+    // Hardware-order DmaH2D AFTER active Compute, Comm, and DmaD2H work (zero CPU blocking)
+    // so overwriting static graph input buffers can never race with an in-flight prior step.
+    gaudirt::Event comp_ev = stream.record();
+    h2d_stream->wait(comp_ev);
+    for (const auto& ce : last_comm_evs) {
+      if (ce.valid() && !ce.is_complete()) {
+        h2d_stream->wait(ce);
+      }
+    }
+    if (last_d2h_ev.valid() && !last_d2h_ev.is_complete()) {
+      h2d_stream->wait(last_d2h_ev);
+    }
+
+    std::vector<gaudirt::Stream::PdmaCopyDesc> descs;
+    descs.reserve(pending_h2d.size());
+    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+    const size_t batch_lo = pending_h2d.front().ring_lo;
+    size_t batch_hi = batch_lo;
+    for (auto& e : pending_h2d) {
+      descs.push_back(gaudirt::Stream::PdmaCopyDesc{
+          e.src_host_dev_va, e.dst_dev_addr, static_cast<uint32_t>(e.bytes)});
+      if (e.ring_hi > batch_hi) batch_hi = e.ring_hi;
+      if (e.dst_buf) push_unique_buf(keep_bufs, std::move(e.dst_buf));
+    }
+
+    h2d_stream->copy_h2d_batch(descs.data(), descs.size());
+    gaudirt::Event tx_ev = h2d_stream->record();
+    // Hardware-order subsequent Compute / Graph / Comm ops AFTER this H2D batch completes.
+    stream.wait(tx_ev);
+    last_h2d_ev = tx_ev;
+    tx_tickets.push_back(TxTicket{batch_lo, batch_hi, tx_ev, std::move(keep_bufs)});
+    pending_h2d.clear();
+    reap_tx_tickets();
+  }
+
+  std::pair<size_t, size_t> reserve_tx_ring_slice(size_t bytes) {
+    ensure_h2d_resources();
+    const size_t snap = align_up_64(bytes);
+    if (tx_ring_head + snap > tx_ring.size) {
+      // Flush active batch before wrapping so every TxTicket owns one contiguous slice.
+      if (!pending_h2d.empty()) {
+        flush_pending_h2d();
+      }
+      tx_ring_head = 0u;
+    }
+    const size_t lo = tx_ring_head;
+    const size_t hi = lo + snap;
+    reap_tx_tickets();
+    while (!tx_tickets.empty()) {
+      bool overlap = false;
+      for (const auto& t : tx_tickets) {
+        if (t.ring_lo < hi && lo < t.ring_hi) {
+          overlap = true;
+          break;
+        }
+      }
+      if (!overlap) break;
+      if (tx_tickets.front().ev.valid()) tx_tickets.front().ev.sync();
+      tx_tickets.pop_front();
+      reap_tx_tickets();
+    }
+    tx_ring_head = hi;
+    return {lo, hi};
+  }
+
+  std::pair<size_t, size_t> reserve_rx_ring_slice(size_t bytes) {
+    ensure_d2h_resources();
+    const size_t snap = align_up_64(bytes);
+    if (rx_ring_head + snap > rx_ring.size) {
+      rx_ring_head = 0u;
+    }
+    const size_t lo = rx_ring_head;
+    const size_t hi = lo + snap;
+    reap_completed_d2h_nonblocking();
+    uint64_t need_seq = 0ull;
+    for (const auto& p : pending_d2h) {
+      if (p.ring_lo < hi && lo < p.ring_hi && p.seq > need_seq) {
+        need_seq = p.seq;
+      }
+    }
+    if (need_seq > 0ull) {
+      flush_pending_d2h_up_to(need_seq);
+    }
+    rx_ring_head = hi;
+    return {lo, hi};
   }
 
   void unregister_buffer(uint64_t addr, size_t bytes, const GrtBufferImpl* tag) noexcept {
@@ -386,6 +602,11 @@ struct GrtContextImpl {
   }
 
   void wait_for_readback(uint64_t addr, size_t bytes) {
+    flush_pending_h2d();
+    if (last_h2d_ev.valid() && !last_h2d_ev.is_complete()) {
+      last_h2d_ev.sync();
+      reap_tx_tickets();
+    }
     auto bufs = find_overlapping_buffers(addr, bytes);
     if (!bufs.empty()) {
       uint64_t max_seq = 0ull;
@@ -402,6 +623,14 @@ struct GrtContextImpl {
   }
 
   void wait_for_host_write(uint64_t addr, size_t bytes) {
+    flush_pending_h2d();
+    if (last_h2d_ev.valid() && !last_h2d_ev.is_complete()) {
+      last_h2d_ev.sync();
+      reap_tx_tickets();
+    }
+    if (!pending_d2h.empty()) {
+      flush_pending_d2h_up_to(d2h_submit_seq);
+    }
     auto bufs = find_overlapping_buffers(addr, bytes);
     if (!bufs.empty()) {
       uint64_t max_seq = 0ull;
@@ -562,13 +791,18 @@ struct GrtContextImpl {
   }
 
   void sync() {
+    flush_pending_h2d();
     stream.sync();
+    if (h2d_stream) h2d_stream->sync();
+    if (d2h_stream) d2h_stream->sync();
+    flush_pending_d2h_up_to(d2h_submit_seq);
     for (auto& sub : inflight) {
       if (sub.ev.valid()) sub.ev.sync();
     }
     GrtBufferImpl::drain_evs(last_comm_evs);
     completed_seq = submit_seq;
     inflight.clear();
+    tx_tickets.clear();
   }
 };
 
@@ -626,6 +860,9 @@ struct grt_graph_t {
 struct grt_event_t {
   std::shared_ptr<GrtContextImpl> owner;
   gaudirt::Event ev;
+  gaudirt::Event h2d_ev;
+  gaudirt::Event d2h_ev;
+  uint64_t d2h_seq = 0;
 };
 
 struct grt_comm_t {
@@ -667,7 +904,11 @@ Device& device(grt_context_t* ctx) {
 }
 
 Stream& stream(grt_context_t* ctx) {
-  return require_ctx(ctx, "gaudirt::capi::stream").stream;
+  auto& c = require_ctx(ctx, "gaudirt::capi::stream");
+  if (!c.pending_h2d.empty() && !c.stream.is_capturing()) {
+    c.flush_pending_h2d();
+  }
+  return c.stream;
 }
 
 ops::KernelCache& kernel_cache(grt_context_t* ctx) {
@@ -1020,6 +1261,126 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
   }
 }
 
+int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && !src)) {
+    set_last_error("grt_copy_h2d_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (bytes == 0u) return GRT_OK;
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      throw std::runtime_error(
+          "grt_copy_h2d_async: host-to-device PDMA copy is not allowed during active Stream Capture");
+    }
+    if (c.has_active_lease_overlap(dst_addr, bytes)) {
+      throw std::invalid_argument(
+          "grt_copy_h2d_async: destination overlaps an active exclusive workspace lease");
+    }
+    // Large host uploads (e.g. weight tensors > 4 MiB) bypass the 8 MiB staging ring cleanly.
+    if (bytes > kAsyncTxRingBytes / 2u) {
+      c.wait_for_host_write(dst_addr, bytes);
+      c.dev->copy_h2d(dst_addr, src, bytes);
+      return GRT_OK;
+    }
+
+    // Flush existing batch if WAW destination overlap or max batch count is reached.
+    bool dst_overlap = false;
+    for (const auto& e : c.pending_h2d) {
+      if (intervals_overlap_u64(e.dst_dev_addr, e.bytes, dst_addr, bytes)) {
+        dst_overlap = true;
+        break;
+      }
+    }
+    if (dst_overlap || c.pending_h2d.size() >= kMaxPendingH2DBatch) {
+      c.flush_pending_h2d();
+    }
+
+    const auto [lo, hi] = c.reserve_tx_ring_slice(bytes);
+    std::memcpy(static_cast<uint8_t*>(c.tx_ring.host_ptr) + lo, src, bytes);
+    c.pending_h2d.push_back(PendingH2DEntry{
+        c.tx_ring.dev_addr + lo, dst_addr, bytes, lo, hi,
+        c.find_containing_buffer(dst_addr)});
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_copy_d2h_async(grt_context_t* ctx,
+                           void* dst,
+                           uint64_t src_addr,
+                           size_t bytes,
+                           void* dst_pin_opaque,
+                           grt_release_fn_t dst_pin_release_fn) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && !dst)) {
+    set_last_error("grt_copy_d2h_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      throw std::runtime_error(
+          "grt_copy_d2h_async: device-to-host PDMA readback is not allowed during active Stream Capture");
+    }
+    if (bytes == 0u) {
+      if (dst_pin_release_fn) {
+        dst_pin_release_fn(dst_pin_opaque);
+      }
+      return GRT_OK;
+    }
+    c.flush_pending_h2d();
+
+    // Large readbacks (> 2 MiB) fall back cleanly to synchronous PDMA and release pin immediately.
+    if (bytes > kAsyncRxRingBytes / 2u) {
+      c.wait_for_readback(src_addr, bytes);
+      c.dev->copy_d2h(dst, src_addr, bytes);
+      if (dst_pin_release_fn) {
+        dst_pin_release_fn(dst_pin_opaque);
+      }
+      return GRT_OK;
+    }
+
+    // Pre-allocate unarmed pin so committing ownership after hardware submit is noexcept.
+    std::shared_ptr<ExternalPin> pin_sp;
+    if (dst_pin_release_fn) {
+      pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
+    }
+
+    const auto [lo, hi] = c.reserve_rx_ring_slice(bytes);
+    c.d2h_stream->wait(c.stream.record());
+    if (c.last_h2d_ev.valid() && !c.last_h2d_ev.is_complete()) {
+      c.d2h_stream->wait(c.last_h2d_ev);
+    }
+    for (const auto& ce : c.last_comm_evs) {
+      if (ce.valid() && !ce.is_complete()) {
+        c.d2h_stream->wait(ce);
+      }
+    }
+
+    c.d2h_stream->copy_d2h(c.rx_ring.dev_addr + lo, src_addr, bytes);
+    gaudirt::Event rx_ev = c.d2h_stream->record();
+    // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_addr before RX completes.
+    c.stream.wait(rx_ev);
+
+    const uint64_t rseq = ++c.d2h_submit_seq;
+    c.last_d2h_ev = rx_ev;
+    auto keep_src = c.find_containing_buffer(src_addr);
+    c.pending_d2h.push_back(PendingD2H{
+        rseq, lo, hi, dst, bytes, rx_ev, pin_sp, std::move(keep_src)});
+    if (pin_sp) {
+      pin_sp->opaque = dst_pin_opaque;
+      pin_sp->release_fn = dst_pin_release_fn;
+    }
+    c.reap_completed_d2h_nonblocking();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes) {
   clear_last_error();
   if (!ctx || !ctx->impl || dst_addr == 0ull) {
@@ -1055,6 +1416,9 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
   try {
     if (bytes == 0u || dst_addr == src_addr) return GRT_OK;
     auto& c = *ctx->impl;
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_h2d();
+    }
     if (c.has_active_lease_overlap(dst_addr, bytes)) {
       throw std::invalid_argument(
           "grt_copy_d2d: destination overlaps an active exclusive workspace lease");
@@ -1216,6 +1580,7 @@ int32_t grt_capture_begin(grt_context_t* ctx) {
   }
   try {
     auto& c = *ctx->impl;
+    c.flush_pending_h2d();
     c.stream.begin_capture();
     c.capture.reset();
     c.capture.capture_id = g_next_capture_id.fetch_add(1ull, std::memory_order_relaxed);
@@ -1421,6 +1786,7 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
       }
     }
 
+    c.flush_pending_h2d();
     c.stream.launch(graph->exec);
     c.record_graph_submission(graph->fixed_refs, graph->patches);
     return GRT_OK;
@@ -1554,6 +1920,9 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
     auto& c = *ctx->impl;
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_h2d();
+    }
     comm->comm->all_reduce(c.stream, to_ref(send_addr), to_ref(recv_addr),
                            count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
     if (bytes > 0u) {
@@ -1575,8 +1944,14 @@ int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event) {
   }
   *out_event = nullptr;
   try {
-    gaudirt::Event ev = ctx->impl->stream.record();
-    *out_event = new grt_event_t{ctx->impl, std::move(ev)};
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      *out_event = new grt_event_t{ctx->impl, c.stream.record(), {}, {}, 0ull};
+      return GRT_OK;
+    }
+    c.flush_pending_h2d();
+    *out_event = new grt_event_t{ctx->impl, c.stream.record(),
+                                 c.last_h2d_ev, c.last_d2h_ev, c.d2h_submit_seq};
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1592,7 +1967,7 @@ int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
   *out_event = nullptr;
   try {
     gaudirt::Event ev = comm->comm->stream().record();
-    *out_event = new grt_event_t{comm->owner, std::move(ev)};
+    *out_event = new grt_event_t{comm->owner, std::move(ev), {}, {}, 0ull};
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1606,7 +1981,15 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    ctx->impl->stream.wait(event->ev);
+    auto& c = *ctx->impl;
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_h2d();
+    }
+    c.stream.wait(event->ev);
+    if (!c.stream.is_capturing()) {
+      if (event->h2d_ev.valid()) c.stream.wait(event->h2d_ev);
+      if (event->d2h_ev.valid()) c.stream.wait(event->d2h_ev);
+    }
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1634,8 +2017,32 @@ int32_t grt_event_sync(const grt_event_t* event) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    event->ev.sync();
+    if (event->ev.valid()) event->ev.sync();
+    if (event->h2d_ev.valid()) event->h2d_ev.sync();
+    if (event->d2h_ev.valid()) event->d2h_ev.sync();
+    if (event->owner && event->d2h_seq > 0ull) {
+      event->owner->flush_pending_d2h_up_to(event->d2h_seq);
+    }
     return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_event_query(const grt_event_t* event) {
+  clear_last_error();
+  if (!event) {
+    set_last_error("grt_event_query: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (event->ev.valid() && !event->ev.is_complete()) return 0;
+    if (event->h2d_ev.valid() && !event->h2d_ev.is_complete()) return 0;
+    if (event->d2h_ev.valid() && !event->d2h_ev.is_complete()) return 0;
+    if (event->owner && event->d2h_seq > 0ull) {
+      event->owner->flush_pending_d2h_up_to(event->d2h_seq);
+    }
+    return 1;
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
@@ -1750,6 +2157,9 @@ int32_t run_comm_collective(grt_comm_t* comm,
     auto& c = *ctx->impl;
     auto& target_stream = on_comm_stream ? comm->comm->stream() : c.stream;
     const bool ctx_cap = c.stream.is_capturing();
+    if (!ctx_cap) {
+      c.flush_pending_h2d();
+    }
     if (on_comm_stream) {
       const bool comm_cap = target_stream.is_capturing();
       if (ctx_cap && !comm_cap) {

@@ -150,6 +150,27 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
 int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes);
 int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
 
+// Stream-ordered asynchronous host->device transfer: copies `src` into an internal pinned TX
+// ring (so caller may mutate or free `src` immediately upon return), orders the PDMA transfer
+// after prior Compute/Comm work on hardware via Sync Manager fences (zero host blocking),
+// and orders subsequent Compute/Graph/Comm operations after the transfer completes.
+// Consecutive small transfers are automatically coalesced into batched PDMA commands.
+int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
+
+// Stream-ordered asynchronous device->host transfer: orders PDMA readback after prior
+// Compute/Comm/H2D writers on hardware (zero host blocking) and stages into an internal pinned
+// RX ring. Bytes are materialized into `dst` when any subsequent `grt_event_sync()` (or
+// completed `grt_event_query()`) for an event recorded after this call, or `grt_context_sync()`,
+// completes. If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers to GaudiRT
+// on GRT_OK and is released right after materialization (or context teardown); on error
+// ownership remains with the caller.
+int32_t grt_copy_d2h_async(grt_context_t* ctx,
+                           void* dst,
+                           uint64_t src_addr,
+                           size_t bytes,
+                           void* dst_pin_opaque,
+                           grt_release_fn_t dst_pin_release_fn);
+
 // Asynchronous device-to-device copy on ctx's Compute Stream via 5xEDMA (works in Eager & Capture).
 int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, size_t bytes);
 
@@ -281,6 +302,9 @@ int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event);
 int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event);
 int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event);
 int32_t grt_event_sync(const grt_event_t* event);
+// Non-blocking completion check; returns 1 if complete (materializing any pending async D2H
+// up to this event), 0 if still in flight, or a negative grt_status_t error code.
+int32_t grt_event_query(const grt_event_t* event);
 void grt_event_destroy(grt_event_t* event);
 
 // BF16 Sum AllReduce on comm's dedicated logical Comm stream (canonical in-place only).

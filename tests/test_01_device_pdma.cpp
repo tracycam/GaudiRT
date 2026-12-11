@@ -264,6 +264,43 @@ int main(int argc, char** argv) {
            kPatHbm, kPatSram);
   }
 
+  // Test 6: Batched PDMA H2D & D2H (14 transfers > 3-bit batch_count max=7 in ONE CG barrier)
+  {
+    constexpr size_t kNumXfers = 14u;
+    constexpr size_t kChunk = 256u;
+    auto h_src = dev->alloc_host_pinned(kNumXfers * kChunk);
+    auto h_dst = dev->alloc_host_pinned(kNumXfers * kChunk);
+    auto d_hbm = dev->alloc_hbm(kNumXfers * kChunk, 256);
+    std::memset(h_dst.host_ptr, 0, kNumXfers * kChunk);
+    std::vector<Stream::PdmaCopyDesc> h2d_descs(kNumXfers), d2h_descs(kNumXfers);
+    for (size_t i = 0; i < kNumXfers; ++i) {
+      auto* p32 = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(h_src.host_ptr) + i * kChunk);
+      for (size_t j = 0; j < kChunk / 4u; ++j) {
+        p32[j] = static_cast<uint32_t>(0xB0000000u + (i << 16) + j);
+      }
+      h2d_descs[i] = Stream::PdmaCopyDesc{
+          h_src.dev_addr + i * kChunk, d_hbm.dev_addr + i * kChunk, static_cast<uint32_t>(kChunk)};
+      d2h_descs[i] = Stream::PdmaCopyDesc{
+          d_hbm.dev_addr + i * kChunk, h_dst.dev_addr + i * kChunk, static_cast<uint32_t>(kChunk)};
+    }
+    auto tx_b = dev->create_stream(StreamKind::DmaH2D, 0);
+    tx_b.copy_h2d_batch(h2d_descs.data(), h2d_descs.size());
+    rx.wait(tx_b.record());
+    rx.copy_d2h_batch(d2h_descs.data(), d2h_descs.size());
+    rx.sync();
+    for (size_t i = 0; i < kNumXfers * (kChunk / 4u); ++i) {
+      const uint32_t got = static_cast<const uint32_t*>(h_dst.host_ptr)[i];
+      const uint32_t exp = static_cast<const uint32_t*>(h_src.host_ptr)[i];
+      if (got != exp) {
+        printf("  FAIL: copy_h2d_batch/copy_d2h_batch mismatch at word %zu: got=0x%08x exp=0x%08x\n",
+               i, got, exp);
+        return 1;
+      }
+    }
+    printf("  PASS: Batched PDMA copy_h2d_batch/copy_d2h_batch (%zu xfers, 1 CG barrier) BIT-EXACT!\n",
+           kNumXfers);
+  }
+
   printf("=== TEST 01 PASSED ===\n");
   return 0;
 }

@@ -76,8 +76,17 @@ class Stream {
   size_t captured_edma_ops() const;
 
   // --- Direct Async DMA operations (StreamKind::DmaH2D / DmaD2H) ---
+  struct PdmaCopyDesc {
+    uint64_t src_addr = 0;
+    uint64_t dst_addr = 0;
+    uint32_t bytes = 0;
+  };
   void copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes);
   void copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes);
+  // Batches arbitrary transfers into hardware PDMA_BATCH_TRANSFER chunks (<= 7 per
+  // command) consuming a single completion-group barrier and SCAL submission.
+  void copy_h2d_batch(const PdmaCopyDesc* descs, size_t count);
+  void copy_d2h_batch(const PdmaCopyDesc* descs, size_t count);
   void copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes);
   void memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes);
 

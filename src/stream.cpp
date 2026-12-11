@@ -851,6 +851,55 @@ struct Stream::Impl {
     submit();
     return target;
   }
+
+  uint64_t submit_pdma_batch(const Stream::PdmaCopyDesc* descs, size_t count,
+                             sched_arc_pdma_dir_t dir, uint8_t engine_group) {
+    // Filter out zero-byte descriptors cleanly; if none remain, no-op.
+    std::vector<Stream::PdmaCopyDesc> live;
+    live.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      if (descs[i].bytes == 0u) continue;
+      live.push_back(descs[i]);
+    }
+    if (live.empty()) return expected_target;
+
+    // sched_arc_cmd_pdma_batch_transfer_t::batch_count is a 3-bit field (max 7),
+    // and 16 + 7 * 20 = 156 bytes fits within one 256-byte CCB chunk.
+    constexpr size_t kMaxBatchPerCmd = 7u;
+    struct alignas(4) BatchCmdBuf {
+      sched_arc_cmd_pdma_batch_transfer_t hdr;
+      sched_arc_pdma_commands_params_t params[kMaxBatchPerCmd];
+    } __attribute__((packed));
+    static_assert(sizeof(BatchCmdBuf) == 16u + kMaxBatchPerCmd * 20u,
+                  "Unexpected BatchCmdBuf size");
+
+    for (size_t off = 0; off < live.size(); off += kMaxBatchPerCmd) {
+      const size_t n = std::min(kMaxBatchPerCmd, live.size() - off);
+      const bool is_last = (off + n == live.size());
+      BatchCmdBuf cmd{};
+      cmd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_PDMA_BATCH_TRANSFER;
+      cmd.hdr.engine_group_type = engine_group;
+      cmd.hdr.watch_dog_sig_value = 1;
+      cmd.hdr.signal_to_cg = is_last ? 1u : 0u;
+      cmd.hdr.stream_ctxt_id = static_cast<uint32_t>(dir) & 0x3u;
+      cmd.hdr.batch_count = static_cast<uint32_t>(n);
+      cmd.hdr.memset = 0u;
+      cmd.hdr.pay_addr = is_last ? cg_info.index_in_scheduler : 0u;
+      for (size_t j = 0; j < n; ++j) {
+        cmd.params[j].transfer_size = live[off + j].bytes;
+        cmd.params[j].src_addr = live[off + j].src_addr;
+        cmd.params[j].dst_addr = live[off + j].dst_addr;
+      }
+      const size_t cmd_bytes =
+          sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+          n * sizeof(sched_arc_pdma_commands_params_t);
+      push_cmd(&cmd, cmd_bytes);
+    }
+
+    const uint64_t target = bump_target(1);
+    submit();
+    return target;
+  }
 };
 
 namespace {
@@ -1758,6 +1807,30 @@ void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) 
   }
   s.submit_pdma(src_dev, dst_host_dev_va, bytes,
                 PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
+}
+
+void Stream::copy_h2d_batch(const PdmaCopyDesc* descs, size_t count) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaH2D) {
+    throw std::logic_error("copy_h2d_batch() requires a StreamKind::DmaH2D stream");
+  }
+  if (count == 0u) return;
+  if (!descs) {
+    throw std::invalid_argument("copy_h2d_batch(): null descriptor array");
+  }
+  s.submit_pdma_batch(descs, count, PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP);
+}
+
+void Stream::copy_d2h_batch(const PdmaCopyDesc* descs, size_t count) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::DmaD2H) {
+    throw std::logic_error("copy_d2h_batch() requires a StreamKind::DmaD2H stream");
+  }
+  if (count == 0u) return;
+  if (!descs) {
+    throw std::invalid_argument("copy_d2h_batch(): null descriptor array");
+  }
+  s.submit_pdma_batch(descs, count, PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP);
 }
 
 void Stream::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) {
