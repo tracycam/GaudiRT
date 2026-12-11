@@ -1791,6 +1791,20 @@ void test_gaudi2_vliw_asm() {
     CHECK(&k1 == &k2 && k1.code_size() > 0 && k1.code_size() <= 6144u &&
               (k1.code_size() % 32u) == 0u && !k1.small_vlm(),
           "KernelCache::compile_or_get_codegen compiles compact <=6 KiB swiglu with ZERO tpc-clang");
+
+    // Fail-fast architecture guard: incomplete IR or >20 SRFs MUST throw std::invalid_argument
+    // rather than silently invoking tpc-clang!
+    {
+      CodegenKernelSpec bad_ir = spec;
+      bad_ir.ir.outputs.clear();
+      CHECK(expect_throws([&] { (void)cache.compile_or_get_codegen(bad_ir); }),
+            "compile_or_get_codegen rejects incomplete IR fail-fast (no silent tpc-clang fallback)");
+
+      CodegenKernelSpec too_many_srfs = spec;
+      too_many_srfs.num_srfs = 21u;
+      CHECK(expect_throws([&] { (void)cache.compile_or_get_codegen(too_many_srfs); }),
+            "compile_or_get_codegen rejects >20 SRFs fail-fast (no silent tpc-clang fallback)");
+    }
   }
 }
 

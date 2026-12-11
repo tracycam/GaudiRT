@@ -590,10 +590,21 @@ const TpcKernel& KernelCache::compile_or_get_vliw(
 const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& spec) {
   const char* env_be = std::getenv("GAUDIRT_CODEGEN_BACKEND");
   const bool force_clang = (env_be != nullptr && std::string_view(env_be) == "tpc-clang");
-  // Fall back to tpc-clang if explicitly requested, if IR is absent (hand-built spec),
-  // or if kernel uses > 20 SRF arguments.
-  if (force_clang || spec.ir.outputs.size() != spec.num_outputs || spec.num_srfs > 20u) {
+  if (force_clang) {
     return compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
+  }
+  if (spec.ir.outputs.size() != spec.num_outputs) {
+    throw std::invalid_argument(
+        "KernelCache::compile_or_get_codegen: incomplete CodegenKernelSpec IR "
+        "(ir.outputs.size()=" + std::to_string(spec.ir.outputs.size()) +
+        " != num_outputs=" + std::to_string(spec.num_outputs) +
+        "; silent tpc-clang fallback is disabled; set GAUDIRT_CODEGEN_BACKEND=tpc-clang explicitly)");
+  }
+  if (spec.num_srfs > 20u) {
+    throw std::invalid_argument(
+        "KernelCache::compile_or_get_codegen: num_srfs=" + std::to_string(spec.num_srfs) +
+        " exceeds native VLIW JIT limit of 20 "
+        "(silent tpc-clang fallback is disabled; set GAUDIRT_CODEGEN_BACKEND=tpc-clang explicitly)");
   }
   return compile_or_get_vliw(
       spec.canonical_hash,
