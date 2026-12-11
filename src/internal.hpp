@@ -108,7 +108,11 @@ struct StreamInternalAccess {
   static void emit_reset_sob(Stream& s, const detail::SobRef& sob,
                              uint16_t val, bool submit_now);
   static void submit_now(Stream& s);
-  static uint64_t bump_comm_target_and_signal(Stream& comm_stream);
+  // Submits buffered CCB commands only if pi != submitted_pi; returns true iff a submit occurred.
+  static bool submit_if_dirty(Stream& s);
+  static uint32_t ccb_pi(const Stream& s);
+  static uint32_t ccb_size(const Stream& s);
+  static uint64_t bump_comm_target_and_signal(Stream& comm_stream, bool submit_now = true);
   static void record_pending_wait(Stream& s, Event ev);
   static void wait_target(Stream& s, uint64_t target, uint64_t timeout_us = 10'000'000ULL);
   static bool poll_target(Stream& s, uint64_t target);
@@ -143,19 +147,29 @@ struct CommInternalAccess {
                                        size_t num_wait_refs,
                                        bool* has_cached_peer_vas,
                                        uint64_t* cached_peer_recv_vas,
-                                       bool allow_dynamic_va_exchange);
+                                       bool allow_dynamic_va_exchange,
+                                       bool submit_now = true,
+                                       void (*flush_cb)(void*) = nullptr,
+                                       void* flush_ctx = nullptr);
   static Event enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
                                          uint64_t send_addr, uint64_t recv_addr,
                                          size_t count, DType dtype, ReduceOp op,
                                          const detail::LongSoRef* wait_refs,
                                          size_t num_wait_refs,
-                                         int32_t fixed_slot);
+                                         int32_t fixed_slot,
+                                         bool submit_now = true,
+                                         void (*flush_cb)(void*) = nullptr,
+                                         void* flush_ctx = nullptr);
   static Event enqueue_small_broadcast_async(const std::shared_ptr<Comm::Impl>& impl,
                                              uint64_t buf_addr,
                                              size_t count, DType dtype, uint32_t root,
                                              const detail::LongSoRef* wait_refs,
                                              size_t num_wait_refs,
-                                             int32_t fixed_slot);
+                                             int32_t fixed_slot,
+                                             bool submit_now = true,
+                                             void (*flush_cb)(void*) = nullptr,
+                                             void* flush_ctx = nullptr);
+  static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
   static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
@@ -195,6 +209,7 @@ struct InflightTicket {
   size_t hbm_lo = 0;   // [hbm_lo, hbm_hi) inside Stream's hbm_shared ring
   size_t hbm_hi = 0;
   uint64_t target = 0;
+  uint32_t ccb_pi_start = 0;  // Stream CCB PI right before this submission's commands
   std::shared_ptr<GraphExec::Impl> graph_ref;
   std::shared_ptr<Buffer> kernel_ref;
 };
@@ -218,9 +233,11 @@ struct PhysicalQueueState {
   uint8_t* ccb_host = nullptr;
   uint32_t ccb_size = 128u * 1024u;
   uint32_t pi = 0;
+  uint32_t submitted_pi = 0;
   uint32_t cmd_align = 256;
   uint32_t sub_align = 2;
   uint64_t expected_target = 0;
+  uint64_t submitted_expected_target = 0;
   uint64_t completed_target = 0;
   uint64_t dccm_msg_q_addr = 0;
   uint8_t nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;

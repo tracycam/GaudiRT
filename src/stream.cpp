@@ -123,9 +123,11 @@ struct Stream::Impl {
   uint8_t* ccb_host = nullptr;
   uint32_t ccb_size = 128u * 1024u;
   uint32_t pi = 0;
+  uint32_t submitted_pi = 0;
   uint32_t cmd_align = 256;
   uint32_t sub_align = 2;
   uint64_t expected_target = 0;
+  uint64_t submitted_expected_target = 0;
   uint64_t completed_target = 0;
   uint64_t dccm_msg_q_addr = 0;
   uint8_t nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
@@ -210,7 +212,7 @@ struct Stream::Impl {
 
   Impl(const Device& d, StreamKind k, uint32_t idx)
       : dev(d), kind(k), index(idx) {
-    inflight_tickets.reserve(64);
+    inflight_tickets.reserve(512);
   }
 
   void quarantine_after_drain_failure() noexcept {
@@ -263,7 +265,9 @@ struct Stream::Impl {
             auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
             if (pq.initialized) {
               pq.pi = pi;
+              pq.submitted_pi = submitted_pi;
               pq.expected_target = expected_target;
+              pq.submitted_expected_target = submitted_expected_target;
               pq.completed_target = completed_target;
             }
             dev.impl().release_stream_slot(owned_slot);
@@ -440,7 +444,11 @@ struct Stream::Impl {
     }
   }
 
-  void submit() {
+  bool submit_if_dirty() {
+    if (pi == submitted_pi &&
+        (kind == StreamKind::Comm || expected_target == submitted_expected_target)) {
+      return false;
+    }
     const uint32_t align = (kind == StreamKind::Comm)
                                ? std::max(cmd_align, sub_align)
                                : sub_align;
@@ -450,11 +458,24 @@ struct Stream::Impl {
         write_nop_padding(align - rem);
       }
     }
+    if (kind != StreamKind::Comm && expected_target > submitted_expected_target) {
+      const int rc_ctr = scal_completion_group_set_expected_ctr(cg, expected_target);
+      if (rc_ctr != SCAL_SUCCESS) {
+        throw_rc("scal_completion_group_set_expected_ctr", rc_ctr);
+      }
+      submitted_expected_target = expected_target;
+    }
     std::atomic_thread_fence(std::memory_order_release);
     const int rc = scal_stream_submit(stream, pi, sub_align);
     if (rc != SCAL_SUCCESS) {
       throw_rc("scal_stream_submit", rc);
     }
+    submitted_pi = pi;
+    return true;
+  }
+
+  void submit() {
+    (void)submit_if_dirty();
   }
 
   void mark_completed(uint64_t target) {
@@ -472,6 +493,8 @@ struct Stream::Impl {
 
   void wait_target(uint64_t target, uint64_t timeout_us = 10'000'000ULL) {
     if (target <= completed_target) return;
+    // Always flush buffered CCB commands before waiting so hardware sees `target`.
+    (void)submit_if_dirty();
     if (kind == StreamKind::Comm) {
       const auto t0 = std::chrono::steady_clock::now();
       uint32_t spins = 0;
@@ -525,27 +548,54 @@ struct Stream::Impl {
     throw_rc("scal_completion_group_wait(poll)", rc);
   }
 
-  uint64_t bump_target(uint64_t delta = 1) {
-    const uint64_t cg_cap =
-        cg_info.sos_num > 2 ? static_cast<uint64_t>(cg_info.sos_num - 2) : 1ull;
-    const uint64_t max_inflight = cg_cap > 32 ? 32ull : cg_cap;
-    if (expected_target + delta - completed_target > max_inflight) {
-      const uint64_t drain_to =
-          expected_target + delta - (max_inflight / 2 ? max_inflight / 2 : 1);
-      wait_target(drain_to);
+  void ensure_ccb_space(uint32_t need_bytes,
+                        void (*flush_cb)(void*) = nullptr,
+                        void* flush_ctx = nullptr) {
+    // Periodically reap completed front tickets without blocking on long streams.
+    if (inflight_tickets.size() >= 512u) {
+      (void)poll_target(inflight_tickets.front().target);
+    }
+    constexpr uint32_t kCcbMargin = 8192u;
+    while (!inflight_tickets.empty()) {
+      const uint32_t used = static_cast<uint32_t>(pi - inflight_tickets.front().ccb_pi_start);
+      if (used + need_bytes + kCcbMargin < ccb_size) break;
+      if (poll_target(inflight_tickets.front().target)) continue;
+      if (flush_cb) flush_cb(flush_ctx);
+      wait_target(inflight_tickets.front().target);
+    }
+  }
+
+  uint64_t bump_target(uint64_t delta = 1, bool set_ctr_now = true) {
+    // PDMA streams (sos_num = 4) have no engine SO-set stall, so enforce hardware CG depth.
+    // Compute streams (force_order = 1, rel_so_set = 1, 1 MiB CCB) are paced in hardware by
+    // engine SO-sets & FENCE_WAIT and backpressured exactly on physical CCB + ring capacity.
+    if (kind != StreamKind::Compute) {
+      const uint64_t cg_cap =
+          cg_info.sos_num > 2 ? static_cast<uint64_t>(cg_info.sos_num - 2) : 1ull;
+      const uint64_t max_inflight = cg_cap > 32 ? 32ull : cg_cap;
+      if (expected_target + delta - completed_target > max_inflight) {
+        const uint64_t drain_to =
+            expected_target + delta - (max_inflight / 2 ? max_inflight / 2 : 1);
+        wait_target(drain_to);
+      }
     }
     expected_target += delta;
     pending_waits.cover_uncovered(expected_target);
-    const int rc = scal_completion_group_set_expected_ctr(cg, expected_target);
-    if (rc != SCAL_SUCCESS) {
-      throw_rc("scal_completion_group_set_expected_ctr", rc);
+    if (set_ctr_now) {
+      const int rc = scal_completion_group_set_expected_ctr(cg, expected_target);
+      if (rc != SCAL_SUCCESS) {
+        throw_rc("scal_completion_group_set_expected_ctr", rc);
+      }
+      submitted_expected_target = expected_target;
     }
     return expected_target;
   }
 
   std::pair<size_t, size_t> reserve_ring_slice_impl(bool is_hbm, size_t& head,
                                                     size_t capacity, size_t bytes,
-                                                    const char* err_msg) {
+                                                    const char* err_msg,
+                                                    void (*flush_cb)(void*) = nullptr,
+                                                    void* flush_ctx = nullptr) {
     if (bytes > capacity) {
       throw std::runtime_error(err_msg);
     }
@@ -565,22 +615,30 @@ struct Stream::Impl {
       }
     }
     if (need_target > completed_target) {
-      wait_target(need_target);
+      if (!poll_target(need_target)) {
+        if (flush_cb) flush_cb(flush_ctx);
+        wait_target(need_target);
+      }
     }
     return {lo, hi};
   }
 
-  std::pair<size_t, size_t> reserve_ring_slice(size_t bytes) {
+  std::pair<size_t, size_t> reserve_ring_slice(size_t bytes,
+                                               void (*flush_cb)(void*) = nullptr,
+                                               void* flush_ctx = nullptr) {
     if (!ring_buf) {
       ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256);
       ring_head = 0;
     }
     return reserve_ring_slice_impl(
         /*is_hbm=*/false, ring_head, kStreamRingBytes, bytes,
-        "Payload exceeds 8 MiB Stream host_shared ring buffer");
+        "Payload exceeds 8 MiB Stream host_shared ring buffer",
+        flush_cb, flush_ctx);
   }
 
-  std::pair<size_t, size_t> reserve_hbm_ring_slice(size_t bytes) {
+  std::pair<size_t, size_t> reserve_hbm_ring_slice(size_t bytes,
+                                                   void (*flush_cb)(void*) = nullptr,
+                                                   void* flush_ctx = nullptr) {
     if (!hbm_ring_buf || !hbm_stage_buf) {
       detail::ensure_pair_initialized(
           hbm_ring_buf, hbm_stage_buf,
@@ -590,7 +648,8 @@ struct Stream::Impl {
     }
     return reserve_ring_slice_impl(
         /*is_hbm=*/true, hbm_ring_head, kStreamHbmRingBytes, bytes,
-        "Payload exceeds 4 MiB Stream hbm_shared ring buffer");
+        "Payload exceeds 4 MiB Stream hbm_shared ring buffer",
+        flush_cb, flush_ctx);
   }
 
   void upload_hbm_ring_slice(size_t lo, size_t bytes) {
@@ -601,7 +660,7 @@ struct Stream::Impl {
     tx.sync();
   }
 
-  uint64_t dispatch(const DispatchMeta& meta) {
+  uint64_t dispatch(const DispatchMeta& meta, bool do_submit = true) {
     if (!meta.has_mme && !meta.has_tpc && !meta.has_edma) {
       throw std::invalid_argument("DispatchMeta has no MME, TPC, or EDMA ops");
     }
@@ -739,8 +798,10 @@ struct Stream::Impl {
     db.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
     push_cmd(&db, sizeof(db));
 
-    const uint64_t target = bump_target(1);
-    submit();
+    const uint64_t target = bump_target(1, /*set_ctr_now=*/do_submit);
+    if (do_submit) {
+      submit();
+    }
     return target;
   }
 
@@ -808,11 +869,13 @@ struct Stream::Impl {
       meta.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
     }
 
-    const uint64_t target = dispatch(meta);
+    ensure_ccb_space(1024u);
+    const uint32_t ccb_pi_start = pi;
+    const uint64_t target = dispatch(meta, /*do_submit=*/true);
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
         use_hbm_ring ? lo : 0u, use_hbm_ring ? hi : 0u,
-        target, {}, std::move(kernel_ref)});
+        target, ccb_pi_start, {}, std::move(kernel_ref)});
     if (use_hbm_ring) {
       hbm_ring_head = hi;
     } else {
@@ -936,6 +999,9 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
       // Disjoint 8-fence hardware block per Comm stream: [64..71], [72..79], ..., [120..127]
       pq.hw_wait_fence_id = 64u + index * 8u;
     } else {
+      if (kind == StreamKind::Compute) {
+        pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for deep multi-layer composite graphs
+      }
       pq.nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
       pq.hw_wait_fence_id = 32u + static_cast<uint32_t>(slot);
       rc = scal_get_completion_group_handle_by_name(dev.impl().scal, cg_name.c_str(),
@@ -991,6 +1057,7 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
     }
 
     pq.pi = pq.stream_info.current_pi;
+    pq.submitted_pi = pq.pi;
     pq.cmd_align =
         pq.stream_info.command_alignment ? pq.stream_info.command_alignment : 256u;
     pq.sub_align =
@@ -1022,6 +1089,7 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
       }
       pq.completed_target = pq.cg_info.current_value;
     }
+    pq.submitted_expected_target = pq.expected_target;
     pq.initialized = true;
   }
 
@@ -1032,9 +1100,11 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
   impl->ccb_host = pq.ccb_host;
   impl->ccb_size = pq.ccb_size;
   impl->pi = pq.pi;
+  impl->submitted_pi = pq.submitted_pi;
   impl->cmd_align = pq.cmd_align;
   impl->sub_align = pq.sub_align;
   impl->expected_target = pq.expected_target;
+  impl->submitted_expected_target = pq.submitted_expected_target;
   impl->completed_target = pq.completed_target;
   impl->dccm_msg_q_addr = pq.dccm_msg_q_addr;
   impl->nop_opcode = pq.nop_opcode;
@@ -1073,7 +1143,9 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
     impl->wait_target(prime_target);
     pq.primed = true;
     pq.pi = impl->pi;
+    pq.submitted_pi = impl->submitted_pi;
     pq.expected_target = impl->expected_target;
+    pq.submitted_expected_target = impl->submitted_expected_target;
     pq.completed_target = impl->completed_target;
   }
   return impl;
@@ -1148,13 +1220,27 @@ void StreamInternalAccess::submit_now(Stream& s) {
   require_live(s.impl_).submit();
 }
 
-uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream) {
+bool StreamInternalAccess::submit_if_dirty(Stream& s) {
+  return require_live(s.impl_).submit_if_dirty();
+}
+
+uint32_t StreamInternalAccess::ccb_pi(const Stream& s) {
+  return require_live(s.impl_).pi;
+}
+
+uint32_t StreamInternalAccess::ccb_size(const Stream& s) {
+  return require_live(s.impl_).ccb_size;
+}
+
+uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream, bool submit_now) {
   auto& si = require_live(comm_stream.impl_);
   if (si.kind != StreamKind::Comm) {
     throw std::logic_error("bump_comm_target_and_signal requires StreamKind::Comm");
   }
   si.push_lbw_write(si.comm_long_so.mmio_addr(), detail::encode_sob_add(1, /*is_long=*/true));
-  si.submit();
+  if (submit_now) {
+    si.submit();
+  }
   ++si.expected_target;
   si.pending_waits.cover_uncovered(si.expected_target);
   return si.expected_target;
@@ -1561,7 +1647,10 @@ void Stream::launch(const GraphExec& exec) {
   };
 
   auto launch_single_compute_seg = [&](const GraphExec::Impl& seg,
-                                       std::shared_ptr<GraphExec::Impl> keep_ref) {
+                                       std::shared_ptr<GraphExec::Impl> keep_ref,
+                                       bool do_submit,
+                                       void (*flush_cb)(void*),
+                                       void* flush_ctx) {
     DispatchMeta meta = seg.dispatch;
     size_t host_lo = 0, host_hi = 0;
     size_t hbm_lo = 0, hbm_hi = 0;
@@ -1574,7 +1663,7 @@ void Stream::launch(const GraphExec& exec) {
     const size_t host_snap = mme_snap + tpc_snap;
 
     if (host_snap > 0u) {
-      std::tie(host_lo, host_hi) = s.reserve_ring_slice(host_snap);
+      std::tie(host_lo, host_hi) = s.reserve_ring_slice(host_snap, flush_cb, flush_ctx);
       auto* dst = static_cast<uint8_t*>(s.ring_buf.host_ptr) + host_lo;
       if (!mme_pat.empty()) {
         std::memcpy(dst, mme_pat.data(), mme_pat.size());
@@ -1590,16 +1679,18 @@ void Stream::launch(const GraphExec& exec) {
 
     if (!edma_pat.empty()) {
       const size_t snap_sz = aligned_snap(edma_pat);
-      std::tie(hbm_lo, hbm_hi) = s.reserve_hbm_ring_slice(snap_sz);
+      std::tie(hbm_lo, hbm_hi) = s.reserve_hbm_ring_slice(snap_sz, flush_cb, flush_ctx);
       auto* dst = static_cast<uint8_t*>(s.hbm_stage_buf.host_ptr) + hbm_lo;
       std::memcpy(dst, edma_pat.data(), edma_pat.size());
       s.upload_hbm_ring_slice(hbm_lo, snap_sz);
       meta.pat_dev_addr[kEdma] = s.hbm_ring_buf.dev_addr + hbm_lo;
     }
 
-    const uint64_t target = s.dispatch(meta);
+    s.ensure_ccb_space(1024u, flush_cb, flush_ctx);
+    const uint32_t ccb_pi_start = s.pi;
+    const uint64_t target = s.dispatch(meta, do_submit);
     s.inflight_tickets.push_back(InflightTicket{
-        host_lo, host_hi, hbm_lo, hbm_hi, target, std::move(keep_ref), {}});
+        host_lo, host_hi, hbm_lo, hbm_hi, target, ccb_pi_start, std::move(keep_ref), {}});
     if (host_hi > host_lo) s.ring_head = host_hi;
     if (hbm_hi > hbm_lo) s.hbm_ring_head = hbm_hi;
   };
@@ -1614,7 +1705,7 @@ void Stream::launch(const GraphExec& exec) {
 
   // Pure-compute fast path (zero overhead vs single-segment GraphExec).
   if (ex.steps.empty()) {
-    launch_single_compute_seg(ex, std::move(exec_sp));
+    launch_single_compute_seg(ex, std::move(exec_sp), /*do_submit=*/true, nullptr, nullptr);
     return;
   }
 
@@ -1638,15 +1729,14 @@ void Stream::launch(const GraphExec& exec) {
   } scratch_guard{sc};
 
   auto& resolved_comms = sc.resolved_comms;
-  uint64_t num_compute_segs = 0u;
   int32_t last_compute_idx = -1;
-  int32_t last_compute_or_wait_idx = -1;
+  // Collect distinct Comms (bounded by kMaxCommStreamsPerDevice = 8) for O(1) batched submit!
+  std::array<std::shared_ptr<Comm::Impl>, kMaxCommStreamsPerDevice> unique_comms{};
+  size_t num_unique_comms = 0u;
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
-      ++num_compute_segs;
       last_compute_idx = static_cast<int32_t>(i);
-      last_compute_or_wait_idx = static_cast<int32_t>(i);
       const auto& seg = *step.compute_seg;
       const size_t host_snap =
           aligned_snap(seg.patched_blobs_cpu[kMme]) +
@@ -1673,37 +1763,54 @@ void Stream::launch(const GraphExec& exec) {
           comm_sp, step.comm_step.kind, sa, ra,
           step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
           step.comm_step.root, require_registered);
+      bool seen = false;
+      for (size_t k = 0; k < num_unique_comms; ++k) {
+        if (unique_comms[k].get() == comm_sp.get()) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen && num_unique_comms < unique_comms.size()) {
+        unique_comms[num_unique_comms++] = comm_sp;
+      }
       resolved_comms[i] = GraphExec::Impl::CompositeLaunchScratch::ResolvedComm{
           std::move(comm_sp), sa, ra};
-    } else {
-      last_compute_or_wait_idx = static_cast<int32_t>(i);
     }
   }
 
-  // Entrance backpressure for compact graphs (<= kMaxConcurrentForkComputeSegs): keeps
-  // zero mid-graph host waits. Larger whole-model graphs (e.g. 64-layer / 128-AR single
-  // GraphExec) stream-pace automatically via Compute CG bump_target & Comm sync-slot ring.
-  if (num_compute_segs > 0u) {
-    const uint64_t cg_cap =
-        s.cg_info.sos_num > 2 ? static_cast<uint64_t>(s.cg_info.sos_num - 2) : 1ull;
-    const uint64_t max_inflight = cg_cap > 32 ? 32ull : cg_cap;
-    const uint64_t reserve = std::min<uint64_t>(num_compute_segs, kMaxConcurrentForkComputeSegs);
-    if (s.expected_target + reserve - s.completed_target > max_inflight) {
-      const uint64_t keep = (max_inflight > reserve) ? (max_inflight - reserve) : 0ull;
-      const uint64_t drain_to = (s.expected_target > keep) ? (s.expected_target - keep) : s.expected_target;
-      if (drain_to > s.completed_target) {
-        s.wait_target(drain_to);
+  struct CompositeFlushCtx {
+    Stream::Impl* compute_impl;
+    std::shared_ptr<Comm::Impl>* comms;
+    size_t num_comms;
+    void flush() {
+      compute_impl->submit();
+      for (size_t k = 0; k < num_comms; ++k) {
+        if (comms[k]) CommInternalAccess::flush_comm_stream(comms[k]);
       }
     }
-  }
+    static void callback(void* p) { static_cast<CompositeFlushCtx*>(p)->flush(); }
+  };
+  CompositeFlushCtx flush_ctx{&s, unique_comms.data(), num_unique_comms};
+  struct FlushOnExceptionGuard {
+    CompositeFlushCtx* ctx;
+    bool armed = true;
+    ~FlushOnExceptionGuard() noexcept {
+      if (armed) {
+        try {
+          ctx->flush();
+        } catch (...) {
+        }
+      }
+    }
+  } flush_guard{&flush_ctx, /*armed=*/true};
 
   // Snapshot Compute stream's pre-launch bounded synchronization frontier (own Long SO +
   // all uncovered distinct producer Long SOs, <= kNumPhysicalQueueSlots = 14) so any
   // entry-forked CommLaunch remains strictly ordered after all prior work on this stream.
   const auto entry_frontier = s.collect_frontier();
 
-  // Execute all Compute, CommLaunch, and ComputeWaitComm steps with hardware
-  // Compute || Comm concurrency across Fork-Join regions and zero heap allocations.
+  // Execute all Compute, CommLaunch, and ComputeWaitComm steps into hardware CCBs with
+  // zero per-segment doorbells and zero artificial host blocking (submitted once at exit!).
   auto& step_long_so = sc.step_long_so;
   auto& step_comm_ev = sc.step_comm_ev;
   auto& step_inbox_comm_idx = sc.step_inbox_comm_idx;
@@ -1713,7 +1820,8 @@ void Stream::launch(const GraphExec& exec) {
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
-      launch_single_compute_seg(*step.compute_seg, exec_sp);
+      launch_single_compute_seg(*step.compute_seg, exec_sp, /*do_submit=*/false,
+                                &CompositeFlushCtx::callback, &flush_ctx);
       step_long_so[i] = s.current_long_so();
       if (step_inbox_comm_idx[i] >= 0) {
         const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
@@ -1740,7 +1848,8 @@ void Stream::launch(const GraphExec& exec) {
             resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
             wait_refs.data(), wait_refs.size(),
-            static_cast<int32_t>(step.comm_step.small_inbox_slot));
+            static_cast<int32_t>(step.comm_step.small_inbox_slot),
+            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
         for (size_t j = i + 1u; j < nsteps; ++j) {
           if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
           step_inbox_comm_idx[j] = static_cast<int32_t>(i);
@@ -1752,7 +1861,8 @@ void Stream::launch(const GraphExec& exec) {
             resolved_comms[i].send_addr,
             step.comm_step.count, step.comm_step.dtype, step.comm_step.root,
             wait_refs.data(), wait_refs.size(),
-            static_cast<int32_t>(step.comm_step.small_inbox_slot));
+            static_cast<int32_t>(step.comm_step.small_inbox_slot),
+            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
         for (size_t j = i + 1u; j < nsteps; ++j) {
           if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
           step_inbox_comm_idx[j] = static_cast<int32_t>(i);
@@ -1769,7 +1879,8 @@ void Stream::launch(const GraphExec& exec) {
             wait_refs.data(), wait_refs.size(),
             is_patched_comm ? nullptr : &step.comm_step.has_cached_peer_vas,
             is_patched_comm ? nullptr : step.comm_step.cached_peer_recv_vas.data(),
-            /*allow_dynamic_va_exchange=*/!is_patched_comm);
+            /*allow_dynamic_va_exchange=*/!is_patched_comm,
+            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
@@ -1777,18 +1888,17 @@ void Stream::launch(const GraphExec& exec) {
       const size_t w = static_cast<size_t>(step.wait_comm_step);
       const detail::LongSoRef& comm_ref = step_long_so[w];
       const bool has_later_compute = (static_cast<int32_t>(i) < last_compute_idx);
-      const bool defer_submit = (static_cast<int32_t>(i) < last_compute_or_wait_idx);
       if (comm_ref.valid()) {
-        s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/!defer_submit);
-        if (!defer_submit) {
-          CommInternalAccess::record_trailing_compute_wait_submit(resolved_comms[w].comm_sp);
-        }
+        s.ensure_ccb_space(512u, &CompositeFlushCtx::callback, &flush_ctx);
+        s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/false);
       }
       if (!has_later_compute) {
         s.merge_pending_wait_flattened(step_comm_ev[w]);
       }
     }
   }
+  flush_guard.armed = false;
+  flush_ctx.flush();
 }
 
 void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) {

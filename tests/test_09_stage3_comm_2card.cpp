@@ -1804,7 +1804,7 @@ int main(int argc, char** argv) {
             compute1.begin_capture();
             bool threw_static_wqe = false;
             try {
-              constexpr size_t kHugeBf16 = 4ull * 1024ull * 1024ull * 1024ull;  // 8 GiB -> >512 WQEs/link
+              constexpr size_t kHugeBf16 = 16ull * 1024ull * 1024ull * 1024ull;  // 32 GiB -> >2048 WQEs/link
               comm->all_reduce(compute1, d_s_reg.addr(), d_r_reg.addr(), kHugeBf16,
                                DType::BF16, ReduceOp::Sum);
             } catch (const std::invalid_argument&) {
@@ -1823,7 +1823,7 @@ int main(int argc, char** argv) {
             // Static WQE overflow on out-of-place AllToAll must reject BEFORE require_disjoint().
             bool threw_a2a_wqe = false;
             try {
-              constexpr size_t kHugeBf16 = 4ull * 1024ull * 1024ull * 1024ull;
+              constexpr size_t kHugeBf16 = 16ull * 1024ull * 1024ull * 1024ull;
               comm->all_to_all(compute1, p_s, p_r, kHugeBf16, DType::BF16);
             } catch (const std::invalid_argument&) {
               threw_a2a_wqe = true;
@@ -2014,6 +2014,99 @@ int main(int argc, char** argv) {
           std::printf("  [PERF] Pure-compute GraphExec (T=1 GEMM 2048x2048 -> RMSNorm, patched): "
                       "%.1f us steady-state amortized (1 SCAL submit, 0 Comm overhead)\n",
                       pure_us);
+        }
+        oob.barrier(rank);
+
+        // ---------------------------------------------------------------------
+        // Test 8: Deep 128-AllReduce Composite GraphExec (64-layer LLM topology)
+        //   Proves non-blocking CPU launch (1 Comm SCAL submit per 128-AR graph),
+        //   hardware-paced sync-slot recycling across >128 Compute segments, and
+        //   20x consecutive async replays crossing full 2048-WQE QP wraparound!
+        // ---------------------------------------------------------------------
+        {
+          if (rank == 0u) {
+            std::printf("\n[Test 8] Deep 128-AllReduce composite GraphExec (non-blocking launch + >2048-WQE wrap)\n");
+          }
+          constexpr size_t kDeepLayers = 128u;
+          auto run_deep_case = [&](const char* label, size_t elems, uint32_t repeats) {
+            const size_t bytes = elems * 2u;
+            auto d_in = dev.alloc_hbm(bytes, 256u);
+            auto d_act = dev.alloc_hbm(bytes, 256u);
+            comm->register_buffer(d_act.addr(), bytes);
+
+            const float init_val = (rank == 0u) ? 0.25f : 0.50f;
+            const uint16_t init_bf16 = f32_to_bf16(init_val);
+            std::vector<uint16_t> h_init(elems, init_bf16);
+            dev.copy_h2d(d_in.addr(), h_init.data(), bytes);
+            fill_bf16_nan(dev, d_act);
+
+            compute.begin_capture();
+            for (size_t l = 0; l < kDeepLayers; ++l) {
+              // Reset d_act = d_in via EDMA before each AR so repeated sum doesn't overflow BF16.
+              compute.edma_copy(d_act.addr(), d_in.addr(), bytes);
+              comm->all_reduce(compute, d_act.addr(), d_act.addr(), elems,
+                               DType::BF16, ReduceOp::Sum);
+            }
+            GraphExec g_deep = compute.end_capture();
+
+            // Warmup & single-launch non-blocking check
+            oob.barrier(rank);
+            compute.launch(g_deep);
+            compute.sync();
+            oob.barrier(rank);
+
+            comm->reset_stats();
+            const auto tl0 = std::chrono::steady_clock::now();
+            compute.launch(g_deep);
+            const auto tl1 = std::chrono::steady_clock::now();
+            compute.sync();
+            const auto tl2 = std::chrono::steady_clock::now();
+            const double launch_us =
+                std::chrono::duration<double, std::micro>(tl1 - tl0).count();
+            const double hw_us =
+                std::chrono::duration<double, std::micro>(tl2 - tl0).count();
+            const CommStats st = comm->stats();
+            if (st.total_scal_submits != 1u || st.num_all_reduces != kDeepLayers) {
+              throw std::runtime_error(
+                  std::string("Test 8 (") + label + "): expected 1 Comm SCAL submit for 128 ARs, got submits=" +
+                  std::to_string(st.total_scal_submits) + " ars=" + std::to_string(st.num_all_reduces));
+            }
+            if (launch_us >= hw_us * 0.75 && hw_us > 1500.0) {
+              throw std::runtime_error(
+                  std::string("Test 8 (") + label + "): 128-AR launch blocked CPU! launch_us=" +
+                  std::to_string(launch_us) + " hw_us=" + std::to_string(hw_us));
+            }
+
+            // Back-to-back async burst crossing >2048 WQE wraparound
+            oob.barrier(rank);
+            for (uint32_t r = 0; r < repeats; ++r) {
+              compute.launch(g_deep);
+            }
+            compute.sync();
+            std::vector<uint16_t> got(elems, 0u);
+            dev.copy_d2h(got.data(), d_act.addr(), bytes);
+            const uint16_t exp_bf16 = f32_to_bf16(0.75f);
+            for (size_t i = 0; i < elems; ++i) {
+              if (got[i] != exp_bf16) {
+                throw std::runtime_error(
+                    std::string("Test 8 (") + label + "): mismatch at elem " + std::to_string(i) +
+                    " got=" + std::to_string(bf16_to_f32(got[i])) + " exp=0.75");
+              }
+            }
+            if (rank == 0u) {
+              std::printf("  [PASS] %s (128 ARs x %u async replays = %zu ARs): "
+                          "cpu_launch=%.1f us vs hw=%.1f us (1 Comm SCAL submit, BIT-EXACT!)\n",
+                          label, repeats, static_cast<size_t>(repeats) * kDeepLayers,
+                          launch_us, hw_us);
+            }
+            oob.barrier(rank);
+            comm->unregister_buffer(d_act.addr());
+          };
+
+          // 8a: 10 KiB small-inbox 1-RTT path (20 x 128 = 2560 ARs > 2048 WQEs!)
+          run_deep_case("Small-Inbox 10 KiB", 5120u, 20u);
+          // 8b: 80 KiB 2-phase RS+AG path (8 x 128 x 3 = 3072 WQEs > 2048 WQEs!)
+          run_deep_case("2-Phase RS+AG 80 KiB", 40960u, 8u);
         }
         oob.barrier(rank);
       } catch (...) {

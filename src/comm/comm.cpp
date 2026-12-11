@@ -39,9 +39,12 @@ namespace {
 
 constexpr uint32_t kMaxWorldSize = 8u;
 // 8 sync slots x 3 GP SOBs = 24 GP SOBs per Comm -> fits all 8 concurrent Comm streams
-// inside SM dcore 1's 256-entry network_gp_sos pool (192 <= 256) with 64 SOBs to spare!
+// inside SM dcore 1's 256-entry network_gp_sos pool (192 <= 256) with 64 SOBs to spare.
+// Slots are recycled autonomously in hardware via auto_dec=true + causal FIFO barrier order,
+// so kNumSyncSlots bounds concurrent unjoined Fork-Join collectives, NOT queued depth.
 constexpr size_t kNumSyncSlots = 8u;
-constexpr uint32_t kQpWqSize = 512u;
+constexpr uint32_t kQpWqSize = 2048u;
+constexpr uint32_t kMaxRoundCcbBytes = 8192u;
 constexpr uint32_t kRtrMsgBytes = 16u;
 // Small-message 1-RTT Direct-Inbox BF16 AllReduce (zero RTR, zero AG, FP32 deterministic sum).
 constexpr size_t kSmallArMaxBytes = 65536u;
@@ -195,6 +198,7 @@ struct Comm::Impl {
 
   struct RoundRecord {
     uint64_t target = 0;
+    uint32_t ccb_pi_start = 0;
     std::array<std::array<uint64_t, 3>, kMaxWorldSize> posted_end{};
   };
 
@@ -350,11 +354,19 @@ struct Comm::Impl {
     }
   }
 
-  void ensure_wqe_and_slot_capacity(
-      const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes) {
-    reap_completed_rounds();
+  void ensure_wqe_and_ccb_capacity(
+      const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes,
+      void (*flush_cb)(void*) = nullptr,
+      void* flush_ctx = nullptr) {
+    const uint32_t ccb_sz = StreamInternalAccess::ccb_size(comm_stream);
+    // Avoid 5x PCIe MMIO reads per collective on the fast path: check the conservative
+    // CPU-side WQE & CCB bounds first and only poll hardware when actually tight.
+    bool reaped_once = false;
+    if (inflight_rounds.size() >= 1024u) {
+      reap_completed_rounds();
+      reaped_once = true;
+    }
     for (;;) {
-      bool slot_full = (inflight_rounds.size() >= kNumSyncSlots);
       bool wqe_full = false;
       for (uint32_t p = 0u; p < world_size && !wqe_full; ++p) {
         if (p == rank) continue;
@@ -367,11 +379,26 @@ struct Comm::Impl {
           }
         }
       }
-      if (!slot_full && !wqe_full) break;
+      const uint32_t cur_pi = StreamInternalAccess::ccb_pi(comm_stream);
+      const bool ccb_full = !inflight_rounds.empty() &&
+          (static_cast<uint32_t>(cur_pi - inflight_rounds.front().ccb_pi_start) +
+               kMaxRoundCcbBytes >= ccb_sz);
+      if (!wqe_full && !ccb_full) break;
+      if (!reaped_once) {
+        reap_completed_rounds();
+        reaped_once = true;
+        continue;
+      }
       if (inflight_rounds.empty()) {
         throw std::runtime_error(
             "Comm: single collective requires more WQEs than QP depth (" +
             std::to_string(kQpWqSize) + ")");
+      }
+      // Ensure any deferred Compute + Comm CCB commands are submitted before blocking!
+      if (flush_cb) {
+        flush_cb(flush_ctx);
+      } else if (StreamInternalAccess::submit_if_dirty(comm_stream)) {
+        stats.total_scal_submits += 1u;
       }
       StreamInternalAccess::wait_target(comm_stream, inflight_rounds.front().target);
       retired_wqes = inflight_rounds.front().posted_end;
@@ -658,7 +685,10 @@ struct Comm::Impl {
                             const detail::LongSoRef* wait_refs,
                             size_t num_wait_refs,
                             int32_t fixed_slot,
-                            uint32_t* out_slot_base = nullptr) {
+                            uint32_t* out_slot_base = nullptr,
+                            bool submit_now = true,
+                            void (*flush_cb)(void*) = nullptr,
+                            void* flush_ctx = nullptr) {
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
           "Comm::all_reduce: cannot execute collective while this Comm's stream() is attached to an active capture");
@@ -686,7 +716,8 @@ struct Comm::Impl {
         need_wqes[p][static_cast<size_t>(l)] += 1u;
       }
     }
-    ensure_wqe_and_slot_capacity(need_wqes);
+    ensure_wqe_and_ccb_capacity(need_wqes, flush_cb, flush_ctx);
+    const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
 
     last_used_slot = static_cast<int32_t>(slot);
     ++seq;
@@ -738,7 +769,8 @@ struct Comm::Impl {
         comm_stream, loc_p1, gp_mon, static_cast<uint16_t>(exp_p1), fence_p1,
         /*auto_dec=*/true, /*submit_now=*/false);
 
-    const uint64_t target = StreamInternalAccess::bump_comm_target_and_signal(comm_stream);
+    const uint64_t target =
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -747,10 +779,12 @@ struct Comm::Impl {
         posted_wqes[p][li] += need_wqes[p][li];
       }
     }
-    inflight_rounds.push_back(RoundRecord{target, posted_wqes});
+    inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_all_reduces += 1u;
     stats.num_collectives += 1u;
-    stats.total_scal_submits += 1u;
+    if (submit_now) {
+      stats.total_scal_submits += 1u;
+    }
     return comm_stream.record();
   }
 
@@ -763,7 +797,10 @@ struct Comm::Impl {
                           bool use_inbox, int32_t fixed_slot,
                           bool* has_cached_peer_vas, uint64_t* cached_peer_recv_vas,
                           bool allow_dynamic_va_exchange,
-                          uint64_t* out_inbox_row_byte_off = nullptr) {
+                          uint64_t* out_inbox_row_byte_off = nullptr,
+                          bool submit_now = true,
+                          void (*flush_cb)(void*) = nullptr,
+                          void* flush_ctx = nullptr) {
     if (count == 0u) return comm_stream.record();
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
@@ -801,7 +838,8 @@ struct Comm::Impl {
       need_wqes[root][0] += 1u;  // 16B RTR -> root
     }
 
-    ensure_wqe_and_slot_capacity(need_wqes);
+    ensure_wqe_and_ccb_capacity(need_wqes, flush_cb, flush_ctx);
+    const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
 
     const size_t slot =
         (fixed_slot >= 0)
@@ -869,7 +907,8 @@ struct Comm::Impl {
           /*auto_dec=*/true, /*submit_now=*/false);
     }
 
-    const uint64_t target = StreamInternalAccess::bump_comm_target_and_signal(comm_stream);
+    const uint64_t target =
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -878,9 +917,11 @@ struct Comm::Impl {
         posted_wqes[p][li] += need_wqes[p][li];
       }
     }
-    inflight_rounds.push_back(RoundRecord{target, posted_wqes});
+    inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_collectives += 1u;
-    stats.total_scal_submits += 1u;
+    if (submit_now) {
+      stats.total_scal_submits += 1u;
+    }
     return comm_stream.record();
   }
 
@@ -894,7 +935,10 @@ struct Comm::Impl {
                        const SmallVec<PeerTransfer, 8>& p2_xfers,
                        uint32_t p2_rx_wqes,
                        const detail::LongSoRef* wait_refs,
-                       size_t num_wait_refs) {
+                       size_t num_wait_refs,
+                       bool submit_now = true,
+                       void (*flush_cb)(void*) = nullptr,
+                       void* flush_ctx = nullptr) {
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
           std::string(comm_op_name(kind)) +
@@ -938,7 +982,8 @@ struct Comm::Impl {
           std::string(comm_op_name(kind)) + ": message exceeds 15-bit GP SOB WQE count");
     }
 
-    ensure_wqe_and_slot_capacity(need_wqes);
+    ensure_wqe_and_ccb_capacity(need_wqes, flush_cb, flush_ctx);
+    const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
 
     const size_t slot =
         static_cast<size_t>((last_used_slot + 1) % static_cast<int32_t>(kNumSyncSlots));
@@ -1026,7 +1071,8 @@ struct Comm::Impl {
           /*auto_dec=*/true, /*submit_now=*/false);
     }
 
-    const uint64_t target = StreamInternalAccess::bump_comm_target_and_signal(comm_stream);
+    const uint64_t target =
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -1035,12 +1081,14 @@ struct Comm::Impl {
         posted_wqes[p][li] += need_wqes[p][li];
       }
     }
-    inflight_rounds.push_back(RoundRecord{target, posted_wqes});
+    inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     if (kind == CommOpKind::AllReduce) {
       stats.num_all_reduces += 1u;
     }
     stats.num_collectives += 1u;
-    stats.total_scal_submits += 1u;
+    if (submit_now) {
+      stats.total_scal_submits += 1u;
+    }
 
     return comm_stream.record();
   }
@@ -1051,7 +1099,10 @@ struct Comm::Impl {
                            size_t num_wait_refs,
                            bool* has_cached_peer_vas = nullptr,
                            uint64_t* cached_peer_recv_vas = nullptr,
-                           bool allow_dynamic_va_exchange = true) {
+                           bool allow_dynamic_va_exchange = true,
+                           bool submit_now = true,
+                           void (*flush_cb)(void*) = nullptr,
+                           void* flush_ctx = nullptr) {
     if (count == 0u) {
       return comm_stream.record();
     }
@@ -1059,7 +1110,8 @@ struct Comm::Impl {
       return enqueue_broadcast(send_addr, count, dtype, root, wait_refs, num_wait_refs,
                                /*use_inbox=*/false, /*fixed_slot=*/-1,
                                has_cached_peer_vas, cached_peer_recv_vas,
-                               allow_dynamic_va_exchange, nullptr);
+                               allow_dynamic_va_exchange, nullptr,
+                               submit_now, flush_cb, flush_ctx);
     }
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
@@ -1149,7 +1201,7 @@ struct Comm::Impl {
     }
 
     return enqueue_phases(kind, p1_xfers, p1_rx_wqes, p2_xfers, p2_rx_wqes,
-                          wait_refs, num_wait_refs);
+                          wait_refs, num_wait_refs, submit_now, flush_cb, flush_ctx);
   }
 
   void validate_static_wqe_budget(CommOpKind kind, size_t count, DType dtype,
@@ -1530,10 +1582,14 @@ Event CommInternalAccess::enqueue_comm_step_async(const std::shared_ptr<Comm::Im
                                                   size_t num_wait_refs,
                                                   bool* has_cached_peer_vas,
                                                   uint64_t* cached_peer_recv_vas,
-                                                  bool allow_dynamic_va_exchange) {
+                                                  bool allow_dynamic_va_exchange,
+                                                  bool submit_now,
+                                                  void (*flush_cb)(void*),
+                                                  void* flush_ctx) {
   return impl->enqueue_collective(kind, send_addr, recv_addr, count, dtype, op, root,
                                   wait_refs, num_wait_refs, has_cached_peer_vas,
-                                  cached_peer_recv_vas, allow_dynamic_va_exchange);
+                                  cached_peer_recv_vas, allow_dynamic_va_exchange,
+                                  submit_now, flush_cb, flush_ctx);
 }
 
 Event CommInternalAccess::enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
@@ -1541,9 +1597,13 @@ Event CommInternalAccess::enqueue_small_inbox_async(const std::shared_ptr<Comm::
                                                     size_t count, DType dtype, ReduceOp op,
                                                     const detail::LongSoRef* wait_refs,
                                                     size_t num_wait_refs,
-                                                    int32_t fixed_slot) {
+                                                    int32_t fixed_slot,
+                                                    bool submit_now,
+                                                    void (*flush_cb)(void*),
+                                                    void* flush_ctx) {
   return impl->enqueue_small_inbox(send_addr, recv_addr, count, dtype, op,
-                                   wait_refs, num_wait_refs, fixed_slot, nullptr);
+                                   wait_refs, num_wait_refs, fixed_slot, nullptr,
+                                   submit_now, flush_cb, flush_ctx);
 }
 
 Event CommInternalAccess::enqueue_small_broadcast_async(const std::shared_ptr<Comm::Impl>& impl,
@@ -1551,10 +1611,20 @@ Event CommInternalAccess::enqueue_small_broadcast_async(const std::shared_ptr<Co
                                                         size_t count, DType dtype, uint32_t root,
                                                         const detail::LongSoRef* wait_refs,
                                                         size_t num_wait_refs,
-                                                        int32_t fixed_slot) {
+                                                        int32_t fixed_slot,
+                                                        bool submit_now,
+                                                        void (*flush_cb)(void*),
+                                                        void* flush_ctx) {
   return impl->enqueue_broadcast(buf_addr, count, dtype, root, wait_refs, num_wait_refs,
                                  /*use_inbox=*/true, fixed_slot, nullptr, nullptr,
-                                 /*allow_dynamic_va_exchange=*/false, nullptr);
+                                 /*allow_dynamic_va_exchange=*/false, nullptr,
+                                 submit_now, flush_cb, flush_ctx);
+}
+
+void CommInternalAccess::flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl) {
+  if (StreamInternalAccess::submit_if_dirty(impl->comm_stream)) {
+    impl->stats.total_scal_submits += 1u;
+  }
 }
 
 void CommInternalAccess::record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
