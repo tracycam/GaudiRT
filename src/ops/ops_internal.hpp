@@ -70,6 +70,43 @@ inline void check_tpc_dim_i32(uint64_t val, const char* where, const char* dim_n
   }
 }
 
+inline uint32_t resolve_outer_stride(uint32_t stride, uint32_t inner_elems,
+                                     const char* where, const char* stride_name) {
+  if (stride == 0u) return inner_elems;
+  if (stride < inner_elems) {
+    throw std::invalid_argument(std::string(where) + ": " + stride_name +
+                                " must be 0 (contiguous) or >= inner dimension size");
+  }
+  return stride;
+}
+
+inline TensorDesc make_2d_read_desc(AddrRef addr, DType dt,
+                                    uint32_t cols, uint32_t rows,
+                                    uint32_t row_stride,
+                                    const char* where, const char* stride_name) {
+  const uint32_t eff = resolve_outer_stride(row_stride, cols, where, stride_name);
+  if (eff == cols) {
+    return TensorDesc::read(addr, dt, {cols, rows});
+  }
+  return TensorDesc::strided(addr, dt, Access::Read, {cols, rows}, {1u, eff});
+}
+
+inline TensorDesc make_3d_read_desc(AddrRef addr, DType dt,
+                                    uint32_t d0, uint32_t d1, uint32_t d2,
+                                    uint32_t d2_stride,
+                                    const char* where, const char* stride_name) {
+  const uint64_t inner64 = static_cast<uint64_t>(d0) * static_cast<uint64_t>(d1);
+  if (inner64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument(std::string(where) + ": inner 3D stride overflows uint32");
+  }
+  const uint32_t inner = static_cast<uint32_t>(inner64);
+  const uint32_t eff = resolve_outer_stride(d2_stride, inner, where, stride_name);
+  if (eff == inner) {
+    return TensorDesc::read(addr, dt, {d0, d1, d2});
+  }
+  return TensorDesc::strided(addr, dt, Access::Read, {d0, d1, d2}, {1u, d0, eff});
+}
+
 // Process-wide cache of prebuilt CodegenKernelSpecs so hot Eager calls never
 // rebuild IR strings or re-run canonical SHA-256 hashing.
 inline std::pair<std::mutex&, std::unordered_map<std::string, CodegenKernelSpec>&>

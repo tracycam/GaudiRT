@@ -14,6 +14,7 @@
 
 namespace gaudirt::ops {
 
+using detail::AddrSpan;
 using detail::check_tpc_dim_i32;
 using detail::div_ceil;
 using detail::dtype_tag;
@@ -21,10 +22,13 @@ using detail::get_cached_spec;
 using detail::has_addr;
 using detail::kMaxTpcDimI32;
 using detail::kNumTpcCores;
+using detail::make_2d_read_desc;
 using detail::make_2d_tile_launch;
+using detail::make_3d_read_desc;
 using detail::make_cacheline_row_launch;
 using detail::make_row_launch;
 using detail::output_cacheline_row_mult;
+using detail::reject_same_domain_overlap;
 using detail::same_addr;
 
 namespace {
@@ -710,9 +714,11 @@ void gated_mul_add(Stream& stream, KernelCache& cache,
                    AddrRef x, AddrRef gate, AddrRef residual, AddrRef out,
                    uint32_t rows, uint32_t cols,
                    bool sigmoid_gate, bool gate_is_row_scalar,
-                   DType dtype, DType gate_dtype) {
-  check_tpc_dim_i32(rows, "gated_mul_add", "rows");
-  check_tpc_dim_i32(cols, "gated_mul_add", "cols");
+                   DType dtype, DType gate_dtype,
+                   uint32_t x_row_stride, uint32_t gate_row_stride) {
+  const char* where = "gated_mul_add";
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(cols, where, "cols");
   const bool use_res = has_addr(residual);
   const std::string key = std::string("gated_mul_add_") +
                           (sigmoid_gate ? "sig_" : "silu_") +
@@ -733,11 +739,50 @@ void gated_mul_add(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  if (use_res) {
-    launch_pointwise(stream, cache, spec, {x, gate, residual}, {out}, rows, cols);
-  } else {
-    launch_pointwise(stream, cache, spec, {x, gate}, {out}, rows, cols);
+  if (x_row_stride == 0u && gate_row_stride == 0u) {
+    if (use_res) {
+      launch_pointwise(stream, cache, spec, {x, gate, residual}, {out}, rows, cols);
+    } else {
+      launch_pointwise(stream, cache, spec, {x, gate}, {out}, rows, cols);
+    }
+    return;
   }
+  if (!has_addr(x) || !has_addr(gate) || !has_addr(out)) {
+    throw std::invalid_argument("gated_mul_add: null device address");
+  }
+  if (gate_is_row_scalar && gate_row_stride != 0u) {
+    throw std::invalid_argument("gated_mul_add: gate_row_stride not valid when gate_is_row_scalar=true");
+  }
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, dtype, cols, rows, x_row_stride, where, "x_row_stride");
+  const TensorDesc g_desc = gate_is_row_scalar
+      ? TensorDesc::read(gate, gate_dtype, {1u, rows})
+      : make_2d_read_desc(gate, gate_dtype, cols, rows, gate_row_stride, where, "gate_row_stride");
+  const TensorDesc out_probe = TensorDesc::write(out, dtype, {cols, rows});
+  const uint64_t out_bytes = static_cast<uint64_t>(out_probe.byte_span());
+  const bool x_contig = (x_desc.strides[1] == cols || rows == 1u);
+  const bool g_contig = (!gate_is_row_scalar && (g_desc.strides[1] == cols || rows == 1u));
+  Access out_acc = Access::Write;
+  auto check_in = [&](const TensorDesc& td, bool allow_inplace) {
+    bool exact = false;
+    if (!detail::same_domain_ranges_overlap(out, out_bytes, td.addr, td.byte_span(), &exact)) {
+      return;
+    }
+    if (!(exact && allow_inplace && dtype_size(td.dtype) == dtype_size(dtype))) {
+      throw std::invalid_argument("gated_mul_add: unsafe output/input aliasing");
+    }
+    out_acc = Access::ReadWrite;
+  };
+  check_in(x_desc, x_contig);
+  check_in(g_desc, g_contig);
+  std::vector<TensorDesc> in_descs{x_desc, g_desc};
+  if (use_res) {
+    const TensorDesc r_desc = TensorDesc::read(residual, dtype, {cols, rows});
+    check_in(r_desc, true);
+    in_descs.push_back(r_desc);
+  }
+  launch_pointwise(stream, cache, spec, in_descs,
+                   {TensorDesc::contiguous(out, dtype, out_acc, {cols, rows})}, rows, cols);
 }
 
 void bias_scale_residual_epilogue(
@@ -898,19 +943,27 @@ void embedding(Stream& stream, KernelCache& cache,
 void rms_norm(Stream& stream, KernelCache& cache,
               AddrRef x, AddrRef gamma, AddrRef out,
               uint32_t rows, uint32_t cols,
-              float eps, float weight_offset) {
-  check_tpc_dim_i32(rows, "rms_norm", "rows");
-  check_tpc_dim_i32(cols, "rms_norm", "cols");
-  const Access out_access = same_addr(out, x) ? Access::ReadWrite : Access::Write;
+              float eps, float weight_offset,
+              uint32_t x_row_stride) {
+  const char* where = "rms_norm";
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(cols, where, "cols");
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, DType::BF16, cols, rows, x_row_stride, where, "x_row_stride");
+  const TensorDesc g_desc = TensorDesc::read(gamma, DType::BF16, {cols});
+  const bool x_contig = (x_desc.strides[1] == cols || rows == 1u);
+  const Access out_access = (x_contig && same_addr(out, x)) ? Access::ReadWrite : Access::Write;
+  const TensorDesc out_desc = TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows});
+  if (!x_contig) {
+    reject_same_domain_overlap(
+        AddrSpan{"out", out, out_desc.byte_span()},
+        AddrSpan{"x", x, x_desc.byte_span()}, where);
+  }
   if (cols <= 8192u) {
     const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
     TpcLaunchParams lp = make_row_launch(rows, cols == 128u ? 8u : 1u);
     lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
-    stream.tpc(kern,
-               {TensorDesc::read(x, DType::BF16, {cols, rows}),
-                TensorDesc::read(gamma, DType::BF16, {cols}),
-                TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
-               lp);
+    stream.tpc(kern, {x_desc, g_desc, out_desc}, lp);
     return;
   }
 
@@ -925,9 +978,18 @@ void rms_norm(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  launch_row_reduce(
-      stream, cache, spec, {x, gamma}, {out}, rows, cols,
-      {SrfArg::f32(eps), SrfArg::f32(weight_offset)});
+  if (x_contig) {
+    launch_row_reduce(
+        stream, cache, spec, {x, gamma}, {out}, rows, cols,
+        {SrfArg::f32(eps), SrfArg::f32(weight_offset)});
+  } else {
+    reject_same_domain_overlap(
+        AddrSpan{"out", out, out_desc.byte_span()},
+        AddrSpan{"gamma", gamma, g_desc.byte_span()}, where);
+    launch_row_reduce(
+        stream, cache, spec, {x_desc, g_desc}, {out_desc}, rows,
+        {SrfArg::f32(eps), SrfArg::f32(weight_offset)});
+  }
 }
 
 void fused_add_rms_norm(Stream& stream, KernelCache& cache,
@@ -982,12 +1044,34 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
                     AddrRef x, AddrRef gate, AddrRef gamma, AddrRef out,
                     uint32_t rows, uint32_t cols,
                     float eps, bool sigmoid_gate,
-                    bool norm_before_gate, bool gamma_f32) {
-  check_tpc_dim_i32(rows, "rms_norm_gated", "rows");
-  check_tpc_dim_i32(cols, "rms_norm_gated", "cols");
-  const Access out_access =
-      (same_addr(out, x) || same_addr(out, gate)) ? Access::ReadWrite : Access::Write;
+                    bool norm_before_gate, bool gamma_f32,
+                    uint32_t x_row_stride, uint32_t gate_row_stride) {
+  const char* where = "rms_norm_gated";
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(cols, where, "cols");
   const DType gamma_dt = gamma_f32 ? DType::FP32 : DType::BF16;
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, DType::BF16, cols, rows, x_row_stride, where, "x_row_stride");
+  const TensorDesc gate_desc =
+      make_2d_read_desc(gate, DType::BF16, cols, rows, gate_row_stride, where, "gate_row_stride");
+  const TensorDesc gamma_desc = TensorDesc::read(gamma, gamma_dt, {cols});
+  const bool x_contig = (x_desc.strides[1] == cols || rows == 1u);
+  const bool gate_contig = (gate_desc.strides[1] == cols || rows == 1u);
+  const Access out_access =
+      ((x_contig && same_addr(out, x)) || (gate_contig && same_addr(out, gate)))
+          ? Access::ReadWrite
+          : Access::Write;
+  const TensorDesc out_desc = TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows});
+  if (!x_contig) {
+    reject_same_domain_overlap(
+        AddrSpan{"out", out, out_desc.byte_span()},
+        AddrSpan{"x", x, x_desc.byte_span()}, where);
+  }
+  if (!gate_contig) {
+    reject_same_domain_overlap(
+        AddrSpan{"out", out, out_desc.byte_span()},
+        AddrSpan{"gate", gate, gate_desc.byte_span()}, where);
+  }
 
   if (cols <= 8192u) {
     const TpcKernel& kern = cache.load_aot(
@@ -998,12 +1082,7 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
         SrfArg(sigmoid_gate ? 1u : 0u),
         SrfArg(norm_before_gate ? 1u : 0u),
     };
-    stream.tpc(kern,
-               {TensorDesc::read(x, DType::BF16, {cols, rows}),
-                TensorDesc::read(gate, DType::BF16, {cols, rows}),
-                TensorDesc::read(gamma, gamma_dt, {cols}),
-                TensorDesc::contiguous(out, DType::BF16, out_access, {cols, rows})},
-               lp);
+    stream.tpc(kern, {x_desc, gate_desc, gamma_desc, out_desc}, lp);
     return;
   }
 
@@ -1025,9 +1104,18 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
     return b.build();
   });
 
-  launch_row_reduce(
-      stream, cache, spec, {x, gate, gamma}, {out}, rows, cols,
-      {SrfArg::f32(eps)});
+  if (x_contig && gate_contig) {
+    launch_row_reduce(
+        stream, cache, spec, {x, gate, gamma}, {out}, rows, cols,
+        {SrfArg::f32(eps)});
+  } else {
+    reject_same_domain_overlap(
+        AddrSpan{"out", out, out_desc.byte_span()},
+        AddrSpan{"gamma", gamma, gamma_desc.byte_span()}, where);
+    launch_row_reduce(
+        stream, cache, spec, {x_desc, gate_desc, gamma_desc}, {out_desc}, rows,
+        {SrfArg::f32(eps)});
+  }
 }
 
 void fp8_row_quant(Stream& stream, KernelCache& cache,
@@ -1055,33 +1143,55 @@ void rotary_pos(Stream& stream, KernelCache& cache,
                 uint32_t num_tokens,
                 uint32_t num_q_heads, uint32_t num_kv_heads,
                 uint32_t head_dim, uint32_t rotary_dim,
-                uint32_t max_pos, bool is_neox) {
-  check_tpc_dim_i32(num_tokens, "rotary_pos", "num_tokens");
-  check_tpc_dim_i32(max_pos, "rotary_pos", "max_pos");
+                uint32_t max_pos, bool is_neox,
+                uint32_t q_tok_stride, uint32_t k_tok_stride) {
+  const char* where = "rotary_pos";
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(max_pos, where, "max_pos");
   if (num_q_heads == 0u || num_kv_heads == 0u || head_dim == 0u ||
       rotary_dim == 0u || (rotary_dim % 2u) != 0u || rotary_dim > head_dim) {
     throw std::invalid_argument("rotary_pos: invalid head/rotary dimensions");
   }
   const uint64_t q_width64 = static_cast<uint64_t>(num_q_heads) * head_dim;
   const uint64_t k_width64 = static_cast<uint64_t>(num_kv_heads) * head_dim;
-  check_tpc_dim_i32(q_width64, "rotary_pos", "num_q_heads * head_dim");
-  check_tpc_dim_i32(k_width64, "rotary_pos", "num_kv_heads * head_dim");
+  check_tpc_dim_i32(q_width64, where, "num_q_heads * head_dim");
+  check_tpc_dim_i32(k_width64, where, "num_kv_heads * head_dim");
 
   const TpcKernel& kern = cache.load_aot("attention/rotary_pos_bf16");
   const uint32_t q_width = static_cast<uint32_t>(q_width64);
   const uint32_t k_width = static_cast<uint32_t>(k_width64);
-  const Access q_out_access = same_addr(query_out, query) ? Access::ReadWrite : Access::Write;
-  const Access k_out_access = same_addr(key_out, key) ? Access::ReadWrite : Access::Write;
+  const TensorDesc q_desc =
+      make_2d_read_desc(query, DType::BF16, q_width, num_tokens, q_tok_stride, where, "q_tok_stride");
+  const TensorDesc k_desc =
+      make_2d_read_desc(key, DType::BF16, k_width, num_tokens, k_tok_stride, where, "k_tok_stride");
+  const bool q_contig = (q_desc.strides[1] == q_width || num_tokens == 1u);
+  const bool k_contig = (k_desc.strides[1] == k_width || num_tokens == 1u);
+  const Access q_out_access = (q_contig && same_addr(query_out, query)) ? Access::ReadWrite : Access::Write;
+  const Access k_out_access = (k_contig && same_addr(key_out, key)) ? Access::ReadWrite : Access::Write;
+  const TensorDesc q_out_desc =
+      TensorDesc::contiguous(query_out, DType::BF16, q_out_access, {q_width, num_tokens});
+  const TensorDesc k_out_desc =
+      TensorDesc::contiguous(key_out, DType::BF16, k_out_access, {k_width, num_tokens});
+  if (!q_contig) {
+    reject_same_domain_overlap(
+        AddrSpan{"query_out", query_out, q_out_desc.byte_span()},
+        AddrSpan{"query", query, q_desc.byte_span()}, where);
+  }
+  if (!k_contig) {
+    reject_same_domain_overlap(
+        AddrSpan{"key_out", key_out, k_out_desc.byte_span()},
+        AddrSpan{"key", key, k_desc.byte_span()}, where);
+  }
 
   TpcLaunchParams lp = make_row_launch(num_tokens);
   lp.srfs = {SrfArg(head_dim), SrfArg(rotary_dim), SrfArg(is_neox ? 1u : 0u)};
   stream.tpc(kern,
-             {TensorDesc::read(query, DType::BF16, {q_width, num_tokens}),
-              TensorDesc::read(key, DType::BF16, {k_width, num_tokens}),
+             {q_desc,
+              k_desc,
               TensorDesc::read(positions, DType::INT32, {num_tokens}),
               TensorDesc::read(cos_sin_cache, DType::BF16, {rotary_dim, max_pos}),
-              TensorDesc::contiguous(query_out, DType::BF16, q_out_access, {q_width, num_tokens}),
-              TensorDesc::contiguous(key_out, DType::BF16, k_out_access, {k_width, num_tokens})},
+              q_out_desc,
+              k_out_desc},
              lp);
 }
 
@@ -1091,11 +1201,13 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       uint32_t num_tokens, uint32_t num_kv_heads,
                       uint32_t head_dim, uint32_t max_slots,
                       KvLayout kv_layout, uint32_t page_size,
-                      bool logical_slots) {
-  check_tpc_dim_i32(num_tokens, "kv_store_inplace", "num_tokens");
-  check_tpc_dim_i32(num_kv_heads, "kv_store_inplace", "num_kv_heads");
-  check_tpc_dim_i32(head_dim, "kv_store_inplace", "head_dim");
-  check_tpc_dim_i32(max_slots, "kv_store_inplace", "max_slots");
+                      bool logical_slots,
+                      uint32_t k_tok_stride, uint32_t v_tok_stride) {
+  const char* where = "kv_store_inplace";
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(num_kv_heads, where, "num_kv_heads");
+  check_tpc_dim_i32(head_dim, where, "head_dim");
+  check_tpc_dim_i32(max_slots, where, "max_slots");
   const bool is_hnd = (kv_layout == KvLayout::HND);
   uint32_t hnd_cap = 0u;
   int32_t hnd_page_shift = -1;
@@ -1105,7 +1217,7 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
           "kv_store_inplace: HND layout requires page_size > 0 and max_slots % page_size == 0");
     }
     const uint64_t cap64 = static_cast<uint64_t>(max_slots) * num_kv_heads;
-    check_tpc_dim_i32(cap64, "kv_store_inplace", "max_slots * num_kv_heads");
+    check_tpc_dim_i32(cap64, where, "max_slots * num_kv_heads");
     hnd_cap = static_cast<uint32_t>(cap64);
     if ((page_size & (page_size - 1u)) == 0u) {
       hnd_page_shift = __builtin_ctz(page_size);
@@ -1116,6 +1228,10 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
   lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
              SrfArg((is_hnd && logical_slots) ? 1 : 0),
              SrfArg(hnd_page_shift)};
+  const TensorDesc key_desc = make_3d_read_desc(
+      key, DType::BF16, head_dim, num_kv_heads, num_tokens, k_tok_stride, where, "k_tok_stride");
+  const TensorDesc val_desc = make_3d_read_desc(
+      value, DType::BF16, head_dim, num_kv_heads, num_tokens, v_tok_stride, where, "v_tok_stride");
   const TensorDesc k_desc = is_hnd
       ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, hnd_cap})
       : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots});
@@ -1123,8 +1239,8 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
       ? TensorDesc::read_write(v_cache, DType::BF16, {head_dim, hnd_cap})
       : TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots});
   stream.tpc(kern,
-             {TensorDesc::read(key, DType::BF16, {head_dim, num_kv_heads, num_tokens}),
-              TensorDesc::read(value, DType::BF16, {head_dim, num_kv_heads, num_tokens}),
+             {key_desc,
+              val_desc,
               TensorDesc::read(slots, DType::INT32, {num_tokens}),
               k_desc,
               v_desc},

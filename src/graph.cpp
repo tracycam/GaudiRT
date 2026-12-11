@@ -848,6 +848,12 @@ TensorDesc TensorDesc::contiguous(AddrRef addr, DType dt, Access access,
   return detail::make_contiguous_tensor_desc(addr, dt, access, shape);
 }
 
+TensorDesc TensorDesc::strided(AddrRef addr, DType dt, Access access,
+                               std::initializer_list<uint32_t> shape,
+                               std::initializer_list<uint32_t> strides) {
+  return detail::make_strided_tensor_desc(addr, dt, access, shape, strides);
+}
+
 size_t TensorDesc::byte_span() const {
   return detail::validate_tpc_tensor_desc(*this);
 }

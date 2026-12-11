@@ -1827,6 +1827,26 @@ void test_vliw_extended_codegen_and_indexing() {
           "resolve_codegen_tensors binds INT32/UINT8 tensors cleanly");
   }
 
+  // 8a-sincos. Pure-VLIW 0-LUT sin & cos in PointwiseBuilder and RowReduceBuilder
+  {
+    PointwiseBuilder pb("ext_pw_sincos");
+    Val x = pb.input(DType::FP32, Broadcast::Full2D);
+    pb.output(pb.sin(x), DType::FP32);
+    pb.output(pb.cos(x), DType::FP32);
+    const auto pbin = compile_codegen_vliw(pb.build());
+    CHECK(!pbin.empty() && (pbin.size() % 32u) == 0u,
+          "Pointwise sin/cos emits valid 32B-aligned pure-VLIW binary");
+
+    RowReduceBuilder rb("ext_rr_sincos");
+    Val xr = rb.input(DType::FP32, Broadcast::Full2D);
+    Val s = rb.sin(xr);
+    Val c = rb.cos(xr);
+    rb.output_row_scalar(rb.reduce_sum(rb.add(rb.mul(s, s), rb.mul(c, c))), DType::FP32);
+    const auto rbin = compile_codegen_vliw(rb.build());
+    CHECK(!rbin.empty() && (rbin.size() % 32u) == 0u,
+          "RowReduce sin/cos emits valid 32B-aligned pure-VLIW binary");
+  }
+
   // 8b. RowReduce: reduce_min + log_softmax + UINT8/INT32 row-scalar outputs
   {
     RowReduceBuilder rb("ext_rr_min_logsoftmax_u8");

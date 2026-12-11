@@ -84,6 +84,8 @@ bool is_heavy_math_op(IrOp op) {
     case IrOp::Div:
     case IrOp::Sqrt:
     case IrOp::Rsqrt:
+    case IrOp::Sin:
+    case IrOp::Cos:
       return true;
     default:
       return false;
@@ -100,6 +102,8 @@ bool is_transcendental_op(IrOp op) {
     case IrOp::GeluErf:
     case IrOp::Tanh:
     case IrOp::Softplus:
+    case IrOp::Sin:
+    case IrOp::Cos:
       return true;
     default:
       return false;
@@ -428,6 +432,8 @@ class CodegenVliwCompiler {
       case IrOp::GeluTanh:   return v_gelu_tanh_f32_safe(b, a);
       case IrOp::GeluErf:    return v_gelu_erf_f32_safe(b, a);
       case IrOp::Softplus:   return v_softplus_f32_safe(b, a, 1.0f, 20.0f);
+      case IrOp::Sin:        return v_sin_f32_safe(b, a);
+      case IrOp::Cos:        return v_cos_f32_safe(b, a);
       case IrOp::CmpEq:
         return b.v_sel(VpuOp::SelEq, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
       case IrOp::CmpNe:

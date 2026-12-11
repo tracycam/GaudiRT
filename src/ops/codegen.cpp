@@ -262,6 +262,8 @@ std::string emit_op_expr(IrOp op, const std::string& a, const std::string& b,
     case IrOp::GeluErf:     return "tpc_gelu_erf_f32_safe(" + a + ")";
     case IrOp::Relu:        return "v_f32_max_b(" + a + ", 0.0f)";
     case IrOp::Softplus:    return "tpc_softplus_f32_safe(" + a + ", 1.0f, 20.0f)";
+    case IrOp::Sin:         return "tpc_sin_f32_safe(" + a + ")";
+    case IrOp::Cos:         return "tpc_cos_f32_safe(" + a + ")";
     case IrOp::CmpEq:       return "v_f32_sel_eq_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
     case IrOp::CmpNe:       return "v_f32_sel_eq_f32_b(" + a + ", " + b + ", (float64)0.0f, (float64)1.0f)";
     case IrOp::CmpLt:       return "v_f32_sel_less_f32_b(" + a + ", " + b + ", (float64)1.0f, (float64)0.0f)";
@@ -411,6 +413,8 @@ void mark_deps(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::GeluErf:
     case IrOp::Relu:
     case IrOp::Softplus:
+    case IrOp::Sin:
+    case IrOp::Cos:
     case IrOp::CastBf16:
     case IrOp::CastFp16:
     case IrOp::CastFp8E4m3:
@@ -596,6 +600,8 @@ PW_UNARY(gelu_tanh, GeluTanh)
 PW_UNARY(gelu_erf, GeluErf)
 PW_UNARY(relu, Relu)
 PW_UNARY(softplus, Softplus)
+PW_UNARY(sin, Sin)
+PW_UNARY(cos, Cos)
 PW_BINARY(cmp_eq, CmpEq)
 PW_BINARY(cmp_ne, CmpNe)
 PW_BINARY(cmp_lt, CmpLt)
@@ -806,6 +812,8 @@ RR_UNARY(gelu_tanh, GeluTanh)
 RR_UNARY(gelu_erf, GeluErf)
 RR_UNARY(relu, Relu)
 RR_UNARY(softplus, Softplus)
+RR_UNARY(sin, Sin)
+RR_UNARY(cos, Cos)
 RR_BINARY(cmp_eq, CmpEq)
 RR_BINARY(cmp_ne, CmpNe)
 RR_BINARY(cmp_lt, CmpLt)

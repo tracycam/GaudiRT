@@ -38,9 +38,17 @@ struct TensorDesc {
   // Row-major helpers: dims[0] is the fastest-varying (contiguous) dimension.
   static TensorDesc contiguous(AddrRef addr, DType dt, Access access,
                                std::initializer_list<uint32_t> shape);
+  static TensorDesc strided(AddrRef addr, DType dt, Access access,
+                            std::initializer_list<uint32_t> shape,
+                            std::initializer_list<uint32_t> strides);
   static TensorDesc read(AddrRef addr, DType dt,
                          std::initializer_list<uint32_t> shape) {
     return contiguous(addr, dt, Access::Read, shape);
+  }
+  static TensorDesc read_strided(AddrRef addr, DType dt,
+                                 std::initializer_list<uint32_t> shape,
+                                 std::initializer_list<uint32_t> strides) {
+    return strided(addr, dt, Access::Read, shape, strides);
   }
   static TensorDesc write(AddrRef addr, DType dt,
                           std::initializer_list<uint32_t> shape) {

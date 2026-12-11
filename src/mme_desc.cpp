@@ -740,10 +740,14 @@ uint32_t choose_k_chunk(const GeometrySpec& geo, const GemmParams& p,
 
 bool should_prefer_b_reuse(uint32_t m_tiles, uint32_t n_tiles,
                            double a_elems, double b_elems) {
-  return (m_tiles > 1u) &&
-         (n_tiles == 1u ||
-          (static_cast<double>(m_tiles) * b_elems >
-           static_cast<double>(n_tiles) * a_elems * 1.15));
+  // Exact dual-MME HBM read comparison (accounting for cross-core A replication when n_tiles >= 2):
+  //   ReuseB reads: n_tiles * A + B   (disjoint N-tiles across MME0/MME1, zero B replication)
+  //   ReuseA reads: 2 * A + m_tiles * B
+  // ReuseB reads strictly fewer bytes iff (m_tiles - 1) * B > (n_tiles - 2) * A.
+  if (m_tiles <= 1u) return false;
+  if (n_tiles <= 2u) return true;
+  return static_cast<double>(m_tiles - 1u) * b_elems >
+         static_cast<double>(n_tiles - 2u) * a_elems;
 }
 
 }  // namespace
@@ -784,14 +788,27 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
     const uint32_t n_tiles = div_ceil_u32(p.N, g.tile_n);
     const uint64_t total_tiles = static_cast<uint64_t>(m_tiles) * n_tiles;
     double dual_slots = static_cast<double>(div_ceil_u64(total_tiles, 2ull));
+    bool use_batch_split = false;
     if (p.batch >= 2u && (total_tiles % 2ull == 1ull)) {
       const uint64_t b0_cnt = (static_cast<uint64_t>(p.batch) + 1ull) / 2ull;
       const double bs_slots =
           static_cast<double>(total_tiles * b0_cnt) / static_cast<double>(p.batch);
       if (bs_slots < dual_slots) {
         dual_slots = bs_slots;
+        use_batch_split = true;
       }
     }
+
+    // Average fraction of the 2 MME cores active across this schedule:
+    //   - Single tile with batch==1: 1/2 = 0.5 (MME1 idle -> only 1 core's SB ports active)
+    //   - Single tile with batch>=2 (50/50 batch-split): 1.0 (both MME cores active)
+    //   - Even total_tiles: 1.0; odd total_tiles (e.g. 3 tiles): 3/4 = 0.75.
+    // On Gaudi2's shared HBW ring, aggregate HBM ceiling stays kHbmPeakBps while
+    // per-operand SB port bandwidth scales linearly with active_core_frac.
+    const double active_core_frac =
+        std::min(1.0, static_cast<double>(total_tiles) / (2.0 * dual_slots));
+    const double eff_hbm_bps = kHbmPeakBps;
+    const double eff_sb_pair_bps = active_core_frac * kSbPortPairBps;
 
     // Evaluate the exact reuse schedule build_gemm_activations() will emit.
     const bool use_b_reuse = should_prefer_b_reuse(m_tiles, n_tiles, a_elems, b_elems);
@@ -807,11 +824,15 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
           (n_tiles == 1u) ? (2u * max_m_per_act) : max_m_per_act;
       const uint32_t b_rereads = div_ceil_u32(m_tiles, max_m_group);
       const double a_read = static_cast<double>(n_tiles) * a_bytes;
-      const double b_read = static_cast<double>(b_rereads) * b_bytes;
+      // When n_tiles == 1 and m_tiles >= 2 without batch-split, MME0 and MME1 run
+      // distinct M-tiles with the same B-tile; each core independently reads B from HBM.
+      const double b_core_mult =
+          (n_tiles == 1u && m_tiles >= 2u && !use_batch_split) ? 2.0 : 1.0;
+      const double b_read = b_core_mult * static_cast<double>(b_rereads) * b_bytes;
       mem_s = std::max({
-          (a_read + b_read) / kHbmPeakBps,
-          a_read / std::min(kHbmPeakBps, g.a_sb_count * kSbPortPairBps),
-          b_read / std::min(kHbmPeakBps, g.b_sb_count * kSbPortPairBps),
+          (a_read + b_read) / eff_hbm_bps,
+          a_read / std::min(eff_hbm_bps, g.a_sb_count * eff_sb_pair_bps),
+          b_read / std::min(eff_hbm_bps, g.b_sb_count * eff_sb_pair_bps),
       });
       strips = (n_tiles == 1u) ? b_rereads : (div_ceil_u32(n_tiles, 2u) * b_rereads);
     } else {
@@ -820,12 +841,16 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
       const uint32_t max_n_group =
           (!a_fits_sb && p.batch == 1u) ? (2u * kEuAccumBanks) : (2u * kSbMaxRepeatSteps);
       const uint32_t a_rereads = div_ceil_u32(n_tiles, max_n_group);
-      const double a_read = static_cast<double>(a_rereads) * a_bytes;
+      // When n_tiles >= 2 without batch-split, MME0 and MME1 split N-tiles and each
+      // core independently reads the shared A strip from HBM.
+      const double a_core_mult =
+          (n_tiles >= 2u && !use_batch_split) ? 2.0 : 1.0;
+      const double a_read = a_core_mult * static_cast<double>(a_rereads) * a_bytes;
       const double b_read = static_cast<double>(m_tiles) * b_bytes;
       mem_s = std::max({
-          (a_read + b_read) / kHbmPeakBps,
-          a_read / std::min(kHbmPeakBps, g.a_sb_count * kSbPortPairBps),
-          b_read / std::min(kHbmPeakBps, g.b_sb_count * kSbPortPairBps),
+          (a_read + b_read) / eff_hbm_bps,
+          a_read / std::min(eff_hbm_bps, g.a_sb_count * eff_sb_pair_bps),
+          b_read / std::min(eff_hbm_bps, g.b_sb_count * eff_sb_pair_bps),
       });
       strips = m_tiles * a_rereads;
     }

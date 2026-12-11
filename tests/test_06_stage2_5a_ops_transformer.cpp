@@ -830,6 +830,85 @@ void run_section1_codegen(const Device& dev, Stream& stream, KernelCache& cache)
     }
   }
 
+  // 1g-sincos. Pure-VLIW 0-LUT sin & cos accuracy across [-262144, +262144] + IEEE specials
+  {
+    PointwiseBuilder pb("test06_sincos");
+    Val x = pb.input(DType::FP32);
+    pb.output(pb.sin(x), DType::FP32);
+    pb.output(pb.cos(x), DType::FP32);
+    const auto spec = pb.build();
+
+    auto f2u = [](float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); return u; };
+    constexpr uint32_t cols = 512;
+    std::vector<float> h_in(cols, 0.0f);
+    h_in[0] = +0.0f;
+    h_in[1] = -0.0f;
+    h_in[2] = 1.5707963268f;                                // +pi/2
+    h_in[3] = -1.5707963268f;                               // -pi/2
+    h_in[4] = 3.1415926536f;                                // +pi
+    h_in[5] = -3.1415926536f;                               // -pi
+    h_in[6] = std::numeric_limits<float>::infinity();       // +Inf -> qNaN
+    h_in[7] = -std::numeric_limits<float>::infinity();      // -Inf -> qNaN
+    h_in[8] = std::numeric_limits<float>::quiet_NaN();      // NaN  -> NaN
+    for (uint32_t i = 9; i < cols; ++i) {
+      // Cover dense [-20, 20] + large RoPE angles up to +/-262144
+      if (i < 256) {
+        h_in[i] = -20.0f + 40.0f * static_cast<float>(i - 9) / 246.0f;
+      } else {
+        const float sign = (i & 1u) ? -1.0f : 1.0f;
+        const float pos = static_cast<float>(i - 255) * 1024.0f + 0.314159f * static_cast<float>(i);
+        h_in[i] = sign * pos;
+      }
+    }
+
+    auto d_in = dev.alloc_hbm(cols * 4u);
+    auto d_sin = dev.alloc_hbm(cols * 4u);
+    auto d_cos = dev.alloc_hbm(cols * 4u);
+    dev.copy_h2d(d_in.addr(), h_in.data(), cols * 4u);
+
+    launch_pointwise(stream, cache, spec,
+                     {TensorDesc::read(d_in.addr(), DType::FP32, {cols, 1u})},
+                     {TensorDesc::write(d_sin.addr(), DType::FP32, {cols, 1u}),
+                      TensorDesc::write(d_cos.addr(), DType::FP32, {cols, 1u})},
+                     1u, cols);
+    stream.sync();
+
+    std::vector<float> got_sin(cols), got_cos(cols);
+    dev.copy_d2h(got_sin.data(), d_sin.addr(), cols * 4u);
+    dev.copy_d2h(got_cos.data(), d_cos.addr(), cols * 4u);
+
+    bool ok = (f2u(got_sin[0]) == 0x00000000u) && (f2u(got_sin[1]) == 0x80000000u) &&
+              (got_cos[0] == 1.0f) && (got_cos[1] == 1.0f) &&
+              std::isnan(got_sin[6]) && std::isnan(got_cos[6]) &&
+              std::isnan(got_sin[7]) && std::isnan(got_cos[7]) &&
+              std::isnan(got_sin[8]) && std::isnan(got_cos[8]);
+    double max_sin_err = 0.0, max_cos_err = 0.0;
+    uint32_t worst_idx = 0;
+    for (uint32_t i = 2; i < cols; ++i) {
+      if (i >= 6 && i <= 8) continue;
+      const double ref_s = std::sin(static_cast<double>(h_in[i]));
+      const double ref_c = std::cos(static_cast<double>(h_in[i]));
+      const double es = std::fabs(static_cast<double>(got_sin[i]) - ref_s);
+      const double ec = std::fabs(static_cast<double>(got_cos[i]) - ref_c);
+      if (es > max_sin_err) { max_sin_err = es; worst_idx = i; }
+      if (ec > max_cos_err) { max_cos_err = ec; worst_idx = i; }
+      if (!std::isfinite(got_sin[i]) || !std::isfinite(got_cos[i]) || es > 1e-5 || ec > 1e-5) {
+        ok = false;
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s ([-262K..+262K] max_sin=%.2e max_cos=%.2e, -0/Inf/NaN exact)\n",
+                  "1g-sincos. Pure-VLIW 0-LUT sin/cos", max_sin_err, max_cos_err);
+    } else {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf),
+                    "worst idx=%u x=%g max_sin=%.3e max_cos=%.3e sin0=0x%08x sin1=0x%08x",
+                    worst_idx, h_in[worst_idx], max_sin_err, max_cos_err,
+                    f2u(got_sin[0]), f2u(got_sin[1]));
+      fail_msg("1g-sincos. Pure-VLIW 0-LUT sin/cos", buf);
+    }
+  }
+
   // 1h. Content-addressed JIT TOCTOU anti-poisoning & hot-path immutability on Mod 2:
   //     Construct c1 while header=2.0 -> mutate header=3.5 BEFORE cold compile -> c1 publishes
   //     under hash(3.5) and returns 3.5x -> restore header=2.0 -> fresh c2 sharing SAME disk
@@ -2404,6 +2483,121 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
           }
         }
         std::printf("  [PASS] 3g-hnd-logical. HND logical_slots=true (parity + Dh=256/ps=64 + Dh=128/ps=12 + -1 skip, 0 diffs)\n");
+      }
+
+      // 3g-strided-views: native hardware TPC strided input views (0 bit diffs vs contiguous)
+      //                   across rms_norm, rms_norm_gated, gated_mul_add, rotary_pos, kv_store_inplace.
+      {
+        constexpr uint32_t T = 8u, Hq = 4u, Hkv = 2u, D = 128u;
+        constexpr uint32_t q_w = Hq * D, k_w = Hkv * D, v_w = Hkv * D;
+        constexpr uint32_t full_w = q_w + k_w + v_w + 192u;  // padded fused QKV projection row
+        std::vector<uint16_t> h_big(static_cast<size_t>(T) * full_w);
+        for (size_t i = 0; i < h_big.size(); ++i) {
+          h_big[i] = f32_to_bf16(det_val(91000u + i, 1.25f));
+        }
+        std::vector<uint16_t> h_q(static_cast<size_t>(T) * q_w),
+                              h_k(static_cast<size_t>(T) * k_w),
+                              h_v(static_cast<size_t>(T) * v_w);
+        for (uint32_t t = 0; t < T; ++t) {
+          const uint16_t* row = h_big.data() + static_cast<size_t>(t) * full_w;
+          std::memcpy(h_q.data() + t * q_w, row, q_w * 2u);
+          std::memcpy(h_k.data() + t * k_w, row + q_w, k_w * 2u);
+          std::memcpy(h_v.data() + t * v_w, row + q_w + k_w, v_w * 2u);
+        }
+        std::vector<uint16_t> h_gamma(k_w), h_cs(64u * D);
+        for (size_t i = 0; i < h_gamma.size(); ++i) h_gamma[i] = f32_to_bf16(0.5f + 0.01f * static_cast<float>(i % 32));
+        for (size_t i = 0; i < h_cs.size(); ++i) h_cs[i] = f32_to_bf16(det_val(92000u + i, 0.9f));
+        std::vector<int32_t> h_pos = {0, 3, 7, 12, 15, 21, 30, 44};
+        std::vector<int32_t> h_slots = {1, 5, -1, 17, 65, 66, 3, 127};
+
+        auto d_big = dev.alloc_hbm(h_big.size() * 2u);
+        auto d_q_c = dev.alloc_hbm(h_q.size() * 2u);
+        auto d_k_c = dev.alloc_hbm(h_k.size() * 2u);
+        auto d_v_c = dev.alloc_hbm(h_v.size() * 2u);
+        auto d_gam = dev.alloc_hbm(h_gamma.size() * 2u);
+        auto d_cs  = dev.alloc_hbm(h_cs.size() * 2u);
+        auto d_pos = dev.alloc_hbm(T * 4u);
+        auto d_sl  = dev.alloc_hbm(T * 4u);
+        dev.copy_h2d(d_big.addr(), h_big.data(), h_big.size() * 2u);
+        dev.copy_h2d(d_q_c.addr(), h_q.data(), h_q.size() * 2u);
+        dev.copy_h2d(d_k_c.addr(), h_k.data(), h_k.size() * 2u);
+        dev.copy_h2d(d_v_c.addr(), h_v.data(), h_v.size() * 2u);
+        dev.copy_h2d(d_gam.addr(), h_gamma.data(), h_gamma.size() * 2u);
+        dev.copy_h2d(d_cs.addr(),  h_cs.data(), h_cs.size() * 2u);
+        dev.copy_h2d(d_pos.addr(), h_pos.data(), T * 4u);
+        dev.copy_h2d(d_sl.addr(),  h_slots.data(), T * 4u);
+
+        const AddrRef a_q_s = d_big.addr();
+        const AddrRef a_k_s = d_big.addr() + static_cast<int64_t>(q_w) * 2ll;
+        const AddrRef a_v_s = d_big.addr() + static_cast<int64_t>(q_w + k_w) * 2ll;
+
+        auto cmp_bf16 = [&](const char* label, const Buffer& a, const Buffer& b, size_t elems) -> bool {
+          std::vector<uint16_t> ha(elems), hb(elems);
+          dev.copy_d2h(ha.data(), a.addr(), elems * 2u);
+          dev.copy_d2h(hb.data(), b.addr(), elems * 2u);
+          size_t diffs = 0u;
+          for (size_t i = 0; i < elems; ++i) if (ha[i] != hb[i]) ++diffs;
+          if (diffs != 0u) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "%s diffs=%zu/%zu", label, diffs, elems);
+            fail_msg("3g-strided-views", msg);
+            return false;
+          }
+          return true;
+        };
+
+        // (a) rms_norm, rms_norm_gated, gated_mul_add on strided [T, k_w]
+        auto d_o1 = dev.alloc_hbm(h_k.size() * 2u), d_o2 = dev.alloc_hbm(h_k.size() * 2u);
+        rms_norm(stream, cache, d_k_c.addr(), d_gam.addr(), d_o1.addr(), T, k_w, 1e-6f, 1.0f);
+        rms_norm(stream, cache, a_k_s, d_gam.addr(), d_o2.addr(), T, k_w, 1e-6f, 1.0f, full_w);
+        stream.sync();
+        bool ok = cmp_bf16("rms_norm", d_o1, d_o2, h_k.size());
+
+        rms_norm_gated(stream, cache, d_k_c.addr(), d_v_c.addr(), d_gam.addr(), d_o1.addr(),
+                       T, k_w, 1e-6f, false, true, false);
+        rms_norm_gated(stream, cache, a_k_s, a_v_s, d_gam.addr(), d_o2.addr(),
+                       T, k_w, 1e-6f, false, true, false, full_w, full_w);
+        stream.sync();
+        ok &= cmp_bf16("rms_norm_gated", d_o1, d_o2, h_k.size());
+
+        gated_mul_add(stream, cache, d_k_c.addr(), d_v_c.addr(), AddrRef{}, d_o1.addr(),
+                      T, k_w, true, false, DType::BF16, DType::BF16);
+        gated_mul_add(stream, cache, a_k_s, a_v_s, AddrRef{}, d_o2.addr(),
+                      T, k_w, true, false, DType::BF16, DType::BF16, full_w, full_w);
+        stream.sync();
+        ok &= cmp_bf16("gated_mul_add", d_o1, d_o2, h_k.size());
+
+        // (b) rotary_pos on strided q, k
+        auto d_qo1 = dev.alloc_hbm(h_q.size() * 2u), d_ko1 = dev.alloc_hbm(h_k.size() * 2u);
+        auto d_qo2 = dev.alloc_hbm(h_q.size() * 2u), d_ko2 = dev.alloc_hbm(h_k.size() * 2u);
+        rotary_pos(stream, cache, d_q_c.addr(), d_k_c.addr(), d_pos.addr(), d_cs.addr(),
+                   d_qo1.addr(), d_ko1.addr(), T, Hq, Hkv, D, D, 64u, true);
+        rotary_pos(stream, cache, a_q_s, a_k_s, d_pos.addr(), d_cs.addr(),
+                   d_qo2.addr(), d_ko2.addr(), T, Hq, Hkv, D, D, 64u, true, full_w, full_w);
+        stream.sync();
+        ok &= cmp_bf16("rotary_pos.q", d_qo1, d_qo2, h_q.size());
+        ok &= cmp_bf16("rotary_pos.k", d_ko1, d_ko2, h_k.size());
+
+        // (c) kv_store_inplace HND logical_slots on strided k, v
+        constexpr uint32_t max_sl = 128u, ps = 64u;
+        const size_t c_elems = static_cast<size_t>(max_sl) * Hkv * D;
+        auto d_kc1 = dev.alloc_hbm(c_elems * 2u), d_vc1 = dev.alloc_hbm(c_elems * 2u);
+        auto d_kc2 = dev.alloc_hbm(c_elems * 2u), d_vc2 = dev.alloc_hbm(c_elems * 2u);
+        dev.memset_u32(d_kc1.addr(), 0x11111111u, c_elems * 2u);
+        dev.memset_u32(d_vc1.addr(), 0x22222222u, c_elems * 2u);
+        dev.memset_u32(d_kc2.addr(), 0x11111111u, c_elems * 2u);
+        dev.memset_u32(d_vc2.addr(), 0x22222222u, c_elems * 2u);
+        kv_store_inplace(stream, cache, d_k_c.addr(), d_v_c.addr(), d_sl.addr(),
+                         d_kc1.addr(), d_vc1.addr(), T, Hkv, D, max_sl, KvLayout::HND, ps, true);
+        kv_store_inplace(stream, cache, a_k_s, a_v_s, d_sl.addr(),
+                         d_kc2.addr(), d_vc2.addr(), T, Hkv, D, max_sl, KvLayout::HND, ps, true,
+                         full_w, full_w);
+        stream.sync();
+        ok &= cmp_bf16("kv_store_inplace.k", d_kc1, d_kc2, c_elems);
+        ok &= cmp_bf16("kv_store_inplace.v", d_vc1, d_vc2, c_elems);
+        if (ok) {
+          std::printf("  [PASS] 3g-strided-views. Native TPC strided inputs (rms_norm/gated/rotary/kv_store, 0 diffs)\n");
+        }
       }
     }
 

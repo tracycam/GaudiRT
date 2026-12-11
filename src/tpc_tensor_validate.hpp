@@ -89,4 +89,36 @@ inline TensorDesc make_contiguous_tensor_desc(
   return td;
 }
 
+// Construct a validated strided TensorDesc (dims[0] fastest, strides in elements).
+inline TensorDesc make_strided_tensor_desc(
+    AddrRef addr, DType dt, Access access,
+    std::initializer_list<uint32_t> shape,
+    std::initializer_list<uint32_t> strides) {
+  if (shape.size() == 0u || shape.size() > 5u) {
+    throw std::invalid_argument("TensorDesc::strided: rank must be in [1, 5]");
+  }
+  if (strides.size() != shape.size()) {
+    throw std::invalid_argument("TensorDesc::strided: strides rank must match shape rank");
+  }
+  TensorDesc td{};
+  td.addr = addr;
+  td.dtype = dt;
+  td.access = access;
+  td.ndims = static_cast<uint32_t>(shape.size());
+
+  size_t i = 0u;
+  auto sit = strides.begin();
+  for (uint32_t d : shape) {
+    if (d == 0u) {
+      throw std::invalid_argument("TensorDesc::strided: dimension size must be > 0");
+    }
+    td.dims[i] = d;
+    td.strides[i] = *sit;
+    ++i;
+    ++sit;
+  }
+  (void)validate_tpc_tensor_desc(td);
+  return td;
+}
+
 }  // namespace gaudirt::detail

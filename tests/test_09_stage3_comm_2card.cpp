@@ -1819,7 +1819,7 @@ int main(int argc, char** argv) {
             compute1.begin_capture();
             AddrRef p_s = compute1.param_addr(d_s_reg.addr());
             AddrRef p_r = compute1.param_addr(d_r_reg.addr());
-            compute1.edma_copy(p_r, p_s, 256u);
+            compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
             // Static WQE overflow on out-of-place AllToAll must reject BEFORE require_disjoint().
             bool threw_a2a_wqe = false;
             try {

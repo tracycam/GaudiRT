@@ -12,6 +12,7 @@ using detail::check_tpc_dim_i32;
 using detail::checked_mul_u64;
 using detail::div_ceil;
 using detail::has_addr;
+using detail::make_2d_read_desc;
 using detail::make_2d_tile_launch;
 using detail::reject_same_domain_overlap;
 
@@ -55,7 +56,8 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
                            AddrRef query_start_loc, AddrRef cache_indices,
                            AddrRef has_initial_state,
                            AddrRef conv_state, AddrRef out,
-                           uint32_t num_tokens, uint32_t batch_size) {
+                           uint32_t num_tokens, uint32_t batch_size,
+                           uint32_t x_row_stride) {
   validate_conv1d_config(cfg, "causal_conv1d_prefill");
   check_tpc_dim_i32(num_tokens, "causal_conv1d_prefill", "num_tokens");
   check_tpc_dim_i32(batch_size, "causal_conv1d_prefill", "batch_size");
@@ -66,8 +68,11 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
   }
   const bool has_bias = has_addr(bias);
   const char* where = "causal_conv1d_prefill";
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, DType::BF16, cfg.dim, num_tokens, x_row_stride, where, "x_row_stride");
   const uint64_t w_esz = static_cast<uint64_t>(dtype_size(cfg.weight_dtype));
-  const uint64_t x_bytes = checked_mul_u64(checked_mul_u64(num_tokens, cfg.dim, where), 2ull, where);
+  const uint64_t x_bytes = static_cast<uint64_t>(x_desc.byte_span());
+  const uint64_t out_bytes = checked_mul_u64(checked_mul_u64(num_tokens, cfg.dim, where), 2ull, where);
   const uint64_t w_bytes = checked_mul_u64(checked_mul_u64(cfg.width, cfg.dim, where), w_esz, where);
   const uint64_t b_bytes = has_bias ? checked_mul_u64(cfg.dim, w_esz, where) : 0ull;
   const uint64_t qsl_bytes = checked_mul_u64(static_cast<uint64_t>(batch_size) + 1ull, 4ull, where);
@@ -76,7 +81,7 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
       checked_mul_u64(checked_mul_u64(cfg.num_slots, cfg.state_len, where), cfg.dim, where),
       2ull, where);
 
-  const AddrSpan s_out{"out", out, x_bytes};
+  const AddrSpan s_out{"out", out, out_bytes};
   const AddrSpan s_state{"conv_state", conv_state, st_bytes};
   const AddrSpan reads[] = {
       {"x", x, x_bytes},
@@ -106,7 +111,7 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
       SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
   };
   stream.tpc(kern,
-             {TensorDesc::read(x, DType::BF16, {cfg.dim, num_tokens}),
+             {x_desc,
               TensorDesc::read(weight, cfg.weight_dtype, {cfg.dim, cfg.width}),
               bias_desc,
               TensorDesc::read(query_start_loc, DType::INT32, {batch_size + 1u}),
@@ -123,7 +128,8 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
                           AddrRef x, AddrRef weight, AddrRef bias,
                           AddrRef state_indices,
                           AddrRef conv_state, AddrRef out,
-                          uint32_t batch_size) {
+                          uint32_t batch_size,
+                          uint32_t x_row_stride) {
   validate_conv1d_config(cfg, "causal_conv1d_update");
   check_tpc_dim_i32(batch_size, "causal_conv1d_update", "batch_size");
   if (!has_addr(x) || !has_addr(weight) || !has_addr(state_indices) ||
@@ -132,8 +138,11 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
   }
   const bool has_bias = has_addr(bias);
   const char* where = "causal_conv1d_update";
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, DType::BF16, cfg.dim, batch_size, x_row_stride, where, "x_row_stride");
   const uint64_t w_esz = static_cast<uint64_t>(dtype_size(cfg.weight_dtype));
-  const uint64_t x_bytes = checked_mul_u64(checked_mul_u64(batch_size, cfg.dim, where), 2ull, where);
+  const uint64_t x_bytes = static_cast<uint64_t>(x_desc.byte_span());
+  const uint64_t out_bytes = checked_mul_u64(checked_mul_u64(batch_size, cfg.dim, where), 2ull, where);
   const uint64_t w_bytes = checked_mul_u64(checked_mul_u64(cfg.width, cfg.dim, where), w_esz, where);
   const uint64_t b_bytes = has_bias ? checked_mul_u64(cfg.dim, w_esz, where) : 0ull;
   const uint64_t idx_bytes = checked_mul_u64(batch_size, 4ull, where);
@@ -141,7 +150,7 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
       checked_mul_u64(checked_mul_u64(cfg.num_slots, cfg.state_len, where), cfg.dim, where),
       2ull, where);
 
-  const AddrSpan s_out{"out", out, x_bytes};
+  const AddrSpan s_out{"out", out, out_bytes};
   const AddrSpan s_state{"conv_state", conv_state, st_bytes};
   const AddrSpan reads[] = {
       {"x", x, x_bytes},
@@ -169,7 +178,7 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
       SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
   };
   stream.tpc(kern,
-             {TensorDesc::read(x, DType::BF16, {cfg.dim, batch_size}),
+             {x_desc,
               TensorDesc::read(weight, cfg.weight_dtype, {cfg.dim, cfg.width}),
               bias_desc,
               TensorDesc::read(state_indices, DType::INT32, {batch_size}),

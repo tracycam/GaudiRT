@@ -17,8 +17,11 @@ using detail::div_ceil;
 using detail::dtype_tag;
 using detail::get_cached_spec;
 using detail::has_addr;
+using detail::make_2d_read_desc;
+using detail::make_3d_read_desc;
 using detail::make_row_launch;
 using detail::reject_same_domain_overlap;
+using detail::same_addr;
 
 namespace {
 
@@ -63,15 +66,13 @@ struct DeltaOperandSpans {
 
 DeltaOperandSpans build_delta_spans(const DeltaRuleConfig& cfg,
                                     AddrRef q, AddrRef k, AddrRef v,
+                                    uint64_t q_bytes, uint64_t k_bytes, uint64_t v_bytes,
                                     AddrRef log_decay, AddrRef beta,
                                     AddrRef query_start_loc, AddrRef cache_indices,
                                     AddrRef has_initial_state,
                                     AddrRef ssm_state, AddrRef out,
                                     uint32_t num_tokens, uint32_t batch_size,
                                     const char* where) {
-  const uint64_t qk_bytes = checked_mul_u64(
-      checked_mul_u64(checked_mul_u64(num_tokens, cfg.num_k_heads, where), cfg.head_k_dim, where),
-      2ull, where);
   const uint64_t vo_bytes = checked_mul_u64(
       checked_mul_u64(checked_mul_u64(num_tokens, cfg.num_v_heads, where), cfg.head_v_dim, where),
       2ull, where);
@@ -93,9 +94,9 @@ DeltaOperandSpans build_delta_spans(const DeltaRuleConfig& cfg,
       {"out", out, vo_bytes},
       {"ssm_state", ssm_state, st_bytes},
       {
-          {"q", q, qk_bytes},
-          {"k", k, qk_bytes},
-          {"v", v, vo_bytes},
+          {"q", q, q_bytes},
+          {"k", k, k_bytes},
+          {"v", v, v_bytes},
           {"log_decay", log_decay, dec_bytes},
           {"beta", beta, bet_bytes},
           {"query_start_loc", query_start_loc, qsl_bytes},
@@ -132,9 +133,11 @@ void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
                               AddrRef a_log, AddrRef dt_bias,
                               AddrRef out_log_decay, AddrRef out_beta,
                               uint32_t num_tokens, uint32_t num_v_heads,
-                              DType raw_dtype, DType param_dtype) {
-  check_tpc_dim_i32(num_tokens, "delta_rule_prepare_gates", "num_tokens");
-  check_tpc_dim_i32(num_v_heads, "delta_rule_prepare_gates", "num_v_heads");
+                              DType raw_dtype, DType param_dtype,
+                              uint32_t a_row_stride, uint32_t b_row_stride) {
+  const char* where = "delta_rule_prepare_gates";
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(num_v_heads, where, "num_v_heads");
   if ((raw_dtype != DType::FP32 && raw_dtype != DType::BF16) ||
       (param_dtype != DType::FP32 && param_dtype != DType::BF16)) {
     throw std::invalid_argument(
@@ -154,9 +157,59 @@ void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
     pb.output(beta, DType::FP32);
     return pb.build();
   });
+  if (a_row_stride == 0u && b_row_stride == 0u) {
+    launch_pointwise(stream, cache, spec,
+                     {a_raw, b_raw, a_log, dt_bias},
+                     {out_log_decay, out_beta},
+                     num_tokens, num_v_heads);
+    return;
+  }
+  if (!has_addr(a_raw) || !has_addr(b_raw) || !has_addr(a_log) ||
+      !has_addr(dt_bias) || !has_addr(out_log_decay) || !has_addr(out_beta)) {
+    throw std::invalid_argument("delta_rule_prepare_gates: null device address");
+  }
+  const TensorDesc a_desc =
+      make_2d_read_desc(a_raw, raw_dtype, num_v_heads, num_tokens, a_row_stride, where, "a_row_stride");
+  const TensorDesc b_desc =
+      make_2d_read_desc(b_raw, raw_dtype, num_v_heads, num_tokens, b_row_stride, where, "b_row_stride");
+  const TensorDesc alog_desc = TensorDesc::read(a_log, param_dtype, {num_v_heads});
+  const TensorDesc dtb_desc = TensorDesc::read(dt_bias, param_dtype, {num_v_heads});
+  const uint64_t out_bytes =
+      checked_mul_u64(checked_mul_u64(num_tokens, num_v_heads, where), 4ull, where);
+  const AddrSpan s_ld{"out_log_decay", out_log_decay, out_bytes};
+  const AddrSpan s_bt{"out_beta", out_beta, out_bytes};
+  reject_same_domain_overlap(s_ld, s_bt, where);
+  const bool a_contig = (a_desc.strides[1] == num_v_heads || num_tokens == 1u);
+  const bool b_contig = (b_desc.strides[1] == num_v_heads || num_tokens == 1u);
+  const AddrSpan s_a{"a_raw", a_raw, a_desc.byte_span()};
+  const AddrSpan s_b{"b_raw", b_raw, b_desc.byte_span()};
+  const AddrSpan s_alog{"a_log", a_log, alog_desc.byte_span()};
+  const AddrSpan s_dtb{"dt_bias", dt_bias, dtb_desc.byte_span()};
+  auto resolve_out_access = [&](const AddrSpan& sout) -> Access {
+    reject_same_domain_overlap(sout, s_alog, where);
+    reject_same_domain_overlap(sout, s_dtb, where);
+    Access acc = Access::Write;
+    const auto check_in = [&](const AddrSpan& sin, bool contig) {
+      bool exact = false;
+      if (!detail::same_domain_ranges_overlap(sout.addr, sout.bytes, sin.addr, sin.bytes, &exact)) {
+        return;
+      }
+      if (!(exact && contig && raw_dtype == DType::FP32)) {
+        throw std::invalid_argument(
+            "delta_rule_prepare_gates: unsafe output/input aliasing with strided or mismatched dtype");
+      }
+      acc = Access::ReadWrite;
+    };
+    check_in(s_a, a_contig);
+    check_in(s_b, b_contig);
+    return acc;
+  };
+  const Access ld_acc = resolve_out_access(s_ld);
+  const Access bt_acc = resolve_out_access(s_bt);
   launch_pointwise(stream, cache, spec,
-                   {a_raw, b_raw, a_log, dt_bias},
-                   {out_log_decay, out_beta},
+                   {a_desc, b_desc, alog_desc, dtb_desc},
+                   {TensorDesc::contiguous(out_log_decay, DType::FP32, ld_acc, {num_v_heads, num_tokens}),
+                    TensorDesc::contiguous(out_beta, DType::FP32, bt_acc, {num_v_heads, num_tokens})},
                    num_tokens, num_v_heads);
 }
 
@@ -167,19 +220,29 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
                           AddrRef query_start_loc, AddrRef cache_indices,
                           AddrRef has_initial_state,
                           AddrRef ssm_state, AddrRef out,
-                          uint32_t num_tokens, uint32_t batch_size) {
-  validate_delta_config(cfg, "delta_rule_recurrent");
-  check_tpc_dim_i32(num_tokens, "delta_rule_recurrent", "num_tokens");
-  check_tpc_dim_i32(batch_size, "delta_rule_recurrent", "batch_size");
+                          uint32_t num_tokens, uint32_t batch_size,
+                          uint32_t q_tok_stride, uint32_t k_tok_stride,
+                          uint32_t v_tok_stride) {
+  const char* where = "delta_rule_recurrent";
+  validate_delta_config(cfg, where);
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(batch_size, where, "batch_size");
   if (!has_addr(q) || !has_addr(k) || !has_addr(v) || !has_addr(log_decay) ||
       !has_addr(beta) || !has_addr(query_start_loc) || !has_addr(cache_indices) ||
       !has_addr(has_initial_state) || !has_addr(ssm_state) || !has_addr(out)) {
     throw std::invalid_argument("delta_rule_recurrent: null device address");
   }
+  const TensorDesc d_q = make_3d_read_desc(
+      q, DType::BF16, cfg.head_k_dim, cfg.num_k_heads, num_tokens, q_tok_stride, where, "q_tok_stride");
+  const TensorDesc d_k = make_3d_read_desc(
+      k, DType::BF16, cfg.head_k_dim, cfg.num_k_heads, num_tokens, k_tok_stride, where, "k_tok_stride");
+  const TensorDesc d_v = make_3d_read_desc(
+      v, DType::BF16, cfg.head_v_dim, cfg.num_v_heads, num_tokens, v_tok_stride, where, "v_tok_stride");
   const DeltaOperandSpans spans = build_delta_spans(
-      cfg, q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state,
-      ssm_state, out, num_tokens, batch_size, "delta_rule_recurrent");
-  validate_delta_same_domain(spans, "delta_rule_recurrent");
+      cfg, q, k, v, d_q.byte_span(), d_k.byte_span(), d_v.byte_span(),
+      log_decay, beta, query_start_loc, cache_indices, has_initial_state,
+      ssm_state, out, num_tokens, batch_size, where);
+  validate_delta_same_domain(spans, where);
 
   const float eff_q_scale = cfg.q_scale.has_value()
       ? *cfg.q_scale
@@ -190,7 +253,7 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
   const uint32_t v_blocks = ((cfg.head_v_dim % 128u) == 0u) ? (cfg.head_v_dim / 128u) : 1u;
   const uint64_t total_work64 =
       static_cast<uint64_t>(batch_size) * cfg.num_v_heads * v_blocks;
-  check_tpc_dim_i32(total_work64, "delta_rule_recurrent", "total_work");
+  check_tpc_dim_i32(total_work64, where, "total_work");
 
   const TensorDesc decay_desc = (cfg.decay_mode == DeltaDecayMode::PerKey)
       ? TensorDesc::read(log_decay, DType::FP32, {cfg.head_k_dim, cfg.num_v_heads, num_tokens})
@@ -207,9 +270,9 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
       SrfArg(v_blocks),
   };
   stream.tpc(kern,
-             {TensorDesc::read(q, DType::BF16, {cfg.head_k_dim, cfg.num_k_heads, num_tokens}),
-              TensorDesc::read(k, DType::BF16, {cfg.head_k_dim, cfg.num_k_heads, num_tokens}),
-              TensorDesc::read(v, DType::BF16, {cfg.head_v_dim, cfg.num_v_heads, num_tokens}),
+             {d_q,
+              d_k,
+              d_v,
               decay_desc,
               TensorDesc::read(beta, DType::FP32, {cfg.num_v_heads, num_tokens}),
               TensorDesc::read(query_start_loc, DType::INT32, {batch_size + 1u}),
@@ -227,9 +290,12 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
                            AddrRef log_decay, AddrRef beta,
                            AddrRef query_start_loc, AddrRef cache_indices,
                            AddrRef has_initial_state,
-                           AddrRef ssm_state, AddrRef out) {
+                           AddrRef ssm_state, AddrRef out,
+                           uint32_t q_tok_stride, uint32_t k_tok_stride,
+                           uint32_t v_tok_stride) {
+  const char* where = "delta_rule_prefill_wy";
   const DeltaRuleConfig& cfg = plan.cfg;
-  validate_delta_config(cfg, "delta_rule_prefill_wy");
+  validate_delta_config(cfg, where);
   if (cfg.decay_mode != DeltaDecayMode::Scalar) {
     throw std::invalid_argument(
         "delta_rule_prefill_wy: supports DeltaDecayMode::Scalar only");
@@ -238,8 +304,8 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
     throw std::invalid_argument(
         "delta_rule_prefill_wy: head_k_dim must be a multiple of 8 in [8, 128]");
   }
-  check_tpc_dim_i32(plan.num_tokens, "delta_rule_prefill_wy", "num_tokens");
-  check_tpc_dim_i32(plan.batch_size, "delta_rule_prefill_wy", "batch_size");
+  check_tpc_dim_i32(plan.num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(plan.batch_size, where, "batch_size");
   if (plan.num_chunks == 0u || plan.stripe_k_heads == 0u || plan.stripe_chunks == 0u ||
       plan.sram_workspace_bytes == 0u ||
       plan.total_tpc_ops == 0u || plan.total_mme_ops == 0u ||
@@ -253,11 +319,6 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
       !has_addr(has_initial_state) || !has_addr(ssm_state) || !has_addr(out)) {
     throw std::invalid_argument("delta_rule_prefill_wy: null device address");
   }
-  const DeltaOperandSpans spans = build_delta_spans(
-      cfg, q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state,
-      ssm_state, out, plan.num_tokens, plan.batch_size, "delta_rule_prefill_wy");
-  validate_delta_same_domain(spans, "delta_rule_prefill_wy");
-
   const uint32_t K = cfg.head_k_dim;
   const uint32_t V = cfg.head_v_dim;
   const uint32_t H_k = cfg.num_k_heads;
@@ -265,6 +326,17 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
   const uint32_t gqa = plan.gqa_ratio;
   const uint32_t T = plan.num_tokens;
   const uint32_t B = plan.batch_size;
+  const TensorDesc d_q = make_3d_read_desc(
+      q, DType::BF16, K, H_k, T, q_tok_stride, where, "q_tok_stride");
+  const TensorDesc d_k = make_3d_read_desc(
+      k, DType::BF16, K, H_k, T, k_tok_stride, where, "k_tok_stride");
+  const TensorDesc d_v = make_3d_read_desc(
+      v, DType::BF16, V, H_v, T, v_tok_stride, where, "v_tok_stride");
+  const DeltaOperandSpans spans = build_delta_spans(
+      cfg, q, k, v, d_q.byte_span(), d_k.byte_span(), d_v.byte_span(),
+      log_decay, beta, query_start_loc, cache_indices, has_initial_state,
+      ssm_state, out, T, B, where);
+  validate_delta_same_domain(spans, where);
   constexpr uint32_t C = kDeltaWyChunkSize;
   const uint32_t v_tiles = div_ceil(V, 8u);
   const uint32_t v_blks = div_ceil(V, 64u);
@@ -331,9 +403,6 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
   // (e.g. pout vs pssm or multi-stripe pout vs pv) are rejected at GraphExec::launch().
   register_delta_capture_disjoint(stream, spans);
 
-  const TensorDesc d_q   = TensorDesc::read(q, DType::BF16, {K, H_k, T});
-  const TensorDesc d_k   = TensorDesc::read(k, DType::BF16, {K, H_k, T});
-  const TensorDesc d_v   = TensorDesc::read(v, DType::BF16, {V, H_v, T});
   const TensorDesc d_dec = TensorDesc::read(log_decay, DType::FP32, {H_v, T});
   const TensorDesc d_bet = TensorDesc::read(beta, DType::FP32, {H_v, T});
   const TensorDesc d_qsl = TensorDesc::read(query_start_loc, DType::INT32, {B + 1u});

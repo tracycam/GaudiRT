@@ -112,7 +112,9 @@ void gated_mul_add(Stream& stream, KernelCache& cache,
                    bool sigmoid_gate = true,
                    bool gate_is_row_scalar = false,
                    DType dtype = DType::BF16,
-                   DType gate_dtype = DType::BF16);
+                   DType gate_dtype = DType::BF16,
+                   uint32_t x_row_stride = 0u,
+                   uint32_t gate_row_stride = 0u);
 
 // Fused FP8 GEMM dequant / epilogue:
 //   out = x * [row_scale] * [col_scale] + [bias] + [residual]
@@ -237,7 +239,8 @@ void row_topk(Stream& stream, KernelCache& cache,
 void rms_norm(Stream& stream, KernelCache& cache,
               AddrRef x, AddrRef gamma, AddrRef out,
               uint32_t rows, uint32_t cols,
-              float eps = 1e-6f, float weight_offset = 0.0f);
+              float eps = 1e-6f, float weight_offset = 0.0f,
+              uint32_t x_row_stride = 0u);
 
 // BF16 Fused Residual-Add + RMSNorm:
 //   residual_out = bf16(x + residual), norm_out = rms_norm(residual_out, gamma)
@@ -255,7 +258,9 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
                     float eps = 1e-6f,
                     bool sigmoid_gate = false,
                     bool norm_before_gate = true,
-                    bool gamma_f32 = false);
+                    bool gamma_f32 = false,
+                    uint32_t x_row_stride = 0u,
+                    uint32_t gate_row_stride = 0u);
 
 // Fast per-row dynamic FP8_143 quantization (32 KiB VLM 1-pass for cols <= 16384).
 void fp8_row_quant(Stream& stream, KernelCache& cache,
@@ -276,7 +281,9 @@ void rotary_pos(Stream& stream, KernelCache& cache,
                 uint32_t num_q_heads, uint32_t num_kv_heads,
                 uint32_t head_dim, uint32_t rotary_dim,
                 uint32_t max_pos,
-                bool is_neox = true);
+                bool is_neox = true,
+                uint32_t q_tok_stride = 0u,
+                uint32_t k_tok_stride = 0u);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
@@ -298,7 +305,9 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       uint32_t head_dim, uint32_t max_slots,
                       KvLayout kv_layout = KvLayout::NHD,
                       uint32_t page_size = 0,
-                      bool logical_slots = false);
+                      bool logical_slots = false,
+                      uint32_t k_tok_stride = 0u,
+                      uint32_t v_tok_stride = 0u);
 
 // 3D Head-major KV gather: pool[capacity, head_dim] + indices[batch, kv_len] -> out[batch, kv_len, head_dim].
 // `kv_len` must be a multiple of 64; `head_dim` in {64, 128, 256}.
@@ -563,7 +572,8 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
                            AddrRef query_start_loc, AddrRef cache_indices,
                            AddrRef has_initial_state,
                            AddrRef conv_state, AddrRef out,
-                           uint32_t num_tokens, uint32_t batch_size);
+                           uint32_t num_tokens, uint32_t batch_size,
+                           uint32_t x_row_stride = 0u);
 
 // Single-step decode causal Conv1d with true in-place conv_state left-shift & update:
 //   state_indices : [batch_size] INT32 (slot ID per request)
@@ -572,7 +582,8 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
                           AddrRef x, AddrRef weight, AddrRef bias,
                           AddrRef state_indices,
                           AddrRef conv_state, AddrRef out,
-                          uint32_t batch_size);
+                          uint32_t batch_size,
+                          uint32_t x_row_stride = 0u);
 
 // =============================================================================
 // Stage 2.5b: Unified DeltaRule Linear Attention (Scalar GDN & PerKey KDA)
@@ -591,7 +602,9 @@ void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
                               AddrRef out_log_decay, AddrRef out_beta,
                               uint32_t num_tokens, uint32_t num_v_heads,
                               DType raw_dtype = DType::FP32,
-                              DType param_dtype = DType::BF16);
+                              DType param_dtype = DType::BF16,
+                              uint32_t a_row_stride = 0u,
+                              uint32_t b_row_stride = 0u);
 
 // Unified variable-length DeltaRule token-by-token recurrence (Scalar GDN & PerKey KDA):
 //   q, k              : [num_tokens, num_k_heads, head_k_dim] BF16
@@ -616,7 +629,10 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
                           AddrRef query_start_loc, AddrRef cache_indices,
                           AddrRef has_initial_state,
                           AddrRef ssm_state, AddrRef out,
-                          uint32_t num_tokens, uint32_t batch_size);
+                          uint32_t num_tokens, uint32_t batch_size,
+                          uint32_t q_tok_stride = 0u,
+                          uint32_t k_tok_stride = 0u,
+                          uint32_t v_tok_stride = 0u);
 
 // 48 MiB SRAM + 2xMME Scalar WY Chunked Prefill (C = 64, DeltaDecayMode::Scalar).
 // Uses the exact same tensor layouts, varlen sequence isolation, and true in-place
@@ -628,6 +644,9 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
                            AddrRef log_decay, AddrRef beta,
                            AddrRef query_start_loc, AddrRef cache_indices,
                            AddrRef has_initial_state,
-                           AddrRef ssm_state, AddrRef out);
+                           AddrRef ssm_state, AddrRef out,
+                           uint32_t q_tok_stride = 0u,
+                           uint32_t k_tok_stride = 0u,
+                           uint32_t v_tok_stride = 0u);
 
 }  // namespace gaudirt::ops

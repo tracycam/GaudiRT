@@ -2137,6 +2137,164 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
   }
 }
 
+void run_strided_view_parity_tests(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n[4] Native Hardware TPC Strided Input View Parity (Conv1d + Gates + DeltaRule)...\n");
+  constexpr uint32_t T = 8u, B = 2u, Hk = 4u, Hv = 8u, K = 128u, V = 128u;
+  constexpr uint32_t q_w = Hk * K, k_w = Hk * K, v_w = Hv * V;
+  constexpr uint32_t conv_w = q_w + k_w + v_w;
+  constexpr uint32_t qkvz_w = conv_w + v_w;  // Fused [q | k | v | z] projection
+
+  std::vector<uint16_t> h_qkvz(static_cast<size_t>(T) * qkvz_w);
+  for (size_t i = 0; i < h_qkvz.size(); ++i) {
+    h_qkvz[i] = f32_to_bf16(0.05f * static_cast<float>((static_cast<int>(i * 37u) % 29) - 14));
+  }
+  std::vector<uint16_t> h_conv(static_cast<size_t>(T) * conv_w);
+  std::vector<uint16_t> h_q(static_cast<size_t>(T) * q_w),
+                        h_k(static_cast<size_t>(T) * k_w),
+                        h_v(static_cast<size_t>(T) * v_w);
+  for (uint32_t t = 0; t < T; ++t) {
+    const uint16_t* row = h_qkvz.data() + static_cast<size_t>(t) * qkvz_w;
+    std::memcpy(h_conv.data() + t * conv_w, row, conv_w * 2u);
+    std::memcpy(h_q.data() + t * q_w, row, q_w * 2u);
+    std::memcpy(h_k.data() + t * k_w, row + q_w, k_w * 2u);
+    std::memcpy(h_v.data() + t * v_w, row + q_w + k_w, v_w * 2u);
+  }
+  std::vector<uint16_t> h_ba(static_cast<size_t>(T) * 2u * Hv),
+                        h_b(static_cast<size_t>(T) * Hv),
+                        h_a(static_cast<size_t>(T) * Hv);
+  for (size_t i = 0; i < h_ba.size(); ++i) {
+    h_ba[i] = f32_to_bf16(0.1f * static_cast<float>((static_cast<int>(i * 17u) % 21) - 10));
+  }
+  for (uint32_t t = 0; t < T; ++t) {
+    std::memcpy(h_b.data() + t * Hv, h_ba.data() + t * 2u * Hv, Hv * 2u);
+    std::memcpy(h_a.data() + t * Hv, h_ba.data() + t * 2u * Hv + Hv, Hv * 2u);
+  }
+  std::vector<float> h_alog(Hv, -1.5f), h_dtbias(Hv, 0.25f);
+  std::vector<uint16_t> h_cw(4u * conv_w);
+  for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = f32_to_bf16(0.125f * static_cast<float>((i % 7) + 1));
+
+  auto d_qkvz = dev.alloc_hbm(h_qkvz.size() * 2u, 256);
+  auto d_conv = dev.alloc_hbm(h_conv.size() * 2u, 256);
+  auto d_q_c  = dev.alloc_hbm(h_q.size() * 2u, 256);
+  auto d_k_c  = dev.alloc_hbm(h_k.size() * 2u, 256);
+  auto d_v_c  = dev.alloc_hbm(h_v.size() * 2u, 256);
+  auto d_ba   = dev.alloc_hbm(h_ba.size() * 2u, 256);
+  auto d_b_c  = dev.alloc_hbm(h_b.size() * 2u, 256);
+  auto d_a_c  = dev.alloc_hbm(h_a.size() * 2u, 256);
+  auto d_alog = dev.alloc_hbm(Hv * 4u, 256);
+  auto d_dtb  = dev.alloc_hbm(Hv * 4u, 256);
+  auto d_cw   = dev.alloc_hbm(h_cw.size() * 2u, 256);
+  dev.copy_h2d(d_qkvz.dev_addr, h_qkvz.data(), h_qkvz.size() * 2u);
+  dev.copy_h2d(d_conv.dev_addr, h_conv.data(), h_conv.size() * 2u);
+  dev.copy_h2d(d_q_c.dev_addr,  h_q.data(), h_q.size() * 2u);
+  dev.copy_h2d(d_k_c.dev_addr,  h_k.data(), h_k.size() * 2u);
+  dev.copy_h2d(d_v_c.dev_addr,  h_v.data(), h_v.size() * 2u);
+  dev.copy_h2d(d_ba.dev_addr,   h_ba.data(), h_ba.size() * 2u);
+  dev.copy_h2d(d_b_c.dev_addr,  h_b.data(), h_b.size() * 2u);
+  dev.copy_h2d(d_a_c.dev_addr,  h_a.data(), h_a.size() * 2u);
+  dev.copy_h2d(d_alog.dev_addr, h_alog.data(), Hv * 4u);
+  dev.copy_h2d(d_dtb.dev_addr,  h_dtbias.data(), Hv * 4u);
+  dev.copy_h2d(d_cw.dev_addr,   h_cw.data(), h_cw.size() * 2u);
+
+  auto check_exact_bytes = [&](const char* label, const Buffer& a, const Buffer& b, size_t nbytes) {
+    std::vector<uint8_t> ha(nbytes), hb(nbytes);
+    dev.copy_d2h(ha.data(), a.dev_addr, nbytes);
+    dev.copy_d2h(hb.data(), b.dev_addr, nbytes);
+    if (std::memcmp(ha.data(), hb.data(), nbytes) != 0) {
+      fail_msg(label, "strided output differed from contiguous reference");
+    } else {
+      std::printf("  [PASS] %-44s (0 bit diffs vs contiguous)\n", label);
+    }
+  };
+
+  // 4a. causal_conv1d_update & prefill on strided mixed_qkv from [T, qkvz_w]
+  CausalConv1dConfig ccfg{};
+  ccfg.dim = conv_w; ccfg.width = 4u; ccfg.state_len = 3u; ccfg.num_slots = T;
+  ccfg.apply_silu = true; ccfg.weight_dtype = DType::BF16;
+  std::vector<int32_t> h_upd_idx = {0, 1, 2, 3, 4, 5, 6, 7};
+  auto d_uidx = dev.alloc_hbm(T * 4u, 256);
+  dev.copy_h2d(d_uidx.dev_addr, h_upd_idx.data(), T * 4u);
+  const size_t cst_bytes = static_cast<size_t>(T) * 3u * conv_w * 2u;
+  auto d_cst1 = dev.alloc_hbm(cst_bytes, 256), d_cst2 = dev.alloc_hbm(cst_bytes, 256);
+  auto d_co1 = dev.alloc_hbm(h_conv.size() * 2u, 256), d_co2 = dev.alloc_hbm(h_conv.size() * 2u, 256);
+  dev.memset_u32(d_cst1.dev_addr, 0u, cst_bytes);
+  dev.memset_u32(d_cst2.dev_addr, 0u, cst_bytes);
+  causal_conv1d_update(stream, cache, ccfg, d_conv.dev_addr, d_cw.dev_addr, AddrRef{},
+                       d_uidx.dev_addr, d_cst1.dev_addr, d_co1.dev_addr, T);
+  causal_conv1d_update(stream, cache, ccfg, d_qkvz.dev_addr, d_cw.dev_addr, AddrRef{},
+                       d_uidx.dev_addr, d_cst2.dev_addr, d_co2.dev_addr, T, qkvz_w);
+  stream.sync();
+  check_exact_bytes("4a. causal_conv1d_update strided x", d_co1, d_co2, h_conv.size() * 2u);
+  check_exact_bytes("4a. causal_conv1d_update strided state", d_cst1, d_cst2, cst_bytes);
+
+  const int32_t qsl[3] = {0, 3, static_cast<int32_t>(T)};
+  const int32_t cidx[2] = {1, 4};
+  const int32_t hini[2] = {0, 1};
+  auto d_qsl = dev.alloc_hbm(12, 256), d_cidx = dev.alloc_hbm(8, 256), d_hini = dev.alloc_hbm(8, 256);
+  dev.copy_h2d(d_qsl.dev_addr, qsl, 12);
+  dev.copy_h2d(d_cidx.dev_addr, cidx, 8);
+  dev.copy_h2d(d_hini.dev_addr, hini, 8);
+  causal_conv1d_prefill(stream, cache, ccfg, d_conv.dev_addr, d_cw.dev_addr, AddrRef{},
+                        d_qsl.dev_addr, d_cidx.dev_addr, d_hini.dev_addr,
+                        d_cst1.dev_addr, d_co1.dev_addr, T, B);
+  causal_conv1d_prefill(stream, cache, ccfg, d_qkvz.dev_addr, d_cw.dev_addr, AddrRef{},
+                        d_qsl.dev_addr, d_cidx.dev_addr, d_hini.dev_addr,
+                        d_cst2.dev_addr, d_co2.dev_addr, T, B, qkvz_w);
+  stream.sync();
+  check_exact_bytes("4b. causal_conv1d_prefill strided x", d_co1, d_co2, h_conv.size() * 2u);
+
+  // 4c. delta_rule_prepare_gates on strided a, b from [T, 2*Hv]
+  auto d_ld1 = dev.alloc_hbm(T * Hv * 4u, 256), d_bt1 = dev.alloc_hbm(T * Hv * 4u, 256);
+  auto d_ld2 = dev.alloc_hbm(T * Hv * 4u, 256), d_bt2 = dev.alloc_hbm(T * Hv * 4u, 256);
+  delta_rule_prepare_gates(stream, cache, d_a_c.dev_addr, d_b_c.dev_addr,
+                           d_alog.dev_addr, d_dtb.dev_addr, d_ld1.dev_addr, d_bt1.dev_addr,
+                           T, Hv, DType::BF16, DType::FP32);
+  delta_rule_prepare_gates(stream, cache,
+                           d_ba.addr() + static_cast<int64_t>(Hv) * 2ll, d_ba.addr(),
+                           d_alog.dev_addr, d_dtb.dev_addr, d_ld2.dev_addr, d_bt2.dev_addr,
+                           T, Hv, DType::BF16, DType::FP32, 2u * Hv, 2u * Hv);
+  stream.sync();
+  check_exact_bytes("4c. delta_rule_prepare_gates strided ld", d_ld1, d_ld2, T * Hv * 4u);
+  check_exact_bytes("4c. delta_rule_prepare_gates strided beta", d_bt1, d_bt2, T * Hv * 4u);
+
+  // 4d. delta_rule_recurrent & delta_rule_prefill_wy on strided q, k, v from [T, qkvz_w]
+  DeltaRuleConfig dcfg{};
+  dcfg.num_k_heads = Hk; dcfg.num_v_heads = Hv; dcfg.head_k_dim = K; dcfg.head_v_dim = V;
+  dcfg.num_slots = 8u; dcfg.decay_mode = DeltaDecayMode::Scalar; dcfg.state_dtype = DType::FP32;
+  const size_t ssm_bytes = static_cast<size_t>(dcfg.num_slots) * Hv * V * K * 4u;
+  auto d_s1 = dev.alloc_hbm(ssm_bytes, 256), d_s2 = dev.alloc_hbm(ssm_bytes, 256);
+  auto d_o1 = dev.alloc_hbm(h_v.size() * 2u, 256), d_o2 = dev.alloc_hbm(h_v.size() * 2u, 256);
+  dev.memset_u32(d_s1.dev_addr, 0u, ssm_bytes);
+  dev.memset_u32(d_s2.dev_addr, 0u, ssm_bytes);
+  const AddrRef aq_s = d_qkvz.addr();
+  const AddrRef ak_s = d_qkvz.addr() + static_cast<int64_t>(q_w) * 2ll;
+  const AddrRef av_s = d_qkvz.addr() + static_cast<int64_t>(q_w + k_w) * 2ll;
+
+  delta_rule_recurrent(stream, cache, dcfg, d_q_c.addr(), d_k_c.addr(), d_v_c.addr(),
+                       d_ld1.addr(), d_bt1.addr(), d_qsl.addr(), d_cidx.addr(), d_hini.addr(),
+                       d_s1.addr(), d_o1.addr(), T, B);
+  delta_rule_recurrent(stream, cache, dcfg, aq_s, ak_s, av_s,
+                       d_ld1.addr(), d_bt1.addr(), d_qsl.addr(), d_cidx.addr(), d_hini.addr(),
+                       d_s2.addr(), d_o2.addr(), T, B, qkvz_w, qkvz_w, qkvz_w);
+  stream.sync();
+  check_exact_bytes("4d. delta_rule_recurrent strided q/k/v", d_o1, d_o2, h_v.size() * 2u);
+  check_exact_bytes("4d. delta_rule_recurrent strided ssm", d_s1, d_s2, ssm_bytes);
+
+  SramArena sram = dev.sram_arena();
+  const auto plan = DeltaRulePlan::plan(dcfg, T, B, sram.remaining());
+  dev.memset_u32(d_s1.dev_addr, 0u, ssm_bytes);
+  dev.memset_u32(d_s2.dev_addr, 0u, ssm_bytes);
+  delta_rule_prefill_wy(stream, cache, sram, plan, d_q_c.addr(), d_k_c.addr(), d_v_c.addr(),
+                        d_ld1.addr(), d_bt1.addr(), d_qsl.addr(), d_cidx.addr(), d_hini.addr(),
+                        d_s1.addr(), d_o1.addr());
+  delta_rule_prefill_wy(stream, cache, sram, plan, aq_s, ak_s, av_s,
+                        d_ld1.addr(), d_bt1.addr(), d_qsl.addr(), d_cidx.addr(), d_hini.addr(),
+                        d_s2.addr(), d_o2.addr(), qkvz_w, qkvz_w, qkvz_w);
+  stream.sync();
+  check_exact_bytes("4e. delta_rule_prefill_wy strided q/k/v", d_o1, d_o2, h_v.size() * 2u);
+  check_exact_bytes("4e. delta_rule_prefill_wy strided ssm", d_s1, d_s2, ssm_bytes);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2150,6 +2308,7 @@ int main(int argc, char** argv) {
   run_conv1d_tests(*dev, stream, cache);
   run_delta_recurrent_tests(*dev, stream, cache);
   run_delta_wy_prefill_tests(*dev, stream, cache);
+  run_strided_view_parity_tests(*dev, stream, cache);
 
   if (g_fails != 0) {
     std::printf("\n=== TEST 08 FAILED (%d failures) ===\n", g_fails);

@@ -402,6 +402,60 @@ VId v_softplus_f32_safe(VliwBlock& b, VId x, float beta, float threshold) {
   return b.v_sel_bi(VpuOp::SelGrt, OpType::F32, z, float_to_u32(threshold), x, sp);
 }
 
+namespace {
+
+VId v_sincos_f32_safe(VliwBlock& b, VId x, bool is_cos) {
+  // 0-LUT pure-VPU sin/cos with 4-part Cody-Waite pi/2 reduction (5/5/6/23 sig bits):
+  //   c0 =  25 / 16            (0x3fc80000)
+  //   c1 =  17 / 2048          (0x3c080000)
+  //   c2 = -37 / 8388608       (0xb6940000)
+  //   c3 = -4.37113882867e-8   (0xb33bbd2e; sum - pi/2 = 1.8e-15)
+  // Exact k*c0, k*c1, k*c2 up to |k| < 2^18 (|x| <= 411,774) and <= 2.7 ULP up to 1M.
+  constexpr float kTwoOverPi = 0.63661977236758134308f;
+  constexpr float kHalfPi0 = 1.5625f;
+  constexpr float kHalfPi1 = 8.30078125e-03f;
+  constexpr float kHalfPi2 = -4.41074371337890625e-06f;
+  constexpr float kHalfPi3 = -4.3711388286737928865e-08f;
+
+  VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
+  VId xc = b.v_sel_bi(VpuOp::SelLess, OpType::U32, xabs, 0x7f800000u, x, b.v_const_f32(0.0f));
+
+  VId k = b.v_convert_f32_to_i32(b.v_mul_f32_imm(xc, kTwoOverPi));
+  VId kf = b.v_convert_i32_to_f32(k);
+  VId r = b.v_mac_f32_imm(xc, kf, -kHalfPi0);
+  r = b.v_mac_f32_imm(r, kf, -kHalfPi1);
+  r = b.v_mac_f32_imm(r, kf, -kHalfPi2);
+  r = b.v_mac_f32_imm(r, kf, -kHalfPi3);
+
+  VId r2 = b.v_mul_f32(r, r);
+  VId sp = b.v_mac_f32_imm(b.v_const_fresh_f32(8.3321608736e-3f), r2, -1.9515295891e-4f);
+  sp = b.v_mac_f32(b.v_const_fresh_f32(-1.6666654611e-1f), sp, r2);
+  VId sin_r = b.v_mac_f32(r, b.v_mul_f32(r, r2), sp);
+
+  VId cp = b.v_mac_f32_imm(b.v_const_fresh_f32(-1.3887316255e-3f), r2, 2.4433157118e-5f);
+  cp = b.v_mac_f32(b.v_const_fresh_f32(4.1666645683e-2f), cp, r2);
+  cp = b.v_mac_f32(b.v_const_fresh_f32(-0.5f), cp, r2);
+  VId cos_r = b.v_mac_f32(b.v_const_fresh_f32(1.0f), cp, r2);
+
+  VId k_eff = is_cos ? b.v_add_i32_imm(k, 1) : k;
+  VId q0 = b.v_and_u32_imm(k_eff, 1u);
+  VId sign = b.v_shl_i32_imm(b.v_and_u32_imm(k_eff, 2u), 30u);
+  VId mag = b.v_sel_bi(VpuOp::SelEq, OpType::I32, q0, 0u, sin_r, cos_r);
+  VId out = b.v_xor_u32(mag, sign);
+
+  if (!is_cos) {
+    out = b.v_sel_bi(VpuOp::SelEq, OpType::U32, xabs, 0u, x, out);
+  }
+  out = b.v_sel_bi(VpuOp::SelEq, OpType::U32, xabs, 0x7f800000u,
+                   b.v_const_u32(0x7fc00000u, OpType::F32), out);
+  return b.v_sel_bi(VpuOp::SelGrt, OpType::U32, xabs, 0x7f800000u, x, out);
+}
+
+}  // namespace
+
+VId v_sin_f32_safe(VliwBlock& b, VId x) { return v_sincos_f32_safe(b, x, false); }
+VId v_cos_f32_safe(VliwBlock& b, VId x) { return v_sincos_f32_safe(b, x, true); }
+
 VId v_round_f32_to_e4m3(VliwBlock& b, VId x, float max_val) {
   // Exact mirror of tpc_round_f32_to_e4m3 (tpc_math_safe.h lines 218-230).
   VId sign = b.v_and_u32_imm(x, 0x80000000u);

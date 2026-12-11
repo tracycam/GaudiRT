@@ -51,6 +51,8 @@ VId v_silu_f32_safe(VliwBlock& b, VId x);
 VId v_gelu_tanh_f32_safe(VliwBlock& b, VId x);
 VId v_gelu_erf_f32_safe(VliwBlock& b, VId x);
 VId v_softplus_f32_safe(VliwBlock& b, VId x, float beta = 1.0f, float threshold = 20.0f);
+VId v_sin_f32_safe(VliwBlock& b, VId x);
+VId v_cos_f32_safe(VliwBlock& b, VId x);
 VId v_round_f32_to_e4m3(VliwBlock& b, VId x, float max_val = 240.0f);
 
 // Exact FP8_143 linear load unpack & single-rounding linear store pack helpers.

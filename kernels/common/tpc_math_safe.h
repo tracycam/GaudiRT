@@ -564,6 +564,40 @@ static inline float64 tpc_softplus_f32_safe(float64 x, float beta, float thresho
   return v_f32_sel_grt_f32_b(z, threshold, x, sp_small);
 }
 
+// Pure-VPU 0-LUT sin/cos with exact 4-part Cody-Waite pi/2 reduction (matches gaudi2_vliw_math.cpp).
+static inline float64 tpc_sincos_f32_safe(float64 x, int is_cos) {
+  uint64 xbits = (uint64)x;
+  uint64 xabs = xbits & 0x7fffffffu;
+  float64 xc = v_f32_sel_less_u32_b(xabs, 0x7f800000u, x, 0.0f);
+  int64 k = v_convert_f32_to_i32_b(xc * 0.63661977236758134308f, SW_RHNE);
+  float64 kf = v_convert_i32_to_f32_b(k, SW_RHNE);
+  float64 r = v_f32_mac_b(kf, -1.5625f, xc, 0);
+  r = v_f32_mac_b(kf, -8.30078125e-03f, r, 0);
+  r = v_f32_mac_b(kf, 4.41074371337890625e-06f, r, 0);
+  r = v_f32_mac_b(kf, 4.3711388286737928865e-08f, r, 0);
+  float64 r2 = r * r;
+  float64 sp = v_f32_mac_b(r2, -1.9515295891e-4f, 8.3321608736e-3f, 0);
+  sp = v_f32_mac_b(sp, r2, -1.6666654611e-1f, 0);
+  float64 sin_r = v_f32_mac_b(r * r2, sp, r, 0);
+  float64 cp = v_f32_mac_b(r2, 2.4433157118e-5f, -1.3887316255e-3f, 0);
+  cp = v_f32_mac_b(cp, r2, 4.1666645683e-2f, 0);
+  cp = v_f32_mac_b(cp, r2, -0.5f, 0);
+  float64 cos_r = v_f32_mac_b(cp, r2, 1.0f, 0);
+  int64 k_eff = is_cos ? v_i32_add_b(k, (int64)1) : k;
+  int64 q0 = (int64)((uint64)k_eff & 1u);
+  uint64 sign = v_u32_shl_b((uint64)k_eff & 2u, 30);
+  float64 mag = v_f32_sel_eq_i32_b(q0, (int64)0, sin_r, cos_r);
+  float64 out = (float64)((uint64)mag ^ sign);
+  if (!is_cos) {
+    out = v_f32_sel_eq_u32_b(xabs, 0u, x, out);
+  }
+  out = v_f32_sel_eq_u32_b(xabs, 0x7f800000u, (float64)(uint64)0x7fc00000u, out);
+  return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, x, out);
+}
+
+static inline float64 tpc_sin_f32_safe(float64 x) { return tpc_sincos_f32_safe(x, 0); }
+static inline float64 tpc_cos_f32_safe(float64 x) { return tpc_sincos_f32_safe(x, 1); }
+
 // Pure-SPU scalar Cody-Waite + 6-degree Estrin exp_f32 (0 LUTs, 0 VRF usage).
 static inline float tpc_scalar_exp_f32_safe(float x) {
   if (x != x) return x;

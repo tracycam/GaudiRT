@@ -468,9 +468,28 @@ int main() {
     CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
     p.M = 2048; p.N = 5120;
     CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
-    p.M = 256; p.N = 256;
+    p.M = 512; p.N = 512;
     CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
-    p.M = 1024; p.N = 128;
+    // Single-core vs dual-core Roofline balance (empirically verified on Gaudi2 silicon):
+    //   - M=256, N=256: G_2w2h avoids 2x B replication across cores (1.35x faster than G_4w1h)
+    //   - M<=128, 256<N<=512, batch=1: G_2w2h splits N across 2 MME cores (1.15x faster than 1-core G_4w1h)
+    //   - M<=128, 256<N<=512, batch>=2: G_4w1h activates 50/50 dual-core batch-split (1.24x faster)
+    //   - M<=128, N<=256 or N>512, batch=1: G_4w1h retains 4 B-SB port advantage
+    p.M = 256; p.N = 256; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 1; p.N = 384; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 16; p.N = 512; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 16; p.N = 512; p.batch = 2;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_4w1h);
+    p.M = 16; p.N = 256; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_4w1h);
+    p.M = 16; p.N = 1024; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_4w1h);
+    p.M = 256; p.N = 512; p.batch = 1;
+    CHECK(select_mme_geometry(p) == MmeGeometry::G_2w2h);
+    p.M = 1024; p.N = 128; p.batch = 1;
     CHECK(select_mme_geometry(p) == MmeGeometry::G_1w4h);
 
     // 5b. Verify exact named hardware fields across all 3 geometries
@@ -2236,6 +2255,27 @@ int main() {
           validate_static_broadcast_wqe_budget(2u, 4u, 0u, 64u * 1024u * 1024u, nlinks, wq);
           CHECK(throws_invalid([&] {
             validate_static_broadcast_wqe_budget(0u, 4u, 0u, 4ull * 1024ull * 1024ull * 1024ull, nlinks, wq);
+          }));
+        }
+        // TensorDesc::strided validation & exact strided bounding byte_span
+        {
+          const TensorDesc td2 = make_strided_tensor_desc(
+              AddrRef(0x100000ull), DType::BF16, Access::Read, {256u, 8u}, {1u, 1024u});
+          CHECK(td2.ndims == 2u && td2.dims[0] == 256u && td2.dims[1] == 8u &&
+                td2.strides[0] == 1u && td2.strides[1] == 1024u);
+          CHECK(validate_tpc_tensor_desc(td2) == (7ull * 1024ull + 256ull) * 2ull);
+
+          const TensorDesc td3 = make_strided_tensor_desc(
+              AddrRef(0x200000ull), DType::BF16, Access::Read, {128u, 4u, 6u}, {1u, 128u, 2048u});
+          CHECK(validate_tpc_tensor_desc(td3) == (5ull * 2048ull + 3ull * 128ull + 128ull) * 2ull);
+
+          CHECK(throws_invalid([] {
+            (void)make_strided_tensor_desc(
+                AddrRef(0x100000ull), DType::BF16, Access::Read, {128u, 4u}, {1u});
+          }));
+          CHECK(throws_invalid([] {
+            (void)make_strided_tensor_desc(
+                AddrRef(0x100000ull), DType::BF16, Access::Read, {0u, 4u}, {1u, 128u});
           }));
         }
       }
