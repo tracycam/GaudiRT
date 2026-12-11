@@ -548,18 +548,67 @@ struct Stream::Impl {
     throw_rc("scal_completion_group_wait(poll)", rc);
   }
 
+  void reap_completed_tickets_nonblocking() {
+    if (inflight_tickets.empty()) return;
+    if (kind == StreamKind::Comm) {
+      mark_completed(read_comm_long_so());
+      return;
+    }
+    if (inflight_tickets.front().target > submitted_expected_target) return;
+
+    // O(1) bailout if the oldest submitted ticket is still running.
+    const int rc0 = scal_completion_group_wait(cg, inflight_tickets.front().target, /*timeout=*/0);
+    if (rc0 == SCAL_TIMED_OUT) return;
+    if (rc0 != SCAL_SUCCESS) throw_rc("scal_completion_group_wait(poll)", rc0);
+
+    // Clamp upper search bound to tickets actually submitted to SCAL.
+    size_t hi = inflight_tickets.size() - 1u;
+    while (hi > 0u && inflight_tickets[hi].target > submitted_expected_target) {
+      --hi;
+    }
+    if (hi == 0u) {
+      mark_completed(inflight_tickets[0].target);
+      return;
+    }
+
+    // O(1) fast path when the entire submitted prefix has drained.
+    const int rcb = scal_completion_group_wait(cg, inflight_tickets[hi].target, /*timeout=*/0);
+    if (rcb == SCAL_SUCCESS) {
+      mark_completed(inflight_tickets[hi].target);
+      return;
+    }
+    if (rcb != SCAL_TIMED_OUT) throw_rc("scal_completion_group_wait(poll)", rcb);
+
+    // O(log N) binary search for the highest completed ticket in [0, hi).
+    size_t lo = 0u;
+    while (lo + 1u < hi) {
+      const size_t mid = lo + (hi - lo) / 2u;
+      const int rcm = scal_completion_group_wait(cg, inflight_tickets[mid].target, /*timeout=*/0);
+      if (rcm == SCAL_SUCCESS) {
+        lo = mid;
+      } else if (rcm == SCAL_TIMED_OUT) {
+        hi = mid;
+      } else {
+        throw_rc("scal_completion_group_wait(poll)", rcm);
+      }
+    }
+    mark_completed(inflight_tickets[lo].target);
+  }
+
   void ensure_ccb_space(uint32_t need_bytes,
                         void (*flush_cb)(void*) = nullptr,
                         void* flush_ctx = nullptr) {
-    // Periodically reap completed front tickets without blocking on long streams.
+    // Periodically reap the full completed prefix in O(log N) without blocking on long streams.
     if (inflight_tickets.size() >= 512u) {
-      (void)poll_target(inflight_tickets.front().target);
+      reap_completed_tickets_nonblocking();
     }
     constexpr uint32_t kCcbMargin = 8192u;
     while (!inflight_tickets.empty()) {
       const uint32_t used = static_cast<uint32_t>(pi - inflight_tickets.front().ccb_pi_start);
       if (used + need_bytes + kCcbMargin < ccb_size) break;
-      if (poll_target(inflight_tickets.front().target)) continue;
+      const size_t before = inflight_tickets.size();
+      reap_completed_tickets_nonblocking();
+      if (inflight_tickets.size() < before) continue;
       if (flush_cb) flush_cb(flush_ctx);
       wait_target(inflight_tickets.front().target);
     }
