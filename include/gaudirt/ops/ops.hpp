@@ -604,6 +604,20 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
                           uint32_t batch_size,
                           uint32_t x_row_stride = 0u);
 
+// Speculative-verify causal Conv1d (read-only persistent `conv_state`, writes per-step
+// intermediate windows to `inter_conv [inter_slots, draft_tokens, state_len, dim]`):
+//   x          : [batch_size * draft_tokens, dim] BF16 (strided via x_row_stride)
+//   parent_idx : optional [batch_size, draft_tokens] INT32 (null = linear chain s - 1)
+void causal_conv1d_verify(Stream& stream, KernelCache& cache,
+                          const CausalConv1dConfig& cfg,
+                          AddrRef x, AddrRef weight, AddrRef bias,
+                          AddrRef state_indices,
+                          AddrRef conv_state, AddrRef inter_conv,
+                          AddrRef out, AddrRef parent_idx,
+                          uint32_t batch_size, uint32_t draft_tokens,
+                          uint32_t inter_slots,
+                          uint32_t x_row_stride = 0u);
+
 // =============================================================================
 // Stage 2.5b: Unified DeltaRule Linear Attention (Scalar GDN & PerKey KDA)
 // =============================================================================
@@ -667,5 +681,38 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
                            uint32_t q_tok_stride = 0u,
                            uint32_t k_tok_stride = 0u,
                            uint32_t v_tok_stride = 0u);
+
+// Speculative-verify DeltaRule (read-only persistent `ssm_state`, VRF-resident linear
+// chain or tree via optional `parent_idx`, writes per-step snapshots to `inter_ssm`):
+//   inter_ssm  : [inter_slots, draft_tokens, num_v_heads, head_v_dim, head_k_dim] state_dtype
+//   parent_idx : optional [batch_size, draft_tokens] INT32 (null = linear chain s - 1)
+void delta_rule_verify(Stream& stream, KernelCache& cache,
+                       const DeltaRuleConfig& cfg,
+                       AddrRef q, AddrRef k, AddrRef v,
+                       AddrRef log_decay, AddrRef beta,
+                       AddrRef cache_indices,
+                       AddrRef ssm_state, AddrRef inter_ssm, AddrRef out,
+                       AddrRef parent_idx,
+                       uint32_t batch_size, uint32_t draft_tokens,
+                       uint32_t inter_slots,
+                       uint32_t q_tok_stride = 0u,
+                       uint32_t k_tok_stride = 0u,
+                       uint32_t v_tok_stride = 0u);
+
+// Fused multi-layer post-verify state pool commit (256B cacheline-aligned raw copy):
+//   dst_pool        : [num_layers, dst_num_slots, state_bytes] (any 4B-aligned dtype)
+//   src_inter       : [num_layers, inter_num_slots, draft_tokens, state_bytes]
+//   dst_slots       : [batch_size] INT32 (persistent destination slot, pad_slot_id skipped)
+//   src_steps       : [batch_size] INT32 (last accepted step in [0, draft_tokens))
+//   track_dst_slots : optional [batch_size] INT32 (radix extra-buffer track destination)
+//   track_src_steps : optional [batch_size] INT32 (-1 = skip track copy for this request)
+void state_pool_spec_commit(Stream& stream, KernelCache& cache,
+                            AddrRef dst_pool, AddrRef src_inter,
+                            AddrRef dst_slots, AddrRef src_steps,
+                            AddrRef track_dst_slots, AddrRef track_src_steps,
+                            uint32_t num_layers, uint32_t dst_num_slots,
+                            uint32_t inter_num_slots, uint32_t draft_tokens,
+                            uint32_t state_bytes, uint32_t batch_size,
+                            int32_t pad_slot_id = -1);
 
 }  // namespace gaudirt::ops

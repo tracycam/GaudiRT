@@ -705,4 +705,242 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
   }
 }
 
+void delta_rule_verify(Stream& stream, KernelCache& cache,
+                       const DeltaRuleConfig& cfg,
+                       AddrRef q, AddrRef k, AddrRef v,
+                       AddrRef log_decay, AddrRef beta,
+                       AddrRef cache_indices,
+                       AddrRef ssm_state, AddrRef inter_ssm, AddrRef out,
+                       AddrRef parent_idx,
+                       uint32_t batch_size, uint32_t draft_tokens,
+                       uint32_t inter_slots,
+                       uint32_t q_tok_stride, uint32_t k_tok_stride,
+                       uint32_t v_tok_stride) {
+  const char* where = "delta_rule_verify";
+  validate_delta_config(cfg, where);
+  check_tpc_dim_i32(batch_size, where, "batch_size");
+  check_tpc_dim_i32(draft_tokens, where, "draft_tokens");
+  check_tpc_dim_i32(inter_slots, where, "inter_slots");
+  if (batch_size > inter_slots) {
+    throw std::invalid_argument("delta_rule_verify: batch_size exceeds inter_slots");
+  }
+  const uint64_t num_tokens64 = checked_mul_u64(batch_size, draft_tokens, where);
+  const uint64_t inter_flat64 = checked_mul_u64(inter_slots, draft_tokens, where);
+  check_tpc_dim_i32(num_tokens64, where, "batch_size * draft_tokens");
+  check_tpc_dim_i32(inter_flat64, where, "inter_slots * draft_tokens");
+  const uint32_t num_tokens = static_cast<uint32_t>(num_tokens64);
+  const uint32_t inter_flat = static_cast<uint32_t>(inter_flat64);
+
+  if (!has_addr(q) || !has_addr(k) || !has_addr(v) || !has_addr(log_decay) ||
+      !has_addr(beta) || !has_addr(cache_indices) || !has_addr(ssm_state) ||
+      !has_addr(inter_ssm) || !has_addr(out)) {
+    throw std::invalid_argument("delta_rule_verify: null device address");
+  }
+  const bool has_parent = has_addr(parent_idx);
+  if (has_parent && draft_tokens > 64u) {
+    throw std::invalid_argument(
+        "delta_rule_verify: tree mode (parent_idx != null) supports draft_tokens <= 64");
+  }
+  const TensorDesc d_q = make_3d_read_desc(
+      q, DType::BF16, cfg.head_k_dim, cfg.num_k_heads, num_tokens, q_tok_stride, where, "q_tok_stride");
+  const TensorDesc d_k = make_3d_read_desc(
+      k, DType::BF16, cfg.head_k_dim, cfg.num_k_heads, num_tokens, k_tok_stride, where, "k_tok_stride");
+  const TensorDesc d_v = make_3d_read_desc(
+      v, DType::BF16, cfg.head_v_dim, cfg.num_v_heads, num_tokens, v_tok_stride, where, "v_tok_stride");
+
+  const uint64_t vo_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(num_tokens, cfg.num_v_heads, where), cfg.head_v_dim, where),
+      2ull, where);
+  const uint64_t thv = checked_mul_u64(num_tokens, cfg.num_v_heads, where);
+  const uint64_t dec_bytes = (cfg.decay_mode == DeltaDecayMode::PerKey)
+      ? checked_mul_u64(checked_mul_u64(thv, cfg.head_k_dim, where), 4ull, where)
+      : checked_mul_u64(thv, 4ull, where);
+  const uint64_t bet_bytes = checked_mul_u64(thv, 4ull, where);
+  const uint64_t cid_bytes = checked_mul_u64(batch_size, 4ull, where);
+  const uint64_t par_bytes = has_parent ? checked_mul_u64(num_tokens, 4ull, where) : 0ull;
+  const uint64_t esz = static_cast<uint64_t>(dtype_size(cfg.state_dtype));
+  const uint64_t per_slot_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(cfg.num_v_heads, cfg.head_v_dim, where), cfg.head_k_dim, where),
+      esz, where);
+  const uint64_t st_bytes = checked_mul_u64(cfg.num_slots, per_slot_bytes, where);
+  const uint64_t inter_bytes = checked_mul_u64(inter_flat, per_slot_bytes, where);
+
+  const AddrSpan s_out{"out", out, vo_bytes};
+  const AddrSpan s_inter{"inter_ssm", inter_ssm, inter_bytes};
+  const AddrSpan reads[] = {
+      {"q", q, static_cast<uint64_t>(d_q.byte_span())},
+      {"k", k, static_cast<uint64_t>(d_k.byte_span())},
+      {"v", v, static_cast<uint64_t>(d_v.byte_span())},
+      {"log_decay", log_decay, dec_bytes},
+      {"beta", beta, bet_bytes},
+      {"cache_indices", cache_indices, cid_bytes},
+      {"ssm_state", ssm_state, st_bytes},
+      {"parent_idx", parent_idx, par_bytes},
+  };
+  reject_same_domain_overlap(s_out, s_inter, where);
+  for (const AddrSpan& r : reads) {
+    reject_same_domain_overlap(s_out, r, where);
+    reject_same_domain_overlap(s_inter, r, where);
+  }
+
+  const float eff_q_scale = cfg.q_scale.has_value()
+      ? *cfg.q_scale
+      : (1.0f / std::sqrt(static_cast<float>(cfg.head_k_dim)));
+
+  const uint32_t v_blocks = ((cfg.head_v_dim % 128u) == 0u) ? (cfg.head_v_dim / 128u) : 1u;
+  const uint64_t total_work64 =
+      static_cast<uint64_t>(batch_size) * cfg.num_v_heads * v_blocks;
+  check_tpc_dim_i32(total_work64, where, "total_work");
+
+  const TensorDesc decay_desc = (cfg.decay_mode == DeltaDecayMode::PerKey)
+      ? TensorDesc::read(log_decay, DType::FP32, {cfg.head_k_dim, cfg.num_v_heads, num_tokens})
+      : TensorDesc::read(log_decay, DType::FP32, {cfg.num_v_heads, num_tokens});
+  const TensorDesc par_desc = has_parent
+      ? TensorDesc::read(parent_idx, DType::INT32, {draft_tokens, batch_size})
+      : TensorDesc::read(cache_indices, DType::INT32, {1u, 1u});
+  const TensorDesc inter_desc = TensorDesc::write(
+      inter_ssm, cfg.state_dtype,
+      {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, inter_flat});
+
+  const bool perkey = (cfg.decay_mode == DeltaDecayMode::PerKey);
+  const bool bf16 = (cfg.state_dtype == DType::BF16);
+  const char* kname = perkey
+      ? (bf16 ? "linear_attn/delta_rule_verify_perkey_bf16"
+              : "linear_attn/delta_rule_verify_perkey_f32")
+      : (bf16 ? "linear_attn/delta_rule_verify_scalar_bf16"
+              : "linear_attn/delta_rule_verify_scalar_f32");
+  const TpcKernel& kern = cache.load_aot(kname);
+
+  TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+  lp.srfs = {
+      SrfArg(cfg.l2_norm_qk ? 1u : 0u),
+      SrfArg::f32(eff_q_scale),
+      SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+      SrfArg(v_blocks),
+      SrfArg(draft_tokens),
+      SrfArg(has_parent ? 1u : 0u),
+  };
+  stream.tpc(kern,
+             {d_q,
+              d_k,
+              d_v,
+              decay_desc,
+              TensorDesc::read(beta, DType::FP32, {cfg.num_v_heads, num_tokens}),
+              TensorDesc::read(cache_indices, DType::INT32, {batch_size}),
+              TensorDesc::read(ssm_state, cfg.state_dtype,
+                               {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots}),
+              inter_desc,
+              TensorDesc::write(out, DType::BF16,
+                                {cfg.head_v_dim, cfg.num_v_heads, num_tokens}),
+              par_desc},
+             lp);
+}
+
+void state_pool_spec_commit(Stream& stream, KernelCache& cache,
+                            AddrRef dst_pool, AddrRef src_inter,
+                            AddrRef dst_slots, AddrRef src_steps,
+                            AddrRef track_dst_slots, AddrRef track_src_steps,
+                            uint32_t num_layers, uint32_t dst_num_slots,
+                            uint32_t inter_num_slots, uint32_t draft_tokens,
+                            uint32_t state_bytes, uint32_t batch_size,
+                            int32_t pad_slot_id) {
+  const char* where = "state_pool_spec_commit";
+  if (num_layers == 0u || batch_size == 0u || state_bytes == 0u) return;
+  if ((state_bytes % 4u) != 0u) {
+    throw std::invalid_argument("state_pool_spec_commit: state_bytes must be a multiple of 4");
+  }
+  check_tpc_dim_i32(num_layers, where, "num_layers");
+  check_tpc_dim_i32(dst_num_slots, where, "dst_num_slots");
+  check_tpc_dim_i32(inter_num_slots, where, "inter_num_slots");
+  check_tpc_dim_i32(draft_tokens, where, "draft_tokens");
+  check_tpc_dim_i32(batch_size, where, "batch_size");
+  if (batch_size > inter_num_slots) {
+    throw std::invalid_argument("state_pool_spec_commit: batch_size exceeds inter_num_slots");
+  }
+  if (!has_addr(dst_pool) || !has_addr(src_inter) ||
+      !has_addr(dst_slots) || !has_addr(src_steps)) {
+    throw std::invalid_argument("state_pool_spec_commit: null device address");
+  }
+  const bool has_track = has_addr(track_dst_slots) && has_addr(track_src_steps);
+  if (has_addr(track_dst_slots) != has_addr(track_src_steps)) {
+    throw std::invalid_argument(
+        "state_pool_spec_commit: track_dst_slots and track_src_steps must both be set or both null");
+  }
+
+  const uint32_t state_u32 = state_bytes / 4u;
+  check_tpc_dim_i32(state_u32, where, "state_u32");
+  const uint64_t inter_flat64 = checked_mul_u64(inter_num_slots, draft_tokens, where);
+  check_tpc_dim_i32(inter_flat64, where, "inter_num_slots * draft_tokens");
+  const uint32_t inter_flat = static_cast<uint32_t>(inter_flat64);
+
+  const uint64_t layer_dst_u32 = checked_mul_u64(dst_num_slots, state_u32, where);
+  const uint64_t layer_src_u32 = checked_mul_u64(inter_flat, state_u32, where);
+  const uint64_t max_layer_u32 = std::max(layer_dst_u32, layer_src_u32);
+  constexpr uint64_t kMaxChunkU32 = 0x3FFFFFFFull;  // <= 1G u32 elems (4 GiB) per TPC launch
+  if (max_layer_u32 > kMaxChunkU32) {
+    throw std::invalid_argument(
+        "state_pool_spec_commit: single-layer pool stride exceeds 32-bit TPC tensor limit");
+  }
+  const uint32_t max_layers_per_launch =
+      std::max<uint32_t>(1u, static_cast<uint32_t>(kMaxChunkU32 / max_layer_u32));
+
+  const uint64_t layer_dst_bytes = checked_mul_u64(layer_dst_u32, 4ull, where);
+  const uint64_t layer_src_bytes = checked_mul_u64(layer_src_u32, 4ull, where);
+  const uint64_t total_dst_bytes = checked_mul_u64(num_layers, layer_dst_bytes, where);
+  const uint64_t total_src_bytes = checked_mul_u64(num_layers, layer_src_bytes, where);
+  const uint64_t idx_bytes = checked_mul_u64(batch_size, 4ull, where);
+  const AddrSpan s_dst{"dst_pool", dst_pool, total_dst_bytes};
+  reject_same_domain_overlap(s_dst, {"src_inter", src_inter, total_src_bytes}, where);
+  reject_same_domain_overlap(s_dst, {"dst_slots", dst_slots, idx_bytes}, where);
+  reject_same_domain_overlap(s_dst, {"src_steps", src_steps, idx_bytes}, where);
+  if (has_track) {
+    reject_same_domain_overlap(s_dst, {"track_dst_slots", track_dst_slots, idx_bytes}, where);
+    reject_same_domain_overlap(s_dst, {"track_src_steps", track_src_steps, idx_bytes}, where);
+  }
+
+  // Keep chunks 256B-aligned (64 u32s) whenever state_bytes is 256B-aligned to guarantee
+  // zero cross-core cacheline false sharing; fall back to 1 whole-state chunk otherwise.
+  const uint32_t chunk_u32 = ((state_u32 % 64u) == 0u) ? 1024u : state_u32;
+  const uint32_t chunks_per_state = div_ceil(state_u32, chunk_u32);
+
+  const TpcKernel& kern = cache.load_aot("linear_attn/state_pool_spec_commit");
+  const TensorDesc d_slots = TensorDesc::read(dst_slots, DType::INT32, {batch_size});
+  const TensorDesc d_steps = TensorDesc::read(src_steps, DType::INT32, {batch_size});
+  const TensorDesc d_tslots = has_track
+      ? TensorDesc::read(track_dst_slots, DType::INT32, {batch_size})
+      : TensorDesc::read(dst_slots, DType::INT32, {1u});
+  const TensorDesc d_tsteps = has_track
+      ? TensorDesc::read(track_src_steps, DType::INT32, {batch_size})
+      : TensorDesc::read(src_steps, DType::INT32, {1u});
+
+  for (uint32_t l0 = 0u; l0 < num_layers; l0 += max_layers_per_launch) {
+    const uint32_t l_cnt = std::min(max_layers_per_launch, num_layers - l0);
+    const int64_t dst_off = static_cast<int64_t>(checked_mul_u64(l0, layer_dst_bytes, where));
+    const int64_t src_off = static_cast<int64_t>(checked_mul_u64(l0, layer_src_bytes, where));
+    const uint64_t total_work64 =
+        static_cast<uint64_t>(l_cnt) * batch_size * chunks_per_state;
+    check_tpc_dim_i32(total_work64, where, "total_work");
+
+    TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+    lp.srfs = {
+        SrfArg(batch_size),
+        SrfArg(draft_tokens),
+        SrfArg(static_cast<uint32_t>(pad_slot_id)),
+        SrfArg(chunks_per_state),
+        SrfArg(chunk_u32),
+        SrfArg(has_track ? 1u : 0u),
+    };
+    stream.tpc(kern,
+               {TensorDesc::read_write(dst_pool + dst_off, DType::FP32,
+                                       {state_u32, dst_num_slots, l_cnt}),
+                TensorDesc::read(src_inter + src_off, DType::FP32,
+                                 {state_u32, inter_flat, l_cnt}),
+                d_slots,
+                d_steps,
+                d_tslots,
+                d_tsteps},
+               lp);
+  }
+}
+
 }  // namespace gaudirt::ops

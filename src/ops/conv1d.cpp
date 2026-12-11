@@ -188,4 +188,99 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
              lp);
 }
 
+void causal_conv1d_verify(Stream& stream, KernelCache& cache,
+                          const CausalConv1dConfig& cfg,
+                          AddrRef x, AddrRef weight, AddrRef bias,
+                          AddrRef state_indices,
+                          AddrRef conv_state, AddrRef inter_conv,
+                          AddrRef out, AddrRef parent_idx,
+                          uint32_t batch_size, uint32_t draft_tokens,
+                          uint32_t inter_slots,
+                          uint32_t x_row_stride) {
+  const char* where = "causal_conv1d_verify";
+  validate_conv1d_config(cfg, where);
+  check_tpc_dim_i32(batch_size, where, "batch_size");
+  check_tpc_dim_i32(draft_tokens, where, "draft_tokens");
+  check_tpc_dim_i32(inter_slots, where, "inter_slots");
+  if (batch_size > inter_slots) {
+    throw std::invalid_argument("causal_conv1d_verify: batch_size exceeds inter_slots");
+  }
+  const uint64_t num_tokens64 = checked_mul_u64(batch_size, draft_tokens, where);
+  const uint64_t inter_flat64 = checked_mul_u64(inter_slots, draft_tokens, where);
+  check_tpc_dim_i32(num_tokens64, where, "batch_size * draft_tokens");
+  check_tpc_dim_i32(inter_flat64, where, "inter_slots * draft_tokens");
+  const uint32_t num_tokens = static_cast<uint32_t>(num_tokens64);
+  const uint32_t inter_flat = static_cast<uint32_t>(inter_flat64);
+
+  if (!has_addr(x) || !has_addr(weight) || !has_addr(state_indices) ||
+      !has_addr(conv_state) || !has_addr(inter_conv) || !has_addr(out)) {
+    throw std::invalid_argument("causal_conv1d_verify: null device address");
+  }
+  const bool has_bias = has_addr(bias);
+  const bool has_parent = has_addr(parent_idx);
+  const TensorDesc x_desc =
+      make_2d_read_desc(x, DType::BF16, cfg.dim, num_tokens, x_row_stride, where, "x_row_stride");
+  const uint64_t w_esz = static_cast<uint64_t>(dtype_size(cfg.weight_dtype));
+  const uint64_t x_bytes = static_cast<uint64_t>(x_desc.byte_span());
+  const uint64_t out_bytes = checked_mul_u64(checked_mul_u64(num_tokens, cfg.dim, where), 2ull, where);
+  const uint64_t w_bytes = checked_mul_u64(checked_mul_u64(cfg.width, cfg.dim, where), w_esz, where);
+  const uint64_t b_bytes = has_bias ? checked_mul_u64(cfg.dim, w_esz, where) : 0ull;
+  const uint64_t idx_bytes = checked_mul_u64(batch_size, 4ull, where);
+  const uint64_t st_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(cfg.num_slots, cfg.state_len, where), cfg.dim, where),
+      2ull, where);
+  const uint64_t inter_bytes = checked_mul_u64(
+      checked_mul_u64(checked_mul_u64(inter_flat, cfg.state_len, where), cfg.dim, where),
+      2ull, where);
+  const uint64_t par_bytes = has_parent ? checked_mul_u64(num_tokens, 4ull, where) : 0ull;
+
+  const AddrSpan s_out{"out", out, out_bytes};
+  const AddrSpan s_inter{"inter_conv", inter_conv, inter_bytes};
+  const AddrSpan reads[] = {
+      {"x", x, x_bytes},
+      {"weight", weight, w_bytes},
+      {"bias", bias, b_bytes},
+      {"state_indices", state_indices, idx_bytes},
+      {"conv_state", conv_state, st_bytes},
+      {"parent_idx", parent_idx, par_bytes},
+  };
+  reject_same_domain_overlap(s_out, s_inter, where);
+  for (const AddrSpan& r : reads) {
+    reject_same_domain_overlap(s_out, r, where);
+    reject_same_domain_overlap(s_inter, r, where);
+  }
+
+  const TpcKernel& kern = cache.load_aot(
+      cfg.weight_dtype == DType::BF16 ? "conv1d/causal_conv1d_verify_wbf16"
+                                      : "conv1d/causal_conv1d_verify_wf32");
+  const TensorDesc bias_desc = has_bias
+      ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
+      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u});
+  const TensorDesc par_desc = has_parent
+      ? TensorDesc::read(parent_idx, DType::INT32, {draft_tokens, batch_size})
+      : TensorDesc::read(state_indices, DType::INT32, {1u, 1u});
+  const TensorDesc inter_desc =
+      TensorDesc::write(inter_conv, DType::BF16, {cfg.dim, cfg.state_len, inter_flat});
+
+  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
+  lp.srfs = {
+      SrfArg(has_bias ? 1u : 0u),
+      SrfArg(cfg.apply_silu ? 1u : 0u),
+      SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
+      SrfArg(draft_tokens),
+      SrfArg(has_parent ? 1u : 0u),
+  };
+  stream.tpc(kern,
+             {x_desc,
+              TensorDesc::read(weight, cfg.weight_dtype, {cfg.dim, cfg.width}),
+              bias_desc,
+              TensorDesc::read(state_indices, DType::INT32, {batch_size}),
+              TensorDesc::read(conv_state, DType::BF16,
+                               {cfg.dim, cfg.state_len, cfg.num_slots}),
+              inter_desc,
+              TensorDesc::write(out, DType::BF16, {cfg.dim, num_tokens}),
+              par_desc},
+             lp);
+}
+
 }  // namespace gaudirt::ops
