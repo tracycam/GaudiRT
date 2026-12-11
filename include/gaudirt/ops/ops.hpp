@@ -268,6 +268,25 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
                    uint32_t rows, uint32_t cols,
                    float fp8_max = 240.0f);
 
+// Exact Block-FP8 W8A8 Linear GEMM (block_k == 128, arbitrary block_n >= 1):
+//   out = X @ (W_fp8 * W_scale)^T + [bias] + [residual]
+// Canonical row-major PyTorch <-> FCD-first GaudiRT layouts:
+//   x_bf16   : [M, K] BF16
+//   w_fp8    : [N, K] FP8_143 (Gaudi2 IEEE-143 bias 7, max 240.0)
+//   w_scale  : [ceil(N/block_n), ceil(K/128)] FP32
+//   bias     : [N] bias_dtype (AddrRef{} if unused)
+//   residual : [M, N] BF16 (AddrRef{} if unused)
+//   out_bf16 : [M, N] BF16
+// Dispatches M <= 16 to single-launch 24xTPC VPU streaming (256B sequential HBM loads) and
+// M > 16 to 48 MiB SRAM-tiled K-blocked 2xMME FP8_143 + 24xTPC block-scale accumulation.
+void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+                      AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale,
+                      AddrRef bias, AddrRef residual, AddrRef out_bf16,
+                      uint32_t M, uint32_t N, uint32_t K,
+                      uint32_t block_n = 128u, uint32_t block_k = 128u,
+                      DType bias_dtype = DType::BF16,
+                      float fp8_max = 240.0f);
+
 // Fused Q+K Rotary Position Embedding (supports true in-place when q_out == q / k_out == k).
 //   query/query_out : [num_tokens, num_q_heads * head_dim] BF16
 //   key/key_out     : [num_tokens, num_kv_heads * head_dim] BF16

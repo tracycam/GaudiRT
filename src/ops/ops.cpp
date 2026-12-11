@@ -1136,6 +1136,213 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
              lp);
 }
 
+void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+                      AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale,
+                      AddrRef bias, AddrRef residual, AddrRef out_bf16,
+                      uint32_t M, uint32_t N, uint32_t K,
+                      uint32_t block_n, uint32_t block_k,
+                      DType bias_dtype, float fp8_max) {
+  check_tpc_dim_i32(M, "block_fp8_linear", "M");
+  check_tpc_dim_i32(N, "block_fp8_linear", "N");
+  check_tpc_dim_i32(K, "block_fp8_linear", "K");
+  if (block_k != 128u) {
+    throw std::invalid_argument("block_fp8_linear: block_k must be 128");
+  }
+  if (block_n == 0u) {
+    throw std::invalid_argument("block_fp8_linear: block_n must be > 0");
+  }
+  if (!has_addr(x_bf16) || !has_addr(w_fp8) || !has_addr(w_scale) || !has_addr(out_bf16)) {
+    throw std::invalid_argument("block_fp8_linear: null device address");
+  }
+  if (fp8_max <= 0.0f || fp8_max > 240.0f || !std::isfinite(fp8_max)) {
+    throw std::invalid_argument("block_fp8_linear: fp8_max must be finite in (0, 240]");
+  }
+  if (bias_dtype != DType::BF16 && bias_dtype != DType::FP32) {
+    throw std::invalid_argument("block_fp8_linear: bias_dtype must be BF16 or FP32");
+  }
+  if (M == 0u || N == 0u || K == 0u) return;
+
+  const bool has_bias = has_addr(bias);
+  const bool has_res  = has_addr(residual);
+  const bool bias_f32 = (bias_dtype == DType::FP32);
+  const uint32_t n_kb = (K + 127u) / 128u;
+  const uint32_t n_nb = (N + block_n - 1u) / block_n;
+  const uint32_t x_sc_stride = (n_kb + 63u) & ~63u;  // 256B CL-isolated per row
+  const uint32_t n_pad = (N + 127u) & ~127u;
+
+  auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+
+  const size_t x_bytes   = static_cast<size_t>(M) * K * 2u;
+  const size_t w_bytes   = static_cast<size_t>(N) * K;
+  const size_t ws_bytes  = static_cast<size_t>(n_nb) * n_kb * 4u;
+  const size_t out_bytes = static_cast<size_t>(M) * N * 2u;
+  const size_t b_bytes   = static_cast<size_t>(N) * (bias_f32 ? 4u : 2u);
+  stream.require_disjoint(out_bf16, out_bytes, x_bf16, x_bytes);
+  stream.require_disjoint(out_bf16, out_bytes, w_fp8, w_bytes);
+  stream.require_disjoint(out_bf16, out_bytes, w_scale, ws_bytes);
+  if (has_bias) stream.require_disjoint(out_bf16, out_bytes, bias, b_bytes);
+  if (has_res && !same_addr(residual, out_bf16)) {
+    stream.require_disjoint(out_bf16, out_bytes, residual, out_bytes);
+  }
+
+  // MME FP8_143 requires K (and final K-block ck) to be aligned to 16-element hardware CD granularity.
+  const bool use_vpu = (M <= 16u) || ((K % 16u) != 0u);
+  auto tile_sram_bytes = [&](uint32_t cm) -> size_t {
+    const size_t x_fp8_b = align256(static_cast<size_t>(cm) * K);
+    const size_t x_sc_b  = align256(static_cast<size_t>(cm) * x_sc_stride * 4u);
+    if (use_vpu) return x_fp8_b + x_sc_b;
+    const size_t part_b = align256(static_cast<size_t>(cm) * N * 4u);
+    const size_t acc_b  = (n_kb > 1u) ? align256(static_cast<size_t>(cm) * n_pad * 4u) : 0u;
+    return x_fp8_b + x_sc_b + part_b + acc_b;
+  };
+
+  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  uint32_t tile_m = 0u;
+  if (tile_sram_bytes(M) <= avail_sram) {
+    tile_m = M;
+  } else {
+    const size_t per_row = static_cast<size_t>(K) + static_cast<size_t>(x_sc_stride) * 4u +
+                           (use_vpu ? 0u : (static_cast<size_t>(N) * 4u +
+                                            (n_kb > 1u ? static_cast<size_t>(n_pad) * 4u : 0u)));
+    uint32_t max_cm = (avail_sram > 1024u && per_row > 0u)
+                          ? static_cast<uint32_t>((avail_sram - 1024u) / per_row)
+                          : 0u;
+    max_cm = std::min(max_cm, M);
+    if (max_cm >= 64u) max_cm &= ~63u;
+    while (max_cm > 0u && tile_sram_bytes(max_cm) > avail_sram) {
+      max_cm = (max_cm > 64u) ? (max_cm - 64u) : (max_cm - 1u);
+    }
+    tile_m = max_cm;
+  }
+  if (tile_m == 0u) {
+    throw std::runtime_error("block_fp8_linear: single row exceeds remaining 48 MiB SRAM");
+  }
+
+  const size_t mark = sram.mark();
+  struct SramGuard {
+    SramArena& arena;
+    size_t m;
+    ~SramGuard() { arena.restore(m); }
+  } guard{sram, mark};
+
+  const size_t sram_bytes = tile_sram_bytes(tile_m);
+  const SramSlice sram_base = sram.alloc(sram_bytes, 256u);
+  const size_t off_x_sc = align256(static_cast<size_t>(tile_m) * K);
+  const size_t off_part = off_x_sc + align256(static_cast<size_t>(tile_m) * x_sc_stride * 4u);
+  const size_t off_acc  = off_part + align256(static_cast<size_t>(tile_m) * N * 4u);
+
+  const AddrRef x_fp8_sram = AddrRef(sram_base);
+  const AddrRef x_sc_sram  = AddrRef(sram_base) + static_cast<int64_t>(off_x_sc);
+  const AddrRef part_sram  = AddrRef(sram_base) + static_cast<int64_t>(off_part);
+  const AddrRef acc_sram   = AddrRef(sram_base) + static_cast<int64_t>(off_acc);
+
+  const TpcKernel& k_quant = cache.load_aot("quant/fp8_group_quant_bf16");
+  const TensorDesc bias_desc =
+      has_bias ? TensorDesc::read(bias, bias_dtype, {N})
+               : TensorDesc::read(w_scale, DType::BF16, {1u});
+  const TensorDesc ws_desc = TensorDesc::read(w_scale, DType::FP32, {n_kb, n_nb});
+
+  for (uint32_t r0 = 0u; r0 < M; r0 += tile_m) {
+    const uint32_t cm = std::min(tile_m, M - r0);
+    const int64_t x_off   = static_cast<int64_t>(r0) * K * 2ll;
+    const int64_t out_off = static_cast<int64_t>(r0) * N * 2ll;
+
+    // Step 1: Dynamic per-128-K-group FP8_143 activation quantization into SRAM.
+    {
+      TpcLaunchParams lp = make_row_launch(cm);
+      lp.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
+      stream.tpc(k_quant,
+                 {TensorDesc::read(x_bf16 + x_off, DType::BF16, {K, cm}),
+                  TensorDesc::write(x_fp8_sram, DType::FP8_143, {K, cm}),
+                  TensorDesc::write(x_sc_sram, DType::FP32, {x_sc_stride, cm})},
+                 lp);
+    }
+
+    const TensorDesc res_desc =
+        has_res ? TensorDesc::read(residual + out_off, DType::BF16, {N, cm})
+                : TensorDesc::read(w_scale, DType::BF16, {1u, 1u});
+
+    if (use_vpu) {
+      // Decode path (M <= 16): single-launch 24xTPC VPU streaming over sequential [N, K] FP8.
+      const TpcKernel& k_vpu = cache.load_aot("quant/block_fp8_linear_vpu");
+      const uint32_t n_chunks = (N + 127u) / 128u;
+      const uint32_t cores = std::min<uint32_t>(24u, n_chunks);
+      const int32_t flags = (has_bias ? 1 : 0) | (bias_f32 ? 2 : 0) | (has_res ? 4 : 0);
+      TpcLaunchParams lp{};
+      lp.grid = {cores, 1u, 1u, 1u, 1u};
+      lp.box  = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(cm),
+                 SrfArg(N),
+                 SrfArg(K),
+                 SrfArg(block_n),
+                 SrfArg(static_cast<uint32_t>(flags))};
+      stream.tpc(k_vpu,
+                 {TensorDesc::read(x_fp8_sram, DType::FP8_143, {K, cm}),
+                  TensorDesc::read(x_sc_sram, DType::FP32, {x_sc_stride, cm}),
+                  TensorDesc::read(w_fp8, DType::FP8_143, {K, N}),
+                  ws_desc,
+                  bias_desc,
+                  res_desc,
+                  TensorDesc::write(out_bf16 + out_off, DType::BF16, {N, cm})},
+                 lp);
+    } else {
+      // Prefill path (M > 16): K-blocked 2xMME FP8_143 -> FP32 + 24xTPC SRAM block-scale acc.
+      const TpcKernel& k_acc = cache.load_aot("quant/block_fp8_scale_acc");
+      const uint32_t n_chunks = (N + 127u) / 128u;
+      const uint32_t cores = std::min<uint32_t>(24u, cm * n_chunks);
+      for (uint32_t kb = 0u; kb < n_kb; ++kb) {
+        const uint32_t k0 = kb * 128u;
+        const uint32_t ck = std::min(128u, K - k0);
+        GemmParams gp{};
+        gp.addr_a = x_fp8_sram + static_cast<int64_t>(k0);
+        gp.addr_b = w_fp8 + static_cast<int64_t>(k0);
+        gp.addr_c = part_sram;
+        gp.M = cm;
+        gp.N = N;
+        gp.K = ck;
+        gp.lda = K;
+        gp.ldb = K;
+        gp.ldc = N;
+        gp.dtype_in = DType::FP8_143;
+        gp.dtype_out = DType::FP32;
+        gp.trans_b = true;
+        stream.gemm(gp);
+
+        const bool is_first = (kb == 0u);
+        const bool is_last  = (kb + 1u == n_kb);
+        const int32_t flags = (is_first ? 1 : 0) | (is_last ? 2 : 0) |
+                              (has_bias ? 4 : 0) | (bias_f32 ? 8 : 0) | (has_res ? 16 : 0);
+        TensorDesc acc_desc =
+            (is_first && is_last)
+                ? TensorDesc::read(w_scale, DType::FP32, {1u, 1u})
+                : (is_first ? TensorDesc::write(acc_sram, DType::FP32, {n_pad, cm})
+                            : (is_last ? TensorDesc::read(acc_sram, DType::FP32, {n_pad, cm})
+                                       : TensorDesc::read_write(acc_sram, DType::FP32, {n_pad, cm})));
+        TensorDesc out_desc =
+            is_last ? TensorDesc::write(out_bf16 + out_off, DType::BF16, {N, cm})
+                    : TensorDesc::read(w_scale, DType::BF16, {1u, 1u});
+        TpcLaunchParams lp{};
+        lp.grid = {cores, 1u, 1u, 1u, 1u};
+        lp.box  = {1u, 1u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg(cm),
+                   SrfArg(N),
+                   SrfArg(kb),
+                   SrfArg(block_n),
+                   SrfArg(static_cast<uint32_t>(flags))};
+        stream.tpc(k_acc,
+                   {TensorDesc::read(part_sram, DType::FP32, {N, cm}),
+                    acc_desc,
+                    TensorDesc::read(x_sc_sram, DType::FP32, {x_sc_stride, cm}),
+                    ws_desc,
+                    bias_desc,
+                    res_desc,
+                    out_desc},
+                   lp);
+      }
+    }
+  }
+}
+
 void rotary_pos(Stream& stream, KernelCache& cache,
                 AddrRef query, AddrRef key,
                 AddrRef positions, AddrRef cos_sin_cache,
