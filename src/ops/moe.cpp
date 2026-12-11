@@ -1000,6 +1000,7 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
   const MoeWorkspaceBases ws =
       resolve_moe_workspace_bases(sram, plan, hbm_workspace, "moe_routed_experts");
 
+  stream.run_batched([&] {
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
                              topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
@@ -1009,6 +1010,7 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                                  topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
                                  AddrRef{}, 0u, out, /*emit_x_cast=*/true);
   }
+  });
 }
 
 void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -1056,6 +1058,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   //   1. 24-core TPC Router GEMV + fused x_bf16 SRAM staging (FP8_143+scale or FP32)
   //   2. 1-core fused TopK + T=1 direct group_meta/pair_map (skips moe_group_pairs_i32!)
   //   3. 24-core up_act -> down_acc -> group_acc (+ residual)
+  stream.run_batched([&] {
   if (cfg.num_tokens == 1u && plan.resolved_mode == MoeExecMode::VpuStreaming) {
     {
       const TpcKernel& k_rt1 = cache.load_aot("moe/moe_router_gemv_t1_bf16");
@@ -1165,6 +1168,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                                  ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
                                  residual, res_mode, out, /*emit_x_cast=*/false);
   }
+  });
 }
 
 }  // namespace gaudirt::ops

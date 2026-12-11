@@ -46,6 +46,8 @@ struct GemmResolvedLayout {
 };
 
 GemmResolvedLayout resolve_gemm_layout(const GemmParams& p);
+void build_gemm_activations_into(const GemmParams& p, const GemmResolvedLayout& lay,
+                                 std::vector<MmeActivationPair>& out);
 std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p);
 
 }  // namespace gaudirt

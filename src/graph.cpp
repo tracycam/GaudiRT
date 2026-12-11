@@ -353,7 +353,13 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
   const uint8_t edma_patched_addr_index = edma_has_immutable ? 1u : 0u;
 
   // 1. Emit MME ECB lists (Dynamic + Static[MME0] + Static[MME1])
+  out.dynamic_wds.reserve(mme_ops.size() * sizeof(mme_wd_ctxt_t) +
+                          tpc_ops.size() * sizeof(tpc_wd_ctxt_t) +
+                          edma_ops.size() * sizeof(edma_wd_ctxt_t) + 64u);
   if (!mme_ops.empty()) {
+    const size_t est_mme_bytes =
+        mme_ops.size() * 2u * (sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc) + 8u);
+    if (mme_has_immutable) out.blobs[kMme].immutable.reserve(est_mme_bytes);
     EcbWriter mme_dyn(/*topology_start=*/true);
     EcbWriter mme_stat0(/*topology_start=*/true);
     EcbWriter mme_stat1(/*topology_start=*/true);
@@ -374,35 +380,33 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
       for (int core = 0; core < 2; ++core) {
         const size_t off = align_up(blob_vec.size(), 8);
         blob_vec.resize(off, 0);
-        std::vector<uint8_t> qman;
-        qman.reserve(sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc));
-        const size_t desc_off =
-            emit_wreg_bulk(qman, Gaudi2MmeDesc::kBaseRegOffset,
+        const size_t base =
+            emit_wreg_bulk(blob_vec, Gaudi2MmeDesc::kBaseRegOffset,
                            op.pair.mme[core].words.data(),
                            Gaudi2MmeDesc::kNumDwords,
                            /*swtc=*/true, /*mb=*/true, /*eb=*/false);
-        blob_vec.insert(blob_vec.end(), qman.begin(), qman.end());
         blob_offs[core] = off;
-        blob_sizes[core] = qman.size();
+        blob_sizes[core] = blob_vec.size() - off;
 
         // Record hot-patch targets inside MME patched blob for COUT0, A, B.
-        const size_t base = off + desc_off;
-        auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx) {
-          if (!ref.is_patched()) return;
-          const uint64_t core_addr = read_desc_u64(op.pair.mme[core], word_idx);
-          const int64_t strip_delta =
-              static_cast<int64_t>(core_addr - ref.addr);
-          out.addr_patches.push_back(AddrPatchTarget{
-              ref.patch_id,
-              ref.patch_offset + strip_delta,
-              base + word_idx * 4u,
-              base + (word_idx + 1u) * 4u,
-              detail::PatchBlobKind::Mme,
-          });
-        };
-        record_mme_patch(op.addr_c, 2u);
-        record_mme_patch(op.addr_a, 4u);
-        record_mme_patch(op.addr_b, 6u);
+        if (is_patched) {
+          auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx) {
+            if (!ref.is_patched()) return;
+            const uint64_t core_addr = read_desc_u64(op.pair.mme[core], word_idx);
+            const int64_t strip_delta =
+                static_cast<int64_t>(core_addr - ref.addr);
+            out.addr_patches.push_back(AddrPatchTarget{
+                ref.patch_id,
+                ref.patch_offset + strip_delta,
+                base + word_idx * 4u,
+                base + (word_idx + 1u) * 4u,
+                detail::PatchBlobKind::Mme,
+            });
+          };
+          record_mme_patch(op.addr_c, 2u);
+          record_mme_patch(op.addr_a, 4u);
+          record_mme_patch(op.addr_b, 6u);
+        }
       }
 
       auto push_mme_sdesc = [addr_index](EcbWriter& w, uint8_t cpu_idx,
@@ -484,12 +488,15 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
 
   // 2. Emit TPC ECB lists (Dynamic + Static broadcast to all 24 TPCs)
   if (!tpc_ops.empty()) {
+    if (tpc_has_immutable) out.blobs[kTpc].immutable.reserve(tpc_ops.size() * 1024u);
     EcbWriter tpc_stat(/*topology_start=*/true);
     EcbWriter tpc_dyn(/*topology_start=*/true);
 
     tpc_dyn.push_nop(/*switch_cq=*/true, /*yield=*/false);
 
     detail::OpStamp tpc_prev_wait{};
+    std::vector<uint8_t> op_qman;
+    op_qman.reserve(2048u);
     for (size_t idx = 0; idx < tpc_ops.size(); ++idx) {
       const TpcOpRec& op = tpc_ops[idx];
       const uint32_t wd_slot = static_cast<uint32_t>(idx % WD_CTXT_COUNT);
@@ -502,7 +509,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
       const size_t blob_off = align_up(blob_vec.size(), 8);
       blob_vec.resize(blob_off, 0);
 
-      std::vector<uint8_t> op_qman;
+      op_qman.clear();
       for (uint32_t t = 0; t < op.tensors.size(); ++t) {
         emit_tpc_tensor_wregs(op_qman, t, op.tensors[t], blob_off, out.addr_patches);
       }
@@ -947,6 +954,7 @@ struct Graph::Impl {
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
   std::vector<EdmaOpRec> edma_ops;
+  std::vector<MmeActivationPair> tmp_mme_acts;
   detail::HazardEngine hazard;
   std::vector<RecordedSegment> sealed_segments;
   int32_t last_compute_step = -1;
@@ -1265,6 +1273,41 @@ int32_t GraphInternalAccess::add_sequential_comm_step(Graph& g, CommStep step) {
   return g.impl_->add_sequential_comm_step(std::move(step));
 }
 
+bool GraphInternalAccess::has_ops(const Graph& g) {
+  return !g.empty();
+}
+
+PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(Graph& g) {
+  PackedEagerBatch out{};
+  if (g.empty()) return out;
+
+  (void)g.impl_->seal_compute_segment();
+  out.segments.reserve(g.impl_->sealed_segments.size());
+  for (auto& seg : g.impl_->sealed_segments) {
+    if (seg.kind != Graph::Impl::RecordedSegment::Kind::Compute) continue;
+    detail::FinalizedGraph finalized = seg.hazard.finalize_graph();
+    for (size_t i = 0; i < seg.tpc_ops.size(); ++i) {
+      seg.tpc_ops[i].wait = finalized.tpc_waits[i];
+    }
+    out.segments.push_back(pack_ops(seg.mme_ops, seg.tpc_ops, seg.edma_ops));
+  }
+  out.kernel_refs = std::move(g.impl_->kernel_refs);
+
+  // Reset the batch Graph cleanly for reuse.
+  g.impl_->sealed_segments.clear();
+  g.impl_->mme_ops.clear();
+  g.impl_->tpc_ops.clear();
+  g.impl_->edma_ops.clear();
+  g.impl_->hazard = detail::HazardEngine{};
+  g.impl_->kernel_refs.clear();
+  g.impl_->sealed_mme_ops = 0u;
+  g.impl_->sealed_tpc_ops = 0u;
+  g.impl_->sealed_edma_ops = 0u;
+  g.impl_->last_compute_step = -1;
+  g.impl_->pending_joined_comms.clear();
+  return out;
+}
+
 Graph::Graph() : impl_(std::make_unique<Impl>()) {}
 Graph::~Graph() = default;
 Graph::Graph(Graph&&) noexcept = default;
@@ -1335,26 +1378,26 @@ void Graph::add_gemm(const GemmParams& params) {
   impl_->validate_addr_ref(params.addr_c);
 
   const GemmResolvedLayout lay = resolve_gemm_layout(params);
-  auto acts = build_gemm_activations(params);
+  auto& acts = impl_->tmp_mme_acts;
+  build_gemm_activations_into(params, lay, acts);
   if (acts.size() > kMaxGraphMmeOps) {
     throw std::runtime_error("Single GEMM exceeds 8191 MME virtual SOB limit");
   }
 
   const detail::Interval c_iv = detail::Interval::make(params.addr_c, lay.c_span_bytes);
-  std::vector<detail::Interval> reads = {
+  std::array<detail::Interval, 3> reads = {
       detail::Interval::make(params.addr_a, lay.a_span_bytes),
       detail::Interval::make(params.addr_b, lay.b_span_bytes),
+      c_iv,
   };
-  if (params.accumulate) {
-    // Hardware AXI RMW (C += A @ B) reads existing C before writing it.
-    reads.push_back(c_iv);
-  }
-  std::vector<detail::Interval> writes = {c_iv};
+  // Hardware AXI RMW (C += A @ B) reads existing C before writing it.
+  const size_t n_reads = params.accumulate ? 3u : 2u;
 
   impl_->ensure_segment_capacity(acts.size(), 0u, 0u, "Graph::add_gemm");
 
   const detail::OpStamp wait = impl_->hazard.add_op(
-      detail::EngineKind::Mme, static_cast<uint16_t>(acts.size()), reads, writes);
+      detail::EngineKind::Mme, static_cast<uint16_t>(acts.size()),
+      reads.data(), n_reads, &c_iv, 1u);
 
   impl_->mark_addr_used(params.addr_a);
   impl_->mark_addr_used(params.addr_b);
@@ -1387,23 +1430,25 @@ void Graph::add_tpc(const TpcKernel& kernel,
   for (const auto& t : tensors) impl_->validate_addr_ref(t.addr);
   for (const auto& s : params.srfs) impl_->validate_srf_arg(s);
 
-  std::vector<detail::Interval> reads;
-  std::vector<detail::Interval> writes;
+  std::array<detail::Interval, 16> reads{};
+  std::array<detail::Interval, 16> writes{};
+  size_t n_reads = 0u;
+  size_t n_writes = 0u;
   for (const auto& t : tensors) {
     const size_t span = detail::validate_tpc_tensor_desc(t);
     const detail::Interval iv = detail::Interval::make(t.addr, span);
     if (t.access == Access::Read || t.access == Access::ReadWrite) {
-      reads.push_back(iv);
+      reads[n_reads++] = iv;
     }
     if (t.access == Access::Write || t.access == Access::ReadWrite) {
-      writes.push_back(iv);
+      writes[n_writes++] = iv;
     }
   }
 
   impl_->ensure_segment_capacity(0u, 1u, 0u, "Graph::add_tpc");
 
-  const detail::OpStamp wait =
-      impl_->hazard.add_op(detail::EngineKind::Tpc, 1u, reads, writes);
+  const detail::OpStamp wait = impl_->hazard.add_op(
+      detail::EngineKind::Tpc, 1u, reads.data(), n_reads, writes.data(), n_writes);
 
   for (const auto& t : tensors) impl_->mark_addr_used(t.addr);
   for (const auto& s : params.srfs) impl_->mark_srf_used(s);
@@ -1429,11 +1474,11 @@ void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
     throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
   }
 
-  std::vector<detail::Interval> reads = {detail::Interval::make(src, bytes)};
-  std::vector<detail::Interval> writes = {detail::Interval::make(dst, bytes)};
+  const detail::Interval r_iv = detail::Interval::make(src, bytes);
+  const detail::Interval w_iv = detail::Interval::make(dst, bytes);
   impl_->ensure_segment_capacity(0u, 0u, ops.size(), "Graph::add_edma_copy");
   const detail::OpStamp wait = impl_->hazard.add_op(
-      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
+      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), &r_iv, 1u, &w_iv, 1u);
 
   impl_->mark_addr_used(dst);
   impl_->mark_addr_used(src);
@@ -1454,11 +1499,11 @@ void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
     throw std::runtime_error("Single edma_copy_2d exceeds 1023 EDMA virtual SOB limit");
   }
 
-  std::vector<detail::Interval> reads = {detail::Interval::make(params.src, src_span)};
-  std::vector<detail::Interval> writes = {detail::Interval::make(params.dst, dst_span)};
+  const detail::Interval r_iv = detail::Interval::make(params.src, src_span);
+  const detail::Interval w_iv = detail::Interval::make(params.dst, dst_span);
   impl_->ensure_segment_capacity(0u, 0u, ops.size(), "Graph::add_edma_copy_2d");
   const detail::OpStamp wait = impl_->hazard.add_op(
-      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), reads, writes);
+      detail::EngineKind::Edma, static_cast<uint16_t>(ops.size()), &r_iv, 1u, &w_iv, 1u);
 
   impl_->mark_addr_used(params.dst);
   impl_->mark_addr_used(params.src);

@@ -520,12 +520,13 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
     }
   };
 
-  if (plan.use_mme_scan) {
-    const TpcKernel& kern_state_io = cache.load_aot(
-        cfg.state_dtype == DType::BF16 ? "linear_attn/delta_wy_state_io_bf16"
-                                       : "linear_attn/delta_wy_state_io_f32");
-    const TpcKernel& kern_mme_pre  = cache.load_aot("linear_attn/delta_wy_mme_pre");
-    const TpcKernel& kern_mme_post = cache.load_aot("linear_attn/delta_wy_mme_post");
+  stream.run_batched([&] {
+    if (plan.use_mme_scan) {
+      const TpcKernel& kern_state_io = cache.load_aot(
+          cfg.state_dtype == DType::BF16 ? "linear_attn/delta_wy_state_io_bf16"
+                                         : "linear_attn/delta_wy_state_io_f32");
+      const TpcKernel& kern_mme_pre  = cache.load_aot("linear_attn/delta_wy_mme_pre");
+      const TpcKernel& kern_mme_post = cache.load_aot("linear_attn/delta_wy_mme_post");
 
     // 0. Load initial ssm_state ONCE into persistent SRAM S_f32 & S_bf16 [H_v, V, K].
     {
@@ -703,6 +704,7 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
       }
     }
   }
+  });
 }
 
 void delta_rule_verify(Stream& stream, KernelCache& cache,

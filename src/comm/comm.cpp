@@ -1480,6 +1480,7 @@ struct Comm::Impl {
     }
     validate_collective_addrs(kind, send.addr, recv.addr, count, dtype, op, root,
                               /*require_registered=*/false);
+    StreamInternalAccess::flush_eager_batch(stream);
 
     if (use_small_inbox) {
       const auto frontier = StreamInternalAccess::collect_frontier(stream);
@@ -1496,6 +1497,7 @@ struct Comm::Impl {
       }
       emit_small_inbox_reduce_tpc(
           stream, send, recv, count, is_canonical_inplace, SrfArg(slot_base));
+      StreamInternalAccess::flush_eager_batch(stream);
       prev_inbox_consumer_lso = StreamInternalAccess::current_long_so(stream);
       return;
     }
@@ -1516,6 +1518,7 @@ struct Comm::Impl {
               /*submit_now=*/false);
         }
         stream.edma_copy(recv, AddrRef(inbox_buf.dev_addr + row_off), send_bytes);
+        StreamInternalAccess::flush_eager_batch(stream);
         prev_inbox_consumer_lso = StreamInternalAccess::current_long_so(stream);
       } else {
         if (comm_ref.valid()) {
@@ -1646,6 +1649,7 @@ Event CommInternalAccess::launch_comm_step(const std::shared_ptr<Comm::Impl>& im
                                            size_t count, DType dtype, ReduceOp op,
                                            uint32_t root,
                                            bool defer_compute_wait_submit) {
+  StreamInternalAccess::flush_eager_batch(compute_stream);
   const auto frontier = StreamInternalAccess::collect_frontier(compute_stream);
   Event ev_comm = enqueue_comm_step_async(
       impl, kind, send_addr, recv_addr, count, dtype, op, root,

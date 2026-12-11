@@ -31,7 +31,7 @@ thread_local std::string g_last_error;
 std::atomic<uint64_t> g_next_context_id{1ull};
 std::atomic<uint64_t> g_next_capture_id{1ull};
 
-constexpr size_t kMaxInflightSubmissions = 256u;
+constexpr size_t kMaxInflightSubmissions = 512u;
 constexpr size_t kAsyncTxRingBytes = 8u * 1024u * 1024u;  // 8 MiB pinned H2D staging ring
 constexpr size_t kAsyncRxRingBytes = 4u * 1024u * 1024u;  // 4 MiB pinned D2H staging ring
 constexpr size_t kMaxPendingH2DBatch = 28u;               // 4 x 7 PDMA_BATCH_TRANSFER chunks

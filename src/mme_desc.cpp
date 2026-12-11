@@ -964,13 +964,58 @@ GemmResolvedLayout resolve_gemm_layout(const GemmParams& p) {
   return lay;
 }
 
-std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
-  const GemmResolvedLayout lay = resolve_gemm_layout(p);
-  if ((!p.addr_a.is_patched() && p.addr_a.addr == 0) ||
-      (!p.addr_b.is_patched() && p.addr_b.addr == 0) ||
-      (!p.addr_c.is_patched() && p.addr_c.addr == 0)) {
-    throw std::invalid_argument("GEMM fixed tensor addresses must be non-zero");
-  }
+namespace {
+
+struct GemmTemplateKey {
+  uint32_t M = 0;
+  uint32_t N = 0;
+  uint32_t K = 0;
+  uint32_t batch = 0;
+  uint32_t eff_lda = 0;
+  uint32_t eff_ldb = 0;
+  uint32_t eff_ldc = 0;
+  uint64_t stride_a = 0;
+  uint64_t stride_b = 0;
+  uint64_t stride_c = 0;
+  uint8_t dtype_in = 0;
+  uint8_t dtype_out = 0;
+  uint8_t geometry = 0;
+  uint8_t flags = 0;  // bit0:trans_b, bit1:relu, bit2:accumulate, bit3:a_cl_aligned, bit4:b_cl_aligned
+  uint8_t fp8_bias_a = 0;
+  uint8_t fp8_bias_b = 0;
+  uint8_t fp8_bias_out = 0;
+
+  bool operator==(const GemmTemplateKey& o) const = default;
+};
+
+struct GemmTemplateEntry {
+  bool valid = false;
+  GemmTemplateKey key{};
+  std::vector<MmeActivationPair> delta_acts;  // words[2..7] store pure offsets relative to base_{c,a,b}
+};
+
+constexpr size_t kGemmTemplateCacheSlots = 16u;
+constexpr size_t kGemmTemplateMaxActs = 16u;
+
+inline void add_desc_u64(Gaudi2MmeDesc& d, size_t word_idx, uint64_t delta) {
+  const uint64_t v = (static_cast<uint64_t>(d.words[word_idx + 1u]) << 32) |
+                     static_cast<uint64_t>(d.words[word_idx]);
+  const uint64_t out = v + delta;
+  d.words[word_idx] = static_cast<uint32_t>(out & 0xFFFFFFFFull);
+  d.words[word_idx + 1u] = static_cast<uint32_t>(out >> 32);
+}
+
+inline void sub_desc_u64(Gaudi2MmeDesc& d, size_t word_idx, uint64_t base) {
+  const uint64_t v = (static_cast<uint64_t>(d.words[word_idx + 1u]) << 32) |
+                     static_cast<uint64_t>(d.words[word_idx]);
+  const uint64_t out = v - base;
+  d.words[word_idx] = static_cast<uint32_t>(out & 0xFFFFFFFFull);
+  d.words[word_idx + 1u] = static_cast<uint32_t>(out >> 32);
+}
+
+void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayout& lay,
+                                     std::vector<MmeActivationPair>& acts) {
+  acts.clear();
   const uint32_t in_bytes = lay.in_bytes;
   const uint32_t out_bytes = lay.out_bytes;
   const uint32_t eff_lda = lay.eff_lda;
@@ -1011,8 +1056,6 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
   const double b_cost = static_cast<double>(p.K) * p.N;
   const bool prefer_b_reuse =
       should_prefer_b_reuse(total_m_tiles, total_n_tiles, a_cost, b_cost);
-
-  std::vector<MmeActivationPair> acts;
 
   for (uint32_t b0 = 0; b0 < p.batch; b0 += max_batch_chunk) {
     const uint32_t b_chunk = std::min(max_batch_chunk, p.batch - b0);
@@ -1425,7 +1468,87 @@ std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
       }
     }
   }
+}
 
+}  // namespace
+
+void build_gemm_activations_into(const GemmParams& p, const GemmResolvedLayout& lay,
+                                 std::vector<MmeActivationPair>& acts) {
+  if ((!p.addr_a.is_patched() && p.addr_a.addr == 0) ||
+      (!p.addr_b.is_patched() && p.addr_b.addr == 0) ||
+      (!p.addr_c.is_patched() && p.addr_c.addr == 0)) {
+    throw std::invalid_argument("GEMM fixed tensor addresses must be non-zero");
+  }
+
+  // Exact address-invariant template key: every word outside base_addr.{cout0,a,b}
+  // (words[2..7]) depends solely on geometry, strides, dtypes, flags, and 128B CL alignment.
+  const bool a_cl = !p.addr_a.is_patched() && ((p.addr_a.addr % kCachelineBytes) == 0ull);
+  const bool b_cl = !p.addr_b.is_patched() && ((p.addr_b.addr % kCachelineBytes) == 0ull);
+  GemmTemplateKey key{};
+  key.M = p.M;
+  key.N = p.N;
+  key.K = p.K;
+  key.batch = p.batch;
+  key.eff_lda = lay.eff_lda;
+  key.eff_ldb = lay.eff_ldb;
+  key.eff_ldc = lay.eff_ldc;
+  key.stride_a = lay.stride_a;
+  key.stride_b = lay.stride_b;
+  key.stride_c = lay.stride_c;
+  key.dtype_in = static_cast<uint8_t>(p.dtype_in);
+  key.dtype_out = static_cast<uint8_t>(p.dtype_out);
+  key.geometry = static_cast<uint8_t>(p.geometry);
+  key.flags = static_cast<uint8_t>((p.trans_b ? 1u : 0u) | (p.relu ? 2u : 0u) |
+                                   (p.accumulate ? 4u : 0u) | (a_cl ? 8u : 0u) |
+                                   (b_cl ? 16u : 0u));
+  key.fp8_bias_a = p.fp8_bias_a;
+  key.fp8_bias_b = p.fp8_bias_b;
+  key.fp8_bias_out = p.fp8_bias_out;
+
+  thread_local std::array<GemmTemplateEntry, kGemmTemplateCacheSlots> tl_cache{};
+  thread_local uint32_t tl_cursor = 0u;
+
+  for (const auto& entry : tl_cache) {
+    if (entry.valid && entry.key == key) {
+      acts.resize(entry.delta_acts.size());
+      const uint64_t base_c = p.addr_c.addr;
+      const uint64_t base_a = p.addr_a.addr;
+      const uint64_t base_b = p.addr_b.addr;
+      for (size_t i = 0; i < entry.delta_acts.size(); ++i) {
+        acts[i] = entry.delta_acts[i];
+        for (int core = 0; core < 2; ++core) {
+          add_desc_u64(acts[i].mme[core], 2u, base_c);
+          add_desc_u64(acts[i].mme[core], 4u, base_a);
+          add_desc_u64(acts[i].mme[core], 6u, base_b);
+        }
+      }
+      return;
+    }
+  }
+
+  build_gemm_activations_uncached(p, lay, acts);
+  if (acts.size() <= kGemmTemplateMaxActs) {
+    auto& slot = tl_cache[tl_cursor++ % kGemmTemplateCacheSlots];
+    slot.valid = true;
+    slot.key = key;
+    slot.delta_acts = acts;
+    const uint64_t base_c = p.addr_c.addr;
+    const uint64_t base_a = p.addr_a.addr;
+    const uint64_t base_b = p.addr_b.addr;
+    for (auto& pair : slot.delta_acts) {
+      for (int core = 0; core < 2; ++core) {
+        sub_desc_u64(pair.mme[core], 2u, base_c);
+        sub_desc_u64(pair.mme[core], 4u, base_a);
+        sub_desc_u64(pair.mme[core], 6u, base_b);
+      }
+    }
+  }
+}
+
+std::vector<MmeActivationPair> build_gemm_activations(const GemmParams& p) {
+  const GemmResolvedLayout lay = resolve_gemm_layout(p);
+  std::vector<MmeActivationPair> acts;
+  build_gemm_activations_into(p, lay, acts);
   return acts;
 }
 

@@ -230,6 +230,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
   const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
 
+  stream.run_batched([&] {
   for (uint32_t u = unit_begin; u < u_end; ++u) {
     const uint32_t hk_base = (u / num_q) * max_kv_g;
     const uint32_t qt = u % num_q;
@@ -443,6 +444,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
       }
     }
   }
+  });
 }
 
 TensorDesc binding_to_tensor_desc(const CodegenTensorBinding& b) {
@@ -1242,6 +1244,7 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                : TensorDesc::read(w_scale, DType::BF16, {1u});
   const TensorDesc ws_desc = TensorDesc::read(w_scale, DType::FP32, {n_kb, n_nb});
 
+  stream.run_batched([&] {
   for (uint32_t r0 = 0u; r0 < M; r0 += tile_m) {
     const uint32_t cm = std::min(tile_m, M - r0);
     const int64_t x_off   = static_cast<int64_t>(r0) * K * 2ll;
@@ -1341,6 +1344,7 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       }
     }
   }
+  });
 }
 
 void rotary_pos(Stream& stream, KernelCache& cache,
@@ -1491,6 +1495,7 @@ void argmax(Stream& stream, KernelCache& cache,
   const AddrRef indices_addr = workspace + static_cast<int64_t>(plan.indices_offset);
   const AddrRef nan_addr = workspace + static_cast<int64_t>(plan.nan_indices_offset);
 
+  stream.run_batched([&] {
   {
     TpcLaunchParams lp = make_2d_tile_launch(plan.parts, rows);
     lp.srfs = {SrfArg(cols), SrfArg(plan.blocks_per_part)};
@@ -1511,6 +1516,7 @@ void argmax(Stream& stream, KernelCache& cache,
                 TensorDesc::write(out_indices, DType::INT32, {1u, rows})},
                lp);
   }
+  });
 }
 
 void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
@@ -2297,6 +2303,7 @@ void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                                  m, hidden_dim, DType::FP32, DType::BF16);
   };
 
+  stream.run_batched([&] {
   if (!use_ping_pong || num_tiles < 2u) {
     for (uint32_t t = 0u; t < num_tiles; ++t) {
       emit_stageA(offs[t], lens[t], s0);
@@ -2319,6 +2326,7 @@ void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
     if (p + 1u < num_tiles) emit_stageC(offs[p + 1u], lens[p + 1u], slot_for(p + 1u));
     if (p + 3u < num_tiles) emit_stageA(offs[p + 3u], lens[p + 3u], slot_for(p + 3u));
   }
+  });
 }
 
 }  // namespace gaudirt::ops

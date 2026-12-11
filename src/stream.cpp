@@ -95,7 +95,7 @@ inline uint64_t resolve_patched_addr(const AddrRef& ref,
   return detail::apply_signed_offset(patch_bases[ref.patch_id], ref.patch_offset);
 }
 
-constexpr size_t kStreamRingBytes = 8u * 1024u * 1024u;     // 8 MiB host_shared ring (MME/TPC)
+constexpr size_t kStreamRingBytes = 16u * 1024u * 1024u;    // 16 MiB host_shared ring (MME/TPC)
 constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
 
 static_assert(std::is_nothrow_move_assignable_v<std::vector<InflightTicket>>,
@@ -183,6 +183,9 @@ struct Stream::Impl {
 
   // Active capture Graph when inside begin_capture() .. end_capture().
   std::unique_ptr<Graph> capture_graph;
+  // Scoped Eager micro-batching state (active iff eager_batch_depth > 0 && !capture_graph).
+  uint32_t eager_batch_depth = 0;
+  std::unique_ptr<Graph> eager_batch_graph;
   // Weak handles to Comm::stream()s currently attached to this Compute stream's
   // active Fork-Join capture (detached unconditionally on end/abort/~Impl).
   std::vector<std::weak_ptr<Stream::Impl>> attached_comm_streams;
@@ -237,6 +240,8 @@ struct Stream::Impl {
     detach_all_attached_comms();
     clear_capture_attachment();
     capture_graph.reset();
+    eager_batch_graph.reset();
+    eager_batch_depth = 0u;
     // Only release in-flight device buffers and the physical SCAL queue slot
     // after a verified clean drain. If draining fails (timeout or driver error),
     // splice all still-in-flight resources into the pre-allocated QuarantineSlot
@@ -681,7 +686,7 @@ struct Stream::Impl {
     }
     return reserve_ring_slice_impl(
         /*is_hbm=*/false, ring_head, kStreamRingBytes, bytes,
-        "Payload exceeds 8 MiB Stream host_shared ring buffer",
+        "Payload exceeds 16 MiB Stream host_shared ring buffer",
         flush_cb, flush_ctx);
   }
 
@@ -855,21 +860,33 @@ struct Stream::Impl {
   }
 
   // Eager execution: zero-PDMA host_shared ring for MME/TPC, or hbm_shared ring
-  // for EDMA (Gaudi2 blocks EDMA QMANs from accessing Host PCIe memory).
-  void dispatch_eager(const PackedGraph& packed,
-                      std::shared_ptr<Buffer> kernel_ref) {
+  // when EDMA is present (Gaudi2 blocks EDMA QMANs from accessing Host PCIe memory).
+  // Supports both single-op Eager dispatches and HazardEngine-scheduled multi-op
+  // Eager batches across any combination of MME, TPC, and EDMA engines.
+  void dispatch_eager_packed(const PackedGraph& packed,
+                             std::shared_ptr<Buffer> single_kernel_ref,
+                             std::vector<std::shared_ptr<Buffer>> extra_kernel_refs) {
+    constexpr size_t kMme = static_cast<size_t>(detail::PatchBlobKind::Mme);
+    constexpr size_t kTpc = static_cast<size_t>(detail::PatchBlobKind::Tpc);
+    constexpr size_t kEdma = static_cast<size_t>(detail::PatchBlobKind::Edma);
+    const std::array<bool, detail::kNumEngineBlobDomains> active = {
+        packed.has_mme, packed.has_tpc, packed.has_edma};
     const bool use_hbm_ring = packed.has_edma;
-    const size_t dom = packed.has_edma
-                           ? static_cast<size_t>(detail::PatchBlobKind::Edma)
-                           : (packed.has_tpc
-                                  ? static_cast<size_t>(detail::PatchBlobKind::Tpc)
-                                  : static_cast<size_t>(detail::PatchBlobKind::Mme));
-    const std::vector<uint8_t>& stat_vec = packed.blobs[dom].immutable;
-    const size_t stat_sz = align_up(std::max<size_t>(stat_vec.size(), 256), 256);
-    const size_t wd_sz =
-        align_up(std::max<size_t>(packed.dynamic_wds.size(), 256), 256);
-    const size_t ecb_sz = align_up(packed.ecb.size(), 256);
-    const size_t total = stat_sz + wd_sz + ecb_sz;
+
+    std::array<size_t, detail::kNumEngineBlobDomains> imm_off{};
+    size_t cur = 0u;
+    for (size_t e = 0u; e < detail::kNumEngineBlobDomains; ++e) {
+      if (!active[e]) continue;
+      imm_off[e] = cur;
+      cur += align_up(std::max<size_t>(packed.blobs[e].immutable.size(), 256u), 256u);
+    }
+    const size_t wd_off = cur;
+    const size_t wd_sz = align_up(std::max<size_t>(packed.dynamic_wds.size(), 256u), 256u);
+    cur += wd_sz;
+    const size_t ecb_off = cur;
+    const size_t ecb_sz = align_up(packed.ecb.size(), 256u);
+    cur += ecb_sz;
+    const size_t total = cur;
 
     const auto [lo, hi] = use_hbm_ring ? reserve_hbm_ring_slice(total)
                                        : reserve_ring_slice(total);
@@ -877,9 +894,19 @@ struct Stream::Impl {
     auto* dst = static_cast<uint8_t*>(
                     use_hbm_ring ? hbm_stage_buf.host_ptr : ring_buf.host_ptr) +
                 lo;
-    std::memcpy(dst, stat_vec.data(), stat_vec.size());
-    std::memcpy(dst + stat_sz, packed.dynamic_wds.data(), packed.dynamic_wds.size());
-    std::memcpy(dst + stat_sz + wd_sz, packed.ecb.data(), packed.ecb.size());
+    for (size_t e = 0u; e < detail::kNumEngineBlobDomains; ++e) {
+      if (!active[e]) continue;
+      const auto& v = packed.blobs[e].immutable;
+      if (!v.empty()) {
+        std::memcpy(dst + imm_off[e], v.data(), v.size());
+      }
+    }
+    if (!packed.dynamic_wds.empty()) {
+      std::memcpy(dst + wd_off, packed.dynamic_wds.data(), packed.dynamic_wds.size());
+    }
+    if (!packed.ecb.empty()) {
+      std::memcpy(dst + ecb_off, packed.ecb.data(), packed.ecb.size());
+    }
     if (use_hbm_ring) {
       upload_hbm_ring_slice(lo, total);
     } else {
@@ -889,12 +916,16 @@ struct Stream::Impl {
 
     const Buffer& active_ring = use_hbm_ring ? hbm_ring_buf : ring_buf;
     DispatchMeta meta{};
-    meta.imm_dev_addr[dom] = active_ring.dev_addr + lo;
-    meta.dynamic_wd_dev_addr = active_ring.dev_addr + lo + stat_sz;
+    for (size_t e = 0u; e < detail::kNumEngineBlobDomains; ++e) {
+      if (active[e]) {
+        meta.imm_dev_addr[e] = active_ring.dev_addr + lo + imm_off[e];
+      }
+    }
+    meta.dynamic_wd_dev_addr = active_ring.dev_addr + lo + wd_off;
     meta.barrier_target_all = dev.props().barrier_target_all;
 
     const uint32_t ecb_core_256 =
-        static_cast<uint32_t>((active_ring.core_addr + lo + stat_sz + wd_sz) >> 8);
+        static_cast<uint32_t>((active_ring.core_addr + lo + ecb_off) >> 8);
     meta.has_mme = packed.has_mme;
     if (packed.has_mme) {
       meta.mme_dyn_ecb_core_addr_256 = ecb_core_256 + packed.mme_dyn_ecb_off_256;
@@ -924,11 +955,40 @@ struct Stream::Impl {
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
         use_hbm_ring ? lo : 0u, use_hbm_ring ? hi : 0u,
-        target, ccb_pi_start, {}, std::move(kernel_ref)});
+        target, ccb_pi_start, {}, std::move(single_kernel_ref),
+        std::move(extra_kernel_refs)});
     if (use_hbm_ring) {
       hbm_ring_head = hi;
     } else {
       ring_head = hi;
+    }
+    (void)kMme; (void)kTpc; (void)kEdma;
+  }
+
+  void dispatch_eager(const PackedGraph& packed,
+                      std::shared_ptr<Buffer> kernel_ref) {
+    dispatch_eager_packed(packed, std::move(kernel_ref), {});
+  }
+
+  void flush_eager_batch() {
+    if (!eager_batch_graph || !GraphInternalAccess::has_ops(*eager_batch_graph)) {
+      return;
+    }
+    PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(*eager_batch_graph);
+    const size_t n_seg = batch.segments.size();
+    for (size_t i = 0u; i < n_seg; ++i) {
+      const bool is_last = (i + 1u == n_seg);
+      if (is_last) {
+        std::shared_ptr<Buffer> first;
+        if (!batch.kernel_refs.empty()) {
+          first = std::move(batch.kernel_refs.back());
+          batch.kernel_refs.pop_back();
+        }
+        dispatch_eager_packed(batch.segments[i], std::move(first),
+                              std::move(batch.kernel_refs));
+      } else {
+        dispatch_eager_packed(batch.segments[i], {}, batch.kernel_refs);
+      }
     }
   }
 
@@ -1419,6 +1479,10 @@ void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep
   si.attached_last_comm_step = c_idx;
 }
 
+void StreamInternalAccess::flush_eager_batch(Stream& s) {
+  require_live(s.impl_).flush_eager_batch();
+}
+
 void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
   if (s.impl_) {
     s.impl_->quarantine_after_drain_failure();
@@ -1511,6 +1575,47 @@ size_t Stream::captured_edma_ops() const {
   return s.capture_graph ? s.capture_graph->num_edma_ops() : 0u;
 }
 
+void Stream::begin_eager_batch() {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("begin_eager_batch() requires a Compute stream");
+  }
+  if (s.capture_graph) {
+    return;  // Transparent no-op during Stream capture.
+  }
+  ++s.eager_batch_depth;
+}
+
+void Stream::end_eager_batch() {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("end_eager_batch() requires a Compute stream");
+  }
+  if (s.capture_graph && s.eager_batch_depth == 0u) {
+    return;  // Transparent no-op during Stream capture.
+  }
+  if (s.eager_batch_depth == 0u) {
+    throw std::logic_error("end_eager_batch() called without matching begin_eager_batch()");
+  }
+  --s.eager_batch_depth;
+  if (s.eager_batch_depth == 0u) {
+    s.flush_eager_batch();
+  }
+}
+
+void Stream::abort_eager_batch() noexcept {
+  if (!impl_) return;
+  if (impl_->eager_batch_depth > 0u) {
+    --impl_->eager_batch_depth;
+  }
+  impl_->eager_batch_graph.reset();
+}
+
+bool Stream::is_eager_batching() const {
+  const auto& s = require_live(impl_);
+  return s.eager_batch_depth > 0u && !s.capture_graph;
+}
+
 void Stream::begin_capture() {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {
@@ -1518,6 +1623,9 @@ void Stream::begin_capture() {
   }
   if (s.capture_graph) {
     throw std::logic_error("Stream is already capturing");
+  }
+  if (s.eager_batch_depth > 0u) {
+    throw std::logic_error("Cannot call begin_capture() while an eager batch is active");
   }
   s.capture_graph = std::make_unique<Graph>();
 }
@@ -1572,6 +1680,15 @@ void Stream::gemm(const GemmParams& params) {
     s.capture_graph->add_gemm(params);
     return;
   }
+  if (s.eager_batch_depth > 0u) {
+    if (params.addr_a.is_patched() || params.addr_b.is_patched() ||
+        params.addr_c.is_patched()) {
+      throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+    }
+    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
+    s.eager_batch_graph->add_gemm(params);
+    return;
+  }
   s.dispatch_eager(pack_single_gemm(params), {});
 }
 
@@ -1593,6 +1710,21 @@ void Stream::tpc(const TpcKernel& kernel,
     s.capture_graph->add_tpc(kernel, tensors, params);
     return;
   }
+  if (s.eager_batch_depth > 0u) {
+    for (const auto& t : tensors) {
+      if (t.addr.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+    }
+    for (const auto& sa : params.srfs) {
+      if (sa.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+    }
+    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
+    s.eager_batch_graph->add_tpc(kernel, tensors, params);
+    return;
+  }
   s.dispatch_eager(pack_single_tpc(kernel, tensors, params),
                    TpcKernelAccess::code_buf(kernel));
 }
@@ -1604,6 +1736,14 @@ void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   }
   if (s.capture_graph) {
     s.capture_graph->add_edma_copy(dst, src, bytes);
+    return;
+  }
+  if (s.eager_batch_depth > 0u) {
+    if (dst.is_patched() || src.is_patched()) {
+      throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+    }
+    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
+    s.eager_batch_graph->add_edma_copy(dst, src, bytes);
     return;
   }
   s.dispatch_eager(pack_single_edma_copy(dst, src, bytes), {});
@@ -1618,6 +1758,14 @@ void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
     s.capture_graph->add_edma_copy_2d(params);
     return;
   }
+  if (s.eager_batch_depth > 0u) {
+    if (params.dst.is_patched() || params.src.is_patched()) {
+      throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+    }
+    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
+    s.eager_batch_graph->add_edma_copy_2d(params);
+    return;
+  }
   s.dispatch_eager(pack_single_edma_copy_2d(params), {});
 }
 
@@ -1628,8 +1776,13 @@ void Stream::barrier() {
   }
   if (s.capture_graph) {
     s.capture_graph->barrier();
+    return;
   }
-  // In Eager mode, each op completes with a force_order completion-group barrier,
+  if (s.eager_batch_depth > 0u) {
+    if (s.eager_batch_graph) s.eager_batch_graph->barrier();
+    return;
+  }
+  // In unbatched Eager mode, each op completes with a force_order completion-group barrier,
   // so sequential ops on the same stream are already strictly FIFO-ordered.
 }
 
@@ -1669,6 +1822,7 @@ void Stream::launch(const GraphExec& exec) {
   if (!exec) {
     throw std::invalid_argument("Cannot launch an empty GraphExec");
   }
+  s.flush_eager_batch();
 
   auto exec_sp = exec.shared_impl();
   const auto& ex = *exec_sp;
@@ -1739,7 +1893,7 @@ void Stream::launch(const GraphExec& exec) {
     const uint32_t ccb_pi_start = s.pi;
     const uint64_t target = s.dispatch(meta, do_submit);
     s.inflight_tickets.push_back(InflightTicket{
-        host_lo, host_hi, hbm_lo, hbm_hi, target, ccb_pi_start, std::move(keep_ref), {}});
+        host_lo, host_hi, hbm_lo, hbm_hi, target, ccb_pi_start, std::move(keep_ref), {}, {}});
     if (host_hi > host_lo) s.ring_head = host_hi;
     if (hbm_hi > hbm_lo) s.hbm_ring_head = hbm_hi;
   };
@@ -1791,7 +1945,7 @@ void Stream::launch(const GraphExec& exec) {
           aligned_snap(seg.patched_blobs_cpu[kMme]) +
           aligned_snap(seg.patched_blobs_cpu[kTpc]);
       if (host_snap > kStreamRingBytes) {
-        throw std::runtime_error("Payload exceeds 8 MiB Stream host_shared ring buffer");
+        throw std::runtime_error("Payload exceeds 16 MiB Stream host_shared ring buffer");
       }
       if (aligned_snap(seg.patched_blobs_cpu[kEdma]) > kStreamHbmRingBytes) {
         throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
@@ -2054,6 +2208,7 @@ Event Stream::record() {
                  impl_,
                  std::move(frontier));
   }
+  s.flush_eager_batch();
   const detail::LongSoRef lso = s.current_long_so();
   std::shared_ptr<std::vector<Event>> extra_deps;
   auto uncovered = s.pending_waits.uncovered_events();
@@ -2154,6 +2309,7 @@ void Stream::wait(const Event& ev) {
   if (self.capture_graph || self.attached_capture_graph_id != 0u) {
     throw std::logic_error("Cannot wait on an external Eager Event while capturing");
   }
+  self.flush_eager_batch();
   if (ev.target_ != 0) {
     auto src = ev.impl_.lock();
     if (!src) {
@@ -2185,6 +2341,7 @@ void Stream::wait(const Event& ev) {
 
 void Stream::sync(uint64_t timeout_us) {
   auto& s = require_live(impl_);
+  s.flush_eager_batch();
   if (s.expected_target > 0) {
     s.wait_target(s.expected_target, timeout_us);
   }

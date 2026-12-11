@@ -128,6 +128,7 @@ struct StreamInternalAccess {
   static uint32_t next_comm_inbox_slot(Stream& compute_stream, const void* comm_identity);
   static void record_captured_comm_step(Stream& compute_stream, Stream& comm_stream, CommStep step);
   static void record_forked_comm_step(Stream& comm_stream, CommStep step);
+  static void flush_eager_batch(Stream& s);
   static void fault_and_quarantine(Stream& s) noexcept;
 };
 
@@ -182,6 +183,13 @@ struct CommInternalAccess {
                                 bool defer_compute_wait_submit);
 };
 
+struct PackedGraph;
+
+struct PackedEagerBatch {
+  std::vector<PackedGraph> segments;
+  std::vector<std::shared_ptr<Buffer>> kernel_refs;
+};
+
 struct GraphInternalAccess {
   static uint64_t graph_id(const Graph& g);
   static void validate_addr_ref(const Graph& g, const AddrRef& ref);
@@ -192,6 +200,8 @@ struct GraphInternalAccess {
   static int32_t add_comm_launch_step(Graph& g, CommStep step);
   static int32_t add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step);
   static int32_t add_sequential_comm_step(Graph& g, CommStep step);
+  static bool has_ops(const Graph& g);
+  static PackedEagerBatch pack_for_eager_dispatch(Graph& g);
 };
 
 enum class PatchSlotKind : uint8_t {
@@ -212,6 +222,7 @@ struct InflightTicket {
   uint32_t ccb_pi_start = 0;  // Stream CCB PI right before this submission's commands
   std::shared_ptr<GraphExec::Impl> graph_ref;
   std::shared_ptr<Buffer> kernel_ref;
+  std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;
 };
 
 struct QuarantinedStream {

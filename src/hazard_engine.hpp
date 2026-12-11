@@ -226,42 +226,62 @@ class HazardEngine {
   // Record an op on `engine` covering `num_steps` sequential signals (e.g. MME activations).
   // Returns the minimal transitively-reduced wait stamp to attach to step 0.
   OpStamp add_op(EngineKind engine, uint16_t num_steps,
-                 const std::vector<Interval>& reads,
-                 const std::vector<Interval>& writes) {
+                 const Interval* reads, size_t n_reads,
+                 const Interval* writes, size_t n_writes) {
     OpStamp wait = barrier_stamp_;
+    OpStamp covered = transitive_closure(wait);
 
-    // 1. Exact same-domain RAW / WAR / WAW hazards
-    for (const auto& r : reads) {
-      for (const auto& rec : history_) {
-        if (rec.is_write && rec.region.overlaps_same_domain(r)) {
+    // 1. Exact same-domain RAW / WAR / WAW hazards (scan backwards so newest ops match first
+    //    and any earlier op already transitively subsumed by `covered` skips intersection).
+    for (size_t ri = 0; ri < n_reads; ++ri) {
+      const auto& r = reads[ri];
+      if (r.domain != 0u) has_patched_domain_ = true;
+      for (size_t i = write_history_.size(); i-- > 0u;) {
+        const auto& rec = write_history_[i];
+        if (covered.subsumes(rec.engine, rec.seq)) continue;
+        if (rec.region.overlaps_same_domain(r)) {
           wait.merge(rec.stamp);
+          covered.merge(transitive_closure(rec.stamp));
         }
       }
     }
-    for (const auto& w : writes) {
-      for (const auto& rec : history_) {
+    for (size_t wi = 0; wi < n_writes; ++wi) {
+      const auto& w = writes[wi];
+      if (w.domain != 0u) has_patched_domain_ = true;
+      for (size_t i = write_history_.size(); i-- > 0u;) {
+        const auto& rec = write_history_[i];
+        if (covered.subsumes(rec.engine, rec.seq)) continue;
         if (rec.region.overlaps_same_domain(w)) {
           wait.merge(rec.stamp);
+          covered.merge(transitive_closure(rec.stamp));
+        }
+      }
+      for (size_t i = read_history_.size(); i-- > 0u;) {
+        const auto& rec = read_history_[i];
+        if (covered.subsumes(rec.engine, rec.seq)) continue;
+        if (rec.region.overlaps_same_domain(w)) {
+          wait.merge(rec.stamp);
+          covered.merge(transitive_closure(rec.stamp));
         }
       }
     }
 
     // 2. Transitive reduction: drop waits already guaranteed by another wait in `wait`
-    const OpStamp full_wait = transitive_closure(wait);
+    const OpStamp full_wait = covered;
     if (wait.mme > 0) {
-      bool covered = (wait.tpc > 0 && tpc_trans_[wait.tpc].mme >= wait.mme) ||
-                     (wait.edma > 0 && edma_trans_[wait.edma].mme >= wait.mme);
-      if (covered) wait.mme = 0;
+      bool covered_m = (wait.tpc > 0 && tpc_trans_[wait.tpc].mme >= wait.mme) ||
+                       (wait.edma > 0 && edma_trans_[wait.edma].mme >= wait.mme);
+      if (covered_m) wait.mme = 0;
     }
     if (wait.tpc > 0) {
-      bool covered = (wait.mme > 0 && mme_trans_[wait.mme].tpc >= wait.tpc) ||
-                     (wait.edma > 0 && edma_trans_[wait.edma].tpc >= wait.tpc);
-      if (covered) wait.tpc = 0;
+      bool covered_t = (wait.mme > 0 && mme_trans_[wait.mme].tpc >= wait.tpc) ||
+                       (wait.edma > 0 && edma_trans_[wait.edma].tpc >= wait.tpc);
+      if (covered_t) wait.tpc = 0;
     }
     if (wait.edma > 0) {
-      bool covered = (wait.mme > 0 && mme_trans_[wait.mme].edma >= wait.edma) ||
-                     (wait.tpc > 0 && tpc_trans_[wait.tpc].edma >= wait.edma);
-      if (covered) wait.edma = 0;
+      bool covered_e = (wait.mme > 0 && mme_trans_[wait.mme].edma >= wait.edma) ||
+                       (wait.tpc > 0 && tpc_trans_[wait.tpc].edma >= wait.edma);
+      if (covered_e) wait.edma = 0;
     }
 
     // 3. Record cross-domain unordered read/write pairs (for runtime alias validation).
@@ -270,37 +290,44 @@ class HazardEngine {
     //    finalize_graph() can re-filter them against the final wait DAG (including
     //    Pitfall #16 shared-TPC-SOB edges) using exact completion-before-start order.
     const size_t cur_op_idx = ops_.size();
-    auto check_cross_domain = [&](const Interval& iv, bool cur_is_write) {
-      if (iv.empty()) return;
-      for (const auto& rec : history_) {
-        if (rec.region.empty()) continue;
-        if (!cur_is_write && !rec.is_write) continue;  // Read-Read never conflicts
-        if (rec.region.domain == iv.domain) continue;  // Same-domain already handled above
-        if (rec.region.domain == 0 && iv.domain == 0) continue;
-        if (full_wait.subsumes(rec.engine, rec.seq)) continue;  // Already strictly ordered!
-        candidates_.push_back(CandidateAliasPair{rec.op_idx, cur_op_idx, rec.region, iv});
+    if (has_patched_domain_) {
+      auto check_vec = [&](const std::vector<AccessRec>& hist, const Interval& iv) {
+        if (iv.empty()) return;
+        for (const auto& rec : hist) {
+          if (rec.region.empty()) continue;
+          if (rec.region.domain == iv.domain) continue;  // Same-domain already handled above
+          if (rec.region.domain == 0 && iv.domain == 0) continue;
+          if (full_wait.subsumes(rec.engine, rec.seq)) continue;  // Already strictly ordered!
+          candidates_.push_back(CandidateAliasPair{rec.op_idx, cur_op_idx, rec.region, iv});
+        }
+      };
+      for (size_t ri = 0; ri < n_reads; ++ri) {
+        check_vec(write_history_, reads[ri]);  // Read-Read never conflicts
       }
-    };
-    for (const auto& r : reads) check_cross_domain(r, false);
-    for (const auto& w : writes) check_cross_domain(w, true);
+      for (size_t wi = 0; wi < n_writes; ++wi) {
+        check_vec(write_history_, writes[wi]);
+        check_vec(read_history_, writes[wi]);
+      }
 
-    // 3b. Intra-op cross-domain read/write and write/write alias candidates:
-    //     An op's write in domain D1 must not overlap a read or another write in a
-    //     distinct domain D2 at launch() time (intentional in-place shares one
-    //     PatchSlot / domain so Access::ReadWrite and same-domain hazards stay exact).
-    //     Recording earlier_op == later_op == cur_op_idx ensures these pairs always
-    //     survive finalize_graph()'s completion-before-start filter and share dedup.
-    for (size_t wi = 0; wi < writes.size(); ++wi) {
-      const auto& w = writes[wi];
-      if (w.empty()) continue;
-      for (const auto& r : reads) {
-        if (r.empty() || r.domain == w.domain) continue;
-        candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, r, w});
-      }
-      for (size_t wj = wi + 1u; wj < writes.size(); ++wj) {
-        const auto& w2 = writes[wj];
-        if (w2.empty() || w2.domain == w.domain) continue;
-        candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, w, w2});
+      // 3b. Intra-op cross-domain read/write and write/write alias candidates:
+      //     An op's write in domain D1 must not overlap a read or another write in a
+      //     distinct domain D2 at launch() time (intentional in-place shares one
+      //     PatchSlot / domain so Access::ReadWrite and same-domain hazards stay exact).
+      //     Recording earlier_op == later_op == cur_op_idx ensures these pairs always
+      //     survive finalize_graph()'s completion-before-start filter and share dedup.
+      for (size_t wi = 0; wi < n_writes; ++wi) {
+        const auto& w = writes[wi];
+        if (w.empty()) continue;
+        for (size_t ri = 0; ri < n_reads; ++ri) {
+          const auto& r = reads[ri];
+          if (r.empty() || r.domain == w.domain) continue;
+          candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, r, w});
+        }
+        for (size_t wj = wi + 1u; wj < n_writes; ++wj) {
+          const auto& w2 = writes[wj];
+          if (w2.empty() || w2.domain == w.domain) continue;
+          candidates_.push_back(CandidateAliasPair{cur_op_idx, cur_op_idx, w, w2});
+        }
       }
     }
 
@@ -329,30 +356,55 @@ class HazardEngine {
     }
     ops_.push_back(RecordedOp{engine, start_seq, end_seq, wait});
 
-    // 5. Update access history (prune superseded exact-same-region records on write)
-    //    and preserve full segment-level read/write summaries (never cleared by barrier)
+    // 5. Update access histories:
+    //    - On write: prune all exact-same prior reads/writes (strictly ordered before `cur`).
+    //    - On read:  prune any exact-same prior read already subsumed by `full_wait`
+    //                (proven equivalent for both same-domain WAR and cross-domain alias checks).
+    //    Preserve full segment-level read/write summaries (never cleared by barrier)
     //    for cross-stream Fork-Join concurrent race analysis.
-    for (const auto& w : writes) {
+    for (size_t wi = 0; wi < n_writes; ++wi) {
+      const auto& w = writes[wi];
       if (!w.empty()) seg_writes_.push_back(w);
-      history_.erase(
-          std::remove_if(history_.begin(), history_.end(),
+      write_history_.erase(
+          std::remove_if(write_history_.begin(), write_history_.end(),
                          [&](const AccessRec& r) { return r.region.exact_same(w); }),
-          history_.end());
-      history_.push_back(AccessRec{w, engine, cur_op_idx, end_seq, done, true});
+          write_history_.end());
+      read_history_.erase(
+          std::remove_if(read_history_.begin(), read_history_.end(),
+                         [&](const AccessRec& r) { return r.region.exact_same(w); }),
+          read_history_.end());
+      write_history_.push_back(AccessRec{w, engine, cur_op_idx, end_seq, done, true});
     }
-    for (const auto& r : reads) {
+    for (size_t ri = 0; ri < n_reads; ++ri) {
+      const auto& r = reads[ri];
       if (!r.empty()) seg_reads_.push_back(r);
-      history_.push_back(AccessRec{r, engine, cur_op_idx, end_seq, done, false});
+      read_history_.erase(
+          std::remove_if(read_history_.begin(), read_history_.end(),
+                         [&](const AccessRec& rec) {
+                           return rec.region.exact_same(r) &&
+                                  full_wait.subsumes(rec.engine, rec.seq);
+                         }),
+          read_history_.end());
+      read_history_.push_back(AccessRec{r, engine, cur_op_idx, end_seq, done, false});
     }
 
     return wait;
+  }
+
+  OpStamp add_op(EngineKind engine, uint16_t num_steps,
+                 const std::vector<Interval>& reads,
+                 const std::vector<Interval>& writes) {
+    return add_op(engine, num_steps,
+                  reads.data(), reads.size(),
+                  writes.data(), writes.size());
   }
 
   void barrier() {
     barrier_stamp_.mme = static_cast<uint16_t>(mme_trans_.size() - 1u);
     barrier_stamp_.tpc = static_cast<uint16_t>(tpc_trans_.size() - 1u);
     barrier_stamp_.edma = static_cast<uint16_t>(edma_trans_.size() - 1u);
-    history_.clear();
+    write_history_.clear();
+    read_history_.clear();
   }
 
   // Record an unconditional logical non-aliasing contract between two intervals
@@ -411,6 +463,11 @@ class HazardEngine {
     out.tpc_waits.reserve(n_tpc);
     for (size_t k = 1u; k <= n_tpc; ++k) {
       out.tpc_waits.push_back(final_ops[tpc_op_idx[k]].wait);
+    }
+
+    // Fast path for unpatched graphs & Eager batches (no cross-domain alias pairs).
+    if (candidates_.empty() && forced_alias_pairs_.empty()) {
+      return out;
     }
 
     // Step 2: Recompute exact start/end transitive closures across ALL ops strictly
@@ -503,7 +560,8 @@ class HazardEngine {
   const std::vector<Interval>& segment_writes() const { return seg_writes_; }
 
  private:
-  std::vector<AccessRec> history_;
+  std::vector<AccessRec> write_history_;
+  std::vector<AccessRec> read_history_;
   std::vector<Interval> seg_reads_;
   std::vector<Interval> seg_writes_;
   std::vector<RecordedOp> ops_;
@@ -511,6 +569,7 @@ class HazardEngine {
   std::vector<OpStamp> tpc_trans_{OpStamp{}};
   std::vector<OpStamp> edma_trans_{OpStamp{}};
   OpStamp barrier_stamp_{};
+  bool has_patched_domain_ = false;
   std::vector<CandidateAliasPair> candidates_;
   std::vector<UnorderedAliasPair> forced_alias_pairs_;
 };

@@ -2278,6 +2278,47 @@ int main() {
                 AddrRef(0x100000ull), DType::BF16, Access::Read, {0u, 4u}, {1u, 128u});
           }));
         }
+        // HazardEngine fast-path (backwards subsumed-stamp scan + fixed-only & mixed-domain transitions)
+        {
+          // 1. Pure fixed-address ping-pong (EagerBatch pattern: TPC quant + MME gemm + TPC epilogue x 2 slots)
+          HazardEngine he;
+          const Interval x0 = Interval::make(AddrRef(0x100000ull), 4096u);
+          const Interval x1 = Interval::make(AddrRef(0x101000ull), 4096u);
+          const Interval a0 = Interval::make(AddrRef(0x102000ull), 4096u);
+          const Interval a1 = Interval::make(AddrRef(0x103000ull), 4096u);
+          const Interval w  = Interval::make(AddrRef(0x200000ull), 4096u);
+          const Interval o0 = Interval::make(AddrRef(0x300000ull), 4096u);
+          const Interval o1 = Interval::make(AddrRef(0x301000ull), 4096u);
+          // Slot 0 quant (TPC 1) -> Slot 0 gemm (MME 1 waits TPC 1) -> Slot 1 quant (TPC 2: NO wait on MME 1!)
+          const OpStamp w_q0 = he.add_op(EngineKind::Tpc, 1u, {w}, {x0});
+          CHECK(w_q0.mme == 0u && w_q0.tpc == 0u && w_q0.edma == 0u);
+          const OpStamp w_g0 = he.add_op(EngineKind::Mme, 1u, {x0, w}, {a0});
+          CHECK(w_g0.tpc == 1u && w_g0.mme == 0u);
+          const OpStamp w_q1 = he.add_op(EngineKind::Tpc, 1u, {w}, {x1});
+          CHECK(w_q1.mme == 0u && w_q1.tpc == 0u);
+          // Slot 1 gemm (MME 2 waits TPC 2) -> Slot 0 epilogue (TPC 3 waits MME 1)
+          const OpStamp w_g1 = he.add_op(EngineKind::Mme, 1u, {x1, w}, {a1});
+          CHECK(w_g1.tpc == 2u);
+          const OpStamp w_e0 = he.add_op(EngineKind::Tpc, 1u, {a0}, {o0});
+          CHECK(w_e0.mme == 1u);
+          // Reuse Slot 0 quant (TPC 4): WAR on MME 1 (reading x0) and WAW on TPC 1
+          const OpStamp w_q2 = he.add_op(EngineKind::Tpc, 1u, {w}, {x0});
+          CHECK(w_q2.mme == 1u);
+          // Slot 1 epilogue (TPC 5): waits MME 2
+          const OpStamp w_e1 = he.add_op(EngineKind::Tpc, 1u, {a1}, {o1});
+          CHECK(w_e1.mme == 2u);
+          const FinalizedGraph fg = he.finalize_graph();
+          CHECK(fg.alias_pairs.empty() && fg.tpc_waits.size() == 5u);
+
+          // 2. Fixed-then-patched transition: fixed write followed by patched read MUST record alias pair!
+          HazardEngine he_mix;
+          const Interval fixed_w = Interval::make(AddrRef(0x400000ull), 4096u);
+          const Interval pat_r   = Interval::make(AddrRef(0ull, 1u, 1u, 0ll), 4096u);
+          (void)he_mix.add_op(EngineKind::Mme, 1u, {}, {fixed_w});
+          (void)he_mix.add_op(EngineKind::Tpc, 1u, {pat_r}, {});
+          const FinalizedGraph fg_mix = he_mix.finalize_graph();
+          CHECK(fg_mix.alias_pairs.size() == 1u);
+        }
       }
     }
   }

@@ -55,6 +55,28 @@ class Stream {
   void require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes);
   void launch(const GraphExec& exec);
 
+  // --- Scoped Eager Micro-Batching (StreamKind::Compute) ---
+  // Coalesces multiple Eager compute ops (gemm / tpc / edma_copy*) into a single
+  // HazardEngine-scheduled hardware dispatch (1 SCAL submit, Virtual SOB fine-grained
+  // MME/TPC overlap, 0 internal full-chip barriers). Nestable; transparent no-op when
+  // already inside begin_capture() .. end_capture().
+  void begin_eager_batch();
+  void end_eager_batch();
+  void abort_eager_batch() noexcept;
+  bool is_eager_batching() const;
+
+  template <typename Fn>
+  void run_batched(Fn&& fn) {
+    begin_eager_batch();
+    try {
+      std::forward<Fn>(fn)();
+    } catch (...) {
+      abort_eager_batch();
+      throw;
+    }
+    end_eager_batch();
+  }
+
   // --- Stream Capture (StreamKind::Compute) ---
   void begin_capture();
   AddrRef param_addr(uint64_t initial_addr = 0);
