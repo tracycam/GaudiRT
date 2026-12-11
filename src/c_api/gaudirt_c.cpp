@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -112,8 +113,8 @@ struct GrtBufferImpl {
   gaudirt::Buffer buf;
   uint64_t base_addr = 0;
   size_t size = 0;
-  gaudirt::Event last_write_ev;
-  gaudirt::Event last_use_ev;
+  uint64_t last_compute_write_seq = 0;
+  uint64_t last_compute_use_seq = 0;
   // Secondary stream events (populated only by async Comm-stream ops; zero alloc on Compute).
   std::vector<gaudirt::Event> comm_write_evs;
   std::vector<gaudirt::Event> comm_use_evs;
@@ -169,9 +170,18 @@ struct ActiveLeaseClaim {
   size_t bytes = 0;
 };
 
+struct FixedGraphRefs {
+  std::vector<std::shared_ptr<GrtBufferImpl>> unique_bufs;
+  std::vector<GrtBufferImpl*> read_only_ptrs;
+  std::vector<GrtBufferImpl*> write_ptrs;
+  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+};
+
 struct InflightSubmission {
   uint64_t seq = 0;
+  bool is_comm = false;
   gaudirt::Event ev;
+  std::shared_ptr<const FixedGraphRefs> keep_graph_refs;
   std::vector<std::shared_ptr<GrtBufferImpl>> keep_buffers;
   std::vector<std::shared_ptr<ExternalPin>> keep_externals;
   std::vector<gaudirt::Buffer> temp_buffers;
@@ -193,15 +203,51 @@ struct ActiveCaptureState {
   size_t peak_sram_bytes = 0;
   std::vector<std::shared_ptr<GrtBufferImpl>> fixed_read_bufs;
   std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
+  std::unordered_set<const GrtBufferImpl*> fixed_read_set;
+  std::unordered_set<const GrtBufferImpl*> fixed_write_set;
   std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
+
+  void add_fixed_read(std::shared_ptr<GrtBufferImpl> buf) {
+    if (!buf) return;
+    if (fixed_read_set.insert(buf.get()).second) {
+      fixed_read_bufs.push_back(std::move(buf));
+    }
+  }
+
+  void add_fixed_write(std::shared_ptr<GrtBufferImpl> buf) {
+    if (!buf) return;
+    if (fixed_write_set.insert(buf.get()).second) {
+      fixed_write_bufs.push_back(std::move(buf));
+    }
+  }
+
+  std::shared_ptr<FixedGraphRefs> finalize_fixed_refs() {
+    auto refs = std::make_shared<FixedGraphRefs>();
+    refs->unique_bufs.reserve(fixed_write_bufs.size() + fixed_read_bufs.size());
+    refs->write_ptrs.reserve(fixed_write_bufs.size());
+    refs->read_only_ptrs.reserve(fixed_read_bufs.size());
+    for (auto& b : fixed_write_bufs) {
+      refs->write_ptrs.push_back(b.get());
+      refs->unique_bufs.push_back(std::move(b));
+    }
+    for (auto& b : fixed_read_bufs) {
+      if (fixed_write_set.find(b.get()) != fixed_write_set.end()) continue;
+      refs->read_only_ptrs.push_back(b.get());
+      refs->unique_bufs.push_back(std::move(b));
+    }
+    refs->fixed_exts = std::move(fixed_exts);
+    return refs;
+  }
 
   void reset() noexcept {
     capture_id = 0;
     peak_sram_bytes = 0;
     fixed_read_bufs.clear();
     fixed_write_bufs.clear();
+    fixed_read_set.clear();
+    fixed_write_set.clear();
     fixed_exts.clear();
     recorded_leases.clear();
     patches.clear();
@@ -324,32 +370,51 @@ struct GrtContextImpl {
     }
   }
 
+  void wait_for_compute_seq(uint64_t seq) {
+    if (seq == 0ull || seq <= completed_seq) return;
+    reap_completed();
+    if (seq <= completed_seq) return;
+    auto it = std::lower_bound(
+        inflight.begin(), inflight.end(), seq,
+        [](const InflightSubmission& s, uint64_t target) { return s.seq < target; });
+    if (it != inflight.end() && !it->is_comm && it->ev.valid()) {
+      it->ev.sync();
+    } else if (last_compute_ev.valid()) {
+      last_compute_ev.sync();
+    }
+    reap_completed();
+  }
+
   void wait_for_readback(uint64_t addr, size_t bytes) {
     auto bufs = find_overlapping_buffers(addr, bytes);
     if (!bufs.empty()) {
+      uint64_t max_seq = 0ull;
       for (const auto& b : bufs) {
-        if (b->last_write_ev.valid()) b->last_write_ev.sync();
+        if (b->last_compute_write_seq > max_seq) max_seq = b->last_compute_write_seq;
         GrtBufferImpl::drain_evs(b->comm_write_evs);
       }
+      wait_for_compute_seq(max_seq);
     } else {
       if (last_compute_ev.valid()) last_compute_ev.sync();
       GrtBufferImpl::drain_evs(last_comm_evs);
+      reap_completed();
     }
-    reap_completed();
   }
 
   void wait_for_host_write(uint64_t addr, size_t bytes) {
     auto bufs = find_overlapping_buffers(addr, bytes);
     if (!bufs.empty()) {
+      uint64_t max_seq = 0ull;
       for (const auto& b : bufs) {
-        if (b->last_use_ev.valid()) b->last_use_ev.sync();
+        if (b->last_compute_use_seq > max_seq) max_seq = b->last_compute_use_seq;
         GrtBufferImpl::drain_evs(b->comm_use_evs);
       }
+      wait_for_compute_seq(max_seq);
     } else {
       if (last_compute_ev.valid()) last_compute_ev.sync();
       GrtBufferImpl::drain_evs(last_comm_evs);
+      reap_completed();
     }
-    reap_completed();
   }
 
   gaudirt::Event record_submission_on_stream(gaudirt::Stream& target_stream,
@@ -358,7 +423,7 @@ struct GrtContextImpl {
                                              const std::vector<uint64_t>& write_addrs,
                                              std::vector<gaudirt::Buffer> temp_bufs = {}) {
     gaudirt::Event ev = target_stream.record();
-    ++submit_seq;
+    const uint64_t seq = ++submit_seq;
     if (is_comm_stream) {
       GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
     } else {
@@ -373,8 +438,8 @@ struct GrtContextImpl {
           GrtBufferImpl::push_comm_ev(sp->comm_use_evs, ev);
           if (is_write) GrtBufferImpl::push_comm_ev(sp->comm_write_evs, ev);
         } else {
-          sp->last_use_ev = ev;
-          if (is_write) sp->last_write_ev = ev;
+          sp->last_compute_use_seq = seq;
+          if (is_write) sp->last_compute_write_seq = seq;
         }
         push_unique_buf(kept, std::move(sp));
       }
@@ -383,7 +448,7 @@ struct GrtContextImpl {
     for (uint64_t a : write_addrs) retain_addr(a, /*is_write=*/true);
 
     inflight.push_back(InflightSubmission{
-        submit_seq, ev, std::move(kept), {}, std::move(temp_bufs)});
+        seq, is_comm_stream, ev, {}, std::move(kept), {}, std::move(temp_bufs)});
     reap_completed();
     if (inflight.size() > kMaxInflightSubmissions) {
       if (inflight.front().ev.valid()) inflight.front().ev.sync();
@@ -400,38 +465,45 @@ struct GrtContextImpl {
   }
 
   gaudirt::Event record_graph_submission(
-      const std::vector<std::shared_ptr<GrtBufferImpl>>& fixed_reads,
-      const std::vector<std::shared_ptr<GrtBufferImpl>>& fixed_writes,
-      const std::vector<std::shared_ptr<ExternalPin>>& fixed_exts,
+      const std::shared_ptr<const FixedGraphRefs>& fixed_refs,
       const std::unordered_map<uint32_t, TrackedPatchSlot>& patches) {
     gaudirt::Event ev = stream.record();
-    ++submit_seq;
+    const uint64_t seq = ++submit_seq;
     last_compute_ev = ev;
 
-    std::vector<std::shared_ptr<GrtBufferImpl>> kept;
-    std::vector<std::shared_ptr<ExternalPin>> kept_exts = fixed_exts;
-    auto retain_buf = [&](const std::shared_ptr<GrtBufferImpl>& sp, bool is_write) {
-      if (!sp) return;
-      sp->last_use_ev = ev;
-      if (is_write) sp->last_write_ev = ev;
-      push_unique_buf(kept, sp);
-    };
-    for (const auto& b : fixed_reads) retain_buf(b, /*is_write=*/false);
-    for (const auto& b : fixed_writes) retain_buf(b, /*is_write=*/true);
-    for (const auto& kv : patches) {
-      const auto& ps = kv.second;
-      if (ps.bound_buf) {
-        retain_buf(ps.bound_buf, ps.is_write);
-      } else if (ps.current_addr != 0ull) {
-        retain_buf(find_containing_buffer(ps.current_addr), ps.is_write);
+    if (fixed_refs) {
+      for (GrtBufferImpl* b : fixed_refs->read_only_ptrs) {
+        b->last_compute_use_seq = seq;
       }
-      if (ps.bound_ext) {
-        kept_exts.push_back(ps.bound_ext);
+      for (GrtBufferImpl* b : fixed_refs->write_ptrs) {
+        b->last_compute_use_seq = seq;
+        b->last_compute_write_seq = seq;
+      }
+    }
+
+    std::vector<std::shared_ptr<GrtBufferImpl>> kept_patched;
+    std::vector<std::shared_ptr<ExternalPin>> kept_patched_exts;
+    if (!patches.empty()) {
+      for (const auto& kv : patches) {
+        const auto& ps = kv.second;
+        std::shared_ptr<GrtBufferImpl> sp = ps.bound_buf;
+        if (!sp && ps.current_addr != 0ull) {
+          sp = find_containing_buffer(ps.current_addr);
+        }
+        if (sp) {
+          sp->last_compute_use_seq = seq;
+          if (ps.is_write) sp->last_compute_write_seq = seq;
+          push_unique_buf(kept_patched, std::move(sp));
+        }
+        if (ps.bound_ext) {
+          kept_patched_exts.push_back(ps.bound_ext);
+        }
       }
     }
 
     inflight.push_back(InflightSubmission{
-        submit_seq, ev, std::move(kept), std::move(kept_exts), {}});
+        seq, /*is_comm=*/false, ev, fixed_refs,
+        std::move(kept_patched), std::move(kept_patched_exts), {}});
     reap_completed();
     if (inflight.size() > kMaxInflightSubmissions) {
       if (inflight.front().ev.valid()) inflight.front().ev.sync();
@@ -464,9 +536,9 @@ struct GrtContextImpl {
         } else if (r.addr != 0ull) {
           if (auto buf = find_containing_buffer(r.addr)) {
             if (is_write) {
-              push_unique_buf(capture.fixed_write_bufs, std::move(buf));
+              capture.add_fixed_write(std::move(buf));
             } else {
-              push_unique_buf(capture.fixed_read_bufs, std::move(buf));
+              capture.add_fixed_read(std::move(buf));
             }
           }
         }
@@ -546,9 +618,7 @@ struct grt_graph_t {
   std::shared_ptr<GrtContextImpl> owner;
   gaudirt::GraphExec exec;
   size_t peak_capture_sram_bytes = 0;
-  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_read_bufs;
-  std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
-  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::shared_ptr<const FixedGraphRefs> fixed_refs;
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
 };
@@ -1202,9 +1272,7 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
     g->owner = ctx->impl;
     g->exec = std::move(exec);
     g->peak_capture_sram_bytes = cap.peak_sram_bytes;
-    g->fixed_read_bufs = std::move(cap.fixed_read_bufs);
-    g->fixed_write_bufs = std::move(cap.fixed_write_bufs);
-    g->fixed_exts = std::move(cap.fixed_exts);
+    g->fixed_refs = cap.finalize_fixed_refs();
     g->recorded_leases = std::move(cap.recorded_leases);
     g->patches = std::move(cap.patches);
     *out_graph = g.release();
@@ -1354,8 +1422,7 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
     }
 
     c.stream.launch(graph->exec);
-    c.record_graph_submission(
-        graph->fixed_read_bufs, graph->fixed_write_bufs, graph->fixed_exts, graph->patches);
+    c.record_graph_submission(graph->fixed_refs, graph->patches);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
