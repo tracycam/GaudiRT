@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
+#include "quantized_gather_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -940,6 +941,68 @@ void embedding(Stream& stream, KernelCache& cache,
   }
   lp.srfs = {SrfArg(vocab_size), SrfArg(indices_are_i64 ? 1u : 0u)};
   stream.tpc(kern, {w_desc, idx_desc, o_desc}, lp);
+}
+
+void quantized_embedding_gather(Stream& stream, KernelCache& cache,
+                                AddrRef weight, AddrRef scale,
+                                AddrRef indices, AddrRef out,
+                                const QuantizedGatherConfig& cfg) {
+  const detail::QuantizedGatherSlabPlan p = detail::plan_quantized_gather_slabs(cfg);
+  if (!has_addr(weight) || !has_addr(indices) || !has_addr(out)) {
+    throw std::invalid_argument("quantized_embedding_gather: null device address");
+  }
+  const bool need_scale = (cfg.mode != TableQuantMode::BF16);
+  if (need_scale && !has_addr(scale)) {
+    throw std::invalid_argument(
+        "quantized_embedding_gather: quantized mode requires non-null scale address");
+  }
+
+  stream.require_disjoint(out, p.out_bytes, weight, p.weight_bytes);
+  stream.require_disjoint(out, p.out_bytes, indices, p.idx_bytes);
+  if (need_scale) {
+    stream.require_disjoint(out, p.out_bytes, scale, p.scale_bytes);
+  }
+
+  const TensorDesc w_desc = TensorDesc::read(
+      weight, p.weight_dtype, {p.row_elems_w, p.slab_rows, p.num_slabs});
+  const TensorDesc idx_desc = cfg.indices_are_i64
+      ? TensorDesc::read(indices, DType::INT32, {2u, cfg.num_indices})
+      : TensorDesc::read(indices, DType::INT32, {cfg.num_indices});
+  const TensorDesc o_desc = TensorDesc::write(out, DType::BF16, {cfg.dim, cfg.num_indices});
+
+  const uint32_t col_blocks = div_ceil(cfg.dim, p.tile_cols);
+  const uint32_t row_mult = output_cacheline_row_mult({o_desc});
+  TpcLaunchParams lp{};
+  if (row_mult == 1u) {
+    lp = make_2d_tile_launch(col_blocks, cfg.num_indices);
+  } else {
+    // Non-256B-aligned row stride: keep entire rows per core and align row chunks to 256B.
+    const uint32_t raw_box_r = std::max(1u, div_ceil(cfg.num_indices, kNumTpcCores));
+    const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+    lp.grid = {col_blocks, cfg.num_indices, 1u, 1u, 1u};
+    lp.box = {col_blocks, box_r, 1u, 1u, 1u};
+  }
+  lp.srfs = {
+      SrfArg(static_cast<uint32_t>(cfg.row_lo & 0xFFFFFFFFull)),
+      SrfArg(static_cast<uint32_t>(cfg.row_lo >> 32)),
+      SrfArg(static_cast<uint32_t>(cfg.num_rows & 0xFFFFFFFFull)),
+      SrfArg(static_cast<uint32_t>(cfg.num_rows >> 32)),
+      SrfArg(p.slab_shift),
+      SrfArg(cfg.indices_are_i64 ? 1u : 0u),
+  };
+
+  if (cfg.mode == TableQuantMode::BF16) {
+    const TpcKernel& kern = cache.load_aot("common/quantized_embedding_gather_bf16");
+    stream.tpc(kern, {w_desc, idx_desc, o_desc}, lp);
+  } else {
+    const TensorDesc s_desc = TensorDesc::read(
+        scale, DType::UINT8, {p.row_elems_s, p.slab_rows, p.num_slabs});
+    const char* aot_name = (cfg.mode == TableQuantMode::FP8_E4M3_UE8M0)
+                               ? "common/quantized_embedding_gather_fp8"
+                               : "common/quantized_embedding_gather_mxfp4";
+    const TpcKernel& kern = cache.load_aot(aot_name);
+    stream.tpc(kern, {w_desc, s_desc, idx_desc, o_desc}, lp);
+  }
 }
 
 void rms_norm(Stream& stream, KernelCache& cache,

@@ -31,6 +31,7 @@
 #include "gaudirt/ops/moe_plan.hpp"
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
+#include "quantized_gather_plan.hpp"
 #include "vliw/gaudi2_isa.hpp"
 #include "vliw/indexing_vliw.hpp"
 #include "vliw/vliw_dag.hpp"
@@ -1929,6 +1930,98 @@ void test_vliw_extended_codegen_and_indexing() {
   }
 }
 
+void test_quantized_gather_slab_plan() {
+  using namespace gaudirt::ops;
+  using namespace gaudirt::ops::detail;
+
+  // 1. Small table fits in 1 exact slab (zero padding in TensorDesc::byte_span()).
+  {
+    QuantizedGatherConfig cfg{};
+    cfg.num_rows = 4096;
+    cfg.num_indices = 32;
+    cfg.dim = 256;
+    cfg.mode = TableQuantMode::FP8_E4M3_UE8M0;
+    const auto p = plan_quantized_gather_slabs(cfg);
+    CHECK(p.num_slabs == 1u && p.slab_rows == 4096u, "small FP8 table uses exact single slab");
+    CHECK(p.weight_bytes == 4096ull * 256ull, "small FP8 weight_bytes exact");
+    CHECK(p.scale_bytes == 4096ull * 8ull, "small FP8 scale_bytes exact");
+    CHECK(p.row_elems_w == 256u && p.row_elems_s == 8u, "FP8 row_elems exact");
+  }
+
+  // 2. 48 GiB FP8 table (201,326,592 rows x 256B = 48 GiB): >4 GiB 3D slabbed coordinates.
+  {
+    QuantizedGatherConfig cfg{};
+    cfg.num_rows = 201326592ull;
+    cfg.row_lo = 5000000000ull;  // >UINT32_MAX shard base
+    cfg.num_indices = 512;
+    cfg.dim = 256;
+    cfg.mode = TableQuantMode::FP8_E4M3_UE8M0;
+    cfg.indices_are_i64 = true;
+    const auto p = plan_quantized_gather_slabs(cfg);
+    CHECK(p.slab_shift == 18u && p.slab_rows == 262144u && p.num_slabs == 768u,
+          "48 GiB FP8 table splits cleanly into 768 x 64 MiB slabs");
+    CHECK(p.weight_bytes == 48ull * 1024ull * 1024ull * 1024ull, "48 GiB weight_bytes exact");
+    CHECK(p.scale_bytes == 201326592ull * 8ull, "48 GiB scale_bytes exact");
+    CHECK(p.idx_bytes == 512u * 8u, "i64 idx_bytes exact");
+    // Verify 3D hardware strides fit well within 32-bit TPC register limits while total >4 GiB.
+    const uint64_t w_stride2 = static_cast<uint64_t>(p.slab_rows) * p.row_elems_w;
+    const uint64_t s_stride2 = static_cast<uint64_t>(p.slab_rows) * p.row_elems_s;
+    CHECK(w_stride2 <= UINT32_MAX && s_stride2 <= UINT32_MAX,
+          "48 GiB 3D slab strides fit within 32-bit TPC registers");
+    CHECK(w_stride2 * p.num_slabs == p.weight_bytes,
+          "48 GiB weight 3D slab span matches weight_bytes exactly");
+    CHECK(s_stride2 * p.num_slabs == p.scale_bytes,
+          "48 GiB scale 3D slab span matches scale_bytes exactly");
+  }
+
+  // 3. 95 GiB MXFP4 table + non-multiple-of-slab row count + BF16 partial dim.
+  {
+    QuantizedGatherConfig cfg{};
+    cfg.num_rows = 402653184ull + 12345ull;  // >48 GiB MXFP4 (dim=256 -> 128B/row)
+    cfg.num_indices = 8;
+    cfg.dim = 256;
+    cfg.mode = TableQuantMode::MXFP4_UE8M0;
+    const auto p = plan_quantized_gather_slabs(cfg);
+    CHECK(p.slab_shift == 19u && p.slab_rows == 524288u && p.num_slabs == 769u,
+          "MXFP4 >48 GiB non-aligned row count rounds num_slabs up safely");
+    CHECK(p.row_elems_w == 128u && p.row_elems_s == 8u, "MXFP4 row_elems exact");
+
+    QuantizedGatherConfig bf_cfg{};
+    bf_cfg.num_rows = 100000000ull;  // ~13.4 GiB BF16 @ dim=72 (non-32-multiple allowed for BF16!)
+    bf_cfg.num_indices = 4;
+    bf_cfg.dim = 72;
+    bf_cfg.mode = TableQuantMode::BF16;
+    const auto bp = plan_quantized_gather_slabs(bf_cfg);
+    CHECK(bp.num_slabs > 1u && bp.row_elems_w == 72u && bp.scale_bytes == 0u,
+          "BF16 allows arbitrary dim > 0 and multi-slab >4 GiB");
+  }
+
+  // 4. Error guards (dim % 32 != 0 for quantized, bad block_size, zero num_rows/dim).
+  auto expect_invalid = [&](const QuantizedGatherConfig& c, const char* msg) {
+    bool threw = false;
+    try {
+      (void)plan_quantized_gather_slabs(c);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw, msg);
+  };
+  {
+    QuantizedGatherConfig bad{};
+    bad.num_rows = 16;
+    bad.num_indices = 4;
+    bad.dim = 48;  // Not multiple of 32
+    bad.mode = TableQuantMode::FP8_E4M3_UE8M0;
+    expect_invalid(bad, "FP8 rejects dim % 32 != 0");
+    bad.dim = 64;
+    bad.block_size = 64;
+    expect_invalid(bad, "FP8 rejects unsupported block_size != 32");
+    bad.block_size = 32;
+    bad.num_rows = 0;
+    expect_invalid(bad, "rejects num_rows == 0");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1941,6 +2034,7 @@ int main() {
   test_delta_rule_plan();
   test_gaudi2_vliw_asm();
   test_vliw_extended_codegen_and_indexing();
+  test_quantized_gather_slab_plan();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

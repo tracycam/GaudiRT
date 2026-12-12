@@ -168,6 +168,33 @@ void embedding(Stream& stream, KernelCache& cache,
                uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
                bool indices_are_i64 = false);
 
+// Row quantization format for general >4 GiB 64-bit row gather tables.
+enum class TableQuantMode : uint8_t {
+  BF16           = 0,  // weight: [num_rows, dim] BF16; scale unused
+  FP8_E4M3_UE8M0 = 1,  // weight: [num_rows, dim] FP8_143; scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
+  MXFP4_UE8M0    = 2,  // weight: [num_rows, dim / 2] UINT8 (lo=even, hi=odd); scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
+};
+
+struct QuantizedGatherConfig {
+  uint64_t num_rows = 0;         // Number of rows resident in this table/shard (may span >4 GiB)
+  uint64_t row_lo = 0;           // First global row ID owned by this shard; idx outside [row_lo, row_lo+num_rows) -> 0
+  uint32_t num_indices = 0;      // Number of rows to gather
+  uint32_t dim = 0;              // Output columns per row (BF16); quantized modes require dim % block_size == 0
+  uint32_t block_size = 32;      // Elements per OCP UE8M0 scale block (32 for FP8_E4M3_UE8M0 / MXFP4_UE8M0)
+  TableQuantMode mode = TableQuantMode::FP8_E4M3_UE8M0;
+  bool indices_are_i64 = false;  // false: INT32 [num_indices], true: little-endian INT64 [num_indices]
+};
+
+// General >4 GiB 64-bit quantized/BF16 row gather to BF16 output:
+//   - Works identically across HBM, SRAM, and Host PMMU (Device::register_host_memory / alloc_host_pinned)
+//     in both Eager mode and GraphExec single-graph capture.
+//   - Addresses multi-gigabyte (>4 GiB) tables via hardware 3D slabbed TensorDesc coordinates.
+//   - Global indices outside [row_lo, row_lo + num_rows) never touch `weight`/`scale` and output 0.
+void quantized_embedding_gather(Stream& stream, KernelCache& cache,
+                                AddrRef weight, AddrRef scale,
+                                AddrRef indices, AddrRef out,
+                                const QuantizedGatherConfig& cfg);
+
 // =============================================================================
 // General Indexing & Sequence Primitives (Pure Gaudi2VliwAsm, zero tpc-clang)
 // =============================================================================

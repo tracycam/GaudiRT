@@ -47,7 +47,8 @@ Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the 
 │     • Gaudi2VliwAsm: 4-layer zero-clang VLIW assembler + DAG JIT     │
 │     • SRAM FlashAttention / PagedAttention · BF16/FP8/MXFP4 MoE      │
 │     • Causal Conv1d · DeltaRule Recurrent & SRAM 2×MME WY Prefill    │
-│     • 72 curated 0-LUT AOT TPC kernels + KernelCache                 │
+│     • >4 GiB 64-bit Quantized Row Gather (BF16 / FP8 / MXFP4, PMMU)  │
+│     • 89 curated 0-LUT AOT TPC kernels + KernelCache                 │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L1  Fixed-Function Silicon Primitives (inside libgaudirt.so)         │
 │     • MME: 3 systolic geometries (4w1h/2w2h/1w4h), SB reuse, RMW,    │
@@ -56,9 +57,9 @@ Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the 
 │     • Scale-Up RDMA Comm: multi-group BF16/FP32 collectives (0 HCL)  │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L0  libgaudirt.so — Bare-Metal Runtime (Pure C++20 Public Headers)   │
-│     • Device · Buffer / HostBuffer · explicit 48 MiB SramArena       │
+│     • Device · Buffer / THP HostBuffer / HostMapping (PMMU) · SRAM   │
 │     • Unified Stream (Eager + Batched + Capture) · Event · GraphExec │
-│     • Automatic 3-engine Virtual SOBs + Fork-Join alias/race guards  │
+│     • Automatic 3-engine Virtual SOBs + EDMA/Fork-Join safety guards │
 └──────────────────────────────────────────────────────────────────────┘
         Links ONLY libhl-thunk.so + libscal.so + pthread
 ```
@@ -78,6 +79,7 @@ All numbers below are measured on single-card Gaudi2 (HL-225) silicon in Release
 | **MME FP8 (`E4M3`) GEMM** | Prefill `N=K=5120` | **784.9 TFLOPS** (90.7% peak, `136.8 µs`) |
 | **MME FP8 Decode** | `M=1..64, N=K=5120` (`4w1h`) | **1.79–1.81 TB/s** (`14.6–15.2 µs`) |
 | **5×EDMA HBM ↔ SRAM** | 32 MiB transfer across 5 engines | **881–949 GB/s** |
+| **Zero-Copy Pinned PDMA** | 32 MiB THP Host PMMU H2D / D2H | **24.68 GB/s** H2D · **25.89 GB/s** D2H (`8.5×` vs pageable) |
 | **Graph Replay** | Static / 256-op hot-patched `set+launch` | **`< 0.5 µs`** / **`1.0–1.3 µs`** |
 
 ### 2. LLM Serving Operators (L2)
@@ -90,6 +92,7 @@ All numbers below are measured on single-card Gaudi2 (HL-225) silicon in Release
 | **Gated DeltaNet WY Prefill** | `H=16/32, D=128`, `41.25 MiB` SRAM (`C=64`) | `T=512`: **652 µs** · `T=4096`: **4.92 ms** (`0.83 Mtok/s`) |
 | **DeltaRule Decode (GDN/KDA)** | `H=16/32, D=128`, FP32 / BF16 state | `B=1`: **23.0 µs** · `B=64`: **414–428 µs** (`628 GB/s`) |
 | **Real Layer 0 (`GatedDeltaNet`)** | `H=2560, H_k=16, H_v=48, D=128` via [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) | Prefill `T=512`: **1.58 ms** (1 graph) · Decode `T=1`: **84.2 µs** steady-state (`6.0×` vs eager) |
+| **>4 GiB Quantized Row Gather** | `48 GiB` FP8+UE8M0 THP Host PMMU (`201M × 256`, 1 graph) | `N=8`: **`5.37 µs`** · `N=64`: **`7.22 µs`** · `N=4096`: **`99.0 µs`** (`10.92 GB/s` random PCIe, `0` errors) |
 
 ### 3. `Gaudi2VliwAsm` vs `tpc-clang -O2` (Direct Codegen JIT, ABBA)
 
@@ -182,7 +185,7 @@ ctest --test-dir build-host --output-on-failure
 
 ### Full Gaudi2 Device Build & Silicon Test Suite
 
-Requires Intel Gaudi2 drivers (`libhl-thunk.so`, `libscal.so`) and `tpc-clang` for the 72 AOT kernels. Pass `-DGAUDIRT_TEST_MODULE_ID=<id>` to select the target card (default `2`):
+Requires Intel Gaudi2 drivers (`libhl-thunk.so`, `libscal.so`) and `tpc-clang` for the 89 AOT kernels. Pass `-DGAUDIRT_TEST_MODULE_ID=<id>` to select the target card (default `2`):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGAUDIRT_TEST_MODULE_ID=2
@@ -199,9 +202,9 @@ ctest --test-dir build --output-on-failure
 | [include/gaudirt/](include/gaudirt/) | L0/L1 pure C++20 public headers (`Device`, `Stream`, `Graph`, `SramArena`, `mme_desc`, `tpc_elf`) |
 | [include/gaudirt/ops/](include/gaudirt/ops/) | L2 operator headers (`ops`, `codegen`, `kernel_cache`, `attention_plan`, `moe_plan`, `linear_attn_plan`) |
 | [src/ops/vliw/](src/ops/vliw/) | 4-layer `Gaudi2VliwAsm` (ISA encoder, 128-bit compressor, scoreboard, SSA DAG scheduler, math & backend) |
-| [kernels/](kernels/) | 72 curated 0-SFU-LUT Gaudi2 TPC-C AOT kernels (Attention, MoE BF16/FP8/MXFP4, Conv1d, DeltaRule, Norm, Sampling) |
+| [kernels/](kernels/) | 89 curated 0-SFU-LUT Gaudi2 TPC-C AOT kernels (Attention, MoE BF16/FP8/MXFP4, Conv1d, DeltaRule, >4 GiB Gather, Norm, Sampling) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Full 4-layer architecture, contracts, staged roadmap, and complete silicon verification ledger |
-| [docs/gaudi2-pitfalls.md](docs/gaudi2-pitfalls.md) | **29 hardware-verified Gaudi2 silicon & firmware pitfalls** (MME EU banks, Virtual SOBs, FP8/MXFP4, VLIW ISA hazards, Scale-Up RDMA & ARC sync) |
+| [docs/gaudi2-pitfalls.md](docs/gaudi2-pitfalls.md) | **30 hardware-verified Gaudi2 silicon & firmware pitfalls** (MME EU banks, Virtual SOBs, FP8/MXFP4, VLIW ISA hazards, Scale-Up RDMA, ARC sync & Host PMMU hugepages) |
 | [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) | Companion L3 C11 ABI + zero-dep Python package (Paged Attention, `GaudiGraph`, real-weight Layer 0) |
 | [torch-gaudirt](https://github.com/tracycam/torch-gaudirt) | Companion PyTorch `PrivateUse1` (`torch.gaudi`) backend & `ProcessGroupGaudi` over `libgaudirt_c.so` |
 | [sglang-gaudirt](https://github.com/tracycam/sglang-gaudirt) | Out-of-tree upstream SGLang 1.0+ hardware platform plugin (TP=1/2/4, FP8/BF16, ViT, Speculative, Radix Cache) |
