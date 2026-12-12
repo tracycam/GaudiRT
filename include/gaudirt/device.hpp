@@ -50,11 +50,44 @@ struct HostBuffer {
   ~HostBuffer();
 
   void reset();
+  bool is_hugepage_mapped() const noexcept {
+    // Gaudi2 PMMU 2 MiB hugepage pool starts at 0xfff0_8000_0000_0000
+    // (4 KiB pool is 0xfff0_0000_0000_0000 .. 0xfff0_7fff_ffff_ffff).
+    return (dev_addr >> 47) == 0x1ffe1ull;
+  }
   explicit operator bool() const { return host_ptr != nullptr; }
 
  private:
   friend class Device;
   int fd_ = -1;
+};
+
+// Non-owning RAII mapping of caller-provided host memory into Gaudi2 PMMU VA space.
+// Caller retains ownership of `host_ptr` and must keep it mapped until ~HostMapping()
+// (or reset()) completes. Safe for direct TPC/MME PCIe reads and zero-copy PDMA.
+struct HostMapping {
+  void* host_ptr = nullptr;
+  uint64_t dev_addr = 0;
+  size_t size = 0;
+
+  HostMapping() = default;
+  HostMapping(const HostMapping&) = delete;
+  HostMapping& operator=(const HostMapping&) = delete;
+  HostMapping(HostMapping&& other) noexcept;
+  HostMapping& operator=(HostMapping&& other) noexcept;
+  ~HostMapping();
+
+  void reset();
+  uint64_t addr() const { return dev_addr; }
+  bool is_hugepage_mapped() const noexcept {
+    return (dev_addr >> 47) == 0x1ffe1ull;
+  }
+  explicit operator bool() const { return dev_addr != 0; }
+
+ private:
+  friend class Device;
+  int fd_ = -1;
+  uint64_t unmap_dev_addr_ = 0;
 };
 
 // Explicit slice inside the 48 MiB on-chip SRAM.
@@ -121,6 +154,9 @@ class Device {
   // Explicit memory domain allocations (RAII).
   Buffer alloc_hbm(size_t bytes, size_t alignment = 256) const;
   HostBuffer alloc_host_pinned(size_t bytes) const;
+  // Map caller-owned host memory [host_ptr, host_ptr + bytes) into Gaudi2 PMMU VA space.
+  // Internally page-aligns down to 4 KiB while preserving 2 MiB THP alignment when provided.
+  HostMapping register_host_memory(void* host_ptr, size_t bytes) const;
   SramArena sram_arena() const;
 
   // Create a typed hardware stream (zero SCAL/completion-queue string leakage).

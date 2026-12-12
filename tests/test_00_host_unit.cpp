@@ -2319,6 +2319,83 @@ int main() {
           const FinalizedGraph fg_mix = he_mix.finalize_graph();
           CHECK(fg_mix.alias_pairs.size() == 1u);
         }
+
+        // EDMA Host-PMMU (0xfff0_...) fail-fast guard (Pitfall #10):
+        //   - Fixed 1D & 2D EDMA reject Host PMMU addresses (4 KiB & 2 MiB pools, straddling ranges)
+        //   - GraphExec atomic hot-patch rejects Host PMMU for PatchBlobKind::Edma without mutating any blob
+        //   - PatchBlobKind::Tpc and PatchBlobKind::Mme ALLOW Host PMMU direct PCIe reads!
+        {
+          constexpr uint64_t kHbmAddr = 0x1001000000000000ull;
+          constexpr uint64_t kPmmu4k  = 0xfff0000100400000ull;
+          constexpr uint64_t kPmmu2m  = 0xfff0800000000000ull;
+          CHECK(is_gaudi2_host_pmmu_addr(kPmmu4k));
+          CHECK(is_gaudi2_host_pmmu_addr(kPmmu2m));
+          CHECK(!is_gaudi2_host_pmmu_addr(kHbmAddr));
+          CHECK(!is_gaudi2_host_pmmu_addr(0x1000000000000000ull));
+
+          auto expect_throws = [](auto&& fn) -> bool {
+            try {
+              fn();
+            } catch (const std::invalid_argument&) {
+              return true;
+            }
+            return false;
+          };
+
+          // 1D fixed EDMA rejects Host PMMU src or dst, accepts HBM->HBM.
+          CHECK(expect_throws([&]() { (void)plan_edma_linear_ops(AddrRef(kHbmAddr), AddrRef(kPmmu2m), 4096u); }));
+          CHECK(expect_throws([&]() { (void)plan_edma_linear_ops(AddrRef(kPmmu4k), AddrRef(kHbmAddr), 4096u); }));
+          // Patched 1D EDMA with Host PMMU initial_addr rejected at capture time.
+          CHECK(expect_throws([&]() {
+            (void)plan_edma_linear_ops(AddrRef(kHbmAddr), AddrRef(kPmmu2m, 1u, 1u, 0ll), 4096u);
+          }));
+          // 2D fixed EDMA rejects Host PMMU src or dst.
+          size_t s_span = 0, d_span = 0;
+          CHECK(expect_throws([&]() {
+            (void)plan_edma_2d_ops(AddrRef(kHbmAddr), AddrRef(kPmmu2m), 256u, 8u, 256u, 256u, s_span, d_span);
+          }));
+          CHECK(expect_throws([&]() {
+            (void)plan_edma_2d_ops(AddrRef(kPmmu4k), AddrRef(kHbmAddr), 256u, 8u, 256u, 256u, s_span, d_span);
+          }));
+          CHECK(plan_edma_linear_ops(AddrRef(kHbmAddr), AddrRef(kHbmAddr + 4096u), 4096u).size() == 1u);
+
+          // Atomic hot-patch: TPC & MME ALLOW Host PMMU; EDMA REJECTS with zero mutation across all blobs!
+          std::vector<uint8_t> tpc_only(16, 0x55);
+          std::vector<uint8_t> mme_only(16, 0x66);
+          std::vector<uint8_t> edma_unused(16, 0x77);
+          std::array<std::vector<uint8_t>*, kNumEngineBlobDomains> tm_blobs{
+              &mme_only, &tpc_only, &edma_unused};
+          std::vector<AddrPatchTarget> tm_patches = {
+              AddrPatchTarget{1, 0, 0, 4, PatchBlobKind::Mme},
+              AddrPatchTarget{1, 256, 0, 4, PatchBlobKind::Tpc},
+          };
+          auto tm_bounds = build_slot_offset_bounds(2, tm_patches);
+          CHECK(!tm_bounds[1].touches_edma);
+          apply_addr_patches_atomic(tm_blobs, 1, kPmmu2m, tm_bounds[1], tm_patches);
+          uint64_t m_val = 0, t_val = 0;
+          std::memcpy(&m_val, mme_only.data(), 8);
+          std::memcpy(&t_val, tpc_only.data(), 8);
+          CHECK(m_val == kPmmu2m && t_val == kPmmu2m + 256u);
+
+          // Shared TPC + EDMA PatchSlot MUST reject Host PMMU atomically (neither blob touched!).
+          std::vector<uint8_t> mix_mme(16, 0x11);
+          std::vector<uint8_t> mix_tpc(16, 0x22);
+          std::vector<uint8_t> mix_edma(16, 0x33);
+          std::array<std::vector<uint8_t>*, kNumEngineBlobDomains> mix_blobs{
+              &mix_mme, &mix_tpc, &mix_edma};
+          std::vector<AddrPatchTarget> mix_patches = {
+              AddrPatchTarget{1, 0, 0, 4, PatchBlobKind::Tpc},
+              AddrPatchTarget{1, 512, 0, 4, PatchBlobKind::Edma},
+          };
+          auto mix_bounds = build_slot_offset_bounds(2, mix_patches);
+          CHECK(mix_bounds[1].touches_edma);
+          const auto snap_tpc = mix_tpc;
+          const auto snap_edma = mix_edma;
+          CHECK(expect_throws([&]() {
+            apply_addr_patches_atomic(mix_blobs, 1, kPmmu2m, mix_bounds[1], mix_patches);
+          }));
+          CHECK(mix_tpc == snap_tpc && mix_edma == snap_edma);
+        }
       }
     }
   }

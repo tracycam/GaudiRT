@@ -56,6 +56,7 @@ typedef struct grt_graph_stats_t {
 
 typedef struct grt_context_t grt_context_t;
 typedef struct grt_buffer_t grt_buffer_t;
+typedef struct grt_host_mapping_t grt_host_mapping_t;
 typedef struct grt_graph_t grt_graph_t;
 typedef struct grt_lease_t grt_lease_t;
 typedef struct grt_comm_t grt_comm_t;
@@ -173,6 +174,60 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
 
 // Asynchronous device-to-device copy on ctx's Compute Stream via 5xEDMA (works in Eager & Capture).
 int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, size_t bytes);
+
+// =============================================================================
+// Native Host PMMU Registration, Owned Pinned Host Memory & Zero-Copy PDMA
+// =============================================================================
+
+// Maps caller-owned host memory [host_ptr, host_ptr + bytes) into Gaudi2 PMMU VA space.
+// Caller retains ownership of host_ptr and must keep it mapped until grt_host_unregister().
+int32_t grt_host_register(grt_context_t* ctx,
+                          void* host_ptr,
+                          size_t bytes,
+                          uint64_t* out_dev_addr,
+                          grt_host_mapping_t** out_mapping);
+
+// Drains in-flight work on the owning context and unmaps caller-owned host memory.
+void grt_host_unregister(grt_host_mapping_t* mapping);
+
+// Allocates GaudiRT-owned page-locked, NUMA-local, PMMU-mapped host memory
+// (automatically 2 MiB THP-aligned for bytes >= 2 MiB).
+int32_t grt_host_alloc_pinned(grt_context_t* ctx,
+                              size_t bytes,
+                              void** out_host_ptr,
+                              uint64_t* out_dev_addr,
+                              grt_host_mapping_t** out_mapping);
+
+// Releases GaudiRT-owned pinned host memory allocated by grt_host_alloc_pinned().
+// Storage pinned by grt_copy_*_pinned_async or grt_context_pin_external is kept alive
+// automatically until hardware completion, so freeing does not stall the Compute Stream.
+void grt_host_free_pinned(grt_host_mapping_t* mapping);
+
+// Returns 1 if the host mapping resides in Gaudi2's 2 MiB PMMU hugepage pool, else 0.
+int32_t grt_host_mapping_is_hugepage(const grt_host_mapping_t* mapping);
+
+// True zero-copy stream-ordered asynchronous H2D from a PMMU-mapped host address
+// (`src_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Works for any size
+// with zero staging-ring memcpy. If `src_pin_release_fn != NULL`, ownership of `src_pin_opaque`
+// transfers to GaudiRT on GRT_OK and is released after PDMA completion; on error, caller keeps it.
+int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_addr,
+                                  uint64_t src_host_dev_va,
+                                  size_t bytes,
+                                  void* src_pin_opaque,
+                                  grt_release_fn_t src_pin_release_fn);
+
+// True zero-copy stream-ordered asynchronous D2H directly into a PMMU-mapped host address
+// (`dst_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Works for any size
+// with zero staging-ring memcpy. Completion is tracked via grt_event_sync() / grt_event_query() /
+// grt_context_sync(). If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers
+// to GaudiRT on GRT_OK and is released after PDMA completion; on error, caller keeps it.
+int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_host_dev_va,
+                                  uint64_t src_addr,
+                                  size_t bytes,
+                                  void* dst_pin_opaque,
+                                  grt_release_fn_t dst_pin_release_fn);
 
 // =============================================================================
 // Generic Exclusive Workspace Lease & Capture Topology Epoch Guard

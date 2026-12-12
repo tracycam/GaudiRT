@@ -1572,6 +1572,11 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   ex->patch_required = patch_required;
   ex->patch_bound = patch_initially_bound;
   ex->patch_bases = patch_initial_bases;
+  for (size_t pid = 1; pid < ex->addr_slot_bounds.size(); ++pid) {
+    if (ex->patch_bound[pid] && ex->addr_slot_bounds[pid].has_targets) {
+      detail::validate_addr_slot_bounds(ex->patch_bases[pid], ex->addr_slot_bounds[pid]);
+    }
+  }
   ex->alias_pairs = std::move(finalized.alias_pairs);
   ex->addr_dirty = !ex->alias_pairs.empty();
 
@@ -1709,6 +1714,7 @@ void merge_slot_bounds(std::vector<detail::SlotOffsetBounds>& dst,
     if (!dst[i].has_targets) {
       dst[i] = src[i];
     } else {
+      dst[i].touches_edma = dst[i].touches_edma || src[i].touches_edma;
       dst[i].min_offset = std::min(dst[i].min_offset, src[i].min_offset);
       dst[i].max_offset = std::max(dst[i].max_offset, src[i].max_offset);
     }
@@ -2002,15 +2008,9 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
     return;
   }
 
-  // Composite GraphExec: validate merged offset bounds across ALL Compute & Comm steps FIRST!
+  // Composite GraphExec: validate merged offset bounds & EDMA constraints across ALL steps FIRST!
   if (impl_->patch_required[slot.id] && impl_->addr_slot_bounds[slot.id].has_targets) {
-    const uint64_t lo_addr =
-        detail::apply_signed_offset(new_base_addr, impl_->addr_slot_bounds[slot.id].min_offset);
-    (void)detail::apply_signed_offset(new_base_addr, impl_->addr_slot_bounds[slot.id].max_offset);
-    if (lo_addr == 0) {
-      throw std::invalid_argument(
-          "PatchSlot offset resolves to invalid zero device address");
-    }
+    detail::validate_addr_slot_bounds(new_base_addr, impl_->addr_slot_bounds[slot.id]);
   }
   for (auto& st : impl_->steps) {
     if (st.kind != GraphStep::Kind::Compute) continue;

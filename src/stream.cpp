@@ -2109,8 +2109,24 @@ void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) 
   if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("copy_h2d() requires a StreamKind::DmaH2D stream");
   }
-  s.submit_pdma(src_host_dev_va, dst_dev, bytes,
-                PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+  if (bytes == 0u) return;
+  constexpr size_t kMaxSinglePdma = 1024ull * 1024ull * 1024ull;  // 1 GiB
+  if (bytes <= kMaxSinglePdma) {
+    s.submit_pdma(src_host_dev_va, dst_dev, bytes,
+                  PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+    return;
+  }
+  if (bytes > std::numeric_limits<uint64_t>::max() - dst_dev ||
+      bytes > std::numeric_limits<uint64_t>::max() - src_host_dev_va) {
+    throw std::invalid_argument("copy_h2d(): address range overflows 64-bit address space");
+  }
+  size_t off = 0u;
+  while (off < bytes) {
+    const size_t chunk = std::min(kMaxSinglePdma, bytes - off);
+    s.submit_pdma(src_host_dev_va + off, dst_dev + off, chunk,
+                  PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+    off += chunk;
+  }
 }
 
 void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) {
@@ -2118,8 +2134,24 @@ void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) 
   if (s.kind != StreamKind::DmaD2H) {
     throw std::logic_error("copy_d2h() requires a StreamKind::DmaD2H stream");
   }
-  s.submit_pdma(src_dev, dst_host_dev_va, bytes,
-                PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
+  if (bytes == 0u) return;
+  constexpr size_t kMaxSinglePdma = 1024ull * 1024ull * 1024ull;  // 1 GiB
+  if (bytes <= kMaxSinglePdma) {
+    s.submit_pdma(src_dev, dst_host_dev_va, bytes,
+                  PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
+    return;
+  }
+  if (bytes > std::numeric_limits<uint64_t>::max() - dst_host_dev_va ||
+      bytes > std::numeric_limits<uint64_t>::max() - src_dev) {
+    throw std::invalid_argument("copy_d2h(): address range overflows 64-bit address space");
+  }
+  size_t off = 0u;
+  while (off < bytes) {
+    const size_t chunk = std::min(kMaxSinglePdma, bytes - off);
+    s.submit_pdma(src_dev + off, dst_host_dev_va + off, chunk,
+                  PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
+    off += chunk;
+  }
 }
 
 void Stream::copy_h2d_batch(const PdmaCopyDesc* descs, size_t count) {

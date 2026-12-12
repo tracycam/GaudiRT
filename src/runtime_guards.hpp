@@ -60,9 +60,35 @@ struct SrfPatchTarget {
 // descriptor byte (strong exception guarantee).
 struct SlotOffsetBounds {
   bool has_targets = false;
+  bool touches_edma = false;
   int64_t min_offset = std::numeric_limits<int64_t>::max();
   int64_t max_offset = std::numeric_limits<int64_t>::min();
 };
+
+// Gaudi2 Host PMMU device VAs (4 KiB pool, 2 MiB hugepage pool, SCAL host_shared)
+// all live in 0xfff0_0000_0000_0000 .. 0xfff0_ffff_ffff_ffff.
+// TPC and MME can read/write Host PMMU directly over PCIe, whereas Compute EDMA
+// cannot cross PCIe (Pitfall #10).
+inline constexpr bool is_gaudi2_host_pmmu_addr(uint64_t addr) noexcept {
+  return (addr >> 48) == 0xfff0ull;
+}
+
+inline constexpr bool range_touches_host_pmmu(uint64_t lo_addr,
+                                              uint64_t hi_addr) noexcept {
+  constexpr uint64_t kPmmuLo = 0xfff0000000000000ull;
+  constexpr uint64_t kPmmuHi = 0xfff0ffffffffffffull;
+  return lo_addr <= kPmmuHi && hi_addr >= kPmmuLo;
+}
+
+inline void require_edma_non_host_pmmu(uint64_t lo_addr, uint64_t hi_addr,
+                                       const char* context) {
+  if (range_touches_host_pmmu(lo_addr, hi_addr)) {
+    throw std::invalid_argument(
+        std::string(context) +
+        ": Gaudi2 Compute EDMA cannot access Host PMMU PCIe addresses (0xfff0_...); "
+        "use PDMA (copy_h2d / copy_d2h) or direct TPC/MME loads instead");
+  }
+}
 
 inline uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
   if (offset < 0) {
@@ -90,6 +116,9 @@ inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
       throw std::logic_error("AddrPatchTarget patch_id out of range");
     }
     auto& b = out[t.patch_id];
+    if (t.target_blob == PatchBlobKind::Edma) {
+      b.touches_edma = true;
+    }
     if (!b.has_targets) {
       b.has_targets = true;
       b.min_offset = t.byte_offset;
@@ -102,10 +131,28 @@ inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
   return out;
 }
 
+inline void validate_addr_slot_bounds(uint64_t new_base_addr,
+                                      const SlotOffsetBounds& bounds) {
+  if (new_base_addr == 0) {
+    throw std::invalid_argument(
+        "GraphExec::set_addr requires non-zero device address");
+  }
+  if (!bounds.has_targets) return;
+  const uint64_t lo_addr = apply_signed_offset(new_base_addr, bounds.min_offset);
+  const uint64_t hi_addr = apply_signed_offset(new_base_addr, bounds.max_offset);
+  if (lo_addr == 0) {
+    throw std::invalid_argument(
+        "PatchSlot offset resolves to invalid zero device address");
+  }
+  if (bounds.touches_edma) {
+    require_edma_non_host_pmmu(lo_addr, hi_addr, "GraphExec::set_addr");
+  }
+}
+
 // Atomically validate [min_offset, max_offset] and patch all targets for `patch_id`
 // across MME, TPC, and EDMA patched descriptor blobs.
-// Strong exception guarantee: if any derived address underflows, overflows, or
-// resolves to 0, ZERO bytes of any blob are modified.
+// Strong exception guarantee: if any derived address underflows, overflows, resolves
+// to 0, or binds an EDMA target to Host PMMU, ZERO bytes of any blob are modified.
 inline void apply_addr_patches_atomic(
     const std::array<std::vector<uint8_t>*, kNumEngineBlobDomains>& blobs,
     uint32_t patch_id, uint64_t new_base_addr,
@@ -117,13 +164,8 @@ inline void apply_addr_patches_atomic(
   }
   if (!bounds.has_targets) return;
 
-  // Phase 1: Validate extreme bounds before writing a single byte.
-  const uint64_t lo_addr = apply_signed_offset(new_base_addr, bounds.min_offset);
-  (void)apply_signed_offset(new_base_addr, bounds.max_offset);
-  if (lo_addr == 0) {
-    throw std::invalid_argument(
-        "PatchSlot offset resolves to invalid zero device address");
-  }
+  // Phase 1: Validate extreme bounds & EDMA domain constraints before writing a single byte.
+  validate_addr_slot_bounds(new_base_addr, bounds);
 
   // Phase 2: All derived offsets are proven in [1, UINT64_MAX]; commit writes.
   for (const auto& t : patches) {
@@ -452,6 +494,16 @@ inline void for_each_edma_linear_chunk(AddrRef dst, AddrRef src, size_t bytes, F
       (!src.is_patched() && bytes > std::numeric_limits<uint64_t>::max() - src.addr)) {
     throw std::invalid_argument("edma_copy fixed address range overflows 64-bit address space");
   }
+  if (!dst.is_patched()) {
+    require_edma_non_host_pmmu(dst.addr, dst.addr + (bytes - 1u), "edma_copy dst");
+  } else if (dst.addr != 0) {
+    require_edma_non_host_pmmu(dst.addr, dst.addr, "edma_copy dst PatchSlot initial addr");
+  }
+  if (!src.is_patched()) {
+    require_edma_non_host_pmmu(src.addr, src.addr + (bytes - 1u), "edma_copy src");
+  } else if (src.addr != 0) {
+    require_edma_non_host_pmmu(src.addr, src.addr, "edma_copy src PatchSlot initial addr");
+  }
   size_t off = 0u;
   for (;;) {
     if (off > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
@@ -521,6 +573,16 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
   if ((!src.is_patched() && src_span64 > std::numeric_limits<uint64_t>::max() - src.addr) ||
       (!dst.is_patched() && dst_span64 > std::numeric_limits<uint64_t>::max() - dst.addr)) {
     throw std::invalid_argument("edma_copy_2d fixed address range overflows 64-bit address space");
+  }
+  if (!src.is_patched()) {
+    require_edma_non_host_pmmu(src.addr, src.addr + (src_span64 - 1u), "edma_copy_2d src");
+  } else if (src.addr != 0) {
+    require_edma_non_host_pmmu(src.addr, src.addr, "edma_copy_2d src PatchSlot initial addr");
+  }
+  if (!dst.is_patched()) {
+    require_edma_non_host_pmmu(dst.addr, dst.addr + (dst_span64 - 1u), "edma_copy_2d dst");
+  } else if (dst.addr != 0) {
+    require_edma_non_host_pmmu(dst.addr, dst.addr, "edma_copy_2d dst PatchSlot initial addr");
   }
   src_span_out = static_cast<size_t>(src_span64);
   dst_span_out = static_cast<size_t>(dst_span64);

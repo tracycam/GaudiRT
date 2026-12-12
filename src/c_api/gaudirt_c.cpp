@@ -277,6 +277,7 @@ struct TxTicket {
   size_t ring_hi = 0;
   gaudirt::Event ev;
   std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+  std::vector<std::shared_ptr<ExternalPin>> keep_exts;
 };
 
 struct PendingD2HBatchEntry {
@@ -384,20 +385,28 @@ struct GrtContextImpl {
     hbm_allocated_bytes = 0u;
   }
 
-  void ensure_h2d_resources() {
+  void ensure_h2d_stream() {
     if (!h2d_stream) {
       h2d_stream = std::make_unique<gaudirt::Stream>(*dev, gaudirt::StreamKind::DmaH2D, 0u);
     }
+  }
+
+  void ensure_h2d_resources() {
+    ensure_h2d_stream();
     if (!tx_ring) {
       tx_ring = dev->alloc_host_pinned(kAsyncTxRingBytes);
       tx_ring_head = 0u;
     }
   }
 
-  void ensure_d2h_resources() {
+  void ensure_d2h_stream() {
     if (!d2h_stream) {
       d2h_stream = std::make_unique<gaudirt::Stream>(*dev, gaudirt::StreamKind::DmaD2H, 0u);
     }
+  }
+
+  void ensure_d2h_resources() {
+    ensure_d2h_stream();
     if (!rx_ring) {
       rx_ring = dev->alloc_host_pinned(kAsyncRxRingBytes);
       rx_ring_head = 0u;
@@ -413,14 +422,14 @@ struct GrtContextImpl {
   void materialize_d2h_front() noexcept {
     PendingD2H item = std::move(pending_d2h.front());
     pending_d2h.pop_front();
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (item.bytes > 0u && item.dst_ptr && rx_ring.host_ptr) {
-      std::atomic_thread_fence(std::memory_order_acquire);
       std::memcpy(item.dst_ptr,
                   static_cast<const uint8_t*>(rx_ring.host_ptr) + item.ring_lo,
                   item.bytes);
     }
     d2h_flushed_seq = item.seq;
-    // item.dst_pin & item.keep_src_buf release automatically here after memcpy completes.
+    // item.dst_pin & item.keep_src_buf release automatically here after DMA/memcpy completes.
   }
 
   void reap_completed_d2h_nonblocking() {
@@ -520,7 +529,7 @@ struct GrtContextImpl {
     // Hardware-order subsequent Compute / Graph / Comm ops AFTER this H2D batch completes.
     stream.wait(tx_ev);
     last_h2d_ev = tx_ev;
-    tx_tickets.push_back(TxTicket{batch_lo, batch_hi, tx_ev, std::move(keep_bufs)});
+    tx_tickets.push_back(TxTicket{batch_lo, batch_hi, tx_ev, std::move(keep_bufs), {}});
     pending_h2d.clear();
     reap_tx_tickets();
   }
@@ -888,6 +897,13 @@ struct grt_context_t {
 struct grt_buffer_t {
   std::shared_ptr<GrtContextImpl> owner;
   std::shared_ptr<GrtBufferImpl> impl;
+};
+
+struct grt_host_mapping_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  bool owned_buf = false;
+  gaudirt::HostBuffer owned;
+  gaudirt::HostMapping borrowed;
 };
 
 struct grt_lease_t {
@@ -1508,6 +1524,234 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
     const grt_operand_span_t rd{grt_addr_t{src_addr, 0ull, 0u, 0ll}, bytes};
     const grt_operand_span_t wr{grt_addr_t{dst_addr, 0ull, 0u, 0ll}, bytes};
     c.track_op_operands(&rd, 1u, &wr, 1u, 0u);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_host_register(grt_context_t* ctx,
+                          void* host_ptr,
+                          size_t bytes,
+                          uint64_t* out_dev_addr,
+                          grt_host_mapping_t** out_mapping) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_dev_addr || !out_mapping || (bytes > 0u && !host_ptr)) {
+    set_last_error("grt_host_register: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_dev_addr = 0ull;
+  *out_mapping = nullptr;
+  try {
+    auto& c = *ctx->impl;
+    gaudirt::HostMapping mapping = c.dev->register_host_memory(host_ptr, bytes);
+    const uint64_t dev_va = mapping.dev_addr;
+    auto handle = std::make_unique<grt_host_mapping_t>();
+    handle->owner = ctx->impl;
+    handle->owned_buf = false;
+    handle->borrowed = std::move(mapping);
+    *out_dev_addr = dev_va;
+    *out_mapping = handle.release();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_host_unregister(grt_host_mapping_t* mapping) {
+  if (!mapping) return;
+  if (mapping->owner) {
+    try {
+      mapping->owner->sync();
+    } catch (...) {
+    }
+  }
+  mapping->borrowed.reset();
+  mapping->owned.reset();
+  delete mapping;
+}
+
+int32_t grt_host_alloc_pinned(grt_context_t* ctx,
+                              size_t bytes,
+                              void** out_host_ptr,
+                              uint64_t* out_dev_addr,
+                              grt_host_mapping_t** out_mapping) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_host_ptr || !out_dev_addr || !out_mapping) {
+    set_last_error("grt_host_alloc_pinned: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_host_ptr = nullptr;
+  *out_dev_addr = 0ull;
+  *out_mapping = nullptr;
+  try {
+    auto& c = *ctx->impl;
+    gaudirt::HostBuffer buf = c.dev->alloc_host_pinned(bytes);
+    void* hptr = buf.host_ptr;
+    const uint64_t dev_va = buf.dev_addr;
+    auto handle = std::make_unique<grt_host_mapping_t>();
+    handle->owner = ctx->impl;
+    handle->owned_buf = true;
+    handle->owned = std::move(buf);
+    *out_host_ptr = hptr;
+    *out_dev_addr = dev_va;
+    *out_mapping = handle.release();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_host_free_pinned(grt_host_mapping_t* mapping) {
+  if (!mapping) return;
+  mapping->owned.reset();
+  mapping->borrowed.reset();
+  delete mapping;
+}
+
+int32_t grt_host_mapping_is_hugepage(const grt_host_mapping_t* mapping) {
+  if (!mapping) return 0;
+  return (mapping->owned_buf ? mapping->owned.is_hugepage_mapped()
+                             : mapping->borrowed.is_hugepage_mapped())
+             ? 1
+             : 0;
+}
+
+int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_addr,
+                                  uint64_t src_host_dev_va,
+                                  size_t bytes,
+                                  void* src_pin_opaque,
+                                  grt_release_fn_t src_pin_release_fn) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && src_host_dev_va == 0ull)) {
+    set_last_error("grt_copy_h2d_pinned_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      throw std::runtime_error(
+          "grt_copy_h2d_pinned_async: host-to-device PDMA copy is not allowed during active Stream Capture");
+    }
+    if (bytes > 0u && c.has_active_lease_overlap(dst_addr, bytes)) {
+      throw std::invalid_argument(
+          "grt_copy_h2d_pinned_async: destination overlaps an active exclusive workspace lease");
+    }
+    if (bytes == 0u) {
+      if (src_pin_release_fn) {
+        src_pin_release_fn(src_pin_opaque);
+      }
+      return GRT_OK;
+    }
+
+    // Pre-allocate unarmed pin so committing ownership after queuing is noexcept.
+    std::shared_ptr<ExternalPin> pin_sp;
+    if (src_pin_release_fn) {
+      pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
+    }
+
+    c.flush_pending_dma();
+    c.ensure_h2d_stream();
+    std::atomic_thread_fence(std::memory_order_release);
+
+    // Hardware-order DmaH2D AFTER active Compute, Comm, and DmaD2H work (zero CPU blocking).
+    c.h2d_stream->wait(c.stream.record());
+    for (const auto& ce : c.last_comm_evs) {
+      if (ce.valid() && !ce.is_complete()) {
+        c.h2d_stream->wait(ce);
+      }
+    }
+    if (c.last_d2h_ev.valid() && !c.last_d2h_ev.is_complete()) {
+      c.h2d_stream->wait(c.last_d2h_ev);
+    }
+
+    c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes);
+    gaudirt::Event tx_ev = c.h2d_stream->record();
+    c.stream.wait(tx_ev);
+    c.last_h2d_ev = tx_ev;
+
+    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+    if (auto sp = c.find_containing_buffer(dst_addr)) {
+      keep_bufs.push_back(std::move(sp));
+    }
+    std::vector<std::shared_ptr<ExternalPin>> keep_exts;
+    if (pin_sp) {
+      keep_exts.push_back(pin_sp);
+    }
+    c.tx_tickets.push_back(
+        TxTicket{0u, 0u, tx_ev, std::move(keep_bufs), std::move(keep_exts)});
+    if (pin_sp) {
+      pin_sp->opaque = src_pin_opaque;
+      pin_sp->release_fn = src_pin_release_fn;
+    }
+    c.reap_tx_tickets();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_host_dev_va,
+                                  uint64_t src_addr,
+                                  size_t bytes,
+                                  void* dst_pin_opaque,
+                                  grt_release_fn_t dst_pin_release_fn) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && dst_host_dev_va == 0ull)) {
+    set_last_error("grt_copy_d2h_pinned_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    if (c.stream.is_capturing()) {
+      throw std::runtime_error(
+          "grt_copy_d2h_pinned_async: device-to-host PDMA readback is not allowed during active Stream Capture");
+    }
+    if (bytes == 0u) {
+      if (dst_pin_release_fn) {
+        dst_pin_release_fn(dst_pin_opaque);
+      }
+      return GRT_OK;
+    }
+
+    // Pre-allocate unarmed pin so committing ownership after queuing is noexcept.
+    std::shared_ptr<ExternalPin> pin_sp;
+    if (dst_pin_release_fn) {
+      pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
+    }
+
+    c.flush_pending_dma();
+    c.ensure_d2h_stream();
+
+    // Hardware-order DmaD2H AFTER active Compute, H2D, and Comm work (zero CPU blocking).
+    c.d2h_stream->wait(c.stream.record());
+    if (c.last_h2d_ev.valid() && !c.last_h2d_ev.is_complete()) {
+      c.d2h_stream->wait(c.last_h2d_ev);
+    }
+    for (const auto& ce : c.last_comm_evs) {
+      if (ce.valid() && !ce.is_complete()) {
+        c.d2h_stream->wait(ce);
+      }
+    }
+
+    c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes);
+    gaudirt::Event rx_ev = c.d2h_stream->record();
+    // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_addr before RX completes.
+    c.stream.wait(rx_ev);
+    c.last_d2h_ev = rx_ev;
+
+    auto keep_src = c.find_containing_buffer(src_addr);
+    const uint64_t rseq = c.d2h_submit_seq + 1ull;
+    c.pending_d2h.push_back(PendingD2H{
+        rseq, 0u, 0u, nullptr, 0u, rx_ev, pin_sp, std::move(keep_src)});
+    c.d2h_submit_seq = rseq;
+    if (pin_sp) {
+      pin_sp->opaque = dst_pin_opaque;
+      pin_sp->release_fn = dst_pin_release_fn;
+    }
+    c.reap_completed_d2h_nonblocking();
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);

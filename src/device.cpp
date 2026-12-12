@@ -2,11 +2,17 @@
 #include "gaudirt/device.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include <hlthunk.h>
 
@@ -97,6 +103,41 @@ void HostBuffer::reset() {
   host_ptr = nullptr;
   dev_addr = 0;
   size = 0;
+}
+
+// -----------------------------------------------------------------------------
+// HostMapping (Non-owning RAII PMMU mapping of caller-owned host memory)
+// -----------------------------------------------------------------------------
+HostMapping::HostMapping(HostMapping&& other) noexcept
+    : host_ptr(std::exchange(other.host_ptr, nullptr)),
+      dev_addr(std::exchange(other.dev_addr, 0)),
+      size(std::exchange(other.size, 0)),
+      fd_(std::exchange(other.fd_, -1)),
+      unmap_dev_addr_(std::exchange(other.unmap_dev_addr_, 0)) {}
+
+HostMapping& HostMapping::operator=(HostMapping&& other) noexcept {
+  if (this != &other) {
+    reset();
+    host_ptr = std::exchange(other.host_ptr, nullptr);
+    dev_addr = std::exchange(other.dev_addr, 0);
+    size = std::exchange(other.size, 0);
+    fd_ = std::exchange(other.fd_, -1);
+    unmap_dev_addr_ = std::exchange(other.unmap_dev_addr_, 0);
+  }
+  return *this;
+}
+
+HostMapping::~HostMapping() { reset(); }
+
+void HostMapping::reset() {
+  if (fd_ >= 0 && unmap_dev_addr_ != 0) {
+    hlthunk_memory_unmap(fd_, unmap_dev_addr_);
+  }
+  fd_ = -1;
+  host_ptr = nullptr;
+  dev_addr = 0;
+  size = 0;
+  unmap_dev_addr_ = 0;
 }
 
 // -----------------------------------------------------------------------------
@@ -378,16 +419,30 @@ Buffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
 HostBuffer Device::alloc_host_pinned(size_t bytes) const {
   if (bytes == 0) return {};
   detail::ScopedNumaPreferred numa_guard(impl_->props.numa_node);
-  const size_t alloc_bytes = align_up(bytes, 4096);
-  void* ptr = std::aligned_alloc(4096, alloc_bytes);
+  constexpr size_t kPageAlign = 4096u;
+  constexpr size_t kHugeAlign = 2ull * 1024ull * 1024ull;
+  const bool use_huge = (bytes >= kHugeAlign);
+  const size_t align = use_huge ? kHugeAlign : kPageAlign;
+  if (bytes > std::numeric_limits<size_t>::max() - (align - 1u)) {
+    throw std::bad_alloc();
+  }
+  const size_t alloc_bytes = align_up(bytes, align);
+  void* ptr = std::aligned_alloc(align, alloc_bytes);
   if (!ptr) {
     throw std::bad_alloc();
   }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  if (use_huge) {
+    (void)::madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+  }
+#endif
   std::memset(ptr, 0, alloc_bytes);
   uint64_t dev_va = hlthunk_host_memory_map(impl_->fd, ptr, 0, alloc_bytes);
   if (dev_va == 0) {
+    const int err = errno;
     std::free(ptr);
-    throw std::runtime_error("hlthunk_host_memory_map failed");
+    throw std::runtime_error("hlthunk_host_memory_map failed (errno=" +
+                             std::to_string(err) + ")");
   }
   HostBuffer buf;
   buf.fd_ = impl_->fd;
@@ -395,6 +450,40 @@ HostBuffer Device::alloc_host_pinned(size_t bytes) const {
   buf.dev_addr = dev_va;
   buf.size = bytes;
   return buf;
+}
+
+HostMapping Device::register_host_memory(void* host_ptr, size_t bytes) const {
+  if (bytes == 0) return {};
+  if (!host_ptr) {
+    throw std::invalid_argument("Device::register_host_memory: host_ptr is null");
+  }
+  constexpr uintptr_t kPageMask = uintptr_t{4096u} - 1u;
+  const uintptr_t raw = reinterpret_cast<uintptr_t>(host_ptr);
+  const uintptr_t aligned_base = raw & ~kPageMask;
+  const size_t lead = static_cast<size_t>(raw - aligned_base);
+  if (bytes > std::numeric_limits<size_t>::max() - lead) {
+    throw std::invalid_argument("Device::register_host_memory: size overflow");
+  }
+  const size_t span = lead + bytes;
+  if (span > std::numeric_limits<size_t>::max() - 4095u) {
+    throw std::invalid_argument("Device::register_host_memory: aligned size overflow");
+  }
+  const size_t map_bytes = align_up(span, 4096u);
+  const uint64_t base_va = hlthunk_host_memory_map(
+      impl_->fd, reinterpret_cast<void*>(aligned_base), 0, map_bytes);
+  if (base_va == 0) {
+    const int err = errno;
+    throw std::runtime_error(
+        "Device::register_host_memory: hlthunk_host_memory_map failed (errno=" +
+        std::to_string(err) + ")");
+  }
+  HostMapping mapping;
+  mapping.fd_ = impl_->fd;
+  mapping.host_ptr = host_ptr;
+  mapping.dev_addr = base_va + lead;
+  mapping.size = bytes;
+  mapping.unmap_dev_addr_ = base_va;
+  return mapping;
 }
 
 SramArena Device::sram_arena() const {
