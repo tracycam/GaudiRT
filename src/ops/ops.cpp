@@ -2122,6 +2122,344 @@ void rotary_pos(Stream& stream, KernelCache& cache,
              lp);
 }
 
+void rotary_pos_tail(Stream& stream, KernelCache& cache,
+                     AddrRef x, AddrRef freqs_cos_sin, AddrRef positions, AddrRef out,
+                     uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
+                     uint32_t rope_dim, uint32_t max_pos,
+                     bool inverse, bool positions_are_i64) {
+  const char* where = "rotary_pos_tail";
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(num_heads, where, "num_heads");
+  check_tpc_dim_i32(head_dim, where, "head_dim");
+  check_tpc_dim_i32(max_pos, where, "max_pos");
+  if (rope_dim == 0u || (rope_dim % 2u) != 0u || rope_dim > head_dim) {
+    throw std::invalid_argument("rotary_pos_tail: rope_dim must be even and in [2, head_dim]");
+  }
+  const uint64_t total_rows64 = static_cast<uint64_t>(num_tokens) * num_heads;
+  check_tpc_dim_i32(total_rows64, where, "num_tokens * num_heads");
+  if (!has_addr(x) || !has_addr(freqs_cos_sin) || !has_addr(positions) || !has_addr(out)) {
+    throw std::invalid_argument("rotary_pos_tail: null device address");
+  }
+
+  const bool inplace = same_addr(out, x);
+  const size_t x_bytes = static_cast<size_t>(total_rows64) * head_dim * 2u;
+  const size_t f_bytes = static_cast<size_t>(max_pos) * rope_dim * 4u;
+  const size_t p_bytes = static_cast<size_t>(num_tokens) * (positions_are_i64 ? 8u : 4u);
+  if (!inplace) {
+    stream.require_disjoint(out, x_bytes, x, x_bytes);
+  }
+  stream.require_disjoint(out, x_bytes, freqs_cos_sin, f_bytes);
+  stream.require_disjoint(out, x_bytes, positions, p_bytes);
+
+  const TpcKernel& kern = cache.load_aot("attention/rotary_pos_tail_bf16");
+  const TensorDesc x_desc = TensorDesc::read(x, DType::BF16, {head_dim, num_heads, num_tokens});
+  const TensorDesc f_desc = TensorDesc::read(freqs_cos_sin, DType::FP32, {rope_dim, max_pos});
+  const TensorDesc p_desc = positions_are_i64
+      ? TensorDesc::read(positions, DType::INT32, {2u, num_tokens})
+      : TensorDesc::read(positions, DType::INT32, {num_tokens});
+  const TensorDesc o_desc = TensorDesc::contiguous(
+      out, DType::BF16, inplace ? Access::ReadWrite : Access::Write,
+      {head_dim, num_heads, num_tokens});
+
+  const uint32_t total_rows = static_cast<uint32_t>(total_rows64);
+  const uint32_t row_mult = output_cacheline_row_mult(
+      {TensorDesc::write(out, DType::BF16, {head_dim, total_rows})});
+  TpcLaunchParams lp = make_row_launch(total_rows, row_mult);
+  lp.srfs = {
+      SrfArg(head_dim),
+      SrfArg(rope_dim),
+      SrfArg(num_heads),
+      SrfArg(num_tokens),
+      SrfArg(max_pos),
+      SrfArg(inverse ? 1u : 0u),
+      SrfArg(inplace ? 1u : 0u),
+      SrfArg(positions_are_i64 ? 1u : 0u),
+  };
+  stream.tpc(kern, {x_desc, f_desc, p_desc, o_desc}, lp);
+}
+
+void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                              AddrRef q,
+                              AddrRef k_cache_a, AddrRef indices_a, AddrRef lengths_a,
+                              AddrRef k_cache_b, AddrRef indices_b, AddrRef lengths_b,
+                              AddrRef attn_sink, AddrRef out,
+                              uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
+                              uint32_t num_slots_a, uint32_t k_a,
+                              uint32_t num_slots_b, uint32_t k_b,
+                              float scale) {
+  const char* where = "sparse_kv_attention_sram";
+  if (num_tokens == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(num_q_heads, where, "num_q_heads");
+  check_tpc_dim_i32(head_dim, where, "head_dim");
+  if ((head_dim % 32u) != 0u) {
+    throw std::invalid_argument("sparse_kv_attention_sram: head_dim must be a multiple of 32");
+  }
+  if (!std::isfinite(scale)) {
+    throw std::invalid_argument("sparse_kv_attention_sram: scale must be finite");
+  }
+  if (!has_addr(q) || !has_addr(out)) {
+    throw std::invalid_argument("sparse_kv_attention_sram: q and out must be non-null");
+  }
+  if (k_a > 0u && (!has_addr(k_cache_a) || !has_addr(indices_a) || num_slots_a == 0u)) {
+    throw std::invalid_argument("sparse_kv_attention_sram: k_a > 0 requires valid k_cache_a, indices_a, num_slots_a");
+  }
+  if (k_b > 0u && (!has_addr(k_cache_b) || !has_addr(indices_b) || num_slots_b == 0u)) {
+    throw std::invalid_argument("sparse_kv_attention_sram: k_b > 0 requires valid k_cache_b, indices_b, num_slots_b");
+  }
+  const uint64_t k_sum64 = static_cast<uint64_t>(k_a) + k_b;
+  if (k_sum64 > static_cast<uint64_t>(kMaxTpcDimI32) - 128ull) {
+    throw std::invalid_argument("sparse_kv_attention_sram: k_a + k_b exceeds INT32_MAX");
+  }
+  const uint32_t k_pad = std::max<uint32_t>(128u, div_ceil(static_cast<uint32_t>(k_sum64), 128u) * 128u);
+  const uint64_t q_rows64 = static_cast<uint64_t>(num_tokens) * num_q_heads;
+  check_tpc_dim_i32(q_rows64, where, "num_tokens * num_q_heads");
+
+  const bool has_len_a = (k_a > 0u) && has_addr(lengths_a);
+  const bool has_len_b = (k_b > 0u) && has_addr(lengths_b);
+  const bool has_sink  = has_addr(attn_sink);
+
+  const size_t q_bytes = static_cast<size_t>(q_rows64) * head_dim * 2u;
+  stream.require_disjoint(out, q_bytes, q, q_bytes);
+  if (k_a > 0u) {
+    stream.require_disjoint(out, q_bytes, k_cache_a, static_cast<size_t>(num_slots_a) * head_dim * 2u);
+    stream.require_disjoint(out, q_bytes, indices_a, static_cast<size_t>(num_tokens) * k_a * 4u);
+    if (has_len_a) stream.require_disjoint(out, q_bytes, lengths_a, static_cast<size_t>(num_tokens) * 4u);
+  }
+  if (k_b > 0u) {
+    stream.require_disjoint(out, q_bytes, k_cache_b, static_cast<size_t>(num_slots_b) * head_dim * 2u);
+    stream.require_disjoint(out, q_bytes, indices_b, static_cast<size_t>(num_tokens) * k_b * 4u);
+    if (has_len_b) stream.require_disjoint(out, q_bytes, lengths_b, static_cast<size_t>(num_tokens) * 4u);
+  }
+  if (has_sink) {
+    stream.require_disjoint(out, q_bytes, attn_sink, static_cast<size_t>(num_q_heads) * 4u);
+  }
+
+  auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+  const size_t kv_tok_bytes     = static_cast<size_t>(k_pad) * head_dim * 2u;
+  const size_t mask_tok_bytes   = static_cast<size_t>(k_pad) * 4u;
+  const size_t scores_tok_bytes = static_cast<size_t>(num_q_heads) * k_pad * 4u;
+  const size_t probs_tok_bytes  = static_cast<size_t>(num_q_heads) * k_pad * 2u;
+  const size_t tok_bytes = kv_tok_bytes + mask_tok_bytes + scores_tok_bytes + probs_tok_bytes;
+
+  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  if (tok_bytes > avail_sram) {
+    throw std::runtime_error(
+        "sparse_kv_attention_sram: single token working set exceeds remaining 48 MiB SRAM");
+  }
+
+  // Prefer 2-slot SRAM Ping-Pong (cap tile_t <= 16 for crisp TPC gather || 2xMME overlap).
+  uint32_t num_slots = 2u;
+  uint32_t tile_t = static_cast<uint32_t>(
+      std::min<size_t>({num_tokens, 16u, (avail_sram / 2u) / tok_bytes}));
+  if (tile_t == 0u) {
+    num_slots = 1u;
+    tile_t = static_cast<uint32_t>(std::min<size_t>({num_tokens, 16u, avail_sram / tok_bytes}));
+  }
+  if (tile_t >= num_tokens) {
+    tile_t = num_tokens;
+    num_slots = 1u;
+  }
+
+  const size_t slot_kv_bytes     = align256(static_cast<size_t>(tile_t) * kv_tok_bytes);
+  const size_t slot_mask_bytes   = align256(static_cast<size_t>(tile_t) * mask_tok_bytes);
+  const size_t slot_scores_bytes = align256(static_cast<size_t>(tile_t) * scores_tok_bytes);
+  const size_t slot_probs_bytes  = align256(static_cast<size_t>(tile_t) * probs_tok_bytes);
+  const size_t slot_bytes = slot_kv_bytes + slot_mask_bytes + slot_scores_bytes + slot_probs_bytes;
+
+  const size_t mark = sram.mark();
+  struct SramGuard {
+    SramArena& arena;
+    size_t m;
+    ~SramGuard() { arena.restore(m); }
+  } guard{sram, mark};
+
+  const SramSlice sram_buf = sram.alloc(slot_bytes * num_slots, 256u);
+  const AddrRef slot_base[2] = {
+      AddrRef(sram_buf),
+      AddrRef(sram_buf) + static_cast<int64_t>(num_slots > 1u ? slot_bytes : 0u),
+  };
+
+  const TpcKernel& k_gather = cache.load_aot("attention/sparse_kv_gather_bf16");
+  const TpcKernel& k_sm     = cache.load_aot("attention/sparse_attn_softmax_bf16");
+
+  // Exact MME activation count per tile (native 3D Batched GEMM with Pitfall #21 dual-MME split).
+  GemmParams gp_qk{};
+  gp_qk.addr_a = 0x100000ull;
+  gp_qk.addr_b = 0x200000ull;
+  gp_qk.addr_c = 0x300000ull;
+  gp_qk.M = num_q_heads;
+  gp_qk.N = k_pad;
+  gp_qk.K = head_dim;
+  gp_qk.lda = head_dim;
+  gp_qk.ldb = head_dim;
+  gp_qk.ldc = k_pad;
+  gp_qk.dtype_in = DType::BF16;
+  gp_qk.dtype_out = DType::FP32;
+  gp_qk.trans_b = true;
+
+  GemmParams gp_pv{};
+  gp_pv.addr_a = 0x100000ull;
+  gp_pv.addr_b = 0x200000ull;
+  gp_pv.addr_c = 0x300000ull;
+  gp_pv.M = num_q_heads;
+  gp_pv.N = head_dim;
+  gp_pv.K = k_pad;
+  gp_pv.lda = k_pad;
+  gp_pv.ldb = head_dim;
+  gp_pv.ldc = head_dim;
+  gp_pv.dtype_in = DType::BF16;
+  gp_pv.dtype_out = DType::BF16;
+  gp_pv.trans_b = false;
+
+  std::vector<uint32_t> tile_offs, tile_lens;
+  size_t total_mme = 0u;
+  for (uint32_t t0 = 0u; t0 < num_tokens; t0 += tile_t) {
+    const uint32_t ct = std::min(tile_t, num_tokens - t0);
+    tile_offs.push_back(t0);
+    tile_lens.push_back(ct);
+    gp_qk.batch = ct;
+    gp_pv.batch = ct;
+    total_mme += count_gemm_activations(gp_qk) + count_gemm_activations(gp_pv);
+  }
+  const size_t num_tiles = tile_offs.size();
+  const size_t total_tpc = num_tiles * 2u;
+  const bool whole_fits_segment =
+      (!stream.is_capturing()) || (total_tpc <= kMaxGraphTpcOps && total_mme <= kMaxGraphMmeOps);
+  if (stream.is_capturing() && whole_fits_segment) {
+    detail::check_capture_op_budget(stream, total_tpc, total_mme, where);
+  }
+
+  const AddrRef dummy_addr = q;
+  const TensorDesc ka_desc = (k_a > 0u)
+      ? TensorDesc::read(k_cache_a, DType::BF16, {head_dim, num_slots_a})
+      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u});
+  const TensorDesc kb_desc = (k_b > 0u)
+      ? TensorDesc::read(k_cache_b, DType::BF16, {head_dim, num_slots_b})
+      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u});
+  const TensorDesc sink_desc = has_sink
+      ? TensorDesc::read(attn_sink, DType::FP32, {num_q_heads})
+      : TensorDesc::read(dummy_addr, DType::FP32, {1u});
+
+  const int64_t q_tok_stride = static_cast<int64_t>(num_q_heads) * head_dim * 2ll;
+
+  auto emit_gather = [&](uint32_t t0, uint32_t ct, uint32_t slot) {
+    const AddrRef sb = slot_base[slot];
+    const AddrRef kv_sram   = sb;
+    const AddrRef mask_sram = sb + static_cast<int64_t>(slot_kv_bytes);
+
+    const TensorDesc ia_desc = (k_a > 0u)
+        ? TensorDesc::read(indices_a + static_cast<int64_t>(t0) * k_a * 4ll, DType::INT32, {k_a, ct})
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u});
+    const TensorDesc la_desc = has_len_a
+        ? TensorDesc::read(lengths_a + static_cast<int64_t>(t0) * 4ll, DType::INT32, {ct})
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u});
+    const TensorDesc ib_desc = (k_b > 0u)
+        ? TensorDesc::read(indices_b + static_cast<int64_t>(t0) * k_b * 4ll, DType::INT32, {k_b, ct})
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u});
+    const TensorDesc lb_desc = has_len_b
+        ? TensorDesc::read(lengths_b + static_cast<int64_t>(t0) * 4ll, DType::INT32, {ct})
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u});
+
+    TpcLaunchParams lp = make_2d_tile_launch(k_pad / 64u, ct);
+    lp.srfs = {
+        SrfArg(head_dim),
+        SrfArg(num_slots_a), SrfArg(k_a), SrfArg(has_len_a ? 1u : 0u),
+        SrfArg(num_slots_b), SrfArg(k_b), SrfArg(has_len_b ? 1u : 0u),
+        SrfArg(k_pad), SrfArg(ct),
+    };
+    stream.tpc(k_gather,
+               {ka_desc, ia_desc, la_desc, kb_desc, ib_desc, lb_desc,
+                TensorDesc::write(kv_sram, DType::BF16, {head_dim, k_pad, ct}),
+                TensorDesc::write(mask_sram, DType::FP32, {k_pad, ct})},
+               lp);
+  };
+
+  auto emit_qk = [&](uint32_t t0, uint32_t ct, uint32_t slot) {
+    const AddrRef sb = slot_base[slot];
+    const AddrRef kv_sram     = sb;
+    const AddrRef scores_sram = sb + static_cast<int64_t>(slot_kv_bytes + slot_mask_bytes);
+    GemmParams g = gp_qk;
+    g.batch  = ct;
+    g.addr_a = q + static_cast<int64_t>(t0) * q_tok_stride;
+    g.addr_b = kv_sram;
+    g.addr_c = scores_sram;
+    stream.gemm(g);
+  };
+
+  auto emit_softmax = [&](uint32_t ct, uint32_t slot) {
+    const AddrRef sb = slot_base[slot];
+    const AddrRef mask_sram   = sb + static_cast<int64_t>(slot_kv_bytes);
+    const AddrRef scores_sram = mask_sram + static_cast<int64_t>(slot_mask_bytes);
+    const AddrRef probs_sram  = scores_sram + static_cast<int64_t>(slot_scores_bytes);
+    TpcLaunchParams lp = make_row_launch(ct * num_q_heads);
+    lp.srfs = {
+        SrfArg(k_pad), SrfArg(num_q_heads), SrfArg(ct),
+        SrfArg::f32(scale), SrfArg(has_sink ? 1u : 0u),
+    };
+    stream.tpc(k_sm,
+               {TensorDesc::read(scores_sram, DType::FP32, {k_pad, num_q_heads, ct}),
+                TensorDesc::read(mask_sram, DType::FP32, {k_pad, ct}),
+                sink_desc,
+                TensorDesc::write(probs_sram, DType::BF16, {k_pad, num_q_heads, ct})},
+               lp);
+  };
+
+  auto emit_pv = [&](uint32_t t0, uint32_t ct, uint32_t slot) {
+    const AddrRef sb = slot_base[slot];
+    const AddrRef kv_sram    = sb;
+    const AddrRef probs_sram = sb + static_cast<int64_t>(slot_kv_bytes + slot_mask_bytes + slot_scores_bytes);
+    GemmParams g = gp_pv;
+    g.batch  = ct;
+    g.addr_a = probs_sram;
+    g.addr_b = kv_sram;
+    g.addr_c = out + static_cast<int64_t>(t0) * q_tok_stride;
+    stream.gemm(g);
+  };
+
+  if (whole_fits_segment) {
+    stream.run_batched([&] {
+      if (num_slots == 2u && num_tiles >= 2u) {
+        // Software-pipelined 2-slot SRAM Ping-Pong: gather(t+1) overlaps PV(t).
+        emit_gather(tile_offs[0], tile_lens[0], 0u);
+        emit_qk(tile_offs[0], tile_lens[0], 0u);
+        for (size_t ti = 0u; ti + 1u < num_tiles; ++ti) {
+          const uint32_t s_cur = static_cast<uint32_t>(ti & 1u);
+          const uint32_t s_nxt = s_cur ^ 1u;
+          emit_softmax(tile_lens[ti], s_cur);
+          emit_pv(tile_offs[ti], tile_lens[ti], s_cur);
+          emit_gather(tile_offs[ti + 1u], tile_lens[ti + 1u], s_nxt);
+          emit_qk(tile_offs[ti + 1u], tile_lens[ti + 1u], s_nxt);
+        }
+        const size_t last = num_tiles - 1u;
+        const uint32_t s_last = static_cast<uint32_t>(last & 1u);
+        emit_softmax(tile_lens[last], s_last);
+        emit_pv(tile_offs[last], tile_lens[last], s_last);
+      } else {
+        for (size_t ti = 0u; ti < num_tiles; ++ti) {
+          emit_gather(tile_offs[ti], tile_lens[ti], 0u);
+          emit_qk(tile_offs[ti], tile_lens[ti], 0u);
+          emit_softmax(tile_lens[ti], 0u);
+          emit_pv(tile_offs[ti], tile_lens[ti], 0u);
+        }
+      }
+    });
+  } else {
+    for (size_t ti = 0u; ti < num_tiles; ++ti) {
+      gp_qk.batch = tile_lens[ti];
+      gp_pv.batch = tile_lens[ti];
+      const size_t tile_mme = count_gemm_activations(gp_qk) + count_gemm_activations(gp_pv);
+      detail::check_capture_op_budget(stream, 2u, tile_mme, where);
+      stream.run_batched([&] {
+        emit_gather(tile_offs[ti], tile_lens[ti], 0u);
+        emit_qk(tile_offs[ti], tile_lens[ti], 0u);
+        emit_softmax(tile_lens[ti], 0u);
+        emit_pv(tile_offs[ti], tile_lens[ti], 0u);
+      });
+    }
+  }
+}
+
 void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,

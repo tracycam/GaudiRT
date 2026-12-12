@@ -397,6 +397,37 @@ void rotary_pos(Stream& stream, KernelCache& cache,
                 uint32_t q_tok_stride = 0u,
                 uint32_t k_tok_stride = 0u);
 
+// Complex tail-slice RoPE (forward + inverse) on the last `rope_dim` elements of BF16 [T, H, D]:
+//   x             : [T, H, D] BF16
+//   freqs_cos_sin : [max_pos, rope_dim] FP32 (interleaved [cos_0, sin_0, cos_1, sin_1, ...])
+//   positions     : [T] INT32 or INT64
+//   out           : [T, H, D] BF16 (true in-place when out == x only touches the tail slice!)
+void rotary_pos_tail(Stream& stream, KernelCache& cache,
+                     AddrRef x, AddrRef freqs_cos_sin, AddrRef positions, AddrRef out,
+                     uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
+                     uint32_t rope_dim, uint32_t max_pos,
+                     bool inverse = false, bool positions_are_i64 = false);
+
+// General Single/Dual-Source Sparse Indexed KV MQA Attention in 48 MiB SRAM (0 HBM scratch, 0 LUTs):
+//   q         : [T, H_q, D] BF16 (D % 32 == 0)
+//   k_cache_a : [num_slots_a, D] BF16 (shared K=V pool A; may be empty when k_a == 0)
+//   indices_a : [T, k_a] INT32 (slot indices into k_cache_a; <0 or >=num_slots_a masked)
+//   lengths_a : optional [T] INT32 (AddrRef{} disables; positions >= lengths_a[t] masked)
+//   k_cache_b : optional [num_slots_b, D] BF16 (AddrRef{} when k_b == 0)
+//   indices_b : optional [T, k_b] INT32 (AddrRef{} when k_b == 0)
+//   lengths_b : optional [T] INT32 (AddrRef{} disables)
+//   attn_sink : optional [H_q] FP32 (AddrRef{} disables; adds exp(attn_sink[h] - m) to denominator)
+//   out       : [T, H_q, D] BF16
+void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                              AddrRef q,
+                              AddrRef k_cache_a, AddrRef indices_a, AddrRef lengths_a,
+                              AddrRef k_cache_b, AddrRef indices_b, AddrRef lengths_b,
+                              AddrRef attn_sink, AddrRef out,
+                              uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
+                              uint32_t num_slots_a, uint32_t k_a,
+                              uint32_t num_slots_b, uint32_t k_b,
+                              float scale);
+
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
 //   slots      : [num_tokens] INT32 (negative slots skipped cleanly):
