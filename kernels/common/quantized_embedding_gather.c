@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // General >4 GiB 64-bit Quantized / BF16 Row Gather to BF16 output (0 SFU LUT):
 //   GATHER_QUANT_MODE == 0 : BF16           weight {dim,    slab_rows, num_slabs} BF16
-//   GATHER_QUANT_MODE == 1 : FP8_E4M3_UE8M0 weight {dim,    slab_rows, num_slabs} FP8_143
-//                                           scale  {dim/32, slab_rows, num_slabs} UINT8 (OCP E8M0)
-//   GATHER_QUANT_MODE == 2 : MXFP4_UE8M0    weight {dim/2,  slab_rows, num_slabs} UINT8 (lo=even, hi=odd)
-//                                           scale  {dim/32, slab_rows, num_slabs} UINT8 (OCP E8M0)
+//   GATHER_QUANT_MODE == 1 : FP8_E4M3_UE8M0   weight {dim,    slab_rows, num_slabs} FP8_143 (IEEE-143)
+//                                             scale  {dim/32, slab_rows, num_slabs} UINT8 (OCP E8M0)
+//   GATHER_QUANT_MODE == 2 : MXFP4_UE8M0      weight {dim/2,  slab_rows, num_slabs} UINT8 (lo=even, hi=odd)
+//                                             scale  {dim/32, slab_rows, num_slabs} UINT8 (OCP E8M0)
+//   GATHER_QUANT_MODE == 3 : FP8_E4M3FN_UE8M0 weight {dim,    slab_rows, num_slabs} UINT8 (OCP E4M3FN, e=15 finite!)
+//                                             scale  {dim/32, slab_rows, num_slabs} UINT8 (OCP E8M0)
 //   indices : {num_indices} INT32 (indices_are_i64 == 0) or
 //             {2, num_indices} INT32 little-endian INT64 (indices_are_i64 != 0)
 //   out     : {dim, num_indices} BF16
@@ -212,6 +214,19 @@ void main(tensor weight, tensor scale, tensor indices, tensor out,
 
 #if GATHER_QUANT_MODE == 1
       const minifloat256 w_f8 = v_f8_ld_tnsr_b((int5){c, c1, c2, 0, 0}, weight);
+#elif GATHER_QUANT_MODE == 3
+      // Bit-exact OCP E4M3FN -> Gaudi2 IEEE-143 + BF16 exponent fixup (0 SFU LUTs):
+      //   e < 15 -> identical to IEEE-143; e == 15, m != 7 (0x78..0x7E / 0xF8..0xFE) ->
+      //   shift e=15 -> e=14 (exact *0.5), convert via HW, then add 0x0080 to BF16 exp (exact *2.0);
+      //   0x7F / 0xFF (NaN) -> unchanged (HW produces NaN).
+      const uchar256 w_u8 = v_u8_ld_tnsr_b((int5){c, c1, c2, 0, 0}, weight);
+      const uchar256 abs_u8 = w_u8 & (uchar256)0x7F;
+      const uchar256 is_e15 = v_u8_sel_grt_u8_b(
+          abs_u8, (uchar256)0x77,
+          v_u8_sel_less_u8_b(abs_u8, (uchar256)0x7F, (uchar256)1, (uchar256)0),
+          (uchar256)0);
+      const minifloat256 w_f8 = (minifloat256)(w_u8 - (is_e15 << (uchar256)3));
+      const ushort256 e15_u16 = convert_uchar256_to_ushort256(is_e15, 0);
 #else
       const uchar256 raw4 = v_u8_ld_tnsr_b(
           (int5){c >> 1, c1, c2, 0, 0}, weight, SW_UNPACK | SW_UNPCK_4_TO_8, 0, 1);
@@ -235,8 +250,15 @@ void main(tensor weight, tensor scale, tensor indices, tensor out,
 
       // All 4 FP32 interleaved vectors share identical 8-lane block ownership across DG0..3!
       const bfloat256 bf = v_convert_f8_to_bf16_all_b(w_f8);
+#if GATHER_QUANT_MODE == 3
+      const bfloat128 bf_v1 = (bfloat128)((ushort128)bf.v1 + (e15_u16.v1 << (ushort128)7));
+      const bfloat128 bf_v2 = (bfloat128)((ushort128)bf.v2 + (e15_u16.v2 << (ushort128)7));
+      const float128 f_even = v_convert_bf16_to_f32_all_b(bf_v1);
+      const float128 f_odd  = v_convert_bf16_to_f32_all_b(bf_v2);
+#else
       const float128 f_even = v_convert_bf16_to_f32_all_b(bf.v1);
       const float128 f_odd  = v_convert_bf16_to_f32_all_b(bf.v2);
+#endif
 
       const float64 y0 = (f_even.v1 * p1) * p2;
       const float64 y1 = (f_even.v2 * p1) * p2;

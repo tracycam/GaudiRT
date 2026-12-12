@@ -1996,6 +1996,20 @@ void test_quantized_gather_slab_plan() {
           "BF16 allows arbitrary dim > 0 and multi-slab >4 GiB");
   }
 
+  // 3b. OCP E4M3FN UE8M0 (>48 GiB shard) uses UINT8 weight descriptor with exact 3D slabs.
+  {
+    QuantizedGatherConfig cfg{};
+    cfg.num_rows = 96001542ull;  // ~24.58 GiB weight shard @ dim=256
+    cfg.num_indices = 32;
+    cfg.dim = 256;
+    cfg.mode = TableQuantMode::FP8_E4M3FN_UE8M0;
+    const auto p = plan_quantized_gather_slabs(cfg);
+    CHECK(p.weight_dtype == DType::UINT8 && p.row_elems_w == 256u && p.row_elems_s == 8u,
+          "FP8_E4M3FN_UE8M0 uses UINT8 weight descriptor and exact block-32 scale width");
+    CHECK(p.slab_shift == 18u && p.slab_rows == 262144u && p.num_slabs == 367u,
+          "FP8_E4M3FN_UE8M0 >24 GiB table packs cleanly into 64 MiB 3D slabs");
+  }
+
   // 4. Error guards (dim % 32 != 0 for quantized, bad block_size, zero num_rows/dim).
   auto expect_invalid = [&](const QuantizedGatherConfig& c, const char* msg) {
     bool threw = false;

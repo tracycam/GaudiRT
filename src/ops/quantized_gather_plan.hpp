@@ -53,15 +53,18 @@ inline QuantizedGatherSlabPlan plan_quantized_gather_slabs(
       row_bytes_w = static_cast<uint64_t>(cfg.dim) * 2ull;
       break;
     case TableQuantMode::FP8_E4M3_UE8M0:
+    case TableQuantMode::FP8_E4M3FN_UE8M0:
       if (cfg.block_size != 32u) {
         throw std::invalid_argument(
-            "quantized_embedding_gather: FP8_E4M3_UE8M0 requires block_size == 32");
+            "quantized_embedding_gather: FP8_E4M3*_UE8M0 requires block_size == 32");
       }
       if ((cfg.dim % cfg.block_size) != 0u) {
         throw std::invalid_argument(
             "quantized_embedding_gather: dim must be a multiple of block_size (32)");
       }
-      p.weight_dtype = DType::FP8_143;
+      p.weight_dtype = (cfg.mode == TableQuantMode::FP8_E4M3FN_UE8M0)
+                           ? DType::UINT8
+                           : DType::FP8_143;
       p.row_elems_w = cfg.dim;
       p.row_elems_s = cfg.dim / cfg.block_size;
       p.tile_cols = 256u;

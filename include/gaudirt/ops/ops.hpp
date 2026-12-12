@@ -68,7 +68,8 @@ void launch_row_reduce(
 void swiglu(Stream& stream, KernelCache& cache,
             AddrRef gate_up, AddrRef out,
             uint32_t rows, uint32_t inter_dim,
-            DType dtype = DType::BF16);
+            DType dtype = DType::BF16,
+            float clamp_limit = 0.0f);
 
 // Fused FP8 GateUp GEMM dequant + SwiGLU (eliminates [rows, 2*inter_dim] intermediate):
 //   gate = cast(gate_raw * [row_scale] * [col_scale[0:inter_dim]], out_dtype)
@@ -170,9 +171,10 @@ void embedding(Stream& stream, KernelCache& cache,
 
 // Row quantization format for general >4 GiB 64-bit row gather tables.
 enum class TableQuantMode : uint8_t {
-  BF16           = 0,  // weight: [num_rows, dim] BF16; scale unused
-  FP8_E4M3_UE8M0 = 1,  // weight: [num_rows, dim] FP8_143; scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
-  MXFP4_UE8M0    = 2,  // weight: [num_rows, dim / 2] UINT8 (lo=even, hi=odd); scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
+  BF16             = 0,  // weight: [num_rows, dim] BF16; scale unused
+  FP8_E4M3_UE8M0   = 1,  // weight: [num_rows, dim] FP8_143 (IEEE-143); scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
+  MXFP4_UE8M0      = 2,  // weight: [num_rows, dim / 2] UINT8 (lo=even, hi=odd); scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
+  FP8_E4M3FN_UE8M0 = 3,  // weight: [num_rows, dim] UINT8 (OCP E4M3FN, e=15 finite); scale: [num_rows, dim / block_size] UINT8 (OCP E8M0)
 };
 
 struct QuantizedGatherConfig {
@@ -313,6 +315,70 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       uint32_t block_n = 128u, uint32_t block_k = 128u,
                       DType bias_dtype = DType::BF16,
                       float fp8_max = 240.0f);
+
+// Exact Block-32 OCP UE8M0 FP8 Linear GEMM (block_k == 32, arbitrary block_n >= 1, K % 32 == 0):
+//   out = X @ (W_fp8 * 2^(W_scale_u8 - 127))^T + [bias] + [residual]
+// Canonical row-major PyTorch <-> FCD-first GaudiRT layouts:
+//   x_bf16     : [M, K] BF16 (kept in native BF16 — zero activation quantization loss!)
+//   w_fp8      : [N, K] FP8_143 (Gaudi2 IEEE-143 bias 7, max 240.0)
+//   w_scale_u8 : [ceil(N/block_n), K/32] UINT8 (OCP UE8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
+//   bias       : [N] bias_dtype (AddrRef{} if unused)
+//   residual   : [M, N] BF16 (AddrRef{} if unused; supports safe in-place residual == out)
+//   out_bf16   : [M, N] BF16
+// Unified 2-slot 48 MiB SRAM Ping-Pong for all M >= 1: 24xTPC hardware UNPCK_8_TO_16 exact
+// UE8M0->BF16 tile dequantization overlapped with 2xMME full-K BF16 GEMM (0 HBM scratch, 0 LUTs).
+void block_fp8_ue8m0_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+                            AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale_u8,
+                            AddrRef bias, AddrRef residual, AddrRef out_bf16,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            uint32_t block_n = 32u, uint32_t block_k = 32u,
+                            DType bias_dtype = DType::BF16);
+
+// General Multi-Stream Residual Mixing Primitives (Hyper-Connections, 1 <= num_streams <= 10):
+//   stream_mix_combine : out[t, h] = bf16(sum_m weights[t, m] * x[t, m, h])
+//   stream_mix_post    : out[t, i, h] = bf16(post[t, i] * y[t, h] + sum_j comb[t, j, i] * residual[t, j, h])
+//                        (supports safe in-place out == residual)
+//   stream_mix_sinkhorn: pre/post sigmoid + doubly-stochastic Sinkhorn projection on [T, (2+M)*M] FP32
+//   stream_mix_stats   : fused RMS-normalized BF16->FP32 projection + Sinkhorn in 48 MiB SRAM (0 HBM scratch)
+void stream_mix_combine(Stream& stream, KernelCache& cache,
+                        AddrRef x, AddrRef weights, AddrRef out,
+                        uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim);
+
+void stream_mix_post(Stream& stream, KernelCache& cache,
+                     AddrRef y, AddrRef residual,
+                     AddrRef post_weights, AddrRef comb_matrix,
+                     AddrRef out,
+                     uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim);
+
+void stream_mix_sinkhorn(Stream& stream, KernelCache& cache,
+                         AddrRef mixes, AddrRef scale, AddrRef base,
+                         AddrRef out_pre, AddrRef out_post, AddrRef out_comb,
+                         uint32_t num_tokens, uint32_t num_streams,
+                         uint32_t sinkhorn_iters = 20u,
+                         float eps = 1e-6f);
+
+void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
+                      AddrRef x_bf16, AddrRef proj_weight_f32,
+                      AddrRef scale_f32, AddrRef base_f32,
+                      AddrRef out_pre, AddrRef out_post, AddrRef out_comb,
+                      uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim,
+                      uint32_t sinkhorn_iters = 20u,
+                      float rms_eps = 1e-20f, float eps = 1e-6f);
+
+// General Normalized-Dot Gated Multi-Stream Residual Update (0 SFU LUTs):
+//   x        : [T, M, D] BF16
+//   kv       : [T, M + 1, D] BF16  (kv[:, 0..M-1, :] = keys, kv[:, M, :] = shared value)
+//   q_weight : [M, D] BF16
+//   k_weight : [M, D] BF16
+//   mask_ids : optional [T] INT32/INT64 (AddrRef{} if unused); tokens with id == skip_id keep x unchanged
+//   out      : [T, M, D] BF16 (safe for in-place out == x)
+void gated_norm_residual(Stream& stream, KernelCache& cache,
+                         AddrRef x, AddrRef kv,
+                         AddrRef q_weight, AddrRef k_weight,
+                         AddrRef mask_ids, AddrRef out,
+                         uint32_t num_tokens, uint32_t num_streams, uint32_t dim,
+                         float eps = 1e-20f, float clamp_value = 1e-6f,
+                         int64_t skip_id = -1, bool mask_ids_are_i64 = false);
 
 // Fused Q+K Rotary Position Embedding (supports true in-place when q_out == q / k_out == k).
 //   query/query_out : [num_tokens, num_q_heads * head_dim] BF16
