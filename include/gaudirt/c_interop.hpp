@@ -29,8 +29,26 @@ inline grt_addr_t from_addr_ref(const AddrRef& a) noexcept {
   return grt_addr_t{a.addr, a.graph_id, a.patch_id, a.patch_offset};
 }
 
+// Reentrant RAII lock serializing C++ peer-frontend accesses to `grt_context_t*`
+// (Stream, KernelCache, SramArena, pending DMA, capture/buffer registries) with
+// concurrent C API (`grt_*`) calls on the same context.
+class ContextLock {
+ public:
+  explicit ContextLock(grt_context_t* ctx);
+  ~ContextLock() noexcept;
+  ContextLock(const ContextLock&) = delete;
+  ContextLock& operator=(const ContextLock&) = delete;
+  ContextLock(ContextLock&& other) noexcept;
+  ContextLock& operator=(ContextLock&& other) noexcept;
+
+ private:
+  void* mu_ = nullptr;
+};
+
 // Accessors to the underlying native L0/L2 resources owned by a live `grt_context_t*`.
 // Throws std::invalid_argument if `ctx` is null.
+// Multi-threaded callers sharing a `grt_context_t*` should hold a `ContextLock(ctx)`
+// across `stream(ctx)` / `kernel_cache(ctx)` / `sram_arena(ctx)` submissions.
 Device& device(grt_context_t* ctx);
 Stream& stream(grt_context_t* ctx);
 ops::KernelCache& kernel_cache(grt_context_t* ctx);

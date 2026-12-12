@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -307,6 +308,11 @@ struct GrtContextImpl {
   uint64_t context_id = 0;
   uint32_t module_id = 0;
   std::atomic<uint32_t> handle_refcount{1u};
+  // Per-context reentrant mutex serializing Stream, KernelCache, SramArena, pending DMA,
+  // buffer registry, and capture state across concurrent host threads.
+  // Telemetry/state counters read by external caching allocators (`hbm_*`, `submit_seq`,
+  // `completed_seq`, `active_capture_id`) are lock-free atomics to prevent lock inversions.
+  mutable std::recursive_mutex ctx_mu;
 
   std::unique_ptr<gaudirt::Device> dev;
   gaudirt::Stream stream;
@@ -321,15 +327,16 @@ struct GrtContextImpl {
   size_t rx_ring_head = 0;
 
   std::map<uint64_t, LiveBufEntry> live_buffers;
-  size_t hbm_allocated_bytes = 0;
-  size_t hbm_peak_bytes = 0;
+  std::atomic<size_t> hbm_allocated_bytes{0u};
+  std::atomic<size_t> hbm_peak_bytes{0u};
 
   std::vector<ActiveLeaseClaim> active_leases;
   ActiveCaptureState capture;
+  std::atomic<uint64_t> active_capture_id{0ull};
 
   std::deque<InflightSubmission> inflight;
-  uint64_t submit_seq = 0;
-  uint64_t completed_seq = 0;
+  std::atomic<uint64_t> submit_seq{0ull};
+  std::atomic<uint64_t> completed_seq{0ull};
   gaudirt::Event last_compute_ev;
   std::vector<gaudirt::Event> last_comm_evs;
 
@@ -357,6 +364,7 @@ struct GrtContextImpl {
         stream.abort_capture();
       }
       capture.reset();
+      active_capture_id.store(0ull, std::memory_order_release);
       flush_pending_dma();
       stream.sync();
       if (h2d_stream) h2d_stream->sync();
@@ -368,7 +376,7 @@ struct GrtContextImpl {
       GrtBufferImpl::drain_evs(last_comm_evs);
     } catch (...) {
     }
-    completed_seq = submit_seq;
+    completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
     pending_h2d.clear();
     tx_tickets.clear();
     pending_d2h_batch.clear();
@@ -382,7 +390,7 @@ struct GrtContextImpl {
     h2d_stream.reset();
     d2h_stream.reset();
     live_buffers.clear();
-    hbm_allocated_bytes = 0u;
+    hbm_allocated_bytes.store(0u, std::memory_order_release);
   }
 
   void ensure_h2d_stream() {
@@ -601,8 +609,8 @@ struct GrtContextImpl {
     if (it != live_buffers.end() && it->second.tag == tag) {
       live_buffers.erase(it);
     }
-    hbm_allocated_bytes =
-        (hbm_allocated_bytes >= bytes) ? (hbm_allocated_bytes - bytes) : 0u;
+    const size_t cur = hbm_allocated_bytes.load(std::memory_order_relaxed);
+    hbm_allocated_bytes.store((cur >= bytes) ? (cur - bytes) : 0u, std::memory_order_release);
   }
 
   std::vector<std::shared_ptr<GrtBufferImpl>> find_overlapping_buffers(
@@ -657,15 +665,15 @@ struct GrtContextImpl {
 
   void reap_completed() {
     while (!inflight.empty() && inflight.front().ev.is_complete()) {
-      completed_seq = inflight.front().seq;
+      completed_seq.store(inflight.front().seq, std::memory_order_release);
       inflight.pop_front();
     }
   }
 
   void wait_for_compute_seq(uint64_t seq) {
-    if (seq == 0ull || seq <= completed_seq) return;
+    if (seq == 0ull || seq <= completed_seq.load(std::memory_order_acquire)) return;
     reap_completed();
-    if (seq <= completed_seq) return;
+    if (seq <= completed_seq.load(std::memory_order_acquire)) return;
     auto it = std::lower_bound(
         inflight.begin(), inflight.end(), seq,
         [](const InflightSubmission& s, uint64_t target) { return s.seq < target; });
@@ -728,7 +736,8 @@ struct GrtContextImpl {
                                              const std::vector<uint64_t>& write_addrs,
                                              std::vector<gaudirt::Buffer> temp_bufs = {}) {
     gaudirt::Event ev = target_stream.record();
-    const uint64_t seq = ++submit_seq;
+    const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
+    submit_seq.store(seq, std::memory_order_release);
     if (is_comm_stream) {
       GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
     } else {
@@ -773,7 +782,8 @@ struct GrtContextImpl {
       const std::shared_ptr<const FixedGraphRefs>& fixed_refs,
       const std::unordered_map<uint32_t, TrackedPatchSlot>& patches) {
     gaudirt::Event ev = stream.record();
-    const uint64_t seq = ++submit_seq;
+    const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
+    submit_seq.store(seq, std::memory_order_release);
     last_compute_ev = ev;
 
     if (fixed_refs) {
@@ -876,7 +886,7 @@ struct GrtContextImpl {
       if (sub.ev.valid()) sub.ev.sync();
     }
     GrtBufferImpl::drain_evs(last_comm_evs);
-    completed_seq = submit_seq;
+    completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
     inflight.clear();
     tx_tickets.clear();
   }
@@ -884,7 +894,9 @@ struct GrtContextImpl {
 
 GrtBufferImpl::~GrtBufferImpl() {
   if (auto sp = owner_weak.lock()) {
+    std::lock_guard<std::recursive_mutex> lk(sp->ctx_mu);
     sp->unregister_buffer(base_addr, size, this);
+    buf.reset();
   }
 }
 
@@ -916,6 +928,7 @@ struct grt_lease_t {
       state->alive.store(false, std::memory_order_release);
     }
     if (owner && state) {
+      std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
       if (state->addr != 0ull && state->bytes > 0u) {
         try {
           owner->wait_for_host_write(state->addr, state->bytes);
@@ -957,10 +970,14 @@ struct grt_comm_t {
 
   ~grt_comm_t() {
     if (owner) {
+      std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
       try {
         owner->sync();
       } catch (...) {
       }
+      comm.reset();
+      registered_bufs.clear();
+      return;
     }
     comm.reset();
     registered_bufs.clear();
@@ -982,12 +999,39 @@ GrtContextImpl& require_ctx(grt_context_t* ctx, const char* fn) {
 }
 }  // namespace
 
+ContextLock::ContextLock(grt_context_t* ctx) {
+  auto& c = require_ctx(ctx, "gaudirt::capi::ContextLock");
+  c.ctx_mu.lock();
+  mu_ = &c.ctx_mu;
+}
+
+ContextLock::~ContextLock() noexcept {
+  if (mu_) {
+    static_cast<std::recursive_mutex*>(mu_)->unlock();
+    mu_ = nullptr;
+  }
+}
+
+ContextLock::ContextLock(ContextLock&& other) noexcept
+    : mu_(std::exchange(other.mu_, nullptr)) {}
+
+ContextLock& ContextLock::operator=(ContextLock&& other) noexcept {
+  if (this != &other) {
+    if (mu_) {
+      static_cast<std::recursive_mutex*>(mu_)->unlock();
+    }
+    mu_ = std::exchange(other.mu_, nullptr);
+  }
+  return *this;
+}
+
 Device& device(grt_context_t* ctx) {
   return *require_ctx(ctx, "gaudirt::capi::device").dev;
 }
 
 Stream& stream(grt_context_t* ctx) {
   auto& c = require_ctx(ctx, "gaudirt::capi::stream");
+  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
   if (!c.stream.is_capturing()) {
     c.flush_pending_dma();
   }
@@ -1006,26 +1050,32 @@ Event record_submission(grt_context_t* ctx,
                         const std::vector<uint64_t>& read_addrs,
                         const std::vector<uint64_t>& write_addrs,
                         std::vector<Buffer> temp_bufs) {
-  return require_ctx(ctx, "gaudirt::capi::record_submission")
-      .record_submission(read_addrs, write_addrs, std::move(temp_bufs));
+  auto& c = require_ctx(ctx, "gaudirt::capi::record_submission");
+  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  return c.record_submission(read_addrs, write_addrs, std::move(temp_bufs));
 }
 
 void track_op(grt_context_t* ctx,
               const std::vector<grt_operand_span_t>& read_spans,
               const std::vector<grt_operand_span_t>& write_spans,
               size_t op_sram_bytes) {
-  require_ctx(ctx, "gaudirt::capi::track_op")
-      .track_op_operands(read_spans.data(), read_spans.size(),
-                         write_spans.data(), write_spans.size(),
-                         op_sram_bytes);
+  auto& c = require_ctx(ctx, "gaudirt::capi::track_op");
+  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  c.track_op_operands(read_spans.data(), read_spans.size(),
+                      write_spans.data(), write_spans.size(),
+                      op_sram_bytes);
 }
 
 void wait_for_host_write(grt_context_t* ctx, uint64_t addr, size_t bytes) {
-  require_ctx(ctx, "gaudirt::capi::wait_for_host_write").wait_for_host_write(addr, bytes);
+  auto& c = require_ctx(ctx, "gaudirt::capi::wait_for_host_write");
+  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  c.wait_for_host_write(addr, bytes);
 }
 
 void wait_for_readback(grt_context_t* ctx, uint64_t addr, size_t bytes) {
-  require_ctx(ctx, "gaudirt::capi::wait_for_readback").wait_for_readback(addr, bytes);
+  auto& c = require_ctx(ctx, "gaudirt::capi::wait_for_readback");
+  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  c.wait_for_readback(addr, bytes);
 }
 
 }  // namespace gaudirt::capi
@@ -1087,10 +1137,12 @@ void grt_context_destroy(grt_context_t* ctx) {
     const uint32_t prev = ctx->impl->handle_refcount.fetch_sub(1u, std::memory_order_acq_rel);
     if (prev == 1u) {
       try {
+        std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
         if (ctx->impl->stream.is_capturing()) {
           ctx->impl->stream.abort_capture();
           ctx->impl->capture.reset();
         }
+        ctx->impl->active_capture_id.store(0ull, std::memory_order_release);
         ctx->impl->sync();
       } catch (...) {
       }
@@ -1120,6 +1172,7 @@ int32_t grt_context_sync(grt_context_t* ctx) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
     ctx->impl->sync();
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -1128,16 +1181,17 @@ int32_t grt_context_sync(grt_context_t* ctx) {
 }
 
 uint64_t grt_context_last_submit_seq(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? ctx->impl->submit_seq : 0ull;
+  return (ctx && ctx->impl) ? ctx->impl->submit_seq.load(std::memory_order_acquire) : 0ull;
 }
 
 uint64_t grt_context_poll_completed_seq(grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
   try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
     ctx->impl->reap_completed();
   } catch (...) {
   }
-  return ctx->impl->completed_seq;
+  return ctx->impl->completed_seq.load(std::memory_order_acquire);
 }
 
 uint64_t grt_context_sram_capacity(const grt_context_t* ctx) {
@@ -1145,15 +1199,21 @@ uint64_t grt_context_sram_capacity(const grt_context_t* ctx) {
 }
 
 uint64_t grt_context_sram_used(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->sram.used()) : 0ull;
+  if (!ctx || !ctx->impl) return 0ull;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  return static_cast<uint64_t>(ctx->impl->sram.used());
 }
 
 uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->hbm_allocated_bytes) : 0ull;
+  return (ctx && ctx->impl)
+             ? static_cast<uint64_t>(ctx->impl->hbm_allocated_bytes.load(std::memory_order_acquire))
+             : 0ull;
 }
 
 uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->hbm_peak_bytes) : 0ull;
+  return (ctx && ctx->impl)
+             ? static_cast<uint64_t>(ctx->impl->hbm_peak_bytes.load(std::memory_order_acquire))
+             : 0ull;
 }
 
 int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
@@ -1165,6 +1225,7 @@ int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
     ctx->impl->reap_completed();
     uint64_t free_b = 0ull, total_b = 0ull;
     ctx->impl->dev->mem_get_info(free_b, total_b);
@@ -1177,21 +1238,28 @@ int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
 }
 
 int32_t grt_context_is_capturing(const grt_context_t* ctx) {
-  return (ctx && ctx->impl && ctx->impl->stream.is_capturing()) ? 1 : 0;
+  return (ctx && ctx->impl &&
+          ctx->impl->active_capture_id.load(std::memory_order_acquire) != 0ull)
+             ? 1
+             : 0;
 }
 
 uint64_t grt_context_capture_id(const grt_context_t* ctx) {
-  return (ctx && ctx->impl && ctx->impl->stream.is_capturing())
-             ? ctx->impl->capture.capture_id
+  return (ctx && ctx->impl)
+             ? ctx->impl->active_capture_id.load(std::memory_order_acquire)
              : 0ull;
 }
 
 uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->stream.captured_tpc_ops()) : 0ull;
+  if (!ctx || !ctx->impl) return 0ull;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  return static_cast<uint64_t>(ctx->impl->stream.captured_tpc_ops());
 }
 
 uint64_t grt_context_captured_mme_ops(const grt_context_t* ctx) {
-  return (ctx && ctx->impl) ? static_cast<uint64_t>(ctx->impl->stream.captured_mme_ops()) : 0ull;
+  if (!ctx || !ctx->impl) return 0ull;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  return static_cast<uint64_t>(ctx->impl->stream.captured_mme_ops());
 }
 
 int32_t grt_context_pin_external(grt_context_t* ctx,
@@ -1205,6 +1273,7 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (expected_capture_id != 0ull) {
       if (!c.stream.is_capturing() || c.capture.capture_id != expected_capture_id) {
         throw std::invalid_argument(
@@ -1243,6 +1312,7 @@ int32_t grt_context_track_op(grt_context_t* ctx,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
     ctx->impl->track_op_operands(read_spans, num_reads, write_spans, num_writes, op_sram_bytes);
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -1262,12 +1332,15 @@ int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_bu
       throw std::invalid_argument("grt_buffer_alloc: bytes must be > 0");
     }
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     c.reap_completed();
     auto bimpl = std::make_shared<GrtBufferImpl>(ctx->impl, c.dev->alloc_hbm(bytes));
     c.live_buffers[bimpl->base_addr] = LiveBufEntry{bimpl.get(), bimpl};
-    c.hbm_allocated_bytes += bimpl->size;
-    if (c.hbm_allocated_bytes > c.hbm_peak_bytes) {
-      c.hbm_peak_bytes = c.hbm_allocated_bytes;
+    const size_t new_alloc =
+        c.hbm_allocated_bytes.load(std::memory_order_relaxed) + bimpl->size;
+    c.hbm_allocated_bytes.store(new_alloc, std::memory_order_release);
+    if (new_alloc > c.hbm_peak_bytes.load(std::memory_order_relaxed)) {
+      c.hbm_peak_bytes.store(new_alloc, std::memory_order_release);
     }
     *out_buf = new grt_buffer_t{ctx->impl, std::move(bimpl)};
     return GRT_OK;
@@ -1279,13 +1352,16 @@ int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_bu
 void grt_buffer_free(grt_buffer_t* buf) {
   if (!buf) return;
   auto owner = buf->owner;
-  delete buf;
   if (owner) {
+    std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+    delete buf;
     try {
       owner->reap_completed();
     } catch (...) {
     }
+    return;
   }
+  delete buf;
 }
 
 uint64_t grt_buffer_addr(const grt_buffer_t* buf) {
@@ -1305,6 +1381,7 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
       if (c.stream.is_capturing()) {
         throw std::runtime_error(
             "grt_copy_h2d: host-to-device PDMA copy is not allowed during active Stream Capture");
@@ -1331,6 +1408,7 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
       if (c.stream.is_capturing()) {
         throw std::runtime_error(
             "grt_copy_d2h: device-to-host PDMA readback is not allowed during active Stream Capture");
@@ -1353,6 +1431,7 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
   try {
     if (bytes == 0u) return GRT_OK;
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
           "grt_copy_h2d_async: host-to-device PDMA copy is not allowed during active Stream Capture");
@@ -1405,6 +1484,7 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
           "grt_copy_d2h_async: device-to-host PDMA readback is not allowed during active Stream Capture");
@@ -1462,6 +1542,7 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
+      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
       if (c.stream.is_capturing()) {
         throw std::runtime_error(
             "grt_memset_u32: PDMA memset is not allowed during active Stream Capture");
@@ -1488,6 +1569,7 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
   try {
     if (bytes == 0u || dst_addr == src_addr) return GRT_OK;
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
       c.flush_pending_dma();
     }
@@ -1562,6 +1644,7 @@ void grt_host_unregister(grt_host_mapping_t* mapping) {
   if (!mapping) return;
   if (mapping->owner) {
     try {
+      std::lock_guard<std::recursive_mutex> lk(mapping->owner->ctx_mu);
       mapping->owner->sync();
     } catch (...) {
     }
@@ -1630,6 +1713,7 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
           "grt_copy_h2d_pinned_async: host-to-device PDMA copy is not allowed during active Stream Capture");
@@ -1705,6 +1789,7 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
           "grt_copy_d2h_pinned_async: device-to-host PDMA readback is not allowed during active Stream Capture");
@@ -1770,6 +1855,7 @@ int32_t grt_lease_create(grt_context_t* ctx,
   *out_lease = nullptr;
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (bytes > 0u && c.has_active_lease_overlap(addr, bytes)) {
       throw std::invalid_argument(
           "grt_lease_create: workspace range overlaps an active exclusive lease; "
@@ -1801,6 +1887,7 @@ int32_t grt_lease_update(grt_lease_t* lease, size_t new_bytes, uint32_t bump_epo
   }
   try {
     auto& c = *lease->owner;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (new_bytes > 0u &&
         c.has_active_lease_overlap(lease->state->addr, new_bytes, lease->state.get())) {
       throw std::invalid_argument(
@@ -1832,6 +1919,7 @@ int32_t grt_lease_wait_and_copy_h2d(grt_lease_t* lease,
   }
   try {
     auto& c = *lease->owner;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     const size_t to_drain = std::max(drain_bytes, std::max(copy_bytes, lease->state->bytes));
     if (to_drain > 0u) {
       c.wait_for_host_write(lease->state->addr, to_drain);
@@ -1857,6 +1945,7 @@ int32_t grt_lease_attach_to_capture(grt_context_t* ctx, grt_lease_t* lease) {
           "grt_lease_attach_to_capture: lease belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
       throw std::invalid_argument("grt_lease_attach_to_capture: context is not capturing");
     }
@@ -1880,11 +1969,14 @@ int32_t grt_capture_begin(grt_context_t* ctx) {
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     c.flush_pending_dma();
     c.stream.begin_capture();
     c.capture.reset();
-    c.capture.capture_id = g_next_capture_id.fetch_add(1ull, std::memory_order_relaxed);
+    const uint64_t cap_id = g_next_capture_id.fetch_add(1ull, std::memory_order_relaxed);
+    c.capture.capture_id = cap_id;
     c.capture.peak_sram_bytes = c.sram.used();
+    c.active_capture_id.store(cap_id, std::memory_order_release);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1901,6 +1993,7 @@ int32_t grt_capture_param_addr(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     gaudirt::AddrRef ref = c.stream.param_addr(initial_addr);
     TrackedPatchSlot ps{};
     ps.slot = ref.slot();
@@ -1929,9 +2022,19 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
   *out_graph = nullptr;
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     ActiveCaptureState cap = std::move(c.capture);
     c.capture.reset();
-    gaudirt::GraphExec exec = c.stream.end_capture();
+    gaudirt::GraphExec exec;
+    try {
+      exec = c.stream.end_capture();
+      c.active_capture_id.store(0ull, std::memory_order_release);
+    } catch (...) {
+      if (!c.stream.is_capturing()) {
+        c.active_capture_id.store(0ull, std::memory_order_release);
+      }
+      throw;
+    }
 
     auto g = std::make_unique<grt_graph_t>();
     g->owner = ctx->impl;
@@ -1949,8 +2052,10 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
 
 void grt_capture_abort(grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
   ctx->impl->stream.abort_capture();
   ctx->impl->capture.reset();
+  ctx->impl->active_capture_id.store(0ull, std::memory_order_release);
 }
 
 int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
@@ -1965,6 +2070,7 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
     if (param.patch_id == 0u || param.graph_id == 0ull) {
       throw std::invalid_argument("grt_graph_set_addr: param is not a valid PatchParam");
     }
@@ -2020,7 +2126,8 @@ int32_t grt_graph_set_addr(grt_graph_t* graph, grt_addr_t param, uint64_t new_ad
 }
 
 uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param) {
-  if (!graph || param.patch_id == 0u) return 0ull;
+  if (!graph || !graph->owner || param.patch_id == 0u) return 0ull;
+  std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
   auto it = graph->patches.find(param.patch_id);
   if (it == graph->patches.end() || it->second.slot.graph_id != param.graph_id) return 0ull;
   return static_cast<uint64_t>(it->second.min_required_bytes);
@@ -2038,6 +2145,7 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
           "grt_graph_launch: graph belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error("grt_graph_launch: cannot launch GraphExec during active capture");
     }
@@ -2162,6 +2270,7 @@ int32_t grt_comm_register_buffer(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
     comm->comm->register_buffer(dev_addr, bytes);
     if (auto sp = comm->owner->find_containing_buffer(dev_addr)) {
       comm->registered_bufs[dev_addr] = std::move(sp);
@@ -2180,6 +2289,7 @@ int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
     // Drain Compute & Comm work on this context before removing the remote VA mapping.
     comm->owner->sync();
     comm->comm->unregister_buffer(dev_addr);
@@ -2193,7 +2303,8 @@ int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
 int32_t grt_comm_is_registered(const grt_comm_t* comm,
                                uint64_t dev_addr,
                                size_t bytes) {
-  if (!comm || !comm->comm || dev_addr == 0ull || bytes == 0u) return 0;
+  if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull || bytes == 0u) return 0;
+  std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
   return comm->comm->is_registered(dev_addr, bytes) ? 1 : 0;
 }
 
@@ -2220,6 +2331,7 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
       c.flush_pending_dma();
     }
@@ -2245,6 +2357,7 @@ int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event) {
   *out_event = nullptr;
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       *out_event = new grt_event_t{ctx->impl, c.stream.record(), {}, {}, 0ull};
       return GRT_OK;
@@ -2266,6 +2379,7 @@ int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
   }
   *out_event = nullptr;
   try {
+    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
     gaudirt::Event ev = comm->comm->stream().record();
     *out_event = new grt_event_t{comm->owner, std::move(ev), {}, {}, 0ull};
     return GRT_OK;
@@ -2282,6 +2396,7 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
   }
   try {
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
       c.flush_pending_dma();
     }
@@ -2303,6 +2418,7 @@ int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
     comm->comm->stream().wait(event->ev);
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -2321,6 +2437,7 @@ int32_t grt_event_sync(const grt_event_t* event) {
     if (event->h2d_ev.valid()) event->h2d_ev.sync();
     if (event->d2h_ev.valid()) event->d2h_ev.sync();
     if (event->owner && event->d2h_seq > 0ull) {
+      std::lock_guard<std::recursive_mutex> lk(event->owner->ctx_mu);
       event->owner->flush_pending_d2h_up_to(event->d2h_seq);
     }
     return GRT_OK;
@@ -2340,6 +2457,7 @@ int32_t grt_event_query(const grt_event_t* event) {
     if (event->h2d_ev.valid() && !event->h2d_ev.is_complete()) return 0;
     if (event->d2h_ev.valid() && !event->d2h_ev.is_complete()) return 0;
     if (event->owner && event->d2h_seq > 0ull) {
+      std::lock_guard<std::recursive_mutex> lk(event->owner->ctx_mu);
       event->owner->flush_pending_d2h_up_to(event->d2h_seq);
     }
     return 1;
@@ -2372,6 +2490,7 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
           "grt_comm_all_reduce_bf16_sum_on_comm_stream: count overflows byte size");
     }
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     auto& comm_stream = comm->comm->stream();
     const bool ctx_cap = c.stream.is_capturing();
     const bool comm_cap = comm_stream.is_capturing();
@@ -2455,6 +2574,7 @@ int32_t run_comm_collective(grt_comm_t* comm,
           std::string(what) + ": comm belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     auto& target_stream = on_comm_stream ? comm->comm->stream() : c.stream;
     const bool ctx_cap = c.stream.is_capturing();
     if (!ctx_cap) {

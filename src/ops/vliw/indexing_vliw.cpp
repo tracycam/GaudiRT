@@ -544,6 +544,98 @@ std::vector<uint8_t> emit_cumsum_last_dim_vliw(DType dtype, bool exclusive) {
   return p.finalize(/*enable_compress=*/true);
 }
 
+std::vector<uint8_t> emit_cummax_last_dim_vliw(DType dtype) {
+  if (dtype != DType::INT32 && dtype != DType::FP32 && dtype != DType::BF16) {
+    throw std::invalid_argument("Gaudi2VliwAsm: cummax supports INT32, FP32, or BF16");
+  }
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = in {cols, rows}, T1 = out_values {cols, rows} (may alias T0),
+  // T2 = out_indices {cols, rows} INT32.
+  p.ld_mmio(kSCols, tensor_dim_mmio_addr(0u, 0u));
+  p.ld_mmio(kSRows, tensor_dim_mmio_addr(0u, 1u));
+  p.s_mov_i32_imm(kSZero, 0u);
+  if (dtype != DType::INT32) {
+    p.s_mov_i32_imm(kSBound, 0x80000000u);
+    p.s_mov_i32_imm(kSCBegin, 0x7f800000u);
+  }
+
+  constexpr IReg kIEnd{2};
+  constexpr IReg kICoord{3};
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.s_min_i32(kSREnd, kSREnd, kSRows);
+
+  p.set_indx_imm(kICoord, 0x1fu, 0u);
+
+  const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+  p.set_indx(kICoord, 0x02u, kLoopS0);
+  p.s_mov_i32_imm(kSIdx, 0u);
+  if (dtype == DType::INT32) {
+    p.s_mov_i32_imm(kSAcc, 0x80000000u);  // INT32_MIN: any int32 is >= INT32_MIN at c=0
+  } else {
+    p.s_mov_i32_imm(kSAcc, 0u);
+    p.s_mov_i32_imm(kSHi, 0x80000000u);   // strictly less than -Inf ordered key (0x80800000)
+    p.s_mov_i32_imm(kSCEnd, 0u);          // acc_is_nan = 0
+  }
+
+  {
+    const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 1, LoopCmp::Lt);
+    p.set_indx(kICoord, 0x01u, kLoopS1);
+    p.gen_addr(AdReg{0}, 0u, kICoord);
+    p.gen_addr(AdReg{1}, 1u, kICoord);
+    p.gen_addr(AdReg{2}, 2u, kICoord);
+    p.ld_g(kSTmp0, AdReg{0});
+
+    if (dtype == DType::INT32) {
+      p.s_cmp_geq_i32(kSpA, kSTmp0, kSAcc);
+      p.s_mov_i32(kSAcc, kSTmp0, Pred::sp(kSpA));
+      p.s_mov_i32(kSIdx, kLoopS1, Pred::sp(kSpA));
+      p.st_g(AdReg{1}, kSAcc);
+      p.st_g(AdReg{2}, kSIdx);
+    } else {
+      const Label lbl_update = p.create_label();
+      const Label lbl_store = p.create_label();
+      p.s_cmp_eq_i32(kSpB, kSCEnd, kSZero);
+      p.jmpr(lbl_store, Pred::sp(kSpB, true));
+
+      if (dtype == DType::BF16) {
+        p.s_convert_bf16_to_f32(kSTmp1, kSTmp0);
+      } else {
+        p.s_mov_i32(kSTmp1, kSTmp0);
+      }
+      p.s_and_i32_imm(kSTmp2, kSTmp1, 0x7fffffffu);
+      p.s_cmp_less_i32(kSpA, kSCBegin, kSTmp2);  // cur is NaN iff 0x7f800000 < abs_bits
+      p.s_mov_i32_imm(kSSrcC, 0u);
+      p.s_mov_i32_imm(kSSrcC, 1u, Pred::sp(kSpA));
+      p.jmpr(lbl_update, Pred::sp(kSpA));
+
+      // Order-preserving signed int32 key for finite / +/-Inf IEEE-754 float (-0.0 == +0.0 == 0).
+      p.s_cmp_less_i32(kSpA, kSTmp1, kSZero);
+      p.s_sub_i32(kSTmp1, kSBound, kSTmp1, Pred::sp(kSpA));
+      p.s_cmp_geq_i32(kSpA, kSTmp1, kSHi);
+      p.jmpr(lbl_store, Pred::sp(kSpA, true));
+
+      p.bind(lbl_update);
+      p.s_mov_i32(kSAcc, kSTmp0);
+      p.s_mov_i32(kSHi, kSTmp1);
+      p.s_mov_i32(kSIdx, kLoopS1);
+      p.s_mov_i32(kSCEnd, kSSrcC);
+
+      p.bind(lbl_store);
+      p.st_g(AdReg{1}, kSAcc);
+      p.st_g(AdReg{2}, kSIdx);
+    }
+    p.loop_end(col_loop);
+  }
+
+  p.loop_end(row_loop);
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
 std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
   if (dtype != DType::FP32 && dtype != DType::BF16) {
     throw std::invalid_argument("Gaudi2VliwAsm: row_topk supports FP32 or BF16");

@@ -128,7 +128,7 @@ namespace lat {
 constexpr uint32_t kSpuAlu        = 4u;  // SPU ALU/mov/convert -> SPU/LOAD/VPU
 constexpr uint32_t kSpuMulF32     = 6u;  // SPU mul.f32 -> SPU/LOAD/VPU
 constexpr uint32_t kSpuToStMmio   = 7u;  // SPU -> st_l mmio (exact prologue timing)
-constexpr uint32_t kSpuCmpToPred  = 1u;  // SPU cmp -> predicated SPU/VPU/LD/ST
+constexpr uint32_t kSpuCmpToPred  = 2u;  // SPU cmp -> predicated SPU/VPU/LD/ST (1 NOP, verified vs tpc-clang)
 constexpr uint32_t kSpuCmpToJmpr  = 2u;  // SPU cmp -> predicated jmpr
 constexpr uint32_t kSpuCmpToLoop  = 3u;  // SPU cmp -> predicated hardware loop
 constexpr uint32_t kAddIrf        = 3u;  // SPU add.i32 IRF -> mov_irf_dim / IRF consumer

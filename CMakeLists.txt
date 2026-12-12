@@ -216,6 +216,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_math_safe.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/tpc_transpose_u8_common.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_mxfp4.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/conv1d/causal_conv1d_common.h"
@@ -313,6 +314,11 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/common/stream_mix.c                  common/stream_mix_sinkhorn_f32.o          -DSTREAM_MIX_OP=3)
     gaudirt_aot_kernel(kernels/common/stream_mix.c                  common/stream_mix_split_w_bf16.o          -DSTREAM_MIX_OP=4)
     gaudirt_aot_kernel(kernels/common/gated_norm_residual_bf16.c    common/gated_norm_residual_bf16.o)
+    gaudirt_aot_kernel(kernels/common/i32_ops.c                     common/i32_binary.o                       -DI32_OP_MODE=0)
+    gaudirt_aot_kernel(kernels/common/i32_ops.c                     common/i32_where.o                        -DI32_OP_MODE=1)
+    gaudirt_aot_kernel(kernels/common/i32_ops.c                     common/i32_cmp.o                          -DI32_OP_MODE=2)
+    gaudirt_aot_kernel(kernels/common/i64_binary.c                  common/i64_binary.o                       -DI64_OP_MODE=0)
+    gaudirt_aot_kernel(kernels/common/i64_binary.c                  common/i64_cmp.o                          -DI64_OP_MODE=1)
     gaudirt_aot_kernel(kernels/norm/rms_norm_bf16.c                 norm/rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/fused_add_rms_norm_bf16.c       norm/fused_add_rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16.o)
@@ -322,6 +328,8 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/quant/block_fp8_linear_vpu.c         quant/block_fp8_linear_vpu.o)
     gaudirt_aot_kernel(kernels/quant/block_fp8_ue8m0_dequant_bf16.c quant/block_fp8_ue8m0_dequant_bf16.o)
     gaudirt_aot_kernel(kernels/quant/block_fp8_scale_acc.c          quant/block_fp8_scale_acc.o)
+    gaudirt_aot_kernel(kernels/quant/transpose_u8_batched.c         quant/transpose_u8_batched.o)
+    gaudirt_aot_kernel(kernels/quant/mxfp4_repack_nk_to_kn.c        quant/mxfp4_repack_nk_to_kn.o)
     gaudirt_aot_kernel(kernels/attention/rotary_pos_bf16.c          attention/rotary_pos_bf16.o)
     gaudirt_aot_kernel(kernels/attention/rotary_pos_tail_bf16.c     attention/rotary_pos_tail_bf16.o)
     gaudirt_aot_kernel(kernels/attention/sparse_kv_gather_bf16.c    attention/sparse_kv_gather_bf16.o)

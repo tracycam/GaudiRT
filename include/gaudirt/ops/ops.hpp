@@ -222,14 +222,16 @@ void row_gather(Stream& stream, KernelCache& cache,
 // General 2D row scatter (unifies index_put_(dim=0), state-pool copy, and state-pool zeroing):
 //   src     : [num_in_rows, row_elems] (ignored / may be null when fill_zero=true)
 //   indices : [num_in_rows] INT32 (or little-endian INT64 when indices_are_i64=true)
-//   dst     : [num_dst_rows, row_elems] (ReadWrite)
+//   dst     : [num_dst_rows, row_elems] with row stride `dst_row_stride` (0 = contiguous `row_elems`)
 // Out-of-range indices (< 0 or >= num_dst_rows) are skipped cleanly without modifying `dst`.
+// When `dst_row_stride > row_elems`, columns `[row_elems, dst_row_stride)` remain untouched.
 void row_scatter(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef dst,
                  uint32_t num_in_rows, uint32_t num_dst_rows, uint32_t row_elems,
                  DType dtype = DType::BF16,
                  bool indices_are_i64 = false,
-                 bool fill_zero = false);
+                 bool fill_zero = false,
+                 uint32_t dst_row_stride = 0u);
 
 // 2D dim=1 gather: out[r, c] = (0 <= idx < src_cols) ? src[r, idx] : 0.
 void gather_dim1(Stream& stream, KernelCache& cache,
@@ -253,6 +255,97 @@ void cumsum_last_dim(Stream& stream, KernelCache& cache,
                      uint32_t rows, uint32_t cols,
                      DType dtype = DType::INT32,
                      bool exclusive = false);
+
+// Running maximum along the last dimension of [rows, cols] (INT32, FP32, BF16):
+//   out_values  : [rows, cols] (same dtype as in; supports out_values == in)
+//   out_indices : [rows, cols] INT32 (PyTorch semantics: ties keep the later index)
+void cummax_last_dim(Stream& stream, KernelCache& cache,
+                     AddrRef in, AddrRef out_values, AddrRef out_indices,
+                     uint32_t rows, uint32_t cols,
+                     DType dtype = DType::INT32);
+
+// Exact full 32-bit signed integer binary / unary / fill ops (0-LUT, 64-lane SIMD, zero FP32 rounding):
+enum class Int32BinaryOp : uint32_t {
+  Add        = 0,   // (a + b) mod 2^32
+  Sub        = 1,   // (a - b) mod 2^32
+  Mul        = 2,   // (a * b) mod 2^32
+  Min        = 3,   // min(a, b)
+  Max        = 4,   // max(a, b)
+  WrapNeg    = 5,   // (a < 0) ? (a + b) : a
+  BitwiseAnd = 6,   // a & b
+  BitwiseOr  = 7,   // a | b
+  BitwiseXor = 8,   // a ^ b
+  FloorDiv   = 9,   // exact Python/PyTorch floor(a / b)
+  TruncDiv   = 10,  // exact trunc(a / b)
+  Remainder  = 11,  // exact Python/PyTorch floor remainder
+  Fill       = 12,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
+  Abs        = 13,  // (a < 0) ? -a : a (`b` may be AddrRef{})
+};
+
+// Exact integer comparison ops producing UINT8 (0/1 bool):
+enum class IntCmpOp : uint32_t {
+  Eq = 0,
+  Ne = 1,
+  Lt = 2,
+  Le = 3,
+  Gt = 4,
+  Ge = 5,
+};
+
+// Contiguous 1D exact 32-bit signed integer binary / unary / fill op on `num_elems` INT32 elements.
+// Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar` to broadcast
+// any 32-bit scalar (`b` may be AddrRef{}); set `scalar_on_lhs=true` for `b_scalar op a`.
+void i32_binary(Stream& stream, KernelCache& cache,
+                AddrRef a, AddrRef b, AddrRef out,
+                uint32_t num_elems, Int32BinaryOp op,
+                bool b_is_scalar = false, int32_t b_scalar = 0,
+                bool scalar_on_lhs = false);
+
+// Contiguous 1D exact 32-bit integer ternary select: out[i] = (cond[i] != 0) ? a[i] : b[i].
+// `cond` is UINT8 (bool), `a`/`b`/`out` are INT32. Supports in-place and scalar `a`/`b`.
+void i32_where(Stream& stream, KernelCache& cache,
+               AddrRef cond, AddrRef a, AddrRef b, AddrRef out,
+               uint32_t num_elems,
+               bool a_is_scalar = false, int32_t a_scalar = 0,
+               bool b_is_scalar = false, int32_t b_scalar = 0);
+
+// Contiguous 1D exact 32-bit signed integer comparison: `a`, `b` INT32 -> `out` UINT8 (0/1).
+void i32_cmp(Stream& stream, KernelCache& cache,
+             AddrRef a, AddrRef b, AddrRef out,
+             uint32_t num_elems, IntCmpOp op,
+             bool b_is_scalar = false, int32_t b_scalar = 0);
+
+// Exact full 64-bit little-endian signed integer binary ops (zero 32-bit truncation, 0-LUT):
+enum class Int64BinaryOp : uint32_t {
+  Add        = 0,   // (a + b) mod 2^64
+  Sub        = 1,   // (a - b) mod 2^64
+  Mul        = 2,   // (a * b) mod 2^64
+  BitwiseXor = 3,   // a ^ b
+  BitwiseAnd = 4,   // a & b
+  BitwiseOr  = 5,   // a | b
+  Remainder  = 6,   // exact Python/PyTorch floor remainder: a - floor(a / b) * b
+  Min        = 7,   // min(a, b)
+  Max        = 8,   // max(a, b)
+  FloorDiv   = 9,   // exact Python/PyTorch floor(a / b)
+  TruncDiv   = 10,  // exact trunc(a / b)
+  Fill       = 11,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
+  Abs        = 12,  // (a < 0) ? -a : a (`b` may be AddrRef{})
+};
+
+// Contiguous 1D exact 64-bit binary / unary / fill op on `num_elems` little-endian int64 elements.
+// Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar`
+// to broadcast an arbitrary 64-bit scalar constant (`b` may be AddrRef{}).
+void i64_binary(Stream& stream, KernelCache& cache,
+                AddrRef a, AddrRef b, AddrRef out,
+                uint32_t num_elems, Int64BinaryOp op,
+                bool b_is_scalar = false, int64_t b_scalar = 0,
+                bool scalar_on_lhs = false);
+
+// Contiguous 1D exact 64-bit signed integer comparison: `a`, `b` INT64 -> `out` UINT8 (0/1).
+void i64_cmp(Stream& stream, KernelCache& cache,
+             AddrRef a, AddrRef b, AddrRef out,
+             uint32_t num_elems, IntCmpOp op,
+             bool b_is_scalar = false, int64_t b_scalar = 0);
 
 // Per-row exact Top-K along the last dimension of [rows, cols] (BF16 or FP32):
 //   out_values  : [rows, k] (same dtype as in)
@@ -296,6 +389,24 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
                    AddrRef x_bf16, AddrRef out_fp8, AddrRef out_row_scale,
                    uint32_t rows, uint32_t cols,
                    float fp8_max = 240.0f);
+
+// General 3D batched 1-byte last-2-dim transpose (24-core 0-LUT vectorized 256B-tiled):
+//   src : [batch, rows, cols] UINT8  (FCD-first {cols, rows, batch})
+//   dst : [batch, cols, rows] UINT8  (FCD-first {rows, cols, batch}; must not alias src)
+void transpose_u8_batched(Stream& stream, KernelCache& cache,
+                          AddrRef src, AddrRef dst,
+                          uint32_t batch, uint32_t rows, uint32_t cols);
+
+// Pure on-device OCP MXFP4 weight + UE8M0 scale repacking (NK -> canonical KN, zero D2H/H2D):
+//   w_nk : [batch, N, K/2] UINT8 (lo=even k, hi=odd k; N and K must be even >= 2)
+//   w_kn : [batch, K, N/2] UINT8 (lo=even n, hi=odd n; must not alias w_nk)
+//   s_nk : optional [batch, N, K/block_k] UINT8 (pass AddrRef{} to repack weights only)
+//   s_kn : optional [batch, K/block_k, N] UINT8 (must not alias s_nk, w_nk, or w_kn)
+void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
+                           AddrRef w_nk, AddrRef w_kn,
+                           uint32_t batch, uint32_t N, uint32_t K,
+                           AddrRef s_nk = AddrRef{}, AddrRef s_kn = AddrRef{},
+                           uint32_t block_k = 32u);
 
 // Exact Block-FP8 W8A8 Linear GEMM (block_k == 128, arbitrary block_n >= 1):
 //   out = X @ (W_fp8 * W_scale)^T + [bias] + [residual]

@@ -141,16 +141,24 @@ void row_gather(Stream& stream, KernelCache& cache,
 void row_scatter(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef dst,
                  uint32_t num_in_rows, uint32_t num_dst_rows, uint32_t row_elems,
-                 DType dtype, bool indices_are_i64, bool fill_zero) {
+                 DType dtype, bool indices_are_i64, bool fill_zero,
+                 uint32_t dst_row_stride) {
   check_tpc_dim_i32(num_in_rows, "row_scatter", "num_in_rows");
   check_tpc_dim_i32(num_dst_rows, "row_scatter", "num_dst_rows");
   check_tpc_dim_i32(row_elems, "row_scatter", "row_elems");
   if (!has_addr(indices) || !has_addr(dst) || (!fill_zero && !has_addr(src))) {
     throw std::invalid_argument("row_scatter: null device address");
   }
+  const uint32_t eff_dst_stride = (dst_row_stride == 0u) ? row_elems : dst_row_stride;
+  check_tpc_dim_i32(eff_dst_stride, "row_scatter", "dst_row_stride");
+  if (eff_dst_stride < row_elems) {
+    throw std::invalid_argument("row_scatter: dst_row_stride must be 0 or >= row_elems");
+  }
   const uint32_t elems_per_vec = check_indexing_dtype_elems_per_vec(dtype, "row_scatter");
   const uint64_t esz = static_cast<uint64_t>(dtype_size(dtype));
-  const uint64_t dst_bytes = static_cast<uint64_t>(num_dst_rows) * row_elems * esz;
+  const uint64_t dst_span_elems =
+      static_cast<uint64_t>(num_dst_rows - 1u) * eff_dst_stride + row_elems;
+  const uint64_t dst_bytes = dst_span_elems * esz;
   const uint64_t idx_bytes = static_cast<uint64_t>(num_in_rows) * (indices_are_i64 ? 8ull : 4ull);
   stream.require_disjoint(dst, static_cast<size_t>(dst_bytes),
                           indices, static_cast<size_t>(idx_bytes));
@@ -168,17 +176,24 @@ void row_scatter(Stream& stream, KernelCache& cache,
   });
 
   const TensorDesc idx_desc = make_indices_1d_desc(indices, num_in_rows, indices_are_i64);
-  const TensorDesc dst_desc = TensorDesc::read_write(dst, dtype, {row_elems, num_dst_rows});
+  const TensorDesc dst_desc = (eff_dst_stride == row_elems)
+      ? TensorDesc::read_write(dst, dtype, {row_elems, num_dst_rows})
+      : TensorDesc::strided(dst, dtype, Access::ReadWrite,
+                            {row_elems, num_dst_rows}, {1u, eff_dst_stride});
 
   const uint32_t col_blocks = div_ceil(row_elems, elems_per_vec);
-  const uint64_t row_bytes = static_cast<uint64_t>(row_elems) * esz;
+  const uint64_t stride_bytes = static_cast<uint64_t>(eff_dst_stride) * esz;
+  const bool dst_aligned_256 = dst.is_patched()
+      ? ((dst.patch_offset % 256ll) == 0ll)
+      : ((dst.addr % 256ull) == 0ull);
   TpcLaunchParams lp{};
-  if ((row_bytes % 256ull) == 0ull) {
-    // Every destination row starts on its own 256B L1 cacheline -> full 24-core parallel scatter.
+  if ((stride_bytes % 256ull) == 0ull && dst_aligned_256) {
+    // Every destination row and every 256B col_block starts on its own 256B L1 cacheline
+    // -> full 24-core parallel scatter with zero cross-core L1 write-back races (Pitfall #9).
     lp = make_2d_tile_launch(col_blocks, num_in_rows);
   } else {
-    // Non-256B-aligned destination rows could share an L1 cacheline across arbitrary indices:
-    // run single-core coherent scatter so Gaudi2's non-coherent TPC L1 write-back never races.
+    // Non-256B-aligned destination rows or sliced column base could share an L1 cacheline
+    // across arbitrary indices: run single-core coherent scatter (still zero staging copy).
     lp.grid = {col_blocks, num_in_rows, 1u, 1u, 1u};
     lp.box = {col_blocks, num_in_rows, 1u, 1u, 1u};
   }
@@ -296,6 +311,42 @@ void cumsum_last_dim(Stream& stream, KernelCache& cache,
       out, dtype, inplace ? Access::ReadWrite : Access::Write, {cols, rows});
   const TpcLaunchParams lp = make_cacheline_row_launch(rows, {out_desc});
   stream.tpc(kern, {in_desc, out_desc}, lp);
+}
+
+void cummax_last_dim(Stream& stream, KernelCache& cache,
+                     AddrRef in, AddrRef out_values, AddrRef out_indices,
+                     uint32_t rows, uint32_t cols, DType dtype) {
+  check_tpc_dim_i32(rows, "cummax_last_dim", "rows");
+  check_tpc_dim_i32(cols, "cummax_last_dim", "cols");
+  if (dtype != DType::INT32 && dtype != DType::FP32 && dtype != DType::BF16) {
+    throw std::invalid_argument("cummax_last_dim: dtype must be INT32, FP32, or BF16");
+  }
+  if (!has_addr(in) || !has_addr(out_values) || !has_addr(out_indices)) {
+    throw std::invalid_argument("cummax_last_dim: null device address");
+  }
+  const bool inplace = same_addr(in, out_values);
+  const uint64_t val_bytes = static_cast<uint64_t>(rows) * cols * dtype_size(dtype);
+  const uint64_t idx_bytes = static_cast<uint64_t>(rows) * cols * sizeof(int32_t);
+  if (!inplace) {
+    stream.require_disjoint(out_values, static_cast<size_t>(val_bytes),
+                            in, static_cast<size_t>(val_bytes));
+  }
+  stream.require_disjoint(out_indices, static_cast<size_t>(idx_bytes),
+                          in, static_cast<size_t>(val_bytes));
+  stream.require_disjoint(out_indices, static_cast<size_t>(idx_bytes),
+                          out_values, static_cast<size_t>(val_bytes));
+
+  const std::string key = "idx_cummax_" + dtype_tag(dtype);
+  const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
+    return vliw::emit_cummax_last_dim_vliw(dtype);
+  });
+
+  const TensorDesc in_desc = TensorDesc::read(in, dtype, {cols, rows});
+  const TensorDesc val_desc = TensorDesc::contiguous(
+      out_values, dtype, inplace ? Access::ReadWrite : Access::Write, {cols, rows});
+  const TensorDesc idx_desc = TensorDesc::write(out_indices, DType::INT32, {cols, rows});
+  const TpcLaunchParams lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
+  stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
 }
 
 void row_topk(Stream& stream, KernelCache& cache,

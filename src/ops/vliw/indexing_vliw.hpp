@@ -49,6 +49,11 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
 // Supports DType::INT32, DType::FP32, DType::BF16. Tensors: T0=in, T1=out (may alias T0).
 std::vector<uint8_t> emit_cumsum_last_dim_vliw(DType dtype, bool exclusive);
 
+// Inclusive running maximum along the last dimension of [rows, cols].
+// Supports DType::INT32, DType::FP32, DType::BF16.
+// Tensors: T0=in, T1=out_values (may alias T0), T2=out_indices INT32 (ties keep later index).
+std::vector<uint8_t> emit_cummax_last_dim_vliw(DType dtype);
+
 // Per-row exact Top-K along the last dimension of [rows, cols] (BF16 or FP32).
 // Tensors: T0=in {cols, rows}, T1=out_values {k, rows}, T2=out_indices {k, rows} INT32.
 std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest);
