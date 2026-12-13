@@ -2445,13 +2445,20 @@ void kv_gather_3d(Stream& stream, KernelCache& cache,
              lp);
 }
 
-void argmax(Stream& stream, KernelCache& cache,
+static void emit_argmax(Stream& stream, KernelCache& cache,
             AddrRef logits, AddrRef workspace, AddrRef out_indices,
-            uint32_t rows, uint32_t cols, DType dtype) {
+            uint32_t rows, uint32_t cols, DType dtype,
+            const ArgmaxPlan& plan, bool wide) {
   if (dtype != DType::BF16 && dtype != DType::FP32) {
     throw std::invalid_argument("argmax: supports DType::BF16 or DType::FP32");
   }
-  const ArgmaxPlan plan = plan_argmax(rows, cols);
+  const uint32_t words = wide ? 2u : 1u;
+  const size_t input_bytes = size_t(rows) * cols * dtype_size(dtype);
+  const size_t result_bytes = size_t(rows) * words * 4u;
+  stream.require_disjoint(out_indices, result_bytes, logits, input_bytes);
+  stream.require_disjoint(workspace, plan.total_bytes, logits, input_bytes);
+  stream.require_disjoint(workspace, plan.total_bytes, out_indices, result_bytes);
+  detail::check_capture_op_budget(stream, 2, 0, "argmax");
   const TpcKernel& k_parts = cache.load_aot(
       dtype == DType::BF16 ? "sampling/argmax_parts_bf16" : "sampling/argmax_parts_f32");
   const TpcKernel& k_finish = cache.load_aot("sampling/argmax_finish_i32");
@@ -2478,10 +2485,27 @@ void argmax(Stream& stream, KernelCache& cache,
                {TensorDesc::read(maxima_addr, DType::FP32, {1u, plan.parts, rows}),
                 TensorDesc::read(indices_addr, DType::INT32, {1u, plan.parts, rows}),
                 TensorDesc::read(nan_addr, DType::INT32, {1u, plan.parts, rows}),
-                TensorDesc::write(out_indices, DType::INT32, {1u, rows})},
+                TensorDesc::write(out_indices, DType::INT32, {words, rows})},
                lp);
   }
   });
+}
+
+void argmax(Stream& stream, KernelCache& cache,
+            AddrRef logits, AddrRef workspace, AddrRef out_indices,
+            uint32_t rows, uint32_t cols, DType dtype) {
+  emit_argmax(stream, cache, logits, workspace, out_indices, rows, cols, dtype,
+              plan_argmax(rows, cols), false);
+}
+
+size_t argmax_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                   AddrRef logits, AddrRef out_indices, uint32_t rows, uint32_t cols,
+                   DType dtype, bool wide) {
+  const auto plan = plan_argmax(rows, cols);
+  detail::SramReservation reservation(sram);
+  const AddrRef workspace(sram.alloc(plan.total_bytes, 256u));
+  emit_argmax(stream, cache, logits, workspace, out_indices, rows, cols, dtype, plan, wide);
+  return reservation.bytes();
 }
 
 void apply_vocab_bitmask(Stream& stream, KernelCache& cache,

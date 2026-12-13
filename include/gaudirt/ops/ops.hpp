@@ -580,6 +580,12 @@ void argmax(Stream& stream, KernelCache& cache,
             uint32_t rows, uint32_t cols,
             DType dtype = DType::BF16);
 
+// Use only scoped SRAM for partials. Set wide for nonnegative INT64 results.
+// Returns the SRAM reservation, including alignment.
+size_t argmax_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                   AddrRef logits, AddrRef out_indices, uint32_t rows, uint32_t cols,
+                   DType dtype, bool wide);
+
 // Packed INT32 vocabulary bitmask (bit=1 allowed, bit=0 -> -inf). Supports in-place.
 void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
                          AddrRef logits_in, AddrRef bitmask, AddrRef logits_out,

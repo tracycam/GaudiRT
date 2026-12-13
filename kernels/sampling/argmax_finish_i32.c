@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 void main(tensor maxima, tensor indices, tensor nan_indices, tensor result, int parts) {
+  const int wide = get_dim_size(result, 0) == 2;
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
   for (int row = begin[0]; row < end[0]; ++row) {
     float maximum = -1.f / 0.f;
@@ -17,5 +18,7 @@ void main(tensor maxima, tensor indices, tensor nan_indices, tensor result, int 
     }
     int5 out = {0, row, 0, 0, 0};
     s_i32_st_g(gen_addr(out, result), first_nan == 2147483647 ? index : first_nan);
+    // plan_argmax bounds valid indices below INT32_MAX.
+    if (wide) s_i32_st_g(gen_addr((int5){1, row}, result), 0);
   }
 }
