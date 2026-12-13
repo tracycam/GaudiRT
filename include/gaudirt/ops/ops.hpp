@@ -436,23 +436,12 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       DType bias_dtype = DType::BF16,
                       float fp8_max = 240.0f);
 
-// Exact Block-32 OCP UE8M0 FP8 Linear GEMM (block_k == 32, arbitrary block_n >= 1, K % 32 == 0):
-//   out = X @ (W_fp8 * 2^(W_scale_u8 - 127))^T + [bias] + [residual]
-// Canonical row-major PyTorch <-> FCD-first GaudiRT layouts:
-//   x_bf16     : [M, K] BF16 (kept in native BF16 — zero activation quantization loss!)
-//   w_fp8      : [N, K] FP8_143 (Gaudi2 IEEE-143 bias 7, max 240.0)
-//   w_scale_u8 : [ceil(N/block_n), K/32] UINT8 (OCP UE8M0: 0->2^-127, 1..254->2^(u-127), 255->NaN)
-//   bias       : [N] bias_dtype (AddrRef{} if unused)
-//   residual   : [M, N] BF16 (AddrRef{} if unused; supports safe in-place residual == out)
-//   out_bf16   : [M, N] BF16
-// Unified 2-slot 48 MiB SRAM Ping-Pong for all M >= 1: 24xTPC hardware UNPCK_8_TO_16 exact
-// UE8M0->BF16 tile dequantization overlapped with 2xMME full-K BF16 GEMM (0 HBM scratch, 0 LUTs).
-void block_fp8_ue8m0_linear(Stream& stream, KernelCache& cache, SramArena& sram,
-                            AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale_u8,
-                            AddrRef bias, AddrRef residual, AddrRef out_bf16,
-                            uint32_t M, uint32_t N, uint32_t K,
-                            uint32_t block_n = 32u, uint32_t block_k = 32u,
-                            DType bias_dtype = DType::BF16);
+// BF16 activations as two FP8 planes sharing the same weight matrix.
+// Each tile needs one TPC split, one FP8 GEMM, one fused FP32 epilogue.
+size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+                  AddrRef x, AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
+                  AddrRef out, uint32_t m, uint32_t n, uint32_t k,
+                  DType bias_dtype, float fp8_max);
 
 // General Multi-Stream Residual Mixing Primitives (Hyper-Connections, 1 <= num_streams <= 10):
 //   stream_mix_combine : out[t, h] = bf16(sum_m weights[t, m] * x[t, m, h])

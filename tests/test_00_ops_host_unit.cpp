@@ -32,6 +32,7 @@
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
 #include "indexing_plan.hpp"
+#include "fp8_linear_plan.hpp"
 #include "quantized_gather_plan.hpp"
 #include "vliw/gaudi2_isa.hpp"
 #include "vliw/indexing_vliw.hpp"
@@ -2037,6 +2038,22 @@ void test_quantized_gather_slab_plan() {
   }
 }
 
+void test_fp8_linear_plan() {
+  using gaudirt::ops::detail::plan_fp8_linear;
+  constexpr size_t available = 48u << 20;
+  const auto one = plan_fp8_linear(1, 1792, 5120, available);
+  CHECK(one.slots == 1 && one.scale_offset == 10240 && one.acc_offset == 10496 &&
+            one.slot_bytes == 24832, "single-row activation and accumulator planes");
+  const auto many = plan_fp8_linear(513, 1792, 5120, available);
+  CHECK(many.slots == 2 && many.tile == 256 && many.slot_bytes == one.slot_bytes * 256,
+        "double buffering with one-row tail");
+  const auto odd = plan_fp8_linear(27, 144, 272, 2304);
+  CHECK(odd.tile == 1 && odd.slots == 1 && odd.slot_bytes == 2304,
+        "fit one aligned pair into the exact SRAM budget");
+  CHECK(expect_throws([] { plan_fp8_linear(27, 144, 272, 2303); }), "no SRAM spill");
+  CHECK(expect_throws([] { plan_fp8_linear(1, 128, 513, 65536); }), "MME K granularity");
+}
+
 void test_indexing_plan() {
   using gaudirt::ops::detail::fixed_line_aligned;
   using gaudirt::ops::detail::plan_topk;
@@ -2074,6 +2091,7 @@ int main() {
   test_vliw_extended_codegen_and_indexing();
   test_quantized_gather_slab_plan();
   test_indexing_plan();
+  test_fp8_linear_plan();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

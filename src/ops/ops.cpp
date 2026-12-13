@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
+#include "fp8_linear_plan.hpp"
+#include "indexing_plan.hpp"
 #include "quantized_gather_plan.hpp"
 
 #include <algorithm>
@@ -1431,185 +1433,110 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   });
 }
 
-void block_fp8_ue8m0_linear(Stream& stream, KernelCache& cache, SramArena& sram,
-                            AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale_u8,
-                            AddrRef bias, AddrRef residual, AddrRef out_bf16,
-                            uint32_t M, uint32_t N, uint32_t K,
-                            uint32_t block_n, uint32_t block_k,
-                            DType bias_dtype) {
-  check_tpc_dim_i32(M, "block_fp8_ue8m0_linear", "M");
-  check_tpc_dim_i32(N, "block_fp8_ue8m0_linear", "N");
-  check_tpc_dim_i32(K, "block_fp8_ue8m0_linear", "K");
-  if (block_k != 32u) {
-    throw std::invalid_argument("block_fp8_ue8m0_linear: block_k must be 32");
-  }
-  if (block_n == 0u) {
-    throw std::invalid_argument("block_fp8_ue8m0_linear: block_n must be > 0");
-  }
-  if ((K % 32u) != 0u) {
-    throw std::invalid_argument("block_fp8_ue8m0_linear: K must be a multiple of 32");
-  }
-  if (!has_addr(x_bf16) || !has_addr(w_fp8) || !has_addr(w_scale_u8) || !has_addr(out_bf16)) {
-    throw std::invalid_argument("block_fp8_ue8m0_linear: null device address");
-  }
-  if (bias_dtype != DType::BF16 && bias_dtype != DType::FP32) {
-    throw std::invalid_argument("block_fp8_ue8m0_linear: bias_dtype must be BF16 or FP32");
-  }
-  if (M == 0u || N == 0u || K == 0u) return;
+// BF16 activations as two FP8 planes sharing the same weight matrix.
+// Each tile needs one TPC split, one FP8 GEMM, one fused FP32 epilogue.
+size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+                  AddrRef x, AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
+                  AddrRef out, uint32_t m, uint32_t n, uint32_t k,
+                  DType bias_dtype, float fp8_max) {
+  check_tpc_dim_i32(m, "fp8_linear", "M");
+  check_tpc_dim_i32(n, "fp8_linear", "N");
+  check_tpc_dim_i32(k, "fp8_linear", "K");
+  if (!(fp8_max > 0 && fp8_max <= 240.0f))
+    throw std::invalid_argument("fp8_linear: expected an FP8 limit in (0,240]");
+  if (!has_addr(x) || !has_addr(w) || !has_addr(scales) || !has_addr(out))
+    throw std::invalid_argument("fp8_linear: missing input, weight, scale or output");
+  const bool add_bias = has_addr(bias), add_res = has_addr(residual);
+  if (add_bias && bias_dtype != DType::BF16 && bias_dtype != DType::FP32)
+    throw std::invalid_argument("fp8_linear: expected BF16 or FP32 bias");
+  const size_t out_bytes = 2ull * m * n;
+  stream.require_disjoint(out, out_bytes, x, 2ull * m * k);
+  stream.require_disjoint(out, out_bytes, w, 1ull * n * k);
+  stream.require_disjoint(out, out_bytes, scales, 4ull * n);
+  if (add_bias) stream.require_disjoint(out, out_bytes, bias, size_t(n) * dtype_size(bias_dtype));
+  if (add_res && !same_addr(residual, out)) stream.require_disjoint(out, out_bytes, residual, out_bytes);
 
-  const bool has_bias = has_addr(bias);
-  const bool has_res  = has_addr(residual);
-  const bool bias_f32 = (bias_dtype == DType::FP32);
-  const uint32_t n_kb = K / 32u;
-  const uint32_t n_nb = div_ceil(N, block_n);
-
-  auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
-
-  const size_t x_bytes   = static_cast<size_t>(M) * K * 2u;
-  const size_t w_bytes   = static_cast<size_t>(N) * K;
-  const size_t ws_bytes  = static_cast<size_t>(n_nb) * n_kb;
-  const size_t out_bytes = static_cast<size_t>(M) * N * 2u;
-  const size_t b_bytes   = static_cast<size_t>(N) * (bias_f32 ? 4u : 2u);
-  stream.require_disjoint(out_bf16, out_bytes, x_bf16, x_bytes);
-  stream.require_disjoint(out_bf16, out_bytes, w_fp8, w_bytes);
-  stream.require_disjoint(out_bf16, out_bytes, w_scale_u8, ws_bytes);
-  if (has_bias) stream.require_disjoint(out_bf16, out_bytes, bias, b_bytes);
-  if (has_res && !same_addr(residual, out_bf16)) {
-    stream.require_disjoint(out_bf16, out_bytes, residual, out_bytes);
-  }
-
-  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  const auto [tile, slots, sc_off, acc_off, slot_bytes] =
+      detail::plan_fp8_linear(m, n, k, sram.remaining());
+  const size_t workspace = slots * slot_bytes;
   const size_t mark = sram.mark();
-  struct SramGuard {
+  struct Restore {
     SramArena& arena;
-    size_t m;
-    ~SramGuard() { arena.restore(m); }
+    size_t mark;
+    ~Restore() { arena.restore(mark); }
   } guard{sram, mark};
-
-  const TensorDesc ws_desc = TensorDesc::read(w_scale_u8, DType::UINT8, {n_kb, n_nb});
-
-  // Unified 2-slot 48 MiB SRAM Ping-Pong for all M >= 1:
-  // 24xTPC hardware UNPCK_8_TO_16 exact UE8M0->BF16 weight tile dequant overlapped with
-  // 2xMME full-K BF16 GEMM (0 HBM scratch, 0 activation quantization noise, exact UE8M0 [0..255]).
-  const bool inplace_res = has_res && same_addr(residual, out_bf16);
-  const size_t row_w_bytes = static_cast<size_t>(K) * 2u;
-
-  size_t w_sram_budget = avail_sram;
-  uint32_t m_tile = M;
-  size_t c_sram_bytes = 0u;
-  if (inplace_res) {
-    const size_t c_row_bytes = static_cast<size_t>(N) * 2u;
-    const size_t c_cap = std::min(align256(static_cast<size_t>(M) * c_row_bytes),
-                                  (avail_sram / 3u) & ~size_t{255u});
-    m_tile = static_cast<uint32_t>(std::min<size_t>(M, c_cap / std::max<size_t>(1u, c_row_bytes)));
-    if (m_tile == 0u) {
-      throw std::runtime_error(
-          "block_fp8_ue8m0_linear: in-place residual prefill exceeds remaining 48 MiB SRAM");
-    }
-    c_sram_bytes = align256(static_cast<size_t>(m_tile) * c_row_bytes);
-    w_sram_budget = (avail_sram - c_sram_bytes) & ~size_t{255u};
-  }
-
-  uint32_t num_slots = 2u;
-  uint32_t tile_n = std::min<uint32_t>(N, 2048u);
-  if (tile_n > 128u) tile_n = (tile_n / 128u) * 128u;
-  while (tile_n > 128u && 2u * align256(static_cast<size_t>(tile_n) * row_w_bytes) > w_sram_budget) {
-    tile_n -= 128u;
-  }
-  if (2u * align256(static_cast<size_t>(tile_n) * row_w_bytes) > w_sram_budget) {
-    uint32_t max_n2 = static_cast<uint32_t>((w_sram_budget / 2u) / row_w_bytes);
-    if (max_n2 >= 32u) {
-      tile_n = std::min(N, (max_n2 / 32u) * 32u);
-    } else {
-      num_slots = 1u;
-      uint32_t max_n1 = static_cast<uint32_t>(w_sram_budget / row_w_bytes);
-      if (max_n1 == 0u) {
-        throw std::runtime_error(
-            "block_fp8_ue8m0_linear: single weight row exceeds remaining 48 MiB SRAM");
-      }
-      tile_n = std::min(N, max_n1 >= 32u ? (max_n1 / 32u) * 32u : max_n1);
-    }
-  }
-  if (tile_n >= N) {
-    tile_n = N;
-    num_slots = 1u;
-  }
-
-  const size_t slot_bytes = align256(static_cast<size_t>(tile_n) * row_w_bytes);
-  const size_t total_sram = slot_bytes * num_slots + c_sram_bytes;
-  const SramSlice sram_base = sram.alloc(total_sram, 256u);
-  const AddrRef w_slot[2] = {
-      AddrRef(sram_base),
-      AddrRef(sram_base) + static_cast<int64_t>(num_slots > 1u ? slot_bytes : 0u),
+  const AddrRef base(sram.alloc(workspace, 256u));
+  const TpcKernel& split = cache.load_aot("quant/fp8_split_bf16");
+  const TpcKernel& join = cache.load_aot("quant/fp8_join_bf16");
+  const uint32_t count = div_ceil(m, tile);
+  auto gemm = [&](uint32_t i) {
+    GemmParams gp{};
+    gp.addr_a = base + int64_t(i % slots * slot_bytes);
+    gp.addr_b = w;
+    gp.addr_c = gp.addr_a + int64_t(acc_off);
+    gp.M = 2u * std::min(tile, m - i * tile);
+    gp.K = k;
+    gp.N = n;
+    gp.dtype_in = DType::FP8_143;
+    gp.dtype_out = DType::FP32;
+    gp.trans_b = true;
+    return gp;
   };
-  const AddrRef c_sram =
-      AddrRef(sram_base) + static_cast<int64_t>(slot_bytes * num_slots);
-
-  const TpcKernel& k_deq = cache.load_aot("quant/block_fp8_ue8m0_dequant_bf16");
-  const TensorDesc w_fp8_desc = TensorDesc::read(w_fp8, DType::FP8_143, {K, N});
-  const uint32_t col_blocks = div_ceil(K, 256u);
-
+  if (stream.is_capturing()) {
+    const size_t acts = (count - 1ull) * count_gemm_activations(gemm(0))
+                      + count_gemm_activations(gemm(count - 1));
+    detail::check_capture_op_budget(stream, 2ull * count, acts, "fp8_linear");
+  }
   stream.run_batched([&] {
-    for (uint32_t r0 = 0u; r0 < M; r0 += m_tile) {
-      const uint32_t cm = std::min(m_tile, M - r0);
-      const int64_t x_off   = static_cast<int64_t>(r0) * K * 2ll;
-      const int64_t out_off = static_cast<int64_t>(r0) * N * 2ll;
-      const AddrRef dst_base = inplace_res ? c_sram : (out_bf16 + out_off);
-
-      uint32_t ti = 0u;
-      for (uint32_t n0 = 0u; n0 < N; n0 += tile_n, ++ti) {
-        const uint32_t cn = std::min(tile_n, N - n0);
-        const uint32_t slot = (num_slots > 1u) ? (ti & 1u) : 0u;
-
-        // 1. 24xTPC exact UE8M0 -> BF16 dequant into w_slot[slot] (overlaps MME on w_slot[slot^1]!).
-        {
-          const TensorDesc w_out_desc = TensorDesc::write(w_slot[slot], DType::BF16, {K, cn});
-          const uint32_t row_mult = output_cacheline_row_mult({w_out_desc});
-          TpcLaunchParams lp{};
-          if (row_mult == 1u && cn < kNumTpcCores && (K % 256u) == 0u) {
-            lp = make_2d_tile_launch(col_blocks, cn);
-          } else {
-            const uint32_t raw_box_r = std::max(1u, div_ceil(cn, kNumTpcCores));
-            uint32_t align_r = row_mult;
-            if (block_n == 32u && cn >= 32u * 12u) {
-              align_r = std::lcm(align_r, 32u);
-            }
-            const uint32_t box_r = div_ceil(raw_box_r, align_r) * align_r;
-            lp.grid = {col_blocks, cn, 1u, 1u, 1u};
-            lp.box  = {col_blocks, box_r, 1u, 1u, 1u};
-          }
-          lp.srfs = {SrfArg(n0), SrfArg(cn), SrfArg(block_n)};
-          stream.tpc(k_deq, {w_fp8_desc, ws_desc, w_out_desc}, lp);
+    for (uint32_t i = 0; i < count + slots - 1; ++i) {
+      if (i < count) {
+        const auto gp = gemm(i);
+        const uint32_t rows = gp.M / 2;
+        auto launch = make_row_launch(rows);
+        if (k % 256u) {
+          const uint32_t group = 256u / std::gcd(256u, k);
+          launch = {};
+          launch.grid = {rows, 1, 1, 1, 1};
+          launch.box = {rows % group ? rows : div_ceil(rows, group * kNumTpcCores) * group, 1, 1, 1, 1};
         }
-
-        // 2. 2xMME full-K BF16 GEMM directly from SRAM w_slot[slot].
-        {
-          GemmParams gp{};
-          gp.addr_a = x_bf16 + x_off;
-          gp.addr_b = w_slot[slot];
-          gp.addr_c = dst_base + static_cast<int64_t>(n0) * 2ll;
-          gp.M = cm;
-          gp.N = cn;
-          gp.K = K;
-          gp.lda = K;
-          gp.ldb = K;
-          gp.ldc = N;
-          gp.dtype_in = DType::BF16;
-          gp.dtype_out = DType::BF16;
-          gp.trans_b = true;
-          stream.gemm(gp);
-        }
+        launch.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
+        stream.tpc(split, {
+            TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, rows}),
+            TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M}),
+            TensorDesc::write(gp.addr_a + int64_t(sc_off), DType::FP32, {64, rows})}, launch);
+        stream.gemm(gp);
       }
-
-      if (has_bias || has_res) {
-        bias_scale_residual_epilogue(
-            stream, cache, dst_base, AddrRef{}, AddrRef{},
-            bias, has_res ? (residual + out_off) : AddrRef{},
-            out_bf16 + out_off,
-            cm, N, DType::BF16, DType::BF16, bias_dtype);
+      if (i + 1 < slots) continue;
+      const uint32_t t = i + 1 - slots;
+      const auto gp = gemm(t);
+      const uint32_t rows = gp.M / 2;
+      const int64_t offset = int64_t(t * tile) * n * 2;
+      const auto dst = TensorDesc::write(out + offset, DType::BF16, {n, rows});
+      // Machine unrolling executes all four stores. Partition in groups
+      // of four so a tail cannot update another core's in-place residual.
+      const uint32_t groups = div_ceil(rows, 4);
+      const uint32_t group = div_ceil(output_cacheline_row_mult({dst}), 4);
+      auto lp = make_2d_tile_launch(div_ceil(n, 128), groups);
+      if (!detail::fixed_line_aligned(out + offset)) {
+        lp = {};
+        lp.grid = lp.box = {div_ceil(n, 128), groups, 1, 1, 1};
+      } else if (n % 128) {
+        lp = {};
+        lp.grid = {div_ceil(n, 128), groups, 1, 1, 1};
+        lp.box = {lp.grid[0], div_ceil(groups, group * kNumTpcCores) * group, 1, 1, 1};
       }
+      lp.srfs = {SrfArg(add_bias ? (bias_dtype == DType::FP32 ? 4u : 2u) : 0u),
+                 SrfArg(add_res ? 1u : 0u)};
+      const auto ws = TensorDesc::read(scales, DType::FP32, {n});
+      stream.tpc(join, {
+          TensorDesc::read(gp.addr_c, DType::FP32, {n, gp.M}),
+          TensorDesc::read(gp.addr_a + int64_t(sc_off), DType::FP32, {64, rows}),
+          ws, add_bias ? TensorDesc::read(bias, bias_dtype, {n}) : ws,
+          add_res ? TensorDesc::read(residual + offset, DType::BF16, {n, rows}) : ws,
+          dst}, lp);
     }
   });
+  return workspace;
 }
 
 void stream_mix_combine(Stream& stream, KernelCache& cache,
