@@ -436,10 +436,12 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       DType bias_dtype = DType::BF16,
                       float fp8_max = 240.0f);
 
-// BF16 activations as two FP8 planes sharing the same weight matrix.
-// Each tile needs one TPC split, one FP8 GEMM, one fused FP32 epilogue.
+// Channel-scaled FP8_143 [N,K] weights. For native FP8_143 [M,K] X,
+// x_scales contains one or M contiguous FP32 values. With no scales,
+// quantize BF16 X in SRAM by a power of two per row. Returns SRAM bytes.
 size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
-                  AddrRef x, AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
+                  AddrRef x, AddrRef x_scales, uint32_t scale_count,
+                  AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
                   AddrRef out, uint32_t m, uint32_t n, uint32_t k,
                   DType bias_dtype, float fp8_max);
 

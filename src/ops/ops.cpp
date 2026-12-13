@@ -1433,15 +1433,20 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   });
 }
 
-// BF16 activations as two FP8 planes sharing the same weight matrix.
-// Each tile needs one TPC split, one FP8 GEMM, one fused FP32 epilogue.
+// Channel-scaled FP8_143 [N,K] weights. For native FP8_143 [M,K] X,
+// x_scales contains one or M contiguous FP32 values. With no scales,
+// quantize BF16 X in SRAM by a power of two per row. Returns SRAM bytes.
 size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
-                  AddrRef x, AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
+                  AddrRef x, AddrRef x_scales, uint32_t scale_count,
+                  AddrRef w, AddrRef scales, AddrRef bias, AddrRef residual,
                   AddrRef out, uint32_t m, uint32_t n, uint32_t k,
                   DType bias_dtype, float fp8_max) {
   check_tpc_dim_i32(m, "fp8_linear", "M");
   check_tpc_dim_i32(n, "fp8_linear", "N");
   check_tpc_dim_i32(k, "fp8_linear", "K");
+  const bool quantize = !has_addr(x_scales);
+  if (quantize ? scale_count != 0 : (scale_count != 1 && scale_count != m))
+    throw std::invalid_argument("fp8_linear: expected one scale or one scale per native row");
   if (!(fp8_max > 0 && fp8_max <= 240.0f))
     throw std::invalid_argument("fp8_linear: expected an FP8 limit in (0,240]");
   if (!has_addr(x) || !has_addr(w) || !has_addr(scales) || !has_addr(out))
@@ -1450,14 +1455,15 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   if (add_bias && bias_dtype != DType::BF16 && bias_dtype != DType::FP32)
     throw std::invalid_argument("fp8_linear: expected BF16 or FP32 bias");
   const size_t out_bytes = 2ull * m * n;
-  stream.require_disjoint(out, out_bytes, x, 2ull * m * k);
+  stream.require_disjoint(out, out_bytes, x, (quantize ? 2ull : 1ull) * m * k);
+  if (!quantize) stream.require_disjoint(out, out_bytes, x_scales, 4ull * scale_count);
   stream.require_disjoint(out, out_bytes, w, 1ull * n * k);
   stream.require_disjoint(out, out_bytes, scales, 4ull * n);
   if (add_bias) stream.require_disjoint(out, out_bytes, bias, size_t(n) * dtype_size(bias_dtype));
   if (add_res && !same_addr(residual, out)) stream.require_disjoint(out, out_bytes, residual, out_bytes);
 
   const auto [tile, slots, sc_off, acc_off, slot_bytes] =
-      detail::plan_fp8_linear(m, n, k, sram.remaining());
+      detail::plan_fp8_linear(m, n, k, sram.remaining(), quantize);
   const size_t workspace = slots * slot_bytes;
   const size_t mark = sram.mark();
   struct Restore {
@@ -1466,15 +1472,16 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
     ~Restore() { arena.restore(mark); }
   } guard{sram, mark};
   const AddrRef base(sram.alloc(workspace, 256u));
-  const TpcKernel& split = cache.load_aot("quant/fp8_split_bf16");
-  const TpcKernel& join = cache.load_aot("quant/fp8_join_bf16");
+  const auto* producer = quantize ? &cache.load_aot("quant/fp8_pow2_quant_bf16") : nullptr;
+  const TpcKernel& epilogue = cache.load_aot("quant/fp8_linear_epilogue");
   const uint32_t count = div_ceil(m, tile);
+  auto slot = [&](uint32_t i) { return base + int64_t(i % slots * slot_bytes); };
   auto gemm = [&](uint32_t i) {
     GemmParams gp{};
-    gp.addr_a = base + int64_t(i % slots * slot_bytes);
+    gp.addr_a = quantize ? slot(i) : x + int64_t(i * tile) * k;
     gp.addr_b = w;
-    gp.addr_c = gp.addr_a + int64_t(acc_off);
-    gp.M = 2u * std::min(tile, m - i * tile);
+    gp.addr_c = slot(i) + int64_t(acc_off);
+    gp.M = std::min(tile, m - i * tile);
     gp.K = k;
     gp.N = n;
     gp.dtype_in = DType::FP8_143;
@@ -1485,31 +1492,26 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   if (stream.is_capturing()) {
     const size_t acts = (count - 1ull) * count_gemm_activations(gemm(0))
                       + count_gemm_activations(gemm(count - 1));
-    detail::check_capture_op_budget(stream, 2ull * count, acts, "fp8_linear");
+    detail::check_capture_op_budget(stream, (quantize ? 2ull : 1ull) * count, acts, "fp8_linear");
   }
   stream.run_batched([&] {
     for (uint32_t i = 0; i < count + slots - 1; ++i) {
       if (i < count) {
         const auto gp = gemm(i);
-        const uint32_t rows = gp.M / 2;
-        auto launch = make_row_launch(rows);
-        if (k % 256u) {
-          const uint32_t group = 256u / std::gcd(256u, k);
-          launch = {};
-          launch.grid = {rows, 1, 1, 1, 1};
-          launch.box = {rows % group ? rows : div_ceil(rows, group * kNumTpcCores) * group, 1, 1, 1, 1};
+        if (quantize) {
+          const auto q = TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M});
+          auto launch = detail::make_cacheline_row_launch(gp.M, {q});
+          launch.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
+          stream.tpc(*producer, {
+              TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, gp.M}),
+              q, TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})}, launch);
         }
-        launch.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
-        stream.tpc(split, {
-            TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, rows}),
-            TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M}),
-            TensorDesc::write(gp.addr_a + int64_t(sc_off), DType::FP32, {64, rows})}, launch);
         stream.gemm(gp);
       }
       if (i + 1 < slots) continue;
       const uint32_t t = i + 1 - slots;
       const auto gp = gemm(t);
-      const uint32_t rows = gp.M / 2;
+      const uint32_t rows = gp.M;
       const int64_t offset = int64_t(t * tile) * n * 2;
       const auto dst = TensorDesc::write(out + offset, DType::BF16, {n, rows});
       // Machine unrolling executes all four stores. Partition in groups
@@ -1528,9 +1530,13 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       lp.srfs = {SrfArg(add_bias ? (bias_dtype == DType::FP32 ? 4u : 2u) : 0u),
                  SrfArg(add_res ? 1u : 0u)};
       const auto ws = TensorDesc::read(scales, DType::FP32, {n});
-      stream.tpc(join, {
+      const auto rs = quantize
+          ? TensorDesc::read(slot(t) + int64_t(sc_off), DType::FP32, {64, rows})
+          : TensorDesc::read(x_scales + (scale_count == 1 ? 0 : int64_t(t * tile) * 4),
+                             DType::FP32, {1, scale_count == 1 ? 1u : rows});
+      stream.tpc(epilogue, {
           TensorDesc::read(gp.addr_c, DType::FP32, {n, gp.M}),
-          TensorDesc::read(gp.addr_a + int64_t(sc_off), DType::FP32, {64, rows}),
+          rs,
           ws, add_bias ? TensorDesc::read(bias, bias_dtype, {n}) : ws,
           add_res ? TensorDesc::read(residual + offset, DType::BF16, {n, rows}) : ws,
           dst}, lp);

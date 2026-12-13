@@ -2041,17 +2041,16 @@ void test_quantized_gather_slab_plan() {
 void test_fp8_linear_plan() {
   using gaudirt::ops::detail::plan_fp8_linear;
   constexpr size_t available = 48u << 20;
-  const auto one = plan_fp8_linear(1, 1792, 5120, available);
-  CHECK(one.slots == 1 && one.scale_offset == 10240 && one.acc_offset == 10496 &&
-            one.slot_bytes == 24832, "single-row activation and accumulator planes");
-  const auto many = plan_fp8_linear(513, 1792, 5120, available);
-  CHECK(many.slots == 2 && many.tile == 256 && many.slot_bytes == one.slot_bytes * 256,
-        "double buffering with one-row tail");
-  const auto odd = plan_fp8_linear(27, 144, 272, 2304);
-  CHECK(odd.tile == 1 && odd.slots == 1 && odd.slot_bytes == 2304,
-        "fit one aligned pair into the exact SRAM budget");
-  CHECK(expect_throws([] { plan_fp8_linear(27, 144, 272, 2303); }), "no SRAM spill");
-  CHECK(expect_throws([] { plan_fp8_linear(1, 128, 513, 65536); }), "MME K granularity");
+  const auto one = plan_fp8_linear(1, 1792, 5120, available, true);
+  CHECK(one.slots == 1 && one.scale_offset == 5120 && one.acc_offset == 5376 &&
+            one.slot_bytes == 12544, "single-plane row and accumulator");
+  const auto many = plan_fp8_linear(513, 1792, 5120, available, false);
+  CHECK(many.slots == 2 && many.tile == 512 && many.acc_offset == 0 &&
+            many.slot_bytes == 512 * 1792 * 4, "native FP8 requires only accumulators");
+  const auto odd = plan_fp8_linear(27, 144, 272, 1536, true);
+  CHECK(odd.tile == 1 && odd.slots == 1 && odd.slot_bytes == 1536, "exact SRAM budget");
+  CHECK(expect_throws([] { plan_fp8_linear(27, 144, 272, 1535, true); }), "no SRAM spill");
+  CHECK(expect_throws([] { plan_fp8_linear(1, 128, 513, 65536, false); }), "MME K granularity");
 }
 
 void test_indexing_plan() {

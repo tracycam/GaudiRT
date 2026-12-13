@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pack two FP8 planes into the M dimension. A power-of-two scale keeps
-// BF16 significands intact until the split. |x - round143(x)| <= 8 for
-// |x| <= 240, hence 16 * residual fits in FP8_143 without saturation.
+// Scale each BF16 row by a binary exponent before the one E4M3 rounding.
+// This producer writes a broadcast scale line per row into SRAM.
 #include "tpc_math_safe.h"
 
-void main(tensor x, tensor planes, tensor scales, float limit, float inv_limit) {
+void main(tensor x, tensor quantized, tensor scales, float limit, float inv_limit) {
   const int k = get_dim_size(x, 0), m = get_dim_size(x, 1);
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
   for (int r = begin[0]; r < end[0] && r < m; ++r) {
@@ -35,15 +34,9 @@ void main(tensor x, tensor planes, tensor scales, float limit, float inv_limit) 
     for (int j = 0; j < k; j += 256) {
       const bfloat128 u = v_bf16_ld_tnsr_b((int5){j, r}, x) * gain;
       const bfloat128 v = v_bf16_ld_tnsr_b((int5){j+128, r}, x) * gain;
-      const minifloat256 hi = convert_bfloat256_to_minifloat256(
+      const minifloat256 q = convert_bfloat256_to_minifloat256(
           (bfloat256){u, v}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
-      const bfloat256 back = convert_minifloat256_to_bfloat256(hi, SW_LINEAR);
-      const bfloat128 du = (u - back.v1) * (bfloat128)16.0f;
-      const bfloat128 dv = (v - back.v2) * (bfloat128)16.0f;
-      const minifloat256 lo = convert_bfloat256_to_minifloat256(
-          (bfloat256){du, dv}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
-      v_f8_st_tnsr((int5){j, r}, planes, hi);
-      v_f8_st_tnsr((int5){j, r+m}, planes, lo);
+      v_f8_st_tnsr((int5){j, r}, quantized, q);
     }
   }
 }
