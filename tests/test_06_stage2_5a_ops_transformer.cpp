@@ -4376,6 +4376,7 @@ void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, Kernel
 
   // 5i. Pure-VLIW row_topk (FP32 & BF16, largest & smallest, ties, +/-inf, non-128 tail)
   {
+    auto sram = dev.sram_arena();
     constexpr uint32_t rows = 9u, cols = 300u, k = 17u;
     std::vector<float> hx(rows * cols);
     for (uint32_t r = 0; r < rows; ++r) {
@@ -4397,7 +4398,7 @@ void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, Kernel
 
     bool ok = true;
     for (bool largest : {true, false}) {
-      row_topk(stream, cache, d_x.addr(), d_val.addr(), d_idx.addr(),
+      row_topk(stream, cache, sram, d_x.addr(), d_val.addr(), d_idx.addr(),
                rows, cols, k, DType::FP32, largest);
       stream.sync();
       std::vector<float> gv(rows * k);
@@ -4434,7 +4435,7 @@ void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, Kernel
       auto d_vbf = dev.alloc_hbm(rows * 8u * 2u);
       auto d_ibf = dev.alloc_hbm(rows * 8u * 4u);
       dev.copy_h2d(d_xbf.addr(), hx_bf.data(), hx_bf.size() * 2u);
-      row_topk(stream, cache, d_xbf.addr(), d_vbf.addr(), d_ibf.addr(),
+      row_topk(stream, cache, sram, d_xbf.addr(), d_vbf.addr(), d_ibf.addr(),
                rows, cols, 8u, DType::BF16, /*largest=*/true);
       stream.sync();
       std::vector<uint16_t> gv_bf(rows * 8u);

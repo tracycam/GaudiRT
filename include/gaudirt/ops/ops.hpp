@@ -354,7 +354,8 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
 // Per-row exact Top-K along the last dimension of [rows, cols] (BF16 or FP32):
 //   out_values  : [rows, k] (same dtype as in)
 //   out_indices : [rows, k] INT32 (deterministic smallest-index tie-breaking)
-void row_topk(Stream& stream, KernelCache& cache,
+// Returns peak temporary SRAM bytes for graph resource tracking.
+size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
               DType dtype = DType::FP32,

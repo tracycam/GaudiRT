@@ -369,7 +369,7 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
   stream.tpc(kern, {TensorDesc::write(out, DType::INT32, {words})}, lp);
 }
 
-void row_topk(Stream& stream, KernelCache& cache,
+size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
               DType dtype, bool largest) {
@@ -396,6 +396,81 @@ void row_topk(Stream& stream, KernelCache& cache,
   stream.require_disjoint(out_values, static_cast<size_t>(val_bytes),
                           out_indices, static_cast<size_t>(idx_bytes));
 
+  if (!k || !rows) return 0u;
+
+  // Short selections cost fewer launches with the streaming reducer. For
+  // wide FP32 selections a 32 KiB local tile holds up to 4096 key/id pairs.
+  if (dtype == DType::FP32 && k >= 64u && k <= 4096u && cols > 64u) {
+    const uint32_t leaves = div_ceil(cols, 64u);
+    uint32_t capacity = 64u;
+    while (capacity < k) capacity *= 2u;
+    const size_t stride = static_cast<size_t>(div_ceil(cols, capacity)) * capacity;
+    const size_t row_bytes = 4u * sizeof(uint32_t) * stride;
+    const size_t free = sram.remaining() & ~size_t{255u};
+    if (row_bytes > free) throw std::invalid_argument("row_topk: row exceeds SRAM capacity");
+    const uint32_t batch = std::min<size_t>(rows, free / row_bytes);
+    const size_t bytes = row_bytes * batch;
+    const size_t mark = sram.mark();
+    struct Restore {
+      SramArena& arena;
+      size_t mark;
+      ~Restore() { arena.restore(mark); }
+    } restore{sram, mark};
+    const AddrRef base = sram.alloc(bytes, 256u);
+    const AddrRef key[] = {base, base + bytes / 2};
+    const AddrRef idx[] = {base + bytes / 4, base + 3 * bytes / 4};
+    const auto& sort = cache.load_aot("common/topk_leaves");
+    const auto& merge = cache.load_aot("common/topk_merge");
+    const SrfArg flip(largest ? 0xffffffffu : 0u);
+    stream.run_batched([&] {
+      for (uint32_t r = 0; r < rows; r += batch) {
+        const uint32_t nr = std::min(batch, rows - r);
+        uint32_t count = leaves, width = 64u, slot = 0u;
+        auto lp = make_2d_tile_launch(count, nr);
+        lp.srfs = {flip};
+        stream.tpc(sort, {
+            TensorDesc::read(in + 4ll * r * cols, dtype, {cols, nr}),
+            TensorDesc::write(key[slot], DType::INT32, {count * width, nr}),
+            TensorDesc::write(idx[slot], DType::INT32, {count * width, nr})}, lp);
+        while (count > 1u) {
+          const uint32_t groups = div_ceil(count, 2u);
+          const uint32_t keep = std::min(2u * width, capacity);
+          const bool last = groups == 1u;
+          const uint32_t n = last ? k : groups * keep;
+          const int64_t offset = 4ll * r * k;
+          const auto values = TensorDesc::write(last ? out_values + offset : key[slot ^ 1u],
+                                                last ? dtype : DType::INT32, {n, nr});
+          const auto indices = TensorDesc::write(last ? out_indices + offset : idx[slot ^ 1u],
+                                                 DType::INT32, {n, nr});
+          lp = make_2d_tile_launch(groups, nr);
+          // A row boundary can split a cache line for uneven K or
+          // sliced outputs. Keep both sides of such a line on one core.
+          const auto aligned = [](AddrRef a) {
+            return ((a.is_patched() ? a.patch_offset : a.addr) & 255u) == 0;
+          };
+          if (last && (!aligned(out_values + offset) || !aligned(out_indices + offset))) {
+            lp.box = lp.grid;
+            lp.enable_two_boxes = false;
+          } else if (last && k % 64u) {
+            const auto rows_lp = make_cacheline_row_launch(nr, {values, indices});
+            lp = {};
+            lp.grid = {1u, nr, 1u, 1u, 1u};
+            lp.box = {1u, rows_lp.box[0], 1u, 1u, 1u};
+          }
+          lp.srfs = {SrfArg(width / 64u), SrfArg(keep / 64u), SrfArg(last ? 1u : 0u), flip};
+          stream.tpc(merge, {
+              TensorDesc::read(key[slot], DType::INT32, {count * width, nr}),
+              TensorDesc::read(idx[slot], DType::INT32, {count * width, nr}),
+              values, indices}, lp);
+          slot ^= 1u;
+          count = groups;
+          width = keep;
+        }
+      }
+    });
+    return bytes;
+  }
+
   const std::string key = "idx_row_topk_" + dtype_tag(dtype) +
                           (largest ? "_max" : "_min");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
@@ -407,6 +482,7 @@ void row_topk(Stream& stream, KernelCache& cache,
   const TensorDesc idx_desc = TensorDesc::write(out_indices, DType::INT32, {k, rows});
   const TpcLaunchParams lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
   stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
+  return 0u;
 }
 
 }  // namespace gaudirt::ops
