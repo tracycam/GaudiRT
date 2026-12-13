@@ -1,118 +1,69 @@
 // SPDX-License-Identifier: Apache-2.0
-// 24-core SRAM K-block scale-accumulate + fused final bias/residual/BF16 epilogue for Block-FP8 Linear.
-//   partial_f32 : {N, cm} FP32 (SRAM, output of 2xMME K-block GEMM)
-//   acc_f32     : {N, cm} FP32 (SRAM, running FP32 accumulator across K-blocks)
-//   x_scale     : {x_sc_stride, cm} FP32 (SRAM)
-//   w_scale     : {ceil(K/128), ceil(N/block_n)} FP32 (HBM)
-//   bias        : {N} BF16 or FP32 (ignored unless is_last && has_bias)
-//   residual    : {N, cm} BF16 (ignored unless is_last && has_res)
-//   out_bf16    : {N, cm} BF16 (written only when is_last)
-// Flags: bit0=is_first, bit1=is_last, bit2=has_bias, bit3=bias_is_f32, bit4=has_res.
-// 24 cores partition (row, 128-col chunk) so every core owns disjoint 256B BF16 / 512B FP32 CLs.
+// Batched MME products [block, row, column] live in SRAM. Each TPC
+// owns 128 output columns, reducing K blocks in order in FP32 registers.
 #include "tpc_math_safe.h"
 
-void main(tensor partial_f32, tensor acc_f32, tensor x_scale, tensor w_scale,
-          tensor bias, tensor residual, tensor out_bf16,
-          int cm, int N, int kb, int block_n, int flags) {
-  const int wid = get_index_space_offset()[0];
-  const int n_chunks = (N + 127) >> 7;
-  const int is_first = (flags & 1);
-  const int is_last  = (flags & 2);
-  const int has_bias = (flags & 4);
-  const int bias_f32 = (flags & 8);
-  const int has_res  = (flags & 16);
-  const uint64 lanes = read_lane_id_4b_b();
-
-  int r = 0;
-  int chunk = wid;
-  while (chunk >= n_chunks) {
-    chunk -= n_chunks;
-    ++r;
+static inline float64 weight_scales(tensor scales, int kb, int col, int width, int block_n) {
+  int b = col / block_n;
+  float64 result = v_f32_ld_g(gen_addr((int5){kb, b, 0, 0, 0}, scales));
+  unsigned boundary = (unsigned)block_n - (unsigned)(col - b * block_n);
+  for (; boundary < (unsigned)width; boundary += (unsigned)block_n) {
+    ++b;
+    float64 next = v_f32_ld_g(gen_addr((int5){kb, b, 0, 0, 0}, scales));
+    result = v_f32_sel_less_u32_b(read_lane_id_4b_b(), boundary, result, next);
   }
-  while (r < cm) {
-    const int n0 = chunk << 7;
-    const int valid_n = s_i32_min(128, N - n0);
+  return result;
+}
 
-    const float sx = s_f32_ld_g(gen_addr((int5){kb, r, 0, 0, 0}, x_scale));
-    float64 p0 = v_f32_ld_tnsr_b((int5){n0, r, 0, 0, 0}, partial_f32);
-    float64 p1 = (valid_n > 64) ? v_f32_ld_tnsr_b((int5){n0 + 64, r, 0, 0, 0}, partial_f32) : (float64)0.0f;
-
-    // Fast path for standard block_n == 128 (or 64-aligned): scalar broadcast per 64 lanes.
-    float64 sc0, sc1;
-    if (block_n == 128) {
-      const float sw = s_f32_ld_g(gen_addr((int5){kb, chunk, 0, 0, 0}, w_scale));
-      sc0 = (float64)(sx * sw);
-      sc1 = sc0;
-    } else if ((block_n & 63) == 0) {
-      const float sw0 = s_f32_ld_g(gen_addr((int5){kb, n0 / block_n, 0, 0, 0}, w_scale));
-      sc0 = (float64)(sx * sw0);
-      if (valid_n > 64) {
-        const float sw1 = s_f32_ld_g(gen_addr((int5){kb, (n0 + 64) / block_n, 0, 0, 0}, w_scale));
-        sc1 = (float64)(sx * sw1);
+void main(tensor partial, tensor x_scale, tensor w_scale, tensor bias,
+          tensor residual, tensor out, int block_n, int flags, int first_col) {
+  int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
+  const int blocks = get_dim_size(partial, 2);
+  const int n = get_dim_size(out, 0);
+  for (int row = begin[1]; row < end[1]; ++row) {
+    for (int chunk = begin[0]; chunk < end[0]; ++chunk) {
+      int local_col = chunk * 128, col = first_col + local_col;
+      int width = s_i32_min(n - col, 128);
+      float64 lo = 0, hi = 0;
+      // Vector broadcasts avoid the blocking scalar load scoreboard.
+      if (block_n == 128) {
+        for (int kb = 0; kb < blocks; ++kb) {
+          float64 sx = v_f32_ld_g(gen_addr((int5){kb, row, 0, 0, 0}, x_scale));
+          float64 sw = v_f32_ld_g(gen_addr((int5){kb, col >> 7, 0, 0, 0}, w_scale));
+          float64 factor = sx * sw;
+          lo = v_f32_mac_b(v_f32_ld_tnsr_b((int5){local_col, row, kb, 0, 0}, partial), factor, lo, 0);
+          hi = v_f32_mac_b(v_f32_ld_tnsr_b((int5){local_col + 64, row, kb, 0, 0}, partial), factor, hi, 0);
+        }
       } else {
-        sc1 = (float64)0.0f;
-      }
-    } else {
-      sc0 = (float64)0.0f;
-      sc1 = (float64)0.0f;
-      for (int i = 0; i < s_i32_min(64, valid_n); ++i) {
-        const float sw = s_f32_ld_g(gen_addr((int5){kb, (n0 + i) / block_n, 0, 0, 0}, w_scale));
-        sc0 = v_f32_sel_eq_u32_b(lanes, (unsigned)i, (float64)(sx * sw), sc0);
-      }
-      for (int i = 64; i < valid_n; ++i) {
-        const float sw = s_f32_ld_g(gen_addr((int5){kb, (n0 + i) / block_n, 0, 0, 0}, w_scale));
-        sc1 = v_f32_sel_eq_u32_b(lanes, (unsigned)(i - 64), (float64)(sx * sw), sc1);
-      }
-    }
-
-    float64 a0, a1;
-    if (is_first) {
-      a0 = p0 * sc0;
-      a1 = p1 * sc1;
-    } else {
-      a0 = v_f32_ld_tnsr_b((int5){n0, r, 0, 0, 0}, acc_f32);
-      a1 = (valid_n > 64) ? v_f32_ld_tnsr_b((int5){n0 + 64, r, 0, 0, 0}, acc_f32) : (float64)0.0f;
-      a0 = v_f32_mac_b(p0, sc0, a0, 0);
-      a1 = v_f32_mac_b(p1, sc1, a1, 0);
-    }
-
-    if (!is_last) {
-      v_f32_st_tnsr((int5){n0, r, 0, 0, 0}, acc_f32, a0);
-      if (valid_n > 64) {
-        v_f32_st_tnsr((int5){n0 + 64, r, 0, 0, 0}, acc_f32, a1);
-      }
-    } else {
-      if (has_bias) {
-        if (bias_f32) {
-          a0 = a0 + v_f32_ld_tnsr_b((int5){n0, 0, 0, 0, 0}, bias);
-          if (valid_n > 64) {
-            a1 = a1 + v_f32_ld_tnsr_b((int5){n0 + 64, 0, 0, 0, 0}, bias);
+        for (int kb = 0; kb < blocks; ++kb) {
+          float64 sx = v_f32_ld_g(gen_addr((int5){kb, row, 0, 0, 0}, x_scale));
+          float64 s0 = weight_scales(w_scale, kb, col, s_i32_min(64, width), block_n) * sx;
+          lo = v_f32_mac_b(v_f32_ld_tnsr_b((int5){local_col, row, kb, 0, 0}, partial), s0, lo, 0);
+          if (width > 64) {
+            float64 s1 = weight_scales(w_scale, kb, col + 64, width - 64, block_n) * sx;
+            hi = v_f32_mac_b(v_f32_ld_tnsr_b((int5){local_col + 64, row, kb, 0, 0}, partial), s1, hi, 0);
           }
-        } else {
-          bfloat128 b = v_bf16_ld_tnsr_b((int5){n0, 0, 0, 0, 0}, bias);
-          float128 bf = convert_bfloat128_to_float128(b, SW_LINEAR);
-          a0 = a0 + bf.v1;
-          a1 = a1 + bf.v2;
         }
       }
-      if (has_res) {
-        bfloat128 rv = v_bf16_ld_tnsr_b((int5){n0, r, 0, 0, 0}, residual);
-        float128 rf = convert_bfloat128_to_float128(rv, SW_LINEAR);
-        a0 = a0 + rf.v1;
-        a1 = a1 + rf.v2;
+      if (flags & 1) {
+        if (flags & 2) {
+          lo += v_f32_ld_tnsr_b((int5){col, 0, 0, 0, 0}, bias);
+          if (width > 64) hi += v_f32_ld_tnsr_b((int5){col + 64, 0, 0, 0, 0}, bias);
+        } else {
+          float128 b = convert_bfloat128_to_float128(
+              v_bf16_ld_tnsr_b((int5){col, 0, 0, 0, 0}, bias), SW_LINEAR);
+          lo += b.v1;
+          hi += b.v2;
+        }
       }
-      bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_LINEAR | SW_RHNE);
-      if (valid_n >= 128) {
-        v_bf16_st_tnsr((int5){n0, r, 0, 0, 0}, out_bf16, ob);
-      } else {
-        v_bf16_st_tnsr_partial((int5){n0, r, 0, 0, 0}, out_bf16, ob, (char)(valid_n - 1), 0);
+      int5 p = {col, row, 0, 0, 0};
+      if (flags & 4) {
+        float128 res = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(p, residual), SW_LINEAR);
+        lo += res.v1;
+        hi += res.v2;
       }
-    }
-
-    chunk += 24;
-    while (chunk >= n_chunks) {
-      chunk -= n_chunks;
-      ++r;
+      bfloat128 y = convert_float128_to_bfloat128((float128){lo, hi}, SW_LINEAR | SW_RHNE);
+      v_bf16_st_tnsr_partial(p, out, y, (char)(width - 1), 0);
     }
   }
 }

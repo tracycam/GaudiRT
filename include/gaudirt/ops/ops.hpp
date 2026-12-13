@@ -435,8 +435,8 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
 //   bias     : [N] bias_dtype (AddrRef{} if unused)
 //   residual : [M, N] BF16 (AddrRef{} if unused)
 //   out_bf16 : [M, N] BF16
-// Dispatches M <= 16 to single-launch 24xTPC VPU streaming (256B sequential HBM loads) and
-// M > 16 to 48 MiB SRAM-tiled K-blocked 2xMME FP8_143 + 24xTPC block-scale accumulation.
+// K must be divisible by 16. Batch 128-wide K slices on the MME and
+// reduce their scaled products on the TPC, keeping intermediates in SRAM.
 // Returns the peak SRAM reservation in bytes.
 size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale,

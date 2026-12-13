@@ -2040,6 +2040,15 @@ void test_quantized_gather_slab_plan() {
 
 void test_fp8_linear_plan() {
   using gaudirt::ops::detail::plan_fp8_linear;
+  using gaudirt::ops::detail::plan_block_fp8;
+  const auto block = plan_block_fp8(1, 257, 272, 3840);
+  CHECK(block.tile == 1 && block.columns == 256 && block.blocks == 3 &&
+            block.partial_offset == 768 && block.bytes == 3840, "packed block workspace");
+  CHECK(expect_throws([] { plan_block_fp8(1, 257, 272, 3839); }), "no block SRAM spill");
+  CHECK(expect_throws([] { plan_block_fp8(1, 257, 271, 8192); }), "block K granularity");
+  const auto wide = plan_block_fp8(512, 12288, 4096, 48u << 20);
+  CHECK(wide.tile == 256 && wide.columns == 1280 && wide.scale_stride == 64 &&
+            wide.bytes <= (48u << 20), "reuse full MME height across column tiles");
   constexpr size_t available = 48u << 20;
   const auto one = plan_fp8_linear(1, 1792, 5120, available, true);
   CHECK(one.slots == 1 && one.scale_offset == 5120 && one.acc_offset == 5376 &&
