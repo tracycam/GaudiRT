@@ -347,6 +347,10 @@ void i64_cmp(Stream& stream, KernelCache& cache,
              uint32_t num_elems, IntCmpOp op,
              bool b_is_scalar = false, int64_t b_scalar = 0);
 
+// Integer progression, with the result stored as signed 32- or 64-bit words.
+void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
+                    uint32_t count, int64_t start, int64_t step, bool wide);
+
 // Per-row exact Top-K along the last dimension of [rows, cols] (BF16 or FP32):
 //   out_values  : [rows, k] (same dtype as in)
 //   out_indices : [rows, k] INT32 (deterministic smallest-index tie-breaking)

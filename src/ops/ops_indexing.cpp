@@ -349,6 +349,26 @@ void cummax_last_dim(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
 }
 
+void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
+                    uint32_t count, int64_t start, int64_t step, bool wide) {
+  if (step == 0 || count > (0x7fffffffu >> static_cast<unsigned>(wide))) {
+    throw std::invalid_argument("integer_arange: invalid step or count");
+  }
+  if (!count) return;
+  if (!has_addr(out)) throw std::invalid_argument("integer_arange: null output");
+  const uint32_t words = wide ? count * 2u : count;
+  const auto& kern = cache.load_aot(wide ? "common/arange_i64" : "common/arange_i32");
+  auto lp = detail::make_row_launch(div_ceil(words, 64u));
+  if ((out.is_patched() ? out.patch_offset : out.addr) % 256u) {
+    lp.box = lp.grid;
+    lp.enable_two_boxes = false;
+  }
+  lp.srfs = {SrfArg(static_cast<uint32_t>(start)), SrfArg(static_cast<uint32_t>(step)),
+             SrfArg(static_cast<uint32_t>(static_cast<uint64_t>(start) >> 32)),
+             SrfArg(static_cast<uint32_t>(static_cast<uint64_t>(step) >> 32))};
+  stream.tpc(kern, {TensorDesc::write(out, DType::INT32, {words})}, lp);
+}
+
 void row_topk(Stream& stream, KernelCache& cache,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
