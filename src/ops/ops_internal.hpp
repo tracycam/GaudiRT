@@ -22,6 +22,21 @@ inline constexpr uint32_t kNumTpcCores = 24u;
 inline constexpr uint32_t kMaxTpcDimI32 =
     static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
 
+// Tile schedules allocate their entire working set before the first launch.
+// Report that reservation (including alignment), then return it on all exits.
+class SramReservation {
+ public:
+  explicit SramReservation(SramArena& arena) : arena_(arena), mark_(arena.mark()) {}
+  ~SramReservation() { arena_.restore(mark_); }
+  SramReservation(const SramReservation&) = delete;
+  SramReservation& operator=(const SramReservation&) = delete;
+  size_t bytes() const { return arena_.used() - mark_; }
+
+ private:
+  SramArena& arena_;
+  size_t mark_;
+};
+
 inline bool has_addr(const AddrRef& r) {
   return r.addr != 0ull || r.is_patched();
 }

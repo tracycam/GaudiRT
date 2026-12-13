@@ -155,12 +155,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
       dyn.enabled ? &cache.load_aot("attention/kv_gather_paged_bf16")
                   : (is_paged ? &cache.load_aot("attention/kv_gather_3d_bf16") : nullptr);
 
-  const size_t sram_mark = sram.mark();
-  struct SramGuard {
-    SramArena& arena;
-    size_t mark;
-    ~SramGuard() { arena.restore(mark); }
-  } guard{sram, sram_mark};
+  detail::SramReservation reservation(sram);
 
   const uint32_t d = cfg.head_dim;
   const uint32_t tk = plan.tile_k;
@@ -1224,7 +1219,7 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
              lp);
 }
 
-void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale,
                       AddrRef bias, AddrRef residual, AddrRef out_bf16,
                       uint32_t M, uint32_t N, uint32_t K,
@@ -1248,7 +1243,7 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   if (bias_dtype != DType::BF16 && bias_dtype != DType::FP32) {
     throw std::invalid_argument("block_fp8_linear: bias_dtype must be BF16 or FP32");
   }
-  if (M == 0u || N == 0u || K == 0u) return;
+  if (M == 0u || N == 0u || K == 0u) return 0;
 
   const bool has_bias = has_addr(bias);
   const bool has_res  = has_addr(residual);
@@ -1306,12 +1301,7 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
     throw std::runtime_error("block_fp8_linear: single row exceeds remaining 48 MiB SRAM");
   }
 
-  const size_t mark = sram.mark();
-  struct SramGuard {
-    SramArena& arena;
-    size_t m;
-    ~SramGuard() { arena.restore(m); }
-  } guard{sram, mark};
+  detail::SramReservation reservation(sram);
 
   const size_t sram_bytes = tile_sram_bytes(tile_m);
   const SramSlice sram_base = sram.alloc(sram_bytes, 256u);
@@ -1431,6 +1421,7 @@ void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
     }
   }
   });
+  return reservation.bytes();
 }
 
 // Channel-scaled FP8_143 [N,K] weights. For native FP8_143 [M,K] X,
@@ -1465,12 +1456,7 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   const auto [tile, slots, sc_off, acc_off, slot_bytes] =
       detail::plan_fp8_linear(m, n, k, sram.remaining(), quantize);
   const size_t workspace = slots * slot_bytes;
-  const size_t mark = sram.mark();
-  struct Restore {
-    SramArena& arena;
-    size_t mark;
-    ~Restore() { arena.restore(mark); }
-  } guard{sram, mark};
+  detail::SramReservation reservation(sram);
   const AddrRef base(sram.alloc(workspace, 256u));
   const auto* producer = quantize ? &cache.load_aot("quant/fp8_pow2_quant_bf16") : nullptr;
   const TpcKernel& epilogue = cache.load_aot("quant/fp8_linear_epilogue");
@@ -1542,7 +1528,7 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
           dst}, lp);
     }
   });
-  return workspace;
+  return reservation.bytes();
 }
 
 void stream_mix_combine(Stream& stream, KernelCache& cache,
@@ -1694,7 +1680,7 @@ void stream_mix_sinkhorn(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {m_desc, s_desc, b_desc, pre_desc, post_desc, comb_desc}, lp);
 }
 
-void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
+size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
                       AddrRef x_bf16, AddrRef proj_weight_f32,
                       AddrRef scale_f32, AddrRef base_f32,
                       AddrRef out_pre, AddrRef out_post, AddrRef out_comb,
@@ -1720,7 +1706,7 @@ void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       !has_addr(base_f32) || !has_addr(out_pre) || !has_addr(out_post) || !has_addr(out_comb)) {
     throw std::invalid_argument("stream_mix_stats: null device address");
   }
-  if (num_tokens == 0u) return;
+  if (num_tokens == 0u) return 0;
 
   const uint32_t D = static_cast<uint32_t>(D64);
   const uint32_t C = (2u + num_streams) * num_streams;
@@ -1752,12 +1738,7 @@ void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   const size_t avail_sram = sram.remaining() & ~size_t{255u};
   auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
 
-  const size_t mark = sram.mark();
-  struct SramGuard {
-    SramArena& arena;
-    size_t m;
-    ~SramGuard() { arena.restore(m); }
-  } guard{sram, mark};
+  detail::SramReservation reservation(sram);
 
   const TpcKernel& k_proj = cache.load_aot("common/stream_mix_proj_f32");
   const TpcKernel& k_sink = cache.load_aot("common/stream_mix_sinkhorn_f32");
@@ -1859,7 +1840,7 @@ void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
           }
         }
       });
-      return;
+      return reservation.bytes();
     }
   }
 
@@ -1921,6 +1902,7 @@ void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       }
     }
   });
+  return reservation.bytes();
 }
 
 void gated_norm_residual(Stream& stream, KernelCache& cache,
@@ -2111,7 +2093,7 @@ void rotary_pos_tail(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {x_desc, f_desc, p_desc, o_desc}, lp);
 }
 
-void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                               AddrRef q,
                               AddrRef k_cache_a, AddrRef indices_a, AddrRef lengths_a,
                               AddrRef k_cache_b, AddrRef indices_b, AddrRef lengths_b,
@@ -2121,7 +2103,7 @@ void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sra
                               uint32_t num_slots_b, uint32_t k_b,
                               float scale) {
   const char* where = "sparse_kv_attention_sram";
-  if (num_tokens == 0u) return;
+  if (num_tokens == 0u) return 0;
   check_tpc_dim_i32(num_tokens, where, "num_tokens");
   check_tpc_dim_i32(num_q_heads, where, "num_q_heads");
   check_tpc_dim_i32(head_dim, where, "head_dim");
@@ -2200,12 +2182,7 @@ void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sra
   const size_t slot_probs_bytes  = align256(static_cast<size_t>(tile_t) * probs_tok_bytes);
   const size_t slot_bytes = slot_kv_bytes + slot_mask_bytes + slot_scores_bytes + slot_probs_bytes;
 
-  const size_t mark = sram.mark();
-  struct SramGuard {
-    SramArena& arena;
-    size_t m;
-    ~SramGuard() { arena.restore(m); }
-  } guard{sram, mark};
+  detail::SramReservation reservation(sram);
 
   const SramSlice sram_buf = sram.alloc(slot_bytes * num_slots, 256u);
   const AddrRef slot_base[2] = {
@@ -2391,6 +2368,7 @@ void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sra
       });
     }
   }
+  return reservation.bytes();
 }
 
 void kv_store_inplace(Stream& stream, KernelCache& cache,
@@ -3109,7 +3087,7 @@ size_t CompiledAttention::total_patched_blob_bytes() const {
   return s;
 }
 
-void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                   AddrRef x, AddrRef gamma,
                   AddrRef w_gate_up_fp8, AddrRef w_gate_up_scale,
                   AddrRef w_down_fp8, AddrRef w_down_scale,
@@ -3232,12 +3210,7 @@ void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
     check_capture_attention_budget(stream, need_tpc, need_mme, "fp8_mlp_sram");
   }
 
-  const size_t sram_mark = sram.mark();
-  struct SramGuard {
-    SramArena& arena;
-    size_t mark;
-    ~SramGuard() { arena.restore(mark); }
-  } guard{sram, sram_mark};
+  detail::SramReservation reservation(sram);
 
   const size_t sb = slot_bytes_for(tile_m);
   const MlpSlot s0 = build_slot(AddrRef(sram.alloc(sb, 256u)), tile_m);
@@ -3314,6 +3287,7 @@ void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
     if (p + 3u < num_tiles) emit_stageA(offs[p + 3u], lens[p + 3u], slot_for(p + 3u));
   }
   });
+  return reservation.bytes();
 }
 
 namespace {

@@ -428,7 +428,8 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
 //   out_bf16 : [M, N] BF16
 // Dispatches M <= 16 to single-launch 24xTPC VPU streaming (256B sequential HBM loads) and
 // M > 16 to 48 MiB SRAM-tiled K-blocked 2xMME FP8_143 + 24xTPC block-scale accumulation.
-void block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
+// Returns the peak SRAM reservation in bytes.
+size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
                       AddrRef x_bf16, AddrRef w_fp8, AddrRef w_scale,
                       AddrRef bias, AddrRef residual, AddrRef out_bf16,
                       uint32_t M, uint32_t N, uint32_t K,
@@ -468,7 +469,8 @@ void stream_mix_sinkhorn(Stream& stream, KernelCache& cache,
                          uint32_t sinkhorn_iters = 20u,
                          float eps = 1e-6f);
 
-void stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
+// Returns the peak SRAM reservation in bytes.
+size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
                       AddrRef x_bf16, AddrRef proj_weight_f32,
                       AddrRef scale_f32, AddrRef base_f32,
                       AddrRef out_pre, AddrRef out_post, AddrRef out_comb,
@@ -529,7 +531,8 @@ void rotary_pos_tail(Stream& stream, KernelCache& cache,
 //   lengths_b : optional [T] INT32 (AddrRef{} disables)
 //   attn_sink : optional [H_q] FP32 (AddrRef{} disables; adds exp(attn_sink[h] - m) to denominator)
 //   out       : [T, H_q, D] BF16
-void sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+// Returns the peak SRAM reservation in bytes.
+size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                               AddrRef q,
                               AddrRef k_cache_a, AddrRef indices_a, AddrRef lengths_a,
                               AddrRef k_cache_b, AddrRef indices_b, AddrRef lengths_b,
@@ -714,7 +717,8 @@ class CompiledAttention {
 // Uses 1-slot SRAM for small rows (<= 256) and 2-slot software-pipelined MME || TPC
 // Ping-Pong in SRAM for rows > 256; SramArena mark is cleanly restored on return.
 // Pass AddrRef{} for unused `residual`. Works identically in Eager, Capture & PatchSlot.
-void fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+// Returns the peak SRAM reservation in bytes.
+size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                   AddrRef x, AddrRef gamma,
                   AddrRef w_gate_up_fp8, AddrRef w_gate_up_scale,
                   AddrRef w_down_fp8, AddrRef w_down_scale,
