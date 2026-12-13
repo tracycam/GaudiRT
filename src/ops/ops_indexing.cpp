@@ -52,6 +52,23 @@ TensorDesc make_indices_2d_desc(AddrRef indices, uint32_t cols, uint32_t rows,
       : TensorDesc::read(indices, DType::INT32, {cols, rows});
 }
 
+// Disjoint output cache lines are the unit of parallelism. In a ragged
+// matrix the last and first columns of adjacent rows can share a line.
+TpcLaunchParams gather_launch(AddrRef dst, const TensorDesc& out, uint32_t rows,
+                              uint32_t cols, uint32_t line_elems) {
+  const bool aligned = ((dst.is_patched() ? dst.patch_offset : dst.addr) & 255u) == 0;
+  if (aligned && (rows == 1u || cols % line_elems == 0u)) {
+    auto lp = make_2d_tile_launch(div_ceil(cols, line_elems), rows);
+    lp.grid[0] = cols;
+    lp.box[0] *= line_elems;
+    return lp;
+  }
+  TpcLaunchParams lp{};
+  lp.grid = {cols, rows, 1u, 1u, 1u};
+  lp.box = {cols, aligned ? make_cacheline_row_launch(rows, {out}).box[0] : rows, 1u, 1u, 1u};
+  return lp;
+}
+
 }  // namespace
 
 void row_gather(Stream& stream, KernelCache& cache,
@@ -133,7 +150,7 @@ void row_gather(Stream& stream, KernelCache& cache,
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
     return vliw::emit_row_gather_strided_i32_vliw(indices_are_i64, skip_negative, rshift_i32);
   });
-  TpcLaunchParams lp = make_cacheline_row_launch(num_out_rows, {out_desc});
+  auto lp = gather_launch(out, out_desc, num_out_rows, row_elems, elems_per_vec);
   lp.srfs = {SrfArg(src_col_stride)};
   stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
 }
@@ -213,7 +230,7 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   check_tpc_dim_i32(rows, "gather_dim1", "rows");
   check_tpc_dim_i32(src_cols, "gather_dim1", "src_cols");
   check_tpc_dim_i32(out_cols, "gather_dim1", "out_cols");
-  (void)check_indexing_dtype_elems_per_vec(dtype, "gather_dim1");
+  const auto elems_per_vec = check_indexing_dtype_elems_per_vec(dtype, "gather_dim1");
   if (!has_addr(src) || !has_addr(indices) || !has_addr(out)) {
     throw std::invalid_argument("gather_dim1: null device address");
   }
@@ -235,7 +252,7 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   const TensorDesc src_desc = TensorDesc::read(src, dtype, {src_cols, rows});
   const TensorDesc idx_desc = make_indices_2d_desc(indices, out_cols, rows, indices_are_i64);
   const TensorDesc out_desc = TensorDesc::write(out, dtype, {out_cols, rows});
-  const TpcLaunchParams lp = make_cacheline_row_launch(rows, {out_desc});
+  const auto lp = gather_launch(out, out_desc, rows, out_cols, elems_per_vec);
   stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
 }
 

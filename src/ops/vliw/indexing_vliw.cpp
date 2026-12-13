@@ -226,8 +226,11 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
   constexpr IReg kISrc{4};
   constexpr IReg kIOut{5};
   p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
-  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
-  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.s_mov_irf_dim(kSCBegin, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSCEnd, kIEnd, 0u);
+  p.s_min_i32(kSCEnd, kSCEnd, kSCols);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 1u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 1u);
   p.s_min_i32(kSREnd, kSREnd, kSRows);
 
   p.set_indx_imm(kIIdx, 0x1fu, 0u);
@@ -243,9 +246,9 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
                      indices_are_i64, skip_negative, lbl_next, lbl_oob);
 
   p.set_indx(kISrc, 0x02u, kSIdx);
-  p.s_mov_i32_imm(kSSrcC, 0u);
+  p.s_mul_i32(kSSrcC, kSCBegin, kSStride);
   {
-    const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 1, LoopCmp::Lt);
+    const LoopHandle col_loop = p.loop_begin_rri(kSCBegin, kSCEnd, 1, LoopCmp::Lt);
     p.set_indx(kISrc, 0x01u, kSSrcC);
     p.set_indx(kIOut, 0x01u, kLoopS1);
     p.gen_addr(AdReg{0}, 0u, kISrc);
@@ -262,7 +265,7 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
 
   p.bind(lbl_oob);
   {
-    const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 1, LoopCmp::Lt);
+    const LoopHandle col_loop = p.loop_begin_rri(kSCBegin, kSCEnd, 1, LoopCmp::Lt);
     p.set_indx(kIOut, 0x01u, kLoopS1);
     p.gen_addr(AdReg{1}, 2u, kIOut);
     p.st_g(AdReg{1}, kSZero);
@@ -363,8 +366,11 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
   constexpr IReg kISrc{4};
   constexpr IReg kIOut{5};
   p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
-  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
-  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.s_mov_irf_dim(kSCBegin, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSCEnd, kIEnd, 0u);
+  p.s_min_i32(kSCEnd, kSCEnd, kSCols);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 1u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 1u);
   p.s_min_i32(kSREnd, kSREnd, kSRows);
 
   p.set_indx_imm(kIIdx, 0x1fu, 0u);
@@ -377,7 +383,7 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
   p.set_indx(kIIdx, indices_are_i64 ? 0x04u : 0x02u, kLoopS0);
 
   {
-    const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 1, LoopCmp::Lt);
+    const LoopHandle col_loop = p.loop_begin_rri(kSCBegin, kSCEnd, 1, LoopCmp::Lt);
     const Label lbl_oob = p.create_label();
     const Label lbl_done = p.create_label();
 
