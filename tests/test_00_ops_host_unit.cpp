@@ -2047,6 +2047,8 @@ void test_indexing_plan() {
   CHECK(!fixed_line_aligned(gaudirt::AddrRef{256, 1, 1, 0}), "unknown replay alignment");
   const auto p = plan_topk(25, 131072, 512, DType::FP32, 0, 48 * mib);
   CHECK(p.batch == 24 && p.bytes == 48 * mib && p.launches == 12, "budget per SRAM batch");
+  const auto half = plan_topk(25, 131072, 512, DType::BF16, 0, 48 * mib);
+  CHECK(half.bytes == p.bytes && half.launches == p.launches, "BF16 shares 32-bit keys");
   CHECK(!plan_topk(1, 131072, 512, DType::FP32, 0, 0).bytes, "stream without SRAM");
   CHECK(!plan_topk(1, 131072, 512, DType::FP32, 4, 2 * mib).bytes, "alignment overhead");
   CHECK(!plan_topk(1, 1u << 30, 512, DType::FP32, 0, SIZE_MAX).bytes, "index packing limit");

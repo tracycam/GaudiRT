@@ -450,6 +450,7 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
     const auto& sort = cache.load_aot("common/topk_leaves");
     const auto& merge = cache.load_aot("common/topk_merge");
     const SrfArg flip(largest ? 0xffffffffu : 0u);
+    const SrfArg bf16(dtype == DType::BF16 ? 1u : 0u);
     stream.run_batched([&] {
       for (uint32_t r = 0; r < rows; r += batch) {
         // Segment boundaries must not split the live SRAM runs of a batch.
@@ -457,9 +458,9 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
         const uint32_t nr = std::min(batch, rows - r);
         uint32_t count = leaves, width = 64u, slot = 0u;
         auto lp = make_2d_tile_launch(count, nr);
-        lp.srfs = {flip};
+        lp.srfs = {flip, bf16};
         stream.tpc(sort, {
-            TensorDesc::read(in + 4ll * r * cols, dtype, {cols, nr}),
+            TensorDesc::read(in + static_cast<int64_t>(r) * cols * dtype_size(dtype), dtype, {cols, nr}),
             TensorDesc::write(key[slot], DType::INT32, {count * width, nr}),
             TensorDesc::write(idx[slot], DType::INT32, {count * width, nr})}, lp);
         while (count > 1u) {
@@ -467,25 +468,26 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
           const uint32_t keep = std::min(2u * width, capacity);
           const bool last = groups == 1u;
           const uint32_t n = last ? k : groups * keep;
-          const int64_t offset = 4ll * r * k;
-          const auto values = TensorDesc::write(last ? out_values + offset : key[slot ^ 1u],
+          const int64_t value_offset = static_cast<int64_t>(r) * k * dtype_size(dtype);
+          const int64_t index_offset = 4ll * r * k;
+          const auto values = TensorDesc::write(last ? out_values + value_offset : key[slot ^ 1u],
                                                 last ? dtype : DType::INT32, {n, nr});
-          const auto indices = TensorDesc::write(last ? out_indices + offset : idx[slot ^ 1u],
+          const auto indices = TensorDesc::write(last ? out_indices + index_offset : idx[slot ^ 1u],
                                                  DType::INT32, {n, nr});
           lp = make_2d_tile_launch(groups, nr);
           // A row boundary can split a cache line for uneven K or
           // sliced outputs. Keep both sides of such a line on one core.
-          if (last && (!detail::fixed_line_aligned(out_values + offset) ||
-                       !detail::fixed_line_aligned(out_indices + offset))) {
+          if (last && (!detail::fixed_line_aligned(out_values + value_offset) ||
+                       !detail::fixed_line_aligned(out_indices + index_offset))) {
             lp.box = lp.grid;
             lp.enable_two_boxes = false;
-          } else if (last && k % 64u) {
+          } else if (last && output_cacheline_row_mult({values, indices}) > 1u) {
             const auto rows_lp = make_cacheline_row_launch(nr, {values, indices});
             lp = {};
             lp.grid = {1u, nr, 1u, 1u, 1u};
             lp.box = {1u, rows_lp.box[0], 1u, 1u, 1u};
           }
-          lp.srfs = {SrfArg(width / 64u), SrfArg(keep / 64u), SrfArg(last ? 1u : 0u), flip};
+          lp.srfs = {SrfArg(width / 64u), SrfArg(keep / 64u), SrfArg(last ? 1u : 0u), flip, bf16};
           stream.tpc(merge, {
               TensorDesc::read(key[slot], DType::INT32, {count * width, nr}),
               TensorDesc::read(idx[slot], DType::INT32, {count * width, nr}),

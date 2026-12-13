@@ -57,14 +57,18 @@ static inline uint64 reverse64(uint64 x) {
 }
 
 #ifdef SORT_LEAVES
-void main(tensor input, tensor keys, tensor ids, unsigned flip) {
+void main(tensor input, tensor keys, tensor ids, unsigned flip, int bf16) {
   int5 beg = get_index_space_offset(), end = beg + get_index_space_size();
   const unsigned cols = get_dim_size(input, 0);
   for (int r = beg[1]; r < end[1]; ++r) {
     for (int t = beg[0]; t < end[0]; ++t) {
       const int5 pos = {t * 64, r, 0, 0, 0};
       const uint64 idx = read_lane_id_4b_b() + (unsigned)(t * 64);
-      const uint64 raw = v_u32_ld_tnsr_b(pos, input);
+      // BF16 has the same sign and exponent layout as the upper FP32
+      // half-word. Unpack 64 elements directly to the key registers.
+      const uint64 raw = bf16
+          ? ((uint64)v_u16_ld_tnsr_b(pos, input, SW_UNPACK | SW_UNPCK_16_TO_32, 0, 1) << 16u)
+          : v_u32_ld_tnsr_b(pos, input);
       const uint64 mag = raw & 0x7fffffffu;
       // Signed zeros compare equal. Save the sign in the spare low id bit.
       const uint64 sign = v_u32_sel_eq_u32_b(mag, 0u, raw >> 31u, 0u);
@@ -84,7 +88,7 @@ void main(tensor input, tensor keys, tensor ids, unsigned flip) {
 }
 #else
 void main(tensor keys, tensor ids, tensor out_keys, tensor out_ids,
-          int half_vecs, int keep_vecs, int last, unsigned flip) {
+          int half_vecs, int keep_vecs, int last, unsigned flip, int bf16) {
   // Each core merges two sorted runs. VLM holds at most 4096 pairs.
   Run tile[64];
   int5 beg = get_index_space_offset(), end = beg + get_index_space_size();
@@ -123,7 +127,11 @@ void main(tensor keys, tensor ids, tensor out_keys, tensor out_ids,
           a.key = key ^ ((key >> 31u) - 1u | 0x80000000u) ^ (a.id << 31u);
           a.id >>= 1u;
         }
-        v_u32_st_tnsr(pos, out_keys, a.key);
+        if (last && bf16) {
+          v_u32_st_tnsr(pos, out_keys, a.key >> 16u, SW_PACK | SW_PCK_32_TO_16);
+        } else {
+          v_u32_st_tnsr(pos, out_keys, a.key);
+        }
         v_u32_st_tnsr(pos, out_ids, a.id);
       }
     }

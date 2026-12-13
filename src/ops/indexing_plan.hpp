@@ -26,7 +26,7 @@ struct TopKPlan {
 // Leave space for the first aligned allocation, including at nonzero marks.
 inline TopKPlan plan_topk(uint32_t rows, uint32_t cols, uint32_t k, DType dtype,
                           size_t used, size_t remaining) {
-  if (dtype != DType::FP32 || !rows || cols <= 64 || cols >= (1u << 30) ||
+  if ((dtype != DType::FP32 && dtype != DType::BF16) || !rows || cols <= 64 || cols >= (1u << 30) ||
       k > 4096 || k > cols || k < 4) return {};
   const uint32_t leaves = (cols + 63u) / 64u;
   uint32_t launches = 1;
