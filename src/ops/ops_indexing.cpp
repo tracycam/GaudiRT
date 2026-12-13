@@ -349,6 +349,25 @@ void cummax_last_dim(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
 }
 
+void index_cast(Stream& stream, KernelCache& cache, AddrRef src, AddrRef dst,
+                uint32_t count, bool widen) {
+  if (!count) return;
+  if (!has_addr(src) || !has_addr(dst) || count > 0x3fffffffu) {
+    throw std::invalid_argument("index_cast: invalid address or word count");
+  }
+  const uint32_t in_words = widen ? count : 2u * count;
+  const uint32_t out_words = widen ? 2u * count : count;
+  stream.require_disjoint(src, 4ull * in_words, dst, 4ull * out_words);
+  auto lp = detail::make_row_launch(div_ceil(count, 64u));
+  if ((dst.is_patched() ? dst.patch_offset : dst.addr) % 256u) {
+    lp.box = lp.grid;
+    lp.enable_two_boxes = false;
+  }
+  const auto& kernel = cache.load_aot(widen ? "common/i32_to_i64" : "common/i64_to_i32");
+  stream.tpc(kernel, {TensorDesc::read(src, DType::INT32, {in_words}),
+                      TensorDesc::write(dst, DType::INT32, {out_words})}, lp);
+}
+
 void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
                     uint32_t count, int64_t start, int64_t step, bool wide) {
   if (step == 0 || count > (0x7fffffffu >> static_cast<unsigned>(wide))) {

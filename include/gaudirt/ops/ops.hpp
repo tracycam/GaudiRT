@@ -347,6 +347,10 @@ void i64_cmp(Stream& stream, KernelCache& cache,
              uint32_t num_elems, IntCmpOp op,
              bool b_is_scalar = false, int64_t b_scalar = 0);
 
+// Contiguous signed int32 <-> int64, sign extension or low-word truncation.
+void index_cast(Stream& stream, KernelCache& cache, AddrRef src, AddrRef dst,
+                uint32_t count, bool widen);
+
 // Integer progression, with the result stored as signed 32- or 64-bit words.
 void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
                     uint32_t count, int64_t start, int64_t step, bool wide);
