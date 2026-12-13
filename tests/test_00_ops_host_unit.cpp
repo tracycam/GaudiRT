@@ -31,6 +31,7 @@
 #include "gaudirt/ops/moe_plan.hpp"
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
+#include "indexing_plan.hpp"
 #include "quantized_gather_plan.hpp"
 #include "vliw/gaudi2_isa.hpp"
 #include "vliw/indexing_vliw.hpp"
@@ -2036,6 +2037,27 @@ void test_quantized_gather_slab_plan() {
   }
 }
 
+void test_indexing_plan() {
+  using gaudirt::ops::detail::fixed_line_aligned;
+  using gaudirt::ops::detail::plan_topk;
+  using gaudirt::DType;
+  constexpr size_t mib = 1u << 20;
+  CHECK(fixed_line_aligned(gaudirt::AddrRef{256}), "aligned fixed destination");
+  CHECK(!fixed_line_aligned(gaudirt::AddrRef{260}), "unaligned fixed destination");
+  CHECK(!fixed_line_aligned(gaudirt::AddrRef{256, 1, 1, 0}), "unknown replay alignment");
+  const auto p = plan_topk(25, 131072, 512, DType::FP32, 0, 48 * mib);
+  CHECK(p.batch == 24 && p.bytes == 48 * mib && p.launches == 12, "budget per SRAM batch");
+  CHECK(!plan_topk(1, 131072, 512, DType::FP32, 0, 0).bytes, "stream without SRAM");
+  CHECK(!plan_topk(1, 131072, 512, DType::FP32, 4, 2 * mib).bytes, "alignment overhead");
+  CHECK(!plan_topk(1, 1u << 30, 512, DType::FP32, 0, SIZE_MAX).bytes, "index packing limit");
+  CHECK(!plan_topk(1, 131072, 1, DType::FP32, 0, 48 * mib).bytes, "one-pass reducer");
+  CHECK(!plan_topk(1, 16384, 4, DType::FP32, 0, 48 * mib).bytes, "short scan uses one launch");
+  CHECK(plan_topk(1, 131072, 4, DType::FP32, 0, 48 * mib).bytes, "wide scan amortizes the tree");
+  const auto odd = plan_topk(1, 131073, 32, DType::FP32, 0, 48 * mib);
+  CHECK(odd.leaves == 2049 && odd.capacity == 64 && odd.launches == 13,
+        "small-k merge with odd leaf tail");
+}
+
 }  // namespace
 
 int main() {
@@ -2049,6 +2071,7 @@ int main() {
   test_gaudi2_vliw_asm();
   test_vliw_extended_codegen_and_indexing();
   test_quantized_gather_slab_plan();
+  test_indexing_plan();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

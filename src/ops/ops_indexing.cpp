@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
+#include "indexing_plan.hpp"
 #include "vliw/indexing_vliw.hpp"
 
 #include <algorithm>
@@ -56,7 +57,7 @@ TensorDesc make_indices_2d_desc(AddrRef indices, uint32_t cols, uint32_t rows,
 // matrix the last and first columns of adjacent rows can share a line.
 TpcLaunchParams gather_launch(AddrRef dst, const TensorDesc& out, uint32_t rows,
                               uint32_t cols, uint32_t line_elems) {
-  const bool aligned = ((dst.is_patched() ? dst.patch_offset : dst.addr) & 255u) == 0;
+  const bool aligned = detail::fixed_line_aligned(dst);
   if (aligned && (rows == 1u || cols % line_elems == 0u)) {
     auto lp = make_2d_tile_launch(div_ceil(cols, line_elems), rows);
     lp.grid[0] = cols;
@@ -376,7 +377,7 @@ void index_cast(Stream& stream, KernelCache& cache, AddrRef src, AddrRef dst,
   const uint32_t out_words = widen ? 2u * count : count;
   stream.require_disjoint(src, 4ull * in_words, dst, 4ull * out_words);
   auto lp = detail::make_row_launch(div_ceil(count, 64u));
-  if ((dst.is_patched() ? dst.patch_offset : dst.addr) % 256u) {
+  if (!detail::fixed_line_aligned(dst)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
@@ -395,7 +396,7 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
   const uint32_t words = wide ? count * 2u : count;
   const auto& kern = cache.load_aot(wide ? "common/arange_i64" : "common/arange_i32");
   auto lp = detail::make_row_launch(div_ceil(words, 64u));
-  if ((out.is_patched() ? out.patch_offset : out.addr) % 256u) {
+  if (!detail::fixed_line_aligned(out)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
@@ -434,18 +435,9 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
 
   if (!k || !rows) return 0u;
 
-  // Short selections cost fewer launches with the streaming reducer. For
-  // wide FP32 selections a 32 KiB local tile holds up to 4096 key/id pairs.
-  if (dtype == DType::FP32 && k >= 64u && k <= 4096u && cols > 64u) {
-    const uint32_t leaves = div_ceil(cols, 64u);
-    uint32_t capacity = 64u;
-    while (capacity < k) capacity *= 2u;
-    const size_t stride = static_cast<size_t>(div_ceil(cols, capacity)) * capacity;
-    const size_t row_bytes = 4u * sizeof(uint32_t) * stride;
-    const size_t free = sram.remaining() & ~size_t{255u};
-    if (row_bytes > free) throw std::invalid_argument("row_topk: row exceeds SRAM capacity");
-    const uint32_t batch = std::min<size_t>(rows, free / row_bytes);
-    const size_t bytes = row_bytes * batch;
+  const auto plan = detail::plan_topk(rows, cols, k, dtype, sram.used(), sram.remaining());
+  if (plan.bytes) {
+    const auto [leaves, capacity, batch, launches, bytes] = plan;
     const size_t mark = sram.mark();
     struct Restore {
       SramArena& arena;
@@ -460,6 +452,8 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
     const SrfArg flip(largest ? 0xffffffffu : 0u);
     stream.run_batched([&] {
       for (uint32_t r = 0; r < rows; r += batch) {
+        // Segment boundaries must not split the live SRAM runs of a batch.
+        detail::check_capture_op_budget(stream, launches, 0u, "row_topk");
         const uint32_t nr = std::min(batch, rows - r);
         uint32_t count = leaves, width = 64u, slot = 0u;
         auto lp = make_2d_tile_launch(count, nr);
@@ -481,10 +475,8 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
           lp = make_2d_tile_launch(groups, nr);
           // A row boundary can split a cache line for uneven K or
           // sliced outputs. Keep both sides of such a line on one core.
-          const auto aligned = [](AddrRef a) {
-            return ((a.is_patched() ? a.patch_offset : a.addr) & 255u) == 0;
-          };
-          if (last && (!aligned(out_values + offset) || !aligned(out_indices + offset))) {
+          if (last && (!detail::fixed_line_aligned(out_values + offset) ||
+                       !detail::fixed_line_aligned(out_indices + offset))) {
             lp.box = lp.grid;
             lp.enable_two_boxes = false;
           } else if (last && k % 64u) {
@@ -516,7 +508,11 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
   const TensorDesc in_desc = TensorDesc::read(in, dtype, {cols, rows});
   const TensorDesc val_desc = TensorDesc::write(out_values, dtype, {k, rows});
   const TensorDesc idx_desc = TensorDesc::write(out_indices, DType::INT32, {k, rows});
-  const TpcLaunchParams lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
+  auto lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
+  if (!detail::fixed_line_aligned(out_values) || !detail::fixed_line_aligned(out_indices)) {
+    lp.box = lp.grid;
+    lp.enable_two_boxes = false;
+  }
   stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
   return 0u;
 }
