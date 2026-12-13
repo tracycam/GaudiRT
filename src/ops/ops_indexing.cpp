@@ -156,6 +156,54 @@ void row_gather(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
 }
 
+size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
+                            AddrRef src, AddrRef rows, AddrRef starts, AddrRef ends,
+                            AddrRef dst, uint32_t count, uint32_t spans,
+                            uint32_t height, uint32_t width, bool src_i64, bool rows_i64) {
+  if (!spans && !count) return 0;
+  if (!has_addr(src) || !has_addr(rows) || !has_addr(starts) || !has_addr(ends) ||
+      !has_addr(dst) || !count || !spans || spans > height || !width ||
+      count > (detail::kMaxTpcDimI32 >> src_i64) ||
+      spans > (detail::kMaxTpcDimI32 >> rows_i64)) {
+    throw std::invalid_argument("row_span_scatter_i32: invalid buffers or dimensions");
+  }
+  check_tpc_dim_i32(height, "row_span_scatter_i32", "height");
+  check_tpc_dim_i32(width, "row_span_scatter_i32", "width");
+  const size_t bytes = 4ull * height * width;
+  const uint32_t row_words = rows_i64 ? 2u : 1u;
+  stream.require_disjoint(dst, bytes, src, 4ull * count << src_i64);
+  stream.require_disjoint(dst, bytes, rows, 4ull * spans * row_words);
+  stream.require_disjoint(dst, bytes, starts, 4ull * spans);
+  stream.require_disjoint(dst, bytes, ends, 4ull * spans);
+
+  detail::SramReservation workspace(sram);
+  const AddrRef offsets = sram.alloc(4ull * spans, 256u);
+  const AddrRef packed = src_i64 ? sram.alloc(4ull * count, 256u) : src;
+  const auto& kernel = cache.load_aot("common/row_span_scatter");
+  auto lp = detail::make_row_launch(spans);
+  // Arbitrary row order makes adjacent rows unsafe to split on shared lines.
+  if (width % 64u || !detail::fixed_line_aligned(dst)) {
+    lp.box = lp.grid;
+    lp.enable_two_boxes = false;
+  }
+  lp.srfs = {SrfArg(row_words)};
+  constexpr auto dt = DType::INT32;
+  detail::check_capture_op_budget(stream, 3u + src_i64, 0u, "row_span_scatter_i32");
+  stream.run_batched([&] {
+    if (src_i64) index_cast(stream, cache, src, packed, count, false);
+    i32_binary(stream, cache, ends, starts, offsets, spans, Int32BinaryOp::Sub);
+    cumsum_last_dim(stream, cache, offsets, offsets, 1u, spans, dt, true);
+    stream.tpc(kernel, {
+        TensorDesc::read(packed, dt, {count}),
+        TensorDesc::read(rows, dt, {spans * row_words}),
+        TensorDesc::read(starts, dt, {spans}),
+        TensorDesc::read(ends, dt, {spans}),
+        TensorDesc::read(offsets, dt, {spans}),
+        TensorDesc::read_write(dst, dt, {width, height})}, lp);
+  });
+  return workspace.bytes();
+}
+
 void row_scatter(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef dst,
                  uint32_t num_in_rows, uint32_t num_dst_rows, uint32_t row_elems,
