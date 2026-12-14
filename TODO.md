@@ -26,3 +26,12 @@
 | W2 归并 Argmax 工作区 | 仅 L2 选择 SRAM 布局，隐式 HBM 临时分配为零，显式工作区可用 | [x] | 7cf3b28 | 151936 列 BF16，1 行从 12.18 降至 9.18 µs，32 行从 68.655 降至 65.415 µs。原生写最终索引宽度 |
 | W3 设备变长行写入 | 每批 0 次主机回读，至多 4 次 TPC 发射，验证空段、跨行、图回放和 128K 行宽实测 | [x] | 837faa1 | SRAM 内转换和前缀扫描，3 或 4 次 TPC。单卡 70 段变长回放通过，128K 行宽 48 行中位 17.98 µs |
 | W4 分块尺度原生矩阵乘 | 消除按 M 切引擎的分支，完整 K 块一次批量 GEMM，128×128 真实权重各档延迟与当前路径对照，独立参考与回放 | [x] | 4e73b88 | N=12288、K=4096，M=1/16/128/512 分别 41.81/69.83/374.08/1362.10 µs。与旧路径最大差 0.00006104。主机 UBSan 5/5，构建检查 8/8 |
+
+## Phase A/B/C：图对齐契约、变长写入收敛与通用演进
+
+| 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
+| :--- | :--- | :---: | :---: | :--- |
+| A1 图级地址对齐契约 | 引入 `require_aligned` / `try_require_aligned`，按 `PatchSlot` 合并同余偏移并在 `set_addr()` 原子校验，清除 `ops.cpp` / `ops_indexing.cpp` 全部散落对齐判断 | [~] | ce09da0 | 已新增 `SlotAlignmentConstraint` 同余合并与 `require_aligned`/`try_require_aligned`，替换 `ops.cpp`/`ops_indexing.cpp` 14 处散落判断并删除 `fixed_line_aligned`。主机 Release 5/5、Debug+UBSan 5/5；待真机重编与回放验收 |
+| A2 变长行写入整数与工作区收敛 | `row_span_scatter` 校验 `int64` 行号高字并直接以 VRF 寄存器融合 `int64 -> int32` 窄化，零 `src` SRAM 临时区，至多 3 次 TPC 发射 | [~] | fb8a431 | `row_span_scatter.c` 已校验 `row_hi != 0` 并用 VRF 原地窄化 `src_i64`，移除 `4*count` `packed` SRAM 与 `index_cast`（恒定 3 次 TPC 发射）。`tpc-clang -march=gaudi2 -O2` 编译通过（`.text=6968 B`），主机 Release/UBSan 5/5；待真机硅片对拍 |
+| B1 存算正交 FP8 KV Loader 与标准 MLA 内核 | 在统一 SRAM 加载层抽象 `BF16` / `FP8_143` KV，供 GQA、MLA 与稀疏注意力复用 | [ ] | — | 规划中 |
+| C1 稳定版本化 C-ABI 与跨机通信扩展 | L2 算子与规划器通过版本化 C-ABI 暴露，解除跨仓锁步编译；评估 Scale-Out 与不等长 `all_to_all_v` | [ ] | — | 规划中 |
