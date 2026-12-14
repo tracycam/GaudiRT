@@ -2071,13 +2071,13 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
         "sparse_kv_attention_sram: single token working set exceeds remaining 48 MiB SRAM");
   }
 
-  // Prefer 2-slot SRAM Ping-Pong (cap tile_t <= 16 for crisp TPC gather || 2xMME overlap).
+  // Prefer 2-slot SRAM Ping-Pong (cap tile_t <= 64 to saturate SRAM & MME batching).
   uint32_t num_slots = 2u;
   uint32_t tile_t = static_cast<uint32_t>(
-      std::min<size_t>({num_tokens, 16u, (avail_sram / 2u) / tok_bytes}));
+      std::min<size_t>({num_tokens, 64u, (avail_sram / 2u) / tok_bytes}));
   if (tile_t == 0u) {
     num_slots = 1u;
-    tile_t = static_cast<uint32_t>(std::min<size_t>({num_tokens, 16u, avail_sram / tok_bytes}));
+    tile_t = static_cast<uint32_t>(std::min<size_t>({num_tokens, 64u, avail_sram / tok_bytes}));
   }
   if (tile_t >= num_tokens) {
     tile_t = num_tokens;
@@ -3648,7 +3648,7 @@ void i64_binary(Stream& stream, KernelCache& cache,
                 bool b_is_scalar, int64_t b_scalar,
                 bool scalar_on_lhs) {
   const char* where = "i64_binary";
-  check_tpc_dim_i32(num_elems, where, "num_elems");
+  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(Int64BinaryOp::Ashr)) {
     throw std::invalid_argument("i64_binary: unsupported Int64BinaryOp");
@@ -3673,7 +3673,7 @@ void i64_binary(Stream& stream, KernelCache& cache,
   }
 
   const TpcKernel& kern = cache.load_aot("common/i64_binary");
-  const uint32_t num_chunks = div_ceil(num_elems, 32u);
+  const uint32_t num_chunks = div_ceil(num_elems, 64u);
   const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
@@ -3693,15 +3693,16 @@ void i64_binary(Stream& stream, KernelCache& cache,
       SrfArg(b_hi),
       SrfArg((scalar_on_lhs && !is_fill && !is_abs) ? 1u : 0u),
   };
+  const uint32_t words = num_elems * 2u;
   const TensorDesc a_desc = uses_a
-      ? TensorDesc::read(a, DType::INT32, {2u, num_elems})
-      : TensorDesc::read(out, DType::INT32, {2u, 1u});
+      ? TensorDesc::read(a, DType::INT32, {words})
+      : TensorDesc::read(out, DType::INT32, {2u});
   const TensorDesc b_desc = uses_b
-      ? TensorDesc::read(b, DType::INT32, {2u, num_elems})
-      : TensorDesc::read(uses_a ? a : out, DType::INT32, {2u, 1u});
+      ? TensorDesc::read(b, DType::INT32, {words})
+      : TensorDesc::read(uses_a ? a : out, DType::INT32, {2u});
   const TensorDesc out_desc = TensorDesc::contiguous(
       out, DType::INT32, (inplace_a || inplace_b) ? Access::ReadWrite : Access::Write,
-      {2u, num_elems});
+      {words});
   stream.tpc(kern, {a_desc, b_desc, out_desc}, lp);
 }
 
@@ -3710,7 +3711,7 @@ void i64_cmp(Stream& stream, KernelCache& cache,
              uint32_t num_elems, IntCmpOp op,
              bool b_is_scalar, int64_t b_scalar) {
   const char* where = "i64_cmp";
-  check_tpc_dim_i32(num_elems, where, "num_elems");
+  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(IntCmpOp::Ge)) {
     throw std::invalid_argument("i64_cmp: unsupported IntCmpOp");
@@ -3747,10 +3748,11 @@ void i64_cmp(Stream& stream, KernelCache& cache,
       SrfArg(b_lo),
       SrfArg(b_hi),
   };
-  const TensorDesc a_desc = TensorDesc::read(a, DType::INT32, {2u, num_elems});
+  const uint32_t words = num_elems * 2u;
+  const TensorDesc a_desc = TensorDesc::read(a, DType::INT32, {words});
   const TensorDesc b_desc = b_is_scalar
-      ? TensorDesc::read(a, DType::INT32, {2u, 1u})
-      : TensorDesc::read(b, DType::INT32, {2u, num_elems});
+      ? TensorDesc::read(a, DType::INT32, {2u})
+      : TensorDesc::read(b, DType::INT32, {words});
   const TensorDesc out_desc = TensorDesc::write(out, DType::UINT8, {num_elems});
   stream.tpc(kern, {a_desc, b_desc, out_desc}, lp);
 }
@@ -3939,6 +3941,128 @@ void scatter_axis(Stream& stream, KernelCache& cache,
   const TensorDesc dst_desc = TensorDesc::read_write(dst, DType::UINT8, {inner_bytes, dim_size, outer});
   const TpcKernel& kern = cache.load_aot("common/scatter_axis");
   stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+}
+
+void gather_axis_block(Stream& stream, KernelCache& cache,
+                       AddrRef src, AddrRef indices, AddrRef dst,
+                       uint32_t outer, uint32_t src_dim, uint32_t out_dim,
+                       uint32_t inner_bytes, bool idx_is_i64) {
+  const char* where = "gather_axis_block";
+  if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
+    throw std::invalid_argument("gather_axis_block: null device address");
+  }
+  check_tpc_dim_i32(outer, where, "outer");
+  check_tpc_dim_i32(src_dim, where, "src_dim");
+  check_tpc_dim_i32(out_dim, where, "out_dim");
+  check_tpc_dim_i32(inner_bytes, where, "inner_bytes");
+  if (outer == 0u || out_dim == 0u || inner_bytes == 0u) return;
+
+  const uint64_t src_slice_bytes = static_cast<uint64_t>(src_dim) * inner_bytes;
+  const uint64_t dst_slice_bytes = static_cast<uint64_t>(out_dim) * inner_bytes;
+  if (src_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      dst_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument("gather_axis_block: outer slice byte stride exceeds uint32 hardware stride");
+  }
+
+  const size_t src_bytes = static_cast<size_t>(outer) * src_slice_bytes;
+  const size_t dst_bytes = static_cast<size_t>(outer) * dst_slice_bytes;
+  const size_t idx_bytes = static_cast<size_t>(outer) * out_dim * (idx_is_i64 ? 8u : 4u);
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+  stream.require_disjoint(dst, dst_bytes, indices, idx_bytes);
+
+  const uint32_t o_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(dst_slice_bytes, 256ull)));
+  const bool can_split = (outer > o_group);
+  const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
+
+  TpcLaunchParams lp{};
+  lp.grid = {outer, 1u, 1u, 1u, 1u};
+  if (dst_aligned_256) {
+    const uint32_t num_slabs = div_ceil(outer, o_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {slabs_per_core * o_group, 1u, 1u, 1u, 1u};
+  } else {
+    lp.box = {outer, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {
+      SrfArg(outer),
+      SrfArg(src_dim),
+      SrfArg(out_dim),
+      SrfArg(inner_bytes),
+      SrfArg(idx_is_i64 ? 1u : 0u),
+  };
+
+  const TensorDesc src_desc = TensorDesc::read(src, DType::UINT8, {inner_bytes, src_dim, outer});
+  const TensorDesc idx_desc = idx_is_i64
+      ? TensorDesc::read(indices, DType::INT32, {2u, out_dim, outer})
+      : TensorDesc::read(indices, DType::INT32, {out_dim, outer});
+  const TensorDesc dst_desc = TensorDesc::write(dst, DType::UINT8, {inner_bytes, out_dim, outer});
+  const TpcKernel& kern = cache.load_aot("common/gather_axis_block");
+  stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+}
+
+void bcast_row_u64(Stream& stream, KernelCache& cache,
+                   AddrRef src, AddrRef dst,
+                   uint32_t rows, uint32_t cols) {
+  const char* where = "bcast_row_u64";
+  if (!has_addr(src) || !has_addr(dst)) {
+    throw std::invalid_argument("bcast_row_u64: null device address");
+  }
+  check_tpc_dim_i32(static_cast<uint64_t>(rows) * 2ull, where, "2 * rows");
+  check_tpc_dim_i32(static_cast<uint64_t>(cols) * 2ull, where, "2 * cols");
+  if (rows == 0u || cols == 0u) return;
+
+  const uint64_t total_u64 = static_cast<uint64_t>(rows) * cols;
+  const size_t src_bytes = static_cast<size_t>(rows) * 8u;
+  const size_t dst_bytes = static_cast<size_t>(total_u64) * 8u;
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+
+  const TpcKernel& kern = cache.load_aot("common/bcast_row_u64");
+  const TensorDesc src_desc = TensorDesc::read(src, DType::INT32, {rows * 2u});
+
+  // Packed 256B-coalesced path for small power-of-2 cols in {2, 4, 8, 16} when 2*R*C fits i32.
+  uint32_t shift_2c = 0u;
+  bool use_packed = false;
+  if ((cols == 2u || cols == 4u || cols == 8u || cols == 16u) &&
+      total_u64 * 2ull <= static_cast<uint64_t>(kMaxTpcDimI32)) {
+    use_packed = true;
+    for (uint32_t t = cols * 2u; t > 1u; t >>= 1u) ++shift_2c;
+  }
+
+  TpcLaunchParams lp{};
+  if (use_packed) {
+    const uint32_t P = 64u >> shift_2c;
+    const uint32_t num_chunks = div_ceil(rows, P);
+    const bool dst_aligned_256 = stream.try_require_aligned(dst, 256u);
+    if (dst_aligned_256) {
+      lp = make_row_launch(num_chunks);
+    } else {
+      lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
+      lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
+    }
+    lp.srfs = {SrfArg(rows), SrfArg(cols), SrfArg(1u), SrfArg(shift_2c)};
+    const TensorDesc dst_desc = TensorDesc::write(
+        dst, DType::INT32, {static_cast<uint32_t>(total_u64 * 2ull)});
+    stream.tpc(kern, {src_desc, dst_desc}, lp);
+    return;
+  }
+
+  const uint64_t row_bytes = static_cast<uint64_t>(cols) * 8ull;
+  const uint32_t r_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(row_bytes, 256ull)));
+  const bool can_split = (rows > r_group);
+  const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
+  lp.grid = {rows, 1u, 1u, 1u, 1u};
+  if (dst_aligned_256) {
+    const uint32_t num_slabs = div_ceil(rows, r_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {slabs_per_core * r_group, 1u, 1u, 1u, 1u};
+  } else {
+    lp.box = {rows, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(rows), SrfArg(cols), SrfArg(0u), SrfArg(0u)};
+  const TensorDesc dst_desc = TensorDesc::write(dst, DType::INT32, {cols * 2u, rows});
+  stream.tpc(kern, {src_desc, dst_desc}, lp);
 }
 
 }  // namespace gaudirt::ops

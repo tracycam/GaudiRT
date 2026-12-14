@@ -372,6 +372,21 @@ void scatter_axis(Stream& stream, KernelCache& cache,
                   uint32_t outer, uint32_t idx_len, uint32_t dim_size,
                   uint32_t inner_bytes, bool idx_is_i64);
 
+// Single-launch 24-core 256B-SIMD axis block gather:
+//   dst[o, k, :] = src[o, indices[o, k], :] for o in [0, outer), k in [0, out_dim).
+// `src`: [outer, src_dim, inner_bytes] raw bytes; `dst`: [outer, out_dim, inner_bytes] raw bytes;
+// `indices`: [outer, out_dim] INT32 (idx_is_i64=false) or INT64 (idx_is_i64=true).
+void gather_axis_block(Stream& stream, KernelCache& cache,
+                       AddrRef src, AddrRef indices, AddrRef dst,
+                       uint32_t outer, uint32_t src_dim, uint32_t out_dim,
+                       uint32_t inner_bytes, bool idx_is_i64);
+
+// Single-launch 24-core 256B-SIMD 64-bit row broadcast:
+//   dst[r, c] = src[r] for r in [0, rows), c in [0, cols) (64-bit elements, zero temp buffers).
+void bcast_row_u64(Stream& stream, KernelCache& cache,
+                   AddrRef src, AddrRef dst,
+                   uint32_t rows, uint32_t cols);
+
 // Contiguous 1D exact 64-bit binary / unary / fill op on `num_elems` little-endian int64 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar`
 // to broadcast an arbitrary 64-bit scalar constant (`b` may be AddrRef{}).
