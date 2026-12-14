@@ -3395,7 +3395,7 @@ void i32_binary(Stream& stream, KernelCache& cache,
   const char* where = "i32_binary";
   check_tpc_dim_i32(num_elems, where, "num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
-  if (op_u > static_cast<uint32_t>(Int32BinaryOp::Abs)) {
+  if (op_u > static_cast<uint32_t>(Int32BinaryOp::Ashr)) {
     throw std::invalid_argument("i32_binary: unsupported Int32BinaryOp");
   }
   const bool is_fill = (op == Int32BinaryOp::Fill);
@@ -3555,7 +3555,7 @@ void i64_binary(Stream& stream, KernelCache& cache,
   const char* where = "i64_binary";
   check_tpc_dim_i32(num_elems, where, "num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
-  if (op_u > static_cast<uint32_t>(Int64BinaryOp::Abs)) {
+  if (op_u > static_cast<uint32_t>(Int64BinaryOp::Ashr)) {
     throw std::invalid_argument("i64_binary: unsupported Int64BinaryOp");
   }
   const bool is_fill = (op == Int64BinaryOp::Fill);
@@ -3658,6 +3658,39 @@ void i64_cmp(Stream& stream, KernelCache& cache,
       : TensorDesc::read(b, DType::INT32, {2u, num_elems});
   const TensorDesc out_desc = TensorDesc::write(out, DType::UINT8, {num_elems});
   stream.tpc(kern, {a_desc, b_desc, out_desc}, lp);
+}
+
+void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef dst,
+                     uint32_t num_elems, bool to_fp8) {
+  const char* where = "fp8_e4m3fn_cast";
+  check_tpc_dim_i32(num_elems, where, "num_elems");
+  if (!has_addr(src) || !has_addr(dst)) {
+    throw std::invalid_argument("fp8_e4m3fn_cast: null device address");
+  }
+  if (num_elems == 0u) return;
+
+  const size_t src_bytes = static_cast<size_t>(num_elems) * (to_fp8 ? 4u : 1u);
+  const size_t dst_bytes = static_cast<size_t>(num_elems) * (to_fp8 ? 1u : 4u);
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+
+  const TpcKernel& kern = cache.load_aot(
+      to_fp8 ? "common/f32_to_fp8_e4m3fn" : "common/fp8_e4m3fn_to_f32");
+  const uint32_t num_chunks = div_ceil(num_elems, 256u);
+  const bool dst_aligned_256 = stream.try_require_aligned(dst, 256u);
+  TpcLaunchParams lp{};
+  if (dst_aligned_256) {
+    lp = make_row_launch(num_chunks);
+  } else {
+    lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
+    lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(num_elems)};
+  const TensorDesc src_desc = TensorDesc::read(
+      src, to_fp8 ? DType::INT32 : DType::UINT8, {num_elems});
+  const TensorDesc dst_desc = TensorDesc::write(
+      dst, to_fp8 ? DType::UINT8 : DType::INT32, {num_elems});
+  stream.tpc(kern, {src_desc, dst_desc}, lp);
 }
 
 }  // namespace gaudirt::ops

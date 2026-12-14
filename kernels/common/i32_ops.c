@@ -70,6 +70,15 @@ void main(tensor a, tensor b, tensor out,
       vo = va | vb;
     } else if (op == 8) {
       vo = va ^ vb;
+    } else if (op == 14) {
+      const uint64 sh = (uint64)vb;
+      const uint64 shifted = (uint64)va << (sh & 31u);
+      vo = v_i32_sel_geq_u32_b(sh, 32u, (int64)0, (int64)shifted);
+    } else if (op == 15) {
+      const uint64 sh = (uint64)vb;
+      const int64 shifted = va >> (int64)(sh & 31u);
+      const int64 sign_fill = va >> 31;
+      vo = v_i32_sel_geq_u32_b(sh, 32u, sign_fill, shifted);
     } else {
       // Exact 64-lane vectorized signed 32-bit division / floor division / remainder (0 LUT).
       const uint64 ua = v_u32_sel_less_i32_b(va, (int64)0, (uint64)0u - (uint64)va, (uint64)va);

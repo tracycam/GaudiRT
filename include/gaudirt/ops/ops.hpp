@@ -290,6 +290,8 @@ enum class Int32BinaryOp : uint32_t {
   Remainder  = 11,  // exact Python/PyTorch floor remainder
   Fill       = 12,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
   Abs        = 13,  // (a < 0) ? -a : a (`b` may be AddrRef{})
+  Shl        = 14,  // a << b (shift >= 32 -> 0)
+  Ashr       = 15,  // arithmetic a >> b (signed; shift >= 32 -> sign fill)
 };
 
 // Exact integer comparison ops producing UINT8 (0/1 bool):
@@ -340,7 +342,16 @@ enum class Int64BinaryOp : uint32_t {
   TruncDiv   = 10,  // exact trunc(a / b)
   Fill       = 11,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
   Abs        = 12,  // (a < 0) ? -a : a (`b` may be AddrRef{})
+  Shl        = 13,  // a << b (shift >= 64 -> 0)
+  Ashr       = 14,  // arithmetic a >> b (signed; shift >= 64 -> sign fill)
 };
+
+// Exact bit-level OCP E4M3FN (1-4-3, bias 7, max 448, RTNE, 0x7f/0xff NaN) <-> FP32 conversion.
+// `to_fp8 == true`:  src FP32 [num_elems] -> dst UINT8/FP8 [num_elems].
+// `to_fp8 == false`: src UINT8/FP8 [num_elems] -> dst FP32 [num_elems].
+void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef dst,
+                     uint32_t num_elems, bool to_fp8);
 
 // Contiguous 1D exact 64-bit binary / unary / fill op on `num_elems` little-endian int64 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar`

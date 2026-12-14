@@ -116,6 +116,38 @@ void main(tensor a, tensor b, tensor out,
         const int a_lt = i64_is_lt(alo, ahi, blo, bhi);
         olo = (a_lt != 0) ? blo : alo;
         ohi = (a_lt != 0) ? bhi : ahi;
+      } else if (op == 13) {
+        // Exact 64-bit left shift
+        if (bhi != 0u || blo >= 64u) {
+          olo = 0u;
+          ohi = 0u;
+        } else if (blo == 0u) {
+          olo = alo;
+          ohi = ahi;
+        } else if (blo >= 32u) {
+          olo = 0u;
+          ohi = alo << (blo - 32u);
+        } else {
+          olo = alo << blo;
+          ohi = (ahi << blo) | (alo >> (32u - blo));
+        }
+      } else if (op == 14) {
+        // Exact 64-bit arithmetic right shift
+        const unsigned int sfill = ((ahi & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0u;
+        if (bhi != 0u || blo >= 64u) {
+          olo = sfill;
+          ohi = sfill;
+        } else if (blo == 0u) {
+          olo = alo;
+          ohi = ahi;
+        } else if (blo >= 32u) {
+          const unsigned int s = blo - 32u;
+          olo = (unsigned int)((int)ahi >> (int)s);
+          ohi = sfill;
+        } else {
+          olo = (alo >> blo) | (ahi << (32u - blo));
+          ohi = (unsigned int)((int)ahi >> (int)blo);
+        }
       } else if (op == 6 || op == 9 || op == 10) {
         // Exact signed 64-bit Remainder (6), FloorDiv (9), TruncDiv (10)
         if ((bhi | blo) != 0u) {
