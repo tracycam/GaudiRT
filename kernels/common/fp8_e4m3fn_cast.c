@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// 24-core 0-LUT bit-exact OCP E4M3FN <-> FP32 conversion for Gaudi2 TPC.
+// 24-core 0-LUT 256B-SIMD bit-exact OCP E4M3FN <-> FP32 conversion for Gaudi2 TPC.
 //   TO_FP8 == 1 : common/f32_to_fp8_e4m3fn.o  (src: {num_elems} FP32  -> dst: {num_elems} UINT8)
 //   TO_FP8 == 0 : common/fp8_e4m3fn_to_f32.o  (src: {num_elems} UINT8 -> dst: {num_elems} FP32)
-// Index space: {ceil(num_elems / 256), 1, 1, 1, 1} (256 u8 = 256B = 1 cacheline).
-// Matches IEEE-754 / PyTorch c10::Float8_e4m3fn (1-4-3, bias 7, max 448, RTNE, 0x7f/0xff NaN).
+// Index space: {ceil(num_elems / 256), 1, 1, 1, 1} (256 u8 = 256B = 1 cacheline per chunk).
+// 100% 64-lane/256-lane SIMD vector loads/stores, zero scalar element loops, zero SFU LUTs.
+// Matches PyTorch c10::Float8_e4m3fn (1-4-3, bias 7, max 448, RTNE, >464->0x7f NaN) bit-for-bit.
 
 #ifndef TO_FP8
 #define TO_FP8 1
@@ -11,39 +12,25 @@
 
 #if TO_FP8 == 1
 
-static inline unsigned int f32_bits_to_e4m3fn(unsigned int u) {
-  const unsigned int sign = (u >> 24) & 0x80u;
-  const unsigned int mag = u & 0x7FFFFFFFu;
-  if (mag >= 0x7F800000u) {
-    // Inf and NaN both map to signed NaN in OCP E4M3FN.
-    return sign | 0x7Fu;
-  }
-  if (mag < 0x3C800000u) {
-    // Subnormal E4M3FN range (|x| < 2^-6): round |x| * 2^9 to [0..8] via RTNE.
-    // Values below 2^-10 round to 0; 2^-10 ties to even (0); >= 2^-6 - 2^-10 rounds up to 0x08 (2^-6).
-    const unsigned int exp_f = mag >> 23;
-    if (exp_f < 116u) {
-      return sign;  // < 2^-11 strictly rounds to 0
-    }
-    const unsigned int mant_full = 0x800000u | (mag & 0x7FFFFFu);  // 24-bit significand
-    // Value is mant_full * 2^(exp_f - 127 - 23) = mant_full * 2^(exp_f - 150).
-    // In units of 2^-9, value is mant_full / 2^(141 - exp_f).
-    const unsigned int sh = 141u - exp_f;  // in [15..25]
-    const unsigned int q = mant_full >> sh;
-    const unsigned int rem = mant_full & ((1u << sh) - 1u);
-    const unsigned int half_bit = 1u << (sh - 1u);
-    const unsigned int inc = (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) ? 1u : 0u;
-    return sign | (q + inc);
-  }
-  if (mag > 0x43E80000u) {
-    // Strictly > 464.0 rounds past 448 (0x7e) into NaN (0x7f), matching PyTorch Float8_e4m3fn.
-    return sign | 0x7Fu;
-  }
-  const unsigned int f8_exp = (mag >> 23) - 120u;  // in [1..15]
-  const unsigned int m23 = mag & 0x7FFFFFu;
-  const unsigned int round_bias = 0x7FFFFu + ((m23 >> 20) & 1u);
-  const unsigned int code = (((f8_exp << 23) | m23) + round_bias) >> 20;
-  return sign | ((code >= 0x7Fu) ? 0x7Fu : code);
+static inline uint64 f32_vec64_to_e4m3fn(uint64 u) {
+  const uint64 sign = (u >> 24u) & 0x80u;
+  const uint64 mag  = u & 0x7FFFFFFFu;
+
+  // Subnormal range (|x| < 2^-6 = 0x3C800000):
+  // Adding 2^14 = 16384.0f (0x46800000, LSB weight = 2^-9) rounds |x| * 2^9 to [0..8]
+  // using hardware IEEE-754 RTNE in a single F32 vector add (zero variable shifts!).
+  const float64 mag_f = (float64)mag;
+  const uint64 sub_code = ((uint64)(mag_f + (float64)16384.0f)) - 0x46800000u;
+
+  // Normal range (2^-6 <= |x| <= 464.0 = 0x43E80000): RTNE to 3-bit mantissa.
+  const uint64 biased = mag - (120u << 23u);
+  const uint64 round_bias = 0x7FFFFu + ((mag >> 20u) & 1u);
+  const uint64 norm_code = (biased + round_bias) >> 20u;
+
+  uint64 code = v_u32_sel_less_u32_b(mag, 0x3C800000u, sub_code, norm_code);
+  code = v_u32_sel_grt_u32_b(mag, 0x43E80000u, (uint64)0x7Fu, code);
+  code = v_u32_sel_geq_u32_b(code, 0x7Fu, (uint64)0x7Fu, code);
+  return sign | code;
 }
 
 void main(tensor src, tensor dst, int num_elems) {
@@ -54,36 +41,40 @@ void main(tensor src, tensor dst, int num_elems) {
 
   for (int ch = beg[0]; ch < c_end; ++ch) {
     const int e0 = ch << 8;
-    const int e1 = s_i32_min(num_elems, e0 + 256);
-    #pragma clang loop unroll(disable)
-    for (int e = e0; e < e1; ++e) {
-      const unsigned int u = (unsigned int)s_i32_ld_g(gen_addr((int5){e, 0, 0, 0, 0}, src));
-      const unsigned char b = (unsigned char)f32_bits_to_e4m3fn(u);
-      s_u8_st_g(gen_addr((int5){e, 0, 0, 0, 0}, dst), b);
-    }
+    const uint64 u0 = (uint64)v_i32_ld_tnsr_b((int5){e0,       0, 0, 0, 0}, src);
+    const uint64 u1 = (uint64)v_i32_ld_tnsr_b((int5){e0 + 64,  0, 0, 0, 0}, src);
+    const uint64 u2 = (uint64)v_i32_ld_tnsr_b((int5){e0 + 128, 0, 0, 0, 0}, src);
+    const uint64 u3 = (uint64)v_i32_ld_tnsr_b((int5){e0 + 192, 0, 0, 0, 0}, src);
+
+    const uint64 b0 = f32_vec64_to_e4m3fn(u0);
+    const uint64 b1 = f32_vec64_to_e4m3fn(u1);
+    const uint64 b2 = f32_vec64_to_e4m3fn(u2);
+    const uint64 b3 = f32_vec64_to_e4m3fn(u3);
+
+    uint128 p01 = {b0, b1};
+    uint128 p23 = {b2, b3};
+    const ushort128 s01 = convert_uint128_to_ushort128(p01, SW_LINEAR);
+    const ushort128 s23 = convert_uint128_to_ushort128(p23, SW_LINEAR);
+    ushort256 s0123 = {s01, s23};
+    const uchar256 packed = convert_ushort256_to_uchar256(s0123, SW_LINEAR);
+    v_u8_st_tnsr((int5){e0, 0, 0, 0, 0}, dst, packed);
   }
 }
 
 #else
 
-static inline unsigned int e4m3fn_to_f32_bits(unsigned int b) {
-  const unsigned int sign = (b & 0x80u) << 24;
-  const unsigned int exp = (b >> 3) & 0x0Fu;
-  const unsigned int mant = b & 0x07u;
-  if (exp == 15u && mant == 7u) {
-    return sign | 0x7FC00000u;
-  }
-  if (exp == 0u) {
-    if (mant == 0u) return sign;
-    if (mant >= 4u) {
-      return sign | (120u << 23) | ((mant & 3u) << 21);
-    }
-    if (mant >= 2u) {
-      return sign | (119u << 23) | ((mant & 1u) << 22);
-    }
-    return sign | (118u << 23);
-  }
-  return sign | ((exp + 120u) << 23) | (mant << 20);
+static inline uint64 e4m3fn_vec64_to_f32(uint64 b) {
+  const uint64 sign = (b & 0x80u) << 24u;
+  const uint64 mag  = b & 0x7Fu;
+  // Subnormal (mag in [0..7]): exact value is mag * 2^-9.
+  const float64 sub_f = v_convert_u32_to_f32_b(mag, SW_RHNE) * (float64)0.001953125f;
+  const uint64 sub_bits = (uint64)sub_f;
+  // Normal (mag in [8..126]): exp_f32 = exp_fp8 + 120, mant_f32 = mant_fp8 << 20.
+  const uint64 norm_bits = (mag + (120u << 3u)) << 20u;
+
+  uint64 code = v_u32_sel_less_u32_b(mag, 8u, sub_bits, norm_bits);
+  code = v_u32_sel_eq_u32_b(mag, 0x7Fu, (uint64)0x7FF00000u, code);
+  return sign | code;
 }
 
 void main(tensor src, tensor dst, int num_elems) {
@@ -94,13 +85,15 @@ void main(tensor src, tensor dst, int num_elems) {
 
   for (int ch = beg[0]; ch < c_end; ++ch) {
     const int e0 = ch << 8;
-    const int e1 = s_i32_min(num_elems, e0 + 256);
-    #pragma clang loop unroll(disable)
-    for (int e = e0; e < e1; ++e) {
-      const unsigned int b = (unsigned int)s_u8_ld_g(gen_addr((int5){e, 0, 0, 0, 0}, src));
-      const unsigned int u = e4m3fn_to_f32_bits(b);
-      s_i32_st_g(gen_addr((int5){e, 0, 0, 0, 0}, dst), (int)u);
-    }
+    const uchar256 raw = v_u8_ld_tnsr_b((int5){e0, 0, 0, 0, 0}, src);
+    const ushort256 s0123 = convert_uchar256_to_ushort256(raw, SW_LINEAR);
+    const uint128 p01 = convert_ushort128_to_uint128(s0123.v1, SW_LINEAR);
+    const uint128 p23 = convert_ushort128_to_uint128(s0123.v2, SW_LINEAR);
+
+    v_i32_st_tnsr((int5){e0,       0, 0, 0, 0}, dst, (int64)e4m3fn_vec64_to_f32(p01.v1));
+    v_i32_st_tnsr((int5){e0 + 64,  0, 0, 0, 0}, dst, (int64)e4m3fn_vec64_to_f32(p01.v2));
+    v_i32_st_tnsr((int5){e0 + 128, 0, 0, 0, 0}, dst, (int64)e4m3fn_vec64_to_f32(p23.v1));
+    v_i32_st_tnsr((int5){e0 + 192, 0, 0, 0, 0}, dst, (int64)e4m3fn_vec64_to_f32(p23.v2));
   }
 }
 

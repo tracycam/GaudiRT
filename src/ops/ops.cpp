@@ -3224,13 +3224,21 @@ size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
 
 namespace {
 
-TpcLaunchParams make_u8_transpose_3d_launch(Stream& stream,
-                                            uint32_t dim0, uint32_t dim1, uint32_t batch,
-                                            uint64_t out_row_bytes, uint64_t out_slice_bytes,
-                                            const AddrRef& dst) {
+TpcLaunchParams make_transpose_3d_launch(Stream& stream,
+                                         uint32_t dim0, uint32_t dim1, uint32_t batch,
+                                         uint64_t out_row_bytes, uint64_t out_slice_bytes,
+                                         uint32_t n_tile,
+                                         const AddrRef& dst) {
   TpcLaunchParams lp{};
   lp.grid = {dim0, dim1, batch, 1u, 1u};
-  const bool can_split = ((out_row_bytes % 256ull) == 0ull) || ((out_slice_bytes % 256ull) == 0ull);
+  const uint64_t n_tile_bytes = static_cast<uint64_t>(n_tile) * out_row_bytes;
+  const uint32_t b_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(out_slice_bytes, 256ull)));
+  const uint32_t nb_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(n_tile_bytes, 256ull)));
+  const bool can_split = ((out_row_bytes % 256ull) == 0ull) ||
+                         (batch > b_group) ||
+                         (batch == 1u && dim1 > nb_group);
   const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
 
   auto split_batch_only = [&]() {
@@ -3269,8 +3277,29 @@ TpcLaunchParams make_u8_transpose_3d_launch(Stream& stream,
     return lp;
   }
 
-  if (dst_aligned_256 && (out_slice_bytes % 256ull) == 0ull) {
-    split_batch_only();
+  if (dst_aligned_256 && (out_slice_bytes % 256ull) == 0ull && batch > 1u) {
+    if (batch >= kNumTpcCores) {
+      split_batch_only();
+    } else {
+      const uint32_t per_b = std::max(1u, kNumTpcCores / batch);
+      const uint32_t slabs = div_ceil(dim1, nb_group);
+      const uint32_t box_n = std::max(1u, div_ceil(slabs, per_b)) * nb_group;
+      lp.box = {dim0, std::min(dim1, box_n), 1u, 1u, 1u};
+    }
+    return lp;
+  }
+
+  if (dst_aligned_256 && batch > b_group) {
+    const uint32_t num_slabs = div_ceil(batch, b_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {dim0, dim1, slabs_per_core * b_group, 1u, 1u};
+    return lp;
+  }
+
+  if (dst_aligned_256 && batch == 1u && dim1 > nb_group) {
+    const uint32_t num_slabs = div_ceil(dim1, nb_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {dim0, slabs_per_core * nb_group, 1u, 1u, 1u};
     return lp;
   }
 
@@ -3278,35 +3307,101 @@ TpcLaunchParams make_u8_transpose_3d_launch(Stream& stream,
   return lp;
 }
 
+TpcLaunchParams make_u8_transpose_3d_launch(Stream& stream,
+                                            uint32_t dim0, uint32_t dim1, uint32_t batch,
+                                            uint64_t out_row_bytes, uint64_t out_slice_bytes,
+                                            const AddrRef& dst) {
+  return make_transpose_3d_launch(stream, dim0, dim1, batch,
+                                  out_row_bytes, out_slice_bytes, 128u, dst);
+}
+
 }  // namespace
 
-void transpose_u8_batched(Stream& stream, KernelCache& cache,
-                          AddrRef src, AddrRef dst,
-                          uint32_t batch, uint32_t rows, uint32_t cols) {
-  const char* where = "transpose_u8_batched";
+void transpose_batched(Stream& stream, KernelCache& cache,
+                       AddrRef src, AddrRef dst,
+                       uint32_t batch, uint32_t rows, uint32_t cols,
+                       uint32_t elem_bytes) {
+  const char* where = "transpose_batched";
+  if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u &&
+      elem_bytes != 8u && elem_bytes != 16u) {
+    throw std::invalid_argument("transpose_batched: elem_bytes must be 1, 2, 4, 8, or 16");
+  }
   check_tpc_dim_i32(batch, where, "batch");
   check_tpc_dim_i32(rows, where, "rows");
   check_tpc_dim_i32(cols, where, "cols");
   if (!has_addr(src) || !has_addr(dst)) {
-    throw std::invalid_argument("transpose_u8_batched: null device address");
+    throw std::invalid_argument("transpose_batched: null device address");
   }
-  const uint64_t slice_bytes = static_cast<uint64_t>(rows) * cols;
-  if (slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-    throw std::invalid_argument("transpose_u8_batched: rows * cols exceeds uint32 hardware stride");
+  if (batch == 0u || rows == 0u || cols == 0u) return;
+
+  const uint32_t word_mult = (elem_bytes > 4u) ? (elem_bytes / 4u) : 1u;
+  const uint64_t rows_w = static_cast<uint64_t>(rows) * word_mult;
+  const uint64_t cols_w = static_cast<uint64_t>(cols) * word_mult;
+  if (rows_w > static_cast<uint64_t>(kMaxTpcDimI32) ||
+      cols_w > static_cast<uint64_t>(kMaxTpcDimI32)) {
+    throw std::invalid_argument("transpose_batched: scaled rows/cols exceed INT32_MAX");
   }
+  const uint64_t slice_elems_w = static_cast<uint64_t>(rows) * cols * word_mult;
+  if (slice_elems_w > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument("transpose_batched: slice stride exceeds uint32 hardware stride");
+  }
+  const uint64_t out_row_bytes = static_cast<uint64_t>(rows) * elem_bytes;
+  const uint64_t slice_bytes = out_row_bytes * cols;
   const uint64_t total_bytes = static_cast<uint64_t>(batch) * slice_bytes;
   stream.require_disjoint(dst, static_cast<size_t>(total_bytes),
                           src, static_cast<size_t>(total_bytes));
 
-  const TpcKernel& kern = cache.load_aot("quant/transpose_u8_batched");
-  const uint32_t num_m = div_ceil(rows, 256u);
-  const uint32_t num_n = div_ceil(cols, 128u);
-  const TpcLaunchParams lp =
-      make_u8_transpose_3d_launch(stream, num_m, num_n, batch, rows, slice_bytes, dst);
+  // Packed 256B-coalesced fast path for small power-of-2 M in {2, 4, 8, 16, 32} (4B elems):
+  // packs (64 / M) output rows into each 256B vector, eliminating partial-cacheline store RMW.
+  if (elem_bytes == 4u &&
+      (rows == 2u || rows == 4u || rows == 8u || rows == 16u || rows == 32u) &&
+      static_cast<uint64_t>(rows) * cols <= static_cast<uint64_t>(kMaxTpcDimI32)) {
+    uint32_t log2_m = 0u;
+    for (uint32_t t = rows; t > 1u; t >>= 1u) ++log2_m;
+    const TpcKernel& kern = cache.load_aot("common/transpose_packed_u32");
+    const uint32_t num_n = div_ceil(cols, 64u);
+    TpcLaunchParams lp = make_transpose_3d_launch(
+        stream, 1u, num_n, batch, out_row_bytes, slice_bytes, 64u, dst);
+    lp.srfs = {SrfArg(log2_m)};
+    stream.tpc(kern,
+               {TensorDesc::read(src, DType::INT32, {cols, rows, batch}),
+                TensorDesc::write(dst, DType::INT32, {rows * cols, batch})},
+               lp);
+    return;
+  }
+
+  const char* kname = nullptr;
+  DType dt = DType::UINT8;
+  uint32_t m_tile = 256u;
+  uint32_t n_tile = 128u;
+  switch (elem_bytes) {
+    case 1u:
+      kname = "quant/transpose_u8_batched"; dt = DType::UINT8; m_tile = 256u; n_tile = 128u; break;
+    case 2u:
+      kname = "common/transpose_batched_u16"; dt = DType::UINT16; m_tile = 128u; n_tile = 128u; break;
+    case 4u:
+      kname = "common/transpose_batched_u32"; dt = DType::INT32; m_tile = 64u; n_tile = 64u; break;
+    case 8u:
+      kname = "common/transpose_batched_u64"; dt = DType::INT32; m_tile = 32u; n_tile = 32u; break;
+    case 16u:
+      kname = "common/transpose_batched_u128"; dt = DType::INT32; m_tile = 16u; n_tile = 16u; break;
+  }
+
+  const TpcKernel& kern = cache.load_aot(kname);
+  const uint32_t num_m = div_ceil(rows, m_tile);
+  const uint32_t num_n = div_ceil(cols, n_tile);
+  const TpcLaunchParams lp = make_transpose_3d_launch(
+      stream, num_m, num_n, batch, out_row_bytes, slice_bytes, n_tile, dst);
   stream.tpc(kern,
-             {TensorDesc::read(src, DType::UINT8, {cols, rows, batch}),
-              TensorDesc::write(dst, DType::UINT8, {rows, cols, batch})},
+             {TensorDesc::read(src, dt, {static_cast<uint32_t>(cols_w), rows, batch}),
+              TensorDesc::write(dst, dt, {static_cast<uint32_t>(rows_w), cols, batch})},
              lp);
+}
+
+void transpose_u8_batched(Stream& stream, KernelCache& cache,
+                          AddrRef src, AddrRef dst,
+                          uint32_t batch, uint32_t rows, uint32_t cols) {
+  transpose_batched(stream, cache, src, dst, batch, rows, cols, 1u);
 }
 
 void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
@@ -3693,77 +3788,157 @@ void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, dst_desc}, lp);
 }
 
-void strided_copy_nd(Stream& stream, KernelCache& cache,
-                     AddrRef src, AddrRef dst,
-                     uint32_t elem_bytes,
-                     uint32_t ndim,
-                     const uint32_t* sizes,
-                     const uint32_t* src_strides,
-                     uint32_t src_span_elems) {
-  const char* where = "strided_copy_nd";
-  if (!has_addr(src) || !has_addr(dst)) {
-    throw std::invalid_argument("strided_copy_nd: null device address");
+void searchsorted(Stream& stream, KernelCache& cache,
+                  AddrRef sorted_seq, AddrRef queries, AddrRef out,
+                  uint32_t batch, uint32_t seq_len, uint32_t num_queries,
+                  bool seq_batched, DType data_dtype, bool data_is_i64,
+                  bool right, bool out_i64) {
+  const char* where = "searchsorted";
+  if (!has_addr(sorted_seq) || !has_addr(queries) || !has_addr(out)) {
+    throw std::invalid_argument("searchsorted: null device address");
   }
-  if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u) {
-    throw std::invalid_argument("strided_copy_nd: elem_bytes must be 1, 2, or 4");
-  }
-  if (ndim == 0u || ndim > 6u || sizes == nullptr || src_strides == nullptr) {
-    throw std::invalid_argument("strided_copy_nd: ndim must be in [1, 6]");
-  }
+  check_tpc_dim_i32(batch, where, "batch");
+  check_tpc_dim_i32(seq_len, where, "seq_len");
+  check_tpc_dim_i32(num_queries, where, "num_queries");
+  if (batch == 0u || num_queries == 0u) return;
 
-  uint64_t total_elems = 1u;
-  uint64_t max_src_off = 0u;
-  uint32_t d[6] = {1u, 1u, 1u, 1u, 1u, 1u};
-  uint32_t s[6] = {0u, 0u, 0u, 0u, 0u, 0u};
-  for (uint32_t i = 0u; i < ndim; ++i) {
-    if (sizes[i] == 0u) return;
-    check_tpc_dim_i32(sizes[i], where, "sizes[i]");
-    check_tpc_dim_i32(src_strides[i], where, "src_strides[i]");
-    d[i] = sizes[i];
-    s[i] = src_strides[i];
-    total_elems *= static_cast<uint64_t>(sizes[i]);
-    if (total_elems > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::invalid_argument("strided_copy_nd: total elements exceed INT32_MAX");
-    }
-    max_src_off += static_cast<uint64_t>(sizes[i] - 1u) * static_cast<uint64_t>(src_strides[i]);
-    if (max_src_off + 1u > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::invalid_argument("strided_copy_nd: src offset span exceeds INT32_MAX");
-    }
-  }
-  const uint32_t num_elems = static_cast<uint32_t>(total_elems);
-  const uint32_t eff_src_span = std::max(src_span_elems, static_cast<uint32_t>(max_src_off + 1u));
-  check_tpc_dim_i32(eff_src_span, where, "src_span_elems");
-
-  const size_t src_bytes = static_cast<size_t>(eff_src_span) * static_cast<size_t>(elem_bytes);
-  const size_t dst_bytes = static_cast<size_t>(num_elems) * static_cast<size_t>(elem_bytes);
-  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
-
-  const char* kname = (elem_bytes == 1u) ? "common/strided_copy_u8"
-                    : (elem_bytes == 2u) ? "common/strided_copy_u16"
-                                         : "common/strided_copy_u32";
-  const DType dt = (elem_bytes == 1u) ? DType::UINT8
-                 : (elem_bytes == 2u) ? DType::UINT16
-                                      : DType::INT32;
-  const uint32_t chunk_elems = 256u / elem_bytes;
-  const uint32_t num_chunks = div_ceil(num_elems, chunk_elems);
-  const bool dst_aligned_256 = stream.try_require_aligned(dst, 256u);
-
-  const TpcKernel& kern = cache.load_aot(kname);
-  TpcLaunchParams lp{};
-  if (dst_aligned_256) {
-    lp = make_row_launch(num_chunks);
+  const char* kname = nullptr;
+  DType desc_dt = DType::FP32;
+  size_t elem_b = 4u;
+  if (data_is_i64) {
+    kname = "common/searchsorted_i64";
+    desc_dt = DType::INT32;
+    elem_b = 8u;
+  } else if (data_dtype == DType::FP32) {
+    kname = "common/searchsorted_f32";
+    desc_dt = DType::FP32;
+    elem_b = 4u;
+  } else if (data_dtype == DType::BF16) {
+    kname = "common/searchsorted_bf16";
+    desc_dt = DType::BF16;
+    elem_b = 2u;
+  } else if (data_dtype == DType::INT32) {
+    kname = "common/searchsorted_i32";
+    desc_dt = DType::INT32;
+    elem_b = 4u;
   } else {
-    lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
-    lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
+    throw std::invalid_argument("searchsorted: unsupported data_dtype (expected FP32/BF16/INT32/INT64)");
+  }
+
+  const uint32_t seq_b = seq_batched ? batch : 1u;
+  const size_t seq_bytes = static_cast<size_t>(seq_b) * seq_len * elem_b;
+  const size_t q_bytes   = static_cast<size_t>(batch) * num_queries * elem_b;
+  const size_t out_elem_b = out_i64 ? 8u : 4u;
+  const size_t out_bytes = static_cast<size_t>(batch) * num_queries * out_elem_b;
+  stream.require_disjoint(out, out_bytes, sorted_seq, seq_bytes);
+  stream.require_disjoint(out, out_bytes, queries, q_bytes);
+
+  const uint32_t chunk_q = out_i64 ? 32u : 64u;
+  const uint32_t num_chunks = div_ceil(num_queries, chunk_q);
+  const uint64_t out_row_bytes = static_cast<uint64_t>(num_queries) * out_elem_b;
+  const uint32_t b_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(out_row_bytes, 256ull)));
+  const bool can_split = (batch == 1u && num_chunks > 1u) ||
+                         ((out_row_bytes % 256ull) == 0ull) ||
+                         (batch > b_group);
+  const bool dst_aligned_256 = can_split && stream.try_require_aligned(out, 256u);
+
+  TpcLaunchParams lp{};
+  lp.grid = {num_chunks, batch, 1u, 1u, 1u};
+  if (dst_aligned_256 && batch == 1u) {
+    lp.box = {std::max(1u, div_ceil(num_chunks, kNumTpcCores)), 1u, 1u, 1u, 1u};
+  } else if (dst_aligned_256 && (out_row_bytes % 256ull) == 0ull) {
+    const uint32_t c1 = std::min(batch, kNumTpcCores);
+    const uint32_t c0 = std::max(1u, kNumTpcCores / c1);
+    lp.box = {std::max(1u, div_ceil(num_chunks, c0)),
+              std::max(1u, div_ceil(batch, c1)),
+              1u, 1u, 1u};
+  } else if (dst_aligned_256 && batch > b_group) {
+    const uint32_t num_slabs = div_ceil(batch, b_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {num_chunks, slabs_per_core * b_group, 1u, 1u, 1u};
+  } else {
+    lp.box = {num_chunks, batch, 1u, 1u, 1u};
   }
   lp.srfs = {
-      SrfArg(num_elems), SrfArg(ndim),
-      SrfArg(d[0]), SrfArg(d[1]), SrfArg(d[2]), SrfArg(d[3]), SrfArg(d[4]), SrfArg(d[5]),
-      SrfArg(s[0]), SrfArg(s[1]), SrfArg(s[2]), SrfArg(s[3]), SrfArg(s[4]), SrfArg(s[5]),
+      SrfArg(seq_len),
+      SrfArg(num_queries),
+      SrfArg(batch),
+      SrfArg(seq_batched ? 1u : 0u),
+      SrfArg(right ? 1u : 0u),
+      SrfArg(out_i64 ? 1u : 0u),
   };
-  const TensorDesc src_desc = TensorDesc::read(src, dt, {eff_src_span});
-  const TensorDesc dst_desc = TensorDesc::write(dst, dt, {num_elems});
-  stream.tpc(kern, {src_desc, dst_desc}, lp);
+
+  const uint32_t seq_dim_safe = std::max(1u, seq_len);
+  const TensorDesc seq_desc = data_is_i64
+      ? TensorDesc::read(sorted_seq, DType::INT32, {2u, seq_dim_safe, seq_b})
+      : TensorDesc::read(sorted_seq, desc_dt, {seq_dim_safe, seq_b});
+  const TensorDesc q_desc = data_is_i64
+      ? TensorDesc::read(queries, DType::INT32, {2u, num_queries, batch})
+      : TensorDesc::read(queries, desc_dt, {num_queries, batch});
+  const TensorDesc out_desc = out_i64
+      ? TensorDesc::write(out, DType::INT32, {2u, num_queries, batch})
+      : TensorDesc::write(out, DType::INT32, {num_queries, batch});
+  const TpcKernel& kern = cache.load_aot(kname);
+  stream.tpc(kern, {seq_desc, q_desc, out_desc}, lp);
+}
+
+void scatter_axis(Stream& stream, KernelCache& cache,
+                  AddrRef src, AddrRef indices, AddrRef dst,
+                  uint32_t outer, uint32_t idx_len, uint32_t dim_size,
+                  uint32_t inner_bytes, bool idx_is_i64) {
+  const char* where = "scatter_axis";
+  if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
+    throw std::invalid_argument("scatter_axis: null device address");
+  }
+  check_tpc_dim_i32(outer, where, "outer");
+  check_tpc_dim_i32(idx_len, where, "idx_len");
+  check_tpc_dim_i32(dim_size, where, "dim_size");
+  check_tpc_dim_i32(inner_bytes, where, "inner_bytes");
+  if (outer == 0u || idx_len == 0u || inner_bytes == 0u) return;
+
+  const uint64_t src_slice_bytes = static_cast<uint64_t>(idx_len) * inner_bytes;
+  const uint64_t dst_slice_bytes = static_cast<uint64_t>(dim_size) * inner_bytes;
+  if (src_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      dst_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument("scatter_axis: outer slice byte stride exceeds uint32 hardware stride");
+  }
+
+  const size_t src_bytes = static_cast<size_t>(outer) * src_slice_bytes;
+  const size_t dst_bytes = static_cast<size_t>(outer) * dst_slice_bytes;
+  const size_t idx_bytes = static_cast<size_t>(idx_len) * (idx_is_i64 ? 8u : 4u);
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+  stream.require_disjoint(dst, dst_bytes, indices, idx_bytes);
+
+  const uint32_t o_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(dst_slice_bytes, 256ull)));
+  const bool can_split = (outer > o_group);
+  const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
+
+  TpcLaunchParams lp{};
+  lp.grid = {outer, 1u, 1u, 1u, 1u};
+  if (dst_aligned_256) {
+    const uint32_t num_slabs = div_ceil(outer, o_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.box = {slabs_per_core * o_group, 1u, 1u, 1u, 1u};
+  } else {
+    lp.box = {outer, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {
+      SrfArg(outer),
+      SrfArg(idx_len),
+      SrfArg(dim_size),
+      SrfArg(inner_bytes),
+      SrfArg(idx_is_i64 ? 1u : 0u),
+  };
+
+  const TensorDesc src_desc = TensorDesc::read(src, DType::UINT8, {inner_bytes, idx_len, outer});
+  const TensorDesc idx_desc = idx_is_i64
+      ? TensorDesc::read(indices, DType::INT32, {2u, idx_len})
+      : TensorDesc::read(indices, DType::INT32, {idx_len});
+  const TensorDesc dst_desc = TensorDesc::read_write(dst, DType::UINT8, {inner_bytes, dim_size, outer});
+  const TpcKernel& kern = cache.load_aot("common/scatter_axis");
+  stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
 }
 
 }  // namespace gaudirt::ops

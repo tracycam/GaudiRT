@@ -346,24 +346,31 @@ enum class Int64BinaryOp : uint32_t {
   Ashr       = 14,  // arithmetic a >> b (signed; shift >= 64 -> sign fill)
 };
 
-// Exact bit-level OCP E4M3FN (1-4-3, bias 7, max 448, RTNE, 0x7f/0xff NaN) <-> FP32 conversion.
+// Exact bit-level 256B-SIMD OCP E4M3FN (1-4-3, bias 7, max 448, RTNE, 0x7f/0xff NaN) <-> FP32 cast.
 // `to_fp8 == true`:  src FP32 [num_elems] -> dst UINT8/FP8 [num_elems].
 // `to_fp8 == false`: src UINT8/FP8 [num_elems] -> dst FP32 [num_elems].
 void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
                      AddrRef src, AddrRef dst,
                      uint32_t num_elems, bool to_fp8);
 
-// General N-D strided-to-contiguous copy (24-core 0-LUT TPC, up to 6 dims, elem_bytes in {1, 2, 4}).
-// Copies contiguous destination elements where logical coordinate `(c_0, ..., c_{ndim-1})` in shape
-// `sizes[0..ndim-1]` reads `src[sum_d c_d * src_strides[d]]` (non-negative element strides).
-// Larger elements (8B/16B) are expressed as elem_bytes=4 with an inner dim of size 2/4 and stride 1.
-void strided_copy_nd(Stream& stream, KernelCache& cache,
-                     AddrRef src, AddrRef dst,
-                     uint32_t elem_bytes,
-                     uint32_t ndim,
-                     const uint32_t* sizes,
-                     const uint32_t* src_strides,
-                     uint32_t src_span_elems);
+// Single-launch 24-core 0-LUT binary search (PyTorch searchsorted with exact IEEE NaN -> seq_len).
+// `sorted_seq`: [seq_batched ? batch : 1, seq_len]; `queries`: [batch, num_queries];
+// `out`: [batch, num_queries] INT32 (out_i64=false) or INT64 (out_i64=true).
+// `data_dtype`: DType::FP32, DType::BF16, DType::INT32; set `data_is_i64=true` for 64-bit int64.
+void searchsorted(Stream& stream, KernelCache& cache,
+                  AddrRef sorted_seq, AddrRef queries, AddrRef out,
+                  uint32_t batch, uint32_t seq_len, uint32_t num_queries,
+                  bool seq_batched, DType data_dtype, bool data_is_i64,
+                  bool right, bool out_i64);
+
+// Single-launch 24-core 256B-SIMD axis scatter:
+//   dst[o, indices[i], :] = src[o, i, :] for o in [0, outer), i in [0, idx_len).
+// `src`: [outer, idx_len, inner_bytes] raw bytes; `dst`: [outer, dim_size, inner_bytes] raw bytes;
+// `indices`: [idx_len] INT32 (idx_is_i64=false) or INT64 (idx_is_i64=true).
+void scatter_axis(Stream& stream, KernelCache& cache,
+                  AddrRef src, AddrRef indices, AddrRef dst,
+                  uint32_t outer, uint32_t idx_len, uint32_t dim_size,
+                  uint32_t inner_bytes, bool idx_is_i64);
 
 // Contiguous 1D exact 64-bit binary / unary / fill op on `num_elems` little-endian int64 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar`
@@ -432,7 +439,16 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
                    uint32_t rows, uint32_t cols,
                    float fp8_max = 240.0f);
 
-// General 3D batched 1-byte last-2-dim transpose (24-core 0-LUT vectorized 256B-tiled):
+// General 3D batched last-2-dim 256B-SIMD transpose (`elem_bytes` in {1, 2, 4, 8, 16}):
+//   src : [batch, rows, cols] -> dst : [batch, cols, rows] (must not alias src).
+// Uses VLM 64x64 u32 / 32x32 u64 / 16x16 u128 radix-2 butterfly transpose with 256B
+// cacheline-disjoint 24-core partitioning (`gcd`-aligned slabs when rows*elem_bytes % 256 != 0).
+void transpose_batched(Stream& stream, KernelCache& cache,
+                       AddrRef src, AddrRef dst,
+                       uint32_t batch, uint32_t rows, uint32_t cols,
+                       uint32_t elem_bytes);
+
+// General 3D batched 1-byte last-2-dim transpose (convenience wrapper over `transpose_batched(..., 1)`):
 //   src : [batch, rows, cols] UINT8  (FCD-first {cols, rows, batch})
 //   dst : [batch, cols, rows] UINT8  (FCD-first {rows, cols, batch}; must not alias src)
 void transpose_u8_batched(Stream& stream, KernelCache& cache,
