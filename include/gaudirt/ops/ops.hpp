@@ -353,6 +353,18 @@ void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
                      AddrRef src, AddrRef dst,
                      uint32_t num_elems, bool to_fp8);
 
+// General N-D strided-to-contiguous copy (24-core 0-LUT TPC, up to 6 dims, elem_bytes in {1, 2, 4}).
+// Copies contiguous destination elements where logical coordinate `(c_0, ..., c_{ndim-1})` in shape
+// `sizes[0..ndim-1]` reads `src[sum_d c_d * src_strides[d]]` (non-negative element strides).
+// Larger elements (8B/16B) are expressed as elem_bytes=4 with an inner dim of size 2/4 and stride 1.
+void strided_copy_nd(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef dst,
+                     uint32_t elem_bytes,
+                     uint32_t ndim,
+                     const uint32_t* sizes,
+                     const uint32_t* src_strides,
+                     uint32_t src_span_elems);
+
 // Contiguous 1D exact 64-bit binary / unary / fill op on `num_elems` little-endian int64 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar`
 // to broadcast an arbitrary 64-bit scalar constant (`b` may be AddrRef{}).

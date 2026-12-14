@@ -3693,4 +3693,77 @@ void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, dst_desc}, lp);
 }
 
+void strided_copy_nd(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef dst,
+                     uint32_t elem_bytes,
+                     uint32_t ndim,
+                     const uint32_t* sizes,
+                     const uint32_t* src_strides,
+                     uint32_t src_span_elems) {
+  const char* where = "strided_copy_nd";
+  if (!has_addr(src) || !has_addr(dst)) {
+    throw std::invalid_argument("strided_copy_nd: null device address");
+  }
+  if (elem_bytes != 1u && elem_bytes != 2u && elem_bytes != 4u) {
+    throw std::invalid_argument("strided_copy_nd: elem_bytes must be 1, 2, or 4");
+  }
+  if (ndim == 0u || ndim > 6u || sizes == nullptr || src_strides == nullptr) {
+    throw std::invalid_argument("strided_copy_nd: ndim must be in [1, 6]");
+  }
+
+  uint64_t total_elems = 1u;
+  uint64_t max_src_off = 0u;
+  uint32_t d[6] = {1u, 1u, 1u, 1u, 1u, 1u};
+  uint32_t s[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+  for (uint32_t i = 0u; i < ndim; ++i) {
+    if (sizes[i] == 0u) return;
+    check_tpc_dim_i32(sizes[i], where, "sizes[i]");
+    check_tpc_dim_i32(src_strides[i], where, "src_strides[i]");
+    d[i] = sizes[i];
+    s[i] = src_strides[i];
+    total_elems *= static_cast<uint64_t>(sizes[i]);
+    if (total_elems > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("strided_copy_nd: total elements exceed INT32_MAX");
+    }
+    max_src_off += static_cast<uint64_t>(sizes[i] - 1u) * static_cast<uint64_t>(src_strides[i]);
+    if (max_src_off + 1u > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument("strided_copy_nd: src offset span exceeds INT32_MAX");
+    }
+  }
+  const uint32_t num_elems = static_cast<uint32_t>(total_elems);
+  const uint32_t eff_src_span = std::max(src_span_elems, static_cast<uint32_t>(max_src_off + 1u));
+  check_tpc_dim_i32(eff_src_span, where, "src_span_elems");
+
+  const size_t src_bytes = static_cast<size_t>(eff_src_span) * static_cast<size_t>(elem_bytes);
+  const size_t dst_bytes = static_cast<size_t>(num_elems) * static_cast<size_t>(elem_bytes);
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+
+  const char* kname = (elem_bytes == 1u) ? "common/strided_copy_u8"
+                    : (elem_bytes == 2u) ? "common/strided_copy_u16"
+                                         : "common/strided_copy_u32";
+  const DType dt = (elem_bytes == 1u) ? DType::UINT8
+                 : (elem_bytes == 2u) ? DType::UINT16
+                                      : DType::INT32;
+  const uint32_t chunk_elems = 256u / elem_bytes;
+  const uint32_t num_chunks = div_ceil(num_elems, chunk_elems);
+  const bool dst_aligned_256 = stream.try_require_aligned(dst, 256u);
+
+  const TpcKernel& kern = cache.load_aot(kname);
+  TpcLaunchParams lp{};
+  if (dst_aligned_256) {
+    lp = make_row_launch(num_chunks);
+  } else {
+    lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
+    lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {
+      SrfArg(num_elems), SrfArg(ndim),
+      SrfArg(d[0]), SrfArg(d[1]), SrfArg(d[2]), SrfArg(d[3]), SrfArg(d[4]), SrfArg(d[5]),
+      SrfArg(s[0]), SrfArg(s[1]), SrfArg(s[2]), SrfArg(s[3]), SrfArg(s[4]), SrfArg(s[5]),
+  };
+  const TensorDesc src_desc = TensorDesc::read(src, dt, {eff_src_span});
+  const TensorDesc dst_desc = TensorDesc::write(dst, dt, {num_elems});
+  stream.tpc(kern, {src_desc, dst_desc}, lp);
+}
+
 }  // namespace gaudirt::ops
