@@ -31,7 +31,8 @@
 
 | 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
 | :--- | :--- | :---: | :---: | :--- |
-| A1 图级地址对齐契约 | 引入 `require_aligned` / `try_require_aligned`，按 `PatchSlot` 合并同余偏移并在 `set_addr()` 原子校验，清除 `ops.cpp` / `ops_indexing.cpp` 全部散落对齐判断 | [~] | ce09da0 | 已新增 `SlotAlignmentConstraint` 同余合并与 `require_aligned`/`try_require_aligned`，替换 `ops.cpp`/`ops_indexing.cpp` 14 处散落判断并删除 `fixed_line_aligned`。主机 Release 5/5、Debug+UBSan 5/5；待真机重编与回放验收 |
-| A2 变长行写入整数与工作区收敛 | `row_span_scatter` 校验 `int64` 行号高字并直接以 VRF 寄存器融合 `int64 -> int32` 窄化，零 `src` SRAM 临时区，至多 3 次 TPC 发射 | [~] | fb8a431 | `row_span_scatter.c` 已校验 `row_hi != 0` 并用 VRF 原地窄化 `src_i64`，移除 `4*count` `packed` SRAM 与 `index_cast`（恒定 3 次 TPC 发射）。`tpc-clang -march=gaudi2 -O2` 编译通过（`.text=6968 B`），主机 Release/UBSan 5/5；待真机硅片对拍 |
+| A1 图级地址对齐契约 | 引入 `require_aligned` / `try_require_aligned`，按 `PatchSlot` 合并同余偏移并在 `set_addr()` 原子校验，清除 `ops.cpp` / `ops_indexing.cpp` 全部散落对齐判断 | [x] | ce09da0 | 已新增 `SlotAlignmentConstraint` 同余合并与 `require_aligned`/`try_require_aligned`，清除 14 处散落判断与 `fixed_line_aligned`。Mod 4 真机验证：`row_scatter_` 动态 `PatchSlot` 走 24 核并行（`32×512` 图回放中位 17.15 µs），未对齐重绑定在 `set_addr()` 原子拒收；Release 8/8 主机+ELF、8/8 真机测试通过 |
+| A2 变长行写入整数与工作区收敛 | `row_span_scatter` 校验 `int64` 行号高字并直接以 VRF 寄存器融合 `int64 -> int32` 窄化，零 `src` SRAM 临时区，至多 3 次 TPC 发射 | [x] | fb8a431 | `row_span_scatter.c` 已校验 `row_hi != 0` 并以 VRF 原地窄化 `src_i64`（移除 `4*count` SRAM 与 `index_cast`，恒定 3 次 TPC）。Mod 4 真机验证：`int64` 高字溢出跳过精确，128K×48 行图回放中位 23.62 µs |
+| A4 通用底层算子补齐（位运算、OCP FP8 转换与 N-D 跨步拷贝） | 补齐 32/64 位整数移位、0-LUT 位精确 OCP E4M3FN↔FP32 转换及无 4096 切片上限的 24 核 0-LUT `strided_copy_nd`（1B/2B/4B） | [x] | 87aaaeb、7e753fa | Mod 4 真机逐位对拍通过：254/254 有限 OCP E4M3FN→FP32 与 100,025 项 FP32→E4M3FN 逐位一致；`i32/i64` 移位与 `strided_copy_nd`（1B/2B/4B/8B，5000+ 外层切片）逐位一致；主机+ELF 8/8、Mod 4 真机 8/8 全过 |
 | B1 存算正交 FP8 KV Loader 与标准 MLA 内核 | 在统一 SRAM 加载层抽象 `BF16` / `FP8_143` KV，供 GQA、MLA 与稀疏注意力复用 | [ ] | — | 规划中 |
 | C1 稳定版本化 C-ABI 与跨机通信扩展 | L2 算子与规划器通过版本化 C-ABI 暴露，解除跨仓锁步编译；评估 Scale-Out 与不等长 `all_to_all_v` | [ ] | — | 规划中 |
