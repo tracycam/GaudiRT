@@ -171,14 +171,14 @@ size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
   check_tpc_dim_i32(width, "row_span_scatter_i32", "width");
   const size_t bytes = 4ull * height * width;
   const uint32_t row_words = rows_i64 ? 2u : 1u;
-  stream.require_disjoint(dst, bytes, src, 4ull * count << src_i64);
+  const uint32_t src_words = src_i64 ? 2u : 1u;
+  stream.require_disjoint(dst, bytes, src, 4ull * count * src_words);
   stream.require_disjoint(dst, bytes, rows, 4ull * spans * row_words);
   stream.require_disjoint(dst, bytes, starts, 4ull * spans);
   stream.require_disjoint(dst, bytes, ends, 4ull * spans);
 
   detail::SramReservation workspace(sram);
   const AddrRef offsets = sram.alloc(4ull * spans, 256u);
-  const AddrRef packed = src_i64 ? sram.alloc(4ull * count, 256u) : src;
   const auto& kernel = cache.load_aot("common/row_span_scatter");
   auto lp = detail::make_row_launch(spans);
   // Arbitrary row order makes adjacent rows unsafe to split on shared lines.
@@ -186,15 +186,14 @@ size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
-  lp.srfs = {SrfArg(row_words)};
+  lp.srfs = {SrfArg(row_words), SrfArg(src_words)};
   constexpr auto dt = DType::INT32;
-  detail::check_capture_op_budget(stream, 3u + src_i64, 0u, "row_span_scatter_i32");
+  detail::check_capture_op_budget(stream, 3u, 0u, "row_span_scatter_i32");
   stream.run_batched([&] {
-    if (src_i64) index_cast(stream, cache, src, packed, count, false);
     i32_binary(stream, cache, ends, starts, offsets, spans, Int32BinaryOp::Sub);
     cumsum_last_dim(stream, cache, offsets, offsets, 1u, spans, dt, true);
     stream.tpc(kernel, {
-        TensorDesc::read(packed, dt, {count}),
+        TensorDesc::read(src, dt, {count * src_words}),
         TensorDesc::read(rows, dt, {spans * row_words}),
         TensorDesc::read(starts, dt, {spans}),
         TensorDesc::read(ends, dt, {spans}),

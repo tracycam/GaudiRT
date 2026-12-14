@@ -220,9 +220,10 @@ void row_gather(Stream& stream, KernelCache& cache,
                 uint32_t rshift_i32 = 0u);
 
 // Scatter packed integers into distinct rows of an INT32 matrix.
-// Caller supplies valid row ids and 0 <= starts[i] <= ends[i] <= width,
-// with sum(ends - starts) == count. INT64 input values are narrowed to INT32.
-// Returns the transient SRAM reservation, including alignment.
+// Caller supplies 0 <= starts[i] <= ends[i] <= width with sum(ends - starts) == count;
+// out-of-range row ids (including INT64 rows with nonzero high word) are skipped.
+// INT64 input values are narrowed to INT32 in registers with zero src SRAM scratch.
+// Returns the transient SRAM reservation (only spans * 4B offsets + alignment).
 size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
                             AddrRef src, AddrRef rows, AddrRef starts, AddrRef ends,
                             AddrRef dst, uint32_t count, uint32_t spans,
