@@ -28,6 +28,73 @@ void main(tensor x, tensor weights, tensor out) {
   const int cb_beg = beg[0];
   const int cb_end = end[0];
 
+  if (M == 4) {
+    for (int t = beg[1]; t < t_end; ++t) {
+      const float64 w0 = (float64)s_f32_ld_g(gen_addr((int5){0, t, 0, 0, 0}, weights));
+      const float64 w1 = (float64)s_f32_ld_g(gen_addr((int5){1, t, 0, 0, 0}, weights));
+      const float64 w2 = (float64)s_f32_ld_g(gen_addr((int5){2, t, 0, 0, 0}, weights));
+      const float64 w3 = (float64)s_f32_ld_g(gen_addr((int5){3, t, 0, 0, 0}, weights));
+
+      int cb = cb_beg;
+      #pragma clang loop unroll(disable)
+      for (; cb + 1 < cb_end; cb += 2) {
+        const int c0 = cb << 7;
+        const int c1 = c0 + 128;
+        if (c1 + 128 > H) break;
+        const float128 x00 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c0, 0, t, 0, 0}, x), 0);
+        const float128 x10 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c1, 0, t, 0, 0}, x), 0);
+        float64 a0 = x00.v1 * w0, a1 = x00.v2 * w0;
+        float64 b0 = x10.v1 * w0, b1 = x10.v2 * w0;
+
+        const float128 x01 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c0, 1, t, 0, 0}, x), 0);
+        const float128 x11 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c1, 1, t, 0, 0}, x), 0);
+        a0 = v_f32_mac_b(x01.v1, w1, a0, 0); a1 = v_f32_mac_b(x01.v2, w1, a1, 0);
+        b0 = v_f32_mac_b(x11.v1, w1, b0, 0); b1 = v_f32_mac_b(x11.v2, w1, b1, 0);
+
+        const float128 x02 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c0, 2, t, 0, 0}, x), 0);
+        const float128 x12 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c1, 2, t, 0, 0}, x), 0);
+        a0 = v_f32_mac_b(x02.v1, w2, a0, 0); a1 = v_f32_mac_b(x02.v2, w2, a1, 0);
+        b0 = v_f32_mac_b(x12.v1, w2, b0, 0); b1 = v_f32_mac_b(x12.v2, w2, b1, 0);
+
+        const float128 x03 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c0, 3, t, 0, 0}, x), 0);
+        const float128 x13 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c1, 3, t, 0, 0}, x), 0);
+        a0 = v_f32_mac_b(x03.v1, w3, a0, 0); a1 = v_f32_mac_b(x03.v2, w3, a1, 0);
+        b0 = v_f32_mac_b(x13.v1, w3, b0, 0); b1 = v_f32_mac_b(x13.v2, w3, b1, 0);
+
+        v_bf16_st_tnsr((int5){c0, t, 0, 0, 0}, out,
+                       convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+        v_bf16_st_tnsr((int5){c1, t, 0, 0, 0}, out,
+                       convert_float128_to_bfloat128((float128){b0, b1}, SW_RHNE));
+      }
+      for (; cb < cb_end; ++cb) {
+        const int c = cb << 7;
+        if (c >= H) break;
+        const int rem = H - c;
+        const char cnt = (char)(s_i32_min(128, rem) - 1);
+        const float128 x0 = convert_bfloat128_to_float128(
+            rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 0, t, 0, 0}, x)
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 0, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+        const float128 x1 = convert_bfloat128_to_float128(
+            rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 1, t, 0, 0}, x)
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 1, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+        const float128 x2 = convert_bfloat128_to_float128(
+            rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 2, t, 0, 0}, x)
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 2, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+        const float128 x3 = convert_bfloat128_to_float128(
+            rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 3, t, 0, 0}, x)
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 3, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+        float64 a0 = x0.v1 * w0, a1 = x0.v2 * w0;
+        a0 = v_f32_mac_b(x1.v1, w1, a0, 0); a1 = v_f32_mac_b(x1.v2, w1, a1, 0);
+        a0 = v_f32_mac_b(x2.v1, w2, a0, 0); a1 = v_f32_mac_b(x2.v2, w2, a1, 0);
+        a0 = v_f32_mac_b(x3.v1, w3, a0, 0); a1 = v_f32_mac_b(x3.v2, w3, a1, 0);
+        const bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_LINEAR | SW_RHNE);
+        if (rem >= 128) v_bf16_st_tnsr((int5){c, t, 0, 0, 0}, out, ob);
+        else v_bf16_st_tnsr_partial((int5){c, t, 0, 0, 0}, out, ob, cnt, 0);
+      }
+    }
+    return;
+  }
+
   for (int t = beg[1]; t < t_end; ++t) {
     float w_slm[16];
     for (int m = 0; m < M; ++m) {
@@ -70,6 +137,133 @@ void main(tensor y, tensor residual, tensor post_w, tensor comb, tensor out) {
   const int t_end = s_i32_min(end[1], T);
   const int cb_beg = beg[0];
   const int cb_end = end[0];
+
+  if (M == 4) {
+    for (int t = beg[1]; t < t_end; ++t) {
+      // Keep all 20 scalar weights strictly in SRF/SLM (passing scalar float directly to v_f32_mac_b
+      // uses the hardware SRF broadcast port with ZERO VRF register pressure!).
+      const float p0 = s_f32_ld_g(gen_addr((int5){0, t, 0, 0, 0}, post_w));
+      const float p1 = s_f32_ld_g(gen_addr((int5){1, t, 0, 0, 0}, post_w));
+      const float p2 = s_f32_ld_g(gen_addr((int5){2, t, 0, 0, 0}, post_w));
+      const float p3 = s_f32_ld_g(gen_addr((int5){3, t, 0, 0, 0}, post_w));
+      // comb FCD-first {M_out, M_in, T}: coord (i_out, j_in, t).
+      const float c00 = s_f32_ld_g(gen_addr((int5){0, 0, t, 0, 0}, comb));
+      const float c10 = s_f32_ld_g(gen_addr((int5){0, 1, t, 0, 0}, comb));
+      const float c20 = s_f32_ld_g(gen_addr((int5){0, 2, t, 0, 0}, comb));
+      const float c30 = s_f32_ld_g(gen_addr((int5){0, 3, t, 0, 0}, comb));
+      const float c01 = s_f32_ld_g(gen_addr((int5){1, 0, t, 0, 0}, comb));
+      const float c11 = s_f32_ld_g(gen_addr((int5){1, 1, t, 0, 0}, comb));
+      const float c21 = s_f32_ld_g(gen_addr((int5){1, 2, t, 0, 0}, comb));
+      const float c31 = s_f32_ld_g(gen_addr((int5){1, 3, t, 0, 0}, comb));
+      const float c02 = s_f32_ld_g(gen_addr((int5){2, 0, t, 0, 0}, comb));
+      const float c12 = s_f32_ld_g(gen_addr((int5){2, 1, t, 0, 0}, comb));
+      const float c22 = s_f32_ld_g(gen_addr((int5){2, 2, t, 0, 0}, comb));
+      const float c32 = s_f32_ld_g(gen_addr((int5){2, 3, t, 0, 0}, comb));
+      const float c03 = s_f32_ld_g(gen_addr((int5){3, 0, t, 0, 0}, comb));
+      const float c13 = s_f32_ld_g(gen_addr((int5){3, 1, t, 0, 0}, comb));
+      const float c23 = s_f32_ld_g(gen_addr((int5){3, 2, t, 0, 0}, comb));
+      const float c33 = s_f32_ld_g(gen_addr((int5){3, 3, t, 0, 0}, comb));
+
+      const int cb_full_end = s_i32_min(cb_end, H >> 7);
+      int cb = cb_beg;
+      #pragma clang loop unroll(disable)
+      for (; cb < cb_full_end; ++cb) {
+        const int c = cb << 7;
+        // Full 128-BF16 branchless fast path (zero partial-load if-conversion, zero SW_LINEAR shuffles!).
+        const float128 yf = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c, t, 0, 0, 0}, y), 0);
+        const float128 r0 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c, 0, t, 0, 0}, residual), 0);
+        const float128 r1 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c, 1, t, 0, 0}, residual), 0);
+        const float128 r2 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c, 2, t, 0, 0}, residual), 0);
+        const float128 r3 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){c, 3, t, 0, 0}, residual), 0);
+
+        {
+          float64 a0 = yf.v1 * p0, a1 = yf.v2 * p0;
+          a0 = v_f32_mac_b(r0.v1, c00, a0, 0); a1 = v_f32_mac_b(r0.v2, c00, a1, 0);
+          a0 = v_f32_mac_b(r1.v1, c10, a0, 0); a1 = v_f32_mac_b(r1.v2, c10, a1, 0);
+          a0 = v_f32_mac_b(r2.v1, c20, a0, 0); a1 = v_f32_mac_b(r2.v2, c20, a1, 0);
+          a0 = v_f32_mac_b(r3.v1, c30, a0, 0); a1 = v_f32_mac_b(r3.v2, c30, a1, 0);
+          v_bf16_st_tnsr((int5){c, 0, t, 0, 0}, out,
+                         convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+        }
+        {
+          float64 a0 = yf.v1 * p1, a1 = yf.v2 * p1;
+          a0 = v_f32_mac_b(r0.v1, c01, a0, 0); a1 = v_f32_mac_b(r0.v2, c01, a1, 0);
+          a0 = v_f32_mac_b(r1.v1, c11, a0, 0); a1 = v_f32_mac_b(r1.v2, c11, a1, 0);
+          a0 = v_f32_mac_b(r2.v1, c21, a0, 0); a1 = v_f32_mac_b(r2.v2, c21, a1, 0);
+          a0 = v_f32_mac_b(r3.v1, c31, a0, 0); a1 = v_f32_mac_b(r3.v2, c31, a1, 0);
+          v_bf16_st_tnsr((int5){c, 1, t, 0, 0}, out,
+                         convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+        }
+        {
+          float64 a0 = yf.v1 * p2, a1 = yf.v2 * p2;
+          a0 = v_f32_mac_b(r0.v1, c02, a0, 0); a1 = v_f32_mac_b(r0.v2, c02, a1, 0);
+          a0 = v_f32_mac_b(r1.v1, c12, a0, 0); a1 = v_f32_mac_b(r1.v2, c12, a1, 0);
+          a0 = v_f32_mac_b(r2.v1, c22, a0, 0); a1 = v_f32_mac_b(r2.v2, c22, a1, 0);
+          a0 = v_f32_mac_b(r3.v1, c32, a0, 0); a1 = v_f32_mac_b(r3.v2, c32, a1, 0);
+          v_bf16_st_tnsr((int5){c, 2, t, 0, 0}, out,
+                         convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+        }
+        {
+          float64 a0 = yf.v1 * p3, a1 = yf.v2 * p3;
+          a0 = v_f32_mac_b(r0.v1, c03, a0, 0); a1 = v_f32_mac_b(r0.v2, c03, a1, 0);
+          a0 = v_f32_mac_b(r1.v1, c13, a0, 0); a1 = v_f32_mac_b(r1.v2, c13, a1, 0);
+          a0 = v_f32_mac_b(r2.v1, c23, a0, 0); a1 = v_f32_mac_b(r2.v2, c23, a1, 0);
+          a0 = v_f32_mac_b(r3.v1, c33, a0, 0); a1 = v_f32_mac_b(r3.v2, c33, a1, 0);
+          v_bf16_st_tnsr((int5){c, 3, t, 0, 0}, out,
+                         convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+        }
+      }
+      if (cb < cb_end) {
+        const int c = cb << 7;
+        const int rem = H - c;
+        if (rem > 0) {
+          const char cnt = (char)(rem - 1);
+          const float128 yf = convert_bfloat128_to_float128(v_bf16_ld_tnsr_partial_b((int5){c, t, 0, 0, 0}, y, cnt, 0), 0);
+          const float128 r0 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_partial_b((int5){c, 0, t, 0, 0}, residual, cnt, 0), 0);
+          const float128 r1 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_partial_b((int5){c, 1, t, 0, 0}, residual, cnt, 0), 0);
+          const float128 r2 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_partial_b((int5){c, 2, t, 0, 0}, residual, cnt, 0), 0);
+          const float128 r3 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_partial_b((int5){c, 3, t, 0, 0}, residual, cnt, 0), 0);
+          {
+            float64 a0 = yf.v1 * p0, a1 = yf.v2 * p0;
+            a0 = v_f32_mac_b(r0.v1, c00, a0, 0); a1 = v_f32_mac_b(r0.v2, c00, a1, 0);
+            a0 = v_f32_mac_b(r1.v1, c10, a0, 0); a1 = v_f32_mac_b(r1.v2, c10, a1, 0);
+            a0 = v_f32_mac_b(r2.v1, c20, a0, 0); a1 = v_f32_mac_b(r2.v2, c20, a1, 0);
+            a0 = v_f32_mac_b(r3.v1, c30, a0, 0); a1 = v_f32_mac_b(r3.v2, c30, a1, 0);
+            v_bf16_st_tnsr_partial((int5){c, 0, t, 0, 0}, out,
+                                   convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE), cnt, 0);
+          }
+          {
+            float64 a0 = yf.v1 * p1, a1 = yf.v2 * p1;
+            a0 = v_f32_mac_b(r0.v1, c01, a0, 0); a1 = v_f32_mac_b(r0.v2, c01, a1, 0);
+            a0 = v_f32_mac_b(r1.v1, c11, a0, 0); a1 = v_f32_mac_b(r1.v2, c11, a1, 0);
+            a0 = v_f32_mac_b(r2.v1, c21, a0, 0); a1 = v_f32_mac_b(r2.v2, c21, a1, 0);
+            a0 = v_f32_mac_b(r3.v1, c31, a0, 0); a1 = v_f32_mac_b(r3.v2, c31, a1, 0);
+            v_bf16_st_tnsr_partial((int5){c, 1, t, 0, 0}, out,
+                                   convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE), cnt, 0);
+          }
+          {
+            float64 a0 = yf.v1 * p2, a1 = yf.v2 * p2;
+            a0 = v_f32_mac_b(r0.v1, c02, a0, 0); a1 = v_f32_mac_b(r0.v2, c02, a1, 0);
+            a0 = v_f32_mac_b(r1.v1, c12, a0, 0); a1 = v_f32_mac_b(r1.v2, c12, a1, 0);
+            a0 = v_f32_mac_b(r2.v1, c22, a0, 0); a1 = v_f32_mac_b(r2.v2, c22, a1, 0);
+            a0 = v_f32_mac_b(r3.v1, c32, a0, 0); a1 = v_f32_mac_b(r3.v2, c32, a1, 0);
+            v_bf16_st_tnsr_partial((int5){c, 2, t, 0, 0}, out,
+                                   convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE), cnt, 0);
+          }
+          {
+            float64 a0 = yf.v1 * p3, a1 = yf.v2 * p3;
+            a0 = v_f32_mac_b(r0.v1, c03, a0, 0); a1 = v_f32_mac_b(r0.v2, c03, a1, 0);
+            a0 = v_f32_mac_b(r1.v1, c13, a0, 0); a1 = v_f32_mac_b(r1.v2, c13, a1, 0);
+            a0 = v_f32_mac_b(r2.v1, c23, a0, 0); a1 = v_f32_mac_b(r2.v2, c23, a1, 0);
+            a0 = v_f32_mac_b(r3.v1, c33, a0, 0); a1 = v_f32_mac_b(r3.v2, c33, a1, 0);
+            v_bf16_st_tnsr_partial((int5){c, 3, t, 0, 0}, out,
+                                   convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE), cnt, 0);
+          }
+        }
+      }
+    }
+    return;
+  }
 
   float p_slm[16];
   float c_slm[16][16];
@@ -432,14 +626,187 @@ static inline float64 slice_slots_128(float64 v0, float64 v1, uint64 lid, int of
   return out;
 }
 
+#define SINK_ALL_DG (SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN)
+
+static inline float64 sink_swap_g01(float64 v) {
+  return v_f32_mov_group_b(v, 0xffffffff, SW_GROUP0_EN | SW_GROUP1_EN | SINK_ALL_DG, 0);
+}
+
+static inline float64 sink_shuf8_all(float64 v, uchar256 mask) {
+  const float64 sw = sink_swap_g01(v);
+  const float64 g0 = v_f32_shuffle_b(v, mask, 0, 0);
+  const float64 g1 = v_f32_shuffle_b(sw, mask, 0, 0);
+  return v_f32_mov_group_b(g1, 0xffffffff, SW_GROUP1_EN | SINK_ALL_DG, g0);
+}
+
+static inline float64 sink_load_mv_m4(tensor mixes_in, int t, int num_parts,
+                                      float inv_D, float rms_eps, uint64 lid) {
+  float64 mv;
+  if (num_parts < 0) {
+    mv = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, mixes_in);
+    const float64 sum_sq = v_f32_ld_tnsr_b((int5){0, t, 1, 0, 0}, mixes_in);
+    mv = mv * norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
+  } else if (num_parts > 0) {
+    mv = 0.0f;
+    for (int p = 0; p < num_parts; ++p) {
+      mv = mv + v_f32_ld_tnsr_b((int5){0, t, p, 0, 0}, mixes_in);
+    }
+    const float64 sum_sq = v_f32_reduce_nolut_add(v_f32_sel_eq_u32_b(lid, 24u, mv, 0.0f));
+    mv = mv * norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
+  } else {
+    mv = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, mixes_in, 23, 0);
+  }
+  return mv;
+}
+
+typedef struct {
+  float64 pre32;
+  float64 post32;
+  float64 comb_lo;
+  float64 comb_hi;
+} Sink8Out;
+
+// Compute 8 tokens in parallel across all 64 FP32 SIMD lanes for M == 4 (pure VRF, 0 VLM spills).
+// Returns pre32 (lanes 0..31), post32 (lanes 0..31), comb_lo (tok 0..3), comb_hi (tok 4..7).
+static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int sinkhorn_iters,
+                                    float inv_D, float rms_eps, float eps,
+                                    float64 s_pre_post, float64 s2,
+                                    float64 bp_vec, float64 bc01_vec, float64 bc23_vec,
+                                    uint64 lid, uint64 lane_mod8,
+                                    uchar256 mask_xor1, uchar256 mask_xor2, uchar256 mask_xor4) {
+  Sink8Out res;
+  float64 P = 0.0f, C01 = 0.0f, C23 = 0.0f;
+
+  // Pack 8 tokens' [G0=(pre,post), G1=(c0,c1), G2=(c2,c3)] into 3 64-lane vectors (1 group/token).
+  {
+    const float64 a = sink_load_mv_m4(mixes_in, t0 + 0, num_parts, inv_D, rms_eps, lid);
+    const float64 b = sink_load_mv_m4(mixes_in, t0 + 1, num_parts, inv_D, rms_eps, lid);
+    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
+    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), P);
+    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), P);
+    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), C01);
+    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), C01);
+    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 1, 0, 0, 0, MkWrA(1, 0, 0, 0), C23);
+    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 1, 0, 0, 0, MkWrA(2, 0, 0, 0), C23);
+  }
+  {
+    const float64 a = sink_load_mv_m4(mixes_in, t0 + 2, num_parts, inv_D, rms_eps, lid);
+    const float64 b = sink_load_mv_m4(mixes_in, t0 + 3, num_parts, inv_D, rms_eps, lid);
+    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
+    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), P);
+    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), P);
+    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), C01);
+    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), C01);
+    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 1, 0, 0, MkWrA(0, 1, 0, 0), C23);
+    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 1, 0, 0, MkWrA(0, 2, 0, 0), C23);
+  }
+  {
+    const float64 a = sink_load_mv_m4(mixes_in, t0 + 4, num_parts, inv_D, rms_eps, lid);
+    const float64 b = sink_load_mv_m4(mixes_in, t0 + 5, num_parts, inv_D, rms_eps, lid);
+    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
+    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), P);
+    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), P);
+    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), C01);
+    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), C01);
+    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 1, 0), C23);
+    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 2, 0), C23);
+  }
+  {
+    const float64 a = sink_load_mv_m4(mixes_in, t0 + 6, num_parts, inv_D, rms_eps, lid);
+    const float64 b = sink_load_mv_m4(mixes_in, t0 + 7, num_parts, inv_D, rms_eps, lid);
+    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
+    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), P);
+    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), P);
+    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), C01);
+    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), C01);
+    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 1), C23);
+    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 2), C23);
+  }
+
+  // pre & post for all 8 tokens in one SIMD sigmoid.
+  {
+    const float64 sp = tpc_sigmoid_f32_safe(v_f32_mac_b(P, s_pre_post, bp_vec, 0));
+    const float64 po = v_f32_sel_less_u32_b(lane_mod8, 4u, sp + eps, 2.0f * sp);
+    const float64 po_sw = sink_swap_g01(po);
+    const float64 g1_x4 = v_f32_shuffle_b(po_sw, mask_xor4, 0, 0);
+    const float64 g0_x4 = v_f32_shuffle_b(po, mask_xor4, 0, 0);
+    const float64 pre_p  = v_f32_sel_less_u32_b(lane_mod8, 4u, po, g1_x4);
+    const float64 post_p = v_f32_sel_less_u32_b(lane_mod8, 4u, g0_x4, po_sw);
+    const float64 sw_pre  = sink_swap_g01(pre_p);
+    const float64 sw_post = sink_swap_g01(post_p);
+    float64 pre32 = v_f32_mov_dual_group_all_b(pre_p, 0xffffffff, 0, 2, 0, 0, MkWrA(1, 1, 0, 0), 0);
+    pre32 = v_f32_mov_dual_group_all_b(sw_pre, 0xffffffff, 1, 3, 0, 0, MkWrA(2, 2, 0, 0), pre32);
+    float64 post32 = v_f32_mov_dual_group_all_b(post_p, 0xffffffff, 0, 2, 0, 0, MkWrA(1, 1, 0, 0), 0);
+    post32 = v_f32_mov_dual_group_all_b(sw_post, 0xffffffff, 1, 3, 0, 0, MkWrA(2, 2, 0, 0), post32);
+    res.pre32 = pre32;
+    res.post32 = post32;
+  }
+
+  // Initial stabilized 4-lane row softmax + eps, then first 4-row column normalization.
+  {
+    const float64 l01 = v_f32_mac_b(C01, s2, bc01_vec, 0);
+    const float64 l23 = v_f32_mac_b(C23, s2, bc23_vec, 0);
+    float64 m01 = v_f32_max_b(l01, sink_shuf8_all(l01, mask_xor1));
+    m01 = v_f32_max_b(m01, sink_shuf8_all(m01, mask_xor2));
+    float64 m23 = v_f32_max_b(l23, sink_shuf8_all(l23, mask_xor1));
+    m23 = v_f32_max_b(m23, sink_shuf8_all(m23, mask_xor2));
+    const float64 e01 = tpc_exp_f32_safe(l01 - m01);
+    const float64 e23 = tpc_exp_f32_safe(l23 - m23);
+    float64 r01 = e01 + sink_shuf8_all(e01, mask_xor1);
+    r01 = r01 + sink_shuf8_all(r01, mask_xor2);
+    float64 r23 = e23 + sink_shuf8_all(e23, mask_xor1);
+    r23 = r23 + sink_shuf8_all(r23, mask_xor2);
+    C01 = e01 * tpc_rcp_nonneg_f32(r01) + eps;
+    C23 = e23 * tpc_rcp_nonneg_f32(r23) + eps;
+    float64 cs = C01 + C23;
+    cs = cs + sink_shuf8_all(cs, mask_xor4);
+    const float64 inv_c = tpc_rcp_nonneg_f32(cs + eps);
+    C01 = C01 * inv_c;
+    C23 = C23 * inv_c;
+  }
+
+  // Remaining (sinkhorn_iters - 1) iterations: 100% pure VRF across 8 tokens (16 rows/vec).
+  #pragma clang loop unroll(disable)
+  for (int it = 1; it < sinkhorn_iters; ++it) {
+    float64 r01 = C01 + sink_shuf8_all(C01, mask_xor1);
+    r01 = r01 + sink_shuf8_all(r01, mask_xor2);
+    float64 r23 = C23 + sink_shuf8_all(C23, mask_xor1);
+    r23 = r23 + sink_shuf8_all(r23, mask_xor2);
+    C01 = C01 * tpc_rcp_nonneg_f32(r01 + eps);
+    C23 = C23 * tpc_rcp_nonneg_f32(r23 + eps);
+    float64 cs = C01 + C23;
+    cs = cs + sink_shuf8_all(cs, mask_xor4);
+    const float64 inv_c = tpc_rcp_nonneg_f32(cs + eps);
+    C01 = C01 * inv_c;
+    C23 = C23 * inv_c;
+  }
+
+  // Interleave (C01, C23) into 2 contiguous 4-token vectors [tok 0..3] and [tok 4..7].
+  const float64 sw01 = sink_swap_g01(C01);
+  const float64 sw23 = sink_swap_g01(C23);
+  float64 clo = v_f32_mov_dual_group_all_b(C01,  0xffffffff, 0, 0, 1, 0, MkWrA(1, 0, 1, 0), 0);
+  clo = v_f32_mov_dual_group_all_b(sw01, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 1, 0, 1), clo);
+  clo = v_f32_mov_dual_group_all_b(sw23, 0xffffffff, 0, 0, 1, 0, MkWrA(2, 0, 2, 0), clo);
+  clo = v_f32_mov_dual_group_all_b(C23,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 2, 0, 2), clo);
+
+  float64 chi = v_f32_mov_dual_group_all_b(C01,  0xffffffff, 2, 0, 3, 0, MkWrA(1, 0, 1, 0), 0);
+  chi = v_f32_mov_dual_group_all_b(sw01, 0xffffffff, 0, 2, 0, 3, MkWrA(0, 1, 0, 1), chi);
+  chi = v_f32_mov_dual_group_all_b(sw23, 0xffffffff, 2, 0, 3, 0, MkWrA(2, 0, 2, 0), chi);
+  chi = v_f32_mov_dual_group_all_b(C23,  0xffffffff, 0, 2, 0, 3, MkWrA(0, 2, 0, 2), chi);
+
+  res.comb_lo = clo;
+  res.comb_hi = chi;
+  return res;
+}
+
 // Step 2 of stream_mix_stats (or standalone stream_mix_sinkhorn when num_parts == 0):
 //   mixes_in : {sram_stride, T, num_parts} FP32 (when num_parts > 0; slot C holds sum_sq)
 //              or {C, T, 1} FP32 (when num_parts == 0)
 //   scale    : {3} FP32
 //   base     : {C} FP32
-//   out_pre  : {M, T} FP32
-//   out_post : {M, T} FP32
-//   out_comb : {M, M, T} FP32
+//   out_pre  : {M * T} FP32 (flat 1D contiguous)
+//   out_post : {M * T} FP32 (flat 1D contiguous)
+//   out_comb : {M * M * T} FP32 (flat 1D contiguous)
 void main(tensor mixes_in, tensor scale, tensor base,
           tensor out_pre, tensor out_post, tensor out_comb,
           int T, int M, int num_parts, int sinkhorn_iters,
@@ -456,6 +823,50 @@ void main(tensor mixes_in, tensor scale, tensor base,
   const float64 s0 = (float64)s_f32_ld_g(gen_addr((int5){0, 0, 0, 0, 0}, scale));
   const float64 s1 = (float64)s_f32_ld_g(gen_addr((int5){1, 0, 0, 0, 0}, scale));
   const float64 s2 = (float64)s_f32_ld_g(gen_addr((int5){2, 0, 0, 0, 0}, scale));
+
+  int t = beg[0];
+
+  // Fast 16-token full-256B-store vectorized path for M == 4 (zero VLM spills, 16x-64x faster).
+  if (M == 4 && (t_end - t) >= 16) {
+    const uint64 lane_mod8 = lid & 7u;
+    const uchar256 mask_xor1 = (uchar256)((128u + (lane_mod8 ^ 1u)) * 0x01010101u);
+    const uchar256 mask_xor2 = (uchar256)((128u + (lane_mod8 ^ 2u)) * 0x01010101u);
+    const uchar256 mask_xor4 = (uchar256)((128u + (lane_mod8 ^ 4u)) * 0x01010101u);
+
+    const float64 b_raw = v_f32_ld_tnsr_partial_b((int5){0, 0, 0, 0, 0}, base, 23, 0);
+    const float64 b_sw  = sink_swap_g01(b_raw);
+    const float64 bp_pair   = v_f32_mov_dual_group_all_b(b_sw,  0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), b_raw);
+    const float64 bp_vec    = v_f32_mov_dual_group_all_b(bp_pair, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+    const float64 bc01_pair = v_f32_mov_dual_group_all_b(b_raw, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), b_sw);
+    const float64 bc01_vec  = v_f32_mov_dual_group_all_b(bc01_pair, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+    float64 bc23_pair       = v_f32_mov_dual_group_all_b(b_raw, 0xffffffff, 1, 0, 0, 0, MkWrA(1, 0, 0, 0), 0);
+    bc23_pair               = v_f32_mov_dual_group_all_b(b_sw,  0xffffffff, 1, 0, 0, 0, MkWrA(2, 0, 0, 0), bc23_pair);
+    const float64 bc23_vec  = v_f32_mov_dual_group_all_b(bc23_pair, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+    const float64 s_pre_post = v_f32_sel_less_u32_b(lane_mod8, 4u, s0, s1);
+
+    #pragma clang loop unroll(disable)
+    for (; t + 16 <= t_end; t += 16) {
+      const Sink8Out a = sink_run8_m4(
+          mixes_in, t + 0, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
+          lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
+      const Sink8Out b = sink_run8_m4(
+          mixes_in, t + 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
+          lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
+
+      const float64 pre64  = v_f32_mov_dual_group_all_b(b.pre32,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), a.pre32);
+      const float64 post64 = v_f32_mov_dual_group_all_b(b.post32, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), a.post32);
+      v_f32_st_tnsr((int5){t * 4, 0, 0, 0, 0}, out_pre, pre64);
+      v_f32_st_tnsr((int5){t * 4, 0, 0, 0, 0}, out_post, post64);
+      v_f32_st_tnsr((int5){t * 16 +   0, 0, 0, 0, 0}, out_comb, a.comb_lo);
+      v_f32_st_tnsr((int5){t * 16 +  64, 0, 0, 0, 0}, out_comb, a.comb_hi);
+      v_f32_st_tnsr((int5){t * 16 + 128, 0, 0, 0, 0}, out_comb, b.comb_lo);
+      v_f32_st_tnsr((int5){t * 16 + 192, 0, 0, 0, 0}, out_comb, b.comb_hi);
+    }
+    if (t >= t_end) return;
+  }
+
   const float64 base_pre  = v_f32_ld_tnsr_partial_b((int5){0, 0, 0, 0, 0}, base, m_cnt, 0);
   const float64 base_post = v_f32_ld_tnsr_partial_b((int5){M, 0, 0, 0, 0}, base, m_cnt, 0);
   float64 base_comb[16];
@@ -465,7 +876,7 @@ void main(tensor mixes_in, tensor scale, tensor base,
 
   float64 crow[16];
 
-  for (int t = beg[0]; t < t_end; ++t) {
+  for (; t < t_end; ++t) {
     float64 mv0 = 0.0f, mv1 = 0.0f;
     if (num_parts > 0) {
       for (int p = 0; p < num_parts; ++p) {
@@ -496,8 +907,8 @@ void main(tensor mixes_in, tensor scale, tensor base,
     const float64 pre_v  = tpc_sigmoid_f32_safe(v_f32_mac_b(mv0, s0, base_pre, 0)) + eps;
     const float64 mp_q   = slice_slots_128(mv0, mv1, lid, M, M);
     const float64 post_v = 2.0f * tpc_sigmoid_f32_safe(v_f32_mac_b(mp_q, s1, base_post, 0));
-    v_f32_st_tnsr_partial((int5){0, t, 0, 0, 0}, out_pre, pre_v, m_cnt, 0);
-    v_f32_st_tnsr_partial((int5){0, t, 0, 0, 0}, out_post, post_v, m_cnt, 0);
+    v_f32_st_tnsr_partial((int5){t * M, 0, 0, 0, 0}, out_pre, pre_v, m_cnt, 0);
+    v_f32_st_tnsr_partial((int5){t * M, 0, 0, 0, 0}, out_post, post_v, m_cnt, 0);
 
     // Initial stabilized row softmax + eps, then first column normalization.
     float64 col_sum = 0.0f;
@@ -539,10 +950,12 @@ void main(tensor mixes_in, tensor scale, tensor base,
     }
 
     for (int j = 0; j < M; ++j) {
-      v_f32_st_tnsr_partial((int5){0, j, t, 0, 0}, out_comb, crow[j], m_cnt, 0);
+      v_f32_st_tnsr_partial((int5){(t * M + j) * M, 0, 0, 0, 0}, out_comb, crow[j], m_cnt, 0);
     }
   }
 }
+
+#undef SINK_ALL_DG
 
 #elif STREAM_MIX_OP == 4
 

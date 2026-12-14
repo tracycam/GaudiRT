@@ -304,6 +304,40 @@ enum class IntCmpOp : uint32_t {
   Ge = 5,
 };
 
+// Native 256B-SIMD byte / boolean logic ops (0-LUT, full 256B vector ALU):
+enum class ByteLogicOp : uint32_t {
+  BoolNot = 0,  // unary: out = (a == 0) ? 1 : 0
+  BoolOr  = 1,  // out = ((a | b) != 0) ? 1 : 0
+  BoolAnd = 2,  // out = ((a != 0) & (b != 0)) ? 1 : 0
+  BoolXor = 3,  // out = ((a != 0) ^ (b != 0)) ? 1 : 0
+  U8Or    = 4,  // out = a | b
+  U8And   = 5,  // out = a & b
+  U8Xor   = 6,  // out = a ^ b
+};
+
+// Contiguous 1D byte/bool unary or binary logic op (`b` unused for BoolNot). Supports in-place.
+void byte_logic_1d(Stream& stream, KernelCache& cache,
+                   AddrRef a, AddrRef b, AddrRef out,
+                   uint32_t num_elems, ByteLogicOp op);
+
+// Row-broadcast byte/bool binary op: `a` [rows, cols] op `b` [rows, 1] -> `out` [rows, cols].
+// Fast 256B-coalesced packed paths for cols in {4, 8, 16}; general 256B vector path for any cols.
+void byte_logic_row_bcast(Stream& stream, KernelCache& cache,
+                          AddrRef a, AddrRef b, AddrRef out,
+                          uint32_t rows, uint32_t cols, ByteLogicOp op);
+
+// Packed 256B-SIMD last-dim row reduction for small power-of-2 cols in {4, 8, 16} (FP32 / BF16):
+enum class ReduceSmallKOp : uint32_t {
+  Max = 0,
+  Min = 1,
+  Sum = 2,
+};
+
+void row_reduce_small_k(Stream& stream, KernelCache& cache,
+                        AddrRef in, AddrRef out,
+                        uint32_t rows, uint32_t cols,
+                        DType dtype, ReduceSmallKOp op);
+
 // Contiguous 1D exact 32-bit signed integer binary / unary / fill op on `num_elems` INT32 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar` to broadcast
 // any 32-bit scalar (`b` may be AddrRef{}); set `scalar_on_lhs=true` for `b_scalar op a`.
@@ -418,7 +452,8 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
               DType dtype = DType::FP32,
-              bool largest = true);
+              bool largest = true,
+              bool sorted = true);
 
 // BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
 // FP32 accumulation domain: per-row sum_i(x_i^2) <= FLT_MAX (same across all rms_norm* ops).
@@ -595,6 +630,7 @@ void rotary_pos_tail(Stream& stream, KernelCache& cache,
 //   lengths_b : optional [T] INT32 (AddrRef{} disables)
 //   attn_sink : optional [H_q] FP32 (AddrRef{} disables; adds exp(attn_sink[h] - m) to denominator)
 //   out       : [T, H_q, D] BF16
+//   out_lse   : optional [T, H_q] FP32 (AddrRef{} disables; log-sum-exp for online softmax merge)
 // Returns the peak SRAM reservation in bytes.
 size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                               AddrRef q,
@@ -604,7 +640,47 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                               uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
                               uint32_t num_slots_a, uint32_t k_a,
                               uint32_t num_slots_b, uint32_t k_b,
-                              float scale);
+                              float scale,
+                              AddrRef out_lse = AddrRef{});
+
+// Generic Q-Block Tiled Banded Sliding-Window MQA Attention in 48 MiB SRAM (0 HBM scratch, 0 LUTs):
+// Processes contiguous Q-blocks of each sequence with shared window KV gather (up to 64x less HBM
+// traffic) and full-height 2D MME GEMMs (M = Q_blk * H_q).
+//   q             : [T, H_q, D] BF16 (D % 32 == 0)
+//   k_cache       : [num_slots, D] BF16 (shared K=V pool)
+//   kv_slots      : optional [total_kv] INT32 (AddrRef{} => identity slots 0..total_kv-1)
+//   cu_seqlens_q  : host cumulative query offsets [batch_size + 1], ending at T
+//   cu_seqlens_kv : host cumulative KV offsets [batch_size + 1] (kv_len_b >= q_len_b)
+//   window_size   : causal sliding window width W >= 1 (0 => full causal within each sequence)
+//   attn_sink     : optional [H_q] FP32
+//   out           : [T, H_q, D] BF16
+//   out_lse       : optional [T, H_q] FP32 (for exact online-softmax merge with another branch)
+// Returns the peak SRAM reservation in bytes.
+size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
+                                     AddrRef q, AddrRef k_cache, AddrRef kv_slots,
+                                     const uint32_t* cu_seqlens_q, const uint32_t* cu_seqlens_kv,
+                                     uint32_t batch_size,
+                                     AddrRef attn_sink, AddrRef out, AddrRef out_lse,
+                                     uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
+                                     uint32_t num_slots, uint32_t total_kv,
+                                     uint32_t window_size, float scale);
+
+// Generic Online-Softmax Attention Output Merge (BF16, supports in-place out == out_a or out_b):
+//   out[r, d] = bf16(sigmoid(lse_a[r] - lse_b[r]) * out_a[r, d] + sigmoid(lse_b[r] - lse_a[r]) * out_b[r, d])
+void merge_attention_outputs(Stream& stream, KernelCache& cache,
+                             AddrRef out_a, AddrRef lse_a,
+                             AddrRef out_b, AddrRef lse_b,
+                             AddrRef out,
+                             uint32_t rows, uint32_t head_dim);
+
+// Fused Weighted-ReLU Head Reduction (0 SFU LUTs, single HBM pass):
+//   scores  : [rows, num_heads, width] BF16 (1 <= num_heads <= 128)
+//   weights : [rows, num_heads] BF16 or FP32 (`weights_dtype`)
+//   out     : [rows, width] FP32 = sum_h max(scores[r, h, c], 0) * weights[r, h]
+void weighted_relu_reduce(Stream& stream, KernelCache& cache,
+                          AddrRef scores, AddrRef weights, AddrRef out,
+                          uint32_t rows, uint32_t num_heads, uint32_t width,
+                          DType weights_dtype = DType::BF16);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16

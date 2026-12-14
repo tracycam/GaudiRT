@@ -453,7 +453,7 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
 size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
-              DType dtype, bool largest) {
+              DType dtype, bool largest, bool sorted) {
   check_tpc_dim_i32(rows, "row_topk", "rows");
   check_tpc_dim_i32(cols, "row_topk", "cols");
   check_tpc_dim_i32(k, "row_topk", "k");
@@ -478,6 +478,27 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
                           out_indices, static_cast<size_t>(idx_bytes));
 
   if (!k || !rows) return 0u;
+
+  // 1-launch 0-SRAM Pure-VPU radix-select fastpath when caller does not require sorted output.
+  // Requires rows >= 8 so single/tiny-batch calls keep full 24-core horizontal parallelism via bitonic.
+  if (!sorted && k <= 512u && cols >= 64u && rows >= 8u) {
+    const TpcKernel& kern = cache.load_aot("common/topk_radix");
+    const TensorDesc in_desc  = TensorDesc::read(in, dtype, {cols, rows});
+    const TensorDesc val_desc = TensorDesc::write(out_values, dtype, {k, rows});
+    const TensorDesc idx_desc = TensorDesc::write(out_indices, DType::INT32, {k, rows});
+    auto lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
+    if (!stream.try_require_aligned({out_values, out_indices}, 256u)) {
+      lp.box = lp.grid;
+      lp.enable_two_boxes = false;
+    }
+    lp.srfs = {
+        SrfArg(rows), SrfArg(cols), SrfArg(k),
+        SrfArg(largest ? 0xffffffffu : 0u),
+        SrfArg(dtype == DType::BF16 ? 1u : 0u),
+    };
+    stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
+    return 0u;
+  }
 
   const auto plan = detail::plan_topk(rows, cols, k, dtype, sram.used(), sram.remaining());
   if (plan.bytes) {
