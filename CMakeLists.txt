@@ -109,6 +109,7 @@ if(GAUDIRT_BUILD_DEVICE)
   add_library(gaudirt SHARED
     src/device.cpp
     src/stream.cpp
+    src/profiler.cpp
     src/tpc_elf.cpp
     src/mme_desc.cpp
     src/graph.cpp

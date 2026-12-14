@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/stream.hpp"
+#include "gaudirt/profiler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -177,6 +178,9 @@ struct Stream::Impl {
 
   // Contiguous ticket list (pre-reserved to 64; moving into QuarantineSlot is noexcept & 0-alloc).
   std::vector<InflightTicket> inflight_tickets;
+
+  // Optional attached hardware timestamp profiler (null when profiling is disabled).
+  StreamProfiler* profiler = nullptr;
 
   // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
   detail::QuarantineSlot<QuarantinedStream> quarantine_slot;
@@ -476,7 +480,44 @@ struct Stream::Impl {
       throw_rc("scal_stream_submit", rc);
     }
     submitted_pi = pi;
+    if (profiler != nullptr && kind == StreamKind::Compute) {
+      profiler->flush_pending_timestamps(submitted_expected_target);
+    }
     return true;
+  }
+
+  uint64_t emit_empty_barrier(bool do_submit,
+                              void (*flush_cb)(void*) = nullptr,
+                              void* flush_ctx = nullptr) {
+    ensure_ccb_space(512u, flush_cb, flush_ctx);
+    sched_arc_cmd_alloc_barrier_v2_t ab{};
+    ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
+    ab.comp_group_index = cg_info.index_in_scheduler;
+    ab.target_value = dev.props().barrier_target_all + cg_info.force_order_inc_value;
+    ab.allocate_so_set = 0;
+    ab.rel_so_set = 0;
+    ab.b2b_exec_with_no_fence = 0;
+    ab.num_engine_group_type = 4;
+    ab.engine_group_type[0] = SCAL_MME_COMPUTE_GROUP;
+    ab.engine_group_type[1] = SCAL_TPC_COMPUTE_GROUP;
+    ab.engine_group_type[2] = SCAL_EDMA_COMPUTE_GROUP;
+    ab.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
+    push_cmd(&ab, sizeof(ab));
+
+    sched_arc_cmd_dispatch_barrier_t db{};
+    db.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_BARRIER;
+    db.num_engine_group_type = 4;
+    db.engine_group_type[0] = SCAL_MME_COMPUTE_GROUP;
+    db.engine_group_type[1] = SCAL_TPC_COMPUTE_GROUP;
+    db.engine_group_type[2] = SCAL_EDMA_COMPUTE_GROUP;
+    db.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
+    push_cmd(&db, sizeof(db));
+
+    const uint64_t target = bump_target(1, /*set_ctr_now=*/do_submit);
+    if (do_submit) {
+      submit();
+    }
+    return target;
   }
 
   void submit() {
@@ -952,6 +993,11 @@ struct Stream::Impl {
     ensure_ccb_space(1024u);
     const uint32_t ccb_pi_start = pi;
     const uint64_t target = dispatch(meta, /*do_submit=*/true);
+    if (profiler != nullptr) {
+      profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
+                             packed.num_edma_ops, /*is_comm=*/false, 0u,
+                             /*graph_step_idx=*/-1, /*submitted_now=*/true);
+    }
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
         use_hbm_ring ? lo : 0u, use_hbm_ring ? hi : 0u,
@@ -1489,6 +1535,24 @@ void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
   }
 }
 
+void StreamInternalAccess::set_profiler(Stream& s, StreamProfiler* profiler) noexcept {
+  if (!s.impl_) return;
+  s.impl_->profiler = profiler;
+}
+
+uint64_t StreamInternalAccess::expected_target(const Stream& s) noexcept {
+  return s.impl_ ? s.impl_->expected_target : 0ull;
+}
+
+void* StreamInternalAccess::raw_cg_handle(const Stream& s) noexcept {
+  return s.impl_ ? static_cast<void*>(s.impl_->cg) : nullptr;
+}
+
+uint64_t StreamInternalAccess::emit_empty_barrier(Stream& s, bool do_submit) {
+  auto& si = require_live(s.impl_);
+  return si.emit_empty_barrier(do_submit);
+}
+
 // -----------------------------------------------------------------------------
 // Event (Move-safe weak reference to Stream::Impl)
 // -----------------------------------------------------------------------------
@@ -1947,7 +2011,14 @@ void Stream::launch(const GraphExec& exec) {
 
   // Pure-compute fast path (zero overhead vs single-segment GraphExec).
   if (ex.steps.empty()) {
+    if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
     launch_single_compute_seg(ex, std::move(exec_sp), /*do_submit=*/true, nullptr, nullptr);
+    if (s.profiler != nullptr) {
+      s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
+                               ex.num_edma_ops, /*is_comm=*/false, 0u,
+                               /*graph_step_idx=*/0, /*submitted_now=*/true);
+      s.profiler->on_graph_replay_end();
+    }
     return;
   }
 
@@ -2059,11 +2130,18 @@ void Stream::launch(const GraphExec& exec) {
   std::fill(step_long_so.begin(), step_long_so.end(), detail::LongSoRef{});
   std::fill(step_inbox_comm_idx.begin(), step_inbox_comm_idx.end(), -1);
 
+  if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
       launch_single_compute_seg(*step.compute_seg, exec_sp, /*do_submit=*/false,
                                 &CompositeFlushCtx::callback, &flush_ctx);
+      if (s.profiler != nullptr) {
+        s.profiler->on_hw_submit(s.expected_target, step.compute_seg->num_mme_ops,
+                                 step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
+                                 /*is_comm=*/false, 0u, static_cast<int32_t>(i),
+                                 /*submitted_now=*/false);
+      }
       step_long_so[i] = s.current_long_so();
       if (step_inbox_comm_idx[i] >= 0) {
         const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
@@ -2134,6 +2212,13 @@ void Stream::launch(const GraphExec& exec) {
         s.ensure_ccb_space(512u, &CompositeFlushCtx::callback, &flush_ctx);
         s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/false);
       }
+      if (s.profiler != nullptr) {
+        const uint64_t comm_t = s.emit_empty_barrier(
+            /*do_submit=*/false, &CompositeFlushCtx::callback, &flush_ctx);
+        s.profiler->on_hw_submit(comm_t, 0u, 0u, 0u, /*is_comm=*/true,
+                                 ex.steps[w].comm_step.send_bytes,
+                                 static_cast<int32_t>(i), /*submitted_now=*/false);
+      }
       if (!has_later_compute) {
         s.merge_pending_wait_flattened(step_comm_ev[w]);
       }
@@ -2141,6 +2226,7 @@ void Stream::launch(const GraphExec& exec) {
   }
   flush_guard.armed = false;
   flush_ctx.flush();
+  if (s.profiler != nullptr) s.profiler->on_graph_replay_end();
 }
 
 void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) {

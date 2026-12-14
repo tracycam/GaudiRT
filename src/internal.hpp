@@ -26,6 +26,8 @@
 
 namespace gaudirt {
 
+class StreamProfiler;
+
 namespace detail {
 class HblTransport;
 }  // namespace detail
@@ -130,6 +132,10 @@ struct StreamInternalAccess {
   static void record_forked_comm_step(Stream& comm_stream, CommStep step);
   static void flush_eager_batch(Stream& s);
   static void fault_and_quarantine(Stream& s) noexcept;
+  static void set_profiler(Stream& s, StreamProfiler* profiler) noexcept;
+  static uint64_t expected_target(const Stream& s) noexcept;
+  static void* raw_cg_handle(const Stream& s) noexcept;
+  static uint64_t emit_empty_barrier(Stream& s, bool do_submit);
 };
 
 struct CommInternalAccess {

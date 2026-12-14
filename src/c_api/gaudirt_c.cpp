@@ -6,6 +6,7 @@
 #include "gaudirt/c_api.h"
 #include "gaudirt/c_interop.hpp"
 #include "gaudirt/comm.hpp"
+#include "gaudirt/profiler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -316,6 +317,8 @@ struct GrtContextImpl {
 
   std::unique_ptr<gaudirt::Device> dev;
   gaudirt::Stream stream;
+  std::unique_ptr<gaudirt::StreamProfiler> profiler;
+  std::atomic<bool> profiler_enabled{false};
   gaudirt::ops::KernelCache cache;
   gaudirt::SramArena sram;
   // Lazy dedicated hardware PDMA streams & pinned rings (destroyed before `dev`).
@@ -385,6 +388,8 @@ struct GrtContextImpl {
     last_h2d_ev = {};
     last_d2h_ev = {};
     last_compute_ev = {};
+    profiler_enabled.store(false, std::memory_order_release);
+    profiler.reset();
     tx_ring.reset();
     rx_ring.reset();
     h2d_stream.reset();
@@ -2733,6 +2738,120 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
+}
+
+int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_profiler_set_enabled: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& impl = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    if (enabled != 0u) {
+      if (!impl.profiler) {
+        impl.profiler = std::make_unique<gaudirt::StreamProfiler>(*impl.dev, impl.stream);
+      }
+      impl.profiler->set_enabled(true);
+      impl.profiler_enabled.store(true, std::memory_order_release);
+    } else {
+      if (impl.profiler) {
+        impl.profiler->set_enabled(false);
+      }
+      impl.profiler_enabled.store(false, std::memory_order_release);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_profiler_is_enabled(const grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return 0;
+  return ctx->impl->profiler_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+int32_t grt_profiler_reset(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_profiler_reset: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& impl = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    if (impl.profiler) {
+      impl.profiler->reset();
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+uint64_t grt_profiler_scope_begin(grt_context_t* ctx,
+                                  const char* name,
+                                  uint32_t category,
+                                  uint64_t flops,
+                                  uint64_t hbm_bytes,
+                                  uint64_t comm_bytes) {
+  if (!ctx || !ctx->impl || !ctx->impl->profiler_enabled.load(std::memory_order_relaxed)) {
+    return 0ull;
+  }
+  try {
+    auto& impl = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    if (!impl.profiler) return 0ull;
+    const auto cat = (category <= static_cast<uint32_t>(gaudirt::ProfCategory::Host))
+                         ? static_cast<gaudirt::ProfCategory>(category)
+                         : gaudirt::ProfCategory::Other;
+    return impl.profiler->scope_begin(name, cat, flops, hbm_bytes, comm_bytes);
+  } catch (...) {
+    return 0ull;
+  }
+}
+
+void grt_profiler_scope_end(grt_context_t* ctx, uint64_t handle) {
+  if (!ctx || !ctx->impl || handle == 0ull) return;
+  try {
+    auto& impl = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    if (impl.profiler) {
+      impl.profiler->scope_end(handle);
+    }
+  } catch (...) {
+  }
+}
+
+int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
+  if (!ctx || !ctx->impl || !out_json) {
+    set_last_error("grt_profiler_export_json: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_json = nullptr;
+  try {
+    auto& impl = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    std::string json;
+    if (impl.profiler) {
+      json = impl.profiler->export_json();
+    } else {
+      json = "{\"summary\":{\"total_wall_ms\":0,\"device_active_ms\":0,\"host_bubble_ms\":0,\"bubble_pct\":0,\"total_dispatches\":0},\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"steps\":[]}}\n";
+    }
+    auto* buf = static_cast<char*>(std::malloc(json.size() + 1u));
+    if (!buf) {
+      set_last_error("grt_profiler_export_json: out of memory");
+      return GRT_ERR_RUNTIME;
+    }
+    std::memcpy(buf, json.data(), json.size() + 1u);
+    *out_json = buf;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_profiler_free_string(char* str) {
+  std::free(str);
 }
 
 }  // extern "C"

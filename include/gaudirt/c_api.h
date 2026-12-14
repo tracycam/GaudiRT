@@ -410,6 +410,33 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
                            uint32_t root,
                            uint32_t on_comm_stream);
 
+// =============================================================================
+// Zero-Stall Hardware Completion-Group Timestamp Profiler
+// =============================================================================
+
+typedef enum grt_prof_category_t {
+  GRT_PROF_OTHER = 0,
+  GRT_PROF_MME = 1,
+  GRT_PROF_TPC = 2,
+  GRT_PROF_EDMA = 3,
+  GRT_PROF_COMM = 4,
+  GRT_PROF_GRAPH = 5,
+  GRT_PROF_HOST = 6,
+} grt_prof_category_t;
+
+int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled);
+int32_t grt_profiler_is_enabled(const grt_context_t* ctx);
+int32_t grt_profiler_reset(grt_context_t* ctx);
+uint64_t grt_profiler_scope_begin(grt_context_t* ctx,
+                                  const char* name,
+                                  uint32_t category,
+                                  uint64_t flops,
+                                  uint64_t hbm_bytes,
+                                  uint64_t comm_bytes);
+void grt_profiler_scope_end(grt_context_t* ctx, uint64_t handle);
+int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json);
+void grt_profiler_free_string(char* str);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
