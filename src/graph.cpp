@@ -971,6 +971,8 @@ struct Graph::Impl {
   std::vector<uint64_t> patch_initial_bases{0};
   // Offset bounds for non-Compute-op references (Comm steps & explicit require_disjoint()).
   std::vector<detail::SlotOffsetBounds> extra_addr_bounds{detail::SlotOffsetBounds{}};
+  // Graph-wide per-PatchSlot congruence alignment constraints (require_aligned / try_require_aligned).
+  std::vector<detail::SlotAlignmentConstraint> addr_slot_aligns{detail::SlotAlignmentConstraint{}};
   // Graph-wide unconditional disjointness contracts declared via require_disjoint().
   // Owned by Graph::Impl (never tied to an ephemeral per-segment HazardEngine).
   std::vector<detail::UnorderedAliasPair> graph_disjoint_pairs;
@@ -1329,6 +1331,7 @@ AddrRef Graph::param_addr(uint64_t initial_addr) {
   impl_->patch_initially_bound.push_back(initial_addr != 0 ? 1u : 0u);
   impl_->patch_initial_bases.push_back(initial_addr);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   return AddrRef(initial_addr, impl_->graph_id, pid, 0);
 }
 
@@ -1339,6 +1342,7 @@ SrfArg Graph::param_srf(uint32_t initial_val) {
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   return SrfArg(initial_val, impl_->graph_id, pid);
 }
 
@@ -1369,6 +1373,72 @@ void Graph::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_byte
     impl_->mark_addr_used(b);
     impl_->mark_extra_addr_bounds(a);
     impl_->mark_extra_addr_bounds(b);
+  }
+}
+
+bool Graph::try_require_aligned(std::initializer_list<AddrRef> addrs, size_t align) {
+  if (!detail::is_power_of_two_u64(align)) {
+    throw std::invalid_argument("Graph::require_aligned: alignment must be a non-zero power of two");
+  }
+  for (const AddrRef& a : addrs) {
+    impl_->validate_addr_ref(a);
+    if (!a.is_patched() && a.addr == 0ull) {
+      throw std::invalid_argument("Graph::require_aligned: null device address");
+    }
+  }
+  if (align == 1u) return true;
+
+  // Phase 1: atomic dry-run across all addresses (including duplicate PatchSlots).
+  std::vector<std::pair<uint32_t, detail::SlotAlignmentConstraint>> staged;
+  staged.reserve(addrs.size());
+  for (const AddrRef& a : addrs) {
+    if (!a.is_patched()) {
+      if ((a.addr & (align - 1u)) != 0ull) return false;
+      continue;
+    }
+    const auto req = detail::make_slot_alignment(a.patch_offset, align);
+    detail::SlotAlignmentConstraint* cur = nullptr;
+    for (auto& kv : staged) {
+      if (kv.first == a.patch_id) {
+        cur = &kv.second;
+        break;
+      }
+    }
+    if (!cur) {
+      staged.emplace_back(a.patch_id, impl_->addr_slot_aligns[a.patch_id]);
+      cur = &staged.back().second;
+    }
+    if (!detail::merge_slot_alignment(*cur, req)) {
+      return false;
+    }
+    if (impl_->patch_initially_bound[a.patch_id] &&
+        !detail::addr_satisfies_alignment(impl_->patch_initial_bases[a.patch_id], *cur)) {
+      return false;
+    }
+  }
+
+  // Phase 2: commit all merged constraints & mark slots required.
+  for (const auto& kv : staged) {
+    impl_->addr_slot_aligns[kv.first] = kv.second;
+  }
+  for (const AddrRef& a : addrs) {
+    if (a.is_patched()) {
+      impl_->mark_addr_used(a);
+      impl_->mark_extra_addr_bounds(a);
+    }
+  }
+  return true;
+}
+
+bool Graph::try_require_aligned(AddrRef addr, size_t align) {
+  return try_require_aligned({addr}, align);
+}
+
+void Graph::require_aligned(AddrRef addr, size_t align) {
+  if (!try_require_aligned({addr}, align)) {
+    throw std::invalid_argument(
+        "Graph::require_aligned: address or PatchSlot cannot satisfy " +
+        std::to_string(align) + "-byte alignment contract");
   }
 }
 
@@ -1746,6 +1816,15 @@ GraphExec Graph::compile(const Device& dev) const {
         impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
         impl_->patch_initial_bases);
     merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
+    ex->addr_slot_aligns = impl_->addr_slot_aligns;
+    for (size_t pid = 1; pid < ex->addr_slot_aligns.size(); ++pid) {
+      if (ex->patch_bound[pid]) {
+        if (ex->addr_slot_bounds[pid].has_targets) {
+          detail::validate_addr_slot_bounds(ex->patch_bases[pid], ex->addr_slot_bounds[pid]);
+        }
+        detail::validate_addr_slot_alignment(ex->patch_bases[pid], ex->addr_slot_aligns[pid]);
+      }
+    }
     detail::merge_dedup_alias_pairs(ex->alias_pairs, impl_->graph_disjoint_pairs);
     ex->addr_dirty = !ex->alias_pairs.empty();
     return GraphExec(std::move(ex));
@@ -1894,6 +1973,7 @@ GraphExec Graph::compile(const Device& dev) const {
   top->patch_bound = impl_->patch_initially_bound;
   top->patch_bases = impl_->patch_initial_bases;
   top->addr_slot_bounds = impl_->extra_addr_bounds;
+  top->addr_slot_aligns = impl_->addr_slot_aligns;
   top->alias_pairs = std::move(concurrent_pairs);
   top->alias_pairs.insert(top->alias_pairs.end(),
                           impl_->graph_disjoint_pairs.begin(),
@@ -1948,6 +2028,14 @@ GraphExec Graph::compile(const Device& dev) const {
   if (has_trailing_compute) {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
+  for (size_t pid = 1; pid < top->addr_slot_aligns.size(); ++pid) {
+    if (top->patch_bound[pid]) {
+      if (top->addr_slot_bounds[pid].has_targets) {
+        detail::validate_addr_slot_bounds(top->patch_bases[pid], top->addr_slot_bounds[pid]);
+      }
+      detail::validate_addr_slot_alignment(top->patch_bases[pid], top->addr_slot_aligns[pid]);
+    }
+  }
   detail::dedup_alias_pairs(top->alias_pairs);
   top->addr_dirty = !top->alias_pairs.empty();
   const size_t nsteps = top->steps.size();
@@ -1982,6 +2070,9 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   }
   if (new_base_addr == 0) {
     throw std::invalid_argument("GraphExec::set_addr requires non-zero device address");
+  }
+  if (slot.id < impl_->addr_slot_aligns.size()) {
+    detail::validate_addr_slot_alignment(new_base_addr, impl_->addr_slot_aligns[slot.id]);
   }
 
   auto blob_ptrs = [](GraphExec::Impl& target) {

@@ -2063,13 +2063,9 @@ void test_fp8_linear_plan() {
 }
 
 void test_indexing_plan() {
-  using gaudirt::ops::detail::fixed_line_aligned;
   using gaudirt::ops::detail::plan_topk;
   using gaudirt::DType;
   constexpr size_t mib = 1u << 20;
-  CHECK(fixed_line_aligned(gaudirt::AddrRef{256}), "aligned fixed destination");
-  CHECK(!fixed_line_aligned(gaudirt::AddrRef{260}), "unaligned fixed destination");
-  CHECK(!fixed_line_aligned(gaudirt::AddrRef{256, 1, 1, 0}), "unknown replay alignment");
   const auto p = plan_topk(25, 131072, 512, DType::FP32, 0, 48 * mib);
   CHECK(p.batch == 24 && p.bytes == 48 * mib && p.launches == 12, "budget per SRAM batch");
   const auto half = plan_topk(25, 131072, 512, DType::BF16, 0, 48 * mib);

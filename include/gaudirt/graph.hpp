@@ -190,6 +190,18 @@ class Graph {
   // Same-domain overlaps throw immediately; distinct-domain pairs validate at launch().
   void require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes);
 
+  // Declare a power-of-two byte alignment contract `(addr % align) == 0` across the GraphExec.
+  // For fixed addresses, validates immediately; for PatchSlot addresses, merges per-slot
+  // congruence constraints `(base + offset) % align == 0` and validates atomically in
+  // GraphExec::set_addr() (zero replay overhead). Throws on invalid align or conflict.
+  void require_aligned(AddrRef addr, size_t align);
+  // Non-throwing variant for multi-core parallelism admission: returns true and records
+  // the alignment contract iff every address in `addrs` satisfies `align` without
+  // conflicting with existing constraints or initially bound addresses; otherwise leaves
+  // the Graph unmodified and returns false.
+  bool try_require_aligned(AddrRef addr, size_t align);
+  bool try_require_aligned(std::initializer_list<AddrRef> addrs, size_t align);
+
   // Compile into an immutable resident GraphExec (zero manual pdma_tx parameter).
   GraphExec compile(const Device& dev) const;
 

@@ -1811,6 +1811,45 @@ void Stream::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_byt
   }
 }
 
+bool Stream::try_require_aligned(std::initializer_list<AddrRef> addrs, size_t align) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("require_aligned() requires a Compute stream");
+  }
+  if (!detail::is_power_of_two_u64(align)) {
+    throw std::invalid_argument("Stream::require_aligned: alignment must be a non-zero power of two");
+  }
+  if (s.capture_graph) {
+    return s.capture_graph->try_require_aligned(addrs, align);
+  }
+  for (const AddrRef& a : addrs) {
+    if (a.is_patched()) {
+      throw std::invalid_argument(
+          "Stream::require_aligned: PatchSlot AddrRef is only valid during capture");
+    }
+    if (a.addr == 0ull) {
+      throw std::invalid_argument("Stream::require_aligned: null device address");
+    }
+  }
+  if (align == 1u) return true;
+  for (const AddrRef& a : addrs) {
+    if ((a.addr & (align - 1u)) != 0ull) return false;
+  }
+  return true;
+}
+
+bool Stream::try_require_aligned(AddrRef addr, size_t align) {
+  return try_require_aligned({addr}, align);
+}
+
+void Stream::require_aligned(AddrRef addr, size_t align) {
+  if (!try_require_aligned({addr}, align)) {
+    throw std::invalid_argument(
+        "Stream::require_aligned: address or PatchSlot cannot satisfy " +
+        std::to_string(align) + "-byte alignment contract");
+  }
+}
+
 void Stream::launch(const GraphExec& exec) {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {

@@ -2396,6 +2396,59 @@ int main() {
           }));
           CHECK(mix_tpc == snap_tpc && mix_edma == snap_edma);
         }
+
+        // Per-PatchSlot congruence alignment contracts: merging, conflicts, signed offsets,
+        // and atomic rejection before mutating blobs.
+        {
+          auto expect_throws = [](auto&& fn) -> bool {
+            try {
+              fn();
+            } catch (const std::invalid_argument&) {
+              return true;
+            }
+            return false;
+          };
+
+          CHECK(is_power_of_two_u64(1ull) && is_power_of_two_u64(256ull));
+          CHECK(!is_power_of_two_u64(0ull) && !is_power_of_two_u64(3ull) && !is_power_of_two_u64(192ull));
+          CHECK(expect_throws([]() { (void)make_slot_alignment(0, 0); }));
+          CHECK(expect_throws([]() { (void)make_slot_alignment(0, 24); }));
+
+          // Unconstrained -> 256B at offset 0 -> base % 256 == 0.
+          SlotAlignmentConstraint c{};
+          CHECK(merge_slot_alignment(c, make_slot_alignment(0, 256)));
+          CHECK(c.align == 256 && c.required_base_mod == 0);
+          // Compatible weaker constraint (16B at offset 64) keeps stronger 256B.
+          CHECK(merge_slot_alignment(c, make_slot_alignment(64, 16)));
+          CHECK(c.align == 256 && c.required_base_mod == 0);
+          // Compatible same alignment at offset +512 and -256 and INT64_MIN (zero UB!).
+          CHECK(merge_slot_alignment(c, make_slot_alignment(512, 256)));
+          CHECK(merge_slot_alignment(c, make_slot_alignment(-256, 256)));
+          CHECK(merge_slot_alignment(c, make_slot_alignment(std::numeric_limits<int64_t>::min(), 256)));
+          // Conflicting offset +4 on same PatchSlot fails cleanly without mutating `c`.
+          CHECK(!merge_slot_alignment(c, make_slot_alignment(4, 256)));
+          CHECK(c.align == 256 && c.required_base_mod == 0);
+          CHECK(!merge_slot_alignment(c, make_slot_alignment(-4, 16)));
+          CHECK(c.align == 256 && c.required_base_mod == 0);
+
+          // Non-zero congruence: offset +4 mod 16 => base % 16 == 12; strengthened by
+          // offset +20 mod 256 => base % 256 == 236 (236 % 16 == 12, compatible!).
+          SlotAlignmentConstraint c2{};
+          CHECK(merge_slot_alignment(c2, make_slot_alignment(4, 16)));
+          CHECK(c2.align == 16 && c2.required_base_mod == 12);
+          CHECK(merge_slot_alignment(c2, make_slot_alignment(20, 256)));
+          CHECK(c2.align == 256 && c2.required_base_mod == 236);
+          CHECK(addr_satisfies_alignment(0x100000ull + 236ull, c2));
+          CHECK(!addr_satisfies_alignment(0x100000ull, c2));
+          validate_addr_slot_alignment(0x100000ull + 236ull, c2);
+          CHECK(expect_throws([&]() { validate_addr_slot_alignment(0x100000ull, c2); }));
+
+          // Negative offset -4 mod 256 => base % 256 == 4.
+          const auto cneg = make_slot_alignment(-4, 256);
+          CHECK(cneg.align == 256 && cneg.required_base_mod == 4);
+          validate_addr_slot_alignment(0x200004ull, cneg);
+          CHECK(expect_throws([&]() { validate_addr_slot_alignment(0x200000ull, cneg); }));
+        }
       }
     }
   }

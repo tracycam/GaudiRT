@@ -55,9 +55,9 @@ TensorDesc make_indices_2d_desc(AddrRef indices, uint32_t cols, uint32_t rows,
 
 // Disjoint output cache lines are the unit of parallelism. In a ragged
 // matrix the last and first columns of adjacent rows can share a line.
-TpcLaunchParams gather_launch(AddrRef dst, const TensorDesc& out, uint32_t rows,
-                              uint32_t cols, uint32_t line_elems) {
-  const bool aligned = detail::fixed_line_aligned(dst);
+TpcLaunchParams gather_launch(Stream& stream, AddrRef dst, const TensorDesc& out,
+                              uint32_t rows, uint32_t cols, uint32_t line_elems) {
+  const bool aligned = stream.try_require_aligned(dst, 256u);
   if (aligned && (rows == 1u || cols % line_elems == 0u)) {
     auto lp = make_2d_tile_launch(div_ceil(cols, line_elems), rows);
     lp.grid[0] = cols;
@@ -151,7 +151,7 @@ void row_gather(Stream& stream, KernelCache& cache,
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
     return vliw::emit_row_gather_strided_i32_vliw(indices_are_i64, skip_negative, rshift_i32);
   });
-  auto lp = gather_launch(out, out_desc, num_out_rows, row_elems, elems_per_vec);
+  auto lp = gather_launch(stream, out, out_desc, num_out_rows, row_elems, elems_per_vec);
   lp.srfs = {SrfArg(src_col_stride)};
   stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
 }
@@ -182,7 +182,7 @@ size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
   const auto& kernel = cache.load_aot("common/row_span_scatter");
   auto lp = detail::make_row_launch(spans);
   // Arbitrary row order makes adjacent rows unsafe to split on shared lines.
-  if (width % 64u || !detail::fixed_line_aligned(dst)) {
+  if (width % 64u || !stream.try_require_aligned(dst, 256u)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
@@ -249,11 +249,8 @@ void row_scatter(Stream& stream, KernelCache& cache,
 
   const uint32_t col_blocks = div_ceil(row_elems, elems_per_vec);
   const uint64_t stride_bytes = static_cast<uint64_t>(eff_dst_stride) * esz;
-  const bool dst_aligned_256 = dst.is_patched()
-      ? ((dst.patch_offset % 256ll) == 0ll)
-      : ((dst.addr % 256ull) == 0ull);
   TpcLaunchParams lp{};
-  if ((stride_bytes % 256ull) == 0ull && dst_aligned_256) {
+  if ((stride_bytes % 256ull) == 0ull && stream.try_require_aligned(dst, 256u)) {
     // Every destination row and every 256B col_block starts on its own 256B L1 cacheline
     // -> full 24-core parallel scatter with zero cross-core L1 write-back races (Pitfall #9).
     lp = make_2d_tile_launch(col_blocks, num_in_rows);
@@ -301,7 +298,7 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   const TensorDesc src_desc = TensorDesc::read(src, dtype, {src_cols, rows});
   const TensorDesc idx_desc = make_indices_2d_desc(indices, out_cols, rows, indices_are_i64);
   const TensorDesc out_desc = TensorDesc::write(out, dtype, {out_cols, rows});
-  const auto lp = gather_launch(out, out_desc, rows, out_cols, elems_per_vec);
+  const auto lp = gather_launch(stream, out, out_desc, rows, out_cols, elems_per_vec);
   stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
 }
 
@@ -425,7 +422,7 @@ void index_cast(Stream& stream, KernelCache& cache, AddrRef src, AddrRef dst,
   const uint32_t out_words = widen ? 2u * count : count;
   stream.require_disjoint(src, 4ull * in_words, dst, 4ull * out_words);
   auto lp = detail::make_row_launch(div_ceil(count, 64u));
-  if (!detail::fixed_line_aligned(dst)) {
+  if (!stream.try_require_aligned(dst, 256u)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
@@ -444,7 +441,7 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
   const uint32_t words = wide ? count * 2u : count;
   const auto& kern = cache.load_aot(wide ? "common/arange_i64" : "common/arange_i32");
   auto lp = detail::make_row_launch(div_ceil(words, 64u));
-  if (!detail::fixed_line_aligned(out)) {
+  if (!stream.try_require_aligned(out, 256u)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
@@ -525,8 +522,8 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
           lp = make_2d_tile_launch(groups, nr);
           // A row boundary can split a cache line for uneven K or
           // sliced outputs. Keep both sides of such a line on one core.
-          if (last && (!detail::fixed_line_aligned(out_values + value_offset) ||
-                       !detail::fixed_line_aligned(out_indices + index_offset))) {
+          if (last && !stream.try_require_aligned(
+                          {out_values + value_offset, out_indices + index_offset}, 256u)) {
             lp.box = lp.grid;
             lp.enable_two_boxes = false;
           } else if (last && output_cacheline_row_mult({values, indices}) > 1u) {
@@ -559,7 +556,7 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
   const TensorDesc val_desc = TensorDesc::write(out_values, dtype, {k, rows});
   const TensorDesc idx_desc = TensorDesc::write(out_indices, DType::INT32, {k, rows});
   auto lp = make_cacheline_row_launch(rows, {val_desc, idx_desc});
-  if (!detail::fixed_line_aligned(out_values) || !detail::fixed_line_aligned(out_indices)) {
+  if (!stream.try_require_aligned({out_values, out_indices}, 256u)) {
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }

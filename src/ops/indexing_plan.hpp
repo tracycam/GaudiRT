@@ -8,12 +8,6 @@
 
 namespace gaudirt::ops::detail {
 
-// A patch offset says nothing about the alignment of the next replay base.
-// Without an alignment contract one writer must own the output cache lines.
-inline bool fixed_line_aligned(AddrRef p) {
-  return !p.is_patched() && (p.addr & 255u) == 0;
-}
-
 struct TopKPlan {
   uint32_t leaves = 0;
   uint32_t capacity = 0;

@@ -1317,7 +1317,7 @@ size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
         if (full) stream.gemm(product(col, 0, full, block_k));
         if (tail) stream.gemm(product(col, full, 1, tail));
         lp = make_2d_tile_launch(div_ceil(n, 128u), m);
-        if (N % 128u || !detail::fixed_line_aligned(out_bf16 + offset)) {
+        if (N % 128u || !stream.try_require_aligned(out_bf16 + offset, 256u)) {
           lp.box = lp.grid;
           lp.enable_two_boxes = false;
         }
@@ -1413,7 +1413,7 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       const uint32_t groups = div_ceil(rows, 4);
       const uint32_t group = div_ceil(output_cacheline_row_mult({dst}), 4);
       auto lp = make_2d_tile_launch(div_ceil(n, 128), groups);
-      if (!detail::fixed_line_aligned(out + offset)) {
+      if (!stream.try_require_aligned(out + offset, 256u)) {
         lp = {};
         lp.grid = lp.box = {div_ceil(n, 128), groups, 1, 1, 1};
       } else if (n % 128) {
@@ -3224,14 +3224,14 @@ size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
 
 namespace {
 
-TpcLaunchParams make_u8_transpose_3d_launch(uint32_t dim0, uint32_t dim1, uint32_t batch,
+TpcLaunchParams make_u8_transpose_3d_launch(Stream& stream,
+                                            uint32_t dim0, uint32_t dim1, uint32_t batch,
                                             uint64_t out_row_bytes, uint64_t out_slice_bytes,
                                             const AddrRef& dst) {
   TpcLaunchParams lp{};
   lp.grid = {dim0, dim1, batch, 1u, 1u};
-  const bool dst_aligned_256 = dst.is_patched()
-      ? ((dst.patch_offset % 256ll) == 0ll)
-      : ((dst.addr % 256ull) == 0ull);
+  const bool can_split = ((out_row_bytes % 256ull) == 0ull) || ((out_slice_bytes % 256ull) == 0ull);
+  const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
 
   auto split_batch_only = [&]() {
     if (batch > kNumTpcCores && (batch % kNumTpcCores) != 0u) {
@@ -3302,7 +3302,7 @@ void transpose_u8_batched(Stream& stream, KernelCache& cache,
   const uint32_t num_m = div_ceil(rows, 256u);
   const uint32_t num_n = div_ceil(cols, 128u);
   const TpcLaunchParams lp =
-      make_u8_transpose_3d_launch(num_m, num_n, batch, rows, slice_bytes, dst);
+      make_u8_transpose_3d_launch(stream, num_m, num_n, batch, rows, slice_bytes, dst);
   stream.tpc(kern,
              {TensorDesc::read(src, DType::UINT8, {cols, rows, batch}),
               TensorDesc::write(dst, DType::UINT8, {rows, cols, batch})},
@@ -3368,7 +3368,7 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
   const uint32_t num_c = div_ceil(half_n, 256u);
   const uint32_t num_kh = div_ceil(half_k, 64u);
   const TpcLaunchParams lp_w =
-      make_u8_transpose_3d_launch(num_c, num_kh, batch, half_n, w_slice_bytes, w_kn);
+      make_u8_transpose_3d_launch(stream, num_c, num_kh, batch, half_n, w_slice_bytes, w_kn);
 
   if (!has_s_nk) {
     stream.tpc(k_w,
@@ -3419,9 +3419,7 @@ void i32_binary(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/i32_binary");
   const uint32_t num_chunks = div_ceil(num_elems, 64u);
-  const bool dst_aligned_256 = out.is_patched()
-      ? ((out.patch_offset % 256ll) == 0ll)
-      : ((out.addr % 256ull) == 0ull);
+  const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
     lp = make_row_launch(num_chunks);
@@ -3475,9 +3473,7 @@ void i32_where(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/i32_where");
   const uint32_t num_chunks = div_ceil(num_elems, 64u);
-  const bool dst_aligned_256 = out.is_patched()
-      ? ((out.patch_offset % 256ll) == 0ll)
-      : ((out.addr % 256ull) == 0ull);
+  const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
     lp = make_row_launch(num_chunks);
@@ -3529,9 +3525,7 @@ void i32_cmp(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/i32_cmp");
   const uint32_t num_chunks = div_ceil(num_elems, 256u);
-  const bool dst_aligned_256 = out.is_patched()
-      ? ((out.patch_offset % 256ll) == 0ll)
-      : ((out.addr % 256ull) == 0ull);
+  const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
     lp = make_row_launch(num_chunks);
@@ -3585,9 +3579,7 @@ void i64_binary(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/i64_binary");
   const uint32_t num_chunks = div_ceil(num_elems, 32u);
-  const bool dst_aligned_256 = out.is_patched()
-      ? ((out.patch_offset % 256ll) == 0ll)
-      : ((out.addr % 256ull) == 0ull);
+  const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
     lp = make_row_launch(num_chunks);
@@ -3642,9 +3634,7 @@ void i64_cmp(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/i64_cmp");
   const uint32_t num_chunks = div_ceil(num_elems, 256u);
-  const bool dst_aligned_256 = out.is_patched()
-      ? ((out.patch_offset % 256ll) == 0ll)
-      : ((out.addr % 256ull) == 0ull);
+  const bool dst_aligned_256 = stream.try_require_aligned(out, 256u);
   TpcLaunchParams lp{};
   if (dst_aligned_256) {
     lp = make_row_launch(num_chunks);

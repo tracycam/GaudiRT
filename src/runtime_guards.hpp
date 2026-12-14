@@ -65,6 +65,61 @@ struct SlotOffsetBounds {
   int64_t max_offset = std::numeric_limits<int64_t>::min();
 };
 
+// Per-PatchSlot congruence constraint: (base_addr + offset) % align == 0,
+// normalized to `base_addr % align == required_base_mod` for power-of-two align >= 1.
+struct SlotAlignmentConstraint {
+  uint64_t align = 1ull;              // Power of two (>= 1); 1 means unconstrained
+  uint64_t required_base_mod = 0ull;  // In [0, align)
+};
+
+inline constexpr bool is_power_of_two_u64(uint64_t v) noexcept {
+  return v != 0ull && (v & (v - 1ull)) == 0ull;
+}
+
+inline SlotAlignmentConstraint make_slot_alignment(int64_t patch_offset, uint64_t align) {
+  if (!is_power_of_two_u64(align)) {
+    throw std::invalid_argument("Alignment must be a non-zero power of two");
+  }
+  if (align == 1ull) return SlotAlignmentConstraint{1ull, 0ull};
+  const uint64_t mask = align - 1ull;
+  // Two's complement unsigned arithmetic avoids signed overflow UB even for INT64_MIN.
+  const uint64_t off_mod = static_cast<uint64_t>(patch_offset) & mask;
+  const uint64_t req_mod = (0ull - off_mod) & mask;
+  return SlotAlignmentConstraint{align, req_mod};
+}
+
+inline bool slot_alignment_compatible(const SlotAlignmentConstraint& a,
+                                      const SlotAlignmentConstraint& b) noexcept {
+  const uint64_t common_mask = std::min(a.align, b.align) - 1ull;
+  return ((a.required_base_mod ^ b.required_base_mod) & common_mask) == 0ull;
+}
+
+inline bool merge_slot_alignment(SlotAlignmentConstraint& dst,
+                                 const SlotAlignmentConstraint& req) noexcept {
+  if (!slot_alignment_compatible(dst, req)) return false;
+  if (req.align > dst.align) {
+    dst = req;
+  }
+  return true;
+}
+
+inline bool addr_satisfies_alignment(uint64_t base_addr,
+                                     const SlotAlignmentConstraint& c) noexcept {
+  if (c.align <= 1ull) return true;
+  return (base_addr & (c.align - 1ull)) == c.required_base_mod;
+}
+
+inline void validate_addr_slot_alignment(uint64_t new_base_addr,
+                                         const SlotAlignmentConstraint& c) {
+  if (!addr_satisfies_alignment(new_base_addr, c)) {
+    throw std::invalid_argument(
+        "GraphExec::set_addr: address violates PatchSlot " + std::to_string(c.align) +
+        "-byte alignment contract (base mod " + std::to_string(c.align) + " = " +
+        std::to_string(new_base_addr & (c.align - 1ull)) + ", required " +
+        std::to_string(c.required_base_mod) + ")");
+  }
+}
+
 // Gaudi2 Host PMMU device VAs (4 KiB pool, 2 MiB hugepage pool, SCAL host_shared)
 // all live in 0xfff0_0000_0000_0000 .. 0xfff0_ffff_ffff_ffff.
 // TPC and MME can read/write Host PMMU directly over PCIe, whereas Compute EDMA

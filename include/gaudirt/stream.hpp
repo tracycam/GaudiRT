@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -53,6 +54,13 @@ class Stream {
   // and [b, b + b_bytes). In Capture mode, distinct-domain pairs are validated at
   // GraphExec::launch(); in Eager mode, concrete fixed-address overlap throws immediately.
   void require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_bytes);
+  // Declare or request a power-of-two byte alignment contract `(addr % align) == 0`.
+  // In Capture mode, PatchSlot constraints are merged per slot and validated atomically
+  // in GraphExec::set_addr() (zero replay overhead). `try_require_aligned` is atomic
+  // across all supplied addresses: returns false with zero Graph mutation on any conflict.
+  void require_aligned(AddrRef addr, size_t align);
+  bool try_require_aligned(AddrRef addr, size_t align);
+  bool try_require_aligned(std::initializer_list<AddrRef> addrs, size_t align);
   void launch(const GraphExec& exec);
 
   // --- Scoped Eager Micro-Batching (StreamKind::Compute) ---

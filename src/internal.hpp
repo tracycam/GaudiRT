@@ -418,6 +418,7 @@ struct GraphExec::Impl {
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
   std::vector<detail::SlotOffsetBounds> addr_slot_bounds;  // indexed by patch_id (1-based)
+  std::vector<detail::SlotAlignmentConstraint> addr_slot_aligns;  // indexed by patch_id (1-based)
   std::vector<PatchSlotKind> slot_kinds;   // indexed by patch_id (1-based)
   std::vector<uint8_t> patch_required;     // 1 iff referenced by any op or require_disjoint()
   std::vector<uint8_t> patch_bound;        // 1 iff non-zero address bound
