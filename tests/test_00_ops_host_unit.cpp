@@ -2174,6 +2174,61 @@ void test_streaming_plans() {
     CHECK(ptight.num_splits == 1u && ptight.sram_bytes == 0u,
           "tight SRAM gracefully falls back to single-stage");
   }
+
+  // 5. Device-dynamic-length row_topk_dynamic plan
+  {
+    using gaudirt::ops::detail::plan_row_topk_dynamic;
+    const auto p_unsort = plan_row_topk_dynamic(
+        1u, 16384u, 2048u, false, false, true, 0u, 48u * mib);
+    CHECK(p_unsort.num_splits == 2u && p_unsort.k_aligned == 2048u &&
+              p_unsort.sram_bytes == 2u * 2048u * 4u * 2u,
+          "FP32 unsorted B=1 16K k=2048 caps splits to 2 for single-pass Stage-2 merge");
+
+    const auto p_sort = plan_row_topk_dynamic(
+        1u, 16384u, 2048u, false, true, true, 0u, 48u * mib);
+    CHECK(p_sort.num_splits == 1u && p_sort.sram_bytes == 0u,
+          "sorted row_topk_dynamic stays single-stage");
+
+    const auto p_bf16 = plan_row_topk_dynamic(
+        1u, 16384u, 512u, true, false, true, 0u, 48u * mib);
+    CHECK(p_bf16.num_splits == 1u && p_bf16.sram_bytes == 0u,
+          "BF16 row_topk_dynamic stays single-stage");
+  }
+
+  // 6. Double-buffered SRAM MME-tiled paged_weighted_score_topk plan
+  {
+    using gaudirt::ops::detail::plan_paged_score_topk_mme;
+    const auto m1 = plan_paged_score_topk_mme(
+        1u, 32u, 128u, 131072u, 512u, 8u, 16384u, true, 0u, 48u * mib);
+    CHECK(m1.supported && m1.tile_k == 16384u && m1.num_tiles == 8u &&
+              m1.num_slots == 2u && m1.topk_splits == 8u && m1.sram_bytes <= 48u * mib,
+          "B=1 128K MME-tiled picks 16K double-buffered tiles (8 tiles, 8 single-pass merge splits)");
+
+    const auto m16 = plan_paged_score_topk_mme(
+        16u, 32u, 128u, 131072u, 512u, 8u, 16384u, true, 0u, 48u * mib);
+    CHECK(m16.supported && m16.tile_k == 2048u && m16.num_tiles == 64u &&
+              m16.num_slots == 2u && m16.sram_bytes <= 48u * mib,
+          "B=16 128K MME-tiled fits 2K double-buffered tiles in 48 MiB SRAM");
+
+    const auto mun = plan_paged_score_topk_mme(
+        4u, 32u, 128u, 800u, 256u, 8u, 100u, true, 0u, 48u * mib);
+    CHECK(!mun.supported,
+          "unaligned multi-row block_max rejects MME-tiled for 256B CL safety");
+
+    using gaudirt::ops::detail::should_use_paged_score_mme;
+    CHECK(!should_use_paged_score_mme(true, true, 32u, 131072u, 512u, m1),
+          "captured unbounded 128K dynamic graph uses TPC-fused short-circuit");
+    CHECK(should_use_paged_score_mme(false, true, 32u, 131072u, 512u, m1),
+          "eager exact-width 128K uses MME-tiled");
+    CHECK(should_use_paged_score_mme(true, false, 32u, 131072u, 512u, m1),
+          "captured static 128K uses MME-tiled");
+    const auto m16k = plan_paged_score_topk_mme(
+        16u, 32u, 128u, 16384u, 512u, 0u, 0u, true, 0u, 48u * mib);
+    CHECK(should_use_paged_score_mme(true, true, 32u, 16384u, 512u, m16k),
+          "captured bounded 16K candidate window uses MME-tiled");
+    CHECK(!should_use_paged_score_mme(false, false, 32u, 512u, 512u, m16k),
+          "max_cols <= k always uses short-circuit TPC path");
+  }
 }
 
 }  // namespace

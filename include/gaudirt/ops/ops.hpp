@@ -505,6 +505,22 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               bool largest = true,
               bool sorted = true);
 
+// Per-row device-dynamic-length exact largest Top-K along the last dim of [rows, max_cols]:
+//   in          : [rows, max_cols] FP32 or BF16
+//   row_lens    : [rows] INT32 (clamped to [0, max_cols]; strictly O(row_lens[r]) inspected)
+//   out_values  : [rows, k] same dtype as `in` (-inf past min(row_lens[r], k))
+//   out_indices : [rows, k] INT32 (in [0, row_lens[r]), -1 past min(row_lens[r], k))
+//   k           : in [1, 2048]
+//   sorted      : false => ascending column order (short-circuits row_len <= k without radix-select);
+//                 true  => descending value order with smallest-index tie-breaking (invalid last).
+// Returns peak temporary SRAM bytes used (0 when single-stage or `sram == nullptr`).
+size_t row_topk_dynamic(Stream& stream, KernelCache& cache, SramArena* sram,
+                        AddrRef in, AddrRef row_lens,
+                        AddrRef out_values, AddrRef out_indices,
+                        uint32_t rows, uint32_t max_cols, uint32_t k,
+                        DType dtype = DType::FP32,
+                        bool sorted = false);
+
 // BF16 RMSNorm: AOT register-batched kernel for cols <= 8192; Codegen fallback for > 8192.
 // FP32 accumulation domain: per-row sum_i(x_i^2) <= FLT_MAX (same across all rms_norm* ops).
 void rms_norm(Stream& stream, KernelCache& cache,
@@ -748,6 +764,9 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
 
 // 24-core 0-LUT Composable Block-Streaming Paged Multi-Head Score, Block-Max Reduction,
 // and Deterministic Streaming Top-K (zero [batch, max_cols] HBM score materialization):
+// Automatically dispatches between double-buffered 48 MiB SRAM MME-tiled scoring (when
+// exact-width or bounded candidate window <= 16384) and 24-core TPC-fused VLM scoring
+// (for unbounded dynamic-length captures with device-side L <= K short-circuit).
 //   q             : [batch, num_heads, head_dim] BF16 (head_dim multiple of 16, <= 256)
 //   weights       : [batch, num_heads] BF16 or FP32 (`weights_dtype`)
 //   k_pool        : [num_pool_rows, head_dim] BF16
@@ -756,12 +775,17 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
 //                   Direct (`req_rows` null):       [batch, max_cols] INT32
 //                     slot(b, c) = slot_table[b, c]
 //   row_lens      : optional [batch] INT32 (runtime device lengths in [0, max_cols]; null => max_cols)
-//   out_topk_vals : [batch, k] FP32 (-inf past valid count)
+//   out_topk_vals : optional [batch, k] FP32 (pass AddrRef{} when scores are not needed, enabling
+//                     device-side zero-score short-circuit whenever row_len[b] <= k)
 //   out_topk_idx  : [batch, k] INT32 (logical col c in [0, row_len[b]), ascending order,
 //                     exact smallest-index tie-breaking, -1 past valid count; 1 <= k <= 1024)
 //   out_block_max : optional [batch, ceil(max_cols / block_size)] FP32 when block_size > 0
-//                     (power-of-2 block_size in {1,2,4,8,16,32,64}; -inf past ceil(row_len/block_size))
-// Returns peak temporary SRAM bytes used (<= 192 KiB).
+//                     (power-of-2 block_size in {1,2,4,8,16,32,64}; strictly O(valid_blocks)
+//                     written, caller must inspect only [0, ceil(row_len[b] / block_size)))
+//   bmax_skip_threshold : when out_topk_vals is null and block_size > 0, allows zero-score
+//                     short-circuit (writing 0.0f for non-empty blocks and -inf for empty blocks)
+//                     whenever ceil(row_len[b] / block_size) <= bmax_skip_threshold.
+// Returns peak temporary SRAM bytes used.
 size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& sram,
                                  AddrRef q, AddrRef weights, AddrRef k_pool,
                                  AddrRef slot_table, AddrRef req_rows, AddrRef row_lens,
@@ -772,7 +796,8 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                                  DType weights_dtype = DType::BF16,
                                  uint32_t num_table_rows = 0u, uint32_t table_cols = 0u,
                                  uint32_t slot_stride = 1u, uint32_t slot_shift = 0u,
-                                 uint32_t block_size = 0u);
+                                 uint32_t block_size = 0u,
+                                 uint32_t bmax_skip_threshold = 0u);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16

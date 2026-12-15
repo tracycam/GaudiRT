@@ -75,12 +75,83 @@ static inline float64 reduce_tile_block_max(float64 s, int block_size,
   return m;
 }
 
+static inline int64 load_slots_vec64(
+    tensor slot_table, int indirect, int req_r, int b, int c0, int n_valid_c,
+    int slot_stride, int slot_shift, int table_cols, int num_pool_rows,
+    uint64 lid, uchar256 mr1, uchar256 mr2, uchar256 mr4,
+    uchar256 ml1, uchar256 ml2, uchar256 ml4, int slots_slm[64]) {
+  int64 raw = (int64)-1;
+  if (indirect == 0) {
+    if (n_valid_c == 64) {
+      raw = (int64)v_u32_ld_tnsr_b((int5){c0, b, 0, 0, 0}, slot_table);
+    } else if (n_valid_c > 0) {
+      raw = (int64)v_u32_ld_tnsr_partial_b((int5){c0, b, 0, 0, 0}, slot_table,
+                                           (char)(n_valid_c - 1), 0);
+    }
+    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_valid_c, raw, -1);
+  } else if (req_r >= 0 && slot_stride == 1) {
+    const int n_eff = s_i32_min(n_valid_c, s_i32_max(0, table_cols - c0));
+    if (n_eff == 64) {
+      raw = (int64)v_u32_ld_tnsr_b((int5){c0, req_r, 0, 0, 0}, slot_table);
+    } else if (n_eff > 0) {
+      raw = (int64)v_u32_ld_tnsr_partial_b((int5){c0, req_r, 0, 0, 0}, slot_table,
+                                           (char)(n_eff - 1), 0);
+    }
+    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_eff, raw, -1);
+    const int64 shifted = (int64)v_u32_shr_b((uint64)raw, (unsigned)slot_shift);
+    raw = v_i32_sel_geq_i32_b(raw, 0, shifted, -1);
+  } else if (req_r >= 0 && slot_stride == 2) {
+    const int tc0 = c0 * 2;
+    const int n0 = s_i32_min(64, s_i32_max(0, table_cols - tc0));
+    const int tc1 = tc0 + 64;
+    const int n1 = s_i32_min(64, s_i32_max(0, table_cols - tc1));
+    int64 v0 = (int64)-1;
+    int64 v1 = (int64)-1;
+    if (n0 == 64) {
+      v0 = (int64)v_u32_ld_tnsr_b((int5){tc0, req_r, 0, 0, 0}, slot_table);
+    } else if (n0 > 0) {
+      v0 = (int64)v_u32_ld_tnsr_partial_b((int5){tc0, req_r, 0, 0, 0}, slot_table,
+                                          (char)(n0 - 1), 0);
+      v0 = v_i32_sel_less_u32_b(lid, (unsigned)n0, v0, -1);
+    }
+    if (n1 == 64) {
+      v1 = (int64)v_u32_ld_tnsr_b((int5){tc1, req_r, 0, 0, 0}, slot_table);
+    } else if (n1 > 0) {
+      v1 = (int64)v_u32_ld_tnsr_partial_b((int5){tc1, req_r, 0, 0, 0}, slot_table,
+                                          (char)(n1 - 1), 0);
+      v1 = v_i32_sel_less_u32_b(lid, (unsigned)n1, v1, -1);
+    }
+    const uint64 even_m = v_u32_sel_eq_u32_b(lid & 1u, 0u, 1u, 0u);
+    const StPacked64 p0 = st_left_pack_64((uint64)v0, lid, even_m, lid,
+                                          mr1, mr2, mr4, ml1, ml2, ml4);
+    const StPacked64 p1 = st_left_pack_64((uint64)v1, lid, even_m, lid,
+                                          mr1, mr2, mr4, ml1, ml2, ml4);
+    raw = (int64)v_u32_sel_less_u32_b(lid, 32u, p0.val, st_rot_r32_u32(p1.val));
+    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_valid_c, raw, -1);
+    const int64 shifted = (int64)v_u32_shr_b((uint64)raw, (unsigned)slot_shift);
+    raw = v_i32_sel_geq_i32_b(raw, 0, shifted, -1);
+  } else if (req_r >= 0) {
+    for (int j = 0; j < n_valid_c; ++j) {
+      slots_slm[j] = lookup_slot_scalar(slot_table, 1, req_r, b, c0 + j,
+                                        slot_stride, slot_shift, table_cols, num_pool_rows);
+    }
+    for (int j = 0; j < n_valid_c; ++j) {
+      raw = v_i32_sel_eq_u32_b(lid, (unsigned)j, slots_slm[j], raw);
+    }
+    return raw;
+  }
+  const uint64 ok = v_u32_sel_geq_i32_b(
+      raw, 0, v_u32_sel_less_i32_b(raw, num_pool_rows, 1u, 0u), 0u);
+  return v_i32_sel_eq_u32_b(ok, 1u, raw, -1);
+}
+
 void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
           tensor req_rows, tensor row_lens,
           tensor out_vals, tensor out_idx, tensor out_block_max,
           int batch, int H, int D, int num_pool_rows, int max_cols, int k,
           int num_splits, int weights_bf16, int indirect, int slot_stride,
-          int slot_shift, int has_row_lens, int block_size, int max_blocks) {
+          int slot_shift, int has_row_lens, int block_size, int max_blocks,
+          int emit_vals, int bmax_skip_thresh) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int b_end = s_i32_min(end[1], batch);
@@ -89,7 +160,7 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
   const int table_cols = get_dim_size(slot_table, 0);
   const int num_table_rows = get_dim_size(slot_table, 1);
   const int n_keep = (k + 63) >> 6;
-  const int cap_vecs = s_i32_min(ST_MAX_BUF_VECS, s_i32_max(16, n_keep * 2));
+  const int cap_vecs = ST_MAX_BUF_VECS;
   const int d_pairs = D >> 1;
   const int d_chunks = (D + 127) >> 7;
   const float neg_inf_f = -1.0f / 0.0f;
@@ -129,7 +200,123 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
   const int cache_all_q = (H * d_pairs <= 2048);
 
   for (int b = beg[1]; b < b_end; ++b) {
-    // Load head weights W[b, 0..H-1] once into SLM.
+    int req_r = b;
+    if (indirect != 0) {
+      req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
+      if (req_r < 0 || req_r >= num_table_rows) req_r = -1;
+    }
+
+    int row_len = max_cols;
+    if (has_row_lens != 0) {
+      row_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
+      row_len = s_i32_min(max_cols, s_i32_max(0, row_len));
+    }
+    if (indirect != 0 && req_r < 0) row_len = 0;
+
+    const int valid_blocks = (block_size > 0) ? ((row_len + block_size - 1) / block_size) : 0;
+    // Mathematical short-circuit: when scores are not requested and row_len <= k (and either
+    // block_max is disabled or all valid_blocks fit inside caller's bmax_skip_thresh), every
+    // valid candidate in [0, row_len) is selected unconditionally without loading Q, W, or K.
+    const int short_circuit =
+        (emit_vals == 0) && (row_len <= k) &&
+        ((block_size == 0) || (valid_blocks <= bmax_skip_thresh));
+
+    const int k_out = (num_splits > 1) ? (n_keep << 6) : k;
+    if (short_circuit != 0) {
+      for (int s = beg[0]; s < s_end; ++s) {
+        if (s > 0) {
+          // Stage-2 merge tests lane 0 < 0 to skip empty splits in O(1).
+          v_u32_st_tnsr((int5){0, s, b, 0, 0}, out_idx, neg_one_v);
+          continue;
+        }
+        for (int bi = 0; bi < n_keep; ++bi) {
+          buf_idx[bi] = neg_one_v;
+        }
+        uint64 out_pos = 0u;
+        const int n_valid_tiles = (row_len + 63) >> 6;
+        const int unit_tiles_sc = (block_size > 0) ? block_size : 1;
+        uint64 bmax_acc = neg_inf_v;
+        uint64 bmax_pos = 0u;
+        int u_sc = 0;
+        int ut_sc = 0;
+        #pragma clang loop unroll(disable)
+        for (int t = 0; t < n_valid_tiles; ++t) {
+          const int c0 = t << 6;
+          const int n_valid_c = s_i32_min(64, row_len - c0);
+          const int64 slots = load_slots_vec64(
+              slot_table, indirect, req_r, b, c0, n_valid_c,
+              slot_stride, slot_shift, table_cols, num_pool_rows,
+              lid, mr1, mr2, mr4, ml1, ml2, ml4, slots_slm);
+          const uint64 ok = v_u32_sel_geq_i32_b(slots, 0, 1u, 0u);
+          const uint64 cols = lid + (unsigned)c0;
+          const StPacked64 pk = st_left_pack_64(cols, cols, ok, lid,
+                                                mr1, mr2, mr4, ml1, ml2, ml4);
+          const uint64 fill = out_pos & 63u;
+          const uint64 b0 = out_pos >> 6u;
+          const uint64 b1 = b0 + 1u;
+          const uint64 end_fill = fill + pk.cnt;
+          const uint64 ri = st_rot_right_var_u32(pk.val, fill, lid);
+          const uint64 in_b0 = v_u32_sel_geq_u32_b(
+              lid, fill, v_u32_sel_less_u32_b(lid, end_fill, 1u, 0u), 0u);
+          const uint64 in_b1 = v_u32_sel_less_u32_b(lid + 64u, end_fill, 1u, 0u);
+          #pragma clang loop unroll(disable)
+          for (int bi = 0; bi < n_keep; ++bi) {
+            const uint64 m = v_u32_sel_eq_u32_b(
+                b0, (unsigned)bi, in_b0,
+                v_u32_sel_eq_u32_b(b1, (unsigned)bi, in_b1, 0u));
+            buf_idx[bi] = v_u32_sel_eq_u32_b(m, 1u, ri, buf_idx[bi]);
+          }
+          out_pos = out_pos + pk.cnt;
+
+          if (block_size > 0) {
+            if (ut_sc == 0) {
+              bmax_acc = neg_inf_v;
+              bmax_pos = 0u;
+            }
+            const float64 flag_f = v_f32_sel_eq_u32_b(ok, 1u, 0.0f, neg_inf_f);
+            const float64 bm = reduce_tile_block_max(flag_f, block_size, mx1, mx2, mx4, lid);
+            const uint64 is_head = v_u32_sel_eq_u32_b(lid & (unsigned)(block_size - 1), 0u, 1u, 0u);
+            const StPacked64 pk_bm = st_left_pack_64((uint64)bm, lid, is_head, lid,
+                                                     mr1, mr2, mr4, ml1, ml2, ml4);
+            const uint64 rv = st_rot_right_var_u32(pk_bm.val, bmax_pos, lid);
+            const uint64 end_p = bmax_pos + pk_bm.cnt;
+            const uint64 in_m = v_u32_sel_geq_u32_b(
+                lid, bmax_pos, v_u32_sel_less_u32_b(lid, end_p, 1u, 0u), 0u);
+            bmax_acc = v_u32_sel_eq_u32_b(in_m, 1u, rv, bmax_acc);
+            bmax_pos = end_p;
+            ++ut_sc;
+            if (ut_sc == unit_tiles_sc || t == n_valid_tiles - 1) {
+              const int blk0 = u_sc << 6;
+              if (blk0 < valid_blocks) {
+                const int rem_b = valid_blocks - blk0;
+                if (rem_b >= 64) {
+                  v_f32_st_tnsr((int5){blk0, b, 0, 0, 0}, out_block_max, (float64)bmax_acc);
+                } else {
+                  v_f32_st_tnsr_partial((int5){blk0, b, 0, 0, 0}, out_block_max,
+                                        (float64)bmax_acc, (char)(rem_b - 1), 0);
+                }
+              }
+              ++u_sc;
+              ut_sc = 0;
+            }
+          }
+        }
+        for (int bi = 0; bi < n_keep; ++bi) {
+          const int c = bi << 6;
+          if (c >= k_out) break;
+          const int rem = s_i32_min(64, k_out - c);
+          const int5 pos = {c, s, b, 0, 0};
+          if (rem == 64) {
+            v_u32_st_tnsr(pos, out_idx, buf_idx[bi]);
+          } else {
+            v_u32_st_tnsr_partial(pos, out_idx, buf_idx[bi], (char)(rem - 1), 0);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Load head weights W[b, 0..H-1] and optional Q[b] cache into SLM only when scoring.
     if (weights_bf16 != 0) {
       for (int h = 0; h < H; ++h) {
         w_slm[h] = (float)s_bf16_ld_g(gen_addr((int5){h, b, 0, 0, 0}, weights));
@@ -152,19 +339,6 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
       }
     }
 
-    int req_r = b;
-    if (indirect != 0) {
-      req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
-      if (req_r < 0 || req_r >= num_table_rows) req_r = -1;
-    }
-
-    int row_len = max_cols;
-    if (has_row_lens != 0) {
-      row_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
-      row_len = s_i32_min(max_cols, s_i32_max(0, row_len));
-    }
-    if (indirect != 0 && req_r < 0) row_len = 0;
-
     // Tile / super-tile granularity:
     //   - Without block_max: 64-key tiles (unit_tiles = 1).
     //   - With block_max: super-tile of `block_size` tiles = 64 * block_size keys = 64 blocks
@@ -172,7 +346,7 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
     const int unit_tiles = (block_size > 0) ? block_size : 1;
     const int unit_cols = unit_tiles << 6;
     const int n_active_units = (row_len + unit_cols - 1) / unit_cols;
-    const int n_total_bmax_units = (block_size > 0) ? ((max_blocks + 63) >> 6) : 0;
+    (void)max_blocks;
 
     for (int s = beg[0]; s < s_end; ++s) {
       const int u_beg = (n_active_units * s) / num_splits;
@@ -448,35 +622,17 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
           }
         }
 
-        // Flush super-tile's 64 block maxima in a single 256B coalesced store.
+        // Flush super-tile's active block maxima only (strictly O(valid_blocks), zero trailing -inf).
         if (block_size > 0) {
           const int blk0 = u << 6;
-          if (blk0 < max_blocks) {
-            const int rem = max_blocks - blk0;
+          if (blk0 < valid_blocks) {
+            const int rem = valid_blocks - blk0;
             if (rem >= 64) {
               v_f32_st_tnsr((int5){blk0, b, 0, 0, 0}, out_block_max, (float64)bmax_acc);
             } else {
               v_f32_st_tnsr_partial((int5){blk0, b, 0, 0, 0}, out_block_max, (float64)bmax_acc,
                                     (char)(rem - 1), 0);
             }
-          }
-        }
-      }
-
-      // Fill trailing out_block_max blocks past n_active_units with -inf (disjoint 256B super-tiles).
-      if (block_size > 0 && n_total_bmax_units > n_active_units) {
-        const int tail_u = n_total_bmax_units - n_active_units;
-        const int tb = n_active_units + (tail_u * s) / num_splits;
-        const int te = n_active_units + (tail_u * (s + 1)) / num_splits;
-        const float64 ninf64 = (float64)neg_inf_f;
-        #pragma clang loop unroll(disable)
-        for (int u = tb; u < te; ++u) {
-          const int blk0 = u << 6;
-          const int rem = max_blocks - blk0;
-          if (rem >= 64) {
-            v_f32_st_tnsr((int5){blk0, b, 0, 0, 0}, out_block_max, ninf64);
-          } else if (rem > 0) {
-            v_f32_st_tnsr_partial((int5){blk0, b, 0, 0, 0}, out_block_max, ninf64, (char)(rem - 1), 0);
           }
         }
       }
@@ -495,18 +651,18 @@ void main(tensor q, tensor weights, tensor k_pool, tensor slot_table,
       }
 
       // Store split outputs (either SRAM partials when num_splits > 1, or direct final output).
-      const int k_out = (num_splits > 1) ? (n_keep << 6) : k;
+      const int store_vals = (num_splits > 1) || (emit_vals != 0);
       for (int bi = 0; bi < n_keep; ++bi) {
         const int c = bi << 6;
         if (c >= k_out) break;
         const int rem = s_i32_min(64, k_out - c);
         const int5 pos = {c, s, b, 0, 0};
         if (rem == 64) {
-          v_u32_st_tnsr(pos, out_vals, buf_val[bi]);
-          v_u32_st_tnsr(pos, out_idx,  buf_idx[bi]);
+          if (store_vals != 0) v_u32_st_tnsr(pos, out_vals, buf_val[bi]);
+          v_u32_st_tnsr(pos, out_idx, buf_idx[bi]);
         } else {
-          v_u32_st_tnsr_partial(pos, out_vals, buf_val[bi], (char)(rem - 1), 0);
-          v_u32_st_tnsr_partial(pos, out_idx,  buf_idx[bi], (char)(rem - 1), 0);
+          if (store_vals != 0) v_u32_st_tnsr_partial(pos, out_vals, buf_val[bi], (char)(rem - 1), 0);
+          v_u32_st_tnsr_partial(pos, out_idx, buf_idx[bi], (char)(rem - 1), 0);
         }
       }
     }
