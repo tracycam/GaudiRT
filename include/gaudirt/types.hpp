@@ -144,13 +144,15 @@ struct EdmaBytesArg {
   constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
 };
 
-// Dynamic variable-length collective split specification (fixed or hot-patchable CommSlices
-// PatchSlot). Preserves exact GraphExec topology, Phase 0 RTR consensus, and LongSO completion
-// signaling across all valid splits in [0, max_*_counts] (including empty edges / all-zero).
+// Dynamic variable-length collective split specification in BYTES (fixed or hot-patchable
+// CommSlices PatchSlot). Preserves exact GraphExec topology, Phase 0 RTR consensus, and
+// LongSO completion signaling across all valid byte splits in [0, max_*_bytes] (including
+// empty edges / all-zero). Typed reduction collectives additionally bind an element-byte
+// alignment unit on the slot so set_comm_slices() rejects unaligned byte counts fail-fast.
 struct CommSliceArg {
   uint32_t world_size = 0;
-  std::array<size_t, 8> max_send_counts{};
-  std::array<size_t, 8> max_recv_counts{};
+  std::array<size_t, 8> max_send_bytes{};
+  std::array<size_t, 8> max_recv_bytes{};
   uint64_t graph_id = 0;
   uint32_t patch_id = 0;
 

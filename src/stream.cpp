@@ -1461,20 +1461,23 @@ void StreamInternalAccess::validate_capture_addr_ref(const Stream& compute_strea
   GraphInternalAccess::validate_addr_ref(*si.capture_graph, ref);
 }
 
-void StreamInternalAccess::validate_capture_comm_slice_arg(const Stream& compute_stream,
+void StreamInternalAccess::validate_capture_comm_slice_arg(Stream& compute_stream,
                                                            const CommSliceArg& slices,
-                                                           uint32_t expected_world_size) {
-  const auto& si = require_live(compute_stream.impl_);
+                                                           uint32_t expected_world_size,
+                                                           size_t required_unit_bytes) {
+  auto& si = require_live(compute_stream.impl_);
   if (si.kind != StreamKind::Compute || !si.capture_graph) {
     throw std::logic_error("validate_capture_comm_slice_arg requires active Compute capture");
   }
-  GraphInternalAccess::validate_comm_slice_arg(*si.capture_graph, slices, expected_world_size);
+  GraphInternalAccess::validate_comm_slice_arg(*si.capture_graph, slices, expected_world_size,
+                                               required_unit_bytes);
 }
 
-void StreamInternalAccess::validate_forked_comm_slice_arg(const Stream& comm_stream,
+void StreamInternalAccess::validate_forked_comm_slice_arg(Stream& comm_stream,
                                                           const CommSliceArg& slices,
-                                                          uint32_t expected_world_size) {
-  const auto& si = require_live(comm_stream.impl_);
+                                                          uint32_t expected_world_size,
+                                                          size_t required_unit_bytes) {
+  auto& si = require_live(comm_stream.impl_);
   if (si.kind != StreamKind::Comm || si.attached_capture_graph_id == 0u) {
     throw std::logic_error("validate_forked_comm_slice_arg requires capture-attached Comm stream");
   }
@@ -1483,7 +1486,8 @@ void StreamInternalAccess::validate_forked_comm_slice_arg(const Stream& comm_str
       GraphInternalAccess::graph_id(*origin->capture_graph) != si.attached_capture_graph_id) {
     throw std::logic_error("Comm stream capture attachment expired");
   }
-  GraphInternalAccess::validate_comm_slice_arg(*origin->capture_graph, slices, expected_world_size);
+  GraphInternalAccess::validate_comm_slice_arg(*origin->capture_graph, slices, expected_world_size,
+                                               required_unit_bytes);
 }
 
 void StreamInternalAccess::add_linked_comm_self_copy(Stream& compute_stream,
@@ -1789,13 +1793,13 @@ EdmaBytesArg Stream::param_edma_bytes(size_t max_bytes) {
 }
 
 CommSliceArg Stream::param_comm_slices(uint32_t world_size,
-                                       const size_t* max_send_counts,
-                                       const size_t* max_recv_counts) {
+                                       const size_t* max_send_bytes,
+                                       const size_t* max_recv_bytes) {
   auto& s = require_live(impl_);
   if (!s.capture_graph) {
     throw std::logic_error("Stream::param_comm_slices() requires active begin_capture()");
   }
-  return s.capture_graph->param_comm_slices(world_size, max_send_counts, max_recv_counts);
+  return s.capture_graph->param_comm_slices(world_size, max_send_bytes, max_recv_bytes);
 }
 
 GraphExec Stream::end_capture() {
@@ -2182,17 +2186,17 @@ void Stream::launch(const GraphExec& exec) {
       const bool is_patched_comm =
           step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
       if (is_variable_comm_op(step.comm_step.kind)) {
-        const size_t* s_cnt = step.comm_step.var_send_counts.data();
-        const size_t* r_cnt = step.comm_step.var_recv_counts.data();
+        const size_t* s_bytes = step.comm_step.var_send_bytes.data();
+        const size_t* r_bytes = step.comm_step.var_recv_bytes.data();
         if (step.comm_step.comm_slice_patch_id != 0u) {
           const auto& sd = ex.comm_slice_slots[step.comm_step.comm_slice_patch_id];
-          s_cnt = sd.cur_send_counts.data();
-          r_cnt = sd.cur_recv_counts.data();
+          s_bytes = sd.cur_send_bytes.data();
+          r_bytes = sd.cur_recv_bytes.data();
         }
         const bool require_registered =
             is_patched_comm && (step.comm_step.kind != CommOpKind::AllToAllV);
         CommInternalAccess::validate_comm_v_step_addrs(
-            comm_sp, step.comm_step.kind, sa, ra, s_cnt, r_cnt,
+            comm_sp, step.comm_step.kind, sa, ra, s_bytes, r_bytes,
             step.comm_step.dtype, step.comm_step.op, require_registered);
       } else {
         const bool require_registered =
@@ -2330,12 +2334,12 @@ void Stream::launch(const GraphExec& exec) {
         const bool is_patched_comm =
             step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
         const bool is_dynamic_slice = (step.comm_step.comm_slice_patch_id != 0u);
-        const size_t* s_cnt = step.comm_step.var_send_counts.data();
-        const size_t* r_cnt = step.comm_step.var_recv_counts.data();
+        const size_t* s_bytes = step.comm_step.var_send_bytes.data();
+        const size_t* r_bytes = step.comm_step.var_recv_bytes.data();
         if (is_dynamic_slice) {
           const auto& sd = ex.comm_slice_slots[step.comm_step.comm_slice_patch_id];
-          s_cnt = sd.cur_send_counts.data();
-          r_cnt = sd.cur_recv_counts.data();
+          s_bytes = sd.cur_send_bytes.data();
+          r_bytes = sd.cur_recv_bytes.data();
         }
         const bool can_cache_vas =
             !is_patched_comm && !(step.comm_step.kind == CommOpKind::AllToAllV && is_dynamic_slice);
@@ -2344,7 +2348,7 @@ void Stream::launch(const GraphExec& exec) {
         ev_comm = CommInternalAccess::enqueue_comm_v_step_async(
             resolved_comms[i].comm_sp, step.comm_step.kind,
             resolved_comms[i].send_addr, resolved_comms[i].recv_addr,
-            s_cnt, r_cnt, step.comm_step.dtype, step.comm_step.op,
+            s_bytes, r_bytes, step.comm_step.dtype, step.comm_step.op,
             wait_refs.data(), wait_refs.size(),
             can_cache_vas ? &step.comm_step.has_cached_peer_vas : nullptr,
             can_cache_vas ? step.comm_step.cached_peer_recv_vas.data() : nullptr,
@@ -2370,10 +2374,9 @@ void Stream::launch(const GraphExec& exec) {
         uint64_t prof_comm_bytes = step.comm_step.send_bytes;
         if (is_variable_comm_op(step.comm_step.kind) && step.comm_step.comm_slice_patch_id != 0u) {
           const auto& sd = ex.comm_slice_slots[step.comm_step.comm_slice_patch_id];
-          const size_t eb = dtype_size(step.comm_step.dtype);
-          size_t tot_elems = 0u;
-          for (uint32_t r = 0u; r < sd.world_size; ++r) tot_elems += sd.cur_send_counts[r];
-          prof_comm_bytes = static_cast<uint64_t>(tot_elems) * eb;
+          uint64_t tot_bytes = 0ull;
+          for (uint32_t r = 0u; r < sd.world_size; ++r) tot_bytes += sd.cur_send_bytes[r];
+          prof_comm_bytes = tot_bytes;
         }
         int32_t fork_submit_idx = pre_graph_submit_idx;
         for (int32_t w : step.comm_step.wait_steps) {
@@ -2399,10 +2402,9 @@ void Stream::launch(const GraphExec& exec) {
         uint64_t prof_comm_bytes = cstep.send_bytes;
         if (is_variable_comm_op(cstep.kind) && cstep.comm_slice_patch_id != 0u) {
           const auto& sd = ex.comm_slice_slots[cstep.comm_slice_patch_id];
-          const size_t eb = dtype_size(cstep.dtype);
-          size_t tot_elems = 0u;
-          for (uint32_t r = 0u; r < sd.world_size; ++r) tot_elems += sd.cur_send_counts[r];
-          prof_comm_bytes = static_cast<uint64_t>(tot_elems) * eb;
+          uint64_t tot_bytes = 0ull;
+          for (uint32_t r = 0u; r < sd.world_size; ++r) tot_bytes += sd.cur_send_bytes[r];
+          prof_comm_bytes = tot_bytes;
         }
         const uint64_t comm_t = s.emit_empty_barrier(
             /*do_submit=*/false, &CompositeFlushCtx::callback, &flush_ctx);

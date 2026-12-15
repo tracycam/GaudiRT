@@ -2094,11 +2094,11 @@ int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
 
 int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
                                       uint32_t world_size,
-                                      const size_t* max_send_counts,
-                                      const size_t* max_recv_counts,
+                                      const size_t* max_send_bytes,
+                                      const size_t* max_recv_bytes,
                                       grt_patch_slot_t* out_slot) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !max_send_counts || !out_slot) {
+  if (!ctx || !ctx->impl || !max_send_bytes || !out_slot) {
     set_last_error("grt_capture_param_comm_slices: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -2106,11 +2106,41 @@ int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
     auto& c = *ctx->impl;
     std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     gaudirt::CommSliceArg ref =
-        c.stream.param_comm_slices(world_size, max_send_counts, max_recv_counts);
+        c.stream.param_comm_slices(world_size, max_send_bytes, max_recv_bytes);
     c.capture.comm_slice_args[ref.patch_id] = ref;
     out_slot->graph_id = ref.graph_id;
     out_slot->patch_id = ref.patch_id;
     out_slot->reserved = 0u;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
+                                      grt_patch_slot_t slot,
+                                      uint32_t* out_world_size,
+                                      size_t* out_max_send_bytes,
+                                      size_t* out_max_recv_bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_world_size || !out_max_send_bytes || !out_max_recv_bytes) {
+    set_last_error("grt_capture_comm_slice_bounds: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    auto it = c.capture.comm_slice_args.find(slot.patch_id);
+    if (slot.patch_id == 0u || it == c.capture.comm_slice_args.end() ||
+        it->second.graph_id != slot.graph_id) {
+      throw std::invalid_argument("grt_capture_comm_slice_bounds: invalid CommSlices PatchSlot");
+    }
+    const auto& ref = it->second;
+    *out_world_size = ref.world_size;
+    for (uint32_t r = 0u; r < ref.world_size; ++r) {
+      out_max_send_bytes[r] = ref.max_send_bytes[r];
+      out_max_recv_bytes[r] = ref.max_recv_bytes[r];
+    }
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2263,17 +2293,17 @@ int32_t grt_graph_set_edma_bytes(grt_graph_t* graph,
 
 int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
                                   grt_patch_slot_t slot,
-                                  const size_t* send_counts,
-                                  const size_t* recv_counts) {
+                                  const size_t* send_bytes,
+                                  const size_t* recv_bytes) {
   clear_last_error();
-  if (!graph || !graph->owner || !send_counts) {
+  if (!graph || !graph->owner || !send_bytes) {
     set_last_error("grt_graph_set_comm_slices: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
     graph->exec.set_comm_slices(
-        gaudirt::PatchSlot{slot.graph_id, slot.patch_id}, send_counts, recv_counts);
+        gaudirt::PatchSlot{slot.graph_id, slot.patch_id}, send_bytes, recv_bytes);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2894,8 +2924,7 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
                               grt_context_t* ctx,
                               grt_addr_t send_addr,
                               grt_addr_t recv_addr,
-                              const size_t* counts,
-                              grt_dtype_t dtype,
+                              const size_t* byte_counts,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot) {
   if (!comm || !comm->comm || !ctx || !ctx->impl) {
@@ -2903,13 +2932,11 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_all_gather_v");
-    const size_t eb = gaudirt::dtype_size(dt);
     const uint32_t ws = comm->comm->world_size();
     const uint32_t rk = comm->comm->rank();
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
-    const size_t* eff_counts = counts;
+    const size_t* eff_bytes = byte_counts;
     if (use_slot) {
       std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
@@ -2918,24 +2945,23 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
         throw std::invalid_argument("grt_comm_all_gather_v: invalid CommSlices PatchSlot");
       }
       slice_arg = it->second;
-      eff_counts = slice_arg.max_send_counts.data();
-    } else if (!counts) {
-      throw std::invalid_argument("grt_comm_all_gather_v: counts must be non-null");
+      eff_bytes = slice_arg.max_send_bytes.data();
+    } else if (!byte_counts) {
+      throw std::invalid_argument("grt_comm_all_gather_v: byte_counts must be non-null");
     }
-    size_t send_bytes = checked_mul_comm_sz(eff_counts[rk], eb, "grt_comm_all_gather_v");
+    const size_t send_bytes = eff_bytes[rk];
     size_t recv_bytes = 0u;
     for (uint32_t r = 0u; r < ws; ++r) {
-      const size_t rb = checked_mul_comm_sz(eff_counts[r], eb, "grt_comm_all_gather_v");
-      recv_bytes = checked_add_sz(recv_bytes, rb, "grt_comm_all_gather_v");
+      recv_bytes = checked_add_sz(recv_bytes, eff_bytes[r], "grt_comm_all_gather_v");
     }
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         on_comm_stream != 0u, "grt_comm_all_gather_v",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
           if (use_slot) {
-            comm->comm->all_gather_v(st, s, r, slice_arg, dt);
+            comm->comm->all_gather_v(st, s, r, slice_arg);
           } else {
-            comm->comm->all_gather_v(st, s, r, counts, dt);
+            comm->comm->all_gather_v(st, s, r, byte_counts);
           }
         });
   } catch (const std::exception& e) {
@@ -2947,7 +2973,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
                                            grt_context_t* ctx,
                                            grt_addr_t send_addr,
                                            grt_addr_t recv_addr,
-                                           const size_t* recv_counts,
+                                           const size_t* recv_bytes_arr,
                                            uint32_t on_comm_stream,
                                            grt_patch_slot_t slice_slot) {
   if (!comm || !comm->comm || !ctx || !ctx->impl) {
@@ -2959,7 +2985,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
     const uint32_t rk = comm->comm->rank();
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
-    const size_t* eff_counts = recv_counts;
+    const size_t* eff_bytes = recv_bytes_arr;
     if (use_slot) {
       std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
@@ -2969,18 +2995,15 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
             "grt_comm_reduce_scatter_v_bf16_sum: invalid CommSlices PatchSlot");
       }
       slice_arg = it->second;
-      eff_counts = slice_arg.max_recv_counts.data();
-    } else if (!recv_counts) {
+      eff_bytes = slice_arg.max_recv_bytes.data();
+    } else if (!recv_bytes_arr) {
       throw std::invalid_argument(
-          "grt_comm_reduce_scatter_v_bf16_sum: recv_counts must be non-null");
+          "grt_comm_reduce_scatter_v_bf16_sum: recv_bytes must be non-null");
     }
-    size_t recv_bytes =
-        checked_mul_comm_sz(eff_counts[rk], 2u, "grt_comm_reduce_scatter_v_bf16_sum");
+    const size_t recv_bytes = eff_bytes[rk];
     size_t send_bytes = 0u;
     for (uint32_t r = 0u; r < ws; ++r) {
-      const size_t sb =
-          checked_mul_comm_sz(eff_counts[r], 2u, "grt_comm_reduce_scatter_v_bf16_sum");
-      send_bytes = checked_add_sz(send_bytes, sb, "grt_comm_reduce_scatter_v_bf16_sum");
+      send_bytes = checked_add_sz(send_bytes, eff_bytes[r], "grt_comm_reduce_scatter_v_bf16_sum");
     }
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
@@ -2991,7 +3014,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
                 st, s, r, slice_arg, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
           } else {
             comm->comm->reduce_scatter_v(
-                st, s, r, recv_counts, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+                st, s, r, recv_bytes_arr, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
           }
         });
   } catch (const std::exception& e) {
@@ -3003,9 +3026,8 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
                               grt_context_t* ctx,
                               grt_addr_t send_addr,
                               grt_addr_t recv_addr,
-                              const size_t* send_counts,
-                              const size_t* recv_counts,
-                              grt_dtype_t dtype,
+                              const size_t* send_bytes_arr,
+                              const size_t* recv_bytes_arr,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot) {
   if (!comm || !comm->comm || !ctx || !ctx->impl) {
@@ -3013,13 +3035,11 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_all_to_all_v");
-    const size_t eb = gaudirt::dtype_size(dt);
     const uint32_t ws = comm->comm->world_size();
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
-    const size_t* eff_send = send_counts;
-    const size_t* eff_recv = recv_counts;
+    const size_t* eff_send = send_bytes_arr;
+    const size_t* eff_recv = recv_bytes_arr;
     if (use_slot) {
       std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
@@ -3028,27 +3048,25 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
         throw std::invalid_argument("grt_comm_all_to_all_v: invalid CommSlices PatchSlot");
       }
       slice_arg = it->second;
-      eff_send = slice_arg.max_send_counts.data();
-      eff_recv = slice_arg.max_recv_counts.data();
-    } else if (!send_counts || !recv_counts) {
+      eff_send = slice_arg.max_send_bytes.data();
+      eff_recv = slice_arg.max_recv_bytes.data();
+    } else if (!send_bytes_arr || !recv_bytes_arr) {
       throw std::invalid_argument(
-          "grt_comm_all_to_all_v: send_counts and recv_counts must be non-null");
+          "grt_comm_all_to_all_v: send_bytes and recv_bytes must be non-null");
     }
     size_t send_bytes = 0u, recv_bytes = 0u;
     for (uint32_t r = 0u; r < ws; ++r) {
-      const size_t sb = checked_mul_comm_sz(eff_send[r], eb, "grt_comm_all_to_all_v");
-      const size_t rb = checked_mul_comm_sz(eff_recv[r], eb, "grt_comm_all_to_all_v");
-      send_bytes = checked_add_sz(send_bytes, sb, "grt_comm_all_to_all_v");
-      recv_bytes = checked_add_sz(recv_bytes, rb, "grt_comm_all_to_all_v");
+      send_bytes = checked_add_sz(send_bytes, eff_send[r], "grt_comm_all_to_all_v");
+      recv_bytes = checked_add_sz(recv_bytes, eff_recv[r], "grt_comm_all_to_all_v");
     }
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         on_comm_stream != 0u, "grt_comm_all_to_all_v",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
           if (use_slot) {
-            comm->comm->all_to_all_v(st, s, r, slice_arg, dt);
+            comm->comm->all_to_all_v(st, s, r, slice_arg);
           } else {
-            comm->comm->all_to_all_v(st, s, r, send_counts, recv_counts, dt);
+            comm->comm->all_to_all_v(st, s, r, send_bytes_arr, recv_bytes_arr);
           }
         });
   } catch (const std::exception& e) {

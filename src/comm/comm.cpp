@@ -1382,18 +1382,13 @@ struct Comm::Impl {
   }
 
   void validate_variable_wqe_budget(CommOpKind kind,
-                                    const size_t* send_counts,
-                                    const size_t* recv_counts,
-                                    DType dtype) const {
+                                    const size_t* send_bytes_arr,
+                                    const size_t* recv_bytes_arr) const {
     const char* name = comm_op_name(kind);
-    const size_t eb = dtype_size(dtype);
-    if (eb == 0u) {
-      throw std::invalid_argument(std::string(name) + ": unsupported DType");
-    }
     size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
     size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
-    detail::compute_var_byte_offsets(world_size, send_counts, eb, s_off, s_len, s_tot, name);
-    detail::compute_var_byte_offsets(world_size, recv_counts, eb, r_off, r_len, r_tot, name);
+    detail::compute_var_byte_offsets(world_size, send_bytes_arr, 1u, s_off, s_len, s_tot, name);
+    detail::compute_var_byte_offsets(world_size, recv_bytes_arr, 1u, r_off, r_len, r_tot, name);
 
     size_t tx_peer[8]{}, rx_peer[8]{};
     if (kind == CommOpKind::AllGatherV) {
@@ -1434,13 +1429,9 @@ struct Comm::Impl {
   }
 
   void validate_collective_v_addrs(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
-                                   const size_t* send_counts, const size_t* recv_counts,
+                                   const size_t* send_bytes_arr, const size_t* recv_bytes_arr,
                                    DType dtype, ReduceOp op, bool require_registered) const {
     const char* name = comm_op_name(kind);
-    const size_t eb = dtype_size(dtype);
-    if (eb == 0u) {
-      throw std::invalid_argument(std::string(name) + ": unsupported DType");
-    }
     if (kind == CommOpKind::ReduceScatterV) {
       if (dtype != DType::BF16) {
         throw std::invalid_argument(
@@ -1450,11 +1441,17 @@ struct Comm::Impl {
         throw std::invalid_argument(
             "Comm::reduce_scatter_v: hardware In-NIC reduction supports ReduceOp::Sum only");
       }
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        if ((send_bytes_arr[r] % 2u) != 0u || (recv_bytes_arr[r] % 2u) != 0u) {
+          throw std::invalid_argument(
+              "Comm::reduce_scatter_v: byte lengths must be multiples of 2 (BF16)");
+        }
+      }
     }
     size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
     size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
-    detail::compute_var_byte_offsets(world_size, send_counts, eb, s_off, s_len, s_tot, name);
-    detail::compute_var_byte_offsets(world_size, recv_counts, eb, r_off, r_len, r_tot, name);
+    detail::compute_var_byte_offsets(world_size, send_bytes_arr, 1u, s_off, s_len, s_tot, name);
+    detail::compute_var_byte_offsets(world_size, recv_bytes_arr, 1u, r_off, r_len, r_tot, name);
 
     size_t send_bytes = 0u, recv_bytes = 0u;
     bool allowed_inplace = false;
@@ -1469,9 +1466,9 @@ struct Comm::Impl {
       allowed_inplace = (recv_bytes == 0u) ||
                         (send_addr != 0u && recv_addr == send_addr + s_off[rank]);
     } else {
-      if (send_counts[rank] != recv_counts[rank]) {
+      if (send_bytes_arr[rank] != recv_bytes_arr[rank]) {
         throw std::invalid_argument(
-            "Comm::all_to_all_v: send_counts[rank] must equal recv_counts[rank]");
+            "Comm::all_to_all_v: send_bytes[rank] must equal recv_bytes[rank]");
       }
       send_bytes = s_tot;
       recv_bytes = r_tot;
@@ -1524,7 +1521,7 @@ struct Comm::Impl {
   }
 
   Event enqueue_collective_v(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
-                             const size_t* send_counts, const size_t* recv_counts,
+                             const size_t* send_bytes_arr, const size_t* recv_bytes_arr,
                              DType dtype, ReduceOp op,
                              const detail::LongSoRef* wait_refs,
                              size_t num_wait_refs,
@@ -1539,16 +1536,15 @@ struct Comm::Impl {
           std::string(comm_op_name(kind)) +
           ": cannot execute collective while this Comm's stream() is attached to an active capture");
     }
-    validate_collective_v_addrs(kind, send_addr, recv_addr, send_counts, recv_counts,
+    validate_collective_v_addrs(kind, send_addr, recv_addr, send_bytes_arr, recv_bytes_arr,
                                 dtype, op, /*require_registered=*/!allow_dynamic_va_exchange);
-    validate_variable_wqe_budget(kind, send_counts, recv_counts, dtype);
+    validate_variable_wqe_budget(kind, send_bytes_arr, recv_bytes_arr);
 
     const char* name = comm_op_name(kind);
-    const size_t eb = dtype_size(dtype);
     size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
     size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
-    detail::compute_var_byte_offsets(world_size, send_counts, eb, s_off, s_len, s_tot, name);
-    detail::compute_var_byte_offsets(world_size, recv_counts, eb, r_off, r_len, r_tot, name);
+    detail::compute_var_byte_offsets(world_size, send_bytes_arr, 1u, s_off, s_len, s_tot, name);
+    detail::compute_var_byte_offsets(world_size, recv_bytes_arr, 1u, r_off, r_len, r_tot, name);
 
     uint64_t peer_recv_vas[kMaxWorldSize]{};
     SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
@@ -2007,18 +2003,15 @@ struct Comm::Impl {
   void dispatch_public_collective_v(const std::shared_ptr<Impl>& self_sp,
                                     Stream& stream, CommOpKind kind,
                                     AddrRef send, AddrRef recv,
-                                    const size_t* send_counts,
-                                    const size_t* recv_counts,
+                                    const size_t* send_bytes_in,
+                                    const size_t* recv_bytes_in,
                                     const CommSliceArg* slice_arg,
                                     DType dtype, ReduceOp op) {
     const char* name = comm_op_name(kind);
     if (StreamInternalAccess::device(stream).impl().device_uid != dev.impl().device_uid) {
       throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
     }
-    const size_t eb = dtype_size(dtype);
-    if (eb == 0u) {
-      throw std::invalid_argument(std::string(name) + ": unsupported DType");
-    }
+    size_t required_unit_bytes = 1u;
     if (kind == CommOpKind::ReduceScatterV) {
       if (dtype != DType::BF16) {
         throw std::invalid_argument(
@@ -2028,23 +2021,34 @@ struct Comm::Impl {
         throw std::invalid_argument(
             "Comm::reduce_scatter_v: hardware In-NIC reduction supports ReduceOp::Sum only");
       }
+      required_unit_bytes = 2u;
     }
 
     const bool is_dynamic_slice = (slice_arg != nullptr && slice_arg->is_patched());
-    const size_t* eff_send = is_dynamic_slice ? slice_arg->max_send_counts.data() : send_counts;
-    const size_t* eff_recv = is_dynamic_slice ? slice_arg->max_recv_counts.data() : recv_counts;
+    const size_t* eff_send = is_dynamic_slice ? slice_arg->max_send_bytes.data() : send_bytes_in;
+    const size_t* eff_recv = is_dynamic_slice ? slice_arg->max_recv_bytes.data() : recv_bytes_in;
     if (!eff_send || !eff_recv) {
-      throw std::invalid_argument(std::string(name) + ": counts pointer must be non-null");
+      throw std::invalid_argument(std::string(name) + ": byte lengths pointer must be non-null");
     }
     if (is_dynamic_slice && slice_arg->world_size != world_size) {
       throw std::invalid_argument(
           std::string(name) + ": CommSliceArg world_size does not match Comm::world_size()");
     }
+    if (required_unit_bytes > 1u) {
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        if ((eff_send[r] % required_unit_bytes) != 0u ||
+            (eff_recv[r] % required_unit_bytes) != 0u) {
+          throw std::invalid_argument(
+              std::string(name) + ": byte lengths must be multiples of " +
+              std::to_string(required_unit_bytes));
+        }
+      }
+    }
 
     size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
     size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
-    detail::compute_var_byte_offsets(world_size, eff_send, eb, s_off, s_len, s_tot, name);
-    detail::compute_var_byte_offsets(world_size, eff_recv, eb, r_off, r_len, r_tot, name);
+    detail::compute_var_byte_offsets(world_size, eff_send, 1u, s_off, s_len, s_tot, name);
+    detail::compute_var_byte_offsets(world_size, eff_recv, 1u, r_off, r_len, r_tot, name);
 
     size_t send_bytes = 0u, recv_bytes = 0u;
     size_t self_src_off = 0u, self_dst_off = 0u, self_copy_bytes = 0u;
@@ -2070,7 +2074,7 @@ struct Comm::Impl {
     } else {
       if (eff_send[rank] != eff_recv[rank]) {
         throw std::invalid_argument(
-            "Comm::all_to_all_v: send_counts[rank] must equal recv_counts[rank]");
+            "Comm::all_to_all_v: send_bytes[rank] must equal recv_bytes[rank]");
       }
       send_bytes = s_tot;
       recv_bytes = r_tot;
@@ -2080,7 +2084,7 @@ struct Comm::Impl {
       is_canonical_inplace = false;
     }
 
-    validate_variable_wqe_budget(kind, eff_send, eff_recv, dtype);
+    validate_variable_wqe_budget(kind, eff_send, eff_recv);
     const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
 
     // 1. Explicit logical Comm stream (Eager async SOB OR Fork-Join single-graph capture).
@@ -2092,7 +2096,8 @@ struct Comm::Impl {
       }
       if (comm_att_gid != 0u) {
         if (is_dynamic_slice) {
-          StreamInternalAccess::validate_forked_comm_slice_arg(stream, *slice_arg, world_size);
+          StreamInternalAccess::validate_forked_comm_slice_arg(
+              stream, *slice_arg, world_size, required_unit_bytes);
         }
         CommStep step{};
         step.comm_wp = self_sp;
@@ -2107,8 +2112,8 @@ struct Comm::Impl {
         step.op = op;
         step.comm_slice_patch_id = is_dynamic_slice ? slice_arg->patch_id : 0u;
         for (uint32_t r = 0u; r < world_size; ++r) {
-          step.var_send_counts[r] = eff_send[r];
-          step.var_recv_counts[r] = eff_recv[r];
+          step.var_send_bytes[r] = eff_send[r];
+          step.var_recv_bytes[r] = eff_recv[r];
         }
         StreamInternalAccess::record_forked_comm_step(stream, std::move(step));
         return;
@@ -2140,7 +2145,8 @@ struct Comm::Impl {
       StreamInternalAccess::validate_capture_addr_ref(stream, send);
       StreamInternalAccess::validate_capture_addr_ref(stream, recv);
       if (is_dynamic_slice) {
-        StreamInternalAccess::validate_capture_comm_slice_arg(stream, *slice_arg, world_size);
+        StreamInternalAccess::validate_capture_comm_slice_arg(
+            stream, *slice_arg, world_size, required_unit_bytes);
       }
 
       if (!is_canonical_inplace && send_bytes > 0u && recv_bytes > 0u) {
@@ -2213,7 +2219,6 @@ struct Comm::Impl {
           link.orig_recv = recv;
           link.kind = kind;
           link.rank = rank;
-          link.elem_bytes = eb;
           StreamInternalAccess::add_linked_comm_self_copy(stream, std::move(link));
         } else if (sc.needed) {
           stream.edma_copy(sc.dst, sc.src, sc.bytes);
@@ -2233,8 +2238,8 @@ struct Comm::Impl {
       step.op = op;
       step.comm_slice_patch_id = is_dynamic_slice ? slice_arg->patch_id : 0u;
       for (uint32_t r = 0u; r < world_size; ++r) {
-        step.var_send_counts[r] = eff_send[r];
-        step.var_recv_counts[r] = eff_recv[r];
+        step.var_send_bytes[r] = eff_send[r];
+        step.var_recv_bytes[r] = eff_recv[r];
       }
       StreamInternalAccess::record_captured_comm_step(stream, comm_stream, std::move(step));
       return;
@@ -2323,23 +2328,23 @@ Event CommInternalAccess::enqueue_comm_step_async(const std::shared_ptr<Comm::Im
 void CommInternalAccess::validate_comm_v_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
                                                     CommOpKind kind,
                                                     uint64_t send_addr, uint64_t recv_addr,
-                                                    const size_t* send_counts,
-                                                    const size_t* recv_counts,
+                                                    const size_t* send_bytes,
+                                                    const size_t* recv_bytes,
                                                     DType dtype, ReduceOp op,
                                                     bool require_registered) {
   if (StreamInternalAccess::is_comm_capture_attached(impl->comm_stream)) {
     throw std::logic_error(
         "GraphExec::launch(): associated Comm stream is currently attached to an active capture");
   }
-  impl->validate_collective_v_addrs(kind, send_addr, recv_addr, send_counts, recv_counts,
+  impl->validate_collective_v_addrs(kind, send_addr, recv_addr, send_bytes, recv_bytes,
                                     dtype, op, require_registered);
 }
 
 Event CommInternalAccess::enqueue_comm_v_step_async(const std::shared_ptr<Comm::Impl>& impl,
                                                     CommOpKind kind,
                                                     uint64_t send_addr, uint64_t recv_addr,
-                                                    const size_t* send_counts,
-                                                    const size_t* recv_counts,
+                                                    const size_t* send_bytes,
+                                                    const size_t* recv_bytes,
                                                     DType dtype, ReduceOp op,
                                                     const detail::LongSoRef* wait_refs,
                                                     size_t num_wait_refs,
@@ -2349,7 +2354,7 @@ Event CommInternalAccess::enqueue_comm_v_step_async(const std::shared_ptr<Comm::
                                                     bool submit_now,
                                                     void (*flush_cb)(void*),
                                                     void* flush_ctx) {
-  return impl->enqueue_collective_v(kind, send_addr, recv_addr, send_counts, recv_counts,
+  return impl->enqueue_collective_v(kind, send_addr, recv_addr, send_bytes, recv_bytes,
                                     dtype, op, wait_refs, num_wait_refs, has_cached_peer_vas,
                                     cached_peer_recv_vas, allow_dynamic_va_exchange,
                                     submit_now, flush_cb, flush_ctx);
@@ -2705,51 +2710,52 @@ void Comm::broadcast(Stream& stream, AddrRef buf, size_t count, DType dtype, uin
 }
 
 void Comm::all_gather_v(Stream& stream, AddrRef send, AddrRef recv,
-                        const size_t* counts, DType dtype) {
+                        const size_t* byte_counts) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::AllGatherV,
-                                      send, recv, counts, counts, nullptr, dtype, ReduceOp::Sum);
+                                      send, recv, byte_counts, byte_counts, nullptr,
+                                      DType::UINT8, ReduceOp::Sum);
 }
 
 void Comm::all_gather_v(Stream& stream, AddrRef send, AddrRef recv,
-                        const CommSliceArg& slices, DType dtype) {
+                        const CommSliceArg& slices) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::AllGatherV,
-                                      send, recv, slices.max_send_counts.data(),
-                                      slices.max_recv_counts.data(), &slices,
-                                      dtype, ReduceOp::Sum);
+                                      send, recv, slices.max_send_bytes.data(),
+                                      slices.max_recv_bytes.data(), &slices,
+                                      DType::UINT8, ReduceOp::Sum);
 }
 
 void Comm::reduce_scatter_v(Stream& stream, AddrRef send, AddrRef recv,
-                            const size_t* recv_counts, DType dtype, ReduceOp op) {
+                            const size_t* recv_bytes, DType dtype, ReduceOp op) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::ReduceScatterV,
-                                      send, recv, recv_counts, recv_counts, nullptr, dtype, op);
+                                      send, recv, recv_bytes, recv_bytes, nullptr, dtype, op);
 }
 
 void Comm::reduce_scatter_v(Stream& stream, AddrRef send, AddrRef recv,
                             const CommSliceArg& slices, DType dtype, ReduceOp op) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::ReduceScatterV,
-                                      send, recv, slices.max_send_counts.data(),
-                                      slices.max_recv_counts.data(), &slices, dtype, op);
+                                      send, recv, slices.max_send_bytes.data(),
+                                      slices.max_recv_bytes.data(), &slices, dtype, op);
 }
 
 void Comm::all_to_all_v(Stream& stream, AddrRef send, AddrRef recv,
-                        const size_t* send_counts, const size_t* recv_counts, DType dtype) {
+                        const size_t* send_bytes, const size_t* recv_bytes) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::AllToAllV,
-                                      send, recv, send_counts, recv_counts, nullptr,
-                                      dtype, ReduceOp::Sum);
+                                      send, recv, send_bytes, recv_bytes, nullptr,
+                                      DType::UINT8, ReduceOp::Sum);
 }
 
 void Comm::all_to_all_v(Stream& stream, AddrRef send, AddrRef recv,
-                        const CommSliceArg& slices, DType dtype) {
+                        const CommSliceArg& slices) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective_v(impl_, stream, CommOpKind::AllToAllV,
-                                      send, recv, slices.max_send_counts.data(),
-                                      slices.max_recv_counts.data(), &slices,
-                                      dtype, ReduceOp::Sum);
+                                      send, recv, slices.max_send_bytes.data(),
+                                      slices.max_recv_bytes.data(), &slices,
+                                      DType::UINT8, ReduceOp::Sum);
 }
 
 CommStats Comm::stats() const {

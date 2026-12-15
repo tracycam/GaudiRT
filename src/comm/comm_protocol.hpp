@@ -397,32 +397,49 @@ inline void compute_var_byte_offsets(uint32_t world_size,
   out_total_bytes = cur;
 }
 
-// Atomic pre-flight validator for CommSlices PatchSlot hot updates (rejects any count > max).
+// Atomic pre-flight validator for byte-unit CommSlices PatchSlot hot updates (rejects any
+// byte count > max or not divisible by `unit_bytes`).
 inline void validate_comm_slice_update(uint32_t world_size,
-                                       const size_t max_send[8],
-                                       const size_t max_recv[8],
-                                       const size_t* new_send,
-                                       const size_t* new_recv,
-                                       const char* where) {
+                                       const size_t max_send_bytes[8],
+                                       const size_t max_recv_bytes[8],
+                                       const size_t* new_send_bytes,
+                                       const size_t* new_recv_bytes,
+                                       const char* where,
+                                       size_t unit_bytes = 1u) {
   if (world_size < 2u || world_size > 8u) {
     throw std::invalid_argument(std::string(where) + ": invalid world_size");
   }
-  if (!new_send) {
-    throw std::invalid_argument(std::string(where) + ": send_counts must be non-null");
+  if (unit_bytes == 0u) {
+    throw std::invalid_argument(std::string(where) + ": invalid unit_bytes");
   }
-  const size_t* eff_recv = new_recv ? new_recv : new_send;
+  if (!new_send_bytes) {
+    throw std::invalid_argument(std::string(where) + ": send_bytes must be non-null");
+  }
+  const size_t* eff_recv = new_recv_bytes ? new_recv_bytes : new_send_bytes;
   for (uint32_t r = 0u; r < world_size; ++r) {
-    if (new_send[r] > max_send[r]) {
+    if (new_send_bytes[r] > max_send_bytes[r]) {
       throw std::invalid_argument(
-          std::string(where) + ": send_counts[" + std::to_string(r) + "] (" +
-          std::to_string(new_send[r]) + ") exceeds captured max (" +
-          std::to_string(max_send[r]) + ")");
+          std::string(where) + ": send_bytes[" + std::to_string(r) + "] (" +
+          std::to_string(new_send_bytes[r]) + ") exceeds captured max (" +
+          std::to_string(max_send_bytes[r]) + ")");
     }
-    if (eff_recv[r] > max_recv[r]) {
+    if (eff_recv[r] > max_recv_bytes[r]) {
       throw std::invalid_argument(
-          std::string(where) + ": recv_counts[" + std::to_string(r) + "] (" +
+          std::string(where) + ": recv_bytes[" + std::to_string(r) + "] (" +
           std::to_string(eff_recv[r]) + ") exceeds captured max (" +
-          std::to_string(max_recv[r]) + ")");
+          std::to_string(max_recv_bytes[r]) + ")");
+    }
+    if ((new_send_bytes[r] % unit_bytes) != 0u) {
+      throw std::invalid_argument(
+          std::string(where) + ": send_bytes[" + std::to_string(r) + "] (" +
+          std::to_string(new_send_bytes[r]) + ") is not a multiple of required unit_bytes (" +
+          std::to_string(unit_bytes) + ")");
+    }
+    if ((eff_recv[r] % unit_bytes) != 0u) {
+      throw std::invalid_argument(
+          std::string(where) + ": recv_bytes[" + std::to_string(r) + "] (" +
+          std::to_string(eff_recv[r]) + ") is not a multiple of required unit_bytes (" +
+          std::to_string(unit_bytes) + ")");
     }
   }
 }

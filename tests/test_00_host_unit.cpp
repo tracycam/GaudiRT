@@ -2740,21 +2740,29 @@ int main() {
       }
       CHECK(threw_ovf);
 
-      // CommSlices update validation: [0, max] ok, > max throws.
+      // CommSlices byte-unit update validation: [0, max] ok, > max throws, odd byte on unit=2 throws.
       const size_t max_s[8] = {1024u, 1024u, 512u, 512u, 0u, 0u, 0u, 0u};
       const size_t max_r[8] = {1024u, 256u, 512u, 512u, 0u, 0u, 0u, 0u};
       const size_t ok_s[8]  = {1024u, 0u, 256u, 0u, 0u, 0u, 0u, 0u};
       const size_t ok_r[8]  = {0u, 256u, 0u, 512u, 0u, 0u, 0u, 0u};
-      validate_comm_slice_update(4u, max_s, max_r, ok_s, ok_r, "test_slice_ok");
-      validate_comm_slice_update(4u, max_s, max_s, ok_s, nullptr, "test_slice_mirror");
+      validate_comm_slice_update(4u, max_s, max_r, ok_s, ok_r, "test_slice_ok", 1u);
+      validate_comm_slice_update(4u, max_s, max_s, ok_s, nullptr, "test_slice_mirror", 2u);
       const size_t bad_r[8] = {0u, 257u, 0u, 0u, 0u, 0u, 0u, 0u};
       bool threw_slice_oob = false;
       try {
-        validate_comm_slice_update(4u, max_s, max_r, ok_s, bad_r, "test_slice_oob");
+        validate_comm_slice_update(4u, max_s, max_r, ok_s, bad_r, "test_slice_oob", 1u);
       } catch (const std::invalid_argument&) {
         threw_slice_oob = true;
       }
       CHECK(threw_slice_oob);
+      const size_t odd_s[8] = {1022u, 3u, 256u, 0u, 0u, 0u, 0u, 0u};
+      bool threw_slice_align = false;
+      try {
+        validate_comm_slice_update(4u, max_s, max_s, odd_s, nullptr, "test_slice_align", 2u);
+      } catch (const std::invalid_argument&) {
+        threw_slice_align = true;
+      }
+      CHECK(threw_slice_align);
     }
 
     // 3. Variable-length RDMA WQE budget: all-zero, single-active-rank 8-way, sparse A2A_v, & overflow.

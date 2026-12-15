@@ -145,16 +145,18 @@ class GraphExec {
   void set_edma_bytes(const EdmaBytesArg& param, size_t actual_bytes) {
     set_edma_bytes(param.slot(), actual_bytes);
   }
-  // Atomically updates a CommSlices PatchSlot (`send_counts[0..world_size-1]`, and optional
-  // `recv_counts[0..world_size-1]`; pass `nullptr` for `recv_counts` on AllGatherV/ReduceScatterV
-  // to mirror `send_counts`). Also updates any capture-linked local self-copy EdmaBytesSlot.
+  // Atomically updates a CommSlices PatchSlot in BYTES (`send_bytes[0..world_size-1]`, and
+  // optional `recv_bytes[0..world_size-1]`; pass `nullptr` for `recv_bytes` on
+  // AllGatherV/ReduceScatterV to mirror `send_bytes`). Validates [0, max_*_bytes] and
+  // unit-byte divisibility (e.g. multiple of 2B for BF16 In-NIC ReduceScatterV), and
+  // updates any capture-linked local self-copy EdmaBytesSlot.
   void set_comm_slices(PatchSlot slot,
-                       const size_t* send_counts,
-                       const size_t* recv_counts = nullptr);
+                       const size_t* send_bytes,
+                       const size_t* recv_bytes = nullptr);
   void set_comm_slices(const CommSliceArg& param,
-                       const size_t* send_counts,
-                       const size_t* recv_counts = nullptr) {
-    set_comm_slices(param.slot(), send_counts, recv_counts);
+                       const size_t* send_bytes,
+                       const size_t* recv_bytes = nullptr) {
+    set_comm_slices(param.slot(), send_bytes, recv_bytes);
   }
 
   // Launch entire graph onto a Compute stream.
@@ -197,8 +199,8 @@ class Graph {
   SrfArg param_srf_f32(float initial_val = 0.0f);
   EdmaBytesArg param_edma_bytes(size_t max_bytes);
   CommSliceArg param_comm_slices(uint32_t world_size,
-                                 const size_t* max_send_counts,
-                                 const size_t* max_recv_counts = nullptr);
+                                 const size_t* max_send_bytes,
+                                 const size_t* max_recv_bytes = nullptr);
 
   // Record compute ops in program order (dependencies inferred automatically).
   void add_gemm(const GemmParams& params);

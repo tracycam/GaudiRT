@@ -1095,7 +1095,9 @@ struct Graph::Impl {
     }
   }
 
-  void validate_comm_slice_arg(const CommSliceArg& arg, uint32_t expected_world_size) const {
+  void validate_comm_slice_arg(const CommSliceArg& arg,
+                               uint32_t expected_world_size,
+                               size_t required_unit_bytes = 1u) {
     if (!arg.is_patched()) return;
     if (arg.graph_id != graph_id || arg.patch_id >= slot_kinds.size()) {
       throw std::invalid_argument(
@@ -1105,7 +1107,11 @@ struct Graph::Impl {
       throw std::invalid_argument(
           "PatchSlot used as CommSliceArg is not a CommSlices parameter");
     }
-    const auto& sd = comm_slice_slots[arg.patch_id];
+    if (required_unit_bytes == 0u) {
+      throw std::invalid_argument(
+          "CommSliceArg required_unit_bytes must be non-zero");
+    }
+    auto& sd = comm_slice_slots[arg.patch_id];
     if (expected_world_size != 0u && sd.world_size != expected_world_size) {
       throw std::invalid_argument(
           "CommSliceArg world_size does not match Comm::world_size()");
@@ -1115,12 +1121,25 @@ struct Graph::Impl {
           "CommSliceArg world_size does not match captured CommSlices PatchSlot");
     }
     for (uint32_t r = 0u; r < sd.world_size; ++r) {
-      if (arg.max_send_counts[r] != sd.max_send_counts[r] ||
-          arg.max_recv_counts[r] != sd.max_recv_counts[r]) {
+      if (arg.max_send_bytes[r] != sd.max_send_bytes[r] ||
+          arg.max_recv_bytes[r] != sd.max_recv_bytes[r]) {
         throw std::invalid_argument(
-            "CommSliceArg max counts do not match captured CommSlices PatchSlot");
+            "CommSliceArg max bytes do not match captured CommSlices PatchSlot");
+      }
+      if ((sd.max_send_bytes[r] % required_unit_bytes) != 0u ||
+          (sd.max_recv_bytes[r] % required_unit_bytes) != 0u) {
+        throw std::invalid_argument(
+            "CommSliceArg max bytes must be a multiple of required element byte width (" +
+            std::to_string(required_unit_bytes) + ")");
       }
     }
+    size_t a = sd.unit_bytes, b = required_unit_bytes;
+    while (b != 0u) {
+      const size_t t = a % b;
+      a = b;
+      b = t;
+    }
+    sd.unit_bytes = (sd.unit_bytes / a) * required_unit_bytes;
   }
 
   void mark_addr_used(const AddrRef& ref) {
@@ -1367,9 +1386,10 @@ void GraphInternalAccess::validate_addr_ref(const Graph& g, const AddrRef& ref) 
   g.impl_->validate_addr_ref(ref);
 }
 
-void GraphInternalAccess::validate_comm_slice_arg(const Graph& g, const CommSliceArg& slices,
-                                                  uint32_t expected_world_size) {
-  g.impl_->validate_comm_slice_arg(slices, expected_world_size);
+void GraphInternalAccess::validate_comm_slice_arg(Graph& g, const CommSliceArg& slices,
+                                                  uint32_t expected_world_size,
+                                                  size_t required_unit_bytes) {
+  g.impl_->validate_comm_slice_arg(slices, expected_world_size, required_unit_bytes);
 }
 
 void GraphInternalAccess::add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link) {
@@ -1506,25 +1526,26 @@ EdmaBytesArg Graph::param_edma_bytes(size_t max_bytes) {
 }
 
 CommSliceArg Graph::param_comm_slices(uint32_t world_size,
-                                      const size_t* max_send_counts,
-                                      const size_t* max_recv_counts) {
+                                      const size_t* max_send_bytes,
+                                      const size_t* max_recv_bytes) {
   if (world_size < 2u || world_size > 8u) {
     throw std::invalid_argument(
         "Graph::param_comm_slices: world_size must be in [2, 8] (got " +
         std::to_string(world_size) + ")");
   }
-  if (!max_send_counts) {
+  if (!max_send_bytes) {
     throw std::invalid_argument(
-        "Graph::param_comm_slices: max_send_counts must be non-null");
+        "Graph::param_comm_slices: max_send_bytes must be non-null");
   }
-  const size_t* eff_recv = max_recv_counts ? max_recv_counts : max_send_counts;
+  const size_t* eff_recv = max_recv_bytes ? max_recv_bytes : max_send_bytes;
   CommSliceSlotData sd{};
   sd.world_size = world_size;
+  sd.unit_bytes = 1u;
   for (uint32_t r = 0u; r < world_size; ++r) {
-    sd.max_send_counts[r] = max_send_counts[r];
-    sd.max_recv_counts[r] = eff_recv[r];
-    sd.cur_send_counts[r] = max_send_counts[r];
-    sd.cur_recv_counts[r] = eff_recv[r];
+    sd.max_send_bytes[r] = max_send_bytes[r];
+    sd.max_recv_bytes[r] = eff_recv[r];
+    sd.cur_send_bytes[r] = max_send_bytes[r];
+    sd.cur_recv_bytes[r] = eff_recv[r];
   }
   const uint32_t pid = impl_->next_patch_id++;
   impl_->slot_kinds.push_back(PatchSlotKind::CommSlices);
@@ -1538,8 +1559,8 @@ CommSliceArg Graph::param_comm_slices(uint32_t world_size,
 
   CommSliceArg out{};
   out.world_size = world_size;
-  out.max_send_counts = sd.max_send_counts;
-  out.max_recv_counts = sd.max_recv_counts;
+  out.max_send_bytes = sd.max_send_bytes;
+  out.max_recv_bytes = sd.max_recv_bytes;
   out.graph_id = impl_->graph_id;
   out.patch_id = pid;
   return out;
@@ -2390,16 +2411,16 @@ void commit_edma_bytes_slot_update(GraphExec::Impl& ex, uint32_t pid, size_t act
 
 void compute_linked_self_copy_geom(const LinkedCommSelfCopy& lc,
                                    uint32_t world_size,
-                                   const size_t* send_counts,
-                                   const size_t* recv_counts,
+                                   const size_t* send_bytes,
+                                   const size_t* recv_bytes,
                                    size_t& self_bytes_out,
                                    size_t& self_src_off_out,
                                    size_t& self_dst_off_out) {
   size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
   size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
-  detail::compute_var_byte_offsets(world_size, send_counts, lc.elem_bytes,
+  detail::compute_var_byte_offsets(world_size, send_bytes, 1u,
                                    s_off, s_len, s_tot, "GraphExec::set_comm_slices");
-  detail::compute_var_byte_offsets(world_size, recv_counts, lc.elem_bytes,
+  detail::compute_var_byte_offsets(world_size, recv_bytes, 1u,
                                    r_off, r_len, r_tot, "GraphExec::set_comm_slices");
   if (lc.kind == CommOpKind::AllGatherV) {
     self_bytes_out = s_len[lc.rank];
@@ -2410,9 +2431,9 @@ void compute_linked_self_copy_geom(const LinkedCommSelfCopy& lc,
     self_src_off_out = s_off[lc.rank];
     self_dst_off_out = 0u;
   } else {
-    if (send_counts[lc.rank] != recv_counts[lc.rank]) {
+    if (send_bytes[lc.rank] != recv_bytes[lc.rank]) {
       throw std::invalid_argument(
-          "GraphExec::set_comm_slices: AllToAllV requires send_counts[rank] == recv_counts[rank]");
+          "GraphExec::set_comm_slices: AllToAllV requires send_bytes[rank] == recv_bytes[rank]");
     }
     self_bytes_out = s_len[lc.rank];
     self_src_off_out = s_off[lc.rank];
@@ -2451,7 +2472,7 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
     const auto& sd = impl_->comm_slice_slots[lc.comm_slice_patch_id];
     size_t self_bytes = 0u, self_src_off = 0u, self_dst_off = 0u;
     compute_linked_self_copy_geom(lc, sd.world_size,
-                                  sd.cur_send_counts.data(), sd.cur_recv_counts.data(),
+                                  sd.cur_send_bytes.data(), sd.cur_recv_bytes.data(),
                                   self_bytes, self_src_off, self_dst_off);
     if (touches_send) {
       const uint64_t base = detail::apply_signed_offset(new_base_addr, lc.orig_send.patch_offset);
@@ -2535,8 +2556,8 @@ void GraphExec::set_edma_bytes(PatchSlot slot, size_t actual_bytes) {
 }
 
 void GraphExec::set_comm_slices(PatchSlot slot,
-                                const size_t* send_counts,
-                                const size_t* recv_counts) {
+                                const size_t* send_bytes,
+                                const size_t* recv_bytes) {
   if (!impl_ || !slot.valid()) {
     throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_comm_slices");
   }
@@ -2550,9 +2571,9 @@ void GraphExec::set_comm_slices(PatchSlot slot,
   }
   auto& sd = impl_->comm_slice_slots[slot.id];
   detail::validate_comm_slice_update(
-      sd.world_size, sd.max_send_counts.data(), sd.max_recv_counts.data(),
-      send_counts, recv_counts, "GraphExec::set_comm_slices");
-  const size_t* eff_recv = recv_counts ? recv_counts : send_counts;
+      sd.world_size, sd.max_send_bytes.data(), sd.max_recv_bytes.data(),
+      send_bytes, recv_bytes, "GraphExec::set_comm_slices", sd.unit_bytes);
+  const size_t* eff_recv = recv_bytes ? recv_bytes : send_bytes;
 
   // Phase 1: Atomically validate every capture-linked self-copy EDMA bytes + address update.
   struct StagedLinkedSelf {
@@ -2567,7 +2588,7 @@ void GraphExec::set_comm_slices(PatchSlot slot,
   for (const auto& lc : impl_->linked_comm_self_copies) {
     if (lc.comm_slice_patch_id != slot.id) continue;
     size_t self_bytes = 0u, self_src_off = 0u, self_dst_off = 0u;
-    compute_linked_self_copy_geom(lc, sd.world_size, send_counts, eff_recv,
+    compute_linked_self_copy_geom(lc, sd.world_size, send_bytes, eff_recv,
                                   self_bytes, self_src_off, self_dst_off);
     detail::validate_edma_bytes_update(
         self_bytes, impl_->edma_slot_max_bytes[lc.edma_bytes_patch_id], lc.edma_bytes_patch_id);
@@ -2589,10 +2610,10 @@ void GraphExec::set_comm_slices(PatchSlot slot,
     staged.push_back(st);
   }
 
-  // Phase 2: Commit slice counts + linked self-copy updates.
+  // Phase 2: Commit slice bytes + linked self-copy updates.
   for (uint32_t r = 0u; r < sd.world_size; ++r) {
-    sd.cur_send_counts[r] = send_counts[r];
-    sd.cur_recv_counts[r] = eff_recv[r];
+    sd.cur_send_bytes[r] = send_bytes[r];
+    sd.cur_recv_bytes[r] = eff_recv[r];
   }
   for (const auto& st : staged) {
     commit_edma_bytes_slot_update(*impl_, st.edma_bytes_pid, st.self_bytes);

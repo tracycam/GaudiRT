@@ -149,30 +149,28 @@ class Comm {
                  DType dtype = DType::BF16,
                  uint32_t root = 0);
 
-  // Descriptor-driven variable-length AllGatherV (dtype-agnostic; zero max-size padding):
-  //   `counts[r]` = number of elements contributed by rank r (may be 0 for any subset of ranks).
-  //   `send` holds `counts[rank]` elements; `recv` holds `sum(counts)` packed elements ordered by rank.
+  // Descriptor-driven variable-length AllGatherV (pure byte transport; zero max-size padding):
+  //   `byte_counts[r]` = number of bytes contributed by rank r (may be 0 for any subset).
+  //   `send` holds `byte_counts[rank]` bytes; `recv` holds `sum(byte_counts)` packed bytes by rank.
   //   Supports Compute streams and `comm.stream()` (when `comm.stream()`, peer transfers run
   //   asynchronously via HW SOB; caller ensures local self-slice is placed if out-of-place).
   void all_gather_v(Stream& stream,
                     AddrRef send,
                     AddrRef recv,
-                    const size_t* counts,
-                    DType dtype = DType::BF16);
+                    const size_t* byte_counts);
   void all_gather_v(Stream& stream,
                     AddrRef send,
                     AddrRef recv,
-                    const CommSliceArg& slices,
-                    DType dtype = DType::BF16);
+                    const CommSliceArg& slices);
 
   // Descriptor-driven variable-length ReduceScatterV (strictly hardware In-NIC BF16 SUM):
-  //   `recv_counts[r]` = number of reduced elements owned by rank r (may be 0 for any subset).
-  //   `send` holds `sum(recv_counts)` packed elements; `recv` holds `recv_counts[rank]` elements.
-  //   Rejects unsupported dtype/ReduceOp fail-fast. Supports Compute streams and `comm.stream()`.
+  //   `recv_bytes[r]` = number of reduced bytes owned by rank r (must be multiple of 2B; 0 ok).
+  //   `send` holds `sum(recv_bytes)` packed bytes; `recv` holds `recv_bytes[rank]` bytes.
+  //   Rejects unsupported dtype/ReduceOp or odd byte counts fail-fast.
   void reduce_scatter_v(Stream& stream,
                         AddrRef send,
                         AddrRef recv,
-                        const size_t* recv_counts,
+                        const size_t* recv_bytes,
                         DType dtype = DType::BF16,
                         ReduceOp op = ReduceOp::Sum);
   void reduce_scatter_v(Stream& stream,
@@ -182,21 +180,19 @@ class Comm {
                         DType dtype = DType::BF16,
                         ReduceOp op = ReduceOp::Sum);
 
-  // Descriptor-driven variable-length AllToAllV (dtype-agnostic; zero max-size padding):
-  //   `send_counts[p]` = elements sent from this rank to peer p (packed sequentially in `send`).
-  //   `recv_counts[p]` = elements received by this rank from peer p (packed sequentially in `recv`).
+  // Descriptor-driven variable-length AllToAllV (pure byte transport; zero max-size padding):
+  //   `send_bytes[p]` = bytes sent from this rank to peer p (packed sequentially in `send`).
+  //   `recv_bytes[p]` = bytes received by this rank from peer p (packed sequentially in `recv`).
   //   Requires disjoint out-of-place `send` / `recv`. Supports Compute streams and `comm.stream()`.
   void all_to_all_v(Stream& stream,
                     AddrRef send,
                     AddrRef recv,
-                    const size_t* send_counts,
-                    const size_t* recv_counts,
-                    DType dtype = DType::BF16);
+                    const size_t* send_bytes,
+                    const size_t* recv_bytes);
   void all_to_all_v(Stream& stream,
                     AddrRef send,
                     AddrRef recv,
-                    const CommSliceArg& slices,
-                    DType dtype = DType::BF16);
+                    const CommSliceArg& slices);
 
   CommStats stats() const;
   void reset_stats();

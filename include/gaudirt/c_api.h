@@ -294,9 +294,16 @@ int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
 
 int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
                                       uint32_t world_size,
-                                      const size_t* max_send_counts,
-                                      const size_t* max_recv_counts,
+                                      const size_t* max_send_bytes,
+                                      const size_t* max_recv_bytes,
                                       grt_patch_slot_t* out_slot);
+
+// Queries the captured byte upper bounds of an active CommSlices PatchSlot during Capture.
+int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
+                                      grt_patch_slot_t slot,
+                                      uint32_t* out_world_size,
+                                      size_t* out_max_send_bytes,
+                                      size_t* out_max_recv_bytes);
 
 int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph);
 
@@ -322,8 +329,8 @@ int32_t grt_graph_set_edma_bytes(grt_graph_t* graph,
 
 int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
                                   grt_patch_slot_t slot,
-                                  const size_t* send_counts,
-                                  const size_t* recv_counts);
+                                  const size_t* send_bytes,
+                                  const size_t* recv_bytes);
 
 uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param);
 
@@ -447,15 +454,15 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
                            uint32_t root,
                            uint32_t on_comm_stream);
 
-// Descriptor-driven variable-length collectives (`counts` / `send_counts` / `recv_counts` have
-// `world_size` entries; zero-length edges and all-zero rounds preserve exact completion signals).
-// Pass `slice_slot.patch_id == 0` for static counts, or a valid `CommSlices` slot during Capture.
+// Descriptor-driven variable-length collectives in BYTES (`byte_counts` / `send_bytes` /
+// `recv_bytes` have `world_size` entries; zero-length edges and all-zero rounds preserve exact
+// completion signals). Pass `slice_slot.patch_id == 0` for static byte arrays, or a valid
+// byte-unit `CommSlices` slot during Capture.
 int32_t grt_comm_all_gather_v(grt_comm_t* comm,
                               grt_context_t* ctx,
                               grt_addr_t send_addr,
                               grt_addr_t recv_addr,
-                              const size_t* counts,
-                              grt_dtype_t dtype,
+                              const size_t* byte_counts,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot);
 
@@ -463,7 +470,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
                                            grt_context_t* ctx,
                                            grt_addr_t send_addr,
                                            grt_addr_t recv_addr,
-                                           const size_t* recv_counts,
+                                           const size_t* recv_bytes,
                                            uint32_t on_comm_stream,
                                            grt_patch_slot_t slice_slot);
 
@@ -471,9 +478,8 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
                               grt_context_t* ctx,
                               grt_addr_t send_addr,
                               grt_addr_t recv_addr,
-                              const size_t* send_counts,
-                              const size_t* recv_counts,
-                              grt_dtype_t dtype,
+                              const size_t* send_bytes,
+                              const size_t* recv_bytes,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot);
 

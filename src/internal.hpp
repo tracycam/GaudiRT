@@ -75,10 +75,11 @@ inline constexpr bool is_variable_comm_op(CommOpKind kind) noexcept {
 
 struct CommSliceSlotData {
   uint32_t world_size = 0;
-  std::array<size_t, 8> max_send_counts{};
-  std::array<size_t, 8> max_recv_counts{};
-  std::array<size_t, 8> cur_send_counts{};
-  std::array<size_t, 8> cur_recv_counts{};
+  size_t unit_bytes = 1u;  // LCM of required byte units across bound collectives (e.g. 2 for BF16 RSv)
+  std::array<size_t, 8> max_send_bytes{};
+  std::array<size_t, 8> max_recv_bytes{};
+  std::array<size_t, 8> cur_send_bytes{};
+  std::array<size_t, 8> cur_recv_bytes{};
 };
 
 struct LinkedCommSelfCopy {
@@ -90,7 +91,6 @@ struct LinkedCommSelfCopy {
   AddrRef orig_recv{};
   CommOpKind kind = CommOpKind::AllGatherV;
   uint32_t rank = 0;
-  size_t elem_bytes = 0;
 };
 
 struct CommStep {
@@ -107,8 +107,8 @@ struct CommStep {
   ReduceOp op = ReduceOp::Sum;
   uint32_t root = 0;      // Root rank when kind == CommOpKind::Broadcast
   uint32_t comm_slice_patch_id = 0;       // >0 iff bound to a hot-patchable CommSlices PatchSlot
-  std::array<size_t, 8> var_send_counts{};  // Static or max per-rank send counts (*_v ops)
-  std::array<size_t, 8> var_recv_counts{};  // Static or max per-rank recv counts (*_v ops)
+  std::array<size_t, 8> var_send_bytes{};  // Static or max per-rank send bytes (*_v ops)
+  std::array<size_t, 8> var_recv_bytes{};  // Static or max per-rank recv bytes (*_v ops)
   bool use_small_inbox = false;
   bool use_small_broadcast = false;
   uint8_t small_inbox_slot = 0;  // Fixed capture-time ring slot (0..kNumSyncSlots-1) -> 0 PatchSlots, 100% HBM descriptors!
@@ -159,12 +159,14 @@ struct StreamInternalAccess {
   static uint64_t comm_attached_graph_id(const Stream& comm_stream);
   static bool is_comm_capture_attached(const Stream& comm_stream);
   static void validate_capture_addr_ref(const Stream& compute_stream, const AddrRef& ref);
-  static void validate_capture_comm_slice_arg(const Stream& compute_stream,
+  static void validate_capture_comm_slice_arg(Stream& compute_stream,
                                               const CommSliceArg& slices,
-                                              uint32_t expected_world_size);
-  static void validate_forked_comm_slice_arg(const Stream& comm_stream,
+                                              uint32_t expected_world_size,
+                                              size_t required_unit_bytes = 1u);
+  static void validate_forked_comm_slice_arg(Stream& comm_stream,
                                              const CommSliceArg& slices,
-                                             uint32_t expected_world_size);
+                                             uint32_t expected_world_size,
+                                             size_t required_unit_bytes = 1u);
   static void add_linked_comm_self_copy(Stream& compute_stream, LinkedCommSelfCopy link);
   static void join_comm_frontier_into_compute(Stream& compute_stream, Stream& comm_stream);
   static uint32_t next_comm_inbox_slot(Stream& compute_stream, const void* comm_identity);
@@ -227,15 +229,15 @@ struct CommInternalAccess {
   static void validate_comm_v_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
                                          CommOpKind kind,
                                          uint64_t send_addr, uint64_t recv_addr,
-                                         const size_t* send_counts,
-                                         const size_t* recv_counts,
+                                         const size_t* send_bytes,
+                                         const size_t* recv_bytes,
                                          DType dtype, ReduceOp op,
                                          bool require_registered);
   static Event enqueue_comm_v_step_async(const std::shared_ptr<Comm::Impl>& impl,
                                          CommOpKind kind,
                                          uint64_t send_addr, uint64_t recv_addr,
-                                         const size_t* send_counts,
-                                         const size_t* recv_counts,
+                                         const size_t* send_bytes,
+                                         const size_t* recv_bytes,
                                          DType dtype, ReduceOp op,
                                          const detail::LongSoRef* wait_refs,
                                          size_t num_wait_refs,
@@ -264,8 +266,9 @@ struct PackedEagerBatch {
 struct GraphInternalAccess {
   static uint64_t graph_id(const Graph& g);
   static void validate_addr_ref(const Graph& g, const AddrRef& ref);
-  static void validate_comm_slice_arg(const Graph& g, const CommSliceArg& slices,
-                                      uint32_t expected_world_size);
+  static void validate_comm_slice_arg(Graph& g, const CommSliceArg& slices,
+                                      uint32_t expected_world_size,
+                                      size_t required_unit_bytes = 1u);
   static void add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link);
   static int32_t seal_compute_segment(Graph& g);
   static std::vector<int32_t> compute_frontier(const Graph& g);
