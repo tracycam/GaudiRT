@@ -4,10 +4,17 @@
 
 #include "tpc_math_safe.h"
 
+#ifdef CONV_W_BF16
+// Pure-BF16 channel-wise FIR is lane-order-invariant: omit SW_LINEAR for 1-cycle convert.all_lanes.
+#define CONV_BF16_SW 0
+#else
+#define CONV_BF16_SW SW_LINEAR
+#endif
+
 static inline float128 conv_load_w_full128(tensor src, int d0, int row_y) {
 #ifdef CONV_W_BF16
   bfloat128 bw = v_bf16_ld_tnsr_b((int5){d0, row_y, 0, 0, 0}, src);
-  return convert_bfloat128_to_float128(bw, SW_LINEAR);
+  return convert_bfloat128_to_float128(bw, CONV_BF16_SW);
 #else
   float128 r;
   r.v1 = v_f32_ld_tnsr_b((int5){d0, row_y, 0, 0, 0}, src);
@@ -20,7 +27,7 @@ static inline float128 conv_load_w_tail(tensor src, int d0, int row_y, int ch_cn
 #ifdef CONV_W_BF16
   bfloat128 bw = v_bf16_ld_tnsr_partial_b((int5){d0, row_y, 0, 0, 0}, src,
                                           (char)(ch_cnt - 1), 0);
-  return convert_bfloat128_to_float128(bw, SW_LINEAR);
+  return convert_bfloat128_to_float128(bw, CONV_BF16_SW);
 #else
   float128 r;
   const int c0 = s_i32_min(64, ch_cnt) - 1;

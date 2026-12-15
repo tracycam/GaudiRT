@@ -92,9 +92,31 @@ void emit_signature(std::ostringstream& os, uint32_t n_in_tensors,
   os << ") {\n";
 }
 
-// Emit 128-element linear load into `v<id>_lo` and `v<id>_hi` (float64 each).
+bool is_16b_interleaved_dtype(DType dt) {
+  return dt == DType::BF16 || dt == DType::FP16;
+}
+
+// Pure 16-bit (BF16/FP16) vector kernels are lane-order-invariant: omitting SW_LINEAR
+// lets Gaudi2 TPC emit 1-cycle convert.all_lanes instead of 4-5 cycle unpack/pack/mov_dg shuffles.
+bool can_use_interleaved_16b(const std::vector<IrInput>& inputs,
+                             const std::vector<IrOutput>& outputs) {
+  bool any_vec = false;
+  for (const auto& inp : inputs) {
+    if (inp.bcast == Broadcast::RowVec) continue;
+    any_vec = true;
+    if (!is_16b_interleaved_dtype(inp.dtype)) return false;
+  }
+  for (const auto& out : outputs) {
+    if (out.is_row_scalar) continue;
+    any_vec = true;
+    if (!is_16b_interleaved_dtype(out.dtype)) return false;
+  }
+  return any_vec;
+}
+
+// Emit 128-element load into `v<id>_lo` and `v<id>_hi` (float64 each).
 void emit_vec_load(std::ostringstream& os, const char* ind, uint32_t id,
-                   const IrInput& inp) {
+                   const IrInput& inp, bool interleaved_16b) {
   std::string col_expr = "c";
   std::string row_expr = "r";
   if (inp.bcast == Broadcast::ColVec) {
@@ -103,19 +125,20 @@ void emit_vec_load(std::ostringstream& os, const char* ind, uint32_t id,
     col_expr = "c + cols";
   }
   const std::string tname = "in" + std::to_string(inp.tensor_idx);
+  const char* sw16 = interleaved_16b ? "0" : "SW_LINEAR";
 
   switch (inp.dtype) {
     case DType::BF16:
       os << ind << "float128 _ld" << id << " = convert_bfloat128_to_float128("
          << "v_bf16_ld_tnsr_b((int5){" << col_expr << ", " << row_expr
-         << ", 0, 0, 0}, " << tname << "), SW_LINEAR);\n"
+         << ", 0, 0, 0}, " << tname << "), " << sw16 << ");\n"
          << ind << "float64 v" << id << "_lo = _ld" << id << ".v1;\n"
          << ind << "float64 v" << id << "_hi = _ld" << id << ".v2;\n";
       break;
     case DType::FP16:
       os << ind << "float128 _ld" << id << " = convert_half128_to_float128("
          << "v_f16_ld_tnsr_b((int5){" << col_expr << ", " << row_expr
-         << ", 0, 0, 0}, " << tname << "), SW_LINEAR);\n"
+         << ", 0, 0, 0}, " << tname << "), " << sw16 << ");\n"
          << ind << "float64 v" << id << "_lo = _ld" << id << ".v1;\n"
          << ind << "float64 v" << id << "_hi = _ld" << id << ".v2;\n";
       break;
@@ -187,18 +210,20 @@ void emit_row_scalar_load(std::ostringstream& os, const char* ind, uint32_t id,
 }
 
 void emit_vec_store(std::ostringstream& os, const char* ind, uint32_t out_idx,
-                    const std::string& lo, const std::string& hi, DType dt) {
+                    const std::string& lo, const std::string& hi, DType dt,
+                    bool interleaved_16b) {
   const std::string tname = "out" + std::to_string(out_idx);
+  const char* sw16 = interleaved_16b ? "SW_RHNE" : "SW_LINEAR | SW_RHNE";
   switch (dt) {
     case DType::BF16:
       os << ind << "v_bf16_st_tnsr((int5){c, r, 0, 0, 0}, " << tname
          << ", convert_float128_to_bfloat128((float128){" << lo << ", " << hi
-         << "}, SW_LINEAR | SW_RHNE));\n";
+         << "}, " << sw16 << "));\n";
       break;
     case DType::FP16:
       os << ind << "v_f16_st_tnsr((int5){c, r, 0, 0, 0}, " << tname
          << ", convert_float128_to_half128((float128){" << lo << ", " << hi
-         << "}, SW_LINEAR | SW_RHNE));\n";
+         << "}, " << sw16 << "));\n";
       break;
     case DType::FP32:
       os << ind << "v_f32_st_tnsr((int5){c, r, 0, 0, 0}, " << tname << ", " << lo << ");\n"
@@ -313,13 +338,13 @@ void emit_scalar_node(std::ostringstream& os, const char* ind,
   if (n.op == IrOp::CastBf16) {
     os << ind << "float64 sc" << id << " = convert_bfloat128_to_float128("
        << "convert_float128_to_bfloat128((float128){" << a << ", " << a
-       << "}, SW_LINEAR | SW_RHNE), SW_LINEAR).v1;\n";
+       << "}, SW_RHNE), 0).v1;\n";
     return;
   }
   if (n.op == IrOp::CastFp16) {
     os << ind << "float64 sc" << id << " = convert_half128_to_float128("
        << "convert_float128_to_half128((float128){" << a << ", " << a
-       << "}, SW_LINEAR | SW_RHNE), SW_LINEAR).v1;\n";
+       << "}, SW_RHNE), 0).v1;\n";
     return;
   }
   const std::string b = "sc" + std::to_string(n.b);
@@ -329,10 +354,11 @@ void emit_scalar_node(std::ostringstream& os, const char* ind,
 
 void emit_vec_node(std::ostringstream& os, const char* ind,
                    const std::vector<IrInput>& inputs,
-                   const std::vector<IrNode>& nodes, uint32_t id) {
+                   const std::vector<IrNode>& nodes, uint32_t id,
+                   bool interleaved_16b) {
   const IrNode& n = nodes[id];
   if (n.op == IrOp::Input) {
-    emit_vec_load(os, ind, id, inputs[n.a]);
+    emit_vec_load(os, ind, id, inputs[n.a], interleaved_16b);
     return;
   }
   const std::string a_lo = node_ref(nodes, n.a, "_lo");
@@ -340,7 +366,7 @@ void emit_vec_node(std::ostringstream& os, const char* ind,
   if (n.op == IrOp::CastBf16) {
     os << ind << "float128 _cb" << id << " = convert_bfloat128_to_float128("
        << "convert_float128_to_bfloat128((float128){" << a_lo << ", " << a_hi
-       << "}, SW_LINEAR | SW_RHNE), SW_LINEAR);\n"
+       << "}, SW_RHNE), 0);\n"
        << ind << "float64 v" << id << "_lo = _cb" << id << ".v1;\n"
        << ind << "float64 v" << id << "_hi = _cb" << id << ".v2;\n";
     return;
@@ -348,7 +374,7 @@ void emit_vec_node(std::ostringstream& os, const char* ind,
   if (n.op == IrOp::CastFp16) {
     os << ind << "float128 _ch" << id << " = convert_half128_to_float128("
        << "convert_float128_to_half128((float128){" << a_lo << ", " << a_hi
-       << "}, SW_LINEAR | SW_RHNE), SW_LINEAR);\n"
+       << "}, SW_RHNE), 0);\n"
        << ind << "float64 v" << id << "_lo = _ch" << id << ".v1;\n"
        << ind << "float64 v" << id << "_hi = _ch" << id << ".v2;\n";
     return;
@@ -367,7 +393,7 @@ std::string build_canonical_key(CodegenKind kind,
                                 const std::vector<IrNode>& nodes,
                                 const std::vector<IrOutput>& outputs) {
   std::ostringstream k;
-  k << "cg_v4|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
+  k << "cg_v5|" << static_cast<int>(kind) << "|tin=" << n_in_tensors
     << "|srf=" << n_srfs << "|in:";
   for (const auto& i : inputs) {
     k << static_cast<int>(i.dtype) << "," << static_cast<int>(i.bcast) << ","
@@ -674,16 +700,17 @@ CodegenKernelSpec PointwiseBuilder::build() const {
   os << "    #pragma loop_unroll(2)\n"
      << "    for (int c = c_begin; c < c_end; c += 128) {\n";
 
+  const bool interleaved_16b = can_use_interleaved_16b(inputs_, outputs_);
   for (uint32_t i = 0; i < nodes_.size(); ++i) {
     if (needed[i] && nodes_[i].is_vec) {
-      emit_vec_node(os, "      ", inputs_, nodes_, i);
+      emit_vec_node(os, "      ", inputs_, nodes_, i, interleaved_16b);
     }
   }
   for (uint32_t oi = 0; oi < outputs_.size(); ++oi) {
     const auto& o = outputs_[oi];
     const std::string lo = node_ref(nodes_, o.val_id, "_lo");
     const std::string hi = node_ref(nodes_, o.val_id, "_hi");
-    emit_vec_store(os, "      ", oi, lo, hi, o.dtype);
+    emit_vec_store(os, "      ", oi, lo, hi, o.dtype, interleaved_16b);
   }
   os << "    }\n  }\n}\n";
 
@@ -955,11 +982,13 @@ CodegenKernelSpec RowReduceBuilder::build() const {
     }
   }
 
+  const bool interleaved_16b = can_use_interleaved_16b(inputs_, outputs_);
+
   auto emit_reduce_body = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage,
                               const std::vector<uint8_t>& pass_need, bool masked_tail) {
     for (uint32_t i = 0; i < nodes_.size(); ++i) {
       if (pass_need[i] && nodes_[i].is_vec && nodes_[i].stage <= max_vec_stage) {
-        emit_vec_node(os, "      ", inputs_, nodes_, i);
+        emit_vec_node(os, "      ", inputs_, nodes_, i, interleaved_16b);
       }
     }
     for (uint32_t rid : reds) {
@@ -971,8 +1000,13 @@ CodegenKernelSpec RowReduceBuilder::build() const {
                                                    : "0.0f";
       os << "      {\n";
       if (masked_tail) {
-        os << "        float64 _mlo = v_f32_sel_less_i32_b(lanes + c, cols, " << alo << ", " << pad << ");\n"
-           << "        float64 _mhi = v_f32_sel_less_i32_b(lanes + (c + 64), cols, " << ahi << ", " << pad << ");\n";
+        if (interleaved_16b) {
+          os << "        float64 _mlo = v_f32_sel_less_i32_b((lanes << 1) + c, cols, " << alo << ", " << pad << ");\n"
+             << "        float64 _mhi = v_f32_sel_less_i32_b((lanes << 1) + (c + 1), cols, " << ahi << ", " << pad << ");\n";
+        } else {
+          os << "        float64 _mlo = v_f32_sel_less_i32_b(lanes + c, cols, " << alo << ", " << pad << ");\n"
+             << "        float64 _mhi = v_f32_sel_less_i32_b(lanes + (c + 64), cols, " << ahi << ", " << pad << ");\n";
+        }
       } else {
         os << "        float64 _mlo = " << alo << ";\n"
            << "        float64 _mhi = " << ahi << ";\n";
@@ -1076,7 +1110,7 @@ CodegenKernelSpec RowReduceBuilder::build() const {
        << "    for (int c = 0; c < cols; c += 128) {\n";
     for (uint32_t i = 0; i < nodes_.size(); ++i) {
       if (out_need[i] && nodes_[i].is_vec) {
-        emit_vec_node(os, "      ", inputs_, nodes_, i);
+        emit_vec_node(os, "      ", inputs_, nodes_, i, interleaved_16b);
       }
     }
     for (uint32_t oi = 0; oi < outputs_.size(); ++oi) {
@@ -1084,7 +1118,7 @@ CodegenKernelSpec RowReduceBuilder::build() const {
       if (o.is_row_scalar) continue;
       const std::string lo = node_ref(nodes_, o.val_id, "_lo");
       const std::string hi = node_ref(nodes_, o.val_id, "_hi");
-      emit_vec_store(os, "      ", oi, lo, hi, o.dtype);
+      emit_vec_store(os, "      ", oi, lo, hi, o.dtype, interleaved_16b);
     }
     os << "    }\n";
   }

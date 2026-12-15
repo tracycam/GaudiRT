@@ -187,6 +187,10 @@ void test_pointwise_codegen() {
         "No parallel private math helpers in preamble");
   CHECK(s1.source.find("v_f32_exp") == std::string::npos,
         "Must never emit SFU LUT exp");
+  CHECK(s1.source.find("SW_LINEAR") == std::string::npos,
+        "Pure-BF16 PointwiseBuilder omits unnecessary SW_LINEAR shuffles");
+  CHECK(s3.source.find("SW_LINEAR") == std::string::npos,
+        "Pure-FP16 PointwiseBuilder omits unnecessary SW_LINEAR shuffles");
 
   // Single-source sqrt, rcp, cast(BF16), and single-rounding FP8_143 store
   PointwiseBuilder ep("epilogue_fp8");
@@ -207,6 +211,20 @@ void test_pointwise_codegen() {
         "Uses single-rounding E4M3 writeback (zero FP32->BF16->E4M3 double rounding)");
   CHECK(ep_spec.source.find("s_i32_min(128, cols - c) - 1") != std::string::npos,
         "FP8 store bounds-checks partial tail");
+  CHECK(ep_spec.source.find("convert_float128_to_bfloat128((float128){v") != std::string::npos &&
+            ep_spec.source.find("}, SW_RHNE), 0);") != std::string::npos,
+        "CastBf16 omits SW_LINEAR on exact-inverse round-trip");
+
+  // Mixed FP32 + BF16 MUST retain SW_LINEAR on BF16 loads/stores to align lanes with linear FP32.
+  {
+    PointwiseBuilder mix("mixed_f32_bf16");
+    Val a = mix.input(DType::BF16, Broadcast::Full2D);
+    Val b = mix.input(DType::FP32, Broadcast::ColVec);
+    mix.output(mix.mul(a, b), DType::BF16);
+    const auto mspec = mix.build();
+    CHECK(mspec.source.find("SW_LINEAR") != std::string::npos,
+          "Mixed BF16+FP32 PointwiseBuilder retains SW_LINEAR for lane alignment");
+  }
 
   // Cross-Builder Val handle safety & default Val{} rejection!
   CHECK(expect_throws([] {
@@ -271,6 +289,11 @@ void test_row_reduce_codegen() {
   CHECK(fspec.source.find("v_f32_reduce_nolut_add") != std::string::npos &&
             fspec.source.find("_cg_reduce_add") == std::string::npos,
         "RowReduce uses built-in 0-LUT v_f32_reduce_nolut_add");
+  CHECK(fspec.source.find("SW_LINEAR") == std::string::npos,
+        "Pure-BF16 RowReduceBuilder omits SW_LINEAR");
+  CHECK(fspec.source.find("(lanes << 1) + c") != std::string::npos &&
+            fspec.source.find("(lanes << 1) + (c + 1)") != std::string::npos,
+        "Pure-BF16 RowReduceBuilder uses exact interleaved tail masks");
 
   // 2-stage: Fused RMSNorm + FP8 Row Quantize
   RowReduceBuilder b("rms_fp8");
@@ -289,6 +312,9 @@ void test_row_reduce_codegen() {
   CHECK(spec.source.find("v_f32_reduce_nolut_max") != std::string::npos &&
             spec.source.find("tpc_round_f32_to_e4m3") != std::string::npos,
         "2-stage RowReduce emits built-in 0-LUT max + single-rounding E4M3");
+  CHECK(spec.source.find("SW_LINEAR") != std::string::npos &&
+            spec.source.find("lanes + (c + 64)") != std::string::npos,
+        "Mixed BF16->FP8 RowReduceBuilder retains SW_LINEAR and linear tail masks");
 
   // Cross-builder Val rejection in RowReduceBuilder
   CHECK(expect_throws([] {

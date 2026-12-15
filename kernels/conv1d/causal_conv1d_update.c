@@ -26,10 +26,10 @@
         bfloat128 h1_bf = LOAD_BF16(conv_state, d0, hist_off + 1, slot);                    \
         bfloat128 h2_bf = LOAD_BF16(conv_state, d0, hist_off + 2, slot);                    \
         /* Phase 2: compute FIR + optional SiLU and write out */                            \
-        float128 h0 = convert_bfloat128_to_float128(h0_bf, SW_LINEAR);                      \
-        float128 h1 = convert_bfloat128_to_float128(h1_bf, SW_LINEAR);                      \
-        float128 h2 = convert_bfloat128_to_float128(h2_bf, SW_LINEAR);                      \
-        float128 xv = convert_bfloat128_to_float128(x_bf, SW_LINEAR);                       \
+        float128 h0 = convert_bfloat128_to_float128(h0_bf, CONV_BF16_SW);                   \
+        float128 h1 = convert_bfloat128_to_float128(h1_bf, CONV_BF16_SW);                   \
+        float128 h2 = convert_bfloat128_to_float128(h2_bf, CONV_BF16_SW);                   \
+        float128 xv = convert_bfloat128_to_float128(x_bf, CONV_BF16_SW);                    \
         float64 a1 = v_f32_mac_b(h0.v1, w0.v1, bias_v.v1, 0);                               \
         float64 a2 = v_f32_mac_b(h0.v2, w0.v2, bias_v.v2, 0);                               \
         a1 = v_f32_mac_b(h1.v1, w1.v1, a1, 0);                                              \
@@ -43,7 +43,7 @@
           a2 = a2 * tpc_sigmoid_f32_safe(a2);                                               \
         }                                                                                   \
         STORE_BF16(out, d0, b, 0,                                                           \
-                   convert_float128_to_bfloat128((float128){a1, a2}, SW_LINEAR | SW_RHNE)); \
+                   convert_float128_to_bfloat128((float128){a1, a2}, CONV_BF16_SW | SW_RHNE)); \
         /* Phase 3: write left-shifted conv_state strictly AFTER all reads completed */     \
         if (state_len == 3) {                                                               \
           STORE_BF16(conv_state, d0, 0, slot, h1_bf);                                       \
@@ -73,12 +73,12 @@
         float64 a2 = bias_v.v2;                                                             \
         _Pragma("clang loop unroll(disable)")                                               \
         for (int k = 0; k < hist_len; ++k) {                                                \
-          float128 hv = convert_bfloat128_to_float128(st_buf[hist_off + k], SW_LINEAR);     \
+          float128 hv = convert_bfloat128_to_float128(st_buf[hist_off + k], CONV_BF16_SW);  \
           float128 wv = LOAD_W(weight, d0, k);                                              \
           a1 = v_f32_mac_b(hv.v1, wv.v1, a1, 0);                                            \
           a2 = v_f32_mac_b(hv.v2, wv.v2, a2, 0);                                            \
         }                                                                                   \
-        float128 xv = convert_bfloat128_to_float128(x_bf, SW_LINEAR);                       \
+        float128 xv = convert_bfloat128_to_float128(x_bf, CONV_BF16_SW);                    \
         float128 wl = LOAD_W(weight, d0, hist_len);                                         \
         a1 = v_f32_mac_b(xv.v1, wl.v1, a1, 0);                                              \
         a2 = v_f32_mac_b(xv.v2, wl.v2, a2, 0);                                              \
@@ -87,7 +87,7 @@
           a2 = a2 * tpc_sigmoid_f32_safe(a2);                                               \
         }                                                                                   \
         STORE_BF16(out, d0, b, 0,                                                           \
-                   convert_float128_to_bfloat128((float128){a1, a2}, SW_LINEAR | SW_RHNE)); \
+                   convert_float128_to_bfloat128((float128){a1, a2}, CONV_BF16_SW | SW_RHNE)); \
         _Pragma("clang loop unroll(disable)")                                               \
         for (int s = 0; s + 1 < state_len; ++s) {                                           \
           STORE_BF16(conv_state, d0, s, slot, st_buf[s + 1]);                               \

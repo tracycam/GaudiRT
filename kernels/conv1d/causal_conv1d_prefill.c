@@ -64,14 +64,14 @@
         float128 h2 = {(float64)0.0f, (float64)0.0f};                                       \
         if (has_init != 0 && start < seq_end) {                                             \
           h0 = convert_bfloat128_to_float128(                                               \
-              LOAD_BF16(conv_state, d0, hist_off + 0, slot), SW_LINEAR);                    \
+              LOAD_BF16(conv_state, d0, hist_off + 0, slot), CONV_BF16_SW);                 \
           h1 = convert_bfloat128_to_float128(                                               \
-              LOAD_BF16(conv_state, d0, hist_off + 1, slot), SW_LINEAR);                    \
+              LOAD_BF16(conv_state, d0, hist_off + 1, slot), CONV_BF16_SW);                 \
           h2 = convert_bfloat128_to_float128(                                               \
-              LOAD_BF16(conv_state, d0, hist_off + 2, slot), SW_LINEAR);                    \
+              LOAD_BF16(conv_state, d0, hist_off + 2, slot), CONV_BF16_SW);                 \
         }                                                                                   \
         for (int t = start; t < seq_end; ++t) {                                             \
-          float128 xv = convert_bfloat128_to_float128(LOAD_BF16(x, d0, t, 0), SW_LINEAR);   \
+          float128 xv = convert_bfloat128_to_float128(LOAD_BF16(x, d0, t, 0), CONV_BF16_SW); \
           float64 a1 = v_f32_mac_b(h0.v1, w0.v1, bias_v.v1, 0);                             \
           float64 a2 = v_f32_mac_b(h0.v2, w0.v2, bias_v.v2, 0);                             \
           a1 = v_f32_mac_b(h1.v1, w1.v1, a1, 0);                                            \
@@ -85,7 +85,7 @@
             a2 = a2 * tpc_sigmoid_f32_safe(a2);                                             \
           }                                                                                 \
           STORE_BF16(out, d0, t, 0,                                                         \
-                     convert_float128_to_bfloat128((float128){a1, a2}, SW_LINEAR | SW_RHNE)); \
+                     convert_float128_to_bfloat128((float128){a1, a2}, CONV_BF16_SW | SW_RHNE)); \
           h0 = h1;                                                                          \
           h1 = h2;                                                                          \
           h2 = xv;                                                                          \
@@ -113,14 +113,14 @@
           for (int k = 0; k < hist_len; ++k) {                                              \
             if (has_init != 0) {                                                            \
               h_ring[k] = convert_bfloat128_to_float128(                                    \
-                  LOAD_BF16(conv_state, d0, hist_off + k, slot), SW_LINEAR);                \
+                  LOAD_BF16(conv_state, d0, hist_off + k, slot), CONV_BF16_SW);             \
             } else {                                                                        \
               h_ring[k] = (float128){(float64)0.0f, (float64)0.0f};                         \
             }                                                                               \
           }                                                                                 \
           int head = 0;                                                                     \
           for (int t = start; t < seq_end; ++t) {                                           \
-            float128 xv = convert_bfloat128_to_float128(LOAD_BF16(x, d0, t, 0), SW_LINEAR); \
+            float128 xv = convert_bfloat128_to_float128(LOAD_BF16(x, d0, t, 0), CONV_BF16_SW); \
             float64 a1 = bias_v.v1;                                                         \
             float64 a2 = bias_v.v2;                                                         \
             for (int k = 0; k < hist_len; ++k) {                                            \
@@ -139,7 +139,7 @@
               a2 = a2 * tpc_sigmoid_f32_safe(a2);                                           \
             }                                                                               \
             STORE_BF16(out, d0, t, 0,                                                       \
-                       convert_float128_to_bfloat128((float128){a1, a2}, SW_LINEAR | SW_RHNE)); \
+                       convert_float128_to_bfloat128((float128){a1, a2}, CONV_BF16_SW | SW_RHNE)); \
             h_ring[head] = xv;                                                              \
             head += 1;                                                                      \
             if (head == hist_len) head = 0;                                                 \

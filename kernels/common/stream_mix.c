@@ -73,21 +73,21 @@ void main(tensor x, tensor weights, tensor out) {
         const char cnt = (char)(s_i32_min(128, rem) - 1);
         const float128 x0 = convert_bfloat128_to_float128(
             rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 0, t, 0, 0}, x)
-                       : v_bf16_ld_tnsr_partial_b((int5){c, 0, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 0, t, 0, 0}, x, cnt, 0), 0);
         const float128 x1 = convert_bfloat128_to_float128(
             rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 1, t, 0, 0}, x)
-                       : v_bf16_ld_tnsr_partial_b((int5){c, 1, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 1, t, 0, 0}, x, cnt, 0), 0);
         const float128 x2 = convert_bfloat128_to_float128(
             rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 2, t, 0, 0}, x)
-                       : v_bf16_ld_tnsr_partial_b((int5){c, 2, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 2, t, 0, 0}, x, cnt, 0), 0);
         const float128 x3 = convert_bfloat128_to_float128(
             rem >= 128 ? v_bf16_ld_tnsr_b((int5){c, 3, t, 0, 0}, x)
-                       : v_bf16_ld_tnsr_partial_b((int5){c, 3, t, 0, 0}, x, cnt, 0), SW_LINEAR);
+                       : v_bf16_ld_tnsr_partial_b((int5){c, 3, t, 0, 0}, x, cnt, 0), 0);
         float64 a0 = x0.v1 * w0, a1 = x0.v2 * w0;
         a0 = v_f32_mac_b(x1.v1, w1, a0, 0); a1 = v_f32_mac_b(x1.v2, w1, a1, 0);
         a0 = v_f32_mac_b(x2.v1, w2, a0, 0); a1 = v_f32_mac_b(x2.v2, w2, a1, 0);
         a0 = v_f32_mac_b(x3.v1, w3, a0, 0); a1 = v_f32_mac_b(x3.v2, w3, a1, 0);
-        const bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_LINEAR | SW_RHNE);
+        const bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE);
         if (rem >= 128) v_bf16_st_tnsr((int5){c, t, 0, 0, 0}, out, ob);
         else v_bf16_st_tnsr_partial((int5){c, t, 0, 0, 0}, out, ob, cnt, 0);
       }
@@ -112,11 +112,11 @@ void main(tensor x, tensor weights, tensor out) {
         const bfloat128 xm = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){c, m, t, 0, 0}, x)
             : v_bf16_ld_tnsr_partial_b((int5){c, m, t, 0, 0}, x, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xm, SW_LINEAR);
+        const float128 xf = convert_bfloat128_to_float128(xm, 0);
         acc0 = v_f32_mac_b(xf.v1, wm, acc0, 0);
         acc1 = v_f32_mac_b(xf.v2, wm, acc1, 0);
       }
-      const bfloat128 ob = convert_float128_to_bfloat128((float128){acc0, acc1}, SW_LINEAR | SW_RHNE);
+      const bfloat128 ob = convert_float128_to_bfloat128((float128){acc0, acc1}, SW_RHNE);
       if (rem >= 128) {
         v_bf16_st_tnsr((int5){c, t, 0, 0, 0}, out, ob);
       } else {
@@ -288,14 +288,14 @@ void main(tensor y, tensor residual, tensor post_w, tensor comb, tensor out) {
       const bfloat128 yb = (rem >= 128)
           ? v_bf16_ld_tnsr_b((int5){c, t, 0, 0, 0}, y)
           : v_bf16_ld_tnsr_partial_b((int5){c, t, 0, 0, 0}, y, cnt, 0);
-      const float128 yf = convert_bfloat128_to_float128(yb, SW_LINEAR);
+      const float128 yf = convert_bfloat128_to_float128(yb, 0);
 
       // Load all M residual streams before writing any output stream -> safe for in-place out == residual!
       for (int j = 0; j < M; ++j) {
         const bfloat128 rb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){c, j, t, 0, 0}, residual)
             : v_bf16_ld_tnsr_partial_b((int5){c, j, t, 0, 0}, residual, cnt, 0);
-        r_vlm[j] = convert_bfloat128_to_float128(rb, SW_LINEAR);
+        r_vlm[j] = convert_bfloat128_to_float128(rb, 0);
       }
 
       for (int i = 0; i < M; ++i) {
@@ -307,7 +307,7 @@ void main(tensor y, tensor residual, tensor post_w, tensor comb, tensor out) {
           a0 = v_f32_mac_b(r_vlm[j].v1, cij, a0, 0);
           a1 = v_f32_mac_b(r_vlm[j].v2, cij, a1, 0);
         }
-        const bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_LINEAR | SW_RHNE);
+        const bfloat128 ob = convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE);
         if (rem >= 128) {
           v_bf16_st_tnsr((int5){c, i, t, 0, 0}, out, ob);
         } else {
@@ -351,8 +351,8 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
       for (; d + 256 <= D; d += 256) {
         const bfloat128 xb0 = v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, x_bf16);
         const bfloat128 xb1 = v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, x_bf16);
-        const float128 xf0 = convert_bfloat128_to_float128(xb0, SW_LINEAR);
-        const float128 xf1 = convert_bfloat128_to_float128(xb1, SW_LINEAR);
+        const float128 xf0 = convert_bfloat128_to_float128(xb0, 0);
+        const float128 xf1 = convert_bfloat128_to_float128(xb1, 0);
         s0 = v_f32_mac_b(xf0.v1, xf0.v1, s0, 0);
         s1 = v_f32_mac_b(xf0.v2, xf0.v2, s1, 0);
         s2 = v_f32_mac_b(xf1.v1, xf1.v1, s2, 0);
@@ -363,7 +363,7 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
         const bfloat128 xb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+        const float128 xf = convert_bfloat128_to_float128(xb, 0);
         s0 = v_f32_mac_b(xf.v1, xf.v1, s0, 0);
         s1 = v_f32_mac_b(xf.v2, xf.v2, s1, 0);
       }
@@ -395,7 +395,7 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
         const bfloat128 xb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+        const float128 xf = convert_bfloat128_to_float128(xb, 0);
         ssq0 = v_f32_mac_b(xf.v1, xf.v1, ssq0, 0);
         ssq1 = v_f32_mac_b(xf.v2, xf.v2, ssq1, 0);
       }
@@ -490,7 +490,7 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
         const bfloat128 xb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){d, t0 + j, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t0 + j, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+        const float128 xf = convert_bfloat128_to_float128(xb, 0);
         ssq0 = v_f32_mac_b(xf.v1, xf.v1, ssq0, 0);
         ssq1 = v_f32_mac_b(xf.v2, xf.v2, ssq1, 0);
       }

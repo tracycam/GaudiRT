@@ -35,7 +35,7 @@ void main(tensor x_bf16, tensor w_router_bf16, tensor logits,
 
     // Core 0 fuses x_bf16 -> SRAM staging directly from VLM (zero extra HBM reads!).
     if (wid == 0 && fuse_x_mode == 1) {
-      const float128 vf = convert_bfloat128_to_float128(vmax, SW_LINEAR);
+      const float128 vf = convert_bfloat128_to_float128(vmax, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float128 sc = tpc_fp8_row_scale_240(row_max);
       v_f32_st_tnsr((int5){0, 0, 0, 0, 0}, x_scale, sc.v1);
@@ -85,7 +85,7 @@ void main(tensor x_bf16, tensor w_router_bf16, tensor logits,
         vmax = v_bf16_max_b(vmax, v_bf16_abs_b(v_bf16_ld_tnsr_b(xp, x_bf16)));
         xp[0] += 128;
       }
-      const float128 vf = convert_bfloat128_to_float128(vmax, SW_LINEAR);
+      const float128 vf = convert_bfloat128_to_float128(vmax, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float128 sc = tpc_fp8_row_scale_240(row_max);
       v_f32_st_tnsr((int5){0, 0, 0, 0, 0}, x_scale, sc.v1);

@@ -83,10 +83,10 @@ void main(tensor x, tensor kv, tensor q_weight, tensor k_weight, tensor mask_ids
       }
       if (cache_x) x_vlm[vc++] = xb;
 
-      const float128 xf  = convert_bfloat128_to_float128(xb, SW_LINEAR);
-      const float128 kf  = convert_bfloat128_to_float128(kb, SW_LINEAR);
-      const float128 qwf = convert_bfloat128_to_float128(qwb, SW_LINEAR);
-      const float128 kwf = convert_bfloat128_to_float128(kwb, SW_LINEAR);
+      const float128 xf  = convert_bfloat128_to_float128(xb, 0);
+      const float128 kf  = convert_bfloat128_to_float128(kb, 0);
+      const float128 qwf = convert_bfloat128_to_float128(qwb, 0);
+      const float128 kwf = convert_bfloat128_to_float128(kwb, 0);
 
       sx0 = v_f32_mac_b(xf.v1, xf.v1, sx0, 0);
       sx1 = v_f32_mac_b(xf.v2, xf.v2, sx1, 0);
@@ -124,11 +124,11 @@ void main(tensor x, tensor kv, tensor q_weight, tensor k_weight, tensor mask_ids
         xb = cache_x ? x_vlm[vc++] : v_bf16_ld_tnsr_partial_b((int5){c, m, t, 0, 0}, x, cnt, 0);
         vb = v_bf16_ld_tnsr_partial_b((int5){c, M, t, 0, 0}, kv, cnt, 0);
       }
-      const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-      const float128 vf = convert_bfloat128_to_float128(vb, SW_LINEAR);
+      const float128 xf = convert_bfloat128_to_float128(xb, 0);
+      const float128 vf = convert_bfloat128_to_float128(vb, 0);
       const float64 y0 = v_f32_mac_b(vf.v1, gate, xf.v1, 0);
       const float64 y1 = v_f32_mac_b(vf.v2, gate, xf.v2, 0);
-      const bfloat128 ob = convert_float128_to_bfloat128((float128){y0, y1}, SW_LINEAR | SW_RHNE);
+      const bfloat128 ob = convert_float128_to_bfloat128((float128){y0, y1}, SW_RHNE);
       if (rem >= 128) {
         v_bf16_st_tnsr((int5){c, m, t, 0, 0}, out, ob);
       } else {

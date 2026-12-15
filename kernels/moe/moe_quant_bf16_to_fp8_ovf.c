@@ -59,7 +59,7 @@ void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale, in
       }
       const bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1),
                                              v_bf16_max_b(vmax2, vmax3));
-      const float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
+      const float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float128 sc = tpc_fp8_row_scale_240(row_max);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, x_scale, sc.v1);
@@ -88,7 +88,7 @@ void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale, in
       }
       const bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1),
                                              v_bf16_max_b(vmax2, vmax3));
-      const float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
+      const float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float128 sc = tpc_fp8_row_scale_240(row_max);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, x_scale, sc.v1);

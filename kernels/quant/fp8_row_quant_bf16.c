@@ -120,7 +120,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
         idx += 1;
       }
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
-      float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
+      float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float64 exact_sc = tpc_exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
@@ -161,7 +161,7 @@ void main(tensor x_bf16, tensor x_fp8, tensor x_row_scale, float max_val, float 
         vmax0 = v_bf16_max_b(vmax0, v_bf16_abs_b(x));
       }
       bfloat128 vmax_bf = v_bf16_max_b(v_bf16_max_b(vmax0, vmax1), v_bf16_max_b(vmax2, vmax3));
-      float128 vf = convert_bfloat128_to_float128(vmax_bf, SW_LINEAR);
+      float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
       const float64 exact_sc = tpc_exact_div_const_f32(row_max, max_val, inv_max);
       const float64 scale = v_f32_sel_grt_f32_b(
