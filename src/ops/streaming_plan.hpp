@@ -228,4 +228,57 @@ inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
   return p;
 }
 
+// -----------------------------------------------------------------------------
+// 4. Composable Block-Streaming Paged Multi-Head Score + Top-K Planner
+// -----------------------------------------------------------------------------
+struct PagedScoreTopKPlan {
+  uint32_t num_splits = 1;
+  uint32_t k_aligned = 64;
+  size_t part_vals_bytes = 0;
+  size_t part_idx_bytes = 0;
+  size_t sram_bytes = 0;
+  bool force_row_grouped_single = false;
+};
+
+inline PagedScoreTopKPlan plan_paged_score_topk(uint32_t batch,
+                                                uint32_t max_cols,
+                                                uint32_t k,
+                                                uint32_t block_size,
+                                                uint32_t max_blocks,
+                                                bool outputs_aligned_256,
+                                                size_t sram_used,
+                                                size_t sram_remaining) noexcept {
+  PagedScoreTopKPlan p{};
+  if (batch == 0u || max_cols == 0u || k == 0u) return p;
+
+  p.k_aligned = streaming_div_ceil(k, 64u) * 64u;
+  const uint32_t unit_cols = 64u * ((block_size > 0u) ? block_size : 1u);
+  const uint32_t max_units = streaming_div_ceil(max_cols, unit_cols);
+  const bool bmax_row_unaligned =
+      (block_size > 0u) && (batch > 1u) && ((max_blocks % 64u) != 0u);
+  p.force_row_grouped_single = bmax_row_unaligned || !outputs_aligned_256;
+
+  if (p.force_row_grouped_single || batch >= kStreamingNumTpcCores ||
+      max_units < 2u || sram_remaining == 0u) {
+    return p;
+  }
+
+  const uint32_t target_splits = kStreamingNumTpcCores / batch;
+  const uint32_t splits = std::min<uint32_t>(target_splits, max_units);
+  if (splits < 2u) return p;
+
+  const size_t pad = (-sram_used) & 255u;
+  const size_t half =
+      static_cast<size_t>(batch) * splits * p.k_aligned * sizeof(uint32_t);
+  const size_t half_aligned = (half + 255u) & ~size_t(255u);
+  const size_t total = half_aligned * 2u;
+  if (sram_remaining >= pad && (sram_remaining - pad) >= total) {
+    p.num_splits = splits;
+    p.part_vals_bytes = half_aligned;
+    p.part_idx_bytes = half_aligned;
+    p.sram_bytes = total;
+  }
+  return p;
+}
+
 }  // namespace gaudirt::ops::detail

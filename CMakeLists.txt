@@ -216,6 +216,7 @@ if(GAUDIRT_BUILD_DEVICE)
   set(GAUDIRT_TPC_COMMON_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_math_safe.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/topk_stream_vlm.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/sampling/argmax_parts.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/tpc_transpose_u8_common.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
@@ -356,6 +357,10 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/common/reduce_axis.c                 common/reduce_axis_bf16.o                 -DREDUCE_DTYPE=1)
     gaudirt_aot_kernel(kernels/common/reduce_axis.c                 common/reduce_axis_i32.o                  -DREDUCE_DTYPE=2)
     gaudirt_aot_kernel(kernels/common/reduce_axis.c                 common/reduce_axis_i64.o                  -DREDUCE_DTYPE=3)
+    gaudirt_aot_kernel(kernels/common/gather_strided_2d.c           common/gather_strided_2d.o)
+    gaudirt_aot_kernel(kernels/common/paged_score_topk_chunk.c      common/paged_score_topk_chunk.o           -DD_WIDE=0)
+    gaudirt_aot_kernel(kernels/common/paged_score_topk_chunk.c      common/paged_score_topk_chunk_d256.o      -DD_WIDE=1)
+    gaudirt_aot_kernel(kernels/common/paged_score_topk_merge.c      common/paged_score_topk_merge.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_bf16.c                 norm/rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/fused_add_rms_norm_bf16.c       norm/fused_add_rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16.o)

@@ -732,6 +732,48 @@ void weighted_relu_reduce(Stream& stream, KernelCache& cache,
                           uint32_t rows, uint32_t num_heads, uint32_t width,
                           DType weights_dtype = DType::BF16);
 
+// 24-core 0-LUT 2D Indirect Strided Table Gather:
+//   table    : [num_table_rows, table_cols] INT32
+//   row_ids  : [batch] INT32
+//   col_ids  : [batch, out_cols] INT32 (< 0 -> -1)
+//   row_lens : optional [batch] INT32 (if non-null, col_ids[b, j] >= row_lens[b] -> -1)
+//   out      : [batch, out_cols] INT32, where valid entries compute
+//              v = table[row_ids[b], col * col_stride], out = (v < 0) ? -1 : (v >> val_shift).
+void gather_strided_2d(Stream& stream, KernelCache& cache,
+                       AddrRef table, AddrRef row_ids, AddrRef col_ids,
+                       AddrRef row_lens, AddrRef out,
+                       uint32_t batch, uint32_t out_cols,
+                       uint32_t num_table_rows, uint32_t table_cols,
+                       uint32_t col_stride = 1u, uint32_t val_shift = 0u);
+
+// 24-core 0-LUT Composable Block-Streaming Paged Multi-Head Score, Block-Max Reduction,
+// and Deterministic Streaming Top-K (zero [batch, max_cols] HBM score materialization):
+//   q             : [batch, num_heads, head_dim] BF16 (head_dim multiple of 16, <= 256)
+//   weights       : [batch, num_heads] BF16 or FP32 (`weights_dtype`)
+//   k_pool        : [num_pool_rows, head_dim] BF16
+//   slot_table    : Indirect (`req_rows` non-null): [num_table_rows, table_cols] INT32
+//                     slot(b, c) = slot_table[req_rows[b], c * slot_stride] >> slot_shift
+//                   Direct (`req_rows` null):       [batch, max_cols] INT32
+//                     slot(b, c) = slot_table[b, c]
+//   row_lens      : optional [batch] INT32 (runtime device lengths in [0, max_cols]; null => max_cols)
+//   out_topk_vals : [batch, k] FP32 (-inf past valid count)
+//   out_topk_idx  : [batch, k] INT32 (logical col c in [0, row_len[b]), ascending order,
+//                     exact smallest-index tie-breaking, -1 past valid count; 1 <= k <= 1024)
+//   out_block_max : optional [batch, ceil(max_cols / block_size)] FP32 when block_size > 0
+//                     (power-of-2 block_size in {1,2,4,8,16,32,64}; -inf past ceil(row_len/block_size))
+// Returns peak temporary SRAM bytes used (<= 192 KiB).
+size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& sram,
+                                 AddrRef q, AddrRef weights, AddrRef k_pool,
+                                 AddrRef slot_table, AddrRef req_rows, AddrRef row_lens,
+                                 AddrRef out_topk_vals, AddrRef out_topk_idx,
+                                 AddrRef out_block_max,
+                                 uint32_t batch, uint32_t num_heads, uint32_t head_dim,
+                                 uint32_t num_pool_rows, uint32_t max_cols, uint32_t k,
+                                 DType weights_dtype = DType::BF16,
+                                 uint32_t num_table_rows = 0u, uint32_t table_cols = 0u,
+                                 uint32_t slot_stride = 1u, uint32_t slot_shift = 0u,
+                                 uint32_t block_size = 0u);
+
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
 //   slots      : [num_tokens] INT32 (negative slots skipped cleanly):
