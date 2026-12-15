@@ -239,6 +239,13 @@ struct Comm::Impl {
   Buffer inbox_buf;
   TpcKernel small_ar_inplace_kern;
   TpcKernel small_ar_oop_kern;
+  // Direct VLIW 24-TPC canonical ascending-rank FP32 reducers for pure-RDMA-Write
+  // (red_op=0) BF16 DeterministicFp32 & native FP32 AllReduce / ReduceScatter.
+  TpcKernel reduce_2d_bf16_kern;
+  TpcKernel reduce_2d_fp32_kern;
+  // Lazily grown & collectively registered scratch HBM buffers (back() = active; prior
+  // entries remain registered until ~Impl() so older captured GraphExecs stay valid).
+  std::vector<Buffer> reduce_scratch_bufs;
   // Most recent Compute-stream Long SO that consumed an inbox slot on this rank.
   // Merged into the very next collective's hardware wait frontier so even arbitrary
   // cross-stream mixtures (Compute 0 -> Compute 1 / comm.stream()) strictly order
@@ -321,6 +328,7 @@ struct Comm::Impl {
           }
           rtr_dummy_buf.reset();
           inbox_buf.reset();
+          reduce_scratch_bufs.clear();
         },
         [&]() noexcept {
           gp_mon = {};
@@ -332,6 +340,7 @@ struct Comm::Impl {
           }
           rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
           rtr_quarantine_slot.bundle().hbm_ring = std::move(inbox_buf);
+          rtr_quarantine_slot.bundle().extra_bufs = std::move(reduce_scratch_bufs);
           dev.impl().quarantine_stream(rtr_quarantine_slot);
           StreamInternalAccess::fault_and_quarantine(comm_stream);
         });
@@ -862,6 +871,212 @@ struct Comm::Impl {
     lp.srfs = {slot_base_srf};
     lp.small_vlm = true;
     compute_stream.tpc(is_inplace ? small_ar_inplace_kern : small_ar_oop_kern, descs, lp);
+  }
+
+  uint64_t ensure_reduce_scratch(size_t need_bytes) {
+    if (!reduce_scratch_bufs.empty() && reduce_scratch_bufs.back().size >= need_bytes) {
+      return reduce_scratch_bufs.back().dev_addr;
+    }
+    const size_t aligned_need = std::max<size_t>(65536u, (need_bytes + 255u) & ~size_t(255u));
+    size_t alloc_bytes = aligned_need;
+    if (!reduce_scratch_bufs.empty()) {
+      const size_t prev = reduce_scratch_bufs.back().size;
+      if (prev <= std::numeric_limits<size_t>::max() / 2u) {
+        alloc_bytes = std::max(alloc_bytes, prev * 2u);
+      }
+    }
+    Buffer buf = dev.alloc_hbm(alloc_bytes, 256u);
+    RegBufExchange my_ex{buf.dev_addr, static_cast<uint64_t>(alloc_bytes)};
+    std::vector<RegBufExchange> all_ex(world_size);
+    oob_allgather(&my_ex, all_ex.data(), sizeof(RegBufExchange));
+    std::vector<uint64_t> peer_vas(world_size, 0u);
+    for (uint32_t r = 0u; r < world_size; ++r) {
+      if (all_ex[r].bytes != all_ex[0].bytes || all_ex[r].dev_addr == 0u) {
+        throw std::runtime_error(
+            "Comm: mismatched internal deterministic-reduce scratch allocation across ranks");
+      }
+      peer_vas[r] = all_ex[r].dev_addr;
+    }
+    reg_table.register_entry(buf.dev_addr, alloc_bytes, std::move(peer_vas));
+    const uint64_t va = buf.dev_addr;
+    reduce_scratch_bufs.push_back(std::move(buf));
+    return va;
+  }
+
+  void emit_reduce_2d_tpc(Stream& compute_stream,
+                          uint64_t scratch_va,
+                          AddrRef out_shard,
+                          uint32_t my_elems,
+                          DType dtype) const {
+    if (my_elems == 0u) return;
+    std::vector<TensorDesc> descs;
+    descs.reserve(2u);
+    descs.push_back(TensorDesc::read(AddrRef(scratch_va), dtype, {my_elems, world_size}));
+    descs.push_back(TensorDesc::write(out_shard, dtype, {my_elems}));
+
+    const uint32_t vec_w = (dtype == DType::BF16) ? 128u : 64u;
+    const uint32_t n_tiles = (my_elems + vec_w - 1u) / vec_w;
+    const uint32_t box_x = std::max<uint32_t>(1u, (n_tiles + 23u) / 24u);
+    TpcLaunchParams lp{};
+    lp.grid = {n_tiles, 1u, 1u, 1u, 1u};
+    lp.box = {box_x, 1u, 1u, 1u, 1u};
+    lp.small_vlm = true;
+    compute_stream.tpc(dtype == DType::BF16 ? reduce_2d_bf16_kern : reduce_2d_fp32_kern,
+                       descs, lp);
+  }
+
+  // Pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 reduction pipeline
+  // for BF16 ReduceMode::DeterministicFp32 and native DType::FP32 (AllReduce & ReduceScatter).
+  // Reuses existing AllToAllV (red_op=0) -> 24-TPC FP32 reduce -> [AllGatherV (red_op=0)]
+  // identically in Eager, GraphExec capture, and PatchSlot replay.
+  void dispatch_deterministic_reduce(const std::shared_ptr<Impl>& self_sp,
+                                     Stream& stream,
+                                     CommOpKind kind,
+                                     AddrRef send,
+                                     AddrRef recv,
+                                     size_t count,
+                                     DType dtype,
+                                     ReduceOp op) {
+    const char* name = comm_op_name(kind);
+    if (StreamInternalAccess::device(stream).impl().device_uid != dev.impl().device_uid) {
+      throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
+    }
+    if (stream.kind() != StreamKind::Compute) {
+      throw std::invalid_argument(
+          std::string(name) +
+          ": deterministic FP32 / native FP32 reduction requires a Compute stream");
+    }
+    if (dtype != DType::BF16 && dtype != DType::FP32) {
+      throw std::invalid_argument(
+          std::string(name) + ": supports DType::BF16 and DType::FP32 only");
+    }
+    if (op != ReduceOp::Sum) {
+      throw std::invalid_argument(std::string(name) + ": supports ReduceOp::Sum only");
+    }
+    if (count == 0u) return;
+
+    // Small BF16 AllReduce (<= 64 KiB, count >= world_size): 1-RTT Direct-Inbox already uses
+    // pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 reduction!
+    if (kind == CommOpKind::AllReduce && dtype == DType::BF16 &&
+        count >= world_size && count <= kSmallArMaxBytes / 2u) {
+      dispatch_public_collective(self_sp, stream, CommOpKind::AllReduce,
+                                 send, recv, count, dtype, op);
+      return;
+    }
+
+    const size_t eb = dtype_size(dtype);
+    size_t off[8]{}, len[8]{};
+    size_t s_len[8]{}, r_len[8]{};
+    size_t send_bytes = 0u, recv_bytes = 0u;
+    size_t my_chunk_bytes = 0u, max_chunk_bytes = 0u;
+    bool is_canonical_inplace = false;
+    AddrRef out_shard{};
+
+    if (kind == CommOpKind::AllReduce) {
+      detail::split_chunks_typed(count, eb, world_size, off, len);
+      send_bytes = checked_mul_bytes(count, eb, name);
+      recv_bytes = send_bytes;
+      my_chunk_bytes = len[rank];
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        s_len[r] = len[r];
+        r_len[r] = my_chunk_bytes;
+        max_chunk_bytes = std::max(max_chunk_bytes, len[r]);
+      }
+      is_canonical_inplace = same_addr_ref(send, recv);
+      out_shard = checked_addr_add(recv, off[rank], name);
+    } else {
+      const size_t chunk_bytes = checked_mul_bytes(count, eb, name);
+      send_bytes = checked_mul_bytes(chunk_bytes, world_size, name);
+      recv_bytes = chunk_bytes;
+      my_chunk_bytes = chunk_bytes;
+      max_chunk_bytes = chunk_bytes;
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        off[r] = static_cast<size_t>(r) * chunk_bytes;
+        len[r] = chunk_bytes;
+        s_len[r] = chunk_bytes;
+        r_len[r] = chunk_bytes;
+      }
+      is_canonical_inplace = same_addr_ref(recv, checked_addr_add(send, off[rank], name));
+      out_shard = recv;
+    }
+
+    const size_t my_elems_sz = my_chunk_bytes / eb;
+    if (my_elems_sz > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::invalid_argument(std::string(name) + ": per-rank shard exceeds INT32_MAX elements");
+    }
+    const size_t scratch_need = checked_mul_bytes(max_chunk_bytes, world_size, name);
+
+    // Pre-flight validation BEFORE touching collective scratch allocation or Stream/Graph!
+    validate_variable_wqe_budget(CommOpKind::AllToAllV, s_len, r_len);
+    if (kind == CommOpKind::AllReduce) {
+      validate_variable_wqe_budget(CommOpKind::AllGatherV, len, len);
+    }
+    const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
+    if (stream.is_capturing()) {
+      const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(stream);
+      if (comm_att_gid != 0u && comm_att_gid != comp_gid) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot capture collective while this Comm's stream() is attached to another active capture");
+      }
+      StreamInternalAccess::validate_capture_addr_ref(stream, send);
+      StreamInternalAccess::validate_capture_addr_ref(stream, recv);
+      if (!is_canonical_inplace) {
+        const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
+        const detail::Interval iv_r = detail::Interval::make(recv, recv_bytes);
+        if (iv_s.domain == iv_r.domain && iv_s.overlaps_same_domain(iv_r)) {
+          throw std::invalid_argument(
+              "Disjointness violation: overlapping intervals within the same address domain");
+        }
+      }
+    } else {
+      if (send.is_patched() || recv.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (comm_att_gid != 0u) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute collective while this Comm's stream() is attached to an active capture");
+      }
+      if (send.addr == 0u || recv.addr == 0u) {
+        throw std::invalid_argument(std::string(name) + ": null device address");
+      }
+      if (send_bytes > std::numeric_limits<uint64_t>::max() - send.addr ||
+          recv_bytes > std::numeric_limits<uint64_t>::max() - recv.addr) {
+        throw std::invalid_argument(std::string(name) + ": device address range overflows uint64");
+      }
+      if (!is_canonical_inplace && intervals_overlap_u64(send.addr, send_bytes, recv.addr, recv_bytes)) {
+        throw std::invalid_argument(
+            std::string(name) +
+            ": send and recv must use canonical in-place layout or be completely disjoint");
+      }
+    }
+
+    const uint64_t scratch_va = ensure_reduce_scratch(scratch_need);
+
+    if (stream.is_capturing() && !is_canonical_inplace) {
+      stream.require_disjoint(send, send_bytes, recv, recv_bytes);
+    }
+
+    // Step 1: Pure RDMA-Write (red_op=0) scatter of all P shards into registered `scratch_va`.
+    dispatch_public_collective_v(self_sp, stream, CommOpKind::AllToAllV,
+                                 send, AddrRef(scratch_va), s_len, r_len, nullptr,
+                                 DType::UINT8, ReduceOp::Sum);
+
+    // Step 2: 24-TPC canonical ascending-rank [0..P-1] FP32 reduction -> `out_shard`.
+    if (my_elems_sz > 0u) {
+      emit_reduce_2d_tpc(stream, scratch_va, out_shard, static_cast<uint32_t>(my_elems_sz), dtype);
+    }
+
+    // Step 3 (AllReduce only): Pure RDMA-Write (red_op=0) canonical in-place AllGatherV.
+    if (kind == CommOpKind::AllReduce) {
+      dispatch_public_collective_v(self_sp, stream, CommOpKind::AllGatherV,
+                                   out_shard, recv, len, len, nullptr,
+                                   DType::UINT8, ReduceOp::Sum);
+      if (!stream.is_capturing()) {
+        stats.num_all_reduces += 1u;
+      }
+    }
   }
 
   // Unified 2..8-card 1-RTT Direct-Inbox small-message BF16 AllReduce NIC push:
@@ -2884,10 +3099,16 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   {
     const auto code_ip = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, true);
     const auto code_oop = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, false);
+    const auto code_r2d_bf16 = detail::emit_comm_reduce_2d_vliw(DType::BF16, cfg.world_size);
+    const auto code_r2d_fp32 = detail::emit_comm_reduce_2d_vliw(DType::FP32, cfg.world_size);
     impl->small_ar_inplace_kern =
         TpcKernel::load_raw_text(dev, code_ip.data(), code_ip.size(), /*small_vlm=*/true);
     impl->small_ar_oop_kern =
         TpcKernel::load_raw_text(dev, code_oop.data(), code_oop.size(), /*small_vlm=*/true);
+    impl->reduce_2d_bf16_kern =
+        TpcKernel::load_raw_text(dev, code_r2d_bf16.data(), code_r2d_bf16.size(), /*small_vlm=*/true);
+    impl->reduce_2d_fp32_kern =
+        TpcKernel::load_raw_text(dev, code_r2d_fp32.data(), code_r2d_fp32.size(), /*small_vlm=*/true);
   }
 
   // Zero all 3 * kNumSyncSlots GP SOBs via this Comm's scaleout_send ARC and sync once.
@@ -3053,15 +3274,25 @@ bool Comm::is_registered(uint64_t dev_addr, size_t bytes) const {
 }
 
 void Comm::all_reduce(Stream& stream, AddrRef send, AddrRef recv,
-                      size_t count, DType dtype, ReduceOp op) {
+                      size_t count, DType dtype, ReduceOp op, ReduceMode mode) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  if (mode == ReduceMode::DeterministicFp32 || dtype == DType::FP32) {
+    impl_->dispatch_deterministic_reduce(impl_, stream, CommOpKind::AllReduce,
+                                         send, recv, count, dtype, op);
+    return;
+  }
   impl_->dispatch_public_collective(impl_, stream, CommOpKind::AllReduce,
                                     send, recv, count, dtype, op);
 }
 
 void Comm::reduce_scatter(Stream& stream, AddrRef send, AddrRef recv,
-                          size_t recv_count, DType dtype, ReduceOp op) {
+                          size_t recv_count, DType dtype, ReduceOp op, ReduceMode mode) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  if (mode == ReduceMode::DeterministicFp32 || dtype == DType::FP32) {
+    impl_->dispatch_deterministic_reduce(impl_, stream, CommOpKind::ReduceScatter,
+                                         send, recv, recv_count, dtype, op);
+    return;
+  }
   impl_->dispatch_public_collective(impl_, stream, CommOpKind::ReduceScatter,
                                     send, recv, recv_count, dtype, op);
 }

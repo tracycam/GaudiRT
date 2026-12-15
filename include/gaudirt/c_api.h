@@ -102,6 +102,15 @@ uint64_t grt_context_poll_completed_seq(grt_context_t* ctx);
 
 uint64_t grt_context_sram_capacity(const grt_context_t* ctx);
 uint64_t grt_context_sram_used(const grt_context_t* ctx);
+// Explicit RAII-friendly on-chip SRAM scope mark/restore & 5xEDMA HBM->SRAM prefetch
+// (overlaps concurrently with Comm::*_async RDMA; works in Eager and Capture).
+int32_t grt_sram_mark(const grt_context_t* ctx, size_t* out_mark);
+int32_t grt_sram_restore(grt_context_t* ctx, size_t mark);
+int32_t grt_sram_prefetch(grt_context_t* ctx,
+                          grt_addr_t hbm_src,
+                          size_t bytes,
+                          size_t alignment,
+                          uint64_t* out_sram_addr);
 uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx);
 uint64_t grt_context_hbm_peak_bytes(const grt_context_t* ctx);
 int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
@@ -374,6 +383,22 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
                                      grt_addr_t send_addr,
                                      grt_addr_t recv_addr,
                                      size_t count);
+
+// Pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 reduction on ctx's
+// Compute Stream (is_fp32 == 0 -> BF16, is_fp32 != 0 -> FP32; works in Eager & Capture).
+int32_t grt_comm_all_reduce_deterministic_fp32(grt_comm_t* comm,
+                                               grt_context_t* ctx,
+                                               grt_addr_t send_addr,
+                                               grt_addr_t recv_addr,
+                                               size_t count,
+                                               uint32_t is_fp32);
+
+int32_t grt_comm_reduce_scatter_deterministic_fp32(grt_comm_t* comm,
+                                                   grt_context_t* ctx,
+                                                   grt_addr_t send_addr,
+                                                   grt_addr_t recv_addr,
+                                                   size_t recv_count,
+                                                   uint32_t is_fp32);
 
 // =============================================================================
 // Cross-Stream Events & Fork-Join Compute || Comm Overlap (Eager & Capture)

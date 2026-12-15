@@ -1212,6 +1212,69 @@ uint64_t grt_context_sram_used(const grt_context_t* ctx) {
   return static_cast<uint64_t>(ctx->impl->sram.used());
 }
 
+int32_t grt_sram_mark(const grt_context_t* ctx, size_t* out_mark) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_mark) {
+    set_last_error("grt_sram_mark: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  *out_mark = ctx->impl->sram.mark();
+  return GRT_OK;
+}
+
+int32_t grt_sram_restore(grt_context_t* ctx, size_t mark) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_sram_restore: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    if (mark > ctx->impl->sram.used()) {
+      throw std::invalid_argument(
+          "grt_sram_restore: mark exceeds current SRAM usage");
+    }
+    ctx->impl->sram.restore(mark);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_sram_prefetch(grt_context_t* ctx,
+                          grt_addr_t hbm_src,
+                          size_t bytes,
+                          size_t alignment,
+                          uint64_t* out_sram_addr) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_sram_addr) {
+    set_last_error("grt_sram_prefetch: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_sram_addr = 0ull;
+  try {
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_dma();
+    }
+    const size_t eff_align = (alignment == 0u) ? 256u : alignment;
+    const gaudirt::AddrRef src_ref(
+        hbm_src.addr, hbm_src.graph_id, hbm_src.patch_id, hbm_src.patch_offset);
+    const gaudirt::SramSlice sl =
+        c.stream.prefetch_to_sram(c.sram, src_ref, bytes, eff_align);
+    if (bytes > 0u) {
+      const grt_operand_span_t rd{hbm_src, bytes};
+      c.track_op_operands(&rd, 1u, nullptr, 0u, c.sram.used());
+    }
+    *out_sram_addr = sl.addr;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 uint64_t grt_context_hbm_allocated_bytes(const grt_context_t* ctx) {
   return (ctx && ctx->impl)
              ? static_cast<uint64_t>(ctx->impl->hbm_allocated_bytes.load(std::memory_order_acquire))
@@ -2874,6 +2937,62 @@ int32_t grt_comm_reduce_scatter_bf16_sum(grt_comm_t* comm,
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
           comm->comm->reduce_scatter(st, s, r, recv_count,
                                      gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_all_reduce_deterministic_fp32(grt_comm_t* comm,
+                                               grt_context_t* ctx,
+                                               grt_addr_t send_addr,
+                                               grt_addr_t recv_addr,
+                                               size_t count,
+                                               uint32_t is_fp32) {
+  if (!comm || !comm->comm) {
+    set_last_error("grt_comm_all_reduce_deterministic_fp32: null comm");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const gaudirt::DType dt = is_fp32 ? gaudirt::DType::FP32 : gaudirt::DType::BF16;
+    const size_t eb = is_fp32 ? 4u : 2u;
+    const size_t bytes =
+        checked_mul_comm_sz(count, eb, "grt_comm_all_reduce_deterministic_fp32");
+    return run_comm_collective(
+        comm, ctx, send_addr, bytes, recv_addr, bytes,
+        /*on_comm_stream=*/false, "grt_comm_all_reduce_deterministic_fp32",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          comm->comm->all_reduce(st, s, r, count, dt, gaudirt::ReduceOp::Sum,
+                                 gaudirt::ReduceMode::DeterministicFp32);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_reduce_scatter_deterministic_fp32(grt_comm_t* comm,
+                                                   grt_context_t* ctx,
+                                                   grt_addr_t send_addr,
+                                                   grt_addr_t recv_addr,
+                                                   size_t recv_count,
+                                                   uint32_t is_fp32) {
+  if (!comm || !comm->comm) {
+    set_last_error("grt_comm_reduce_scatter_deterministic_fp32: null comm");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const gaudirt::DType dt = is_fp32 ? gaudirt::DType::FP32 : gaudirt::DType::BF16;
+    const size_t eb = is_fp32 ? 4u : 2u;
+    const size_t recv_bytes =
+        checked_mul_comm_sz(recv_count, eb, "grt_comm_reduce_scatter_deterministic_fp32");
+    const size_t send_bytes = checked_mul_comm_sz(
+        recv_bytes, comm->comm->world_size(), "grt_comm_reduce_scatter_deterministic_fp32");
+    return run_comm_collective(
+        comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
+        /*on_comm_stream=*/false, "grt_comm_reduce_scatter_deterministic_fp32",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          comm->comm->reduce_scatter(st, s, r, recv_count, dt, gaudirt::ReduceOp::Sum,
+                                     gaudirt::ReduceMode::DeterministicFp32);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);

@@ -50,6 +50,14 @@ class Stream {
   void edma_copy(AddrRef dst, AddrRef src, size_t bytes);
   void edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes);
   void edma_copy_2d(const EdmaCopy2DParams& params);
+  // Allocate an aligned slice in `sram` and asynchronously prefetch `bytes` from HBM
+  // (`hbm_src`) via all 5 Compute EDMA engines (overlaps concurrently with Comm::*_async
+  // RDMA on Comm::stream()). Works identically in Eager, Eager Batch, and Capture.
+  // Fails fast on null/already-SRAM source, cross-device SramArena, or SRAM OOM.
+  SramSlice prefetch_to_sram(SramArena& sram,
+                             AddrRef hbm_src,
+                             size_t bytes,
+                             size_t alignment = 256);
   void barrier();
   // Declare an unconditional logical non-aliasing contract between [a, a + a_bytes)
   // and [b, b + b_bytes). In Capture mode, distinct-domain pairs are validated at

@@ -16,6 +16,11 @@ enum class ReduceOp : uint8_t {
   Sum = 0,
 };
 
+enum class ReduceMode : uint8_t {
+  HardwareNic = 0,       // In-NIC BF16 atomic ADD (default for BF16 > 64 KiB)
+  DeterministicFp32 = 1, // Pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 sum
+};
+
 struct CommConfig {
   uint32_t rank = 0;
   uint32_t world_size = 0;
@@ -90,36 +95,35 @@ class Comm {
   void unregister_buffer(uint64_t dev_addr);
   bool is_registered(uint64_t dev_addr, size_t bytes) const;
 
-  // BF16 Sum AllReduce (`count` total elements; count >= world_size).
-  // Supports in-place (send == recv) on Compute & comm.stream(), or disjoint out-of-place
-  // on Compute streams (Eager & composite GraphExec with PatchSlot hot-patching).
-  // Numerical contract:
-  //   - Within any single all_reduce() call, ALL ranks receive bit-identical BF16 results
-  //     (0 bit diffs across ranks: each partition is reduced on one owning rank and then
-  //     broadcast verbatim to all peers).
-  //   - Across separate runs (e.g., Eager vs GraphExec) for world_size >= 3, hardware
-  //     NIC BF16 ADD reduces (world_size - 1) concurrent peers in network arrival order;
-  //     due to floating-point non-associativity, separate runs may differ by O(1 BF16 ULP
-  //     of operand magnitude). For world_size == 2, reduction order is unique and bit-exact.
+  // Sum AllReduce (`count` total elements; supports DType::BF16 and DType::FP32).
+  //   - `BF16` + `ReduceMode::HardwareNic` (default): `<= 64 KiB` on Compute uses 1-RTT
+  //     Direct-Inbox (red_op=0 + 24-TPC canonical FP32 sum); `> 64 KiB` or `comm.stream()`
+  //     uses In-NIC BF16 ADD (count >= world_size; arrival-order O(1 BF16 ULP) across runs
+  //     for world_size >= 3, 0 bit diffs across ranks within a call).
+  //   - `BF16` + `ReduceMode::DeterministicFp32` or `DType::FP32` (Compute stream only):
+  //     pure RDMA-Write (red_op=0, zero NIC atomic RMW contention) + 24-TPC strictly
+  //     ascending-rank [0..world_size-1] FP32 accumulation -> bit-identical across all
+  //     ranks, runs, Eager, GraphExec, and PatchSlot replays (works for any count >= 1).
   void all_reduce(Stream& stream,
                   AddrRef send,
                   AddrRef recv,
                   size_t count,
                   DType dtype = DType::BF16,
-                  ReduceOp op = ReduceOp::Sum);
+                  ReduceOp op = ReduceOp::Sum,
+                  ReduceMode mode = ReduceMode::HardwareNic);
 
-  // BF16 Sum ReduceScatter (`send` holds world_size * recv_count elements; `recv` receives
-  // this rank's reduced `recv_count`-element shard).
-  // Supports canonical in-place (recv == send + rank * recv_count * elem_bytes) on Compute
-  // & comm.stream(), or disjoint out-of-place on Compute streams (Eager & Capture).
-  // Numerical contract: for world_size >= 3, concurrent peer hardware NIC BF16 ADD executes
-  // in network arrival order (O(1 BF16 ULP of operand magnitude) variance across runs).
+  // Sum ReduceScatter (`send` holds world_size * recv_count elements; `recv` receives
+  // this rank's reduced `recv_count`-element shard; supports DType::BF16 and DType::FP32).
+  //   - `BF16` + `ReduceMode::HardwareNic` (default): In-NIC BF16 ADD on Compute or comm.stream().
+  //   - `BF16` + `ReduceMode::DeterministicFp32` or `DType::FP32` (Compute stream only):
+  //     pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 reduction.
   void reduce_scatter(Stream& stream,
                       AddrRef send,
                       AddrRef recv,
                       size_t recv_count,
                       DType dtype = DType::BF16,
-                      ReduceOp op = ReduceOp::Sum);
+                      ReduceOp op = ReduceOp::Sum,
+                      ReduceMode mode = ReduceMode::HardwareNic);
 
   // AllGather (`send` holds `send_bytes` bytes; `recv` receives `world_size * send_bytes`
   // bytes ordered by rank). Pure byte transport; supports canonical in-place

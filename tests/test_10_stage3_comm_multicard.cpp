@@ -1485,6 +1485,441 @@ int main(int argc, char** argv) {
           world_comm->unregister_buffer(d_src.addr());
           world_comm->unregister_buffer(d_dst.addr());
         }
+
+        // =====================================================================
+        // 5. D1.2b: Pure RDMA-Write (red_op=0) + 24-TPC Deterministic FP32
+        //    Reduction (BF16 DeterministicFp32 + Native FP32, Eager + Graph +
+        //    PatchSlot) & RDMA-Window SRAM Weight Prefetch (Stream::prefetch_to_sram)
+        // =====================================================================
+        {
+          if (rank == 0) {
+            std::printf("\n[5] D1.2b: Pure RDMA-Write Deterministic FP32 Reduction & RDMA-Window SRAM Prefetch...\n");
+          }
+          // 5a. Bit-exact determinism across ALL ranks, 10 runs, Eager vs Graph vs PatchSlot
+          //     for both BF16 DeterministicFp32 and native FP32 (including count=1 < W and odd sizes!).
+          auto run_det_ar_case = [&](DType dt, size_t count, const char* label) {
+            const size_t eb = dtype_size(dt);
+            const size_t bytes = count * eb;
+            Buffer d_sA = dev.alloc_hbm(std::max<size_t>(bytes, 256u), 256u);
+            Buffer d_rA = dev.alloc_hbm(std::max<size_t>(bytes, 256u), 256u);
+            Buffer d_sB = dev.alloc_hbm(std::max<size_t>(bytes, 256u), 256u);
+            Buffer d_rB = dev.alloc_hbm(std::max<size_t>(bytes, 256u), 256u);
+            world_comm->register_buffer(d_rA.addr(), d_rA.size);
+            world_comm->register_buffer(d_rB.addr(), d_rB.size);
+
+            auto make_val = [&](uint32_t r, size_t i, float scale) -> float {
+              // Non-trivial signed magnitudes designed to trigger floating-point non-associativity
+              // if reduction order ever varied across ranks or runs!
+              const int64_t h = static_cast<int64_t>((r + 1u) * 2654435761ull ^ (i * 40503ull));
+              const float sign = ((r + i) & 1u) ? -1.0f : 1.0f;
+              const float base = static_cast<float>((h & 0xFFFF) - 32768) * 1.25e-4f;
+              const float giant = ((r == 0u) ? 64.0f : (r == 1u ? -64.0f : 0.0f)) * scale;
+              return giant + sign * base * scale;
+            };
+
+            if (dt == DType::BF16) {
+              std::vector<uint16_t> h_sA(count), h_sB(count), expA(count), expB(count);
+              for (size_t i = 0; i < count; ++i) {
+                h_sA[i] = f32_to_bf16(make_val(rank, i, 1.0f));
+                h_sB[i] = f32_to_bf16(make_val(rank, i, 1.75f));
+                float accA = 0.0f, accB = 0.0f;
+                for (uint32_t r = 0u; r < W; ++r) {
+                  accA += bf16_to_f32(f32_to_bf16(make_val(r, i, 1.0f)));
+                  accB += bf16_to_f32(f32_to_bf16(make_val(r, i, 1.75f)));
+                }
+                expA[i] = f32_to_bf16(accA);
+                expB[i] = f32_to_bf16(accB);
+              }
+              dev.copy_h2d(d_sA.addr(), h_sA.data(), bytes);
+              dev.copy_h2d(d_sB.addr(), h_sB.data(), bytes);
+
+              // Eager OOP + Eager in-place (10 runs -> 0 bit diffs!)
+              std::vector<uint16_t> got(count);
+              for (int rep = 0; rep < 10; ++rep) {
+                dev.memset_u32(d_rA.addr(), 0x7FC07FC0u, d_rA.size);
+                world_oob.barrier(rank);
+                world_comm->all_reduce(compute, d_sA.addr(), d_rA.addr(), count,
+                                       DType::BF16, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+                compute.sync();
+                dev.copy_d2h(got.data(), d_rA.addr(), bytes);
+                for (size_t i = 0; i < count; ++i) {
+                  if (got[i] != expA[i]) {
+                    throw std::runtime_error(std::string("5a BF16 OOP bit diff in ") + label +
+                                             " rep=" + std::to_string(rep) + " i=" + std::to_string(i));
+                  }
+                }
+              }
+              // In-place Eager
+              dev.copy_h2d(d_rA.addr(), h_sA.data(), bytes);
+              world_oob.barrier(rank);
+              world_comm->all_reduce(compute, d_rA.addr(), d_rA.addr(), count,
+                                     DType::BF16, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+              compute.sync();
+              dev.copy_d2h(got.data(), d_rA.addr(), bytes);
+              for (size_t i = 0; i < count; ++i) {
+                if (got[i] != expA[i]) {
+                  throw std::runtime_error(std::string("5a BF16 IP bit diff in ") + label);
+                }
+              }
+              // Captured GraphExec with PatchSlot A -> B
+              compute.begin_capture();
+              AddrRef ps = compute.param_addr(d_sA.addr());
+              AddrRef pr = compute.param_addr(d_rA.addr());
+              world_comm->all_reduce(compute, ps, pr, count, DType::BF16, ReduceOp::Sum,
+                                     ReduceMode::DeterministicFp32);
+              GraphExec g = compute.end_capture();
+              dev.memset_u32(d_rA.addr(), 0x7FC07FC0u, d_rA.size);
+              dev.memset_u32(d_rB.addr(), 0x7FC07FC0u, d_rB.size);
+              world_oob.barrier(rank);
+              g.set_addr(ps, d_sA.addr());
+              g.set_addr(pr, d_rA.addr());
+              compute.launch(g);
+              g.set_addr(ps, d_sB.addr());
+              g.set_addr(pr, d_rB.addr());
+              compute.launch(g);
+              compute.sync();
+              dev.copy_d2h(got.data(), d_rA.addr(), bytes);
+              for (size_t i = 0; i < count; ++i) {
+                if (got[i] != expA[i]) {
+                  throw std::runtime_error(std::string("5a BF16 Graph A bit diff in ") + label);
+                }
+              }
+              dev.copy_d2h(got.data(), d_rB.addr(), bytes);
+              for (size_t i = 0; i < count; ++i) {
+                if (got[i] != expB[i]) {
+                  throw std::runtime_error(std::string("5a BF16 Graph B bit diff in ") + label);
+                }
+              }
+            } else {
+              std::vector<float> h_sA(count), h_sB(count), expA(count), expB(count);
+              for (size_t i = 0; i < count; ++i) {
+                h_sA[i] = make_val(rank, i, 1.0f);
+                h_sB[i] = make_val(rank, i, 1.75f);
+                float accA = 0.0f, accB = 0.0f;
+                for (uint32_t r = 0u; r < W; ++r) {
+                  accA += make_val(r, i, 1.0f);
+                  accB += make_val(r, i, 1.75f);
+                }
+                expA[i] = accA;
+                expB[i] = accB;
+              }
+              dev.copy_h2d(d_sA.addr(), h_sA.data(), bytes);
+              dev.copy_h2d(d_sB.addr(), h_sB.data(), bytes);
+              std::vector<float> got(count);
+              for (int rep = 0; rep < 10; ++rep) {
+                dev.memset_u32(d_rA.addr(), 0x7FC00000u, d_rA.size);
+                world_oob.barrier(rank);
+                world_comm->all_reduce(compute, d_sA.addr(), d_rA.addr(), count,
+                                       DType::FP32, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+                compute.sync();
+                dev.copy_d2h(got.data(), d_rA.addr(), bytes);
+                for (size_t i = 0; i < count; ++i) {
+                  uint32_t gb = 0, eb_bits = 0;
+                  std::memcpy(&gb, &got[i], 4u);
+                  std::memcpy(&eb_bits, &expA[i], 4u);
+                  if (gb != eb_bits) {
+                    throw std::runtime_error(std::string("5a FP32 OOP bit diff in ") + label +
+                                             " rep=" + std::to_string(rep) + " i=" + std::to_string(i));
+                  }
+                }
+              }
+              // Captured GraphExec PatchSlot A -> B
+              compute.begin_capture();
+              AddrRef ps = compute.param_addr(d_sA.addr());
+              AddrRef pr = compute.param_addr(d_rA.addr());
+              world_comm->all_reduce(compute, ps, pr, count, DType::FP32, ReduceOp::Sum,
+                                     ReduceMode::DeterministicFp32);
+              GraphExec g = compute.end_capture();
+              dev.memset_u32(d_rA.addr(), 0x7FC00000u, d_rA.size);
+              dev.memset_u32(d_rB.addr(), 0x7FC00000u, d_rB.size);
+              world_oob.barrier(rank);
+              g.set_addr(ps, d_sA.addr());
+              g.set_addr(pr, d_rA.addr());
+              compute.launch(g);
+              g.set_addr(ps, d_sB.addr());
+              g.set_addr(pr, d_rB.addr());
+              compute.launch(g);
+              compute.sync();
+              dev.copy_d2h(got.data(), d_rA.addr(), bytes);
+              for (size_t i = 0; i < count; ++i) {
+                uint32_t gb = 0, eb_bits = 0;
+                std::memcpy(&gb, &got[i], 4u);
+                std::memcpy(&eb_bits, &expA[i], 4u);
+                if (gb != eb_bits) {
+                  throw std::runtime_error(std::string("5a FP32 Graph A bit diff in ") + label);
+                }
+              }
+              dev.copy_d2h(got.data(), d_rB.addr(), bytes);
+              for (size_t i = 0; i < count; ++i) {
+                uint32_t gb = 0, eb_bits = 0;
+                std::memcpy(&gb, &got[i], 4u);
+                std::memcpy(&eb_bits, &expB[i], 4u);
+                if (gb != eb_bits) {
+                  throw std::runtime_error(std::string("5a FP32 Graph B bit diff in ") + label);
+                }
+              }
+            }
+            world_comm->unregister_buffer(d_rA.addr());
+            world_comm->unregister_buffer(d_rB.addr());
+            world_oob.barrier(rank);
+            if (rank == 0) {
+              std::printf("  [PASS] 5a. %s (0 bit diffs across %u ranks x 10 runs + Graph PatchSlot)\n",
+                          label, W);
+            }
+          };
+
+          run_det_ar_case(DType::FP32, 1u, "AR FP32 scalar count=1 (<W)");
+          run_det_ar_case(DType::BF16, 1u, "AR BF16 DetFp32 scalar count=1 (<W)");
+          run_det_ar_case(DType::FP32, 131u, "AR FP32 unaligned count=131");
+          run_det_ar_case(DType::BF16, 65536u, "AR BF16 DetFp32 128 KiB");
+          run_det_ar_case(DType::FP32, 65536u, "AR FP32 256 KiB");
+          run_det_ar_case(DType::BF16, 1048576u, "AR BF16 DetFp32 2 MiB");
+
+          // 5b. Deterministic FP32 ReduceScatter (BF16 + FP32, OOP + in-place + Graph)
+          for (DType dt : {DType::BF16, DType::FP32}) {
+            const size_t recv_cnt = 16384u + 13u;
+            const size_t eb = dtype_size(dt);
+            const size_t full_cnt = recv_cnt * W;
+            Buffer d_s = dev.alloc_hbm(full_cnt * eb, 256u);
+            Buffer d_r = dev.alloc_hbm(recv_cnt * eb, 256u);
+            if (dt == DType::BF16) {
+              std::vector<uint16_t> hs(full_cnt), exp(recv_cnt), got(recv_cnt);
+              for (size_t i = 0; i < full_cnt; ++i) {
+                hs[i] = f32_to_bf16(static_cast<float>((rank + 1u) * 0.25f) +
+                                    static_cast<float>((i % 31u)) * 0.03125f);
+              }
+              for (size_t i = 0; i < recv_cnt; ++i) {
+                float acc = 0.0f;
+                const size_t idx = rank * recv_cnt + i;
+                for (uint32_t r = 0u; r < W; ++r) {
+                  acc += bf16_to_f32(f32_to_bf16(static_cast<float>((r + 1u) * 0.25f) +
+                                                 static_cast<float>((idx % 31u)) * 0.03125f));
+                }
+                exp[i] = f32_to_bf16(acc);
+              }
+              dev.copy_h2d(d_s.addr(), hs.data(), full_cnt * eb);
+              world_oob.barrier(rank);
+              world_comm->reduce_scatter(compute, d_s.addr(), d_r.addr(), recv_cnt,
+                                         DType::BF16, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+              compute.sync();
+              dev.copy_d2h(got.data(), d_r.addr(), recv_cnt * eb);
+              for (size_t i = 0; i < recv_cnt; ++i) {
+                if (got[i] != exp[i]) throw std::runtime_error("5b RS BF16 DetFp32 bit diff");
+              }
+            } else {
+              std::vector<float> hs(full_cnt), exp(recv_cnt), got(recv_cnt);
+              for (size_t i = 0; i < full_cnt; ++i) {
+                hs[i] = static_cast<float>(rank + 1u) * 0.375f - static_cast<float>(i % 29u) * 0.1f;
+              }
+              for (size_t i = 0; i < recv_cnt; ++i) {
+                float acc = 0.0f;
+                const size_t idx = rank * recv_cnt + i;
+                for (uint32_t r = 0u; r < W; ++r) {
+                  acc += static_cast<float>(r + 1u) * 0.375f - static_cast<float>(idx % 29u) * 0.1f;
+                }
+                exp[i] = acc;
+              }
+              dev.copy_h2d(d_s.addr(), hs.data(), full_cnt * eb);
+              world_oob.barrier(rank);
+              world_comm->reduce_scatter(compute, d_s.addr(), d_r.addr(), recv_cnt,
+                                         DType::FP32, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+              compute.sync();
+              dev.copy_d2h(got.data(), d_r.addr(), recv_cnt * eb);
+              for (size_t i = 0; i < recv_cnt; ++i) {
+                uint32_t gb = 0, eb_bits = 0;
+                std::memcpy(&gb, &got[i], 4u);
+                std::memcpy(&eb_bits, &exp[i], 4u);
+                if (gb != eb_bits) throw std::runtime_error("5b RS FP32 bit diff");
+              }
+            }
+          }
+          world_oob.barrier(rank);
+          if (rank == 0) {
+            std::printf("  [PASS] 5b. ReduceScatter DeterministicFp32 (BF16 + FP32, 0 bit diffs)\n");
+          }
+
+          // 5c. Benchmark HardwareNic BF16 vs DeterministicFp32 BF16 vs FP32
+          {
+            constexpr size_t kMaxB = 16u * 1024u * 1024u;
+            Buffer d_b = dev.alloc_hbm(kMaxB, 256u);
+            dev.memset_u32(d_b.addr(), 0u, kMaxB);
+            world_comm->register_buffer(d_b.addr(), d_b.size);
+            auto bench_ar = [&](const char* lbl, auto&& fn) {
+              constexpr int kWarm = 5, kIters = 15;
+              for (int i = 0; i < kWarm; ++i) fn();
+              compute.sync();
+              world_oob.barrier(rank);
+              const auto t0 = std::chrono::steady_clock::now();
+              for (int i = 0; i < kIters; ++i) fn();
+              compute.sync();
+              const auto t1 = std::chrono::steady_clock::now();
+              world_oob.barrier(rank);
+              if (rank == 0) {
+                const double us = std::chrono::duration<double>(t1 - t0).count() * 1e6 / kIters;
+                std::printf("  [PERF] %-36s %7.1f us\n", lbl, us);
+              }
+            };
+            for (size_t sz : {size_t(65536u), size_t(524288u), size_t(4194304u), size_t(16777216u)}) {
+              const std::string tag = std::to_string(sz / 1024u) + " KiB";
+              bench_ar(("AR BF16 HardwareNic   " + tag).c_str(), [&]() {
+                world_comm->all_reduce(compute, d_b.addr(), d_b.addr(), sz / 2u,
+                                       DType::BF16, ReduceOp::Sum, ReduceMode::HardwareNic);
+              });
+              bench_ar(("AR BF16 DetFp32 (r0)  " + tag).c_str(), [&]() {
+                world_comm->all_reduce(compute, d_b.addr(), d_b.addr(), sz / 2u,
+                                       DType::BF16, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+              });
+              bench_ar(("AR FP32 DetFp32 (r0)  " + tag).c_str(), [&]() {
+                world_comm->all_reduce(compute, d_b.addr(), d_b.addr(), sz / 4u,
+                                       DType::FP32, ReduceOp::Sum, ReduceMode::DeterministicFp32);
+              });
+            }
+            world_comm->unregister_buffer(d_b.addr());
+          }
+
+          // 5d. RDMA-Window SRAM Weight Prefetch:
+          //     all_reduce_async(x) || prefetch_to_sram(sram, w_hbm) -> wait -> gemm(x, w_sram, out)
+          {
+            SramArena sram = dev.sram_arena();
+            // Fail-fast guards (null src, already-in-SRAM src, OOM with zero leak)
+            {
+              bool threw_null = false, threw_sram = false, threw_oom = false;
+              const size_t m0 = sram.mark();
+              try {
+                (void)compute.prefetch_to_sram(sram, AddrRef(0ull), 4096u);
+              } catch (const std::invalid_argument&) { threw_null = true; }
+              try {
+                (void)compute.prefetch_to_sram(sram, AddrRef(sram.base()), 4096u);
+              } catch (const std::invalid_argument&) { threw_sram = true; }
+              try {
+                (void)compute.prefetch_to_sram(sram, AddrRef(0x10000000ull), sram.capacity() + 256u);
+              } catch (const std::runtime_error&) { threw_oom = true; }
+              if (!threw_null || !threw_sram || !threw_oom || sram.used() != m0) {
+                throw std::runtime_error("5d: prefetch_to_sram fail-fast guards failed");
+              }
+            }
+
+            // Real workload: M=1024, K=2048, N=2048 BF16 (x = 4 MiB AR, W = 8 MiB SRAM prefetch)
+            constexpr uint32_t M = 1024u, K = 2048u, N = 2048u;
+            const size_t x_elems = size_t(M) * K;
+            const size_t w_elems = size_t(K) * N;
+            const size_t y_elems = size_t(M) * N;
+            Buffer d_x_orig = dev.alloc_hbm(x_elems * 2u, 256u);
+            Buffer d_x_seq  = dev.alloc_hbm(x_elems * 2u, 256u);
+            Buffer d_x_ovl  = dev.alloc_hbm(x_elems * 2u, 256u);
+            Buffer d_w_hbm  = dev.alloc_hbm(w_elems * 2u, 256u);
+            Buffer d_y_ref  = dev.alloc_hbm(y_elems * 2u, 256u);
+            Buffer d_y_eag  = dev.alloc_hbm(y_elems * 2u, 256u);
+            Buffer d_y_grp  = dev.alloc_hbm(y_elems * 2u, 256u);
+            world_comm->register_buffer(d_x_seq.addr(), d_x_seq.size);
+            world_comm->register_buffer(d_x_ovl.addr(), d_x_ovl.size);
+
+            std::vector<uint16_t> hx(x_elems), hw(w_elems);
+            for (size_t i = 0; i < x_elems; ++i) {
+              hx[i] = f32_to_bf16(0.01f * static_cast<float>(((i + rank * 7u) % 19u) - 9));
+            }
+            for (size_t i = 0; i < w_elems; ++i) {
+              hw[i] = f32_to_bf16(0.01f * static_cast<float>(((i * 3u) % 17u) - 8));
+            }
+            dev.copy_h2d(d_x_orig.addr(), hx.data(), d_x_orig.size);
+            dev.copy_h2d(d_w_hbm.addr(), hw.data(), d_w_hbm.size);
+
+            GemmParams gp_hbm{};
+            gp_hbm.addr_a = d_x_seq.addr();
+            gp_hbm.addr_b = d_w_hbm.addr();
+            gp_hbm.addr_c = d_y_ref.addr();
+            gp_hbm.M = M; gp_hbm.N = N; gp_hbm.K = K;
+            gp_hbm.dtype_in = DType::BF16; gp_hbm.dtype_out = DType::BF16;
+            gp_hbm.trans_b = true;
+
+            // Reference: sequential AR -> HBM GEMM
+            compute.edma_copy(d_x_seq.addr(), d_x_orig.addr(), d_x_orig.size);
+            world_oob.barrier(rank);
+            world_comm->all_reduce(compute, d_x_seq.addr(), d_x_seq.addr(), x_elems,
+                                   DType::BF16, ReduceOp::Sum);
+            compute.gemm(gp_hbm);
+            compute.sync();
+
+            // Eager overlapped: all_reduce_async(x) || prefetch_to_sram(w) -> wait -> SRAM GEMM
+            compute.edma_copy(d_x_ovl.addr(), d_x_orig.addr(), d_x_orig.size);
+            world_oob.barrier(rank);
+            const size_t sram_m = sram.mark();
+            Event ev_ar = world_comm->all_reduce_async(
+                compute, d_x_ovl.addr(), d_x_ovl.addr(), x_elems, DType::BF16, ReduceOp::Sum);
+            SramSlice w_sram = compute.prefetch_to_sram(sram, d_w_hbm.addr(), d_w_hbm.size);
+            compute.wait(ev_ar);
+            GemmParams gp_sram = gp_hbm;
+            gp_sram.addr_a = d_x_ovl.addr();
+            gp_sram.addr_b = w_sram.addr;
+            gp_sram.addr_c = d_y_eag.addr();
+            compute.gemm(gp_sram);
+            compute.sync();
+            sram.restore(sram_m);
+
+            // Fork-Join single GraphExec capture: all_reduce_async || prefetch_to_sram -> wait -> SRAM GEMM
+            compute.begin_capture();
+            Event ev_g = world_comm->all_reduce_async(
+                compute, d_x_ovl.addr(), d_x_ovl.addr(), x_elems, DType::BF16, ReduceOp::Sum);
+            SramSlice wg_sram = compute.prefetch_to_sram(sram, d_w_hbm.addr(), d_w_hbm.size);
+            compute.wait(ev_g);
+            GemmParams gp_g = gp_hbm;
+            gp_g.addr_a = d_x_ovl.addr();
+            gp_g.addr_b = wg_sram.addr;
+            gp_g.addr_c = d_y_grp.addr();
+            compute.gemm(gp_g);
+            GraphExec g_ovl = compute.end_capture();
+            sram.restore(sram_m);
+
+            compute.edma_copy(d_x_ovl.addr(), d_x_orig.addr(), d_x_orig.size);
+            world_oob.barrier(rank);
+            compute.launch(g_ovl);
+            compute.sync();
+
+            std::vector<uint16_t> y_ref(y_elems), y_eag(y_elems), y_grp(y_elems);
+            dev.copy_d2h(y_ref.data(), d_y_ref.addr(), d_y_ref.size);
+            dev.copy_d2h(y_eag.data(), d_y_eag.addr(), d_y_eag.size);
+            dev.copy_d2h(y_grp.data(), d_y_grp.addr(), d_y_grp.size);
+            // For W==2 exact; for W>=3 In-NIC BF16 arrival order allows <= 1 ULP on x before GEMM.
+            check_bf16_near_exact(y_ref, y_eag, W <= 2u ? 0.0 : 2e-2, W <= 2u ? 0.0 : 2e-2,
+                                  "5d Eager AR||SRAM-Prefetch->GEMM");
+            check_bf16_near_exact(y_ref, y_grp, W <= 2u ? 0.0 : 2e-2, W <= 2u ? 0.0 : 2e-2,
+                                  "5d Graph AR||SRAM-Prefetch->GEMM");
+
+            // Uninstrumented ABBA timing: Sequential (AR -> HBM GEMM) vs Overlapped Graph (AR || SRAM Prefetch -> SRAM GEMM)
+            compute.begin_capture();
+            world_comm->all_reduce(compute, d_x_seq.addr(), d_x_seq.addr(), x_elems,
+                                   DType::BF16, ReduceOp::Sum);
+            compute.gemm(gp_hbm);
+            GraphExec g_seq = compute.end_capture();
+
+            dev.memset_u32(d_x_seq.addr(), 0u, d_x_seq.size);
+            dev.memset_u32(d_x_ovl.addr(), 0u, d_x_ovl.size);
+            auto time_graph = [&](GraphExec& gr) {
+              for (int i = 0; i < 5; ++i) compute.launch(gr);
+              compute.sync();
+              world_oob.barrier(rank);
+              const auto t0 = std::chrono::steady_clock::now();
+              for (int i = 0; i < 20; ++i) compute.launch(gr);
+              compute.sync();
+              const auto t1 = std::chrono::steady_clock::now();
+              world_oob.barrier(rank);
+              return std::chrono::duration<double>(t1 - t0).count() * 1e6 / 20.0;
+            };
+            const double seq_a = time_graph(g_seq);
+            const double ovl_b1 = time_graph(g_ovl);
+            const double ovl_b2 = time_graph(g_ovl);
+            const double seq_a2 = time_graph(g_seq);
+            if (rank == 0) {
+              const double seq_us = 0.5 * (seq_a + seq_a2);
+              const double ovl_us = 0.5 * (ovl_b1 + ovl_b2);
+              std::printf("  [PASS] 5d. RDMA-Window SRAM Prefetch (Eager + Graph verified; "
+                          "ABBA seq=%.1f us vs AR||SRAM-Prefetch=%.1f us)\n",
+                          seq_us, ovl_us);
+            }
+            world_comm->unregister_buffer(d_x_seq.addr());
+            world_comm->unregister_buffer(d_x_ovl.addr());
+          }
+        }
       } catch (...) {
         thread_err[rank] = std::current_exception();
         world_oob.abort();

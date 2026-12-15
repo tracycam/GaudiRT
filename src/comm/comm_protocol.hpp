@@ -209,12 +209,11 @@ inline uint32_t count_striped_wqes(size_t total_bytes, int max_links,
   return total;
 }
 
-// Partition `count` BF16 elements (count >= world_size, world_size in [2, 8]) into
-// `world_size` non-empty byte slices [off[r], off[r] + len[r]).
-// Aligns the first (world_size - 1) split boundaries to 128B when total_bytes >= 128 * world_size
-// for optimal HBM/NIC burst alignment; falls back to even element splits for small messages.
-inline void split_chunks_bf16(size_t count, uint32_t world_size,
-                              size_t off[8], size_t len[8]) {
+// Partition `count` elements of `elem_bytes` (2 or 4) across `world_size` ranks in [2, 8].
+// Aligns the first (world_size - 1) boundaries to 128B when total_bytes >= 128 * world_size.
+// Supports arbitrary count >= 1 (including count < world_size, where trailing ranks get 0 bytes).
+inline void split_chunks_typed(size_t count, size_t elem_bytes, uint32_t world_size,
+                               size_t off[8], size_t len[8]) {
   for (uint32_t r = 0u; r < 8u; ++r) {
     off[r] = 0u;
     len[r] = 0u;
@@ -223,15 +222,14 @@ inline void split_chunks_bf16(size_t count, uint32_t world_size,
     throw std::invalid_argument(
         "Comm: world_size must be in [2, 8] (got " + std::to_string(world_size) + ")");
   }
-  if (count < world_size) {
-    throw std::invalid_argument(
-        "Comm::all_reduce(BF16): count must be >= world_size (" +
-        std::to_string(world_size) + ", got " + std::to_string(count) + ")");
+  if (elem_bytes != 2u && elem_bytes != 4u) {
+    throw std::invalid_argument("Comm: split_chunks_typed supports 2B or 4B elements only");
   }
-  if (count > std::numeric_limits<size_t>::max() / 2u) {
-    throw std::invalid_argument("Comm::all_reduce(BF16): count overflows byte size");
+  if (count == 0u) return;
+  if (count > std::numeric_limits<size_t>::max() / elem_bytes) {
+    throw std::invalid_argument("Comm::all_reduce: count overflows byte size");
   }
-  const size_t total_bytes = count * 2u;
+  const size_t total_bytes = count * elem_bytes;
   if (total_bytes >= 128u * static_cast<size_t>(world_size)) {
     size_t chunk = (total_bytes / world_size) & ~size_t(127u);
     if (chunk == 0u) chunk = 128u;
@@ -250,10 +248,26 @@ inline void split_chunks_bf16(size_t count, uint32_t world_size,
     for (uint32_t r = 0u; r < world_size; ++r) {
       const size_t elems = q + (r < rem ? 1u : 0u);
       off[r] = cur;
-      len[r] = elems * 2u;
+      len[r] = elems * elem_bytes;
       cur += len[r];
     }
   }
+}
+
+// Partition `count` BF16 elements (count >= world_size, world_size in [2, 8]) into
+// `world_size` non-empty byte slices [off[r], off[r] + len[r]).
+inline void split_chunks_bf16(size_t count, uint32_t world_size,
+                              size_t off[8], size_t len[8]) {
+  if (world_size < 2u || world_size > 8u) {
+    throw std::invalid_argument(
+        "Comm: world_size must be in [2, 8] (got " + std::to_string(world_size) + ")");
+  }
+  if (count < world_size) {
+    throw std::invalid_argument(
+        "Comm::all_reduce(BF16): count must be >= world_size (" +
+        std::to_string(world_size) + ", got " + std::to_string(count) + ")");
+  }
+  split_chunks_typed(count, 2u, world_size, off, len);
 }
 
 // Split `count` BF16 elements (count >= 2, even) into two non-empty halves [0, h0) and [h0, N).

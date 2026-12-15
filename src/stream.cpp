@@ -2258,6 +2258,46 @@ void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
                                             s.dev.props().sram_base, s.dev.props().sram_size), {});
 }
 
+SramSlice Stream::prefetch_to_sram(SramArena& sram,
+                                   AddrRef hbm_src,
+                                   size_t bytes,
+                                   size_t alignment) {
+  auto& s = require_live(impl_);
+  if (s.kind != StreamKind::Compute) {
+    throw std::logic_error("Stream::prefetch_to_sram() requires a Compute stream");
+  }
+  if (alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
+    throw std::invalid_argument("Stream::prefetch_to_sram(): alignment must be a power of two");
+  }
+  const uint64_t sram_base = s.dev.props().sram_base;
+  const uint64_t sram_end = sram_base + static_cast<uint64_t>(s.dev.props().sram_size);
+  if (sram.base() < sram_base || sram.base() + sram.capacity() > sram_end) {
+    throw std::invalid_argument(
+        "Stream::prefetch_to_sram(): SramArena does not belong to this Stream's Device");
+  }
+  if (bytes == 0u) {
+    return SramSlice{sram.base() + sram.used(), 0u};
+  }
+  if (!hbm_src.is_patched()) {
+    if (hbm_src.addr == 0u) {
+      throw std::invalid_argument("Stream::prefetch_to_sram(): null source address");
+    }
+    if (hbm_src.addr >= sram_base && hbm_src.addr < sram_end) {
+      throw std::invalid_argument(
+          "Stream::prefetch_to_sram(): source address is already in on-chip SRAM");
+    }
+  }
+  const size_t saved_mark = sram.mark();
+  SramSlice dst = sram.alloc(bytes, alignment);
+  try {
+    edma_copy(AddrRef(dst.addr), hbm_src, bytes);
+  } catch (...) {
+    sram.restore(saved_mark);
+    throw;
+  }
+  return dst;
+}
+
 void Stream::barrier() {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {
@@ -2697,8 +2737,9 @@ void Stream::launch(const GraphExec& exec) {
           s_bytes = sd.cur_send_bytes.data();
           r_bytes = sd.cur_recv_bytes.data();
         }
+        const bool recv_is_patched = step.comm_step.recv.is_patched();
         const bool can_cache_vas =
-            !is_patched_comm && !(step.comm_step.kind == CommOpKind::AllToAllV && is_dynamic_slice);
+            !recv_is_patched && !(step.comm_step.kind == CommOpKind::AllToAllV && is_dynamic_slice);
         const bool allow_dyn_va =
             !is_patched_comm || (step.comm_step.kind == CommOpKind::AllToAllV);
         ev_comm = CommInternalAccess::enqueue_comm_v_step_async(

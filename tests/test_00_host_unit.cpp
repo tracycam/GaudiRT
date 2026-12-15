@@ -3168,6 +3168,57 @@ int main() {
     }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange) ===\n");
+  // ---------------------------------------------------------------------------
+  // 15. D1.2b: split_chunks_typed (BF16/FP32 including count < W) &
+  //     emit_comm_reduce_2d_vliw direct Gaudi2 VLIW kernel validation
+  // ---------------------------------------------------------------------------
+  {
+    std::printf("[15] D1.2b: split_chunks_typed & emit_comm_reduce_2d_vliw...\n");
+    // (a) count < world_size (e.g. 1-element scalar FP32 allreduce on W=4)
+    {
+      size_t off[8]{}, len[8]{};
+      detail::split_chunks_typed(/*count=*/1u, /*elem_bytes=*/4u, /*world_size=*/4u, off, len);
+      CHECK(off[0] == 0u && len[0] == 4u &&
+            off[1] == 4u && len[1] == 0u &&
+            off[2] == 4u && len[2] == 0u &&
+            off[3] == 4u && len[3] == 0u);
+    }
+    // (b) 128B-aligned large split for BF16 & FP32
+    for (size_t eb : {size_t(2u), size_t(4u)}) {
+      for (uint32_t ws = 2u; ws <= 8u; ++ws) {
+        size_t off[8]{}, len[8]{};
+        const size_t cnt = 131072u + 7u;
+        detail::split_chunks_typed(cnt, eb, ws, off, len);
+        size_t sum = 0u;
+        for (uint32_t r = 0u; r < ws; ++r) {
+          CHECK(off[r] == sum);
+          CHECK((len[r] % eb) == 0u);
+          if (r + 1u < ws) CHECK((len[r] % 128u) == 0u);
+          sum += len[r];
+        }
+        CHECK(sum == cnt * eb);
+      }
+    }
+    // (c) emit_comm_reduce_2d_vliw produces valid 32B-aligned raw .text for BF16 & FP32 (W=2..8)
+    for (DType dt : {DType::BF16, DType::FP32}) {
+      for (uint32_t ws = 2u; ws <= 8u; ++ws) {
+        const auto code = detail::emit_comm_reduce_2d_vliw(dt, ws);
+        CHECK(!code.empty() && (code.size() % 32u) == 0u);
+      }
+    }
+    auto throws_inv = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+    };
+    CHECK(throws_inv([] { (void)detail::emit_comm_reduce_2d_vliw(DType::INT32, 4u); }));
+    CHECK(throws_inv([] { (void)detail::emit_comm_reduce_2d_vliw(DType::BF16, 1u); }));
+    CHECK(throws_inv([] { (void)detail::emit_comm_reduce_2d_vliw(DType::FP32, 9u); }));
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce) ===\n");
   return 0;
 }

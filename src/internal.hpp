@@ -351,6 +351,7 @@ struct InflightTicket {
 struct QuarantinedStream {
   Buffer ring;
   Buffer hbm_ring;
+  std::vector<Buffer> extra_bufs;
   std::vector<InflightTicket> tickets;
 };
 
