@@ -613,7 +613,6 @@ void slice_copy_dynamic(Stream& stream, KernelCache& cache,
 
   const uint64_t src_bytes = static_cast<uint64_t>(src_rows) * row_bytes;
   const uint64_t dst_bytes = static_cast<uint64_t>(dst_rows) * row_bytes;
-  const uint64_t min_bytes = std::min(src_bytes, dst_bytes);
   const size_t off_bytes = offset_is_i64 ? 8u : 4u;
   const size_t sz_bytes = size_is_i64 ? 8u : 4u;
   stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), src, static_cast<size_t>(src_bytes));
@@ -624,10 +623,11 @@ void slice_copy_dynamic(Stream& stream, KernelCache& cache,
   const auto plan = detail::plan_slice_copy_dynamic(row_bytes, dst_aligned);
 
   const TpcKernel& kern = cache.load_aot("common/slice_copy_dynamic");
+  // Row count is loaded from device memory (`size_dev`), so actual HBM traffic is runtime-dynamic.
   const TensorDesc src_desc =
-      TensorDesc::read(src, DType::UINT8, {row_bytes, src_rows}).with_accessed_bytes(min_bytes);
+      TensorDesc::read(src, DType::UINT8, {row_bytes, src_rows}).with_dynamic_unknown_bytes();
   const TensorDesc dst_desc =
-      TensorDesc::read_write(dst, DType::UINT8, {row_bytes, dst_rows}).with_accessed_bytes(min_bytes);
+      TensorDesc::read_write(dst, DType::UINT8, {row_bytes, dst_rows}).with_dynamic_unknown_bytes();
   const TensorDesc off_desc =
       TensorDesc::read(offset_dev, DType::INT32, {offset_is_i64 ? 2u : 1u});
   const TensorDesc sz_desc =
@@ -735,7 +735,7 @@ size_t scan_last_dim(Stream& stream, KernelCache& cache, SramArena* sram,
         SrfArg(cols), SrfArg(rows), SrfArg(cols), SrfArg(1u),
     };
     const TensorDesc dummy_blk =
-        TensorDesc::read(in, blk_dt, {1u, 1u, 1u}).with_accessed_bytes(4ull);
+        TensorDesc::read(in, blk_dt, {1u, 1u, 1u}).with_accessed_bytes(0ull);
     stream.tpc(kern, {in_desc, out_desc, dummy_blk}, lp);
     return 0u;
   }
@@ -748,7 +748,7 @@ size_t scan_last_dim(Stream& stream, KernelCache& cache, SramArena* sram,
   const TensorDesc blk_rw = TensorDesc::read_write(blk_sram, blk_dt, {64u, plan.num_blocks, rows});
   const TensorDesc blk_r = TensorDesc::read(blk_sram, blk_dt, {64u, plan.num_blocks, rows});
   const TensorDesc dummy_out =
-      TensorDesc::read(in, desc_dt, {1u, 1u}).with_accessed_bytes(4ull);
+      TensorDesc::read(in, desc_dt, {1u, 1u}).with_accessed_bytes(0ull);
 
   stream.run_batched([&] {
     // Phase 1: 24-core SIMD block totals -> SRAM blk_buf[0, blk, r]
@@ -1019,10 +1019,16 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
   }
 
   const TpcKernel& kern = cache.load_aot("common/gather_strided_2d");
-  const TensorDesc tab_d = TensorDesc::read(table, DType::INT32, {table_cols, num_table_rows});
+  const TensorDesc tab_d = has_lens
+      ? TensorDesc::read(table, DType::INT32, {table_cols, num_table_rows})
+            .with_dynamic_unknown_bytes()
+      : TensorDesc::read(table, DType::INT32, {table_cols, num_table_rows})
+            .with_accessed_bytes(static_cast<uint64_t>(batch) * out_cols * sizeof(int32_t));
   const TensorDesc rid_d = TensorDesc::read(row_ids, DType::INT32, {batch});
   const TensorDesc cid_d = TensorDesc::read(col_ids, DType::INT32, {out_cols, batch});
-  const TensorDesc len_d = TensorDesc::read(has_lens ? row_lens : row_ids, DType::INT32, {batch});
+  const TensorDesc len_d = has_lens
+      ? TensorDesc::read(row_lens, DType::INT32, {batch})
+      : TensorDesc::read(row_ids, DType::INT32, {batch}).with_accessed_bytes(0ull);
   const TensorDesc out_d = TensorDesc::write(out, DType::INT32, {out_cols, batch});
 
   const uint32_t n_cb = div_ceil(out_cols, 64u);
@@ -1157,13 +1163,30 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
 
   const TensorDesc q_d = TensorDesc::read(q, DType::INT32, {head_dim / 2u, num_heads, batch});
   const TensorDesc w_d = TensorDesc::read(weights, weights_dtype, {num_heads, batch});
-  const TensorDesc kp_d = TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows});
-  const TensorDesc st_d = TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows});
-  const TensorDesc req_d = TensorDesc::read(indirect ? req_rows : slot_table, DType::INT32, {batch});
-  const TensorDesc len_d = TensorDesc::read(has_lens ? row_lens : slot_table, DType::INT32, {batch});
+  // `k_pool` and `slot_table` are capacity-sized indirect pools. When per-row lengths are
+  // device-side (`has_lens`), actual HBM traffic is runtime-dependent (DynamicUnknown); when
+  // fixed (`!has_lens`), logical read footprint is strictly bounded by `batch * max_cols`.
+  const TensorDesc kp_d = has_lens
+      ? TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
+            .with_dynamic_unknown_bytes()
+      : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
+            .with_accessed_bytes(static_cast<uint64_t>(batch) * max_cols * head_dim * 2ull);
+  const TensorDesc st_d = has_lens
+      ? TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
+            .with_dynamic_unknown_bytes()
+      : TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
+            .with_accessed_bytes(static_cast<uint64_t>(batch) * max_cols * sizeof(int32_t));
+  const TensorDesc req_d = indirect
+      ? TensorDesc::read(req_rows, DType::INT32, {batch})
+      : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
+  const TensorDesc len_d = has_lens
+      ? TensorDesc::read(row_lens, DType::INT32, {batch})
+      : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
   const TensorDesc bmax_d = emit_bmax
-      ? TensorDesc::write(out_block_max, DType::FP32, {max_blocks, batch})
-      : TensorDesc::read(q, DType::FP32, {1u, 1u});
+      ? (has_lens ? TensorDesc::write(out_block_max, DType::FP32, {max_blocks, batch})
+                        .with_dynamic_unknown_bytes()
+                  : TensorDesc::write(out_block_max, DType::FP32, {max_blocks, batch}))
+      : TensorDesc::read(q, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
 
   const uint32_t w_bf16 = (weights_dtype == DType::BF16) ? 1u : 0u;
   if (plan.num_splits == 1u) {

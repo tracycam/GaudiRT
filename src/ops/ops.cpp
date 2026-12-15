@@ -267,8 +267,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
         // 2. Stage/Gather K_tile and V_tile into 48 MiB SRAM [D, tile_k, cur_kv_heads].
         if (dyn.enabled) {
-          const TensorDesc bt_desc = TensorDesc::read(
-              dyn.block_table, DType::INT32, {dyn.max_blocks_per_seq});
+          const TensorDesc bt_desc =
+              TensorDesc::read(dyn.block_table, DType::INT32, {dyn.max_blocks_per_seq})
+                  .with_dynamic_unknown_bytes();
           const TensorDesc sl_desc = TensorDesc::read(dyn.seq_len, DType::INT32, {1u});
           TpcLaunchParams lp = make_2d_tile_launch(tk / 64u, cur_kv_heads);
           lp.srfs = {
@@ -282,11 +283,11 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
               SrfArg(dyn_max_kv_len),
           };
           stream.tpc(*k_gather,
-                     {k_src_desc.with_accessed_bytes(kv_tile_bytes), bt_desc, sl_desc,
+                     {k_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
                       TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
                      lp);
           stream.tpc(*k_gather,
-                     {v_src_desc.with_accessed_bytes(kv_tile_bytes), bt_desc, sl_desc,
+                     {v_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
                       TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
                      lp);
         } else if (is_paged) {
@@ -2299,13 +2300,13 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   const AddrRef dummy_addr = q;
   const TensorDesc ka_desc = (k_a > 0u)
       ? TensorDesc::read(k_cache_a, DType::BF16, {head_dim, num_slots_a})
-      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u});
+      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc kb_desc = (k_b > 0u)
       ? TensorDesc::read(k_cache_b, DType::BF16, {head_dim, num_slots_b})
-      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u});
+      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc sink_desc = has_sink
       ? TensorDesc::read(attn_sink, DType::FP32, {num_q_heads})
-      : TensorDesc::read(dummy_addr, DType::FP32, {1u});
+      : TensorDesc::read(dummy_addr, DType::FP32, {1u}).with_accessed_bytes(0ull);
 
   const int64_t q_tok_stride = static_cast<int64_t>(num_q_heads) * head_dim * 2ll;
 
@@ -2316,16 +2317,16 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
 
     const TensorDesc ia_desc = (k_a > 0u)
         ? TensorDesc::read(indices_a + static_cast<int64_t>(t0) * k_a * 4ll, DType::INT32, {k_a, ct})
-        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u});
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u}).with_accessed_bytes(0ull);
     const TensorDesc la_desc = has_len_a
         ? TensorDesc::read(lengths_a + static_cast<int64_t>(t0) * 4ll, DType::INT32, {ct})
-        : TensorDesc::read(dummy_addr, DType::INT32, {1u});
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u}).with_accessed_bytes(0ull);
     const TensorDesc ib_desc = (k_b > 0u)
         ? TensorDesc::read(indices_b + static_cast<int64_t>(t0) * k_b * 4ll, DType::INT32, {k_b, ct})
-        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u});
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u, 1u}).with_accessed_bytes(0ull);
     const TensorDesc lb_desc = has_len_b
         ? TensorDesc::read(lengths_b + static_cast<int64_t>(t0) * 4ll, DType::INT32, {ct})
-        : TensorDesc::read(dummy_addr, DType::INT32, {1u});
+        : TensorDesc::read(dummy_addr, DType::INT32, {1u}).with_accessed_bytes(0ull);
 
     TpcLaunchParams lp = make_2d_tile_launch(k_pad / 64u, ct);
     lp.srfs = {
@@ -2335,10 +2336,14 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
         SrfArg(k_pad), SrfArg(ct),
     };
     const TensorDesc ka_tile = (k_a > 0u)
-        ? ka_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_a * head_dim * 2ull)
+        ? (has_len_a
+               ? ka_desc.with_dynamic_unknown_bytes()
+               : ka_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_a * head_dim * 2ull))
         : ka_desc;
     const TensorDesc kb_tile = (k_b > 0u)
-        ? kb_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_b * head_dim * 2ull)
+        ? (has_len_b
+               ? kb_desc.with_dynamic_unknown_bytes()
+               : kb_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_b * head_dim * 2ull))
         : kb_desc;
     stream.tpc(k_gather,
                {ka_tile, ia_desc, la_desc, kb_tile, ib_desc, lb_desc,
@@ -2372,7 +2377,7 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                             DType::FP32, {64u, tile_lse_slots})
         : (has_lse
                ? TensorDesc::write(out_lse + static_cast<int64_t>(lse_row_off) * 4ll, DType::FP32, {sm_rows})
-               : TensorDesc::read(dummy_addr, DType::FP32, {1u}));
+               : TensorDesc::read(dummy_addr, DType::FP32, {1u}).with_accessed_bytes(0ull));
     TpcLaunchParams lp{};
     if (chunk_mode) {
       lp.grid = {sm_rows, 1u, 1u, 1u, 1u};
@@ -2677,10 +2682,10 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   const TensorDesc k_desc = TensorDesc::read(k_cache, DType::BF16, {head_dim, num_slots});
   const TensorDesc slots_desc = has_slots
       ? TensorDesc::read(kv_slots, DType::INT32, {total_kv})
-      : TensorDesc::read(dummy_addr, DType::INT32, {1u});
+      : TensorDesc::read(dummy_addr, DType::INT32, {1u}).with_accessed_bytes(0ull);
   const TensorDesc sink_desc = has_sink
       ? TensorDesc::read(attn_sink, DType::FP32, {num_q_heads})
-      : TensorDesc::read(dummy_addr, DType::FP32, {1u});
+      : TensorDesc::read(dummy_addr, DType::FP32, {1u}).with_accessed_bytes(0ull);
   const int64_t q_tok_stride = static_cast<int64_t>(num_q_heads) * head_dim * 2ll;
 
   auto emit_gather = [&](const SwBlock& blk, uint32_t slot) {
@@ -2728,7 +2733,7 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
                             DType::FP32, {64u, blk_lse_slots})
         : (has_lse
                ? TensorDesc::write(out_lse + static_cast<int64_t>(lse_row_off) * 4ll, DType::FP32, {sm_rows})
-               : TensorDesc::read(dummy_addr, DType::FP32, {1u}));
+               : TensorDesc::read(dummy_addr, DType::FP32, {1u}).with_accessed_bytes(0ull));
     TpcLaunchParams lp{};
     if (chunk_mode) {
       lp.grid = {sm_rows, 1u, 1u, 1u, 1u};

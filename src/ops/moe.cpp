@@ -141,43 +141,34 @@ MoeWeightDescs make_moe_weight_descs(MoeQuantMode qmode,
                                      AddrRef w13, AddrRef w13_scale,
                                      AddrRef w2, AddrRef w2_scale,
                                      uint32_t H, uint32_t I, uint32_t E,
-                                     uint32_t max_active_e = 0u) {
+                                     uint32_t /*max_active_e*/ = 0u) {
   const uint32_t N13 = 2u * I;
-  const uint64_t eff_e = (max_active_e > 0u && max_active_e < E)
-                             ? static_cast<uint64_t>(max_active_e)
-                             : static_cast<uint64_t>(E);
+  // Dynamically routed MoE activates an unknown runtime subset of [0, E) experts; mark
+  // expert weight pools DynamicUnknown so the profiler never fabricates upper-bound traffic.
   if (qmode == MoeQuantMode::MXFP4) {
     return {
         // VPU up_act accesses Gate at n0 = 0..I and Up at n0 = I..2*I; require I % 256 == 0 for 4D.
-        make_mxfp4_weight_desc(w13, N13, H, E, (I % 256u) == 0u)
-            .with_accessed_bytes(eff_e * H * (N13 / 2u)),
-        TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E})
-            .with_accessed_bytes(eff_e * (H / 32u) * N13),
-        make_mxfp4_weight_desc(w2, H, I, E, true)
-            .with_accessed_bytes(eff_e * I * (H / 2u)),
-        TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E})
-            .with_accessed_bytes(eff_e * (I / 32u) * H),
+        make_mxfp4_weight_desc(w13, N13, H, E, (I % 256u) == 0u).with_dynamic_unknown_bytes(),
+        TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E}).with_dynamic_unknown_bytes(),
+        make_mxfp4_weight_desc(w2, H, I, E, true).with_dynamic_unknown_bytes(),
+        TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E}).with_dynamic_unknown_bytes(),
     };
   }
   if (qmode == MoeQuantMode::BlockFP8_128) {
     return {
-        TensorDesc::read(w13, DType::FP8_143, {N13, H, E})
-            .with_accessed_bytes(eff_e * H * N13),
+        TensorDesc::read(w13, DType::FP8_143, {N13, H, E}).with_dynamic_unknown_bytes(),
         TensorDesc::read(w13_scale, DType::FP32, {div_ceil(N13, 128u), div_ceil(H, 128u), E})
-            .with_accessed_bytes(eff_e * div_ceil(H, 128u) * div_ceil(N13, 128u) * 4ull),
-        TensorDesc::read(w2, DType::FP8_143, {H, I, E})
-            .with_accessed_bytes(eff_e * I * H),
+            .with_dynamic_unknown_bytes(),
+        TensorDesc::read(w2, DType::FP8_143, {H, I, E}).with_dynamic_unknown_bytes(),
         TensorDesc::read(w2_scale, DType::FP32, {div_ceil(H, 128u), div_ceil(I, 128u), E})
-            .with_accessed_bytes(eff_e * div_ceil(I, 128u) * div_ceil(H, 128u) * 4ull),
+            .with_dynamic_unknown_bytes(),
     };
   }
   return {
-      TensorDesc::read(w13, DType::BF16, {N13, H, E})
-          .with_accessed_bytes(eff_e * H * N13 * 2ull),
-      TensorDesc::read(w13, DType::BF16, {1u, 1u, 1u}),
-      TensorDesc::read(w2, DType::BF16, {H, I, E})
-          .with_accessed_bytes(eff_e * I * H * 2ull),
-      TensorDesc::read(w2, DType::BF16, {1u, 1u, 1u}),
+      TensorDesc::read(w13, DType::BF16, {N13, H, E}).with_dynamic_unknown_bytes(),
+      TensorDesc::read(w13, DType::BF16, {1u, 1u, 1u}).with_accessed_bytes(0ull),
+      TensorDesc::read(w2, DType::BF16, {H, I, E}).with_dynamic_unknown_bytes(),
+      TensorDesc::read(w2, DType::BF16, {1u, 1u, 1u}).with_accessed_bytes(0ull),
   };
 }
 

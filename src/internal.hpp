@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -145,6 +146,8 @@ struct StreamInternalAccess {
   static void submit_now(Stream& s);
   // Submits buffered CCB commands only if pi != submitted_pi; returns true iff a submit occurred.
   static bool submit_if_dirty(Stream& s);
+  static bool ccb_dirty(const Stream& s) noexcept;
+  static void ensure_ccb_space(Stream& s, uint32_t need_bytes);
   static uint32_t ccb_pi(const Stream& s);
   static uint32_t ccb_size(const Stream& s);
   static uint64_t bump_comm_target_and_signal(Stream& comm_stream, bool submit_now = true);
@@ -178,6 +181,12 @@ struct StreamInternalAccess {
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
   static uint64_t emit_empty_barrier(Stream& s, bool do_submit);
+  static uint64_t emit_zero_engine_barrier(Stream& s, bool do_submit);
+  static void profiler_stage_comm_hw_interval(StreamProfiler* prof,
+                                              const detail::LongSoRef& start_ref,
+                                              const detail::LongSoRef& end_ref,
+                                              uint64_t tx_bytes);
+  static void profiler_flush_comm_hw_intervals(StreamProfiler* prof, uint32_t so_idx);
   static void profiler_on_eager_comm_fork(Stream& s, uint64_t comm_token, uint64_t comm_bytes);
   static void profiler_on_eager_comm_join(Stream& s, uint64_t comm_token, uint64_t comm_bytes,
                                           bool do_submit = true);
@@ -357,9 +366,12 @@ struct Device::Impl {
   // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
   //   4: pdma_rx0, 5: pdma_rx1 (internal),
-  //   6..13: scaleout_send4..11 (up to 8 concurrent Comm streams per Device).
+  //   6..13: scaleout_send4..11 (up to 8 concurrent Comm streams per Device),
+  //   14: pdma_tx2 (internal profiler Comm hardware timestamp observer).
   mutable detail::QueueSlotTable<detail::kNumPhysicalQueueSlots> queue_slots;
   mutable std::array<PhysicalQueueState, detail::kNumPhysicalQueueSlots> physical_queues;
+  // Active hardware profiler on this Device (null when profiling is disabled).
+  mutable std::atomic<StreamProfiler*> active_profiler{nullptr};
 
   // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
   mutable std::mutex sync_pool_mu;

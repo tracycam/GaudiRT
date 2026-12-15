@@ -33,6 +33,8 @@ struct HwWorkMetrics {
   uint64_t mme_hbm_bytes = 0;
   uint64_t tpc_hbm_bytes = 0;
   uint64_t edma_hbm_bytes = 0;
+  uint64_t known_hbm_ops = 0;
+  uint64_t unknown_hbm_ops = 0;
 
   HwWorkMetrics& operator+=(const HwWorkMetrics& o) noexcept {
     bf16_flops += o.bf16_flops;
@@ -40,6 +42,8 @@ struct HwWorkMetrics {
     mme_hbm_bytes += o.mme_hbm_bytes;
     tpc_hbm_bytes += o.tpc_hbm_bytes;
     edma_hbm_bytes += o.edma_hbm_bytes;
+    known_hbm_ops += o.known_hbm_ops;
+    unknown_hbm_ops += o.unknown_hbm_ops;
     return *this;
   }
 
@@ -83,15 +87,28 @@ inline HwWorkMetrics compute_gemm_work(const GemmParams& params,
   if (!is_sram_ref(params.addr_a, sram_base, sram_size)) w.mme_hbm_bytes += a_bytes;
   if (!is_sram_ref(params.addr_b, sram_base, sram_size)) w.mme_hbm_bytes += b_bytes;
   if (!is_sram_ref(params.addr_c, sram_base, sram_size)) w.mme_hbm_bytes += c_bytes;
+  w.known_hbm_ops = 1u;
   return w;
 }
 
-inline uint64_t compute_tpc_hbm_bytes(const std::vector<TensorDesc>& tensors,
-                                      uint64_t sram_base,
-                                      uint64_t sram_size) noexcept {
+struct TpcHbmWork {
+  uint64_t bytes = 0;
+  bool unknown = false;
+};
+
+inline TpcHbmWork compute_tpc_hbm_work(const std::vector<TensorDesc>& tensors,
+                                       uint64_t sram_base,
+                                       uint64_t sram_size) noexcept {
   uint64_t bytes = 0ull;
   for (const auto& t : tensors) {
     if (is_sram_ref(t.addr, sram_base, sram_size)) continue;
+    if (t.hbm_bytes_mode == HbmBytesMode::DynamicUnknown) {
+      return TpcHbmWork{0ull, true};
+    }
+    if (t.hbm_bytes_mode == HbmBytesMode::ExactHint) {
+      bytes += t.accessed_bytes_hint;
+      continue;
+    }
     if (t.accessed_bytes_hint > 0ull) {
       bytes += t.accessed_bytes_hint;
       continue;
@@ -104,7 +121,13 @@ inline uint64_t compute_tpc_hbm_bytes(const std::vector<TensorDesc>& tensors,
     const uint64_t logical = elems * static_cast<uint64_t>(dtype_size(t.dtype));
     bytes += (t.access == Access::ReadWrite) ? (2ull * logical) : logical;
   }
-  return bytes;
+  return TpcHbmWork{bytes, false};
+}
+
+inline uint64_t compute_tpc_hbm_bytes(const std::vector<TensorDesc>& tensors,
+                                      uint64_t sram_base,
+                                      uint64_t sram_size) noexcept {
+  return compute_tpc_hbm_work(tensors, sram_base, sram_size).bytes;
 }
 
 inline uint64_t compute_edma_hbm_bytes(const EdmaOpPlan& plan,
@@ -166,6 +189,64 @@ struct ProfScopeInput {
   uint64_t hbm_bytes = 0;
   uint64_t comm_bytes = 0;
 };
+
+struct ProfCommHwIntervalInput {
+  uint64_t hw_start_ns = 0;
+  uint64_t hw_end_ns = 0;
+  uint64_t tx_bytes = 0;
+  bool resolved = false;
+};
+
+inline std::vector<std::pair<uint64_t, uint64_t>> merge_time_intervals(
+    std::vector<std::pair<uint64_t, uint64_t>> ivs) {
+  std::vector<std::pair<uint64_t, uint64_t>> clean;
+  clean.reserve(ivs.size());
+  for (const auto& iv : ivs) {
+    if (iv.second > iv.first) clean.push_back(iv);
+  }
+  if (clean.empty()) return clean;
+  std::sort(clean.begin(), clean.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  merged.reserve(clean.size());
+  merged.push_back(clean[0]);
+  for (size_t i = 1u; i < clean.size(); ++i) {
+    if (clean[i].first <= merged.back().second) {
+      if (clean[i].second > merged.back().second) {
+        merged.back().second = clean[i].second;
+      }
+    } else {
+      merged.push_back(clean[i]);
+    }
+  }
+  return merged;
+}
+
+inline uint64_t intervals_total_ns(
+    const std::vector<std::pair<uint64_t, uint64_t>>& merged) noexcept {
+  uint64_t total = 0ull;
+  for (const auto& iv : merged) {
+    if (iv.second > iv.first) total += (iv.second - iv.first);
+  }
+  return total;
+}
+
+inline uint64_t intervals_intersection_ns(
+    const std::vector<std::pair<uint64_t, uint64_t>>& a,
+    const std::vector<std::pair<uint64_t, uint64_t>>& b) noexcept {
+  uint64_t total = 0ull;
+  size_t i = 0u, j = 0u;
+  while (i < a.size() && j < b.size()) {
+    const uint64_t lo = std::max(a[i].first, b[j].first);
+    const uint64_t hi = std::min(a[i].second, b[j].second);
+    if (hi > lo) total += (hi - lo);
+    if (a[i].second < b[j].second) {
+      ++i;
+    } else {
+      ++j;
+    }
+  }
+  return total;
+}
 
 struct ProfSubmitInput {
   uint64_t host_submit_ns = 0;
@@ -230,11 +311,20 @@ struct ProfRoofline {
 
   double tpc_time_ms = 0.0;
   uint64_t tpc_hbm_bytes = 0;
+  uint64_t tpc_unknown_dispatches = 0;
   double tpc_effective_hbm_gbps = 0.0;
 
   uint64_t hbm_necessary_bytes = 0;
+  uint64_t hbm_known_dispatches = 0;
+  uint64_t hbm_unknown_dispatches = 0;
+  uint64_t hbm_known_ops = 0;
+  uint64_t hbm_unknown_ops = 0;
+  double hbm_coverage_pct = 100.0;
+  bool hbm_accounting_complete = true;
   double hbm_achieved_gbps = 0.0;
   double hbm_peak_util_pct = 0.0;
+  double hbm_known_lower_bound_gbps = 0.0;
+  double hbm_known_lower_bound_util_pct = 0.0;
 
   uint64_t comm_total_bytes = 0;
   uint64_t serial_comm_count = 0;
@@ -248,6 +338,16 @@ struct ProfRoofline {
   double nic_effective_exposed_gbs = 0.0;
   double nic_effective_span_gbs = 0.0;
   double nic_effective_exposed_gbps = 0.0;
+
+  // Direct physical NIC timeline measurements from independent hardware timestamps.
+  uint64_t comm_hw_intervals_total = 0;
+  uint64_t comm_hw_intervals_resolved = 0;
+  uint64_t nic_physical_tx_bytes = 0;
+  double nic_physical_active_ms = 0.0;
+  double physical_overlap_ms = 0.0;
+  double physical_overlap_pct = 0.0;
+  double nic_physical_tx_gbs = 0.0;
+  double nic_physical_tx_gbps = 0.0;
 };
 
 struct ProfReport {
@@ -280,10 +380,12 @@ struct ProfReport {
   ProfRoofline roofline{};
 };
 
-inline ProfReport analyze_prof_timeline(const std::vector<ProfScopeInput>& scopes_in,
-                                        const std::vector<ProfSubmitInput>& submits,
-                                        uint64_t ts_overflow,
-                                        uint32_t total_graph_replays) {
+inline ProfReport analyze_prof_timeline(
+    const std::vector<ProfScopeInput>& scopes_in,
+    const std::vector<ProfSubmitInput>& submits,
+    uint64_t ts_overflow,
+    uint32_t total_graph_replays,
+    const std::vector<ProfCommHwIntervalInput>& comm_hw_intervals = {}) {
   ProfReport r{};
   r.ts_overflow = ts_overflow;
   r.total_graph_replays = total_graph_replays;
@@ -359,6 +461,18 @@ inline ProfReport analyze_prof_timeline(const std::vector<ProfScopeInput>& scope
   uint64_t total_mme_hbm = 0ull;
   uint64_t total_tpc_hbm = 0ull;
   uint64_t total_edma_hbm = 0ull;
+  uint64_t pure_mme_hw_ns = 0ull;
+  uint64_t pure_mme_bf16_flops = 0ull;
+  uint64_t pure_mme_fp8_flops = 0ull;
+  uint64_t pure_tpc_known_hw_ns = 0ull;
+  uint64_t pure_tpc_known_hbm_bytes = 0ull;
+  uint64_t pure_tpc_unknown_dispatches = 0ull;
+  uint64_t hbm_known_dispatches = 0ull;
+  uint64_t hbm_unknown_dispatches = 0ull;
+  uint64_t hbm_known_ops = 0ull;
+  uint64_t hbm_unknown_ops = 0ull;
+  std::vector<std::pair<uint64_t, uint64_t>> compute_intervals;
+  compute_intervals.reserve(n_sub);
 
   for (size_t i = 0; i < n_sub; ++i) {
     const auto& s = submits[i];
@@ -375,6 +489,32 @@ inline ProfReport analyze_prof_timeline(const std::vector<ProfScopeInput>& scope
     total_mme_hbm += s.work.mme_hbm_bytes;
     total_tpc_hbm += s.work.tpc_hbm_bytes;
     total_edma_hbm += s.work.edma_hbm_bytes;
+    hbm_known_ops += s.work.known_hbm_ops;
+    hbm_unknown_ops += s.work.unknown_hbm_ops;
+
+    if (!s.is_comm) {
+      if (hw_end[i] > hw_start[i]) {
+        compute_intervals.emplace_back(hw_start[i], hw_end[i]);
+      }
+      if (s.work.unknown_hbm_ops > 0ull) {
+        ++hbm_unknown_dispatches;
+      } else if (s.mme_ops > 0u || s.tpc_ops > 0u || s.edma_ops > 0u ||
+                 s.work.total_hbm_bytes() > 0ull || s.work.known_hbm_ops > 0ull) {
+        ++hbm_known_dispatches;
+      }
+      if (s.mme_ops > 0u && s.tpc_ops == 0u && s.edma_ops == 0u) {
+        pure_mme_hw_ns += dur;
+        pure_mme_bf16_flops += s.work.bf16_flops;
+        pure_mme_fp8_flops += s.work.fp8_flops;
+      } else if (s.mme_ops == 0u && s.tpc_ops > 0u && s.edma_ops == 0u) {
+        if (s.work.unknown_hbm_ops > 0ull) {
+          ++pure_tpc_unknown_dispatches;
+        } else {
+          pure_tpc_known_hw_ns += dur;
+          pure_tpc_known_hbm_bytes += s.work.tpc_hbm_bytes;
+        }
+      }
+    }
 
     bool this_comm_overlapped = false;
     uint64_t this_comm_overlap_ns = 0ull;
@@ -540,37 +680,63 @@ inline ProfReport analyze_prof_timeline(const std::vector<ProfScopeInput>& scope
 
   // Populate calibrated roofline hardware utilization metrics.
   const double active_s = static_cast<double>(r.total_active_ns) * 1e-9;
-  const uint64_t mme_cat_ns = r.categories[static_cast<size_t>(ProfCategory::Mme)].self_hw_ns;
   const uint64_t tpc_cat_ns = r.categories[static_cast<size_t>(ProfCategory::Tpc)].self_hw_ns;
-  const double mme_cat_s = static_cast<double>(mme_cat_ns) * 1e-9;
-  const double tpc_cat_s = static_cast<double>(tpc_cat_ns) * 1e-9;
+  const double pure_mme_s = static_cast<double>(pure_mme_hw_ns) * 1e-9;
+  const double pure_tpc_known_s = static_cast<double>(pure_tpc_known_hw_ns) * 1e-9;
   const double min_mme_s =
       (static_cast<double>(total_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
       (static_cast<double>(total_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
+  const double pure_min_mme_s =
+      (static_cast<double>(pure_mme_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
+      (static_cast<double>(pure_mme_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
 
   auto& rf = r.roofline;
   rf.mme_bf16_flops = total_bf16_flops;
   rf.mme_fp8_flops = total_fp8_flops;
   rf.mme_total_flops = total_bf16_flops + total_fp8_flops;
-  rf.mme_time_ms = static_cast<double>(mme_cat_ns) * 1e-6;
+  rf.mme_time_ms = static_cast<double>(pure_mme_hw_ns) * 1e-6;
   if (active_s > 0.0) {
     rf.mme_achieved_tflops = static_cast<double>(rf.mme_total_flops) / (active_s * 1e12);
     rf.mme_peak_util_pct = 100.0 * (min_mme_s / active_s);
   }
-  if (mme_cat_s > 0.0) {
-    rf.mme_kernel_util_pct = 100.0 * (min_mme_s / mme_cat_s);
+  if (pure_mme_s > 0.0) {
+    rf.mme_kernel_util_pct = 100.0 * (pure_min_mme_s / pure_mme_s);
   }
 
   rf.tpc_time_ms = static_cast<double>(tpc_cat_ns) * 1e-6;
   rf.tpc_hbm_bytes = total_tpc_hbm;
-  if (tpc_cat_s > 0.0) {
-    rf.tpc_effective_hbm_gbps = static_cast<double>(total_tpc_hbm) / (tpc_cat_s * 1e9);
+  rf.tpc_unknown_dispatches = pure_tpc_unknown_dispatches;
+  if (pure_tpc_known_s > 0.0) {
+    rf.tpc_effective_hbm_gbps =
+        static_cast<double>(pure_tpc_known_hbm_bytes) / (pure_tpc_known_s * 1e9);
   }
 
   rf.hbm_necessary_bytes = total_mme_hbm + total_tpc_hbm + total_edma_hbm;
+  rf.hbm_known_dispatches = hbm_known_dispatches;
+  rf.hbm_unknown_dispatches = hbm_unknown_dispatches;
+  rf.hbm_known_ops = hbm_known_ops;
+  rf.hbm_unknown_ops = hbm_unknown_ops;
+  rf.hbm_accounting_complete = (hbm_unknown_ops == 0ull && hbm_unknown_dispatches == 0ull);
+  if (hbm_known_ops + hbm_unknown_ops > 0ull) {
+    rf.hbm_coverage_pct =
+        100.0 * static_cast<double>(hbm_known_ops) /
+        static_cast<double>(hbm_known_ops + hbm_unknown_ops);
+  } else if (hbm_known_dispatches + hbm_unknown_dispatches > 0ull) {
+    rf.hbm_coverage_pct =
+        100.0 * static_cast<double>(hbm_known_dispatches) /
+        static_cast<double>(hbm_known_dispatches + hbm_unknown_dispatches);
+  } else {
+    rf.hbm_coverage_pct = 100.0;
+  }
   if (active_s > 0.0) {
-    rf.hbm_achieved_gbps = static_cast<double>(rf.hbm_necessary_bytes) / (active_s * 1e9);
-    rf.hbm_peak_util_pct = 100.0 * (rf.hbm_achieved_gbps / kGaudi2PeakHbmGbps);
+    rf.hbm_known_lower_bound_gbps =
+        static_cast<double>(rf.hbm_necessary_bytes) / (active_s * 1e9);
+    rf.hbm_known_lower_bound_util_pct =
+        100.0 * (rf.hbm_known_lower_bound_gbps / kGaudi2PeakHbmGbps);
+    if (rf.hbm_accounting_complete) {
+      rf.hbm_achieved_gbps = rf.hbm_known_lower_bound_gbps;
+      rf.hbm_peak_util_pct = rf.hbm_known_lower_bound_util_pct;
+    }
   }
 
   rf.comm_total_bytes = r.total_comm_bytes;
@@ -591,6 +757,34 @@ inline ProfReport analyze_prof_timeline(const std::vector<ProfScopeInput>& scope
   if (fork_to_join_span_ns > 0ull && r.total_comm_bytes > 0ull) {
     rf.nic_effective_span_gbs =
         static_cast<double>(r.total_comm_bytes) / static_cast<double>(fork_to_join_span_ns);
+  }
+
+  // Exact interval-union physical Compute || NIC concurrency from independent HW timestamps.
+  rf.comm_hw_intervals_total = comm_hw_intervals.size();
+  std::vector<std::pair<uint64_t, uint64_t>> nic_intervals;
+  nic_intervals.reserve(comm_hw_intervals.size());
+  for (const auto& iv : comm_hw_intervals) {
+    if (!iv.resolved || iv.hw_end_ns < iv.hw_start_ns) continue;
+    ++rf.comm_hw_intervals_resolved;
+    rf.nic_physical_tx_bytes += iv.tx_bytes;
+    if (iv.hw_end_ns > iv.hw_start_ns) {
+      nic_intervals.emplace_back(iv.hw_start_ns, iv.hw_end_ns);
+    }
+  }
+  const auto merged_compute = merge_time_intervals(std::move(compute_intervals));
+  const auto merged_nic = merge_time_intervals(std::move(nic_intervals));
+  const uint64_t nic_phys_ns = intervals_total_ns(merged_nic);
+  const uint64_t phys_overlap_ns = intervals_intersection_ns(merged_compute, merged_nic);
+  rf.nic_physical_active_ms = static_cast<double>(nic_phys_ns) * 1e-6;
+  rf.physical_overlap_ms = static_cast<double>(phys_overlap_ns) * 1e-6;
+  if (nic_phys_ns > 0ull) {
+    rf.physical_overlap_pct =
+        100.0 * static_cast<double>(phys_overlap_ns) / static_cast<double>(nic_phys_ns);
+    if (rf.nic_physical_tx_bytes > 0ull) {
+      rf.nic_physical_tx_gbs =
+          static_cast<double>(rf.nic_physical_tx_bytes) / static_cast<double>(nic_phys_ns);
+      rf.nic_physical_tx_gbps = rf.nic_physical_tx_gbs * 8.0;
+    }
   }
 
   r.scopes.reserve(agg_scopes.size());
@@ -658,12 +852,26 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "    \"tpc\": {\n";
   os << "      \"tpc_category_hw_ms\": " << rf.tpc_time_ms << ",\n";
   os << "      \"hbm_bytes\": " << rf.tpc_hbm_bytes << ",\n";
+  os << "      \"unknown_dispatches\": " << rf.tpc_unknown_dispatches << ",\n";
   os << "      \"effective_hbm_gbps\": " << rf.tpc_effective_hbm_gbps << "\n";
   os << "    },\n";
   os << "    \"hbm\": {\n";
+  os << "      \"accounting_complete\": " << (rf.hbm_accounting_complete ? "true" : "false") << ",\n";
+  os << "      \"known_dispatches\": " << rf.hbm_known_dispatches << ",\n";
+  os << "      \"unknown_dispatches\": " << rf.hbm_unknown_dispatches << ",\n";
+  os << "      \"known_ops\": " << rf.hbm_known_ops << ",\n";
+  os << "      \"unknown_ops\": " << rf.hbm_unknown_ops << ",\n";
+  os << "      \"coverage_pct\": " << rf.hbm_coverage_pct << ",\n";
   os << "      \"necessary_bytes\": " << rf.hbm_necessary_bytes << ",\n";
-  os << "      \"achieved_gbps\": " << rf.hbm_achieved_gbps << ",\n";
-  os << "      \"peak_util_pct\": " << rf.hbm_peak_util_pct << "\n";
+  os << "      \"known_lower_bound_gbps\": " << rf.hbm_known_lower_bound_gbps << ",\n";
+  os << "      \"known_lower_bound_util_pct\": " << rf.hbm_known_lower_bound_util_pct << ",\n";
+  if (rf.hbm_accounting_complete) {
+    os << "      \"achieved_gbps\": " << rf.hbm_achieved_gbps << ",\n";
+    os << "      \"peak_util_pct\": " << rf.hbm_peak_util_pct << "\n";
+  } else {
+    os << "      \"achieved_gbps\": null,\n";
+    os << "      \"peak_util_pct\": null\n";
+  }
   os << "    },\n";
   os << "    \"comm\": {\n";
   os << "      \"total_bytes\": " << rf.comm_total_bytes << ",\n";
@@ -677,7 +885,15 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"fork_to_join_span_ms\": " << rf.fork_to_join_span_ms << ",\n";
   os << "      \"effective_exposed_gbs\": " << rf.nic_effective_exposed_gbs << ",\n";
   os << "      \"effective_exposed_gbps\": " << rf.nic_effective_exposed_gbps << ",\n";
-  os << "      \"effective_span_gbs\": " << rf.nic_effective_span_gbs << "\n";
+  os << "      \"effective_span_gbs\": " << rf.nic_effective_span_gbs << ",\n";
+  os << "      \"hw_intervals_total\": " << rf.comm_hw_intervals_total << ",\n";
+  os << "      \"hw_intervals_resolved\": " << rf.comm_hw_intervals_resolved << ",\n";
+  os << "      \"nic_physical_tx_bytes\": " << rf.nic_physical_tx_bytes << ",\n";
+  os << "      \"nic_physical_active_ms\": " << rf.nic_physical_active_ms << ",\n";
+  os << "      \"physical_overlap_ms\": " << rf.physical_overlap_ms << ",\n";
+  os << "      \"physical_overlap_pct\": " << rf.physical_overlap_pct << ",\n";
+  os << "      \"nic_physical_tx_gbs\": " << rf.nic_physical_tx_gbs << ",\n";
+  os << "      \"nic_physical_tx_gbps\": " << rf.nic_physical_tx_gbps << "\n";
   os << "    }\n";
   os << "  },\n";
 

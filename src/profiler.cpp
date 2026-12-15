@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -73,11 +75,28 @@ struct PendingCommFork {
   uint64_t comm_bytes = 0;
 };
 
+struct StagedCommHwInterval {
+  uint64_t sm_base = 0;
+  uint32_t sm_idx = 0;
+  uint32_t so_idx = 0;
+  uint64_t start_target = 0;
+  uint64_t end_target = 0;
+  uint64_t tx_bytes = 0;
+};
+
+struct CommHwIntervalRec {
+  uint32_t start_ts_idx = UINT32_MAX;
+  uint32_t end_ts_idx = UINT32_MAX;
+  uint64_t tx_bytes = 0;
+  bool registered = false;
+};
+
 }  // namespace
 
 struct StreamProfiler::Impl {
   const Device& dev;
   Stream& stream;
+  StreamProfiler* owner = nullptr;
   uint32_t max_hw_timestamps = 65536u;
   std::atomic<bool> enabled{false};
 
@@ -86,27 +105,35 @@ struct StreamProfiler::Impl {
   volatile uint64_t* ts_buf = nullptr;
   size_t ts_mmap_bytes = 0;
   uint32_t ts_capacity = 0;
-  uint32_t ts_next = 0;
-  uint64_t ts_overflow = 0;
+  std::atomic<uint32_t> ts_next{0};
+  std::atomic<uint64_t> ts_overflow{0};
 
   std::vector<ScopeRec> scopes;
   std::vector<int32_t> scope_stack;
   std::vector<SubmitRec> submits;
   std::unordered_map<uint64_t, PendingCommFork> pending_comm_forks;
+  std::mutex comm_obs_mu;
+  std::unique_ptr<Stream> comm_obs_stream;
+  std::vector<StagedCommHwInterval> staged_comm_hw;
+  std::vector<CommHwIntervalRec> comm_hw_intervals;
   size_t next_ts_reg_idx = 0;
   uint32_t active_graph_replay_id = 0;
   uint32_t total_graph_replays = 0;
 
-  Impl(const Device& d, Stream& s, uint32_t max_ts)
-      : dev(d), stream(s), max_hw_timestamps(std::max<uint32_t>(max_ts, 64u)) {
+  Impl(const Device& d, Stream& s, StreamProfiler* self, uint32_t max_ts)
+      : dev(d), stream(s), owner(self), max_hw_timestamps(std::max<uint32_t>(max_ts, 64u)) {
     fd = d.impl().fd;
   }
 
   ~Impl() {
+    StreamProfiler* expected = owner;
+    dev.impl().active_profiler.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     if (enabled.load(std::memory_order_relaxed)) {
       StreamInternalAccess::set_profiler(stream, nullptr);
       enabled.store(false, std::memory_order_relaxed);
     }
+    // Drain observer stream before unmapping the shared timestamp pool.
+    comm_obs_stream.reset();
     if (ts_buf != nullptr && ts_mmap_bytes > 0u) {
       ::munmap(const_cast<uint64_t*>(ts_buf), ts_mmap_bytes);
       ts_buf = nullptr;
@@ -133,16 +160,25 @@ struct StreamProfiler::Impl {
     }
   }
 
+  bool try_alloc_ts_slots(uint32_t count, uint32_t& base_out) noexcept {
+    uint32_t cur = ts_next.load(std::memory_order_relaxed);
+    while (cur + count <= ts_capacity) {
+      if (ts_next.compare_exchange_weak(cur, cur + count, std::memory_order_relaxed)) {
+        base_out = cur;
+        return true;
+      }
+    }
+    ts_overflow.fetch_add(count, std::memory_order_relaxed);
+    return false;
+  }
+
   void register_ts_for(SubmitRec& rec) {
     if (rec.ts_registered || rec.target == 0ull) return;
     if (ts_buf == nullptr) return;
-    if (ts_next >= ts_capacity) {
-      ++ts_overflow;
-      return;
-    }
     void* raw_cg = StreamInternalAccess::raw_cg_handle(stream);
     if (!raw_cg) return;
-    const uint32_t idx = ts_next++;
+    uint32_t idx = 0u;
+    if (!try_alloc_ts_slots(1u, idx)) return;
     ts_buf[idx] = 0ull;
     const int rc = scal_completion_group_register_timestamp(
         static_cast<scal_comp_group_handle_t>(raw_cg), rec.target, ts_handle, idx);
@@ -155,7 +191,7 @@ struct StreamProfiler::Impl {
 
 StreamProfiler::StreamProfiler(const Device& dev, Stream& compute_stream,
                                uint32_t max_hw_timestamps)
-    : impl_(std::make_unique<Impl>(dev, compute_stream, max_hw_timestamps)) {}
+    : impl_(std::make_unique<Impl>(dev, compute_stream, this, max_hw_timestamps)) {}
 
 StreamProfiler::~StreamProfiler() = default;
 
@@ -167,7 +203,11 @@ void StreamProfiler::set_enabled(bool enabled) {
     p.ensure_ts_pool();
     p.enabled.store(true, std::memory_order_release);
     StreamInternalAccess::set_profiler(p.stream, this);
+    p.dev.impl().active_profiler.store(this, std::memory_order_release);
   } else {
+    StreamProfiler* expected = this;
+    p.dev.impl().active_profiler.compare_exchange_strong(
+        expected, nullptr, std::memory_order_acq_rel);
     StreamInternalAccess::set_profiler(p.stream, nullptr);
     p.enabled.store(false, std::memory_order_release);
   }
@@ -185,13 +225,24 @@ void StreamProfiler::reset() {
     } catch (...) {
     }
   }
+  {
+    std::lock_guard<std::mutex> lk(p.comm_obs_mu);
+    if (p.comm_obs_stream) {
+      try {
+        p.comm_obs_stream->sync();
+      } catch (...) {
+      }
+    }
+    p.staged_comm_hw.clear();
+    p.comm_hw_intervals.clear();
+  }
   p.scopes.clear();
   p.scope_stack.clear();
   p.submits.clear();
   p.pending_comm_forks.clear();
   p.next_ts_reg_idx = 0;
-  p.ts_next = 0;
-  p.ts_overflow = 0;
+  p.ts_next.store(0u, std::memory_order_relaxed);
+  p.ts_overflow.store(0ull, std::memory_order_relaxed);
   p.active_graph_replay_id = 0;
   p.total_graph_replays = 0;
 }
@@ -316,7 +367,9 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
                                      uint64_t edma_hbm_bytes,
                                      bool comm_has_fork,
                                      int32_t comm_fork_submit_idx,
-                                     uint64_t comm_fork_host_ns) {
+                                     uint64_t comm_fork_host_ns,
+                                     uint64_t known_hbm_ops,
+                                     uint64_t unknown_hbm_ops) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return -1;
   SubmitRec rec{};
@@ -338,12 +391,140 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
   rec.work.mme_hbm_bytes = mme_hbm_bytes;
   rec.work.tpc_hbm_bytes = tpc_hbm_bytes;
   rec.work.edma_hbm_bytes = edma_hbm_bytes;
+  rec.work.known_hbm_ops = known_hbm_ops;
+  rec.work.unknown_hbm_ops = unknown_hbm_ops;
   const int32_t idx = static_cast<int32_t>(p.submits.size());
   p.submits.push_back(rec);
   if (submitted_now) {
     flush_pending_timestamps(target);
   }
   return idx;
+}
+
+void StreamProfiler::stage_comm_hw_interval(uint64_t sm_base,
+                                            uint32_t sm_idx,
+                                            uint32_t so_idx,
+                                            uint64_t start_target,
+                                            uint64_t end_target,
+                                            uint64_t tx_bytes) {
+  auto& p = *impl_;
+  if (!p.enabled.load(std::memory_order_acquire)) return;
+  if (sm_base == 0ull || start_target == 0ull || end_target < start_target) return;
+  std::lock_guard<std::mutex> lk(p.comm_obs_mu);
+  p.staged_comm_hw.push_back(
+      StagedCommHwInterval{sm_base, sm_idx, so_idx, start_target, end_target, tx_bytes});
+}
+
+void StreamProfiler::flush_comm_hw_intervals(uint32_t so_idx) {
+  auto& p = *impl_;
+  std::lock_guard<std::mutex> lk(p.comm_obs_mu);
+  if (p.staged_comm_hw.empty()) return;
+
+  std::vector<StagedCommHwInterval> batch;
+  std::vector<StagedCommHwInterval> remain;
+  batch.reserve(p.staged_comm_hw.size());
+  for (const auto& iv : p.staged_comm_hw) {
+    if (iv.so_idx == so_idx) {
+      batch.push_back(iv);
+    } else {
+      remain.push_back(iv);
+    }
+  }
+  p.staged_comm_hw = std::move(remain);
+  if (batch.empty()) return;
+
+  if (p.ts_buf == nullptr) {
+    p.ts_overflow.fetch_add(static_cast<uint64_t>(batch.size()) * 2ull, std::memory_order_relaxed);
+    for (const auto& iv : batch) {
+      p.comm_hw_intervals.push_back(CommHwIntervalRec{UINT32_MAX, UINT32_MAX, iv.tx_bytes, false});
+    }
+    return;
+  }
+
+  if (!p.comm_obs_stream) {
+    try {
+      p.comm_obs_stream = std::make_unique<Stream>(
+          StreamInternalAccess::create_internal(p.dev, StreamKind::DmaH2D, 2u));
+    } catch (...) {
+      p.ts_overflow.fetch_add(static_cast<uint64_t>(batch.size()) * 2ull, std::memory_order_relaxed);
+      for (const auto& iv : batch) {
+        p.comm_hw_intervals.push_back(CommHwIntervalRec{UINT32_MAX, UINT32_MAX, iv.tx_bytes, false});
+      }
+      return;
+    }
+  }
+
+  Stream& obs = *p.comm_obs_stream;
+  void* raw_cg = StreamInternalAccess::raw_cg_handle(obs);
+  if (!raw_cg) {
+    p.ts_overflow.fetch_add(static_cast<uint64_t>(batch.size()) * 2ull, std::memory_order_relaxed);
+    return;
+  }
+
+  // Each interval consumes ~420 bytes of CCB (2 Long-SO waits + 2 zero-engine barriers).
+  // Cap any single unsubmitted batch below half the 1 MiB CCB so ensure_ccb_space never
+  // blocks waiting on an interval from the same unsubmitted batch.
+  const uint32_t ccb_sz = StreamInternalAccess::ccb_size(obs);
+  const size_t max_ccb_batch = (ccb_sz > 8192u) ? static_cast<size_t>((ccb_sz / 2u) / 512u) : 1u;
+  const uint32_t cur_ts = p.ts_next.load(std::memory_order_relaxed);
+  const size_t ts_avail_pairs =
+      (cur_ts < p.ts_capacity) ? static_cast<size_t>((p.ts_capacity - cur_ts) / 2u) : 0u;
+  const size_t n_emit = std::min({batch.size(), max_ccb_batch, ts_avail_pairs});
+
+  if (n_emit > 0u) {
+    const uint32_t need_ccb = static_cast<uint32_t>(n_emit * 512u + 512u);
+    StreamInternalAccess::ensure_ccb_space(obs, need_ccb);
+    const uint32_t fence_id = StreamInternalAccess::hw_wait_fence_id(obs);
+
+    struct PendingReg {
+      uint64_t start_obs_target = 0;
+      uint64_t end_obs_target = 0;
+      uint64_t tx_bytes = 0;
+    };
+    std::vector<PendingReg> regs;
+    regs.reserve(n_emit);
+
+    for (size_t i = 0u; i < n_emit; ++i) {
+      const auto& iv = batch[i];
+      const detail::LongSoRef sref{iv.sm_base, iv.sm_idx, iv.so_idx, iv.start_target};
+      const detail::LongSoRef eref{iv.sm_base, iv.sm_idx, iv.so_idx, iv.end_target};
+      StreamInternalAccess::emit_wait_long_so(obs, sref, fence_id, /*submit_now=*/false);
+      const uint64_t t0 = StreamInternalAccess::emit_zero_engine_barrier(obs, /*do_submit=*/false);
+      StreamInternalAccess::emit_wait_long_so(obs, eref, fence_id, /*submit_now=*/false);
+      const uint64_t t1 = StreamInternalAccess::emit_zero_engine_barrier(obs, /*do_submit=*/false);
+      regs.push_back(PendingReg{t0, t1, iv.tx_bytes});
+    }
+
+    // Submit observer BEFORE the caller rings scaleout_send's doorbell so pdma_tx2 is
+    // already armed in hardware on start_ref with zero late-arming jitter.
+    StreamInternalAccess::submit_now(obs);
+
+    auto cg = static_cast<scal_comp_group_handle_t>(raw_cg);
+    for (const auto& rg : regs) {
+      uint32_t base_idx = 0u;
+      if (!p.try_alloc_ts_slots(2u, base_idx)) {
+        p.comm_hw_intervals.push_back(
+            CommHwIntervalRec{UINT32_MAX, UINT32_MAX, rg.tx_bytes, false});
+        continue;
+      }
+      const uint32_t idx0 = base_idx;
+      const uint32_t idx1 = base_idx + 1u;
+      p.ts_buf[idx0] = 0ull;
+      p.ts_buf[idx1] = 0ull;
+      const int rc0 = scal_completion_group_register_timestamp(
+          cg, rg.start_obs_target, p.ts_handle, idx0);
+      const int rc1 = scal_completion_group_register_timestamp(
+          cg, rg.end_obs_target, p.ts_handle, idx1);
+      p.comm_hw_intervals.push_back(CommHwIntervalRec{
+          idx0, idx1, rg.tx_bytes, (rc0 == SCAL_SUCCESS && rc1 == SCAL_SUCCESS)});
+    }
+  }
+
+  for (size_t i = n_emit; i < batch.size(); ++i) {
+    p.ts_overflow.fetch_add(2ull, std::memory_order_relaxed);
+    p.comm_hw_intervals.push_back(
+        CommHwIntervalRec{UINT32_MAX, UINT32_MAX, batch[i].tx_bytes, false});
+  }
 }
 
 void StreamProfiler::flush_pending_timestamps(uint64_t submitted_target) {
@@ -359,6 +540,30 @@ void StreamProfiler::flush_pending_timestamps(uint64_t submitted_target) {
 std::string StreamProfiler::export_json() {
   auto& p = *impl_;
   p.stream.sync();
+  std::vector<detail::ProfCommHwIntervalInput> comm_hw_in;
+  {
+    std::lock_guard<std::mutex> lk(p.comm_obs_mu);
+    if (p.comm_obs_stream) {
+      p.comm_obs_stream->sync();
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    comm_hw_in.reserve(p.comm_hw_intervals.size());
+    for (const auto& iv : p.comm_hw_intervals) {
+      detail::ProfCommHwIntervalInput in{};
+      in.tx_bytes = iv.tx_bytes;
+      if (iv.registered && p.ts_buf != nullptr &&
+          iv.start_ts_idx < p.ts_capacity && iv.end_ts_idx < p.ts_capacity) {
+        const uint64_t t0 = p.ts_buf[iv.start_ts_idx];
+        const uint64_t t1 = p.ts_buf[iv.end_ts_idx];
+        if (t0 != 0ull && t0 != UINT64_MAX && t1 != 0ull && t1 != UINT64_MAX) {
+          in.hw_start_ns = t0;
+          in.hw_end_ns = std::max(t0, t1);
+          in.resolved = true;
+        }
+      }
+      comm_hw_in.push_back(in);
+    }
+  }
   std::atomic_thread_fence(std::memory_order_acquire);
 
   std::vector<detail::ProfScopeInput> scopes_in;
@@ -397,7 +602,8 @@ std::string StreamProfiler::export_json() {
   }
 
   const detail::ProfReport report = detail::analyze_prof_timeline(
-      scopes_in, submits_in, p.ts_overflow, p.total_graph_replays);
+      scopes_in, submits_in, p.ts_overflow.load(std::memory_order_relaxed),
+      p.total_graph_replays, comm_hw_in);
   return detail::format_prof_report_json(report);
 }
 

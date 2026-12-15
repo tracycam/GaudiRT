@@ -50,10 +50,12 @@ void resolve_stream_slot_and_names(StreamKind kind, uint32_t index,
         slot_out = 2;
       } else if (index == 1u && allow_internal) {
         slot_out = 3;
+      } else if (index == 2u && allow_internal) {
+        slot_out = 14;
       } else {
         throw std::invalid_argument(
             "Public Gaudi2 DmaH2D stream only supports index 0 "
-            "(index 1 is reserved for Device internal synchronous DMA)");
+            "(indices 1..2 are reserved for internal Device DMA / profiler observer)");
       }
       stream_name = "pdma_tx" + std::to_string(index);
       cg_name = "pdma_tx_completion_queue" + std::to_string(index);
@@ -518,6 +520,34 @@ struct Stream::Impl {
     push_cmd(&db, sizeof(db));
 
     const uint64_t target = bump_target(1, /*set_ctr_now=*/do_submit);
+    if (do_submit) {
+      submit();
+    }
+    return target;
+  }
+
+  uint64_t emit_zero_engine_barrier(bool do_submit) {
+    if (kind == StreamKind::Comm) {
+      throw std::logic_error("emit_zero_engine_barrier requires a completion-group stream");
+    }
+    const uint32_t ccb_pi_start = pi;
+    sched_arc_cmd_alloc_barrier_v2_t ab{};
+    ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
+    ab.comp_group_index = cg_info.index_in_scheduler;
+    ab.target_value = cg_info.force_order_inc_value;
+    ab.allocate_so_set = 0;
+    ab.rel_so_set = 0;
+    ab.b2b_exec_with_no_fence = 0;
+    ab.num_engine_group_type = 0;
+    push_cmd(&ab, sizeof(ab));
+
+    // Zero-engine scheduler barriers self-complete in-order on the scheduler ARC right
+    // after any preceding FENCE_WAIT (no engine SO-set or PDMA engine slots consumed).
+    expected_target += 1u;
+    pending_waits.cover_uncovered(expected_target);
+    const uint64_t target = expected_target;
+    inflight_tickets.push_back(
+        InflightTicket{0u, 0u, 0u, 0u, target, ccb_pi_start, {}, {}, {}});
     if (do_submit) {
       submit();
     }
@@ -1003,7 +1033,9 @@ struct Stream::Impl {
                                    /*graph_step_idx=*/-1, /*submitted_now=*/true,
                                    packed.work.bf16_flops, packed.work.fp8_flops,
                                    packed.work.mme_hbm_bytes, packed.work.tpc_hbm_bytes,
-                                   packed.work.edma_hbm_bytes);
+                                   packed.work.edma_hbm_bytes,
+                                   /*comm_has_fork=*/false, -1, 0ull,
+                                   packed.work.known_hbm_ops, packed.work.unknown_hbm_ops);
     }
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
@@ -1162,11 +1194,11 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
       // Disjoint 8-fence hardware block per Comm stream: [64..71], [72..79], ..., [120..127]
       pq.hw_wait_fence_id = 64u + index * 8u;
     } else {
-      if (kind == StreamKind::Compute) {
-        pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for deep multi-layer composite graphs
+      if (kind == StreamKind::Compute || (kind == StreamKind::DmaH2D && index == 2u)) {
+        pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for deep multi-layer graphs / profiler observer
       }
       pq.nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
-      pq.hw_wait_fence_id = 32u + static_cast<uint32_t>(slot);
+      pq.hw_wait_fence_id = (slot == 14) ? 38u : (32u + static_cast<uint32_t>(slot));
       rc = scal_get_completion_group_handle_by_name(dev.impl().scal, cg_name.c_str(),
                                                     &pq.cg);
       if (rc != SCAL_SUCCESS || !pq.cg) {
@@ -1387,6 +1419,17 @@ bool StreamInternalAccess::submit_if_dirty(Stream& s) {
   return require_live(s.impl_).submit_if_dirty();
 }
 
+bool StreamInternalAccess::ccb_dirty(const Stream& s) noexcept {
+  if (!s.impl_) return false;
+  const auto& si = *s.impl_;
+  return si.pi != si.submitted_pi ||
+         (si.kind != StreamKind::Comm && si.expected_target != si.submitted_expected_target);
+}
+
+void StreamInternalAccess::ensure_ccb_space(Stream& s, uint32_t need_bytes) {
+  require_live(s.impl_).ensure_ccb_space(need_bytes);
+}
+
 uint32_t StreamInternalAccess::ccb_pi(const Stream& s) {
   return require_live(s.impl_).pi;
 }
@@ -1597,6 +1640,27 @@ void* StreamInternalAccess::raw_cg_handle(const Stream& s) noexcept {
 uint64_t StreamInternalAccess::emit_empty_barrier(Stream& s, bool do_submit) {
   auto& si = require_live(s.impl_);
   return si.emit_empty_barrier(do_submit);
+}
+
+uint64_t StreamInternalAccess::emit_zero_engine_barrier(Stream& s, bool do_submit) {
+  auto& si = require_live(s.impl_);
+  return si.emit_zero_engine_barrier(do_submit);
+}
+
+void StreamInternalAccess::profiler_stage_comm_hw_interval(
+    StreamProfiler* prof,
+    const detail::LongSoRef& start_ref,
+    const detail::LongSoRef& end_ref,
+    uint64_t tx_bytes) {
+  if (!prof || !start_ref.valid() || !end_ref.valid()) return;
+  prof->stage_comm_hw_interval(start_ref.sm_base, start_ref.sm_idx, start_ref.so_idx,
+                               start_ref.target, end_ref.target, tx_bytes);
+}
+
+void StreamInternalAccess::profiler_flush_comm_hw_intervals(
+    StreamProfiler* prof, uint32_t so_idx) {
+  if (!prof) return;
+  prof->flush_comm_hw_intervals(so_idx);
 }
 
 void StreamInternalAccess::profiler_on_eager_comm_fork(
@@ -2129,7 +2193,9 @@ void Stream::launch(const GraphExec& exec) {
                                      /*graph_step_idx=*/0, /*submitted_now=*/true,
                                      ex.work.bf16_flops, ex.work.fp8_flops,
                                      ex.work.mme_hbm_bytes, ex.work.tpc_hbm_bytes,
-                                     ex.work.edma_hbm_bytes);
+                                     ex.work.edma_hbm_bytes,
+                                     /*comm_has_fork=*/false, -1, 0ull,
+                                     ex.work.known_hbm_ops, ex.work.unknown_hbm_ops);
       s.profiler->on_graph_replay_end();
     }
     return;
@@ -2282,7 +2348,9 @@ void Stream::launch(const GraphExec& exec) {
             /*submitted_now=*/false,
             step.compute_seg->work.bf16_flops, step.compute_seg->work.fp8_flops,
             step.compute_seg->work.mme_hbm_bytes, step.compute_seg->work.tpc_hbm_bytes,
-            step.compute_seg->work.edma_hbm_bytes);
+            step.compute_seg->work.edma_hbm_bytes,
+            /*comm_has_fork=*/false, -1, 0ull,
+            step.compute_seg->work.known_hbm_ops, step.compute_seg->work.unknown_hbm_ops);
       }
       step_long_so[i] = s.current_long_so();
       if (step_inbox_comm_idx[i] >= 0) {

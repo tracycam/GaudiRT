@@ -2023,13 +2023,14 @@ int main() {
         CHECK(f[0].so_idx == 1600u && f[0].target == 48u);
         CHECK(f[1].so_idx == 1608u && f[1].target == 7u);
 
-        // Fill all 14 distinct physical queues -> succeeds; 15th distinct queue -> throws logic_error!
+        // Fill all kNumPhysicalQueueSlots distinct physical queues -> succeeds; overflow throws logic_error!
         for (uint32_t q = 2u; q < kNumPhysicalQueueSlots; ++q) {
           f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u + q * 8u, q + 1u});
         }
         CHECK(f.size() == kNumPhysicalQueueSlots);
         CHECK(throws_logic([&] {
-          f.merge(LongSoRef{kDcoreSmBases[3], 3u, 1600u + 14u * 8u, 1u});
+          f.merge(LongSoRef{kDcoreSmBases[3], 3u,
+                            1600u + static_cast<uint32_t>(kNumPhysicalQueueSlots) * 8u, 1u});
         }));
       }
 
@@ -2663,6 +2664,90 @@ int main() {
             CHECK(js.find("\"time_share_pct\":") != std::string::npos);
             CHECK(js.find("\"exposed_comm_hw_ms\":") != std::string::npos);
             CHECK(js.find("\"overlap_compute_window_ms\":") != std::string::npos);
+          }
+
+          // 5. P0-2 Honest HBM 3-state accounting + Graph MME kernel util + Direct physical NIC overlap.
+          {
+            // ExactHint(0) for unused dummy descriptors must yield 0 bytes (NOT dense descriptor).
+            const std::vector<TensorDesc> dummy_tds = {
+                make_contiguous_tensor_desc(AddrRef(kHbmBase), DType::BF16, Access::Read, {1024u, 64u})
+                    .with_accessed_bytes(0ull),
+                make_contiguous_tensor_desc(AddrRef(kHbmBase + 0x100000ull), DType::FP32, Access::Write, {64u}),
+            };
+            const TpcHbmWork w_exact0 = compute_tpc_hbm_work(dummy_tds, kSramBase, kSramSize);
+            CHECK(!w_exact0.unknown);
+            CHECK(w_exact0.bytes == 256ull);
+
+            // DynamicUnknown on a 1M-row pool must NEVER substitute pool capacity!
+            const std::vector<TensorDesc> dyn_pool_tds = {
+                make_contiguous_tensor_desc(AddrRef(kHbmBase), DType::INT32, Access::Read, {64u, 1048576u})
+                    .with_dynamic_unknown_bytes(),
+                make_contiguous_tensor_desc(AddrRef(kHbmBase + 0x20000000ull), DType::FP32, Access::Write, {512u}),
+            };
+            const TpcHbmWork w_unk = compute_tpc_hbm_work(dyn_pool_tds, kSramBase, kSramSize);
+            CHECK(w_unk.unknown);
+            CHECK(w_unk.bytes == 0ull);
+
+            // Pure-MME dispatch wrapped in a Graph scope + one DynamicUnknown TPC dispatch +
+            // direct physical NIC intervals verifying exact length(C ∩ N) & length(N).
+            std::vector<ProfScopeInput> sc(1);
+            sc[0].name = "graph_replay";
+            sc[0].category = ProfCategory::Graph;
+            sc[0].host_begin_ns = 1'000'000ull;
+            sc[0].host_end_ns = 5'000'000ull;
+
+            std::vector<ProfSubmitInput> subs(3);
+            // Sub 0: Pure-MME inside Graph scope (1..2 ms), BF16=216G => 50.0% MmeKernelUtil!
+            subs[0].host_submit_ns = 1'000'000ull;
+            subs[0].hw_end_ns = 2'000'000ull;
+            subs[0].hw_ts_resolved = true;
+            subs[0].leaf_scope_idx = 0;
+            subs[0].mme_ops = 1;
+            subs[0].work.bf16_flops = 216'000'000'000ull;
+            subs[0].work.mme_hbm_bytes = 2'000'000'000ull;
+            subs[0].work.known_hbm_ops = 1u;
+            // Sub 1: DynamicUnknown TPC op (2..3 ms)
+            subs[1].host_submit_ns = 1'100'000ull;
+            subs[1].hw_end_ns = 3'000'000ull;
+            subs[1].hw_ts_resolved = true;
+            subs[1].leaf_scope_idx = 0;
+            subs[1].tpc_ops = 1;
+            subs[1].work.unknown_hbm_ops = 1u;
+            // Sub 2: Comm Join (3..4 ms)
+            subs[2].host_submit_ns = 1'200'000ull;
+            subs[2].hw_end_ns = 4'000'000ull;
+            subs[2].hw_ts_resolved = true;
+            subs[2].is_comm = true;
+            subs[2].comm_bytes = 20'000'000ull;
+
+            // Physical NIC ran [1.5 ms, 4.0 ms] (2.5 ms active, overlapping [1.5, 3.0] = 1.5 ms of Compute!).
+            std::vector<ProfCommHwIntervalInput> nic_ivs = {
+                ProfCommHwIntervalInput{1'500'000ull, 4'000'000ull, 25'000'000ull, true},
+            };
+
+            const ProfReport rep = analyze_prof_timeline(sc, subs, 0u, 1u, nic_ivs);
+            CHECK(!rep.roofline.hbm_accounting_complete);
+            CHECK(rep.roofline.hbm_known_dispatches == 1u);
+            CHECK(rep.roofline.hbm_unknown_dispatches == 1u);
+            CHECK(rep.roofline.hbm_known_ops == 1u);
+            CHECK(rep.roofline.hbm_unknown_ops == 1u);
+            CHECK(near_eq(rep.roofline.hbm_coverage_pct, 50.0, 1e-2));
+            CHECK(rep.roofline.hbm_necessary_bytes == 2'000'000'000ull);
+            CHECK(near_eq(rep.roofline.hbm_achieved_gbps, 0.0));
+            CHECK(near_eq(rep.roofline.hbm_peak_util_pct, 0.0));
+            CHECK(near_eq(rep.roofline.mme_kernel_util_pct, 50.0, 1e-2));
+            CHECK(rep.roofline.comm_hw_intervals_total == 1u);
+            CHECK(rep.roofline.comm_hw_intervals_resolved == 1u);
+            CHECK(near_eq(rep.roofline.nic_physical_active_ms, 2.5, 1e-3));
+            CHECK(near_eq(rep.roofline.physical_overlap_ms, 1.5, 1e-3));
+            CHECK(near_eq(rep.roofline.physical_overlap_pct, 60.0, 1e-2));
+            CHECK(near_eq(rep.roofline.nic_physical_tx_gbs, 10.0, 1e-2));
+
+            const std::string js = format_prof_report_json(rep);
+            CHECK(js.find("\"accounting_complete\": false") != std::string::npos);
+            CHECK(js.find("\"achieved_gbps\": null") != std::string::npos);
+            CHECK(js.find("\"peak_util_pct\": null") != std::string::npos);
+            CHECK(js.find("\"physical_overlap_ms\": 1.5000") != std::string::npos);
           }
         }
       }

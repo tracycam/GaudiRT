@@ -53,11 +53,12 @@ struct LongSoRef {
 };
 
 // Total physical SCAL queue slots per Gaudi2 Device (single source of truth):
-//   0..1: compute0..1, 2..3: pdma_tx0..1, 4..5: pdma_rx0..1, 6..13: scaleout_send4..11.
+//   0..1: compute0..1, 2..3: pdma_tx0..1, 4..5: pdma_rx0..1, 6..13: scaleout_send4..11,
+//   14: pdma_tx2 (internal hardware timestamp observer for independent Comm intervals).
 // Each physical queue persists a single monotonic 60-bit SM3 Long SO across Stream
 // lifetimes (faulted slots are permanently retired), bounding distinct same-device
 // hardware completion signals to at most kNumPhysicalQueueSlots.
-inline constexpr size_t kNumPhysicalQueueSlots = 14u;
+inline constexpr size_t kNumPhysicalQueueSlots = 15u;
 
 // Bounded stack-resident vector-clock frontier of distinct same-device Long SO targets.
 // Merges duplicate producers (sm_idx, so_idx) on insert keeping max(target), and fails

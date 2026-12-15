@@ -75,7 +75,16 @@ class StreamProfiler {
                        uint64_t edma_hbm_bytes = 0,
                        bool comm_has_fork = false,
                        int32_t comm_fork_submit_idx = -1,
-                       uint64_t comm_fork_host_ns = 0);
+                       uint64_t comm_fork_host_ns = 0,
+                       uint64_t known_hbm_ops = 0,
+                       uint64_t unknown_hbm_ops = 0);
+  void stage_comm_hw_interval(uint64_t sm_base,
+                              uint32_t sm_idx,
+                              uint32_t so_idx,
+                              uint64_t start_target,
+                              uint64_t end_target,
+                              uint64_t tx_bytes);
+  void flush_comm_hw_intervals(uint32_t so_idx);
   void on_comm_fork(uint64_t comm_token, uint64_t comm_bytes, int32_t fork_submit_idx);
   int32_t on_comm_join(uint64_t comm_token,
                        uint64_t join_target,

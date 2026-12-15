@@ -24,6 +24,12 @@ inline constexpr size_t kMaxGraphMmeOps = 8191u;
 inline constexpr size_t kMaxGraphTpcOps = 1023u;
 inline constexpr size_t kMaxGraphEdmaOps = 1023u;
 
+enum class HbmBytesMode : uint8_t {
+  DenseDescriptor = 0,  // Default: prod(dims) * dtype_size * (ReadWrite ? 2 : 1)
+  ExactHint = 1,        // Exact statically-known HBM traffic (may be 0 for unused bindings)
+  DynamicUnknown = 2,   // Access footprint depends on device-side lengths/routing/masks
+};
+
 // Hardware-level TPC tensor descriptor (points to HBM, explicit 48 MiB SRAM, or PatchSlot).
 // Explicit Access (Read / Write / ReadWrite) drives deterministic RAW/WAR/WAW Virtual SOBs.
 struct TensorDesc {
@@ -34,15 +40,24 @@ struct TensorDesc {
   std::array<uint32_t, 5> dims{1, 1, 1, 1, 1};
   std::array<uint32_t, 5> strides{1, 1, 1, 1, 1};  // in elements
   uint32_t padding_value = 0;
-  // Optional override for profiler HBM traffic accounting on sparse/indexed pools
-  // (e.g., paged KV caches, embedding tables, state pools) or tiled sub-views where
-  // AGU bounds cover a larger allocation than the active bytes touched by this op.
-  // 0 (default) = dense logical footprint (prod(dims) * dtype_size * (ReadWrite ? 2 : 1)).
+  // Profiler HBM traffic accounting contract. DenseDescriptor uses the logical descriptor
+  // footprint; ExactHint overrides with an exact byte count (including 0 for unused dummy
+  // bindings); DynamicUnknown marks runtime-dependent/indirect pools so the profiler never
+  // substitutes buffer capacity for actual accessed bytes.
   uint64_t accessed_bytes_hint = 0;
+  HbmBytesMode hbm_bytes_mode = HbmBytesMode::DenseDescriptor;
 
   TensorDesc with_accessed_bytes(uint64_t bytes) const noexcept {
     TensorDesc copy = *this;
     copy.accessed_bytes_hint = bytes;
+    copy.hbm_bytes_mode = HbmBytesMode::ExactHint;
+    return copy;
+  }
+
+  TensorDesc with_dynamic_unknown_bytes() const noexcept {
+    TensorDesc copy = *this;
+    copy.accessed_bytes_hint = 0;
+    copy.hbm_bytes_mode = HbmBytesMode::DynamicUnknown;
     return copy;
   }
 

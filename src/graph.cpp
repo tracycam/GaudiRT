@@ -349,12 +349,24 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
     if (!detail::is_sram_ref(op.addr_a, sram_base, sram_size)) out.work.mme_hbm_bytes += op.a_bytes;
     if (!detail::is_sram_ref(op.addr_b, sram_base, sram_size)) out.work.mme_hbm_bytes += op.b_bytes;
     if (!detail::is_sram_ref(op.addr_c, sram_base, sram_size)) out.work.mme_hbm_bytes += op.c_bytes;
+    out.work.known_hbm_ops += 1u;
   }
   for (const auto& op : tpc_ops) {
-    out.work.tpc_hbm_bytes += detail::compute_tpc_hbm_bytes(op.tensors, sram_base, sram_size);
+    const detail::TpcHbmWork tw = detail::compute_tpc_hbm_work(op.tensors, sram_base, sram_size);
+    if (tw.unknown) {
+      out.work.unknown_hbm_ops += 1u;
+    } else {
+      out.work.tpc_hbm_bytes += tw.bytes;
+      out.work.known_hbm_ops += 1u;
+    }
   }
   for (const auto& op : edma_ops) {
-    out.work.edma_hbm_bytes += detail::compute_edma_hbm_bytes(op.plan, sram_base, sram_size);
+    if (op.edma_bytes_patch_id != 0u) {
+      out.work.unknown_hbm_ops += 1u;
+    } else {
+      out.work.edma_hbm_bytes += detail::compute_edma_hbm_bytes(op.plan, sram_base, sram_size);
+      out.work.known_hbm_ops += 1u;
+    }
   }
 
   auto mme_is_patched = [](const MmeOpRec& op) {

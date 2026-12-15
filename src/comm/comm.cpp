@@ -367,6 +367,21 @@ struct Comm::Impl {
     }
   }
 
+  bool flush_comm_stream_with_profiler() {
+    if (!StreamInternalAccess::ccb_dirty(comm_stream)) {
+      return false;
+    }
+    if (StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire)) {
+      const detail::LongSoRef cur = StreamInternalAccess::current_long_so(comm_stream);
+      StreamInternalAccess::profiler_flush_comm_hw_intervals(prof, cur.so_idx);
+    }
+    if (StreamInternalAccess::submit_if_dirty(comm_stream)) {
+      stats.total_scal_submits += 1u;
+      return true;
+    }
+    return false;
+  }
+
   void ensure_wqe_and_ccb_capacity(
       const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes,
       void (*flush_cb)(void*) = nullptr,
@@ -410,8 +425,8 @@ struct Comm::Impl {
       // Ensure any deferred Compute + Comm CCB commands are submitted before blocking!
       if (flush_cb) {
         flush_cb(flush_ctx);
-      } else if (StreamInternalAccess::submit_if_dirty(comm_stream)) {
-        stats.total_scal_submits += 1u;
+      } else {
+        (void)flush_comm_stream_with_profiler();
       }
       StreamInternalAccess::wait_target(comm_stream, inflight_rounds.front().target);
       retired_wqes = inflight_rounds.front().posted_end;
@@ -831,7 +846,10 @@ struct Comm::Impl {
     descs.push_back(TensorDesc::contiguous(
         send, DType::BF16, is_inplace ? Access::ReadWrite : Access::Read, {c32}));
     descs.push_back(TensorDesc::read(
-        AddrRef(inbox_buf.dev_addr), DType::BF16, {kSmallArStrideElems, inbox_rows}));
+                        AddrRef(inbox_buf.dev_addr), DType::BF16,
+                        {kSmallArStrideElems, inbox_rows})
+                        .with_accessed_bytes(
+                            static_cast<uint64_t>(world_size - 1u) * count * 2ull));
     if (!is_inplace) {
       descs.push_back(TensorDesc::write(recv, DType::BF16, {c32}));
     }
@@ -929,6 +947,12 @@ struct Comm::Impl {
     host_wqe_sfence();
 
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
+    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    detail::LongSoRef prof_start_ref{};
+    if (prof != nullptr) {
+      (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+      prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
+    }
     if (need_rtr) {
       ring_dbs_on_comm_arc(dbs_p0);
       StreamInternalAccess::emit_wait_gp_sob(
@@ -941,7 +965,16 @@ struct Comm::Impl {
         /*auto_dec=*/true, /*submit_now=*/false);
 
     const uint64_t target =
-        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+    if (prof != nullptr && prof_start_ref.valid()) {
+      const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
+      const uint64_t tx_bytes = static_cast<uint64_t>(world_size - 1u) * bytes;
+      StreamInternalAccess::profiler_stage_comm_hw_interval(
+          prof, prof_start_ref, prof_end_ref, tx_bytes);
+    }
+    if (submit_now) {
+      (void)flush_comm_stream_with_profiler();
+    }
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -953,9 +986,6 @@ struct Comm::Impl {
     inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_all_reduces += 1u;
     stats.num_collectives += 1u;
-    if (submit_now) {
-      stats.total_scal_submits += 1u;
-    }
     return comm_stream.record();
   }
 
@@ -1062,6 +1092,12 @@ struct Comm::Impl {
     host_wqe_sfence();
 
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
+    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    detail::LongSoRef prof_start_ref{};
+    if (prof != nullptr) {
+      (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+      prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
+    }
     if (rank == root) {
       StreamInternalAccess::emit_wait_gp_sob(
           comm_stream, loc_rtr, gp_mon, static_cast<uint16_t>(world_size - 1u), fence_rtr,
@@ -1079,7 +1115,17 @@ struct Comm::Impl {
     }
 
     const uint64_t target =
-        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+    if (prof != nullptr && prof_start_ref.valid()) {
+      const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
+      const uint64_t tx_bytes =
+          (rank == root) ? (static_cast<uint64_t>(world_size - 1u) * bytes) : 0ull;
+      StreamInternalAccess::profiler_stage_comm_hw_interval(
+          prof, prof_start_ref, prof_end_ref, tx_bytes);
+    }
+    if (submit_now) {
+      (void)flush_comm_stream_with_profiler();
+    }
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -1090,9 +1136,6 @@ struct Comm::Impl {
     }
     inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_collectives += 1u;
-    if (submit_now) {
-      stats.total_scal_submits += 1u;
-    }
     return comm_stream.record();
   }
 
@@ -1224,6 +1267,12 @@ struct Comm::Impl {
 
     // Emit the entire autonomous collective into this Comm's scaleout_send ARC CCB (1 SCAL submit!).
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
+    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    detail::LongSoRef prof_start_ref{};
+    if (prof != nullptr) {
+      (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+      prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
+    }
 
     ring_dbs_on_comm_arc(dbs_p0);
     StreamInternalAccess::emit_wait_gp_sob(
@@ -1249,7 +1298,18 @@ struct Comm::Impl {
     }
 
     const uint64_t target =
-        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, submit_now);
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+    if (prof != nullptr && prof_start_ref.valid()) {
+      const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
+      uint64_t tx_bytes = 0ull;
+      for (const auto& xf : p1_xfers) tx_bytes += xf.bytes;
+      for (const auto& xf : p2_xfers) tx_bytes += xf.bytes;
+      StreamInternalAccess::profiler_stage_comm_hw_interval(
+          prof, prof_start_ref, prof_end_ref, tx_bytes);
+    }
+    if (submit_now) {
+      (void)flush_comm_stream_with_profiler();
+    }
 
     for (uint32_t p = 0u; p < world_size; ++p) {
       if (p == rank) continue;
@@ -1263,9 +1323,6 @@ struct Comm::Impl {
       stats.num_all_reduces += 1u;
     }
     stats.num_collectives += 1u;
-    if (submit_now) {
-      stats.total_scal_submits += 1u;
-    }
 
     return comm_stream.record();
   }
@@ -2390,9 +2447,7 @@ Event CommInternalAccess::enqueue_small_broadcast_async(const std::shared_ptr<Co
 }
 
 void CommInternalAccess::flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl) {
-  if (StreamInternalAccess::submit_if_dirty(impl->comm_stream)) {
-    impl->stats.total_scal_submits += 1u;
-  }
+  (void)impl->flush_comm_stream_with_profiler();
 }
 
 void CommInternalAccess::record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
