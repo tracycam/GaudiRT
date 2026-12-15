@@ -2,6 +2,7 @@
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
 #include "indexing_plan.hpp"
+#include "streaming_plan.hpp"
 #include "vliw/indexing_vliw.hpp"
 
 #include <algorithm>
@@ -590,6 +591,396 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
   }
   stream.tpc(kern, {in_desc, val_desc, idx_desc}, lp);
   return 0u;
+}
+
+// =============================================================================
+// B2.0 Generic Streaming Primitives: slice_copy_dynamic, scan_last_dim, reduce_axis
+// =============================================================================
+
+void slice_copy_dynamic(Stream& stream, KernelCache& cache,
+                        AddrRef src, AddrRef dst,
+                        AddrRef offset_dev, AddrRef size_dev,
+                        uint32_t src_rows, uint32_t dst_rows, uint32_t row_bytes,
+                        bool offset_src, bool offset_is_i64, bool size_is_i64) {
+  const char* where = "slice_copy_dynamic";
+  if (src_rows == 0u || dst_rows == 0u || row_bytes == 0u) return;
+  if (!has_addr(src) || !has_addr(dst) || !has_addr(offset_dev) || !has_addr(size_dev)) {
+    throw std::invalid_argument("slice_copy_dynamic: null device address");
+  }
+  check_tpc_dim_i32(src_rows, where, "src_rows");
+  check_tpc_dim_i32(dst_rows, where, "dst_rows");
+  check_tpc_dim_i32(row_bytes, where, "row_bytes");
+
+  const uint64_t src_bytes = static_cast<uint64_t>(src_rows) * row_bytes;
+  const uint64_t dst_bytes = static_cast<uint64_t>(dst_rows) * row_bytes;
+  const uint64_t min_bytes = std::min(src_bytes, dst_bytes);
+  const size_t off_bytes = offset_is_i64 ? 8u : 4u;
+  const size_t sz_bytes = size_is_i64 ? 8u : 4u;
+  stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), src, static_cast<size_t>(src_bytes));
+  stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), offset_dev, off_bytes);
+  stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), size_dev, sz_bytes);
+
+  const bool dst_aligned = stream.try_require_aligned(dst, 256u);
+  const auto plan = detail::plan_slice_copy_dynamic(row_bytes, dst_aligned);
+
+  const TpcKernel& kern = cache.load_aot("common/slice_copy_dynamic");
+  const TensorDesc src_desc =
+      TensorDesc::read(src, DType::UINT8, {row_bytes, src_rows}).with_accessed_bytes(min_bytes);
+  const TensorDesc dst_desc =
+      TensorDesc::read_write(dst, DType::UINT8, {row_bytes, dst_rows}).with_accessed_bytes(min_bytes);
+  const TensorDesc off_desc =
+      TensorDesc::read(offset_dev, DType::INT32, {offset_is_i64 ? 2u : 1u});
+  const TensorDesc sz_desc =
+      TensorDesc::read(size_dev, DType::INT32, {size_is_i64 ? 2u : 1u});
+
+  TpcLaunchParams lp{};
+  lp.grid = {plan.num_cores, 1u, 1u, 1u, 1u};
+  lp.box = {1u, 1u, 1u, 1u, 1u};
+  lp.srfs = {
+      SrfArg(row_bytes),
+      SrfArg(src_rows),
+      SrfArg(dst_rows),
+      SrfArg(offset_src ? 1u : 0u),
+      SrfArg(offset_is_i64 ? 1u : 0u),
+      SrfArg(size_is_i64 ? 1u : 0u),
+      SrfArg(static_cast<uint32_t>(plan.r_group_shift)),
+      SrfArg(plan.num_cores),
+  };
+  stream.tpc(kern, {src_desc, dst_desc, off_desc, sz_desc}, lp);
+}
+
+size_t scan_last_dim(Stream& stream, KernelCache& cache, SramArena* sram,
+                     AddrRef in, AddrRef out,
+                     uint32_t rows, uint32_t cols,
+                     DType dtype, bool is_i64,
+                     ScanOp op, bool exclusive) {
+  const char* where = "scan_last_dim";
+  if (rows == 0u || cols == 0u) return 0u;
+  if (!has_addr(in) || !has_addr(out)) {
+    throw std::invalid_argument("scan_last_dim: null device address");
+  }
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(cols, where, "cols");
+  if (is_i64) {
+    check_tpc_dim_i32(static_cast<uint64_t>(cols) * 2ull, where, "2 * cols");
+  }
+
+  const char* kern_name = nullptr;
+  DType desc_dt = dtype;
+  DType blk_dt = DType::FP32;
+  if (is_i64) {
+    kern_name = "common/scan_last_dim_i64";
+    desc_dt = DType::INT32;
+    blk_dt = DType::INT32;
+  } else if (dtype == DType::FP32) {
+    kern_name = "common/scan_last_dim_f32";
+    blk_dt = DType::FP32;
+  } else if (dtype == DType::BF16) {
+    kern_name = "common/scan_last_dim_bf16";
+    blk_dt = DType::FP32;
+  } else if (dtype == DType::INT32) {
+    kern_name = "common/scan_last_dim_i32";
+    blk_dt = DType::INT32;
+  } else if (dtype == DType::UINT8) {
+    kern_name = "common/scan_last_dim_u8";
+    blk_dt = DType::INT32;
+  } else {
+    throw std::invalid_argument(
+        "scan_last_dim: unsupported dtype (supported: FP32, BF16, INT32, INT64, UINT8)");
+  }
+
+  const bool inplace = same_addr(in, out);
+  const uint64_t esz = is_i64 ? 8ull : static_cast<uint64_t>(dtype_size(dtype));
+  const uint64_t total_bytes = static_cast<uint64_t>(rows) * cols * esz;
+  if (!inplace) {
+    stream.require_disjoint(out, static_cast<size_t>(total_bytes),
+                            in, static_cast<size_t>(total_bytes));
+  }
+
+  const uint32_t dim0 = is_i64 ? (cols * 2u) : cols;
+  const TensorDesc in_desc = TensorDesc::read(in, desc_dt, {dim0, rows});
+  const TensorDesc out_desc = TensorDesc::contiguous(
+      out, desc_dt, inplace ? Access::ReadWrite : Access::Write, {dim0, rows});
+
+  const bool out_aligned = stream.try_require_aligned(out, 256u);
+  const size_t sram_used = (sram != nullptr) ? sram->used() : 0u;
+  const size_t sram_rem = (sram != nullptr) ? sram->remaining() : 0u;
+  const auto plan = detail::plan_scan_last_dim(
+      rows, cols, dtype, is_i64, out_aligned, sram_used, sram_rem);
+
+  const TpcKernel& kern = cache.load_aot(kern_name);
+  const uint32_t op_u = static_cast<uint32_t>(op);
+  const uint32_t excl_u = exclusive ? 1u : 0u;
+
+  if (!plan.use_multiblock) {
+    // Phase 0: single-stage 24-core row-parallel 256B-SIMD prefix scan.
+    TpcLaunchParams lp{};
+    lp.grid = {1u, rows, 1u, 1u, 1u};
+    if (!out_aligned || plan.row_mult >= rows) {
+      lp.box = {1u, rows, 1u, 1u, 1u};
+    } else if (plan.row_mult == 1u && rows > kNumTpcCores && (rows % kNumTpcCores) != 0u) {
+      const uint32_t q = rows / kNumTpcCores;
+      const uint32_t rem = rows % kNumTpcCores;
+      lp.box = {1u, q + 1u, 1u, 1u, 1u};
+      lp.enable_two_boxes = true;
+      lp.two_box_dim = 1u;
+      lp.two_box_tpc_idx = static_cast<uint8_t>(rem);
+    } else {
+      const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
+      const uint32_t box_r = div_ceil(raw_box_r, plan.row_mult) * plan.row_mult;
+      lp.box = {1u, box_r, 1u, 1u, 1u};
+    }
+    lp.srfs = {
+        SrfArg(op_u), SrfArg(excl_u), SrfArg(0u),
+        SrfArg(cols), SrfArg(rows), SrfArg(cols), SrfArg(1u),
+    };
+    const TensorDesc dummy_blk =
+        TensorDesc::read(in, blk_dt, {1u, 1u, 1u}).with_accessed_bytes(4ull);
+    stream.tpc(kern, {in_desc, out_desc, dummy_blk}, lp);
+    return 0u;
+  }
+
+  // Multi-block 3-phase decoupled block scan with SRAM-resident 256B-spaced block totals.
+  detail::check_capture_op_budget(stream, 3u, 0u, where);
+  detail::SramReservation workspace(*sram);
+  const AddrRef blk_sram = sram->alloc(plan.sram_bytes, 256u);
+  const TensorDesc blk_w = TensorDesc::write(blk_sram, blk_dt, {64u, plan.num_blocks, rows});
+  const TensorDesc blk_rw = TensorDesc::read_write(blk_sram, blk_dt, {64u, plan.num_blocks, rows});
+  const TensorDesc blk_r = TensorDesc::read(blk_sram, blk_dt, {64u, plan.num_blocks, rows});
+  const TensorDesc dummy_out =
+      TensorDesc::read(in, desc_dt, {1u, 1u}).with_accessed_bytes(4ull);
+
+  stream.run_batched([&] {
+    // Phase 1: 24-core SIMD block totals -> SRAM blk_buf[0, blk, r]
+    {
+      TpcLaunchParams lp = make_2d_tile_launch(plan.num_blocks, rows);
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(excl_u), SrfArg(1u),
+          SrfArg(cols), SrfArg(rows), SrfArg(plan.blk_cols), SrfArg(plan.num_blocks),
+      };
+      stream.tpc(kern, {in_desc, dummy_out, blk_w}, lp);
+    }
+    // Phase 2: exclusive scan over blk_buf in SRAM (1 core per row, rows < 24)
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, rows, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(excl_u), SrfArg(2u),
+          SrfArg(cols), SrfArg(rows), SrfArg(plan.blk_cols), SrfArg(plan.num_blocks),
+      };
+      const TensorDesc dummy_in =
+          TensorDesc::read(blk_sram, desc_dt, {1u, 1u});
+      stream.tpc(kern, {dummy_in, dummy_in, blk_rw}, lp);
+    }
+    // Phase 3: 24-core SIMD final scan with block prefix carry -> out
+    {
+      TpcLaunchParams lp = make_2d_tile_launch(plan.num_blocks, rows);
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(excl_u), SrfArg(3u),
+          SrfArg(cols), SrfArg(rows), SrfArg(plan.blk_cols), SrfArg(plan.num_blocks),
+      };
+      stream.tpc(kern, {in_desc, out_desc, blk_r}, lp);
+    }
+  });
+  return workspace.bytes();
+}
+
+size_t reduce_axis(Stream& stream, KernelCache& cache, SramArena* sram,
+                   AddrRef in, AddrRef out,
+                   uint32_t outer, uint32_t reduce_dim, uint32_t inner,
+                   DType dtype, bool is_i64,
+                   ReduceAxisOp op) {
+  const char* where = "reduce_axis";
+  if (outer == 0u || reduce_dim == 0u || inner == 0u) return 0u;
+  if (!has_addr(in) || !has_addr(out)) {
+    throw std::invalid_argument("reduce_axis: null device address");
+  }
+  check_tpc_dim_i32(outer, where, "outer");
+  check_tpc_dim_i32(reduce_dim, where, "reduce_dim");
+  check_tpc_dim_i32(inner, where, "inner");
+  if (is_i64) {
+    check_tpc_dim_i32(static_cast<uint64_t>(inner) * 2ull, where, "2 * inner");
+    if (inner == 1u) {
+      check_tpc_dim_i32(static_cast<uint64_t>(reduce_dim) * 2ull, where, "2 * reduce_dim");
+      check_tpc_dim_i32(static_cast<uint64_t>(outer) * 2ull, where, "2 * outer");
+    }
+  }
+
+  const char* kern_name = nullptr;
+  DType desc_dt = dtype;
+  DType part_dt = dtype;
+  if (is_i64) {
+    if (op == ReduceAxisOp::Mean) {
+      throw std::invalid_argument("reduce_axis: ReduceAxisOp::Mean requires FP32 or BF16");
+    }
+    kern_name = "common/reduce_axis_i64";
+    desc_dt = DType::INT32;
+    part_dt = DType::INT32;
+  } else if (dtype == DType::FP32) {
+    kern_name = "common/reduce_axis_f32";
+    part_dt = DType::FP32;
+  } else if (dtype == DType::BF16) {
+    kern_name = "common/reduce_axis_bf16";
+    part_dt = DType::FP32;  // FP32 SRAM partials avoid intermediate BF16 rounding
+  } else if (dtype == DType::INT32) {
+    if (op == ReduceAxisOp::Mean) {
+      throw std::invalid_argument("reduce_axis: ReduceAxisOp::Mean requires FP32 or BF16");
+    }
+    kern_name = "common/reduce_axis_i32";
+    part_dt = DType::INT32;
+  } else {
+    throw std::invalid_argument(
+        "reduce_axis: unsupported dtype (supported: FP32, BF16, INT32, INT64)");
+  }
+
+  const uint64_t esz = is_i64 ? 8ull : static_cast<uint64_t>(dtype_size(dtype));
+  const uint64_t in_bytes = static_cast<uint64_t>(outer) * reduce_dim * inner * esz;
+  const uint64_t out_bytes = static_cast<uint64_t>(outer) * inner * esz;
+  stream.require_disjoint(out, static_cast<size_t>(out_bytes),
+                          in, static_cast<size_t>(in_bytes));
+
+  const bool out_aligned = stream.try_require_aligned(out, 256u);
+  const size_t sram_used = (sram != nullptr) ? sram->used() : 0u;
+  const size_t sram_rem = (sram != nullptr) ? sram->remaining() : 0u;
+  const auto plan = detail::plan_reduce_axis(
+      outer, reduce_dim, inner, dtype, is_i64, out_aligned, sram_used, sram_rem);
+
+  const TpcKernel& kern = cache.load_aot(kern_name);
+  const uint32_t op_u = static_cast<uint32_t>(op);
+  const float inv_count = static_cast<float>(1.0 / static_cast<double>(reduce_dim));
+
+  auto make_mode0_final_launch = [&]() -> TpcLaunchParams {
+    TpcLaunchParams lp{};
+    lp.grid = {plan.inner_blocks, 1u, outer, 1u, 1u};
+    if (!out_aligned) {
+      lp.box = {plan.inner_blocks, 1u, outer, 1u, 1u};
+    } else if (plan.outer_group == 1u) {
+      const TpcLaunchParams t2 = make_2d_tile_launch(plan.inner_blocks, outer);
+      lp.box = {t2.box[0], 1u, t2.box[1], 1u, 1u};
+      if (t2.enable_two_boxes) {
+        lp.enable_two_boxes = true;
+        lp.two_box_dim = (t2.two_box_dim == 1u) ? 2u : 0u;
+        lp.two_box_tpc_idx = t2.two_box_tpc_idx;
+      }
+    } else {
+      const uint32_t raw_bo = std::max(1u, div_ceil(outer, kNumTpcCores));
+      const uint32_t bo = div_ceil(raw_bo, plan.outer_group) * plan.outer_group;
+      lp.box = {plan.inner_blocks, 1u, bo, 1u, 1u};
+    }
+    return lp;
+  };
+
+  if (plan.mode == 0u) {
+    // Non-last axis: in [inner, reduce_dim, outer] -> out [inner, outer]
+    const uint32_t d0 = is_i64 ? (inner * 2u) : inner;
+    const TensorDesc in_desc = TensorDesc::read(in, desc_dt, {d0, reduce_dim, outer});
+    const TensorDesc out_desc = TensorDesc::write(out, desc_dt, {d0, outer});
+
+    if (!plan.use_two_stage) {
+      TpcLaunchParams lp = make_mode0_final_launch();
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(0u), SrfArg(0u),
+          SrfArg(outer), SrfArg(reduce_dim), SrfArg(inner),
+          SrfArg(reduce_dim), SrfArg(1u), SrfArg::f32(inv_count),
+      };
+      stream.tpc(kern, {in_desc, out_desc}, lp);
+      return 0u;
+    }
+
+    detail::check_capture_op_budget(stream, 2u, 0u, where);
+    detail::SramReservation workspace(*sram);
+    const AddrRef part_sram = sram->alloc(plan.sram_bytes, 256u);
+    const uint32_t pd0 = is_i64 ? (plan.inner_pad * 2u) : plan.inner_pad;
+    const TensorDesc part_w = TensorDesc::write(part_sram, part_dt, {pd0, plan.num_parts, outer});
+    const TensorDesc part_r = TensorDesc::read(part_sram, part_dt, {pd0, plan.num_parts, outer});
+
+    stream.run_batched([&] {
+      // Stage 1: split reduce_dim across num_parts into 256B-aligned SRAM slices.
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {plan.inner_blocks, plan.num_parts, outer, 1u, 1u};
+        const uint32_t io_units = plan.inner_blocks * outer;
+        const uint32_t max_p_boxes = std::max(1u, kNumTpcCores / std::max(1u, io_units));
+        const uint32_t box_p = std::max(1u, div_ceil(plan.num_parts, max_p_boxes));
+        lp.box = {1u, box_p, 1u, 1u, 1u};
+        lp.srfs = {
+            SrfArg(op_u), SrfArg(0u), SrfArg(1u),
+            SrfArg(outer), SrfArg(reduce_dim), SrfArg(inner),
+            SrfArg(plan.part_len), SrfArg(plan.num_parts), SrfArg::f32(inv_count),
+        };
+        stream.tpc(kern, {in_desc, part_w}, lp);
+      }
+      // Stage 2: reduce num_parts from SRAM -> out.
+      {
+        TpcLaunchParams lp = make_mode0_final_launch();
+        lp.srfs = {
+            SrfArg(op_u), SrfArg(0u), SrfArg(2u),
+            SrfArg(outer), SrfArg(plan.num_parts), SrfArg(inner),
+            SrfArg(plan.num_parts), SrfArg(plan.num_parts), SrfArg::f32(inv_count),
+        };
+        stream.tpc(kern, {part_r, out_desc}, lp);
+      }
+    });
+    return workspace.bytes();
+  }
+
+  // mode == 1 (last axis, inner == 1): in [reduce_dim, outer] -> out [outer]
+  const uint32_t in_d0 = is_i64 ? (reduce_dim * 2u) : reduce_dim;
+  const uint32_t out_d0 = is_i64 ? (outer * 2u) : outer;
+  const TensorDesc in_desc = TensorDesc::read(in, desc_dt, {in_d0, outer});
+  const TensorDesc out_desc = TensorDesc::write(out, desc_dt, {out_d0});
+
+  auto make_mode1_final_launch = [&]() -> TpcLaunchParams {
+    if (out_aligned) {
+      return detail::make_row_launch(plan.out_slabs);
+    }
+    TpcLaunchParams lp{};
+    lp.grid = {plan.out_slabs, 1u, 1u, 1u, 1u};
+    lp.box = {plan.out_slabs, 1u, 1u, 1u, 1u};
+    return lp;
+  };
+
+  if (!plan.use_two_stage) {
+    TpcLaunchParams lp = make_mode1_final_launch();
+    lp.srfs = {
+        SrfArg(op_u), SrfArg(1u), SrfArg(0u),
+        SrfArg(outer), SrfArg(reduce_dim), SrfArg(1u),
+        SrfArg(reduce_dim), SrfArg(1u), SrfArg::f32(inv_count),
+    };
+    stream.tpc(kern, {in_desc, out_desc}, lp);
+    return 0u;
+  }
+
+  detail::check_capture_op_budget(stream, 2u, 0u, where);
+  detail::SramReservation workspace(*sram);
+  const AddrRef part_sram = sram->alloc(plan.sram_bytes, 256u);
+  const TensorDesc part_w = TensorDesc::write(part_sram, part_dt, {64u, plan.num_parts, outer});
+  const TensorDesc part_r = TensorDesc::read(part_sram, part_dt, {64u, plan.num_parts, outer});
+
+  stream.run_batched([&] {
+    // Stage 1: split reduce_dim across num_parts into 256B-spaced SRAM slots [64, num_parts, outer].
+    {
+      TpcLaunchParams lp = make_2d_tile_launch(plan.num_parts, outer);
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(1u), SrfArg(1u),
+          SrfArg(outer), SrfArg(reduce_dim), SrfArg(1u),
+          SrfArg(plan.part_len), SrfArg(plan.num_parts), SrfArg::f32(inv_count),
+      };
+      stream.tpc(kern, {in_desc, part_w}, lp);
+    }
+    // Stage 2: reduce num_parts from SRAM -> 256B-coalesced out slabs.
+    {
+      TpcLaunchParams lp = make_mode1_final_launch();
+      lp.srfs = {
+          SrfArg(op_u), SrfArg(1u), SrfArg(2u),
+          SrfArg(outer), SrfArg(reduce_dim), SrfArg(1u),
+          SrfArg(plan.part_len), SrfArg(plan.num_parts), SrfArg::f32(inv_count),
+      };
+      stream.tpc(kern, {part_r, out_desc}, lp);
+    }
+  });
+  return workspace.bytes();
 }
 
 }  // namespace gaudirt::ops

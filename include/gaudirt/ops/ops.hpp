@@ -338,6 +338,56 @@ void row_reduce_small_k(Stream& stream, KernelCache& cache,
                         uint32_t rows, uint32_t cols,
                         DType dtype, ReduceSmallKOp op);
 
+// Associative prefix scan ops along the last dimension (`scan_last_dim`):
+enum class ScanOp : uint32_t {
+  Sum  = 0,  // identity 0
+  Prod = 1,  // identity 1
+  Max  = 2,  // identity -Inf / INT_MIN / 0(u8); IEEE NaN-propagating for float
+};
+
+// General axis reduction ops (`reduce_axis`):
+enum class ReduceAxisOp : uint32_t {
+  Sum  = 0,
+  Min  = 1,  // IEEE NaN-propagating for float
+  Max  = 2,  // IEEE NaN-propagating for float
+  Prod = 3,
+  Mean = 4,  // FP32 / BF16 only
+};
+
+// Device-driven 24-core 256B-SIMD dynamic slice copy along dim 0 (zero temp buffers, zero host sync):
+// Reads signed 32- or 64-bit device scalars (offset_dev, size_dev) and copies only the valid
+// clamped interval with full 64-bit OOB/zero safety:
+//   offset_src == true  : src[offset + j, :] -> dst[j, :]
+//   offset_src == false : src[j - offset, :] -> dst[j, :]
+// `src`: [src_rows, row_bytes] raw bytes; `dst`: [dst_rows, row_bytes] raw bytes (disjoint from src).
+void slice_copy_dynamic(Stream& stream, KernelCache& cache,
+                        AddrRef src, AddrRef dst,
+                        AddrRef offset_dev, AddrRef size_dev,
+                        uint32_t src_rows, uint32_t dst_rows, uint32_t row_bytes,
+                        bool offset_src,
+                        bool offset_is_i64 = true,
+                        bool size_is_i64 = true);
+
+// 24-core 0-LUT 256B-SIMD associative prefix scan along last dim of [rows, cols]:
+// Supports DType::FP32, DType::BF16, DType::INT32, DType::UINT8, plus INT64 via `is_i64=true`.
+// Supports safe in-place `out == in`. Uses SRAM-resident 3-phase decoupled block scan when
+// `sram != nullptr` and `rows < 24 && cols >= 4096` (zero host loops/sync; returns peak SRAM bytes).
+size_t scan_last_dim(Stream& stream, KernelCache& cache, SramArena* sram,
+                     AddrRef in, AddrRef out,
+                     uint32_t rows, uint32_t cols,
+                     DType dtype, bool is_i64,
+                     ScanOp op, bool exclusive = false);
+
+// 24-core 0-LUT 256B-SIMD general axis reduction: [outer, reduce_dim, inner] -> [outer, inner].
+// Supports DType::FP32, DType::BF16, DType::INT32, plus INT64 via `is_i64=true`.
+// Uses SRAM-resident 2-stage partial reduction when `sram != nullptr` and single-stage work
+// underfills 24 cores (zero host loops/sync; returns peak SRAM bytes).
+size_t reduce_axis(Stream& stream, KernelCache& cache, SramArena* sram,
+                   AddrRef in, AddrRef out,
+                   uint32_t outer, uint32_t reduce_dim, uint32_t inner,
+                   DType dtype, bool is_i64,
+                   ReduceAxisOp op);
+
 // Contiguous 1D exact 32-bit signed integer binary / unary / fill op on `num_elems` INT32 elements.
 // Supports in-place `out == a` or `out == b`. Pass `b_is_scalar=true` with `b_scalar` to broadcast
 // any 32-bit scalar (`b` may be AddrRef{}); set `scalar_on_lhs=true` for `b_scalar op a`.

@@ -32,6 +32,7 @@
 #include "addr_overlap.hpp"
 #include "moe_residual.hpp"
 #include "indexing_plan.hpp"
+#include "streaming_plan.hpp"
 #include "fp8_linear_plan.hpp"
 #include "quantized_gather_plan.hpp"
 #include "vliw/gaudi2_isa.hpp"
@@ -2081,6 +2082,70 @@ void test_indexing_plan() {
         "small-k merge with odd leaf tail");
 }
 
+void test_streaming_plans() {
+  using gaudirt::DType;
+  using gaudirt::ops::detail::kStreamingNumTpcCores;
+  using gaudirt::ops::detail::plan_reduce_axis;
+  using gaudirt::ops::detail::plan_scan_last_dim;
+  using gaudirt::ops::detail::plan_slice_copy_dynamic;
+  constexpr size_t mib = 1u << 20;
+
+  // 1. slice_copy_dynamic plan: 256B aligned vs unaligned vs odd row_bytes
+  {
+    const auto fast = plan_slice_copy_dynamic(10240u, true);
+    CHECK(fast.num_cores == 24u && fast.r_group_shift == -1, "256B row_bytes uses full 2D split");
+    const auto odd = plan_slice_copy_dynamic(192u, true);  // gcd(192,256)=64 -> r_group=4 -> shift=2
+    CHECK(odd.num_cores == 24u && odd.r_group_shift == 2, "192B row uses 4-row 256B slabs");
+    const auto odd1 = plan_slice_copy_dynamic(6u, true);   // gcd(6,256)=2 -> r_group=128 -> shift=7
+    CHECK(odd1.num_cores == 24u && odd1.r_group_shift == 7, "6B row uses 128-row 256B slabs");
+    const auto unal = plan_slice_copy_dynamic(10240u, false);
+    CHECK(unal.num_cores == 1u && unal.r_group_shift == 0, "unaligned dst falls back to 1 core");
+  }
+
+  // 2. scan_last_dim plan: multi-block SRAM split for long narrow rows + fallback without SRAM
+  {
+    const auto long1 = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 0u, 48u * mib);
+    CHECK(long1.use_multiblock && long1.num_blocks == 24u && (long1.blk_cols % 64u) == 0u &&
+              long1.sram_bytes == 24u * 256u,
+          "1x131072 FP32 scan splits into 24 SRAM blocks");
+    const auto long_i64 = plan_scan_last_dim(4u, 32768u, DType::INT32, true, true, 0u, 48u * mib);
+    CHECK(long_i64.use_multiblock && long_i64.num_blocks * 4u <= 24u &&
+              (long_i64.blk_cols % 64u) == 0u,
+          "4x32768 INT64 scan splits across 24 cores");
+    const auto nosram = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 0u, 0u);
+    CHECK(!nosram.use_multiblock && nosram.sram_bytes == 0u, "zero SRAM falls back to single-pass");
+    const auto many_rows = plan_scan_last_dim(64u, 131072u, DType::BF16, false, true, 0u, 48u * mib);
+    CHECK(!many_rows.use_multiblock && many_rows.row_mult == 1u, "64 rows uses 1-pass row-parallel");
+    const auto unal = plan_scan_last_dim(1u, 131072u, DType::FP32, false, false, 0u, 48u * mib);
+    CHECK(!unal.use_multiblock && unal.row_mult == 1u, "unaligned output stays single-pass");
+  }
+
+  // 3. reduce_axis plan: comm reduce (outer=1, P=8, inner=65536), long last-axis, narrow non-last axis
+  {
+    // ProcessGroupGaudi allreduce/reduce_scatter reduction: [1, 8, 65536] INT64
+    const auto pg = plan_reduce_axis(1u, 8u, 65536u, DType::INT32, true, true, 0u, 48u * mib);
+    CHECK(pg.mode == 0u && !pg.use_two_stage && pg.inner_blocks == 1024u && pg.outer_group == 1u,
+          "comm dim=0 reduction is 1-stage 24-core");
+    // Long single-row last-axis reduction: [1, 131072, 1] BF16 -> 2-stage SRAM 24 parts
+    const auto last1 = plan_reduce_axis(1u, 131072u, 1u, DType::BF16, false, true, 0u, 48u * mib);
+    CHECK(last1.mode == 1u && last1.use_two_stage && last1.num_parts == 24u &&
+              (last1.part_len % 128u) == 0u && last1.sram_bytes == 24u * 256u,
+          "1x131072 BF16 last-axis reduction uses 24 SRAM parts");
+    // Narrow non-last axis: [2, 4096, 64] FP32 -> io_units=2 < 24 -> 2-stage SRAM 12 parts
+    const auto narrow = plan_reduce_axis(2u, 4096u, 64u, DType::FP32, false, true, 0u, 48u * mib);
+    CHECK(narrow.mode == 0u && narrow.use_two_stage && narrow.num_parts == 12u &&
+              narrow.inner_pad == 64u && (narrow.inner_blocks * narrow.num_parts * 2u) <= kStreamingNumTpcCores,
+          "2x4096x64 FP32 uses 2-stage SRAM with <=24 boxes");
+    // Verify <=24 box invariant on Stage 1 across odd outer/inner combos
+    const auto odd_m0 = plan_reduce_axis(32u, 4096u, 3u, DType::FP32, false, true, 0u, 48u * mib);
+    CHECK(odd_m0.mode == 0u && !odd_m0.use_two_stage && odd_m0.outer_group == 64u,
+          "32x4096x3 respects 24-box limit and 256B outer_group");
+    // Zero SRAM fallback
+    const auto ns = plan_reduce_axis(1u, 131072u, 1u, DType::FP32, false, true, 0u, 0u);
+    CHECK(!ns.use_two_stage && ns.sram_bytes == 0u, "zero SRAM falls back to 1-stage");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2095,6 +2160,7 @@ int main() {
   test_vliw_extended_codegen_and_indexing();
   test_quantized_gather_slab_plan();
   test_indexing_plan();
+  test_streaming_plans();
   test_fp8_linear_plan();
 
   if (g_failures == 0) {
