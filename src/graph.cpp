@@ -1102,6 +1102,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            uint64_t wa_sob_addr,
                            bool need_pred_load,
                            bool has_prior_on_core,
+                           bool prev_drained_on_core,
                            const detail::MonRef* engine_mon,
                            const detail::SobRef* pipe_sobs,
                            const std::vector<detail::InlineSobWait>& inline_waits,
@@ -1133,10 +1134,11 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
     }
   }
 
-  // 0b. Data-dependency inline waits (predicated so skipped ops skip the wait in ~2 ns!).
+  // 0b. Data-dependency inline waits (unconditional on cross-predicate bridge ops so Hasse
+  //     pruning upholds happens-before even when skipped; predicated on leaf ops).
   for (const auto& w : inline_waits) {
     if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
+      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, w.unconditional ? 0u : pred);
     }
   }
 
@@ -1275,18 +1277,20 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
     }
   }
 
-  // 4. Optional cache invalidation + TPC execute (both predicated).
-  if (op.tpc_params.invalidate_caches) {
+  // 4. Epoch-start cache invalidation (matches Dynamic-WD idx==0: never thrash ICACHE/L1D
+  //    between back-to-back Static-CQ ops; aso_evict_l0=1 evicts L0 on every ASO completion)
+  //    + predicated TPC execute.
+  if (!has_prior_on_core && op.tpc_params.invalidate_caches) {
     gaudi2::tpc::reg_tpc_cmd tcmd{};
     tcmd._raw = 0u;
     tcmd.icache_invalidate = 1u;
     tcmd.dcache_invalidate = 1u;
     tcmd.lcache_invalidate = 1u;
     tcmd.tcache_invalidate = 1u;
-    emit_wreg32(prog, kTpcCmdOff, tcmd._raw, /*swtc=*/false, /*mb=*/true, /*eb=*/true, pred);
+    emit_wreg32(prog, kTpcCmdOff, tcmd._raw, /*swtc=*/false, /*mb=*/true, /*eb=*/false, 0u);
   }
   emit_wreg32(prog, kTpcExecuteOff, 1u, /*swtc=*/false, /*mb=*/true,
-              /*eb=*/(!op.tpc_params.invalidate_caches && has_prior_on_core), pred);
+              /*eb=*/(has_prior_on_core && !prev_drained_on_core), pred);
 
   // 5. Optional inline SOB completion signal (Pitfall #2 safe: never touches 0xBADC).
   if (signal_sob_slot >= 0) {
@@ -1339,7 +1343,7 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   if (inline_waits != nullptr) {
     for (const auto& w : *inline_waits) {
       if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
+        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, w.unconditional ? 0u : pred);
       }
     }
   }
@@ -1401,8 +1405,11 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   emit_mme_addr_pair(op.gemm_params.addr_b, 6u);
   emit_mme_slice(8u, Gaudi2MmeDesc::kNumDwords - 8u);
 
+  // MME_COMMIT copy_and_inc (0x3FF) atomically latches 0xB008..0xB2DC into MME's internal
+  // activation FIFO so multi-activation batched GEMMs pipeline with eb=false (data hazards
+  // are fenced via inline so0 -> FENCE3, and epoch end drains via done_sob eb=true).
   emit_wreg32(prog, kMmeCommitOff, kMmeCommitRegNormal,
-              /*swtc=*/false, /*mb=*/true, /*eb=*/true, pred);
+              /*swtc=*/false, /*mb=*/true, /*eb=*/false, pred);
 
   if (is_last_act && signal_sob_slot >= 0 && emit_comp_signal && op.predicate.has_complement()) {
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
@@ -1614,6 +1621,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
     std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
+    std::array<bool, detail::kStaticNumTpcCores> tpc_prev_drained{};
     std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
     std::array<std::array<uint16_t, detail::kStaticNumPipeSobs>, detail::kStaticNumTpcCores>
@@ -1690,6 +1698,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           TpcRegShadow dry_shadow = tpc_shadows[cb.core_id];
           build_static_tpc_qman(
               tmp, tmp_ap, tmp_sp, op, cb, wa_sob_addr, need_load, tpc_has_op[cb.core_id],
+              tpc_prev_drained[cb.core_id],
               pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
               pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
               sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
@@ -1716,13 +1725,13 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           build_static_tpc_qman(
               cur.tpc_progs[cb.core_id], cur.tpc_addr_patches[cb.core_id],
               cur.tpc_srf_patches[cb.core_id], op, cb, wa_sob_addr,
-              need_load, tpc_has_op[cb.core_id],
+              need_load, tpc_has_op[cb.core_id], tpc_prev_drained[cb.core_id],
               pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
               pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
               sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
               wreg_uncond, &tpc_shadows[cb.core_id]);
           for (const auto& w : sp.waits) {
-            if (w.before_pred_load || !op.predicate.active()) {
+            if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
               tpc_uncond_waited[cb.core_id][w.sob_slot] =
                   std::max(tpc_uncond_waited[cb.core_id][w.sob_slot], w.target);
             }
@@ -1734,6 +1743,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             epoch_tpc_used_pred = true;
           }
           tpc_has_op[cb.core_id] = true;
+          tpc_prev_drained[cb.core_id] = (sp.signal_sob_slot >= 0);
         }
         cur.has_tpc = true;
         sub.has_tpc = true;
@@ -1800,7 +1810,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                 wreg_uncond, &mme_shadows[core]);
             if (is_first_act) {
               for (const auto& w : sp.waits) {
-                if (w.before_pred_load || !op.predicate.active()) {
+                if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
                   mme_uncond_waited[core][w.sob_slot] =
                       std::max(mme_uncond_waited[core][w.sob_slot], w.target);
                 }

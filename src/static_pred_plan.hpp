@@ -198,6 +198,7 @@ struct InlineSobWait {
   uint8_t sob_slot = 0;          // 0 .. kStaticNumPipeSobs - 1
   uint16_t target = 0;           // Cumulative SOB value >= target
   bool before_pred_load = false; // True => emit unconditionally (pred=0) BEFORE PACKET_LOAD_AND_EXE
+  bool unconditional = false;    // True => emit with pred=0 so skipped bridge ops uphold happens-before
 };
 
 struct StaticPredOpSyncPlan {
@@ -221,6 +222,7 @@ struct StaticPredDagPlan {
 inline bool static_ops_same_single_tpc_core(const StaticPredOpSummary& a,
                                             const StaticPredOpSummary& b) noexcept {
   if (!a.is_tpc || !b.is_tpc) return false;
+  if (a.predicate.active() || b.predicate.active()) return false;
   if (a.core_mask == 0u || a.core_mask != b.core_mask) return false;
   return (a.core_mask & (a.core_mask - 1u)) == 0u;
 }
@@ -251,10 +253,31 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
 
   auto finalize_epoch_range = [&](size_t eb, size_t ee) {
     const size_t len = ee - eb;
-    // 1. Compute safe happens-before reachability within [eb, ee):
-    //    Edge (u -> v) holds iff u is a hazard predecessor of v AND
-    //    (!ops[v].predicate.active() || same_predicate_ref(ops[u].predicate, ops[v].predicate)).
-    //    (For same-pred (u, v): pred==1 => v waits for u before completing; pred==0 => neither runs.)
+    // 1. Compute safe cross-predicate bridge eligibility & exact Hasse happens-before reachability
+    //    within [eb, ee):
+    //    - An op i is bridge-eligible iff it is unconditional or has comp_pred_id AND every
+    //      hazard predecessor in [eb, ee) is bridge-eligible (so reverse comp_pred propagation
+    //      never requires comp_pred_id on an op lacking one).
+    //    - Any op with cross-predicate consumers emits its incoming data waits unconditionally
+    //      (pred=0) BEFORE running or firing comp_pred, so its SOB strictly happens-after all
+    //      of its predecessors under ALL runtime predicate outcomes -> full O(N) Hasse pruning!
+    std::vector<uint8_t> can_bridge(len, 0u);
+    for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
+      bool ok = !ops[i].predicate.active() || ops[i].predicate.has_complement();
+      if (ok) {
+        for (size_t j : ops[i].hazard_preds) {
+          if (j < eb) continue;
+          if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
+          if (!can_bridge[j - eb]) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      can_bridge[vi] = ok ? 1u : 0u;
+    }
+
     std::vector<std::vector<uint8_t>> reach(len, std::vector<uint8_t>(len, 0u));
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
@@ -262,7 +285,8 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         if (j < eb) continue;
         const size_t uj = j - eb;
         if (!ops[i].predicate.active() ||
-            same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+            same_predicate_ref(ops[j].predicate, ops[i].predicate) ||
+            (can_bridge[vi] != 0u && can_bridge[uj] != 0u)) {
           reach[uj][vi] = 1u;
           for (size_t x = 0u; x < uj; ++x) {
             if (reach[x][uj]) reach[x][vi] = 1u;
@@ -292,7 +316,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         op_needs_signal[j - eb] = true;
         if (ops[j].predicate.active()) op_needs_comp[j - eb] = true;
       }
-      // 2b. Pruned data-dependency waits.
+      // 2b. Pruned data-dependency waits (exact Hasse reduction).
       for (size_t j : ops[i].hazard_preds) {
         if (j < eb) continue;
         if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
@@ -319,6 +343,88 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       }
     }
 
+    // 2c. Exact reverse propagation with same-predicate cross-ancestor collapse:
+    //     When a bridge op `i` (`op_bridge[vi]`) has a same-predicate predecessor `j` (`Pj == Pi`),
+    //     `Pi == 0` implies `Pj == 0` (`j` never executes!). Therefore wait `(j -> i)` stays
+    //     PREDICATED (so `j` avoids `comp_pred_id` LBW traffic!), and `i` only adds unconditional
+    //     waits on `j`'s nearest cross-predicate ancestors `direct_xanc[j]` (which `graph.cpp`
+    //     further elides to 0 bytes whenever `i`'s engine already waited on them in FIFO order!).
+    std::vector<std::vector<size_t>> direct_xanc(len);
+    for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
+      std::vector<size_t> raw_x;
+      for (size_t j : after_deps[vi]) {
+        const size_t uj = j - eb;
+        if (!ops[i].predicate.active() ||
+            !same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+          add_unique(raw_x, j);
+        } else {
+          for (size_t x : direct_xanc[uj]) add_unique(raw_x, x);
+        }
+      }
+      // Keep only maximal (non-dominated) cross-predicate ancestors.
+      for (size_t x : raw_x) {
+        bool dom = false;
+        for (size_t y : raw_x) {
+          if (y > x && reach[x - eb][y - eb] != 0u) {
+            dom = true;
+            break;
+          }
+        }
+        if (!dom) direct_xanc[vi].push_back(x);
+      }
+    }
+
+    std::vector<uint8_t> op_bridge(len, 0u);
+    for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
+      if (!ops[i].predicate.active() || op_needs_comp[vi]) {
+        op_bridge[vi] = 1u;
+      }
+    }
+    std::vector<std::vector<uint8_t>> after_uncond(len);
+    for (size_t vi = 0u; vi < len; ++vi) {
+      after_uncond[vi].assign(after_deps[vi].size(), 0u);
+    }
+    auto ensure_uncond_wait = [&](size_t vi, size_t target_op) {
+      for (size_t wi = 0u; wi < after_deps[vi].size(); ++wi) {
+        if (after_deps[vi][wi] == target_op) {
+          after_uncond[vi][wi] = 1u;
+          return;
+        }
+      }
+      if (std::find(before_deps[vi].begin(), before_deps[vi].end(), target_op) !=
+          before_deps[vi].end()) {
+        return;
+      }
+      after_deps[vi].push_back(target_op);
+      after_uncond[vi].push_back(1u);
+    };
+    for (size_t i = ee; i-- > eb;) {
+      const size_t vi = i - eb;
+      if (op_bridge[vi] == 0u) continue;
+      const size_t orig_sz = after_deps[vi].size();
+      for (size_t wi = 0u; wi < orig_sz; ++wi) {
+        const size_t j = after_deps[vi][wi];
+        const size_t uj = j - eb;
+        const bool same_p =
+            ops[i].predicate.active() && same_predicate_ref(ops[j].predicate, ops[i].predicate);
+        if (!same_p) {
+          after_uncond[vi][wi] = 1u;
+          if (ops[j].predicate.active()) op_needs_comp[uj] = true;
+          op_bridge[uj] = 1u;
+        } else {
+          for (size_t x : direct_xanc[uj]) {
+            const size_t ux = x - eb;
+            ensure_uncond_wait(vi, x);
+            op_needs_signal[ux] = true;
+            if (ops[x].predicate.active()) op_needs_comp[ux] = true;
+            op_bridge[ux] = 1u;
+          }
+        }
+      }
+    }
+
     // 3. Assign one exclusive SOB slot to each signaling producer in [eb, ee).
     uint32_t next_slot = 0u;
     for (size_t i = eb; i < ee; ++i) {
@@ -333,14 +439,17 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         const int16_t slot = out.ops[j].signal_sob_slot;
         if (slot >= 0) {
           sp.waits.push_back(InlineSobWait{
-              static_cast<uint8_t>(slot), ops[j].signal_delta, /*before_pred_load=*/true});
+              static_cast<uint8_t>(slot), ops[j].signal_delta,
+              /*before_pred_load=*/true, /*unconditional=*/true});
         }
       }
-      for (size_t j : after_deps[vi]) {
+      for (size_t wi = 0u; wi < after_deps[vi].size(); ++wi) {
+        const size_t j = after_deps[vi][wi];
         const int16_t slot = out.ops[j].signal_sob_slot;
         if (slot >= 0) {
           sp.waits.push_back(InlineSobWait{
-              static_cast<uint8_t>(slot), ops[j].signal_delta, /*before_pred_load=*/false});
+              static_cast<uint8_t>(slot), ops[j].signal_delta,
+              /*before_pred_load=*/false, /*unconditional=*/(after_uncond[vi][wi] != 0u)});
         }
       }
 

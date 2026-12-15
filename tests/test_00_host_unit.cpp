@@ -3166,6 +3166,46 @@ int main() {
             dag.ops[1].waits[0].target == 1u &&
             dag.ops[1].waits[0].before_pred_load);
     }
+    //    (e) Cross-predicate Hasse transitive reduction prevents O(N^2) wait explosion across
+    //        32-stage multi-predicate 2-slot Ping-Pong while keeping same-pred inner ops
+    //        free of unnecessary comp_pred_id signals!
+    {
+      std::vector<StaticPredOpSummary> pp;
+      for (uint32_t t = 0u; t < 32u; ++t) {
+        const uint64_t line_va = 0x10000ull + (t / 14u) * 256ull;
+        const uint8_t p = static_cast<uint8_t>(3u + 2u * (t % 14u));
+        const PredicateRef pr(AddrRef(line_va), p, static_cast<uint8_t>(p + 1u));
+        const size_t idx_d = pp.size();
+        StaticPredOpSummary d{};
+        d.is_tpc = true; d.core_mask = 0xFFFFFFu; d.signal_delta = 24u; d.predicate = pr;
+        for (uint32_t pt = t & 1u; pt < t; pt += 2u) {
+          d.hazard_preds.push_back(pt * 2u + 0u);  // prior deq on same slot
+          d.hazard_preds.push_back(pt * 2u + 1u);  // prior mme on same slot
+        }
+        pp.push_back(std::move(d));
+
+        StaticPredOpSummary m{};
+        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
+        for (uint32_t pt = t & 1u; pt < t; pt += 2u) {
+          m.hazard_preds.push_back(pt * 2u + 0u);
+        }
+        m.hazard_preds.push_back(idx_d);
+        pp.push_back(std::move(m));
+      }
+      const auto dag = plan_static_pred_inline_dag(pp);
+      CHECK(dag.epochs.size() == 1u);
+      size_t max_w = 0u;
+      for (const auto& sp : dag.ops) {
+        if (sp.waits.size() > max_w) max_w = sp.waits.size();
+      }
+      CHECK(max_w <= 2u);
+      for (uint32_t t = 0u; t < 32u; ++t) {
+        CHECK(!dag.ops[t * 2u].emit_comp_signal);
+      }
+      for (uint32_t t = 0u; t < 30u; ++t) {
+        CHECK(dag.ops[t * 2u + 1u].emit_comp_signal);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
