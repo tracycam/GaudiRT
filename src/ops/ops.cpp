@@ -3424,16 +3424,32 @@ void sample_vocab(Stream& stream, KernelCache& cache,
                   AddrRef top_ks, AddrRef min_ps, AddrRef seeds,
                   AddrRef out_ids,
                   uint32_t rows, uint32_t vocab_size,
-                  DType dtype, bool nan_to_neg_inf) {
+                  DType dtype, bool nan_to_neg_inf,
+                  AddrRef out_chosen_logit, AddrRef out_logsumexp,
+                  bool logprob_unscaled) {
   if (dtype != DType::BF16 && dtype != DType::FP32) {
     throw std::invalid_argument("sample_vocab: supports DType::BF16 or DType::FP32");
   }
+  const bool has_chosen = has_addr(out_chosen_logit);
+  const bool has_lse = has_addr(out_logsumexp);
+  if (has_chosen != has_lse) {
+    throw std::invalid_argument(
+        "sample_vocab: out_chosen_logit and out_logsumexp must either both be provided or both be empty");
+  }
   check_tpc_dim_i32(rows, "sample_vocab", "rows");
   check_tpc_dim_i32(vocab_size, "sample_vocab", "vocab_size");
+  if (rows == 0u) return;
+  const uint32_t stats_mode = has_chosen ? (logprob_unscaled ? 2u : 1u) : 0u;
   const TpcKernel& kern = cache.load_aot(
       dtype == DType::BF16 ? "sampling/sample_vocab_bf16" : "sampling/sample_vocab_f32");
   TpcLaunchParams lp = make_row_launch(rows);
-  lp.srfs = {SrfArg(vocab_size), SrfArg(nan_to_neg_inf ? 1u : 0u)};
+  lp.srfs = {SrfArg(vocab_size), SrfArg(nan_to_neg_inf ? 1u : 0u), SrfArg(stats_mode)};
+  const TensorDesc chosen_td = has_chosen
+      ? TensorDesc::write(out_chosen_logit, DType::FP32, {rows})
+      : TensorDesc::read(temperatures, DType::FP32, {1u});
+  const TensorDesc lse_td = has_lse
+      ? TensorDesc::write(out_logsumexp, DType::FP32, {rows})
+      : TensorDesc::read(temperatures, DType::FP32, {1u});
   stream.tpc(kern,
              {TensorDesc::read(logits, dtype, {vocab_size, rows}),
               TensorDesc::read(temperatures, DType::FP32, {rows}),
@@ -3441,7 +3457,208 @@ void sample_vocab(Stream& stream, KernelCache& cache,
               TensorDesc::read(top_ks, DType::INT32, {rows}),
               TensorDesc::read(min_ps, DType::FP32, {rows}),
               TensorDesc::read(seeds, DType::INT32, {2u, rows}),
-              TensorDesc::write(out_ids, DType::INT32, {rows})},
+              TensorDesc::write(out_ids, DType::INT32, {rows}),
+              chosen_td,
+              lse_td},
+             lp);
+}
+
+namespace {
+void run_renorm_probs_impl(Stream& stream, KernelCache& cache,
+                           AddrRef probs_in, AddrRef params, AddrRef probs_out,
+                           uint32_t rows, uint32_t vocab_size,
+                           DType dtype, DType param_dtype, uint32_t mode,
+                           const char* fn_name) {
+  if (dtype != DType::FP32 && dtype != DType::BF16) {
+    throw std::invalid_argument(std::string(fn_name) + ": supports DType::FP32 or DType::BF16");
+  }
+  check_tpc_dim_i32(rows, fn_name, "rows");
+  check_tpc_dim_i32(vocab_size, fn_name, "vocab_size");
+  if (!has_addr(probs_in) || !has_addr(params) || !has_addr(probs_out)) {
+    throw std::invalid_argument(std::string(fn_name) + ": null device address");
+  }
+  if (rows == 0u || vocab_size == 0u) return;
+  const TpcKernel& kern = cache.load_aot(
+      dtype == DType::BF16 ? "sampling/renorm_probs_bf16" : "sampling/renorm_probs_f32");
+  const Access out_acc = same_addr(probs_in, probs_out) ? Access::ReadWrite : Access::Write;
+  const TensorDesc out_td = TensorDesc::contiguous(probs_out, dtype, out_acc, {vocab_size, rows});
+  TpcLaunchParams lp = detail::make_cacheline_row_launch(rows, {out_td});
+  lp.srfs = {SrfArg(vocab_size), SrfArg(mode)};
+  stream.tpc(kern,
+             {TensorDesc::read(probs_in, dtype, {vocab_size, rows}),
+              TensorDesc::read(params, param_dtype, {rows}),
+              out_td},
+             lp);
+}
+}  // namespace
+
+void top_k_renorm_prob(Stream& stream, KernelCache& cache,
+                       AddrRef probs_in, AddrRef top_ks, AddrRef probs_out,
+                       uint32_t rows, uint32_t vocab_size, DType dtype) {
+  run_renorm_probs_impl(stream, cache, probs_in, top_ks, probs_out,
+                        rows, vocab_size, dtype, DType::INT32, 0u, "top_k_renorm_prob");
+}
+
+void top_p_renorm_prob(Stream& stream, KernelCache& cache,
+                       AddrRef probs_in, AddrRef top_ps, AddrRef probs_out,
+                       uint32_t rows, uint32_t vocab_size, DType dtype) {
+  run_renorm_probs_impl(stream, cache, probs_in, top_ps, probs_out,
+                        rows, vocab_size, dtype, DType::FP32, 1u, "top_p_renorm_prob");
+}
+
+void build_verify_tree(Stream& stream, KernelCache& cache,
+                       AddrRef top_scores_index, AddrRef parent_list,
+                       AddrRef seq_lens,
+                       AddrRef out_positions, AddrRef out_retrieve_index,
+                       AddrRef out_retrieve_next, AddrRef out_retrieve_sib,
+                       AddrRef out_tree_mask,
+                       uint32_t batch_size, uint32_t topk, uint32_t spec_steps,
+                       uint32_t num_verify_tokens, uint32_t parent_len) {
+  check_tpc_dim_i32(batch_size, "build_verify_tree", "batch_size");
+  if (num_verify_tokens == 0u || num_verify_tokens > 256u) {
+    throw std::invalid_argument("build_verify_tree: num_verify_tokens must be in [1, 256]");
+  }
+  if (topk == 0u) {
+    throw std::invalid_argument("build_verify_tree: topk must be >= 1");
+  }
+  if (!has_addr(seq_lens) || !has_addr(out_positions) || !has_addr(out_retrieve_index) ||
+      !has_addr(out_retrieve_next) || !has_addr(out_retrieve_sib)) {
+    throw std::invalid_argument("build_verify_tree: null required device address");
+  }
+  if (num_verify_tokens > 1u && !has_addr(top_scores_index)) {
+    throw std::invalid_argument("build_verify_tree: top_scores_index required when k > 1");
+  }
+  if (batch_size == 0u) return;
+
+  const bool has_par = has_addr(parent_list) && parent_len > 0u;
+  const bool write_mask = has_addr(out_tree_mask);
+  const uint32_t sel_cols = std::max(1u, num_verify_tokens - 1u);
+  const uint32_t kk = num_verify_tokens * num_verify_tokens;
+  const TpcKernel& kern = cache.load_aot("sampling/build_verify_tree_i32");
+  TpcLaunchParams lp = make_row_launch(batch_size);
+  lp.srfs = {
+      SrfArg(topk),
+      SrfArg(spec_steps),
+      SrfArg(num_verify_tokens),
+      SrfArg(has_par ? 1u : 0u),
+      SrfArg(write_mask ? 1u : 0u),
+  };
+  const TensorDesc sel_td = has_addr(top_scores_index)
+      ? TensorDesc::read(top_scores_index, DType::INT32, {sel_cols, batch_size})
+      : TensorDesc::read(seq_lens, DType::INT32, {1u, batch_size});
+  const TensorDesc par_td = has_par
+      ? TensorDesc::read(parent_list, DType::INT32, {parent_len, batch_size})
+      : TensorDesc::read(seq_lens, DType::INT32, {1u, batch_size});
+  const TensorDesc mask_td = write_mask
+      ? TensorDesc::write(out_tree_mask, DType::UINT8, {kk, batch_size})
+      : TensorDesc::read(seq_lens, DType::UINT8, {1u, 1u});
+  stream.tpc(kern,
+             {sel_td,
+              par_td,
+              TensorDesc::read(seq_lens, DType::INT32, {batch_size}),
+              TensorDesc::write(out_positions, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::write(out_retrieve_index, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::write(out_retrieve_next, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::write(out_retrieve_sib, DType::INT32, {num_verify_tokens, batch_size}),
+              mask_td},
+             lp);
+}
+
+void verify_tree_greedy(Stream& stream, KernelCache& cache,
+                        AddrRef candidates, AddrRef retrieve_index,
+                        AddrRef retrieve_next_token, AddrRef retrieve_next_sib,
+                        AddrRef target_predict,
+                        AddrRef out_predicts, AddrRef out_accept_index,
+                        AddrRef out_accept_num,
+                        uint32_t batch_size, uint32_t num_verify_tokens,
+                        uint32_t max_accept) {
+  check_tpc_dim_i32(batch_size, "verify_tree_greedy", "batch_size");
+  if (num_verify_tokens == 0u || max_accept == 0u) {
+    throw std::invalid_argument("verify_tree_greedy: num_verify_tokens and max_accept must be >= 1");
+  }
+  if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
+      !has_addr(retrieve_next_sib) || !has_addr(target_predict) ||
+      !has_addr(out_predicts) || !has_addr(out_accept_index) || !has_addr(out_accept_num)) {
+    throw std::invalid_argument("verify_tree_greedy: null device address");
+  }
+  if (batch_size == 0u) return;
+
+  const uint64_t total_pred = static_cast<uint64_t>(batch_size) * num_verify_tokens;
+  if (total_pred > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("verify_tree_greedy: batch_size * num_verify_tokens exceeds int32");
+  }
+  const TpcKernel& kern = cache.load_aot("sampling/verify_tree_greedy_i32");
+  TpcLaunchParams lp = make_row_launch(batch_size);
+  lp.srfs = {SrfArg(num_verify_tokens), SrfArg(max_accept)};
+  stream.tpc(kern,
+             {TensorDesc::read(candidates, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_index, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_next_token, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_next_sib, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(target_predict, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::write(out_predicts, DType::INT32, {static_cast<uint32_t>(total_pred)}),
+              TensorDesc::write(out_accept_index, DType::INT32, {max_accept, batch_size}),
+              TensorDesc::write(out_accept_num, DType::INT32, {batch_size})},
+             lp);
+}
+
+void verify_tree_sample(Stream& stream, KernelCache& cache,
+                        AddrRef candidates, AddrRef retrieve_index,
+                        AddrRef retrieve_next_token, AddrRef retrieve_next_sib,
+                        AddrRef uniform_samples, AddrRef final_uniform,
+                        AddrRef target_probs, AddrRef draft_probs,
+                        AddrRef out_predicts, AddrRef out_accept_index,
+                        AddrRef out_accept_num,
+                        uint32_t batch_size, uint32_t num_verify_tokens,
+                        uint32_t max_accept, uint32_t vocab_size,
+                        uint32_t draft_cols, float threshold_single,
+                        bool use_rejection) {
+  check_tpc_dim_i32(batch_size, "verify_tree_sample", "batch_size");
+  check_tpc_dim_i32(vocab_size, "verify_tree_sample", "vocab_size");
+  if (num_verify_tokens == 0u || max_accept == 0u || vocab_size == 0u) {
+    throw std::invalid_argument(
+        "verify_tree_sample: num_verify_tokens, max_accept, and vocab_size must be >= 1");
+  }
+  if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
+      !has_addr(retrieve_next_sib) || !has_addr(uniform_samples) || !has_addr(final_uniform) ||
+      !has_addr(target_probs) || !has_addr(out_predicts) || !has_addr(out_accept_index) ||
+      !has_addr(out_accept_num)) {
+    throw std::invalid_argument("verify_tree_sample: null required device address");
+  }
+  if (use_rejection && (!has_addr(draft_probs) || draft_cols == 0u)) {
+    throw std::invalid_argument(
+        "verify_tree_sample: draft_probs with draft_cols >= 1 required when use_rejection=true");
+  }
+  if (batch_size == 0u) return;
+
+  const uint64_t total_pred = static_cast<uint64_t>(batch_size) * num_verify_tokens;
+  if (total_pred > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("verify_tree_sample: batch_size * num_verify_tokens exceeds int32");
+  }
+  const TpcKernel& kern = cache.load_aot("sampling/verify_tree_sample_f32");
+  TpcLaunchParams lp = make_row_launch(batch_size);
+  lp.srfs = {
+      SrfArg(num_verify_tokens),
+      SrfArg(max_accept),
+      SrfArg(vocab_size),
+      SrfArg::f32(threshold_single),
+      SrfArg(use_rejection ? 1u : 0u),
+  };
+  const TensorDesc draft_td = use_rejection
+      ? TensorDesc::read(draft_probs, DType::FP32, {vocab_size, draft_cols, batch_size})
+      : TensorDesc::read(target_probs, DType::FP32, {1u, 1u, batch_size});
+  stream.tpc(kern,
+             {TensorDesc::read(candidates, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_index, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_next_token, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(retrieve_next_sib, DType::INT32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(uniform_samples, DType::FP32, {num_verify_tokens, batch_size}),
+              TensorDesc::read(final_uniform, DType::FP32, {batch_size}),
+              TensorDesc::read(target_probs, DType::FP32, {vocab_size, num_verify_tokens, batch_size}),
+              draft_td,
+              TensorDesc::write(out_predicts, DType::INT32, {static_cast<uint32_t>(total_pred)}),
+              TensorDesc::write(out_accept_index, DType::INT32, {max_accept, batch_size}),
+              TensorDesc::write(out_accept_num, DType::INT32, {batch_size})},
              lp);
 }
 

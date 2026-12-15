@@ -152,7 +152,8 @@ static inline float philox_uniform_f32(unsigned int c0, unsigned int k0, unsigne
 
 void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
           tensor min_ps, tensor seeds, tensor output_ids,
-          int vocab_size, int nan_to_neg_inf) {
+          tensor output_chosen_logit, tensor output_logsumexp,
+          int vocab_size, int nan_to_neg_inf, int stats_mode) {
   const int rows = get_dim_size(logits, 1);
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
   const uint64 lanes = read_lane_id_4b_b();
@@ -170,6 +171,8 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
 #endif
   float64 cur_w_blk[16];
   float64 win_w_blk[16];
+  float64 cur_v_blk[16];
+  float64 win_v_blk[16];
 
   for (int row = begin[0]; row < end[0]; ++row) {
     if (row >= rows) continue;
@@ -177,7 +180,12 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     int5 out_pos = {row, 0, 0, 0, 0};
     if (vocab_size <= 0) {
       int64 z = 0;
+      float64 zf = 0.0f;
       v_i32_st_tnsr_partial(out_pos, output_ids, z, 0, 0);
+      if (stats_mode != 0) {
+        v_f32_st_tnsr_partial(out_pos, output_chosen_logit, zf, 0, 0);
+        v_f32_st_tnsr_partial(out_pos, output_logsumexp, zf, 0, 0);
+      }
       continue;
     }
 
@@ -297,8 +305,76 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       argmax_vec = v_i32_sel_less_i32_b(nan_idx, vocab_size, nan_idx, argmax_vec);
     }
 
+    // Helper: emit optional 12B scalar stats (chosen_logit, logsumexp) in FP32 with 0 SFU LUTs.
+    // Reuses Pass-3 full-vocab sum_exp and Pass-5 captured chosen logit when available (0 extra
+    // HBM passes, 100% pure VPU with zero VRF->SRF scalar transfer).
+    #define EMIT_SCALAR_STATS(CHOSEN_ID_VEC, HAVE_CHOSEN_RAW, CHOSEN_RAW_VEC, HAVE_FULL_SUM, FULL_SUM_VEC) \
+      do { \
+        if (stats_mode != 0) { \
+          const float _sinv = (stats_mode == 1 && temp > 0.0f) ? (1.0f / temp) : 1.0f; \
+          float64 _craw = (CHOSEN_RAW_VEC); \
+          float64 _fsum = (FULL_SUM_VEC); \
+          if (!(HAVE_FULL_SUM) || !(HAVE_CHOSEN_RAW)) { \
+            float64 _sacc = 0.0f; \
+            float64 _cacc = ni; \
+            for (int _b = 0; _b < full_end; _b += 128) { \
+              float64 _v0, _v1; \
+              LOAD_PAIR_FULL(_b, row, _v0, _v1); \
+              SANITIZE_FULL(nan_to_neg_inf, ni, _v0, _v1); \
+              if (!(HAVE_CHOSEN_RAW)) { \
+                _cacc = v_f32_sel_eq_i32_b((int64)lanes + _b, (CHOSEN_ID_VEC), _v0, _cacc); \
+                _cacc = v_f32_sel_eq_i32_b((int64)lanes + (_b + 64), (CHOSEN_ID_VEC), _v1, _cacc); \
+              } \
+              if (!(HAVE_FULL_SUM)) { \
+                float64 _d0 = (_v0 - max_vec) * _sinv; \
+                float64 _d1 = (_v1 - max_vec) * _sinv; \
+                float64 _e0, _e1; \
+                TPC_EXP_NEG_F32_PAIR(_d0, _d1, _e0, _e1); \
+                _e0 = v_f32_sel_less_f32_b(_d0, -87.33654475f, 0.0f, _e0); \
+                _e1 = v_f32_sel_less_f32_b(_d1, -87.33654475f, 0.0f, _e1); \
+                _e0 = v_f32_sel_eq_f32_b(max_vec, ni, 0.0f, v_f32_sel_eq_f32_b(_v0, ni, 0.0f, _e0)); \
+                _e1 = v_f32_sel_eq_f32_b(max_vec, ni, 0.0f, v_f32_sel_eq_f32_b(_v1, ni, 0.0f, _e1)); \
+                _sacc += _e0 + _e1; \
+              } \
+            } \
+            if (has_tail) { \
+              float64 _v0, _v1; \
+              unsigned int _sval0, _sval1; \
+              LOAD_PAIR_TAIL(full_end, row, vocab_size, ni, _v0, _v1); \
+              SANITIZE_TAIL(full_end, vocab_size, nan_to_neg_inf, ni, lanes, _v0, _v1, _sval0, _sval1); \
+              if (!(HAVE_CHOSEN_RAW)) { \
+                _cacc = v_f32_sel_eq_i32_b((int64)lanes + full_end, (CHOSEN_ID_VEC), _v0, _cacc); \
+                _cacc = v_f32_sel_eq_i32_b((int64)lanes + (full_end + 64), (CHOSEN_ID_VEC), _v1, _cacc); \
+              } \
+              if (!(HAVE_FULL_SUM)) { \
+                float64 _d0 = (_v0 - max_vec) * _sinv; \
+                float64 _d1 = (_v1 - max_vec) * _sinv; \
+                float64 _e0, _e1; \
+                TPC_EXP_NEG_F32_PAIR(_d0, _d1, _e0, _e1); \
+                _e0 = v_f32_sel_less_f32_b(_d0, -87.33654475f, 0.0f, _e0); \
+                _e1 = v_f32_sel_less_f32_b(_d1, -87.33654475f, 0.0f, _e1); \
+                _e0 = v_f32_sel_eq_f32_b(max_vec, ni, 0.0f, v_f32_sel_eq_f32_b(_v0, ni, 0.0f, _e0)); \
+                _e1 = v_f32_sel_eq_f32_b(max_vec, ni, 0.0f, v_f32_sel_eq_f32_b(_v1, ni, 0.0f, _e1)); \
+                _e0 = v_f32_sel_less_u32_b(lanes, _sval0, _e0, 0.0f); \
+                _e1 = v_f32_sel_less_u32_b(lanes, _sval1, _e1, 0.0f); \
+                _sacc += _e0 + _e1; \
+              } \
+            } \
+            if (!(HAVE_CHOSEN_RAW)) _craw = v_f32_reduce_nolut_max(_cacc); \
+            if (!(HAVE_FULL_SUM)) _fsum = v_f32_reduce_nolut_add(_sacc); \
+          } \
+          float64 _safe_sum = v_f32_sel_grt_f32_b(_fsum, 0.0f, _fsum, 1.0f); \
+          float64 _log_sum = v_f32_sel_grt_f32_b(_fsum, 0.0f, tpc_log_f32_safe(_safe_sum), 0.0f); \
+          float64 _lse = v_f32_sel_eq_f32_b(max_vec, ni, ni, max_vec * _sinv + _log_sum); \
+          float64 _clog = v_f32_sel_eq_f32_b(_craw, ni, ni, _craw * _sinv); \
+          v_f32_st_tnsr_partial(out_pos, output_chosen_logit, _clog, 0, 0); \
+          v_f32_st_tnsr_partial(out_pos, output_logsumexp, _lse, 0, 0); \
+        } \
+      } while (0)
+
     if (temp <= 0.0f || eff_top_k == 1) {
       v_i32_st_tnsr_partial(out_pos, output_ids, argmax_vec, 0, 0);
+      EMIT_SCALAR_STATS(argmax_vec, (nan_to_neg_inf != 0), max_vec, 0, (float64)0.0f);
       continue;
     }
 
@@ -759,6 +835,8 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     //             maintains kept_w so 0 extra kept_w pass! Down from 26 -> 8).
     // -------------------------------------------------------------------------
     float64 kept_w = 0.0f;
+    float64 pass3_total_w = 0.0f;
+    int pass3_has_total_w = 0;
 #ifdef SAMPLE_BF16
     float64 tau_f = ni;
     const int filter_by_tau = (top_p < 1.0f);
@@ -780,6 +858,8 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         sum_acc += w0 + w1;
       }
       kept_w = v_f32_reduce_nolut_add(sum_acc);
+      pass3_total_w = kept_w;
+      pass3_has_total_w = 1;
     } else if (top_p <= 0.0f) {
 #ifdef SAMPLE_BF16
       tau_f = max_vec;
@@ -870,6 +950,8 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
           float64 total_w = v_f32_reduce_nolut_add(s0);
           target_mass = total_w * top_p;
           kept_w = total_w;
+          pass3_total_w = total_w;
+          pass3_has_total_w = 1;
         }
 
         float64 r1 = v_f32_reduce_nolut_add(a1);
@@ -963,6 +1045,8 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
           float64 total_w = v_f32_reduce_nolut_add(s0);
           target_mass = total_w * top_p;
           kept_w = total_w;
+          pass3_total_w = total_w;
+          pass3_has_total_w = 1;
         }
 
         float64 r1 = v_f32_reduce_nolut_add(a1);
@@ -1022,7 +1106,11 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     int64 win_blk_base = 0;
     float64 win_blk_prev = 0.0f;
     int64 last_nz_vec = -1;
-    for (int k = 0; k < 16; ++k) win_w_blk[k] = 0.0f;
+    float64 last_nz_v = ni;
+    for (int k = 0; k < 16; ++k) {
+      win_w_blk[k] = 0.0f;
+      win_v_blk[k] = ni;
+    }
 
     for (int blk = 0; blk < vocab_size; blk += 1024) {
       float64 blk_sum = 0.0f;
@@ -1045,13 +1133,24 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         w0 = v_f32_sel_geq_f32_b(w0, tau_p, w0, 0.0f);
         w1 = v_f32_sel_geq_f32_b(w1, tau_p, w1, 0.0f);
 #endif
-        last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w0, 0.0f, (int64)lanes + base, -1));
-        last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w1, 0.0f, (int64)lanes + (base + 64), -1));
+        int64 nz0 = v_i32_sel_grt_f32_b(w0, 0.0f, (int64)lanes + base, -1);
+        last_nz_v = v_f32_sel_grt_i32_b(nz0, last_nz_vec, v0, last_nz_v);
+        last_nz_vec = v_i32_max_b(last_nz_vec, nz0);
+        int64 nz1 = v_i32_sel_grt_f32_b(w1, 0.0f, (int64)lanes + (base + 64), -1);
+        last_nz_v = v_f32_sel_grt_i32_b(nz1, last_nz_vec, v1, last_nz_v);
+        last_nz_vec = v_i32_max_b(last_nz_vec, nz1);
         cur_w_blk[j] = w0;
         cur_w_blk[j + 1] = w1;
+        if (stats_mode != 0) {
+          cur_v_blk[j] = v0;
+          cur_v_blk[j + 1] = v1;
+        }
         blk_sum += w0 + w1;
       }
-      for (; j < 16; ++j) cur_w_blk[j] = 0.0f;
+      for (; j < 16; ++j) {
+        cur_w_blk[j] = 0.0f;
+        if (stats_mode != 0) cur_v_blk[j] = ni;
+      }
 
       float64 next_sum = running_sum + v_f32_reduce_nolut_add(blk_sum);
       int64 hit = v_i32_sel_eq_i32_b(blk_found, 0,
@@ -1061,6 +1160,9 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       blk_found = v_i32_sel_eq_i32_b(hit, 1, 1, blk_found);
       for (int k = 0; k < 16; ++k) {
         win_w_blk[k] = v_f32_sel_eq_i32_b(hit, 1, cur_w_blk[k], win_w_blk[k]);
+        if (stats_mode != 0) {
+          win_v_blk[k] = v_f32_sel_eq_i32_b(hit, 1, cur_v_blk[k], win_v_blk[k]);
+        }
       }
       running_sum = next_sum;
     }
@@ -1071,6 +1173,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     int64 win_base = 0;
     float64 win_prev = 0.0f;
     float64 win_w = 0.0f;
+    float64 win_v = ni;
     for (int k = 0; k < 16; ++k) {
       float64 wk = win_w_blk[k];
       float64 nextk = sub_sum + v_f32_reduce_nolut_add(wk);
@@ -1079,6 +1182,9 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       win_base = v_i32_sel_eq_i32_b(hk, 1, win_blk_base + (k * 64), win_base);
       win_prev = v_f32_sel_eq_i32_b(hk, 1, sub_sum, win_prev);
       win_w = v_f32_sel_eq_i32_b(hk, 1, wk, win_w);
+      if (stats_mode != 0) {
+        win_v = v_f32_sel_eq_i32_b(hk, 1, win_v_blk[k], win_v);
+      }
       found = v_i32_sel_eq_i32_b(hk, 1, 1, found);
       sub_sum = nextk;
     }
@@ -1096,7 +1202,18 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     int64 fallback_id = v_i32_sel_geq_i32_b(last_nz, 0, last_nz, argmax_vec);
     int64 sampled_id = v_i32_sel_eq_i32_b(found, 1, win_base + l0, fallback_id);
     v_i32_st_tnsr_partial(out_pos, output_ids, sampled_id, 0, 0);
+    if (stats_mode != 0) {
+      float64 found_v = v_f32_reduce_nolut_max(v_f32_sel_eq_i32_b((int64)lanes, l0, win_v, ni));
+      float64 fb_nz_v = v_f32_reduce_nolut_max(
+          v_f32_sel_eq_i32_b(last_nz_vec, last_nz, last_nz_v, ni));
+      float64 fb_v = v_f32_sel_geq_i32_b(last_nz, 0, fb_nz_v, max_vec);
+      float64 chosen_raw = v_f32_sel_eq_i32_b(found, 1, found_v, fb_v);
+      const int _reuse_sum =
+          (stats_mode == 1) && (!do_topk) && (!do_minp) && pass3_has_total_w;
+      EMIT_SCALAR_STATS(sampled_id, 1, chosen_raw, _reuse_sum, pass3_total_w);
+    }
 
+    #undef EMIT_SCALAR_STATS
     #undef APPLY_TOPK_MASK
     #undef COMPUTE_WEIGHTS_FULL
     #undef COMPUTE_WEIGHTS_TAIL

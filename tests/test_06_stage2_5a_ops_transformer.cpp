@@ -1886,6 +1886,361 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
     }
   }
 
+  // 2i-stats. SampleVocab 12B scalar stats (chosen_logit + logsumexp, scaled & unscaled, odd tail)
+  for (DType dt : {DType::BF16, DType::FP32}) {
+    for (bool unscaled : {false, true}) {
+      const uint32_t rows = 5, vocab = 4099;
+      std::vector<float> logits(rows * vocab);
+      for (size_t i = 0; i < logits.size(); ++i) logits[i] = det_val(46000 + i, 2.5f);
+      logits[0 * vocab + 1337] = 10.5f;
+      logits[1 * vocab + 2025] = 9.25f;
+      for (uint32_t r : {2u, 3u, 4u}) {
+        for (uint32_t k = 0; k < 8u; ++k) logits[r * vocab + 300u + k] = 7.5f + 0.25f * k;
+      }
+      std::vector<float> eff_logits = logits;
+      auto d_l = dev.alloc_hbm(static_cast<size_t>(rows) * vocab * dtype_size(dt));
+      if (dt == DType::BF16) {
+        auto h_bf = to_bf16_vec(logits, &eff_logits);
+        dev.copy_h2d(d_l.addr(), h_bf.data(), h_bf.size() * 2u);
+      } else {
+        dev.copy_h2d(d_l.addr(), logits.data(), logits.size() * 4u);
+      }
+      const std::vector<float> temps = {0.0f, 0.7f, 0.8f, 0.8f, 0.8f};
+      const std::vector<float> top_ps = {1.0f, 1.0f, 1.0f, 0.9f, 0.9f};
+      const std::vector<int32_t> top_ks = {-1, 1, -1, -1, 16};
+      const std::vector<float> min_ps = {0.0f, 0.0f, 0.0f, 0.0f, 0.05f};
+      const std::vector<int32_t> seeds = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+      auto d_t = dev.alloc_hbm(rows * 4u);
+      auto d_p = dev.alloc_hbm(rows * 4u);
+      auto d_k = dev.alloc_hbm(rows * 4u);
+      auto d_mp = dev.alloc_hbm(rows * 4u);
+      auto d_s = dev.alloc_hbm(rows * 2u * 4u);
+      auto d_id = dev.alloc_hbm(rows * 4u);
+      auto d_cl = dev.alloc_hbm(rows * 4u);
+      auto d_lse = dev.alloc_hbm(rows * 4u);
+      dev.copy_h2d(d_t.addr(), temps.data(), rows * 4u);
+      dev.copy_h2d(d_p.addr(), top_ps.data(), rows * 4u);
+      dev.copy_h2d(d_k.addr(), top_ks.data(), rows * 4u);
+      dev.copy_h2d(d_mp.addr(), min_ps.data(), rows * 4u);
+      dev.copy_h2d(d_s.addr(), seeds.data(), seeds.size() * 4u);
+
+      sample_vocab(stream, cache, d_l.addr(), d_t.addr(), d_p.addr(), d_k.addr(),
+                   d_mp.addr(), d_s.addr(), d_id.addr(), rows, vocab, dt, true,
+                   d_cl.addr(), d_lse.addr(), unscaled);
+      stream.sync();
+
+      std::vector<int32_t> h_id(rows);
+      std::vector<float> h_cl(rows), h_lse(rows);
+      dev.copy_d2h(h_id.data(), d_id.addr(), rows * 4u);
+      dev.copy_d2h(h_cl.data(), d_cl.addr(), rows * 4u);
+      dev.copy_d2h(h_lse.data(), d_lse.addr(), rows * 4u);
+
+      double max_err = 0.0;
+      for (uint32_t r = 0; r < rows; ++r) {
+        const double inv_t = (!unscaled && temps[r] > 0.0f) ? (1.0 / static_cast<double>(temps[r])) : 1.0;
+        double mx = -std::numeric_limits<double>::infinity();
+        for (uint32_t c = 0; c < vocab; ++c) {
+          mx = std::max(mx, static_cast<double>(eff_logits[r * vocab + c]) * inv_t);
+        }
+        double sum_e = 0.0;
+        for (uint32_t c = 0; c < vocab; ++c) {
+          sum_e += std::exp(static_cast<double>(eff_logits[r * vocab + c]) * inv_t - mx);
+        }
+        const double ref_lse = mx + std::log(sum_e);
+        const double ref_cl = static_cast<double>(eff_logits[r * vocab + h_id[r]]) * inv_t;
+        const double ref_lp = ref_cl - ref_lse;
+        const double got_lp = static_cast<double>(h_cl[r]) - static_cast<double>(h_lse[r]);
+        max_err = std::max(max_err, std::abs(static_cast<double>(h_cl[r]) - ref_cl));
+        max_err = std::max(max_err, std::abs(static_cast<double>(h_lse[r]) - ref_lse));
+        max_err = std::max(max_err, std::abs(got_lp - ref_lp));
+      }
+      char lbl[64];
+      std::snprintf(lbl, sizeof(lbl), "AOT SampleVocab Stats %s %s",
+                    dt == DType::BF16 ? "BF16" : "FP32", unscaled ? "unscaled" : "scaled");
+      if (max_err < 1.5e-4) {
+        std::printf("  [PASS] %-44s (max_err=%.2e, V=%u)\n", lbl, max_err, vocab);
+      } else {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "max_err=%.4e >= 1.5e-4", max_err);
+        fail_msg(lbl, buf);
+      }
+    }
+  }
+
+  // 2i-renorm. Pure-VPU Top-K & Top-P probability renormalization (FP32 & BF16, ties + odd tail)
+  for (DType dt : {DType::FP32, DType::BF16}) {
+    const uint32_t rows = 4, vocab = 4099;
+    std::vector<float> probs(rows * vocab, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) {
+      double s = 0.0;
+      for (uint32_t c = 0; c < vocab; ++c) {
+        float w = std::exp(det_val(47000 + r * vocab + c, 3.0f));
+        probs[r * vocab + c] = w;
+        s += w;
+      }
+      for (uint32_t c = 0; c < vocab; ++c) probs[r * vocab + c] /= static_cast<float>(s);
+    }
+    // Inject exact ties on row 1 to verify deterministic lowest-index tie-breaking.
+    for (uint32_t c = 0; c < vocab; ++c) probs[1 * vocab + c] = 0.0f;
+    probs[1 * vocab + 10] = 0.30f;
+    probs[1 * vocab + 20] = 0.20f;
+    probs[1 * vocab + 30] = 0.20f;
+    probs[1 * vocab + 40] = 0.20f;
+    probs[1 * vocab + 50] = 0.10f;
+
+    std::vector<float> eff_p = probs;
+    auto d_in = dev.alloc_hbm(static_cast<size_t>(rows) * vocab * dtype_size(dt));
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(rows) * vocab * dtype_size(dt));
+    if (dt == DType::BF16) {
+      auto h_bf = to_bf16_vec(probs, &eff_p);
+      dev.copy_h2d(d_in.addr(), h_bf.data(), h_bf.size() * 2u);
+    } else {
+      dev.copy_h2d(d_in.addr(), probs.data(), probs.size() * 4u);
+    }
+
+    // Top-K renorm: k = {-1 (passthrough), 3 (tie break among three 0.20s -> idx 20,30), 1, 16}
+    const std::vector<int32_t> top_ks = {-1, 3, 1, 16};
+    auto d_ks = dev.alloc_hbm(rows * 4u);
+    dev.copy_h2d(d_ks.addr(), top_ks.data(), rows * 4u);
+    top_k_renorm_prob(stream, cache, d_in.addr(), d_ks.addr(), d_out.addr(), rows, vocab, dt);
+    stream.sync();
+
+    std::vector<float> got_k(rows * vocab);
+    if (dt == DType::BF16) {
+      std::vector<uint16_t> raw(rows * vocab);
+      dev.copy_d2h(raw.data(), d_out.addr(), raw.size() * 2u);
+      got_k = from_bf16_vec(raw);
+    } else {
+      dev.copy_d2h(got_k.data(), d_out.addr(), got_k.size() * 4u);
+    }
+    std::vector<double> ref_k(rows * vocab, 0.0);
+    for (uint32_t r = 0; r < rows; ++r) {
+      if (top_ks[r] <= 0 || static_cast<uint32_t>(top_ks[r]) >= vocab) {
+        for (uint32_t c = 0; c < vocab; ++c) ref_k[r * vocab + c] = eff_p[r * vocab + c];
+      } else {
+        std::vector<uint32_t> ord(vocab);
+        std::iota(ord.begin(), ord.end(), 0u);
+        std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+          return eff_p[r * vocab + a] > eff_p[r * vocab + b];
+        });
+        double denom = 0.0;
+        for (int j = 0; j < top_ks[r]; ++j) denom += eff_p[r * vocab + ord[j]];
+        denom = std::max(denom, 1e-12);
+        for (int j = 0; j < top_ks[r]; ++j) {
+          ref_k[r * vocab + ord[j]] = eff_p[r * vocab + ord[j]] / denom;
+        }
+      }
+    }
+    verify_vec_close(dt == DType::BF16 ? "AOT TopKRenormProb BF16" : "AOT TopKRenormProb FP32",
+                     got_k, ref_k, dt == DType::BF16 ? 8e-3 : 5e-5, dt == DType::BF16 ? 8e-3 : 5e-5);
+
+    // Top-P renorm: top_p = {0.0f (top1), 0.65f (tie break: 0.30+0.20+0.20=0.70), 0.85f, 1.0f}
+    const std::vector<float> top_ps = {0.0f, 0.65f, 0.85f, 1.0f};
+    auto d_ps = dev.alloc_hbm(rows * 4u);
+    dev.copy_h2d(d_ps.addr(), top_ps.data(), rows * 4u);
+    top_p_renorm_prob(stream, cache, d_in.addr(), d_ps.addr(), d_out.addr(), rows, vocab, dt);
+    stream.sync();
+
+    std::vector<float> got_p(rows * vocab);
+    if (dt == DType::BF16) {
+      std::vector<uint16_t> raw(rows * vocab);
+      dev.copy_d2h(raw.data(), d_out.addr(), raw.size() * 2u);
+      got_p = from_bf16_vec(raw);
+    } else {
+      dev.copy_d2h(got_p.data(), d_out.addr(), got_p.size() * 4u);
+    }
+    std::vector<double> ref_p(rows * vocab, 0.0);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<uint32_t> ord(vocab);
+      std::iota(ord.begin(), ord.end(), 0u);
+      std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+        return eff_p[r * vocab + a] > eff_p[r * vocab + b];
+      });
+      double cum = 0.0;
+      std::vector<uint32_t> kept;
+      for (uint32_t j = 0; j < vocab; ++j) {
+        double v = eff_p[r * vocab + ord[j]];
+        if (j == 0 || cum < static_cast<double>(top_ps[r])) {
+          kept.push_back(ord[j]);
+        }
+        cum += v;
+      }
+      double denom = 0.0;
+      for (uint32_t idx : kept) denom += eff_p[r * vocab + idx];
+      denom = std::max(denom, 1e-12);
+      for (uint32_t idx : kept) ref_p[r * vocab + idx] = eff_p[r * vocab + idx] / denom;
+    }
+    verify_vec_close(dt == DType::BF16 ? "AOT TopPRenormProb BF16" : "AOT TopPRenormProb FP32",
+                     got_p, ref_p, dt == DType::BF16 ? 8e-3 : 5e-5, dt == DType::BF16 ? 8e-3 : 5e-5);
+  }
+
+  // 2i-tree. Device-side BuildVerifyTree + VerifyTreeGreedy + VerifyTreeSample (target & rejection)
+  {
+    const uint32_t bs = 2, topk = 2, spec_steps = 3, k = 6, max_accept = 4, vocab = 259;
+    // top_scores_index [bs, k-1]: nodes 1..5 chosen from flat parent_tb*topk + slot
+    // parent_list [bs, 4]: parent_tb 1 -> tok 0 (pos 1), parent_tb 2 -> tok 1 (pos 2), parent_tb 3 -> tok 3 (pos 3)
+    const std::vector<int32_t> top_sel = {
+        0, 1, 2, 3, 5,   // b=0: pos1->p0, pos2->p0, pos3->p1(tb1->0), pos4->p1(tb1->0), pos5->p2(tb2->1)
+        0, 1, 2, 4, 6,   // b=1: pos1->p0, pos2->p0, pos3->p1(tb1->0), pos4->p2(tb2->1), pos5->p3(tb3->2->pos3)
+    };
+    const std::vector<int32_t> par_list = {
+        -1, 0, 1, 2,
+        -1, 0, 1, 2,
+    };
+    const std::vector<int32_t> seq_lens = {10, 25};
+
+    auto d_sel = dev.alloc_hbm(top_sel.size() * 4u);
+    auto d_par = dev.alloc_hbm(par_list.size() * 4u);
+    auto d_sl = dev.alloc_hbm(bs * 4u);
+    auto d_pos = dev.alloc_hbm(bs * k * 4u);
+    auto d_ridx = dev.alloc_hbm(bs * k * 4u);
+    auto d_rnxt = dev.alloc_hbm(bs * k * 4u);
+    auto d_rsib = dev.alloc_hbm(bs * k * 4u);
+    auto d_mask = dev.alloc_hbm(bs * k * k);
+    dev.copy_h2d(d_sel.addr(), top_sel.data(), top_sel.size() * 4u);
+    dev.copy_h2d(d_par.addr(), par_list.data(), par_list.size() * 4u);
+    dev.copy_h2d(d_sl.addr(), seq_lens.data(), bs * 4u);
+
+    build_verify_tree(stream, cache, d_sel.addr(), d_par.addr(), d_sl.addr(),
+                      d_pos.addr(), d_ridx.addr(), d_rnxt.addr(), d_rsib.addr(), d_mask.addr(),
+                      bs, topk, spec_steps, k, 4u);
+    stream.sync();
+
+    std::vector<int32_t> h_pos(bs * k), h_ridx(bs * k), h_rnxt(bs * k), h_rsib(bs * k);
+    std::vector<uint8_t> h_mask(bs * k * k);
+    dev.copy_d2h(h_pos.data(), d_pos.addr(), h_pos.size() * 4u);
+    dev.copy_d2h(h_ridx.data(), d_ridx.addr(), h_ridx.size() * 4u);
+    dev.copy_d2h(h_rnxt.data(), d_rnxt.addr(), h_rnxt.size() * 4u);
+    dev.copy_d2h(h_rsib.data(), d_rsib.addr(), h_rsib.size() * 4u);
+    dev.copy_d2h(h_mask.data(), d_mask.addr(), h_mask.size());
+
+    // Expected for b=0: parent_of = [-1, 0, 0, 1, 1, 2], depths = [0, 1, 1, 2, 2, 2]
+    //   ret_next = [1, 3, 5, -1, -1, -1], ret_sib = [-1, 2, -1, 4, -1, -1]
+    // Expected for b=1: parent_of = [-1, 0, 0, 1, 2, 3], depths = [0, 1, 1, 2, 2, 3]
+    //   ret_next = [1, 3, 4, 5, -1, -1], ret_sib = [-1, 2, -1, -1, -1, -1]
+    const std::vector<int32_t> exp_pos = {10, 11, 11, 12, 12, 12, 25, 26, 26, 27, 27, 28};
+    const std::vector<int32_t> exp_rnxt = {1, 3, 5, -1, -1, -1, 1, 3, 4, 5, -1, -1};
+    const std::vector<int32_t> exp_rsib = {-1, 2, -1, 4, -1, -1, -1, 2, -1, -1, -1, -1};
+    const bool tree_ok = (h_pos == exp_pos) && (h_rnxt == exp_rnxt) && (h_rsib == exp_rsib) &&
+                         (h_mask[1 * k * k + 5 * k + 0] == 1) &&
+                         (h_mask[1 * k * k + 5 * k + 1] == 1) &&
+                         (h_mask[1 * k * k + 5 * k + 3] == 1) &&
+                         (h_mask[1 * k * k + 5 * k + 5] == 1) &&
+                         (h_mask[1 * k * k + 5 * k + 2] == 0);
+    if (tree_ok) {
+      std::printf("  [PASS] %-44s (bs=%u, k=%u, topk=%u bit-exact)\n",
+                  "AOT BuildVerifyTree", bs, k, topk);
+    } else {
+      fail_msg("AOT BuildVerifyTree", "tree topology/positions/mask mismatch");
+    }
+
+    // VerifyTreeGreedy over the constructed branching tree
+    // b=0: root predicts 20 (matches child 2), pos2 predicts 50 (matches child 5), pos5 predicts 99 -> accept_num=2, idx=[0,2,5,-1]
+    // b=1: root predicts 11 (matches child 1), pos1 predicts 33 (matches child 3), pos3 predicts 55 (matches child 5), pos5 predicts 77 -> accept_num=3, idx=[6,7,9,11]
+    const std::vector<int32_t> cands = {
+        10, 15, 20, 30, 40, 50,
+        10, 11, 22, 33, 44, 55,
+    };
+    const std::vector<int32_t> tgt_pred = {
+        20, 99, 50, 99, 99, 99,
+        11, 33, 88, 55, 88, 77,
+    };
+    auto d_cands = dev.alloc_hbm(cands.size() * 4u);
+    auto d_tpred = dev.alloc_hbm(tgt_pred.size() * 4u);
+    auto d_opred = dev.alloc_hbm(bs * k * 4u);
+    auto d_aidx = dev.alloc_hbm(bs * max_accept * 4u);
+    auto d_anum = dev.alloc_hbm(bs * 4u);
+    dev.copy_h2d(d_cands.addr(), cands.data(), cands.size() * 4u);
+    dev.copy_h2d(d_tpred.addr(), tgt_pred.data(), tgt_pred.size() * 4u);
+
+    verify_tree_greedy(stream, cache, d_cands.addr(), d_ridx.addr(), d_rnxt.addr(),
+                       d_rsib.addr(), d_tpred.addr(), d_opred.addr(), d_aidx.addr(),
+                       d_anum.addr(), bs, k, max_accept);
+    stream.sync();
+
+    std::vector<int32_t> h_opred(bs * k), h_aidx(bs * max_accept), h_anum(bs);
+    dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
+    dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
+    dev.copy_d2h(h_anum.data(), d_anum.addr(), h_anum.size() * 4u);
+    const std::vector<int32_t> exp_aidx = {0, 2, 5, -1, 6, 7, 9, 11};
+    const std::vector<int32_t> exp_anum = {2, 3};
+    const bool greedy_ok = (h_aidx == exp_aidx) && (h_anum == exp_anum) &&
+                           (h_opred[0] == 20) && (h_opred[2] == 50) && (h_opred[5] == 99) &&
+                           (h_opred[6] == 11) && (h_opred[7] == 33) && (h_opred[9] == 55) &&
+                           (h_opred[11] == 77);
+    if (greedy_ok) {
+      std::printf("  [PASS] %-44s (branching tree bit-exact)\n", "AOT VerifyTreeGreedy");
+    } else {
+      fail_msg("AOT VerifyTreeGreedy", "greedy tree verify mismatch");
+    }
+
+    // VerifyTreeSample: target-only AND Leviathan rejection sampling
+    const uint32_t draft_cols = max_accept - 1;
+    std::vector<float> tp(static_cast<size_t>(bs) * k * vocab, 0.0f);
+    std::vector<float> dp(static_cast<size_t>(bs) * draft_cols * vocab, 0.0f);
+    // b=0 col 0: p[15]=0.1, p[20]=0.8, p[200]=0.1; col 2: p[50]=0.2, p[250]=0.8
+    tp[(0 * k + 0) * vocab + 15] = 0.1f;
+    tp[(0 * k + 0) * vocab + 20] = 0.8f;
+    tp[(0 * k + 0) * vocab + 200] = 0.1f;
+    tp[(0 * k + 2) * vocab + 50] = 0.2f;
+    tp[(0 * k + 2) * vocab + 250] = 0.8f;
+    // b=1 col 0: p[11]=0.1, p[22]=0.1, p[258]=0.8 (both children rejected -> sample residual!)
+    tp[(1 * k + 0) * vocab + 11] = 0.1f;
+    tp[(1 * k + 0) * vocab + 22] = 0.1f;
+    tp[(1 * k + 0) * vocab + 258] = 0.8f;
+    // draft_probs for rejection sampling: b=0 depth 0 q[15]=0.5, q[20]=0.5; depth 1 q[50]=0.8, q[250]=0.2
+    dp[(0 * draft_cols + 0) * vocab + 15] = 0.5f;
+    dp[(0 * draft_cols + 0) * vocab + 20] = 0.5f;
+    dp[(0 * draft_cols + 1) * vocab + 50] = 0.8f;
+    dp[(0 * draft_cols + 1) * vocab + 250] = 0.2f;
+    dp[(1 * draft_cols + 0) * vocab + 11] = 0.5f;
+    dp[(1 * draft_cols + 0) * vocab + 22] = 0.4f;
+    dp[(1 * draft_cols + 0) * vocab + 258] = 0.1f;
+
+    // uniform_samples: b=0 child1(0.5 -> reject), child2(0.5 -> accept!), child5(0.9 -> reject -> sample 250)
+    //                  b=1 child1(0.9 -> reject), child2(0.9 -> reject -> sample 258!)
+    const std::vector<float> u_samp = {
+        0.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.9f,
+        0.0f, 0.9f, 0.9f, 0.5f, 0.5f, 0.5f,
+    };
+    const std::vector<float> u_fin = {0.5f, 0.5f};
+
+    auto d_us = dev.alloc_hbm(u_samp.size() * 4u);
+    auto d_uf = dev.alloc_hbm(u_fin.size() * 4u);
+    auto d_tp = dev.alloc_hbm(tp.size() * 4u);
+    auto d_dp = dev.alloc_hbm(dp.size() * 4u);
+    dev.copy_h2d(d_us.addr(), u_samp.data(), u_samp.size() * 4u);
+    dev.copy_h2d(d_uf.addr(), u_fin.data(), u_fin.size() * 4u);
+    dev.copy_h2d(d_tp.addr(), tp.data(), tp.size() * 4u);
+    dev.copy_h2d(d_dp.addr(), dp.data(), dp.size() * 4u);
+
+    for (bool rej : {false, true}) {
+      verify_tree_sample(stream, cache, d_cands.addr(), d_ridx.addr(), d_rnxt.addr(),
+                         d_rsib.addr(), d_us.addr(), d_uf.addr(), d_tp.addr(),
+                         rej ? d_dp.addr() : AddrRef{}, d_opred.addr(), d_aidx.addr(),
+                         d_anum.addr(), bs, k, max_accept, vocab,
+                         rej ? draft_cols : 0u, 1.0f, rej);
+      stream.sync();
+      dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
+      dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
+      dev.copy_d2h(h_anum.data(), d_anum.addr(), h_anum.size() * 4u);
+      const bool sok = (h_anum[0] == 1) && (h_aidx[0] == 0) && (h_aidx[1] == 2) &&
+                       (h_aidx[2] == -1) && (h_opred[0] == 20) && (h_opred[2] == 250) &&
+                       (h_anum[1] == 0) && (h_aidx[4] == 6) && (h_aidx[5] == -1) &&
+                       (h_opred[6] == 258);
+      if (sok) {
+        std::printf("  [PASS] %-44s (V=%u, residual tail idx=258 exact)\n",
+                    rej ? "AOT VerifyTreeSample Rejection" : "AOT VerifyTreeSample TargetOnly",
+                    vocab);
+      } else {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "anum=[%d,%d] pred[0,2,6]=[%d,%d,%d]",
+                      h_anum[0], h_anum[1], h_opred[0], h_opred[2], h_opred[6]);
+        fail_msg(rej ? "AOT VerifyTreeSample Rejection" : "AOT VerifyTreeSample TargetOnly", buf);
+      }
+    }
+  }
+
   // 2j. Hardware-safety fail-fast negative checks (SFU LUT ELF & >24 TPC boxes rejected cleanly)
   {
     const std::string kLutSrc =

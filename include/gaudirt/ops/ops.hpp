@@ -925,20 +925,103 @@ void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
                          DType dtype = DType::FP32);
 
 // Pure-VPU fused Top-K + Top-P + Min-P + Temperature + deterministic Philox-4x32-10 sampler.
-//   logits       : [rows, vocab_size] (BF16 or FP32)
-//   temperatures : [rows] FP32
-//   top_ps       : [rows] FP32
-//   top_ks       : [rows] INT32
-//   min_ps       : [rows] FP32
-//   seeds        : [rows, 2] INT32 (seed0, seed1)
-//   out_ids      : [rows] INT32
+//   logits           : [rows, vocab_size] (BF16 or FP32)
+//   temperatures     : [rows] FP32
+//   top_ps           : [rows] FP32
+//   top_ks           : [rows] INT32
+//   min_ps           : [rows] FP32
+//   seeds            : [rows, 2] INT32 (seed0, seed1)
+//   out_ids          : [rows] INT32
+//   out_chosen_logit : optional [rows] FP32 (must be paired with out_logsumexp)
+//   out_logsumexp    : optional [rows] FP32 (logsumexp of temperature-scaled or unscaled logits)
 void sample_vocab(Stream& stream, KernelCache& cache,
                   AddrRef logits, AddrRef temperatures, AddrRef top_ps,
                   AddrRef top_ks, AddrRef min_ps, AddrRef seeds,
                   AddrRef out_ids,
                   uint32_t rows, uint32_t vocab_size,
                   DType dtype = DType::BF16,
-                  bool nan_to_neg_inf = true);
+                  bool nan_to_neg_inf = true,
+                  AddrRef out_chosen_logit = AddrRef{},
+                  AddrRef out_logsumexp = AddrRef{},
+                  bool logprob_unscaled = false);
+
+// Pure-VPU 0-LUT Top-K probability renormalization (zero sort, zero host sync):
+//   probs_in  : [rows, vocab_size] (FP32 or BF16)
+//   top_ks    : [rows] INT32
+//   probs_out : [rows, vocab_size] (same dtype as probs_in; supports in-place)
+void top_k_renorm_prob(Stream& stream, KernelCache& cache,
+                       AddrRef probs_in, AddrRef top_ks, AddrRef probs_out,
+                       uint32_t rows, uint32_t vocab_size,
+                       DType dtype = DType::FP32);
+
+// Pure-VPU 0-LUT Top-P (nucleus) probability renormalization (zero sort, zero host sync):
+//   probs_in  : [rows, vocab_size] (FP32 or BF16)
+//   top_ps    : [rows] FP32
+//   probs_out : [rows, vocab_size] (same dtype as probs_in; supports in-place)
+void top_p_renorm_prob(Stream& stream, KernelCache& cache,
+                       AddrRef probs_in, AddrRef top_ps, AddrRef probs_out,
+                       uint32_t rows, uint32_t vocab_size,
+                       DType dtype = DType::FP32);
+
+// Device-side verification tree builder (zero host sync, k in [1, 256]):
+//   top_scores_index    : [bs, max(1, k - 1)] INT32
+//   parent_list         : optional [bs, parent_len] INT32 (pass AddrRef{} / parent_len=0 if unused)
+//   seq_lens            : [bs] INT32
+//   out_positions       : [bs, k] INT32
+//   out_retrieve_index  : [bs, k] INT32
+//   out_retrieve_next   : [bs, k] INT32
+//   out_retrieve_sib    : [bs, k] INT32
+//   out_tree_mask       : optional [bs, k * k] UINT8 (pass AddrRef{} to omit)
+void build_verify_tree(Stream& stream, KernelCache& cache,
+                       AddrRef top_scores_index, AddrRef parent_list,
+                       AddrRef seq_lens,
+                       AddrRef out_positions, AddrRef out_retrieve_index,
+                       AddrRef out_retrieve_next, AddrRef out_retrieve_sib,
+                       AddrRef out_tree_mask,
+                       uint32_t batch_size, uint32_t topk, uint32_t spec_steps,
+                       uint32_t num_verify_tokens, uint32_t parent_len = 0u);
+
+// Device-side general tree/chain greedy verification (zero host sync):
+//   candidates          : [bs, k] INT32
+//   retrieve_index      : [bs, k] INT32
+//   retrieve_next_token : [bs, k] INT32
+//   retrieve_next_sib   : [bs, k] INT32
+//   target_predict      : [bs, k] INT32
+//   out_predicts        : [bs * k] INT32
+//   out_accept_index    : [bs, max_accept] INT32
+//   out_accept_num      : [bs] INT32
+void verify_tree_greedy(Stream& stream, KernelCache& cache,
+                        AddrRef candidates, AddrRef retrieve_index,
+                        AddrRef retrieve_next_token, AddrRef retrieve_next_sib,
+                        AddrRef target_predict,
+                        AddrRef out_predicts, AddrRef out_accept_index,
+                        AddrRef out_accept_num,
+                        uint32_t batch_size, uint32_t num_verify_tokens,
+                        uint32_t max_accept);
+
+// Device-side stochastic tree verification (target-only & rejection sampling, zero host sync):
+//   candidates          : [bs, k] INT32
+//   retrieve_index      : [bs, k] INT32
+//   retrieve_next_token : [bs, k] INT32
+//   retrieve_next_sib   : [bs, k] INT32
+//   uniform_samples     : [bs, k] FP32
+//   final_uniform       : [bs] FP32
+//   target_probs        : [bs, k, vocab_size] FP32
+//   draft_probs         : [bs, draft_cols, vocab_size] FP32 (required iff use_rejection == true)
+//   out_predicts        : [bs * k] INT32
+//   out_accept_index    : [bs, max_accept] INT32
+//   out_accept_num      : [bs] INT32
+void verify_tree_sample(Stream& stream, KernelCache& cache,
+                        AddrRef candidates, AddrRef retrieve_index,
+                        AddrRef retrieve_next_token, AddrRef retrieve_next_sib,
+                        AddrRef uniform_samples, AddrRef final_uniform,
+                        AddrRef target_probs, AddrRef draft_probs,
+                        AddrRef out_predicts, AddrRef out_accept_index,
+                        AddrRef out_accept_num,
+                        uint32_t batch_size, uint32_t num_verify_tokens,
+                        uint32_t max_accept, uint32_t vocab_size,
+                        uint32_t draft_cols, float threshold_single,
+                        bool use_rejection);
 
 // =============================================================================
 // 48 MiB On-Chip SRAM FlashAttention & FlashInfer-Aligned Paged Attention
