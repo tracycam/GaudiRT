@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-core 0-LUT OCP MXFP4 E8M0 scale pre-scanner for HybridMme (runs once per layer,
 // overlapped with Router GEMM on MME in moe_block -> ~0 us exposed wall-clock cost!).
-// Classifies every 256-col tile (nb, le) of w13_scale and w2_scale into:
-//   0 = normal fast path (max_depth <= 5 && no NaN -> 4-op Ping-Pong in moe_dequant_mxfp4_to_fp8)
-//   1 = exact slow path  (max_depth >= 6 || any NaN -> 12-op RHNE subnormal + 0x7F NaN decode)
+// Classifies every 256-col tile (nb, le) of w13_scale and w2_scale into 3 bit-exact tiers:
+//   2 = Tier 0 ultra-fast path (smax >= 6 && smax - smin <= 1 && !any_nan -> 2-op dual-plane lut2)
+//   0 = Tier 1 fast path       (max_depth <= 5 && !any_nan -> 3-op lut_max + saturating sub.u8)
+//   1 = Tier 2 exact path      (max_depth >= 6 || any_nan -> 12-op RHNE subnormal + 0x7F NaN)
 // Dispatched with contiguous experts [beg[0]..end[0]) + 256B vector stores -> 0 false sharing!
 #include "tpc_math_safe.h"
 
@@ -22,10 +23,20 @@ static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out, in
       uchar256 smin = (uchar256)255;
       uchar256 any_nan = (uchar256)0;
       int5 sp = {n0, 0, le, 0, 0};
+      int kg = 0;
       #pragma clang loop unroll(disable)
-      for (int kg = 0; kg < k_groups; ++kg) {
+      for (; kg + 2 <= k_groups; kg += 2) {
+        const uchar256 s0 = v_u8_ld_tnsr_b(sp, w_sc); sp[1] += 1;
+        const uchar256 s1 = v_u8_ld_tnsr_b(sp, w_sc); sp[1] += 1;
+        any_nan = v_u8_max_b(any_nan, v_u8_sel_eq_u8_b(s0, (uchar256)255, (uchar256)1, (uchar256)0));
+        any_nan = v_u8_max_b(any_nan, v_u8_sel_eq_u8_b(s1, (uchar256)255, (uchar256)1, (uchar256)0));
+        smax = v_u8_max_b(smax, v_u8_sel_eq_u8_b(s0, (uchar256)255, (uchar256)0, s0));
+        smax = v_u8_max_b(smax, v_u8_sel_eq_u8_b(s1, (uchar256)255, (uchar256)0, s1));
+        smin = v_u8_min_b(smin, v_u8_sel_eq_u8_b(s0, (uchar256)255, (uchar256)255, s0));
+        smin = v_u8_min_b(smin, v_u8_sel_eq_u8_b(s1, (uchar256)255, (uchar256)255, s1));
+      }
+      if (kg < k_groups) {
         const uchar256 s = v_u8_ld_tnsr_b(sp, w_sc);
-        sp[1] += 1;
         any_nan = v_u8_max_b(any_nan, v_u8_sel_eq_u8_b(s, (uchar256)255, (uchar256)1, (uchar256)0));
         smax = v_u8_max_b(smax, v_u8_sel_eq_u8_b(s, (uchar256)255, (uchar256)0, s));
         smin = v_u8_min_b(smin, v_u8_sel_eq_u8_b(s, (uchar256)255, (uchar256)255, s));
@@ -37,7 +48,16 @@ static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out, in
           any_nan, v_u8_sel_grt_u8_b(max_depth, (uchar256)5, (uchar256)1, (uchar256)0));
       const int64 slow_any = v_i32_reduce_nolut_max(
           v_i32_sel_eq_u32_b((uint64)slow_lane, 0u, 0, 1));
-      row_flags = v_i32_sel_eq_i32_b(lane, (int64)(nb - nb_base), slow_any, row_flags);
+      const uchar256 span = smax - smin;
+      const uchar256 not_t0 = v_u8_max_b(
+          slow_lane,
+          v_u8_max_b(v_u8_sel_less_u8_b(smax, (uchar256)6, (uchar256)1, (uchar256)0),
+                     v_u8_sel_grt_u8_b(span, (uchar256)1, (uchar256)1, (uchar256)0)));
+      const int64 not_t0_any = v_i32_reduce_nolut_max(
+          v_i32_sel_eq_u32_b((uint64)not_t0, 0u, 0, 1));
+      const int64 flag = v_i32_sel_eq_i32_b(
+          slow_any, 0, v_i32_sel_eq_i32_b(not_t0_any, 0, 2, 0), 1);
+      row_flags = v_i32_sel_eq_i32_b(lane, (int64)(nb - nb_base), flag, row_flags);
     }
     v_i32_st_tnsr((int5){nb_base, le, 0, 0, 0}, flags_out, row_flags);
   }

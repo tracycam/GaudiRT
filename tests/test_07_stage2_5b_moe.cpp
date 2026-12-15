@@ -2540,18 +2540,20 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
         const int32_t f1 = got_flags[static_cast<size_t>(e) * FSTR + 1u];
         const uint8_t* r1 = got_fp8.data() + (static_cast<size_t>(e) * K + 32u) * N;
         if ((e & 1u) == 0u) {
-          if (f0 != 0 || f1 != 1) ++bad;
+          // nb=0 all s=127 (span 0 -> Tier 0 flag=2), nb=1 has s=113 subnormal (Tier 2 flag=1)
+          if (f0 != 2 || f1 != 1) ++bad;
           if (r1[0u] != 0x74u || r1[255u] != 0xF4u || r1[510u] != 0x74u || r1[511u] != 0x86u) ++bad;
         } else {
+          // nb=0 has s=255 NaN (Tier 2 flag=1), nb=1 has s={127,122} (span 5 -> Tier 1 flag=0)
           if (f0 != 1 || f1 != 0) ++bad;
           if (r1[0u] != 0x74u || r1[255u] != 0x7Fu || r1[256u] != 0x4Cu || r1[511u] != 0xCCu) ++bad;
         }
       }
       if (bad == 0) {
-        std::printf("  [PASS] %-46s (52 tiles: exact flags 0/1 & 0x86/0x7F bytes)\n",
-                    "4a-2c. MXFP4 Scan+Deq Fast/Slow (52 tiles)");
+        std::printf("  [PASS] %-46s (52 tiles: exact flags 2/0/1 & 0x86/0x7F bytes)\n",
+                    "4a-2c. MXFP4 Scan+Deq 3-Tier (52 tiles)");
       } else {
-        fail_msg("4a-2c. MXFP4 Scan+Deq Fast/Slow (52 tiles)", "scan flags or dequant byte mismatch");
+        fail_msg("4a-2c. MXFP4 Scan+Deq 3-Tier (52 tiles)", "scan flags or dequant byte mismatch");
       }
     }
 
