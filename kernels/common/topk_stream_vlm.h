@@ -303,6 +303,7 @@ static inline uint64 st_vlm_prune_topk(
     out_pos = out_pos + pk.cnt;
   }
 
+  #pragma clang loop unroll(disable)
   for (int bi = 0; bi < n_keep; ++bi) {
     buf_val[bi] = tmp_val[bi];
     buf_idx[bi] = tmp_idx[bi];

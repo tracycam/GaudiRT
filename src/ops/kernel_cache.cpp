@@ -319,6 +319,7 @@ std::string probe_compiler_identity(const std::string& tpc_clang_bin) {
 std::vector<std::string> build_effective_flags(const std::vector<std::string>& extra_flags) {
   std::vector<std::string> flags = {
       "-O2",
+      "-fno-builtin",
       "-ffp-contract=off",
       "-mcpu=gaudi2",
   };

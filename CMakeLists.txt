@@ -233,7 +233,7 @@ if(GAUDIRT_BUILD_DEVICE)
     add_custom_command(
       OUTPUT "${obj_abs}"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${obj_dir}"
-      COMMAND ${TPC_CLANG_BIN} -O2 -ffp-contract=off -mcpu=gaudi2
+      COMMAND ${TPC_CLANG_BIN} -O2 -fno-builtin -ffp-contract=off -mcpu=gaudi2
               -I"${CMAKE_CURRENT_SOURCE_DIR}/kernels/common"
               ${extra_flags}
               -c "${src_abs}" -o "${obj_abs}"
