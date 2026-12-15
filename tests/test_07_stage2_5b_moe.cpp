@@ -1745,13 +1745,14 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       }
       const uint32_t max_deq = *std::max_element(deq_per_exp.begin(), deq_per_exp.end());
 
-      // Verify exact pruned GraphExec TPC op count, Phase 3 elision & Hot-SRAM/Cold-HBM split!
+      // Verify exact pruned GraphExec TPC op count (+1 for 1-core moe_chunk_pred_prep),
+      // Phase 3 elision & Hot-SRAM/Cold-HBM split!
       const bool prune_ok =
           plan4k.mme_zero_overflow && plan4k.uses_split_sram && !plan4k.fits_in_sram &&
           plan4k.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
           plan4k.layout.group_meta_off == 0u && plan4k.layout.pair_map_off == 0u &&
           plan4k.layout.inter_act_off == 0u && plan4k.layout.pair_out_off == 0u &&
-          ex4k.num_tpc_ops() == 106u;
+          ex4k.num_tpc_ops() == 107u;
 
       // Check 100% of 8,388,608 elements finite + FP64 accuracy on 6 boundary/interior tokens
       std::vector<uint16_t> ho4k(static_cast<size_t>(T4K) * H);
@@ -1874,7 +1875,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     }
 
     // 3b-fp8-ops: Also verify BlockFP8_128 zero-overflow pruning drops 5 TPC ops
-    // (6 base + 3*4 chunks + 87 deq = 105 TPC ops vs 110 unpruned) and uses Hot-SRAM/Cold-HBM split.
+    // (7 base incl. moe_chunk_pred_prep + 3*4 chunks + 87 deq = 106 TPC ops) and uses split-SRAM.
     {
       MoeConfig cfg4k_fp8 = cfg4k;
       cfg4k_fp8.quant_mode = MoeQuantMode::BlockFP8_128;
@@ -1887,7 +1888,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                 d_x4k.addr(), d_o4k.addr(), d_ws4k_fp8.addr());
       auto ex4k_fp8 = stream.end_capture();
       if (p4k_fp8.mme_zero_overflow && p4k_fp8.uses_split_sram &&
-          ex4k_fp8.num_tpc_ops() == 105u &&
+          ex4k_fp8.num_tpc_ops() == 106u &&
           p4k_fp8.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
           p4k_fp8.layout.group_meta_off == 0u && p4k_fp8.layout.pair_map_off == 0u &&
           p4k_fp8.layout.inter_act_off == 0u && p4k_fp8.layout.pair_out_off == 0u &&
@@ -1900,6 +1901,214 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       } else {
         fail_msg("3b-fp8. T=4096 BlockFP8 Split-SRAM Pruned Graph",
                  "unexpected TPC op count, split flag, or unpruned Phase 3 offset");
+      }
+    }
+
+    // 3c. D1.1 Hardware QMAN Predication Gate for HybridMme (BF16, BlockFP8_128, MXFP4):
+    //   - Single captured GraphExec replayed across 3 dynamic routes via PatchSlot on topk_ids:
+    //       (A) Dense uniform (all 128 experts active)
+    //       (B) Sparse active (only 8 local experts active -> QMAN skips remaining chunks/sub-groups!)
+    //       (C) Empty EP shard (0 tokens hit local shard [64..128) -> QMAN skips ALL Phase 2 MME/deq!)
+    //   - Tests BOTH res_mode=0 (zero-out, pre-poisoned with NaN) AND res_mode=1 (in-place residual)!
+    {
+      std::printf("\n  --- Section 3c: Hardware QMAN Predication Sparse & Empty-EP Gate (T=256, E=128) ---\n");
+      constexpr uint32_t TS = 256u;
+      std::vector<int32_t> ids_dense(TS * K), ids_sparse(TS * K), ids_empty_ep(TS * K);
+      std::vector<float> h_tw(TS * K, 1.0f / static_cast<float>(K));
+      for (uint32_t t = 0u; t < TS; ++t) {
+        for (uint32_t k = 0u; k < K; ++k) {
+          ids_dense[t * K + k]    = static_cast<int32_t>((t * K + k) % E);
+          // 8 distinct local experts [0..7] -> exactly 8 active experts (in chunk 0 only!)
+          ids_sparse[t * K + k]   = static_cast<int32_t>(k);
+          // For EP shard [64..128), routing everything to [0..7] yields 0 local hits (v_used == 0)!
+          ids_empty_ep[t * K + k] = static_cast<int32_t>(k);
+        }
+      }
+      auto d_ids_dense = dev.alloc_hbm(ids_dense.size() * 4u);
+      auto d_ids_sparse = dev.alloc_hbm(ids_sparse.size() * 4u);
+      auto d_ids_empty = dev.alloc_hbm(ids_empty_ep.size() * 4u);
+      auto d_tw = dev.alloc_hbm(h_tw.size() * 4u);
+      auto d_out_s = dev.alloc_hbm(static_cast<size_t>(TS) * H * 2u);
+      dev.copy_h2d(d_ids_dense.addr(), ids_dense.data(), ids_dense.size() * 4u);
+      dev.copy_h2d(d_ids_sparse.addr(), ids_sparse.data(), ids_sparse.size() * 4u);
+      dev.copy_h2d(d_ids_empty.addr(), ids_empty_ep.data(), ids_empty_ep.size() * 4u);
+      dev.copy_h2d(d_tw.addr(), h_tw.data(), h_tw.size() * 4u);
+
+      for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
+        const char* qname = (qm == MoeQuantMode::BF16) ? "BF16"
+                          : (qm == MoeQuantMode::BlockFP8_128) ? "BlockFP8" : "MXFP4";
+        const AddrRef w13_a = (qm == MoeQuantMode::BF16) ? AddrRef(d_w13_bf16.addr())
+                            : (qm == MoeQuantMode::BlockFP8_128) ? AddrRef(d_w13_fp8.addr())
+                            : AddrRef(d_w13_mx4.addr());
+        const AddrRef w13_s = (qm == MoeQuantMode::BF16) ? AddrRef{}
+                            : (qm == MoeQuantMode::BlockFP8_128) ? AddrRef(d_w13_sc.addr())
+                            : AddrRef(d_w13_mx4_sc.addr());
+        const AddrRef w2_a  = (qm == MoeQuantMode::BF16) ? AddrRef(d_w2_bf16.addr())
+                            : (qm == MoeQuantMode::BlockFP8_128) ? AddrRef(d_w2_fp8.addr())
+                            : AddrRef(d_w2_mx4.addr());
+        const AddrRef w2_s  = (qm == MoeQuantMode::BF16) ? AddrRef{}
+                            : (qm == MoeQuantMode::BlockFP8_128) ? AddrRef(d_w2_sc.addr())
+                            : AddrRef(d_w2_mx4_sc.addr());
+
+        // (1) Full E=128 HybridMme: single captured GraphExec, dense (128 exp) vs sparse (8 exp)
+        MoeConfig c_sp{};
+        c_sp.num_tokens = TS; c_sp.hidden_dim = H; c_sp.inter_dim = I;
+        c_sp.num_experts = E; c_sp.top_k = K;
+        c_sp.quant_mode = qm; c_sp.exec_mode = MoeExecMode::HybridMme;
+        c_sp.mme_capacity = 32u;  // Forces multi-chunk layout (BF16: 8 chunks; FP8/MX4: 3 chunks)
+        const auto p_sp = MoePlan::plan(c_sp);
+        std::unique_ptr<Buffer> ws_sp;
+        AddrRef ws_sp_addr{};
+        if (!p_sp.fits_in_sram) {
+          ws_sp = std::make_unique<Buffer>(dev.alloc_hbm(p_sp.workspace_bytes));
+          ws_sp_addr = ws_sp->addr();
+        }
+
+        stream.begin_capture();
+        AddrRef slot_ids = stream.param_addr(0);
+        moe_routed_experts(stream, cache, sram, p_sp,
+                           d_xA.addr(), slot_ids, d_tw.addr(),
+                           w13_a, w13_s, w2_a, w2_s, d_out_s.addr(), ws_sp_addr);
+        auto ex_sp = stream.end_capture();
+
+        auto bench_route = [&](uint64_t ids_va) -> double {
+          ex_sp.set_addr(slot_ids, ids_va);
+          for (int i = 0; i < 4; ++i) stream.launch(ex_sp);
+          stream.sync();
+          auto t0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < 16; ++i) stream.launch(ex_sp);
+          stream.sync();
+          return std::chrono::duration<double, std::micro>(
+                     std::chrono::steady_clock::now() - t0).count() / 16.0;
+        };
+
+        // Empty-EP check via 128-expert layout with local_begin=64, local_experts=64 (multi-chunk!)
+        MoeConfig c_ep = c_sp;
+        c_ep.local_begin = 64u;
+        c_ep.local_experts = 64u;
+        const auto p_ep = MoePlan::plan(c_ep);
+        std::unique_ptr<Buffer> ws_ep;
+        AddrRef ws_ep_addr{};
+        if (!p_ep.fits_in_sram) {
+          ws_ep = std::make_unique<Buffer>(dev.alloc_hbm(p_ep.workspace_bytes));
+          ws_ep_addr = ws_ep->addr();
+        }
+        const uint64_t w13_ep_off =
+            (qm == MoeQuantMode::BF16) ? (64ull * 2u * I * H * 2u)
+          : (qm == MoeQuantMode::BlockFP8_128) ? (64ull * 2u * I * H)
+          : (64ull * I * H);
+        const uint64_t w13_sc_ep_off =
+            (qm == MoeQuantMode::BlockFP8_128) ? (64ull * ((2u * I + 127u) / 128u) * ((H + 127u) / 128u) * 4u)
+          : (qm == MoeQuantMode::MXFP4) ? (64ull * 2u * I * (H / 32u))
+          : 0ull;
+        const uint64_t w2_ep_off =
+            (qm == MoeQuantMode::BF16) ? (64ull * H * I * 2u)
+          : (qm == MoeQuantMode::BlockFP8_128) ? (64ull * H * I)
+          : (64ull * (H / 2u) * I);
+        const uint64_t w2_sc_ep_off =
+            (qm == MoeQuantMode::BlockFP8_128) ? (64ull * ((H + 127u) / 128u) * ((I + 127u) / 128u) * 4u)
+          : (qm == MoeQuantMode::MXFP4) ? (64ull * H * (I / 32u))
+          : 0ull;
+
+        // (a) Empty EP shard res_mode=0 (moe_routed_experts): pre-poison out with NaN -> must be exact 0.0!
+        dev.memset_u32(d_out_s.addr(), 0x7FC17FC1u, static_cast<size_t>(TS) * H * 2u);
+        moe_routed_experts(stream, cache, sram, p_ep,
+                           d_xA.addr(), d_ids_empty.addr(), d_tw.addr(),
+                           w13_a + static_cast<int64_t>(w13_ep_off),
+                           (qm == MoeQuantMode::BF16) ? AddrRef{} : (w13_s + static_cast<int64_t>(w13_sc_ep_off)),
+                           w2_a + static_cast<int64_t>(w2_ep_off),
+                           (qm == MoeQuantMode::BF16) ? AddrRef{} : (w2_s + static_cast<int64_t>(w2_sc_ep_off)),
+                           d_out_s.addr(), ws_ep_addr);
+        stream.sync();
+        std::vector<uint16_t> ho_ep0(static_cast<size_t>(TS) * H);
+        dev.copy_d2h(ho_ep0.data(), d_out_s.addr(), ho_ep0.size() * 2u);
+        size_t nonzero_ep0 = 0u;
+        for (uint16_t u : ho_ep0) {
+          if (bf16_to_f32(u) != 0.0f) ++nonzero_ep0;
+        }
+
+        // (b) Empty EP shard res_mode=1 (moe_block in-place residual == out, bias forces all logits into [0..63]!)
+        std::vector<float> h_ep0_bias(E, -1000.0f);
+        for (uint32_t e = 0u; e < 64u; ++e) h_ep0_bias[e] = 1000.0f;
+        auto d_ep0_bias = dev.alloc_hbm(E * 4u);
+        dev.copy_h2d(d_ep0_bias.addr(), h_ep0_bias.data(), E * 4u);
+        const uint16_t kResPattern = f32_to_bf16(3.25f);
+        std::vector<uint16_t> h_res_init(static_cast<size_t>(TS) * H, kResPattern);
+        dev.copy_h2d(d_out_s.addr(), h_res_init.data(), h_res_init.size() * 2u);
+
+        stream.begin_capture();
+        moe_block(stream, cache, sram, p_ep,
+                  d_xA.addr(), d_wr.addr(), d_ep0_bias.addr(),
+                  w13_a + static_cast<int64_t>(w13_ep_off),
+                  (qm == MoeQuantMode::BF16) ? AddrRef{} : (w13_s + static_cast<int64_t>(w13_sc_ep_off)),
+                  w2_a + static_cast<int64_t>(w2_ep_off),
+                  (qm == MoeQuantMode::BF16) ? AddrRef{} : (w2_s + static_cast<int64_t>(w2_sc_ep_off)),
+                  d_out_s.addr(), d_out_s.addr(), ws_ep_addr);
+        auto ex_ep_empty = stream.end_capture();
+        stream.launch(ex_ep_empty);
+        stream.sync();
+        std::vector<uint16_t> ho_ep1(static_cast<size_t>(TS) * H);
+        dev.copy_d2h(ho_ep1.data(), d_out_s.addr(), ho_ep1.size() * 2u);
+        size_t diff_ep1 = 0u;
+        for (uint16_t u : ho_ep1) {
+          if (u != kResPattern) ++diff_ep1;
+        }
+        // Time empty-EP in-place replay (all Phase 2 + scatter_final hardware-skipped!)
+        for (int i = 0; i < 4; ++i) stream.launch(ex_ep_empty);
+        stream.sync();
+        auto te0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 16; ++i) stream.launch(ex_ep_empty);
+        stream.sync();
+        const double us_ep_empty = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - te0).count() / 16.0;
+
+        // Time dense (128 exp) vs sparse (8 exp, chunk 0 only) in the SAME GraphExec + verify sparse parity!
+        const double us_dense = bench_route(d_ids_dense.addr());
+        // Verify sparse output against VpuStreaming on the exact same sparse topk_ids!
+        dev.memset_u32(d_out_s.addr(), 0x7FC17FC1u, static_cast<size_t>(TS) * H * 2u);
+        const double us_sparse = bench_route(d_ids_sparse.addr());
+        std::vector<uint16_t> ho_sp(static_cast<size_t>(TS) * H);
+        dev.copy_d2h(ho_sp.data(), d_out_s.addr(), ho_sp.size() * 2u);
+
+        MoeConfig c_vpu_ref = c_sp;
+        c_vpu_ref.exec_mode = MoeExecMode::VpuStreaming;
+        const auto p_vpu_ref = MoePlan::plan(c_vpu_ref);
+        auto d_out_ref = dev.alloc_hbm(static_cast<size_t>(TS) * H * 2u);
+        moe_routed_experts(stream, cache, sram, p_vpu_ref,
+                           d_xA.addr(), d_ids_sparse.addr(), d_tw.addr(),
+                           w13_a, w13_s, w2_a, w2_s, d_out_ref.addr());
+        stream.sync();
+        std::vector<uint16_t> ho_ref(static_cast<size_t>(TS) * H);
+        dev.copy_d2h(ho_ref.data(), d_out_ref.addr(), ho_ref.size() * 2u);
+        size_t non_fin_sp = 0u;
+        double diff2 = 0.0, ref2 = 0.0;
+        for (size_t i = 0; i < ho_sp.size(); ++i) {
+          const float g = bf16_to_f32(ho_sp[i]);
+          const float r = bf16_to_f32(ho_ref[i]);
+          if (!std::isfinite(g)) ++non_fin_sp;
+          const double d = static_cast<double>(g) - static_cast<double>(r);
+          diff2 += d * d;
+          ref2 += static_cast<double>(r) * static_cast<double>(r);
+        }
+        const double l2_sp = std::sqrt(diff2 / std::max(1e-12, ref2));
+        const double l2_tol = (qm == MoeQuantMode::BF16) ? 1.0e-2 : 7.0e-2;
+
+        // Check empty-EP speedup (all Phase 2 hardware-skipped) & sparse parity!
+        const double empty_speedup = us_dense / std::max(1.0, us_ep_empty);
+        const double sparse_speedup = us_dense / std::max(1.0, us_sparse);
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "3c. %s HybridMme QMAN Pred (Dense/Sparse/Empty)", qname);
+        if (nonzero_ep0 != 0u || diff_ep1 != 0u || non_fin_sp != 0u || l2_sp > l2_tol ||
+            empty_speedup < 4.0) {
+          char msg[224];
+          std::snprintf(msg, sizeof(msg),
+                        "nonzero_ep0=%zu diff_ep1=%zu non_fin_sp=%zu l2=%.3e dense=%.1fus sparse=%.1fus empty=%.1fus (%.2fx)",
+                        nonzero_ep0, diff_ep1, non_fin_sp, l2_sp, us_dense, us_sparse, us_ep_empty, empty_speedup);
+          fail_msg(lbl, msg);
+        } else {
+          std::printf("  [PASS] %-46s (dense=%.1fus sparse=%.1fus [%.2fx, l2=%.3e] emptyEP=%.1fus [%.2fx], ep0=0, ep1_diff=0)\n",
+                      lbl, us_dense, us_sparse, sparse_speedup, l2_sp, us_ep_empty, empty_speedup);
+        }
       }
     }
   }

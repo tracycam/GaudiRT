@@ -3142,6 +3142,30 @@ int main() {
       }
       CHECK(saw_before_1 && saw_after_24);
     }
+    //    (d) Same-single-core pred_line producer -> consumer MUST NOT be elided by
+    //        static_ops_same_single_tpc_core because QMAN PACKET_LOAD_AND_EXE fetches
+    //        pred_line outside the TPC pipeline and requires full SOB write completion!
+    {
+      std::vector<StaticPredOpSummary> same_core(2u);
+      same_core[0].is_tpc = true;
+      same_core[0].core_mask = 0x1u;
+      same_core[0].signal_delta = 1u;
+
+      same_core[1].is_tpc = true;
+      same_core[1].core_mask = 0x1u;
+      same_core[1].signal_delta = 1u;
+      same_core[1].predicate = PredicateRef(AddrRef(0x10000ull), 7u, 8u);
+      same_core[1].hazard_preds.push_back(0u);
+      same_core[1].pred_line_preds.push_back(0u);
+
+      const auto dag = plan_static_pred_inline_dag(same_core);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.ops[0].signal_sob_slot == 0);
+      CHECK(dag.ops[1].waits.size() == 1u);
+      CHECK(dag.ops[1].waits[0].sob_slot == 0u &&
+            dag.ops[1].waits[0].target == 1u &&
+            dag.ops[1].waits[0].before_pred_load);
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange) ===\n");

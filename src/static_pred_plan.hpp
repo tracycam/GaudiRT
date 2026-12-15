@@ -283,10 +283,11 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
 
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
-      // 2a. Unconditional pred_line waits (never pruned through predicated ops).
+      // 2a. Unconditional pred_line waits: never pruned through predicated ops, and NEVER
+      //     elided by same_single_tpc_core because QMAN PACKET_LOAD_AND_EXE fetches pred_line
+      //     from SRAM/HBM asynchronously to the TPC pipeline and requires full SOB completion.
       for (size_t j : ops[i].pred_line_preds) {
         if (j < eb) continue;
-        if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
         add_unique(before_deps[vi], j);
         op_needs_signal[j - eb] = true;
         if (ops[j].predicate.active()) op_needs_comp[j - eb] = true;
@@ -364,7 +365,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
 
     auto check_dep = [&](size_t j, bool force_invariant) {
       if (j < epoch_start) return;
-      if (static_ops_same_single_tpc_core(ops[j], ops[i])) return;
+      if (!force_invariant && static_ops_same_single_tpc_core(ops[j], ops[i])) return;
       const auto& pj = ops[j].predicate;
       const auto& pi = ops[i].predicate;
       const bool j_invariant = !pj.active() || pj.has_complement();

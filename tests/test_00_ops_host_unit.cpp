@@ -671,6 +671,8 @@ void test_attention_and_argmax_plan() {
               h512_fp8.mme_cap == 64u && h512_fp8.mme_chunk_experts == 32u &&
               h512_fp8.mme_zero_overflow &&
               h512_fp8.mme_deq_w13_grp == 4u && h512_fp8.mme_deq_w2_grp == 8u &&
+              h512_fp8.mme_pred_step == 4u && h512_fp8.mme_num_pred_lines == 4u &&
+              (h512_fp8.layout.mme_pred_lines_off % 256u) == 0u &&
               h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
           "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, B=32, zero-ovf pruned, <=48 MiB SRAM)");
 

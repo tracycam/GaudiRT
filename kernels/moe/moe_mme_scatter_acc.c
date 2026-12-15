@@ -38,6 +38,11 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
 #if MOE_SCATTER_MODE == 0
   if (chunk_empty && is_first == 0) return;
 #endif
+  // When v_used == 0, chunk 0's scatter_acc was hardware-predicated off; never read
+  // uninitialized out_acc in scatter_final (emit 0 + residual cleanly).
+  const int load_acc = (is_first == 0) && (v_used > 0);
+#else
+  const int load_acc = (is_first == 0);
 #endif
   const int H = get_dim_size(chunk_dn, 0);
   const int T = get_dim_size(topk_weights, 1);
@@ -138,7 +143,7 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
 
         if (valid_h == 256) {
           float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-          if (is_first == 0) {
+          if (load_acc) {
             a0 = v_f32_ld_tnsr_b((int5){h0, tok, 0, 0, 0}, out_acc);
             a1 = v_f32_ld_tnsr_b((int5){h0 + 64, tok, 0, 0, 0}, out_acc);
             a2 = v_f32_ld_tnsr_b((int5){h0 + 128, tok, 0, 0, 0}, out_acc);
@@ -243,7 +248,7 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
             const int col = h0 + sub;
             const int rem = s_i32_min(128, valid_h - sub);
             float64 a0 = 0.0f, a1 = 0.0f;
-            if (is_first == 0) {
+            if (load_acc) {
               a0 = v_f32_ld_tnsr_b((int5){col, tok, 0, 0, 0}, out_acc);
               if (rem > 64) a1 = v_f32_ld_tnsr_b((int5){col + 64, tok, 0, 0, 0}, out_acc);
             }

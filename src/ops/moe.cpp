@@ -385,6 +385,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_mme_tile_exp    = hot_base + static_cast<int64_t>(lay.mme_tile_exp_off);
   const AddrRef ws_mx4_flags13     = hot_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
   const AddrRef ws_mx4_flags2      = hot_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
+  const AddrRef ws_pred_lines      = hot_base + static_cast<int64_t>(lay.mme_pred_lines_off);
   const AddrRef ws_x_scale         = hot_base + static_cast<int64_t>(lay.x_scale_off);
   const AddrRef ws_scratch         = hot_base + static_cast<int64_t>(lay.group_scratch_off);
   const AddrRef ws_w_slot0         = hot_base + static_cast<int64_t>(lay.mme_w_slot0_off);
@@ -406,6 +407,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_x_buf       = cold_base + static_cast<int64_t>(lay.x_buf_off);
   const AddrRef ws_pair_out    = cold_base + static_cast<int64_t>(lay.pair_out_off);
 
+  const TpcKernel& k_pred_prep = cache.load_aot("moe/moe_chunk_pred_prep");
   const TpcKernel& k_gather = cache.load_aot(
       uses_fp8_mme ? "moe/moe_mme_gather_fp8" : "moe/moe_mme_gather_bf16");
   const TpcKernel& k_act = cache.load_aot(
@@ -504,11 +506,42 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                   ovf_map_desc},
                  lp);
     }
+    // Build hardware QMAN predicates in SRAM right after Phase 1 routing completes so ALL
+    // Phase 2 chunks/sub-groups and optional Phase 3 overflow ops execute in a unified
+    // Static-CQ inline-fenced pipeline with zero HBM traffic on inactive tiles/chunks.
+    auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
+      const uint32_t li = pair_idx / 14u;
+      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
+      return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll,
+                          pid, static_cast<uint8_t>(pid + 1u));
+    };
+    const PredicateRef pred_ovf = make_pair_pred(2u);
+    {
+      const uint32_t num_pred_slots = div_ceil(V_max, plan.mme_pred_step);
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = CoreRange(0u, 1u);
+      lp.srfs = {
+          SrfArg(1u),
+          SrfArg(V_max),
+          SrfArg(M_cap),
+          SrfArg(plan.mme_pred_step),
+          SrfArg(num_pred_slots),
+          SrfArg(prune_phase3 ? 1u : 0u),
+      };
+      stream.tpc(k_pred_prep,
+                 {TensorDesc::read(ws_mme_tile_exp, DType::INT32, {V_max + 2u}),
+                  TensorDesc::write(ws_pred_lines, DType::INT32, {64u, plan.mme_num_pred_lines})},
+                 lp);
+    }
     if (!prune_phase3) {
       const TpcKernel& k_vt_ovf = cache.load_aot("moe/moe_hybrid_ovf_pack_vtile_i32");
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = CoreRange(0u, 1u);
+      lp.predicate = pred_ovf;
       lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
       stream.tpc(k_vt_ovf,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
@@ -544,9 +577,31 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                  lp);
     }
     {
+      const uint32_t num_pred_slots = div_ceil(V_max, plan.mme_pred_step);
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = CoreRange(0u, 1u);
+      lp.srfs = {
+          SrfArg(0u),
+          SrfArg(V_max),
+          SrfArg(M_cap),
+          SrfArg(plan.mme_pred_step),
+          SrfArg(num_pred_slots),
+          SrfArg(0u),
+      };
+      stream.tpc(k_pred_prep,
+                 {TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
+                  TensorDesc::write(ws_pred_lines, DType::INT32, {64u, plan.mme_num_pred_lines})},
+                 lp);
+    }
+    {
+      const PredicateRef pred_ovf(ws_pred_lines, 7u, 8u);
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = CoreRange(0u, 1u);
+      lp.predicate = pred_ovf;
       lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
       stream.tpc(k_rt_ovf,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
@@ -559,7 +614,21 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     }
   }
 
-  // Phase 2: Chunked 2xMME batched GEMM (+ 2-slot SRAM dequant ping-pong for BlockFP8/MXFP4)
+  // Phase 2: Hardware-predicated chunked 2xMME batched GEMM (+ 2-slot SRAM dequant ping-pong)
+  auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
+    const uint32_t li = pair_idx / 14u;
+    const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
+    return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll,
+                        pid, static_cast<uint8_t>(pid + 1u));
+  };
+  const PredicateRef pred_always     = make_pair_pred(0u);
+  const PredicateRef pred_any_active = make_pair_pred(1u);
+  const PredicateRef pred_ovf        = make_pair_pred(2u);
+  const PredicateRef pred_finalize   = (res_mode == 1u) ? pred_any_active : pred_always;
+  auto pred_slot = [&](uint32_t tile_start) -> PredicateRef {
+    return make_pair_pred(3u + tile_start / plan.mme_pred_step);
+  };
+
   const int64_t w13_e_bytes    = static_cast<int64_t>(N13) * H * mme_elem_sz;
   const int64_t w2_e_bytes     = static_cast<int64_t>(H) * I * mme_elem_sz;
   const int64_t x_slot_bytes   = static_cast<int64_t>(M_cap) * H * mme_elem_sz;
@@ -572,10 +641,12 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
 
   auto emit_weight_deq = [&](AddrRef w_q, AddrRef w_sc, AddrRef tile_flags, uint32_t flags_stride,
                              uint32_t N, uint32_t Kdim,
-                             AddrRef dst_w, AddrRef dst_ce, uint32_t v_start, uint32_t v_cnt) {
+                             AddrRef dst_w, AddrRef dst_ce, uint32_t v_start, uint32_t v_cnt,
+                             PredicateRef pred) {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
+    lp.predicate = pred;
     if (is_mxfp4) {
       lp.srfs = {SrfArg(v_start), SrfArg(v_cnt), SrfArg(1u)};
       stream.tpc(*k_deq,
@@ -605,23 +676,25 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
 
   // Continuous cross-stage 2-slot SRAM dequant Ping-Pong (for BlockFP8 & MXFP4):
   // prefetch chunk 0's first w13 group once, then overlap w2[0] prefetch with the last w13
-  // MME group and next chunk's w13[0] prefetch with the last w2 MME group (eliminating 15/16
-  // mid-layer dequant cold-start/drain bubbles with zero extra SRAM or ops!).
+  // MME group and next chunk's w13[0] prefetch with the last w2 MME group (each prefetch
+  // carries the TARGET sub-group's hardware predicate so inactive tiles trigger 0 HBM traffic).
   const bool use_deq_ping_pong = uses_fp8_mme && (lay.mme_w_slot1_off != lay.mme_w_slot0_off);
   uint32_t w_slot = 0u;
   auto slot_addr = [&](uint32_t s) -> AddrRef { return (s & 1u) ? ws_w_slot1 : ws_w_slot0; };
   if (use_deq_ping_pong) {
     emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, ws_w_slot0, ws_chunk_ce13,
-                    0u, std::min(plan.mme_deq_w13_grp, std::min(B, V_max)));
+                    0u, std::min(plan.mme_deq_w13_grp, std::min(B, V_max)), pred_slot(0u));
   }
 
   for (uint32_t e0 = 0u; e0 < V_max; e0 += B) {
     const uint32_t b_len = std::min(B, V_max - e0);
     const uint32_t rows_c = b_len * M_cap;
+    const PredicateRef p_chunk = pred_slot(e0);
 
     // 2a. 24-core contiguous-row input gather -> ws_chunk_x (+ ws_chunk_x_scale for zero-BF16 FP8 MME)
     {
       TpcLaunchParams lp = make_row_launch(rows_c);
+      lp.predicate = p_chunk;
       lp.srfs = {SrfArg(e0), SrfArg(b_len), SrfArg(M_cap)};
       if (uses_fp8_mme) {
         stream.tpc(k_gather,
@@ -650,13 +723,16 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       g1.M = M_cap; g1.N = N13; g1.K = H;
       g1.dtype_in = DType::BF16; g1.dtype_out = DType::FP32; g1.trans_b = false;
       g1.batch = b_len;
+      g1.predicate = p_chunk;
       stream.gemm(g1);
     } else if (!use_deq_ping_pong) {
       const uint32_t grp = plan.mme_deq_w13_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
+        const PredicateRef p_sub = pred_slot(e0 + b);
         emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, ws_w_slot0,
-                        ws_chunk_ce13 + static_cast<int64_t>(b) * N13 * 4ll, e0 + b, cur_cnt);
+                        ws_chunk_ce13 + static_cast<int64_t>(b) * N13 * 4ll, e0 + b, cur_cnt,
+                        p_sub);
         GemmParams g1{};
         g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
         g1.addr_b = ws_w_slot0;
@@ -664,6 +740,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g1.M = M_cap; g1.N = N13; g1.K = H;
         g1.dtype_in = mme_dt; g1.dtype_out = DType::FP32; g1.trans_b = false;
         g1.batch = cur_cnt;
+        g1.predicate = p_sub;
         stream.gemm(g1);
       }
     } else {
@@ -676,11 +753,12 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         if (b + grp < b_len) {
           emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, nxt_w,
                           ws_chunk_ce13 + static_cast<int64_t>(b + grp) * N13 * 4ll,
-                          e0 + b + grp, std::min(grp, b_len - (b + grp)));
+                          e0 + b + grp, std::min(grp, b_len - (b + grp)),
+                          pred_slot(e0 + b + grp));
         } else {
           // Cross-stage prefetch: overlap chunk's first w2 dequant with final w13 MME GEMMs!
           emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, nxt_w, ws_chunk_ce2, e0,
-                          std::min(w2_grp, b_len));
+                          std::min(w2_grp, b_len), p_chunk);
         }
         GemmParams g1{};
         g1.addr_a = ws_chunk_x + static_cast<int64_t>(b) * x_slot_bytes;
@@ -689,6 +767,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g1.M = M_cap; g1.N = N13; g1.K = H;
         g1.dtype_in = mme_dt; g1.dtype_out = DType::FP32; g1.trans_b = false;
         g1.batch = cur_cnt;
+        g1.predicate = pred_slot(e0 + b);
         stream.gemm(g1);
         w_slot ^= 1u;
       }
@@ -697,6 +776,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     // 2c. 24-core fused gated activation: ws_chunk_gu FP32 -> ws_chunk_act (FP8_143 or BF16)
     {
       TpcLaunchParams lp = make_row_launch(rows_c);
+      lp.predicate = p_chunk;
       if (uses_fp8_mme) {
         lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)),
                    SrfArg::f32(cfg.clamp_limit),
@@ -720,7 +800,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     }
 
     // 2d. Down Batched MME GEMMs: ws_chunk_act @ w2 -> ws_chunk_dn (FP32)
-    //     Reuses dead ws_chunk_x + ws_chunk_gu; HazardEngine tracks WAR cleanly.
+    //     Reuses dead ws_chunk_x + ws_chunk_gu; inline SOB DAG tracks WAR cleanly.
     if (!uses_fp8_mme) {
       GemmParams g2{};
       g2.addr_a = ws_chunk_act;
@@ -729,13 +809,16 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       g2.M = M_cap; g2.N = H; g2.K = I;
       g2.dtype_in = DType::BF16; g2.dtype_out = DType::FP32; g2.trans_b = false;
       g2.batch = b_len;
+      g2.predicate = p_chunk;
       stream.gemm(g2);
     } else if (!use_deq_ping_pong) {
       const uint32_t grp = plan.mme_deq_w2_grp;
       for (uint32_t b = 0u; b < b_len; b += grp) {
         const uint32_t cur_cnt = std::min(grp, b_len - b);
+        const PredicateRef p_sub = pred_slot(e0 + b);
         emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, ws_w_slot0,
-                        ws_chunk_ce2 + static_cast<int64_t>(b) * H * 4ll, e0 + b, cur_cnt);
+                        ws_chunk_ce2 + static_cast<int64_t>(b) * H * 4ll, e0 + b, cur_cnt,
+                        p_sub);
         GemmParams g2{};
         g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
         g2.addr_b = ws_w_slot0;
@@ -743,6 +826,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g2.M = M_cap; g2.N = H; g2.K = I;
         g2.dtype_in = mme_dt; g2.dtype_out = DType::FP32; g2.trans_b = false;
         g2.batch = cur_cnt;
+        g2.predicate = p_sub;
         stream.gemm(g2);
       }
     } else {
@@ -755,12 +839,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         if (b + grp < b_len) {
           emit_weight_deq(w2, w2_scale, ws_mx4_flags2, f2_stride, H, I, nxt_w,
                           ws_chunk_ce2 + static_cast<int64_t>(b + grp) * H * 4ll,
-                          e0 + b + grp, std::min(grp, b_len - (b + grp)));
+                          e0 + b + grp, std::min(grp, b_len - (b + grp)),
+                          pred_slot(e0 + b + grp));
         } else if (e0 + B < V_max) {
           // Cross-chunk prefetch: overlap next chunk's first w13 dequant with final w2 MME GEMMs!
           const uint32_t nxt_b_len = std::min(B, V_max - (e0 + B));
           emit_weight_deq(w13, w13_scale, ws_mx4_flags13, f13_stride, N13, H, nxt_w, ws_chunk_ce13,
-                          e0 + B, std::min(w13_grp, nxt_b_len));
+                          e0 + B, std::min(w13_grp, nxt_b_len), pred_slot(e0 + B));
         }
         GemmParams g2{};
         g2.addr_a = ws_chunk_act + static_cast<int64_t>(b) * act_slot_bytes;
@@ -769,6 +854,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         g2.M = M_cap; g2.N = H; g2.K = I;
         g2.dtype_in = mme_dt; g2.dtype_out = DType::FP32; g2.trans_b = false;
         g2.batch = cur_cnt;
+        g2.predicate = pred_slot(e0 + b);
         stream.gemm(g2);
         w_slot ^= 1u;
       }
@@ -779,6 +865,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const bool is_last  = (e0 + b_len >= V_max);
     if (!is_last) {
       TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
+      lp.predicate = (!uses_fp8_mme && is_first) ? pred_finalize : p_chunk;
       lp.srfs = {
           SrfArg(e0 * M_cap),
           SrfArg((e0 + b_len) * M_cap),
@@ -808,11 +895,12 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                    lp);
       }
     } else {
-      // Emit conditional x backup BEFORE scatter_final writes `out` when Phase 3 VPU uses FP32
-      // x_buf (BF16 / unpruned BlockFP8). Pruned zero-overflow plans and MXFP4 need no backup.
+      // Emit hardware-predicated x backup BEFORE scatter_final writes `out` when Phase 3 VPU
+      // uses FP32 x_buf (BF16 / unpruned BlockFP8). Skipped in QMAN hardware when any_ovf == 0!
       if (!is_mxfp4 && !prune_phase3) {
         const TpcKernel& k_cast_ovf = cache.load_aot("moe/moe_cast_bf16_to_f32_ovf");
         TpcLaunchParams lp_c = make_row_launch(T);
+        lp_c.predicate = pred_ovf;
         stream.tpc(k_cast_ovf,
                    {TensorDesc::read(x_bf16, DType::BF16, {H, T}),
                     TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
@@ -821,6 +909,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       }
 
       TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
+      lp.predicate = pred_finalize;
       lp.srfs = {
           SrfArg(e0 * M_cap),
           SrfArg((e0 + b_len) * M_cap),
@@ -864,7 +953,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   }
 
   // Phase 3: Zero-Drop VPU Overflow Fallback — completely pruned (0 ops, 0 bytes) when
-  // `plan.mme_zero_overflow` mathematically guarantees zero overflow across all valid routes!
+  // `plan.mme_zero_overflow` mathematically guarantees zero overflow across all valid routes,
+  // and hardware-predicated on `pred_ovf` (0 launches when any_ovf == 0) otherwise!
   if (prune_phase3) {
     return;
   }
@@ -881,6 +971,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
+    lp.predicate = pred_ovf;
     lp.srfs = {SrfArg(static_cast<uint32_t>(cfg.act_mode)), SrfArg::f32(cfg.clamp_limit), SrfArg(kNumTpcCores)};
     if (is_mxfp4) {
       stream.tpc(k_up,
@@ -906,6 +997,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
+    lp.predicate = pred_ovf;
     lp.srfs = {SrfArg(I), SrfArg(kNumTpcCores)};
     if (is_mxfp4) {
       stream.tpc(k_down,
@@ -930,6 +1022,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   }
   {
     TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
+    lp.predicate = pred_ovf;
     lp.srfs = {SrfArg(hb_per_tile), SrfArg(1u), SrfArg(K)};  // res_mode = 1 (in-place additive overflow merge)
     stream.tpc(k_acc,
                {TensorDesc::read(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs}),

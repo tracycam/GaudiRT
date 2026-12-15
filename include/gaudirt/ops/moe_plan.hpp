@@ -88,6 +88,7 @@ struct MoeWorkspaceLayout {
   size_t mme_tile_exp_off = 0;
   size_t mme_mx4_flags13_off = 0;  // {align_up(ceil(2*I/256),64), E_local} INT32 (MXFP4 fast/exact tile flags)
   size_t mme_mx4_flags2_off = 0;   // {align_up(ceil(H/256),64),   E_local} INT32 (MXFP4 fast/exact tile flags)
+  size_t mme_pred_lines_off = 0;   // 256B-aligned QMAN hardware predicate lines (hot_base SRAM)
   size_t mme_x_fp8_off = 0;    // Pre-quantized FP8_143 x (cold_base in split-SRAM mode; shared with x_buf_off on MXFP4)
 
   // Shared-phase buffers (VPU streaming & HybridMme Phase 0/1/3;
@@ -142,6 +143,8 @@ struct MoePlan {
   uint32_t mme_chunk_experts = 0; // Virtual tiles processed per chunk (amortizes TPC gather/act/scatter)
   uint32_t mme_deq_w13_grp = 0;   // Tiles per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
   uint32_t mme_deq_w2_grp = 0;    // Tiles per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)
+  uint32_t mme_pred_step = 0;     // Tile/expert granularity per QMAN predicate pair (FP8: gcd(B,w13g,w2g); BF16: B)
+  uint32_t mme_num_pred_lines = 0;// Number of 256B QMAN hardware predicate lines at mme_pred_lines_off
 
   MoeWorkspaceLayout layout{};
   size_t workspace_bytes = 0;       // Caller HBM workspace bytes when !fits_in_sram (or unified SRAM bytes when fits_in_sram)

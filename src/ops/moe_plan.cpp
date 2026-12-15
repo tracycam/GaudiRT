@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace gaudirt::ops {
@@ -102,6 +103,8 @@ struct HybridSchedule {
   uint32_t chunk_experts = 1;
   uint32_t deq_w13_grp = 0;
   uint32_t deq_w2_grp = 0;
+  uint32_t pred_step = 1;
+  uint32_t num_pred_lines = 1;
   uint32_t mme_tok_stride = 0;
   uint32_t mme_pair_stride = 0;
   uint32_t scratch_elems = 0;
@@ -153,6 +156,13 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   sc.chunk_experts = B;
   sc.deq_w13_grp = uses_fp8_mme ? w13_grp : 0u;
   sc.deq_w2_grp = uses_fp8_mme ? w2_grp : 0u;
+  const uint32_t pred_step =
+      uses_fp8_mme ? std::max(1u, std::gcd(B, std::gcd(w13_grp, w2_grp))) : B;
+  const uint32_t num_pred_slots = div_ceil_u32(num_tiles, pred_step);
+  // 3 control pairs (always, any_active, ovf) + per-slot pairs, 14 pairs per 256B predicate line.
+  const uint32_t num_pred_lines = div_ceil_u32(3u + num_pred_slots, 14u);
+  sc.pred_step = pred_step;
+  sc.num_pred_lines = num_pred_lines;
   sc.mme_tok_stride = mme_tok_stride;
   sc.mme_pair_stride = mme_pair_stride;
   sc.scratch_elems = static_cast<uint32_t>(scratch_elems64);
@@ -201,6 +211,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
           place_hot(static_cast<size_t>(local_e) * f2_stride * sizeof(int32_t));
     }
   }
+  sc.layout.mme_pred_lines_off = place_hot(static_cast<size_t>(num_pred_lines) * 256u);
 
   const size_t hot_shared_base  = align_up(hot_cur, kAlign);
   const size_t cold_shared_base = split_sram ? align_up(cold_cur, kAlign) : hot_shared_base;
@@ -318,8 +329,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     }
   }
   const uint32_t base_tpc_ops = uses_fp8_mme
-      ? (prune_p3 ? (is_mxfp4 ? 7u : 6u) : 11u)
-      : 8u;
+      ? (prune_p3 ? (is_mxfp4 ? 8u : 7u) : 12u)
+      : 9u;
   sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
   sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
   return sc;
@@ -448,8 +459,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     const uint32_t v_worst = k_act + (max_pairs - k_act) / mme_cap;
     if (uses_fp8_mme) {
       const bool is_mx = (cfg.quant_mode == MoeQuantMode::MXFP4);
-      const uint32_t base_ops_zero = is_mx ? 7u : 6u;
-      const uint32_t base_ops_ovf  = 11u;
+      const uint32_t base_ops_zero = is_mx ? 8u : 7u;
+      const uint32_t base_ops_ovf  = 12u;
       auto calc_max_v = [&](uint32_t base_ops) -> uint32_t {
         // Max tiles representable by largest candidate (B=64, w13g=4, w2g=8 -> 27 TPC ops/chunk),
         // 16-bit full_v0/full_cnt packing in exp_plan (<= 32767), and 32-bit slot index.
@@ -608,6 +619,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
   p.mme_chunk_experts = hsched.chunk_experts;
   p.mme_deq_w13_grp = hsched.deq_w13_grp;
   p.mme_deq_w2_grp = hsched.deq_w2_grp;
+  p.mme_pred_step = hsched.pred_step;
+  p.mme_num_pred_lines = hsched.num_pred_lines;
   p.layout = hsched.layout;
   p.workspace_bytes = p.layout.total_bytes;
   p.uses_split_sram = uses_split_sram;
