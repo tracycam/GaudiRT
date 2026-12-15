@@ -9,6 +9,7 @@
 // preserving exact global ascending column order and deterministic smallest-index tie-breaking
 // for arbitrary num_splits <= 24 and k <= 1024 using only 24 KiB VLM and 0 SFU LUTs.
 
+#define ST_MAX_BUF_VECS 64
 #include "topk_stream_vlm.h"
 
 void main(tensor part_vals, tensor part_idx, tensor out_vals, tensor out_idx,
@@ -18,7 +19,7 @@ void main(tensor part_vals, tensor part_idx, tensor out_vals, tensor out_idx,
   const int b_end = s_i32_min(end[0], batch);
 
   const int n_keep = (k + 63) >> 6;
-  const int cap_vecs = s_i32_min(ST_MAX_BUF_VECS, s_i32_max(16, n_keep * 2));
+  const int cap_vecs = ST_MAX_BUF_VECS;
   const uint64 neg_inf_v = (uint64)0xff800000u;
   const uint64 neg_one_v = (uint64)0xffffffffu;
 
@@ -37,9 +38,13 @@ void main(tensor part_vals, tensor part_idx, tensor out_vals, tensor out_idx,
 
   for (int b = beg[0]; b < b_end; ++b) {
     int buf_vecs = 0;
+    int non_empty_splits = 0;
     uint64 thresh_k = (uint64)0xffffffffu;
 
     for (int s = 0; s < num_splits; ++s) {
+      // Stage 1 left-packs valid entries starting at lane 0, so lane 0 < 0 iff split is empty.
+      if (s_i32_ld_g(gen_addr((int5){0, s, b, 0, 0}, part_idx)) < 0) continue;
+      ++non_empty_splits;
       for (int bi = 0; bi < n_keep; ++bi) {
         const int c = bi << 6;
         const int5 pos = {c, s, b, 0, 0};
@@ -58,12 +63,12 @@ void main(tensor part_vals, tensor part_idx, tensor out_vals, tensor out_idx,
       }
     }
 
-    if (buf_vecs == 0) {
+    if (non_empty_splits == 0) {
       for (int bi = 0; bi < n_keep; ++bi) {
         buf_val[bi] = neg_inf_v;
         buf_idx[bi] = neg_one_v;
       }
-    } else {
+    } else if (non_empty_splits > 1) {
       thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
                                    tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
     }

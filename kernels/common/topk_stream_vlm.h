@@ -12,8 +12,12 @@
 
 #include "tpc_math_safe.h"
 
+#ifndef ST_MAX_K_VECS
 #define ST_MAX_K_VECS    16   // up to k = 1024
-#define ST_MAX_BUF_VECS  32   // up to 2048 buffered candidates
+#endif
+#ifndef ST_MAX_BUF_VECS
+#define ST_MAX_BUF_VECS  32   // up to 2048 buffered candidates (chunk default; merge uses 64)
+#endif
 
 static inline uint64 st_encode_f32_desc_u32(uint64 raw, int64 idx) {
   const uint64 mag = raw & 0x7fffffffu;
