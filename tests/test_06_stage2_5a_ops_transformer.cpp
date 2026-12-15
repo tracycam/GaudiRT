@@ -4465,6 +4465,589 @@ void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, Kernel
   }
 }
 
+// =============================================================================
+// Section 6: D2.1 Storage/Compute-Orthogonal Low-Bit KV SRAM Loader (FP8_143 & MXFP4)
+// =============================================================================
+void run_section6_lowbit_kv_sram_loader(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n[Section 6] D2.1 Storage/Compute-Orthogonal Low-Bit KV SRAM Loader\n");
+  auto sram = dev.sram_arena();
+
+  auto rel_l2_and_cos = [](const std::vector<float>& ref, const std::vector<float>& got,
+                           double& out_rel_l2, double& out_cos, double& out_max_abs) {
+    double diff2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double a = static_cast<double>(ref[i]);
+      const double b = static_cast<double>(got[i]);
+      const double d = std::abs(a - b);
+      diff2 += d * d;
+      ref2 += a * a;
+      got2 += b * b;
+      dot += a * b;
+      if (d > max_abs) max_abs = d;
+    }
+    out_rel_l2 = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+    out_cos = (ref2 > 0.0 && got2 > 0.0) ? (dot / std::sqrt(ref2 * got2)) : 1.0;
+    out_max_abs = max_abs;
+  };
+
+  auto cpu_e2m1_decode = [](uint8_t nib) -> float {
+    static constexpr float kTab[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = kTab[nib & 7u];
+    return (nib & 8u) ? -v : v;
+  };
+  auto cpu_fp8_143_decode = [](uint8_t byte) -> float {
+    const float sign = (byte & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t exp = (byte >> 3u) & 0xFu;
+    const uint32_t mant = byte & 0x7u;
+    if (exp == 0u) return sign * std::ldexp(static_cast<float>(mant), -9);
+    if (exp == 15u) return (mant == 0u) ? (sign * INFINITY) : NAN;
+    return sign * std::ldexp(static_cast<float>(8u + mant), static_cast<int>(exp) - 10);
+  };
+  auto cpu_ue8m0_decode = [](uint8_t u) -> float {
+    if (u == 255u) return NAN;
+    return std::ldexp(1.0f, static_cast<int>(u) - 127);
+  };
+
+  // 6a. kv_store_rows cacheline-contention + extreme dynamic-range round-trip (D=64, 128, 512)
+  for (KvFormat fmt : {KvFormat::FP8_143, KvFormat::MXFP4}) {
+    const char* fname = (fmt == KvFormat::FP8_143) ? "FP8_143" : "MXFP4";
+    bool ok = true;
+    for (uint32_t D : {64u, 128u, 512u}) {
+      const uint32_t T = 256u;
+      const uint32_t max_slots = 320u;
+      std::vector<float> h_src_f(T * D);
+      for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t d = 0; d < D; ++d) {
+          // Mix normal range + RoPE-style 8x channel spikes on last 64 dims
+          const float amp = (d >= D - 64u) ? 4.0f : 0.6f;
+          h_src_f[t * D + d] = det_val(70000u + t * D + d, amp);
+        }
+      }
+      // Inject edge cases into row 0 (zeros, min normal BF16 2^-126, large 1e20, max BF16 ~3.3895e38)
+      for (uint32_t d = 0; d < 32u; ++d) h_src_f[d] = 0.0f;
+      if (D >= 64u) {
+        for (uint32_t d = 32u; d < 64u; ++d) {
+          h_src_f[d] = (d & 1u) ? -std::ldexp(1.0f, -126) : std::ldexp(1.0f, -126);
+        }
+      }
+      if (D >= 128u) {
+        for (uint32_t d = 64u; d < 96u; ++d) h_src_f[d] = (d & 1u) ? -1.0e20f : 1.0e20f;
+        // Max finite representable in both FP8_143 (<=3.19e38) and MXFP4 (<=2.55e38) without Inf overflow
+        for (uint32_t d = 96u; d < 128u; ++d) h_src_f[d] = (d & 1u) ? -1.5e38f : 1.5e38f;
+      }
+
+      std::vector<float> q_src;
+      auto h_src_bf = to_bf16_vec(h_src_f, &q_src);
+      // Heavy adjacent-cacheline scatter permutation + negative & OOB skipped slots
+      std::vector<int32_t> h_slots(T);
+      std::vector<int32_t> slot_owner(max_slots, -1);
+      for (uint32_t t = 0; t < T; ++t) {
+        if (t == 7u) {
+          h_slots[t] = -1;
+        } else if (t == 13u) {
+          h_slots[t] = static_cast<int32_t>(max_slots + 5u);
+        } else {
+          // Pseudo-random bijection mod 256 shifted by 17 so adjacent tokens share 256B CLs!
+          const uint32_t s = ((t * 73u + 17u) % 256u) + 8u;
+          h_slots[t] = static_cast<int32_t>(s);
+          slot_owner[s] = static_cast<int32_t>(t);
+        }
+      }
+
+      const size_t data_row_b = static_cast<size_t>(kv_format_data_row_bytes(fmt, D));
+      const size_t sc_row_b = static_cast<size_t>(kv_format_scale_row_bytes(fmt, D));
+      auto d_src = dev.alloc_hbm(h_src_bf.size() * 2u);
+      auto d_slots = dev.alloc_hbm(h_slots.size() * 4u);
+      auto d_data = dev.alloc_hbm(max_slots * data_row_b);
+      auto d_scale = dev.alloc_hbm(max_slots * sc_row_b);
+      std::vector<uint8_t> init_data(max_slots * data_row_b, 0x5Au);
+      std::vector<uint8_t> init_sc(max_slots * sc_row_b, 0xA5u);
+      dev.copy_h2d(d_src.addr(), h_src_bf.data(), h_src_bf.size() * 2u);
+      dev.copy_h2d(d_slots.addr(), h_slots.data(), h_slots.size() * 4u);
+      dev.copy_h2d(d_data.addr(), init_data.data(), init_data.size());
+      dev.copy_h2d(d_scale.addr(), init_sc.data(), init_sc.size());
+
+      kv_store_rows(stream, cache, d_src.addr(), d_slots.addr(), d_data.addr(), d_scale.addr(),
+                    T, D, max_slots, fmt);
+      stream.sync();
+
+      std::vector<uint8_t> got_data(init_data.size());
+      std::vector<uint8_t> got_sc(init_sc.size());
+      dev.copy_d2h(got_data.data(), d_data.addr(), got_data.size());
+      dev.copy_d2h(got_sc.data(), d_scale.addr(), got_sc.size());
+
+      double max_rel = 0.0;
+      for (uint32_t s = 0; s < max_slots && ok; ++s) {
+        if (slot_owner[s] < 0) {
+          // Untouched sentinel rows must remain completely intact (0 cross-core clobber)
+          for (size_t i = 0; i < data_row_b; ++i) {
+            if (got_data[s * data_row_b + i] != 0x5Au) { ok = false; break; }
+          }
+          for (size_t i = 0; i < sc_row_b; ++i) {
+            if (got_sc[s * sc_row_b + i] != 0xA5u) { ok = false; break; }
+          }
+          continue;
+        }
+        const uint32_t t = static_cast<uint32_t>(slot_owner[s]);
+        std::vector<float> ref_row(D), dec_row(D);
+        for (uint32_t d = 0; d < D; ++d) {
+          ref_row[d] = q_src[t * D + d];
+          const float sc = cpu_ue8m0_decode(got_sc[s * sc_row_b + (d / 32u)]);
+          if (fmt == KvFormat::FP8_143) {
+            dec_row[d] = cpu_fp8_143_decode(got_data[s * data_row_b + d]) * sc;
+          } else {
+            const uint8_t pk = got_data[s * data_row_b + (d >> 1u)];
+            const uint8_t nib = (d & 1u) ? (pk >> 4u) : (pk & 0xFu);
+            dec_row[d] = cpu_e2m1_decode(nib) * sc;
+          }
+          if (!std::isfinite(dec_row[d])) { ok = false; break; }
+        }
+        if (t == 0u) {
+          // Verify extreme values decoded cleanly (exact zero, exact min-normal, finite max-BF16!)
+          for (uint32_t d = 0; d < 32u; ++d) {
+            if (dec_row[d] != 0.0f) ok = false;
+          }
+          if (D >= 64u) {
+            for (uint32_t d = 32u; d < 64u; ++d) {
+              if (std::abs(dec_row[d] - ref_row[d]) > 0.0f) ok = false;
+            }
+          }
+          if (D >= 128u) {
+            for (uint32_t d = 96u; d < 128u; ++d) {
+              const float rel = std::abs(dec_row[d] - ref_row[d]) / std::abs(ref_row[d]);
+              if (rel > (fmt == KvFormat::FP8_143 ? 0.08f : 0.35f)) ok = false;
+            }
+          }
+        } else {
+          double rl2 = 0.0, cosv = 0.0, ma = 0.0;
+          rel_l2_and_cos(ref_row, dec_row, rl2, cosv, ma);
+          if (rl2 > max_rel) max_rel = rl2;
+        }
+      }
+      const double tol = (fmt == KvFormat::FP8_143) ? 0.05 : 0.25;
+      if (!ok || max_rel > tol) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "fmt=%s D=%u ok=%d max_rel_l2=%.4f (tol=%.2f)",
+                      fname, D, ok ? 1 : 0, max_rel, tol);
+        fail_msg("6a. kv_store_rows", buf);
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      std::printf("  [PASS] %-44s (D=64/128/512, 256-slot CL contention + extremes)\n",
+                  fmt == KvFormat::FP8_143 ? "6a. kv_store_rows FP8_143+UE8M0"
+                                           : "6a. kv_store_rows MXFP4+UE8M0");
+    }
+  }
+
+  // 6b. kv_store_inplace + paged_attention_dynamic_sram (HND, Eager + GraphExec, BF16 vs FP8 vs MXFP4)
+  {
+    const uint32_t B = 4u, Hq = 8u, Hkv = 2u, D = 128u, ps = 16u;
+    const uint32_t kv_bucket = 256u, max_blocks = kv_bucket / ps, max_pages = 80u;
+    const uint32_t max_slots = max_pages * ps;
+    const std::vector<int32_t> h_seq_lens = {19, 64, 127, 211};
+    std::vector<int32_t> h_bt(B * max_blocks, 0);
+    std::vector<int32_t> write_slots;
+    std::vector<float> k_src_f, v_src_f;
+    uint32_t next_p = 3u;
+    for (uint32_t b = 0; b < B; ++b) {
+      const uint32_t nblk = (static_cast<uint32_t>(h_seq_lens[b]) + ps - 1u) / ps;
+      for (uint32_t bi = 0; bi < nblk; ++bi) {
+        const int32_t pp = static_cast<int32_t>((next_p * 7u + 1u) % max_pages);
+        ++next_p;
+        h_bt[b * max_blocks + bi] = pp;
+      }
+      for (int32_t pos = 0; pos < h_seq_lens[b]; ++pos) {
+        const int32_t pp = h_bt[b * max_blocks + static_cast<uint32_t>(pos) / ps];
+        write_slots.push_back(pp * static_cast<int32_t>(ps) + (pos % static_cast<int32_t>(ps)));
+      }
+    }
+    const uint32_t T_kv = static_cast<uint32_t>(write_slots.size());
+    k_src_f.resize(T_kv * Hkv * D);
+    v_src_f.resize(T_kv * Hkv * D);
+    for (size_t i = 0; i < k_src_f.size(); ++i) {
+      k_src_f[i] = det_val(80000u + i, 0.7f);
+      v_src_f[i] = det_val(90000u + i, 0.7f);
+    }
+    std::vector<float> q_f(B * Hq * D);
+    for (size_t i = 0; i < q_f.size(); ++i) q_f[i] = det_val(95000u + i, 0.5f);
+
+    auto hk_bf = to_bf16_vec(k_src_f);
+    auto hv_bf = to_bf16_vec(v_src_f);
+    auto hq_bf = to_bf16_vec(q_f);
+    auto d_q = dev.alloc_hbm(hq_bf.size() * 2u);
+    auto d_ksrc = dev.alloc_hbm(hk_bf.size() * 2u);
+    auto d_vsrc = dev.alloc_hbm(hv_bf.size() * 2u);
+    auto d_slots = dev.alloc_hbm(write_slots.size() * 4u);
+    auto d_bt = dev.alloc_hbm(h_bt.size() * 4u);
+    auto d_sl = dev.alloc_hbm(h_seq_lens.size() * 4u);
+    dev.copy_h2d(d_q.addr(), hq_bf.data(), hq_bf.size() * 2u);
+    dev.copy_h2d(d_ksrc.addr(), hk_bf.data(), hk_bf.size() * 2u);
+    dev.copy_h2d(d_vsrc.addr(), hv_bf.data(), hv_bf.size() * 2u);
+    dev.copy_h2d(d_slots.addr(), write_slots.data(), write_slots.size() * 4u);
+    dev.copy_h2d(d_bt.addr(), h_bt.data(), h_bt.size() * 4u);
+    dev.copy_h2d(d_sl.addr(), h_seq_lens.data(), h_seq_lens.size() * 4u);
+
+    AttentionConfig acfg{};
+    acfg.q_len = 1u;
+    acfg.kv_len = kv_bucket;
+    acfg.num_q_heads = Hq;
+    acfg.num_kv_heads = Hkv;
+    acfg.head_dim = D;
+    acfg.causal = true;
+    acfg.dynamic_kv_len = true;
+    acfg.q_layout = KvLayout::NHD;
+    acfg.kv_layout = KvLayout::HND;
+    acfg.out_layout = KvLayout::NHD;
+    acfg.scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const auto plan = AttentionPlan::plan(acfg, sram.remaining());
+
+    std::vector<float> ref_out;
+    for (KvFormat fmt : {KvFormat::BF16, KvFormat::FP8_143, KvFormat::MXFP4}) {
+      const size_t total_rows = static_cast<size_t>(max_slots) * Hkv;
+      const size_t data_bytes = total_rows * kv_format_data_row_bytes(fmt, D);
+      const size_t sc_bytes = (fmt == KvFormat::BF16) ? 256u : (total_rows * kv_format_scale_row_bytes(fmt, D));
+      auto d_kc = dev.alloc_hbm(data_bytes);
+      auto d_vc = dev.alloc_hbm(data_bytes);
+      auto d_ks = dev.alloc_hbm(sc_bytes);
+      auto d_vs = dev.alloc_hbm(sc_bytes);
+      auto d_out = dev.alloc_hbm(hq_bf.size() * 2u);
+      auto d_out_g = dev.alloc_hbm(hq_bf.size() * 2u);
+
+      const AddrRef ks_ref = (fmt == KvFormat::BF16) ? AddrRef{} : AddrRef(d_ks.addr());
+      const AddrRef vs_ref = (fmt == KvFormat::BF16) ? AddrRef{} : AddrRef(d_vs.addr());
+
+      kv_store_inplace(stream, cache, d_ksrc.addr(), d_vsrc.addr(), d_slots.addr(),
+                       d_kc.addr(), d_vc.addr(), T_kv, Hkv, D, max_slots,
+                       KvLayout::HND, ps, /*logical_slots=*/true, 0u, 0u, fmt, ks_ref, vs_ref);
+      paged_attention_dynamic_sram(stream, cache, sram, plan, B, d_q.addr(),
+                                   d_kc.addr(), d_vc.addr(), d_bt.addr(), max_blocks,
+                                   d_sl.addr(), ps, max_pages, d_out.addr(),
+                                   /*derive_q_start=*/true, fmt, ks_ref, vs_ref);
+      stream.sync();
+
+      // Also verify GraphExec capture & replay matches Eager bit-for-bit!
+      stream.begin_capture();
+      paged_attention_dynamic_sram(stream, cache, sram, plan, B, d_q.addr(),
+                                   d_kc.addr(), d_vc.addr(), d_bt.addr(), max_blocks,
+                                   d_sl.addr(), ps, max_pages, d_out_g.addr(),
+                                   /*derive_q_start=*/true, fmt, ks_ref, vs_ref);
+      auto ge = stream.end_capture();
+      stream.launch(ge);
+      stream.sync();
+
+      std::vector<uint16_t> got_e(hq_bf.size()), got_g(hq_bf.size());
+      dev.copy_d2h(got_e.data(), d_out.addr(), got_e.size() * 2u);
+      dev.copy_d2h(got_g.data(), d_out_g.addr(), got_g.size() * 2u);
+      if (got_e != got_g) {
+        fail_msg("6b. paged_attention_dynamic_sram", "GraphExec != Eager");
+        continue;
+      }
+      auto got_f = from_bf16_vec(got_e);
+      if (fmt == KvFormat::BF16) {
+        ref_out = std::move(got_f);
+      } else {
+        double rl2 = 0.0, cosv = 0.0, ma = 0.0;
+        rel_l2_and_cos(ref_out, got_f, rl2, cosv, ma);
+        const double max_rl2 = (fmt == KvFormat::FP8_143) ? 0.03 : 0.16;
+        const double min_cos = (fmt == KvFormat::FP8_143) ? 0.999 : 0.985;
+        if (rl2 <= max_rl2 && cosv >= min_cos) {
+          std::printf("  [PASS] %-44s (rel_l2=%.4f, cos=%.6f, max_abs=%.4f, Graph==Eager)\n",
+                      fmt == KvFormat::FP8_143 ? "6b. PagedAttnDynamic FP8_143 (HND)"
+                                               : "6b. PagedAttnDynamic MXFP4 (HND)",
+                      rl2, cosv, ma);
+        } else {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "rel_l2=%.4f cos=%.6f max_abs=%.4f", rl2, cosv, ma);
+          fail_msg(fmt == KvFormat::FP8_143 ? "6b. PagedAttnDynamic FP8_143" : "6b. PagedAttnDynamic MXFP4", buf);
+        }
+      }
+    }
+  }
+
+  // 6c. sparse_kv_attention_sram + sliding_window_attention_sram (D=512, BF16 vs FP8 vs MXFP4)
+  {
+    const uint32_t T = 32u, Hq = 16u, D = 512u, nslots = 1024u, k_a = 128u, k_b = 512u;
+    std::vector<float> q_f(T * Hq * D), kv_f(nslots * D), sink_f(Hq);
+    for (size_t i = 0; i < q_f.size(); ++i) q_f[i] = det_val(101000u + i, 0.4f);
+    for (size_t i = 0; i < kv_f.size(); ++i) kv_f[i] = det_val(201000u + i, 0.5f);
+    for (uint32_t h = 0; h < Hq; ++h) sink_f[h] = -0.5f + 0.1f * static_cast<float>(h);
+    std::vector<int32_t> slots_all(nslots);
+    std::iota(slots_all.begin(), slots_all.end(), 0);
+    std::vector<int32_t> idx_a(T * k_a), idx_b(T * k_b), len_a(T), len_b(T);
+    for (uint32_t t = 0; t < T; ++t) {
+      len_a[t] = static_cast<int32_t>(32u + (t * 3u) % k_a);
+      len_b[t] = static_cast<int32_t>(64u + (t * 17u) % k_b);
+      for (uint32_t j = 0; j < k_a; ++j) idx_a[t * k_a + j] = static_cast<int32_t>((t * 13u + j * 5u) % nslots);
+      for (uint32_t j = 0; j < k_b; ++j) idx_b[t * k_b + j] = static_cast<int32_t>((t * 29u + j * 3u) % nslots);
+    }
+
+    auto hq_bf = to_bf16_vec(q_f);
+    auto hkv_bf = to_bf16_vec(kv_f);
+    auto d_q = dev.alloc_hbm(hq_bf.size() * 2u);
+    auto d_kvsrc = dev.alloc_hbm(hkv_bf.size() * 2u);
+    auto d_slots_all = dev.alloc_hbm(slots_all.size() * 4u);
+    auto d_ia = dev.alloc_hbm(idx_a.size() * 4u);
+    auto d_ib = dev.alloc_hbm(idx_b.size() * 4u);
+    auto d_la = dev.alloc_hbm(len_a.size() * 4u);
+    auto d_lb = dev.alloc_hbm(len_b.size() * 4u);
+    auto d_sink = dev.alloc_hbm(sink_f.size() * 4u);
+    dev.copy_h2d(d_q.addr(), hq_bf.data(), hq_bf.size() * 2u);
+    dev.copy_h2d(d_kvsrc.addr(), hkv_bf.data(), hkv_bf.size() * 2u);
+    dev.copy_h2d(d_slots_all.addr(), slots_all.data(), slots_all.size() * 4u);
+    dev.copy_h2d(d_ia.addr(), idx_a.data(), idx_a.size() * 4u);
+    dev.copy_h2d(d_ib.addr(), idx_b.data(), idx_b.size() * 4u);
+    dev.copy_h2d(d_la.addr(), len_a.data(), len_a.size() * 4u);
+    dev.copy_h2d(d_lb.addr(), len_b.data(), len_b.size() * 4u);
+    dev.copy_h2d(d_sink.addr(), sink_f.data(), sink_f.size() * 4u);
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const uint32_t cu_q[2] = {0u, T};
+    const uint32_t cu_kv[2] = {0u, 256u};
+    std::vector<float> ref_sp, ref_swa;
+    double us_sp[3] = {0, 0, 0};
+
+    for (int fi = 0; fi < 3; ++fi) {
+      const KvFormat fmt = static_cast<KvFormat>(fi);
+      const size_t data_bytes = nslots * kv_format_data_row_bytes(fmt, D);
+      const size_t sc_bytes = (fmt == KvFormat::BF16) ? 256u : (nslots * kv_format_scale_row_bytes(fmt, D));
+      auto d_kc = dev.alloc_hbm(data_bytes);
+      auto d_ks = dev.alloc_hbm(sc_bytes);
+      auto d_out_sp = dev.alloc_hbm(hq_bf.size() * 2u);
+      auto d_lse_sp = dev.alloc_hbm(T * Hq * 4u);
+      auto d_out_swa = dev.alloc_hbm(hq_bf.size() * 2u);
+      auto d_lse_swa = dev.alloc_hbm(T * Hq * 4u);
+      const AddrRef ks_ref = (fmt == KvFormat::BF16) ? AddrRef{} : AddrRef(d_ks.addr());
+
+      kv_store_rows(stream, cache, d_kvsrc.addr(), d_slots_all.addr(),
+                    d_kc.addr(), ks_ref, nslots, D, nslots, fmt);
+      sparse_kv_attention_sram(stream, cache, sram, d_q.addr(),
+                               d_kc.addr(), d_ia.addr(), d_la.addr(),
+                               d_kc.addr(), d_ib.addr(), d_lb.addr(),
+                               d_sink.addr(), d_out_sp.addr(),
+                               T, Hq, D, nslots, k_a, nslots, k_b, scale, d_lse_sp.addr(),
+                               fmt, ks_ref, ks_ref);
+      sliding_window_attention_sram(stream, cache, sram, d_q.addr(), d_kc.addr(), AddrRef{},
+                                    cu_q, cu_kv, 1u, d_sink.addr(), d_out_swa.addr(), d_lse_swa.addr(),
+                                    T, Hq, D, nslots, 256u, 128u, scale, fmt, ks_ref);
+      stream.sync();
+
+      // Quick GraphExec timing for sparse_kv_attention_sram (100 replays)
+      stream.begin_capture();
+      sparse_kv_attention_sram(stream, cache, sram, d_q.addr(),
+                               d_kc.addr(), d_ia.addr(), d_la.addr(),
+                               d_kc.addr(), d_ib.addr(), d_lb.addr(),
+                               d_sink.addr(), d_out_sp.addr(),
+                               T, Hq, D, nslots, k_a, nslots, k_b, scale, AddrRef{},
+                               fmt, ks_ref, ks_ref);
+      auto ge = stream.end_capture();
+      for (int w = 0; w < 5; ++w) stream.launch(ge);
+      stream.sync();
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int it = 0; it < 50; ++it) stream.launch(ge);
+      stream.sync();
+      const auto t1 = std::chrono::steady_clock::now();
+      us_sp[fi] = std::chrono::duration<double, std::micro>(t1 - t0).count() / 50.0;
+
+      std::vector<uint16_t> g_sp(hq_bf.size()), g_swa(hq_bf.size());
+      dev.copy_d2h(g_sp.data(), d_out_sp.addr(), g_sp.size() * 2u);
+      dev.copy_d2h(g_swa.data(), d_out_swa.addr(), g_swa.size() * 2u);
+      auto f_sp = from_bf16_vec(g_sp);
+      auto f_swa = from_bf16_vec(g_swa);
+      if (fmt == KvFormat::BF16) {
+        ref_sp = std::move(f_sp);
+        ref_swa = std::move(f_swa);
+      } else {
+        double rl2_sp = 0, cos_sp = 0, ma_sp = 0, rl2_sw = 0, cos_sw = 0, ma_sw = 0;
+        rel_l2_and_cos(ref_sp, f_sp, rl2_sp, cos_sp, ma_sp);
+        rel_l2_and_cos(ref_swa, f_swa, rl2_sw, cos_sw, ma_sw);
+        const double max_rl2 = (fmt == KvFormat::FP8_143) ? 0.03 : 0.16;
+        const double min_cos = (fmt == KvFormat::FP8_143) ? 0.999 : 0.985;
+        if (rl2_sp <= max_rl2 && cos_sp >= min_cos && rl2_sw <= max_rl2 && cos_sw >= min_cos) {
+          std::printf("  [PASS] %-44s (Sp rel=%.4f cos=%.5f | SWA rel=%.4f cos=%.5f | %.1f vs %.1f us)\n",
+                      fmt == KvFormat::FP8_143 ? "6c. Sparse+SWA Attn D=512 FP8_143"
+                                               : "6c. Sparse+SWA Attn D=512 MXFP4",
+                      rl2_sp, cos_sp, rl2_sw, cos_sw, us_sp[fi], us_sp[0]);
+        } else {
+          char buf[192];
+          std::snprintf(buf, sizeof(buf), "sp(rel=%.4f cos=%.5f) swa(rel=%.4f cos=%.5f)",
+                        rl2_sp, cos_sp, rl2_sw, cos_sw);
+          fail_msg(fmt == KvFormat::FP8_143 ? "6c. Sparse+SWA FP8_143" : "6c. Sparse+SWA MXFP4", buf);
+        }
+      }
+    }
+  }
+
+  // 6d. paged_weighted_score_topk with FP8_143 & MXFP4 K-pool (dynamic row_lens + block_max)
+  {
+    const uint32_t B = 4u, H = 32u, D = 128u, max_cols = 4096u, K = 64u, blk = 8u;
+    const uint32_t n_pool = 4096u, max_blocks = max_cols / blk;
+    std::vector<float> q_f(B * H * D), w_f(B * H), k_f(n_pool * D);
+    for (size_t i = 0; i < q_f.size(); ++i) q_f[i] = det_val(301000u + i, 0.5f);
+    for (size_t i = 0; i < w_f.size(); ++i) w_f[i] = 0.2f + std::abs(det_val(311000u + i, 0.4f));
+    for (size_t i = 0; i < k_f.size(); ++i) k_f[i] = det_val(321000u + i, 0.5f);
+    // Plant 16 strong signal keys per batch so Top-K recall is clear and deterministic
+    for (uint32_t b = 0; b < B; ++b) {
+      for (uint32_t j = 0; j < 16u; ++j) {
+        const uint32_t col = 10u + j * 13u + b * 256u;
+        for (uint32_t d = 0; d < D; ++d) {
+          k_f[col * D + d] = q_f[(b * H + 0u) * D + d] * 3.0f;
+        }
+      }
+    }
+    std::vector<int32_t> slots_all(n_pool);
+    std::iota(slots_all.begin(), slots_all.end(), 0);
+    std::vector<int32_t> slot_table(B * max_cols);
+    for (uint32_t b = 0; b < B; ++b) {
+      for (uint32_t c = 0; c < max_cols; ++c) {
+        slot_table[b * max_cols + c] = static_cast<int32_t>((c + b * 256u) % n_pool);
+      }
+    }
+    const std::vector<int32_t> row_lens = {32, 512, 2048, 4096};
+
+    auto hq_bf = to_bf16_vec(q_f);
+    auto hw_bf = to_bf16_vec(w_f);
+    auto hk_bf = to_bf16_vec(k_f);
+    auto d_q = dev.alloc_hbm(hq_bf.size() * 2u);
+    auto d_w = dev.alloc_hbm(hw_bf.size() * 2u);
+    auto d_ksrc = dev.alloc_hbm(hk_bf.size() * 2u);
+    auto d_slots_all = dev.alloc_hbm(slots_all.size() * 4u);
+    auto d_st = dev.alloc_hbm(slot_table.size() * 4u);
+    auto d_rl = dev.alloc_hbm(row_lens.size() * 4u);
+    dev.copy_h2d(d_q.addr(), hq_bf.data(), hq_bf.size() * 2u);
+    dev.copy_h2d(d_w.addr(), hw_bf.data(), hw_bf.size() * 2u);
+    dev.copy_h2d(d_ksrc.addr(), hk_bf.data(), hk_bf.size() * 2u);
+    dev.copy_h2d(d_slots_all.addr(), slots_all.data(), slots_all.size() * 4u);
+    dev.copy_h2d(d_st.addr(), slot_table.data(), slot_table.size() * 4u);
+    dev.copy_h2d(d_rl.addr(), row_lens.data(), row_lens.size() * 4u);
+
+    std::vector<int32_t> ref_idx;
+    std::vector<float> ref_bm;
+    for (KvFormat fmt : {KvFormat::BF16, KvFormat::FP8_143, KvFormat::MXFP4}) {
+      const size_t data_bytes = n_pool * kv_format_data_row_bytes(fmt, D);
+      const size_t sc_bytes = (fmt == KvFormat::BF16) ? 256u : (n_pool * kv_format_scale_row_bytes(fmt, D));
+      auto d_kp = dev.alloc_hbm(data_bytes);
+      auto d_ks = dev.alloc_hbm(sc_bytes);
+      auto d_oi = dev.alloc_hbm(B * K * 4u);
+      auto d_bm = dev.alloc_hbm(B * max_blocks * 4u);
+      const AddrRef ks_ref = (fmt == KvFormat::BF16) ? AddrRef{} : AddrRef(d_ks.addr());
+
+      kv_store_rows(stream, cache, d_ksrc.addr(), d_slots_all.addr(),
+                    d_kp.addr(), ks_ref, n_pool, D, n_pool, fmt);
+      paged_weighted_score_topk(stream, cache, sram, d_q.addr(), d_w.addr(), d_kp.addr(),
+                                d_st.addr(), AddrRef{}, d_rl.addr(),
+                                AddrRef{}, d_oi.addr(), d_bm.addr(),
+                                B, H, D, n_pool, max_cols, K, DType::BF16,
+                                B, max_cols, 1u, 0u, blk, fmt, ks_ref);
+      stream.sync();
+
+      std::vector<int32_t> got_i(B * K);
+      std::vector<float> got_bm(B * max_blocks);
+      dev.copy_d2h(got_i.data(), d_oi.addr(), got_i.size() * 4u);
+      dev.copy_d2h(got_bm.data(), d_bm.addr(), got_bm.size() * 4u);
+      if (fmt == KvFormat::BF16) {
+        ref_idx = std::move(got_i);
+        ref_bm = std::move(got_bm);
+      } else {
+        // Row 0 has row_len=32 <= K=64 -> must match exact [0..31, -1..-1]
+        bool row0_ok = true;
+        for (uint32_t j = 0; j < K; ++j) {
+          const int32_t exp = (j < 32u) ? static_cast<int32_t>(j) : -1;
+          if (got_i[j] != exp) row0_ok = false;
+        }
+        // Check Top-K overlap on rows 1..3 + block_max cosine similarity
+        uint32_t hits = 0u, total = 0u;
+        std::vector<float> bm_ref_v, bm_got_v;
+        for (uint32_t b = 1u; b < B; ++b) {
+          for (uint32_t j = 0; j < K; ++j) {
+            const int32_t v = got_i[b * K + j];
+            if (v >= 0) {
+              ++total;
+              if (std::find(ref_idx.begin() + b * K, ref_idx.begin() + (b + 1u) * K, v) !=
+                  ref_idx.begin() + (b + 1u) * K) {
+                ++hits;
+              }
+            }
+          }
+          const uint32_t vb = (static_cast<uint32_t>(row_lens[b]) + blk - 1u) / blk;
+          for (uint32_t bi = 0; bi < vb; ++bi) {
+            bm_ref_v.push_back(ref_bm[b * max_blocks + bi]);
+            bm_got_v.push_back(got_bm[b * max_blocks + bi]);
+          }
+        }
+        double bm_rl2 = 0, bm_cos = 0, bm_ma = 0;
+        rel_l2_and_cos(bm_ref_v, bm_got_v, bm_rl2, bm_cos, bm_ma);
+        const double recall = total > 0u ? static_cast<double>(hits) / total : 1.0;
+        const double min_rec = (fmt == KvFormat::FP8_143) ? 0.90 : 0.70;
+        const double min_cos = (fmt == KvFormat::FP8_143) ? 0.998 : 0.975;
+        if (row0_ok && recall >= min_rec && bm_cos >= min_cos) {
+          std::printf("  [PASS] %-44s (row0 exact, top64 recall=%.1f%%, bmax cos=%.5f)\n",
+                      fmt == KvFormat::FP8_143 ? "6d. PagedScoreTopK FP8_143"
+                                               : "6d. PagedScoreTopK MXFP4",
+                      recall * 100.0, bm_cos);
+        } else {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf), "row0=%d recall=%.3f bmax_cos=%.5f",
+                        row0_ok ? 1 : 0, recall, bm_cos);
+          fail_msg(fmt == KvFormat::FP8_143 ? "6d. PagedScoreTopK FP8_143"
+                                            : "6d. PagedScoreTopK MXFP4", buf);
+        }
+      }
+    }
+  }
+
+  // 6e. HBM-cold long-context ABBA benchmark (262,144 slots x D=512 = 256 MiB BF16 / 132 MiB FP8 / 68 MiB MXFP4)
+  {
+    const uint32_t T = 64u, Hq = 16u, D = 512u, nslots = 262144u, k_a = 128u, k_b = 512u;
+    std::vector<int32_t> idx_a(T * k_a), idx_b(T * k_b);
+    for (uint32_t t = 0; t < T; ++t) {
+      for (uint32_t j = 0; j < k_a; ++j) idx_a[t * k_a + j] = static_cast<int32_t>((t * 4096u + j) % nslots);
+      for (uint32_t j = 0; j < k_b; ++j) idx_b[t * k_b + j] = static_cast<int32_t>((t * 4096u + j * 7u) % nslots);
+    }
+    auto d_q = dev.alloc_hbm(static_cast<size_t>(T) * Hq * D * 2u);
+    auto d_ia = dev.alloc_hbm(idx_a.size() * 4u);
+    auto d_ib = dev.alloc_hbm(idx_b.size() * 4u);
+    auto d_out = dev.alloc_hbm(static_cast<size_t>(T) * Hq * D * 2u);
+    dev.copy_h2d(d_ia.addr(), idx_a.data(), idx_a.size() * 4u);
+    dev.copy_h2d(d_ib.addr(), idx_b.data(), idx_b.size() * 4u);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    double us[3] = {0, 0, 0};
+    double mb_pool[3] = {0, 0, 0};
+    for (int fi = 0; fi < 3; ++fi) {
+      const KvFormat fmt = static_cast<KvFormat>(fi);
+      const size_t data_bytes = static_cast<size_t>(nslots) * kv_format_data_row_bytes(fmt, D);
+      const size_t sc_bytes = (fmt == KvFormat::BF16)
+          ? 256u
+          : (static_cast<size_t>(nslots) * kv_format_scale_row_bytes(fmt, D));
+      mb_pool[fi] = static_cast<double>(data_bytes + (fmt == KvFormat::BF16 ? 0u : sc_bytes)) / (1024.0 * 1024.0);
+      auto d_kc = dev.alloc_hbm(data_bytes);
+      auto d_ks = dev.alloc_hbm(sc_bytes);
+      const AddrRef ks_ref = (fmt == KvFormat::BF16) ? AddrRef{} : AddrRef(d_ks.addr());
+
+      stream.begin_capture();
+      sparse_kv_attention_sram(stream, cache, sram, d_q.addr(),
+                               d_kc.addr(), d_ia.addr(), AddrRef{},
+                               d_kc.addr(), d_ib.addr(), AddrRef{},
+                               AddrRef{}, d_out.addr(),
+                               T, Hq, D, nslots, k_a, nslots, k_b, scale, AddrRef{},
+                               fmt, ks_ref, ks_ref);
+      auto ge = stream.end_capture();
+      for (int w = 0; w < 5; ++w) stream.launch(ge);
+      stream.sync();
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int it = 0; it < 30; ++it) stream.launch(ge);
+      stream.sync();
+      const auto t1 = std::chrono::steady_clock::now();
+      us[fi] = std::chrono::duration<double, std::micro>(t1 - t0).count() / 30.0;
+    }
+    std::printf("  [PERF] 6e. HBM-cold SparseAttn (T=64, D=512, 262K pool): "
+                "BF16=%.1f us (%.0f MiB) | FP8=%.1f us (%.0f MiB, %.2fx) | MXFP4=%.1f us (%.0f MiB, %.2fx)\n",
+                us[0], mb_pool[0], us[1], mb_pool[1], us[0] / us[1], us[2], mb_pool[2], us[0] / us[2]);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4485,6 +5068,7 @@ int main(int argc, char** argv) {
   run_section3_sram_attention(*dev, stream, cache);
   run_section4_transformer_layer(*dev, stream, cache);
   run_section5_extended_vliw_and_indexing(*dev, stream, cache);
+  run_section6_lowbit_kv_sram_loader(*dev, stream, cache);
 
   if (g_failures == 0) {
     std::printf("\n=== Test 06: ALL STAGE 2.5a SILICON GATES PASSED ===\n");

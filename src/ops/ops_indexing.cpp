@@ -1164,12 +1164,16 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                                  DType weights_dtype,
                                  uint32_t num_table_rows, uint32_t table_cols,
                                  uint32_t slot_stride, uint32_t slot_shift,
-                                 uint32_t block_size) {
+                                 uint32_t block_size,
+                                 KvFormat kv_format,
+                                 AddrRef k_scale_pool) {
   const char* where = "paged_weighted_score_topk";
+  (void)kv_format_data_dtype(kv_format);
+  const bool quant_kv = (kv_format != KvFormat::BF16);
   if (batch == 0u || k == 0u) return 0u;
   const bool emit_vals = has_addr(out_topk_vals);
   if (!has_addr(q) || !has_addr(weights) || !has_addr(k_pool) || !has_addr(slot_table) ||
-      !has_addr(out_topk_idx)) {
+      !has_addr(out_topk_idx) || (quant_kv && !has_addr(k_scale_pool))) {
     throw std::invalid_argument("paged_weighted_score_topk: null device address");
   }
   if (num_heads == 0u || num_heads > 128u) {
@@ -1178,6 +1182,13 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   if (head_dim == 0u || head_dim > 256u || (head_dim % 16u) != 0u) {
     throw std::invalid_argument(
         "paged_weighted_score_topk: head_dim must be a multiple of 16 in [16, 256]");
+  }
+  if (quant_kv && (head_dim % 32u) != 0u) {
+    throw std::invalid_argument(
+        "paged_weighted_score_topk: quantized KvFormat requires head_dim to be a multiple of 32");
+  }
+  if (quant_kv && (head_dim % 128u) == 0u) {
+    stream.require_aligned(k_scale_pool, 4u);
   }
   if (head_dim > 128u && num_heads > 64u) {
     throw std::invalid_argument(
@@ -1230,21 +1241,26 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   check_tpc_dim_i32(num_table_rows, where, "num_table_rows");
   check_tpc_dim_i32(table_cols, where, "table_cols");
 
+  const uint64_t kp_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
+  const uint64_t ks_row_bytes = kv_format_scale_row_bytes(kv_format, head_dim);
   const size_t val_bytes = static_cast<size_t>(batch) * k * sizeof(float);
   const size_t idx_bytes = static_cast<size_t>(batch) * k * sizeof(int32_t);
   const size_t q_bytes = static_cast<size_t>(batch) * num_heads * head_dim * sizeof(uint16_t);
   const size_t w_bytes = static_cast<size_t>(batch) * num_heads * dtype_size(weights_dtype);
-  const size_t kp_bytes = static_cast<size_t>(num_pool_rows) * head_dim * sizeof(uint16_t);
+  const size_t kp_bytes = static_cast<size_t>(num_pool_rows) * kp_row_bytes;
+  const size_t ks_bytes = quant_kv ? static_cast<size_t>(num_pool_rows) * ks_row_bytes : 0u;
   const size_t st_bytes = static_cast<size_t>(num_table_rows) * table_cols * sizeof(int32_t);
   if (emit_vals) {
     stream.require_disjoint(out_topk_vals, val_bytes, out_topk_idx, idx_bytes);
     stream.require_disjoint(out_topk_vals, val_bytes, q, q_bytes);
     stream.require_disjoint(out_topk_vals, val_bytes, k_pool, kp_bytes);
+    if (quant_kv) stream.require_disjoint(out_topk_vals, val_bytes, k_scale_pool, ks_bytes);
     stream.require_disjoint(out_topk_vals, val_bytes, slot_table, st_bytes);
     stream.require_disjoint(out_topk_vals, val_bytes, weights, w_bytes);
   }
   stream.require_disjoint(out_topk_idx, idx_bytes, q, q_bytes);
   stream.require_disjoint(out_topk_idx, idx_bytes, k_pool, kp_bytes);
+  if (quant_kv) stream.require_disjoint(out_topk_idx, idx_bytes, k_scale_pool, ks_bytes);
   stream.require_disjoint(out_topk_idx, idx_bytes, slot_table, st_bytes);
   stream.require_disjoint(out_topk_idx, idx_bytes, weights, w_bytes);
   if (emit_bmax) {
@@ -1255,6 +1271,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     stream.require_disjoint(out_block_max, bm_bytes, out_topk_idx, idx_bytes);
     stream.require_disjoint(out_block_max, bm_bytes, q, q_bytes);
     stream.require_disjoint(out_block_max, bm_bytes, k_pool, kp_bytes);
+    if (quant_kv) stream.require_disjoint(out_block_max, bm_bytes, k_scale_pool, ks_bytes);
     stream.require_disjoint(out_block_max, bm_bytes, slot_table, st_bytes);
   }
 
@@ -1322,7 +1339,8 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   }
 
   const TpcKernel& k_prep   = cache.load_aot("common/paged_score_pred_prep");
-  const TpcKernel& k_gather = cache.load_aot("common/paged_k_gather_bf16");
+  const TpcKernel& k_gather = cache.load_aot(
+      std::string("common/paged_k_gather_") + kv_format_kernel_suffix(kv_format));
   const TpcKernel& k_reduce = cache.load_aot("common/paged_mme_reduce_f32");
   const TpcKernel& k_merge  = cache.load_aot("common/paged_score_online_merge");
 
@@ -1485,17 +1503,11 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         const uint32_t sl = t % plan.num_slots;
         const uint32_t tile_col0 = t * plan.tile_k;
         const uint32_t eff_tile_cols = std::min(plan.tile_k, max_cols - tile_col0);
-        const TensorDesc kp_t = has_lens
-            ? TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
-                  .with_dynamic_unknown_bytes()
-            : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
-                  .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * head_dim * 2ull);
         const TensorDesc st_t = has_lens
             ? TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
                   .with_dynamic_unknown_bytes()
             : TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
                   .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * sizeof(int32_t));
-        const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::INT32, {head_dim / 2u, plan.tile_k, cur_b});
         const TensorDesc ms_w = TensorDesc::write(mask_sram[sl], DType::INT32, {plan.tile_k, cur_b});
         TpcLaunchParams lp = detail::make_row_launch(gather_chunks * cur_b);
         lp.predicate = make_pair_pred(2u + t);
@@ -1505,7 +1517,30 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             SrfArg(slot_stride), SrfArg(slot_shift), SrfArg(has_lens ? 1u : 0u),
             SrfArg(k), SrfArg(block_size), SrfArg(emit_v_u),
         };
-        stream.tpc(k_gather, {kp_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
+        if (!quant_kv) {
+          const TensorDesc kp_t = has_lens
+              ? TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
+                    .with_dynamic_unknown_bytes()
+              : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
+                    .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * kp_row_bytes);
+          const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::INT32, {head_dim / 2u, plan.tile_k, cur_b});
+          stream.tpc(k_gather, {kp_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
+        } else {
+          const TensorDesc kp_t = has_lens
+              ? TensorDesc::read(k_pool, kv_format_data_dtype(kv_format),
+                                 {kv_format_data_dim0(kv_format, head_dim), num_pool_rows})
+                    .with_dynamic_unknown_bytes()
+              : TensorDesc::read(k_pool, kv_format_data_dtype(kv_format),
+                                 {kv_format_data_dim0(kv_format, head_dim), num_pool_rows})
+                    .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * kp_row_bytes);
+          const TensorDesc ksc_t = has_lens
+              ? TensorDesc::read(k_scale_pool, DType::UINT8, {head_dim / 32u, num_pool_rows})
+                    .with_dynamic_unknown_bytes()
+              : TensorDesc::read(k_scale_pool, DType::UINT8, {head_dim / 32u, num_pool_rows})
+                    .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * ks_row_bytes);
+          const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::BF16, {head_dim, plan.tile_k, cur_b});
+          stream.tpc(k_gather, {kp_t, ksc_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
+        }
       };
 
       auto emit_mme = [&](uint32_t t) {

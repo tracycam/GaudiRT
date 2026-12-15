@@ -67,6 +67,28 @@ struct DynamicPagedMeta {
   uint32_t max_num_pages = 0u;
   uint32_t max_blocks_per_seq = 0u;
   bool derive_q_start = true;
+  KvFormat kv_format = KvFormat::BF16;
+  AddrRef k_scale{};
+  AddrRef v_scale{};
+};
+
+void validate_kv_format_head_dim(KvFormat fmt, uint32_t head_dim, const char* where) {
+  (void)kv_format_data_dtype(fmt);  // validates enum value
+  if (fmt != KvFormat::BF16 && (head_dim == 0u || (head_dim % 32u) != 0u)) {
+    throw std::invalid_argument(
+        std::string(where) + ": quantized KvFormat requires head_dim to be a positive multiple of 32");
+  }
+}
+
+// Compute 256B-coherent cacheline-ownership launch parameters for quantized KV scatter stores.
+// When `scale_bytes = head_dim / 32` is a power of 2 and all destination bases are 256B-aligned,
+// `rows_per_cl = max(1, 256 / scale_bytes)` is a power of 2 and spans an exact integer number of
+// 256B cachelines for BOTH scale and data (data_bytes = 32*scale_bytes for FP8, 16*scale_bytes for
+// MXFP4). Partitioning `(row >> cl_shift) & (num_cores - 1) == wid` guarantees 0 L1D write races.
+struct KvStoreClPlan {
+  uint32_t num_cores = 1u;
+  uint32_t cl_shift = 0u;
+  uint32_t cl_mask = 0u;
 };
 
 int32_t pow2_shift_or_neg1(uint32_t v) noexcept {
@@ -74,6 +96,23 @@ int32_t pow2_shift_or_neg1(uint32_t v) noexcept {
   int32_t sh = 0;
   while ((v >> sh) > 1u) ++sh;
   return sh;
+}
+
+KvStoreClPlan plan_kv_store_cl_partition(Stream& stream, KvFormat fmt, uint32_t head_dim,
+                                         std::initializer_list<AddrRef> dst_addrs) {
+  KvStoreClPlan plan{};
+  const uint64_t unit_bytes = (fmt == KvFormat::BF16)
+      ? static_cast<uint64_t>(head_dim) * 2ull
+      : static_cast<uint64_t>(head_dim) / 32ull;
+  const bool unit_pow2 = (unit_bytes > 0ull) && ((unit_bytes & (unit_bytes - 1ull)) == 0ull);
+  if (!unit_pow2) return plan;
+  if (!stream.try_require_aligned(dst_addrs, 256u)) return plan;
+  const uint32_t rows_per_cl =
+      (unit_bytes >= 256ull) ? 1u : static_cast<uint32_t>(256ull / unit_bytes);
+  plan.cl_shift = static_cast<uint32_t>(pow2_shift_or_neg1(rows_per_cl));
+  plan.num_cores = 16u;
+  plan.cl_mask = 15u;
+  return plan;
 }
 
 void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -151,9 +190,14 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
                                 : "attention/sram_online_softmax_bf16"));
   const TpcKernel& k_merge = cache.load_aot("attention/sram_online_merge_f32");
   const TpcKernel& k_finalize = cache.load_aot("attention/sram_online_finalize_bf16");
-  const TpcKernel* k_gather =
-      dyn.enabled ? &cache.load_aot("attention/kv_gather_paged_bf16")
-                  : (is_paged ? &cache.load_aot("attention/kv_gather_3d_bf16") : nullptr);
+  const KvFormat kv_fmt = dyn.enabled ? dyn.kv_format : KvFormat::BF16;
+  const TpcKernel* k_gather = nullptr;
+  if (dyn.enabled) {
+    const std::string gname = std::string("attention/kv_gather_paged_") + kv_format_kernel_suffix(kv_fmt);
+    k_gather = &cache.load_aot(gname);
+  } else if (is_paged) {
+    k_gather = &cache.load_aot("attention/kv_gather_3d_bf16");
+  }
 
   detail::SramReservation reservation(sram);
 
@@ -190,12 +234,20 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
   TensorDesc k_src_desc{};
   TensorDesc v_src_desc{};
+  TensorDesc k_scale_desc{};
+  TensorDesc v_scale_desc{};
   if (is_paged) {
     const uint64_t cap64 = static_cast<uint64_t>(max_slots) * cfg.num_kv_heads;
     check_tpc_dim_i32(cap64, "paged_attention_sram", "max_slots * num_kv_heads");
     const uint32_t cap = static_cast<uint32_t>(cap64);
-    k_src_desc = TensorDesc::read(k_or_kcache, DType::BF16, {d, cap});
-    v_src_desc = TensorDesc::read(v_or_vcache, DType::BF16, {d, cap});
+    const DType kv_dt = kv_format_data_dtype(kv_fmt);
+    const uint32_t kv_d0 = kv_format_data_dim0(kv_fmt, d);
+    k_src_desc = TensorDesc::read(k_or_kcache, kv_dt, {kv_d0, cap});
+    v_src_desc = TensorDesc::read(v_or_vcache, kv_dt, {kv_d0, cap});
+    if (kv_fmt != KvFormat::BF16) {
+      k_scale_desc = TensorDesc::read(dyn.k_scale, DType::UINT8, {d / 32u, cap});
+      v_scale_desc = TensorDesc::read(dyn.v_scale, DType::UINT8, {d / 32u, cap});
+    }
   } else {
     k_src_desc = kv_is_nhd
         ? TensorDesc::read(k_or_kcache, DType::BF16, {d, cfg.num_kv_heads, cfg.kv_len})
@@ -211,6 +263,10 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   stream.require_disjoint(out, out_bytes, q, q_src_desc.byte_span());
   stream.require_disjoint(out, out_bytes, k_or_kcache, k_src_desc.byte_span());
   stream.require_disjoint(out, out_bytes, v_or_vcache, v_src_desc.byte_span());
+  if (kv_fmt != KvFormat::BF16) {
+    stream.require_disjoint(out, out_bytes, dyn.k_scale, k_scale_desc.byte_span());
+    stream.require_disjoint(out, out_bytes, dyn.v_scale, v_scale_desc.byte_span());
+  }
   if (dyn.enabled) {
     stream.require_disjoint(
         out, out_bytes, dyn.block_table,
@@ -282,14 +338,29 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
               SrfArg(dyn.max_num_pages),
               SrfArg(dyn_max_kv_len),
           };
-          stream.tpc(*k_gather,
-                     {k_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
-                      TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
-                     lp);
-          stream.tpc(*k_gather,
-                     {v_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
-                      TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
-                     lp);
+          if (kv_fmt == KvFormat::BF16) {
+            stream.tpc(*k_gather,
+                       {k_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
+                        TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                       lp);
+            stream.tpc(*k_gather,
+                       {v_src_desc.with_dynamic_unknown_bytes(), bt_desc, sl_desc,
+                        TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                       lp);
+          } else {
+            stream.tpc(*k_gather,
+                       {k_src_desc.with_dynamic_unknown_bytes(),
+                        k_scale_desc.with_dynamic_unknown_bytes(),
+                        bt_desc, sl_desc,
+                        TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                       lp);
+            stream.tpc(*k_gather,
+                       {v_src_desc.with_dynamic_unknown_bytes(),
+                        v_scale_desc.with_dynamic_unknown_bytes(),
+                        bt_desc, sl_desc,
+                        TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
+                       lp);
+          }
         } else if (is_paged) {
           const int64_t idx_byte_off =
               static_cast<int64_t>((static_cast<size_t>(kt) * cfg.num_kv_heads + hk_base) * tk) *
@@ -2122,8 +2193,12 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                               uint32_t num_slots_a, uint32_t k_a,
                               uint32_t num_slots_b, uint32_t k_b,
                               float scale,
-                              AddrRef out_lse) {
+                              AddrRef out_lse,
+                              KvFormat kv_format,
+                              AddrRef k_scale_a,
+                              AddrRef k_scale_b) {
   const char* where = "sparse_kv_attention_sram";
+  validate_kv_format_head_dim(kv_format, head_dim, where);
   if (num_tokens == 0u) return 0;
   check_tpc_dim_i32(num_tokens, where, "num_tokens");
   check_tpc_dim_i32(num_q_heads, where, "num_q_heads");
@@ -2137,11 +2212,20 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   if (!has_addr(q) || !has_addr(out)) {
     throw std::invalid_argument("sparse_kv_attention_sram: q and out must be non-null");
   }
-  if (k_a > 0u && (!has_addr(k_cache_a) || !has_addr(indices_a) || num_slots_a == 0u)) {
-    throw std::invalid_argument("sparse_kv_attention_sram: k_a > 0 requires valid k_cache_a, indices_a, num_slots_a");
+  const bool quant_kv = (kv_format != KvFormat::BF16);
+  if (k_a > 0u && (!has_addr(k_cache_a) || !has_addr(indices_a) || num_slots_a == 0u ||
+                   (quant_kv && !has_addr(k_scale_a)))) {
+    throw std::invalid_argument(
+        "sparse_kv_attention_sram: k_a > 0 requires valid k_cache_a, indices_a, num_slots_a (and k_scale_a for quantized KV)");
   }
-  if (k_b > 0u && (!has_addr(k_cache_b) || !has_addr(indices_b) || num_slots_b == 0u)) {
-    throw std::invalid_argument("sparse_kv_attention_sram: k_b > 0 requires valid k_cache_b, indices_b, num_slots_b");
+  if (k_b > 0u && (!has_addr(k_cache_b) || !has_addr(indices_b) || num_slots_b == 0u ||
+                   (quant_kv && !has_addr(k_scale_b)))) {
+    throw std::invalid_argument(
+        "sparse_kv_attention_sram: k_b > 0 requires valid k_cache_b, indices_b, num_slots_b (and k_scale_b for quantized KV)");
+  }
+  if (quant_kv && (head_dim % 128u) == 0u) {
+    if (k_a > 0u) stream.require_aligned(k_scale_a, 4u);
+    if (k_b > 0u) stream.require_aligned(k_scale_b, 4u);
   }
   const uint64_t k_sum64 = static_cast<uint64_t>(k_a) + k_b;
   if (k_sum64 > static_cast<uint64_t>(kMaxTpcDimI32) - 128ull) {
@@ -2156,6 +2240,8 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   const bool has_sink  = has_addr(attn_sink);
   const bool has_lse   = has_addr(out_lse);
 
+  const uint64_t kv_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
+  const uint64_t sc_row_bytes = kv_format_scale_row_bytes(kv_format, head_dim);
   const size_t q_bytes = static_cast<size_t>(q_rows64) * head_dim * 2u;
   const size_t lse_bytes = has_lse ? static_cast<size_t>(q_rows64) * 4u : 0u;
   stream.require_disjoint(out, q_bytes, q, q_bytes);
@@ -2164,12 +2250,18 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
     stream.require_disjoint(out_lse, lse_bytes, q, q_bytes);
   }
   if (k_a > 0u) {
-    stream.require_disjoint(out, q_bytes, k_cache_a, static_cast<size_t>(num_slots_a) * head_dim * 2u);
+    stream.require_disjoint(out, q_bytes, k_cache_a, static_cast<size_t>(num_slots_a) * kv_row_bytes);
+    if (quant_kv) {
+      stream.require_disjoint(out, q_bytes, k_scale_a, static_cast<size_t>(num_slots_a) * sc_row_bytes);
+    }
     stream.require_disjoint(out, q_bytes, indices_a, static_cast<size_t>(num_tokens) * k_a * 4u);
     if (has_len_a) stream.require_disjoint(out, q_bytes, lengths_a, static_cast<size_t>(num_tokens) * 4u);
   }
   if (k_b > 0u) {
-    stream.require_disjoint(out, q_bytes, k_cache_b, static_cast<size_t>(num_slots_b) * head_dim * 2u);
+    stream.require_disjoint(out, q_bytes, k_cache_b, static_cast<size_t>(num_slots_b) * kv_row_bytes);
+    if (quant_kv) {
+      stream.require_disjoint(out, q_bytes, k_scale_b, static_cast<size_t>(num_slots_b) * sc_row_bytes);
+    }
     stream.require_disjoint(out, q_bytes, indices_b, static_cast<size_t>(num_tokens) * k_b * 4u);
     if (has_len_b) stream.require_disjoint(out, q_bytes, lengths_b, static_cast<size_t>(num_tokens) * 4u);
   }
@@ -2251,7 +2343,8 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   };
   const AddrRef lse_chunk_sram = AddrRef(sram_buf) + static_cast<int64_t>(slot_bytes * num_slots);
 
-  const TpcKernel& k_gather = cache.load_aot("attention/sparse_kv_gather_bf16");
+  const TpcKernel& k_gather = cache.load_aot(
+      std::string("attention/sparse_kv_gather_") + kv_format_kernel_suffix(kv_format));
   const TpcKernel& k_sm     = cache.load_aot("attention/sparse_attn_softmax_bf16");
   const TpcKernel* k_pack   = use_chunk_lse ? &cache.load_aot("attention/pack_lse_chunk_f32") : nullptr;
 
@@ -2303,12 +2396,21 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   }
 
   const AddrRef dummy_addr = q;
+  const DType kv_dt = kv_format_data_dtype(kv_format);
+  const uint32_t kv_d0 = kv_format_data_dim0(kv_format, head_dim);
+  const uint32_t sc_d0 = head_dim / 32u;
   const TensorDesc ka_desc = (k_a > 0u)
-      ? TensorDesc::read(k_cache_a, DType::BF16, {head_dim, num_slots_a})
-      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u}).with_accessed_bytes(0ull);
+      ? TensorDesc::read(k_cache_a, kv_dt, {kv_d0, num_slots_a})
+      : TensorDesc::read(dummy_addr, kv_dt, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc kb_desc = (k_b > 0u)
-      ? TensorDesc::read(k_cache_b, DType::BF16, {head_dim, num_slots_b})
-      : TensorDesc::read(dummy_addr, DType::BF16, {1u, 1u}).with_accessed_bytes(0ull);
+      ? TensorDesc::read(k_cache_b, kv_dt, {kv_d0, num_slots_b})
+      : TensorDesc::read(dummy_addr, kv_dt, {1u, 1u}).with_accessed_bytes(0ull);
+  const TensorDesc sa_desc = (quant_kv && k_a > 0u)
+      ? TensorDesc::read(k_scale_a, DType::UINT8, {sc_d0, num_slots_a})
+      : TensorDesc::read(dummy_addr, DType::UINT8, {1u, 1u}).with_accessed_bytes(0ull);
+  const TensorDesc sb_desc = (quant_kv && k_b > 0u)
+      ? TensorDesc::read(k_scale_b, DType::UINT8, {sc_d0, num_slots_b})
+      : TensorDesc::read(dummy_addr, DType::UINT8, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc sink_desc = has_sink
       ? TensorDesc::read(attn_sink, DType::FP32, {num_q_heads})
       : TensorDesc::read(dummy_addr, DType::FP32, {1u}).with_accessed_bytes(0ull);
@@ -2343,18 +2445,36 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
     const TensorDesc ka_tile = (k_a > 0u)
         ? (has_len_a
                ? ka_desc.with_dynamic_unknown_bytes()
-               : ka_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_a * head_dim * 2ull))
+               : ka_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_a * kv_row_bytes))
         : ka_desc;
     const TensorDesc kb_tile = (k_b > 0u)
         ? (has_len_b
                ? kb_desc.with_dynamic_unknown_bytes()
-               : kb_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_b * head_dim * 2ull))
+               : kb_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_b * kv_row_bytes))
         : kb_desc;
-    stream.tpc(k_gather,
-               {ka_tile, ia_desc, la_desc, kb_tile, ib_desc, lb_desc,
-                TensorDesc::write(kv_sram, DType::BF16, {head_dim, k_pad, ct}),
-                TensorDesc::write(mask_sram, DType::FP32, {k_pad, ct})},
-               lp);
+    if (!quant_kv) {
+      stream.tpc(k_gather,
+                 {ka_tile, ia_desc, la_desc, kb_tile, ib_desc, lb_desc,
+                  TensorDesc::write(kv_sram, DType::BF16, {head_dim, k_pad, ct}),
+                  TensorDesc::write(mask_sram, DType::FP32, {k_pad, ct})},
+                 lp);
+    } else {
+      const TensorDesc sa_tile = (k_a > 0u)
+          ? (has_len_a
+                 ? sa_desc.with_dynamic_unknown_bytes()
+                 : sa_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_a * sc_row_bytes))
+          : sa_desc;
+      const TensorDesc sb_tile = (k_b > 0u)
+          ? (has_len_b
+                 ? sb_desc.with_dynamic_unknown_bytes()
+                 : sb_desc.with_accessed_bytes(static_cast<uint64_t>(ct) * k_b * sc_row_bytes))
+          : sb_desc;
+      stream.tpc(k_gather,
+                 {ka_tile, sa_tile, ia_desc, la_desc, kb_tile, sb_tile, ib_desc, lb_desc,
+                  TensorDesc::write(kv_sram, DType::BF16, {head_dim, k_pad, ct}),
+                  TensorDesc::write(mask_sram, DType::FP32, {k_pad, ct})},
+                 lp);
+    }
   };
 
   auto emit_qk = [&](uint32_t t0, uint32_t ct, uint32_t slot) {
@@ -2523,8 +2643,11 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
                                      AddrRef attn_sink, AddrRef out, AddrRef out_lse,
                                      uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
                                      uint32_t num_slots, uint32_t total_kv,
-                                     uint32_t window_size, float scale) {
+                                     uint32_t window_size, float scale,
+                                     KvFormat kv_format,
+                                     AddrRef k_scale) {
   const char* where = "sliding_window_attention_sram";
+  validate_kv_format_head_dim(kv_format, head_dim, where);
   if (num_tokens == 0u || batch_size == 0u) return 0u;
   check_tpc_dim_i32(num_tokens, where, "num_tokens");
   check_tpc_dim_i32(num_q_heads, where, "num_q_heads");
@@ -2537,9 +2660,13 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   if (!std::isfinite(scale)) {
     throw std::invalid_argument("sliding_window_attention_sram: scale must be finite");
   }
+  const bool quant_kv = (kv_format != KvFormat::BF16);
   if (!has_addr(q) || !has_addr(k_cache) || !has_addr(out) ||
-      !cu_seqlens_q || !cu_seqlens_kv) {
+      !cu_seqlens_q || !cu_seqlens_kv || (quant_kv && !has_addr(k_scale))) {
     throw std::invalid_argument("sliding_window_attention_sram: null required argument");
+  }
+  if (quant_kv && (head_dim % 128u) == 0u) {
+    stream.require_aligned(k_scale, 4u);
   }
   if (cu_seqlens_q[0] != 0u || cu_seqlens_q[batch_size] != num_tokens ||
       cu_seqlens_kv[0] != 0u || cu_seqlens_kv[batch_size] > total_kv) {
@@ -2552,10 +2679,15 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   const bool has_sink  = has_addr(attn_sink);
   const bool has_lse   = has_addr(out_lse);
 
+  const uint64_t kv_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
+  const uint64_t sc_row_bytes = kv_format_scale_row_bytes(kv_format, head_dim);
   const size_t q_bytes = static_cast<size_t>(q_rows64) * head_dim * 2u;
-  const size_t k_bytes = static_cast<size_t>(num_slots) * head_dim * 2u;
+  const size_t k_bytes = static_cast<size_t>(num_slots) * kv_row_bytes;
   stream.require_disjoint(out, q_bytes, q, q_bytes);
   stream.require_disjoint(out, q_bytes, k_cache, k_bytes);
+  if (quant_kv) {
+    stream.require_disjoint(out, q_bytes, k_scale, static_cast<size_t>(num_slots) * sc_row_bytes);
+  }
   if (has_slots) stream.require_disjoint(out, q_bytes, kv_slots, static_cast<size_t>(total_kv) * 4u);
   if (has_sink)  stream.require_disjoint(out, q_bytes, attn_sink, static_cast<size_t>(num_q_heads) * 4u);
   if (has_lse) {
@@ -2679,12 +2811,17 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   };
   const AddrRef lse_chunk_sram = AddrRef(sram_buf) + static_cast<int64_t>(slot_bytes * num_sram_slots);
 
-  const TpcKernel& k_gather = cache.load_aot("attention/banded_swa_gather_bf16");
+  const TpcKernel& k_gather = cache.load_aot(
+      std::string("attention/banded_swa_gather_") + kv_format_kernel_suffix(kv_format));
   const TpcKernel& k_sm     = cache.load_aot("attention/banded_swa_softmax_bf16");
   const TpcKernel* k_pack   = use_chunk_lse ? &cache.load_aot("attention/pack_lse_chunk_f32") : nullptr;
 
   const AddrRef dummy_addr = q;
-  const TensorDesc k_desc = TensorDesc::read(k_cache, DType::BF16, {head_dim, num_slots});
+  const TensorDesc k_desc = TensorDesc::read(
+      k_cache, kv_format_data_dtype(kv_format), {kv_format_data_dim0(kv_format, head_dim), num_slots});
+  const TensorDesc k_scale_desc = quant_kv
+      ? TensorDesc::read(k_scale, DType::UINT8, {head_dim / 32u, num_slots})
+      : TensorDesc::read(dummy_addr, DType::UINT8, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc slots_desc = has_slots
       ? TensorDesc::read(kv_slots, DType::INT32, {total_kv})
       : TensorDesc::read(dummy_addr, DType::INT32, {1u}).with_accessed_bytes(0ull);
@@ -2701,8 +2838,17 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
         SrfArg(head_dim), SrfArg(num_slots), SrfArg(blk.kv_start),
         SrfArg(blk.k_len), SrfArg(blk.k_pad), SrfArg(has_slots ? 1u : 0u),
     };
-    const uint64_t k_blk_bytes = static_cast<uint64_t>(blk.k_len) * head_dim * 2ull;
-    stream.tpc(k_gather, {k_desc.with_accessed_bytes(k_blk_bytes), slots_desc, kv_out}, lp);
+    const uint64_t k_blk_bytes = static_cast<uint64_t>(blk.k_len) * kv_row_bytes;
+    if (!quant_kv) {
+      stream.tpc(k_gather, {k_desc.with_accessed_bytes(k_blk_bytes), slots_desc, kv_out}, lp);
+    } else {
+      const uint64_t sc_blk_bytes = static_cast<uint64_t>(blk.k_len) * sc_row_bytes;
+      stream.tpc(k_gather,
+                 {k_desc.with_accessed_bytes(k_blk_bytes),
+                  k_scale_desc.with_accessed_bytes(sc_blk_bytes),
+                  slots_desc, kv_out},
+                 lp);
+    }
   };
 
   auto emit_qk = [&](const SwBlock& blk, uint32_t slot) {
@@ -2958,6 +3104,77 @@ void weighted_relu_reduce(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {s_desc, w_desc, o_desc}, lp);
 }
 
+void kv_store_rows(Stream& stream, KernelCache& cache,
+                   AddrRef src, AddrRef slots,
+                   AddrRef dst_data, AddrRef dst_scale,
+                   uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
+                   KvFormat kv_format) {
+  const char* where = "kv_store_rows";
+  validate_kv_format_head_dim(kv_format, head_dim, where);
+  if (num_tokens == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(head_dim, where, "head_dim");
+  check_tpc_dim_i32(max_slots, where, "max_slots");
+  const bool quant_kv = (kv_format != KvFormat::BF16);
+  if (!has_addr(src) || !has_addr(slots) || !has_addr(dst_data) ||
+      (quant_kv && !has_addr(dst_scale))) {
+    throw std::invalid_argument("kv_store_rows: null device address");
+  }
+  const uint64_t src_bytes = static_cast<uint64_t>(num_tokens) * head_dim * 2ull;
+  const uint64_t slot_bytes = static_cast<uint64_t>(num_tokens) * sizeof(int32_t);
+  const uint64_t dst_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
+  const uint64_t dst_bytes = static_cast<uint64_t>(max_slots) * dst_row_bytes;
+  stream.require_disjoint(dst_data, static_cast<size_t>(dst_bytes), src, static_cast<size_t>(src_bytes));
+  stream.require_disjoint(dst_data, static_cast<size_t>(dst_bytes), slots, static_cast<size_t>(slot_bytes));
+  if (quant_kv) {
+    const uint64_t sc_bytes = static_cast<uint64_t>(max_slots) * kv_format_scale_row_bytes(kv_format, head_dim);
+    stream.require_disjoint(dst_scale, static_cast<size_t>(sc_bytes), src, static_cast<size_t>(src_bytes));
+    stream.require_disjoint(dst_scale, static_cast<size_t>(sc_bytes), slots, static_cast<size_t>(slot_bytes));
+    stream.require_disjoint(dst_scale, static_cast<size_t>(sc_bytes), dst_data, static_cast<size_t>(dst_bytes));
+  }
+
+  const TpcKernel& kern = cache.load_aot(
+      std::string("attention/kv_store_rows_") + kv_format_kernel_suffix(kv_format));
+  const TensorDesc src_desc = TensorDesc::read(src, DType::BF16, {head_dim, num_tokens});
+  const TensorDesc slot_desc = TensorDesc::read(slots, DType::INT32, {num_tokens});
+  const TensorDesc dst_desc = TensorDesc::read_write(
+      dst_data, kv_format_data_dtype(kv_format),
+      {kv_format_data_dim0(kv_format, head_dim), max_slots})
+      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * dst_row_bytes);
+
+  if (!quant_kv) {
+    const bool direct_256 =
+        ((dst_row_bytes % 256ull) == 0ull) && stream.try_require_aligned(dst_data, 256u);
+    if (direct_256) {
+      TpcLaunchParams lp = make_row_launch(num_tokens);
+      lp.srfs = {SrfArg(head_dim), SrfArg(num_tokens), SrfArg(max_slots),
+                 SrfArg(0u), SrfArg(0u), SrfArg(1u)};
+      stream.tpc(kern, {src_desc, slot_desc, dst_desc}, lp);
+    } else {
+      const KvStoreClPlan cl = plan_kv_store_cl_partition(stream, kv_format, head_dim, {dst_data});
+      TpcLaunchParams lp{};
+      lp.grid = {cl.num_cores, 1u, 1u, 1u, 1u};
+      lp.box  = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(head_dim), SrfArg(num_tokens), SrfArg(max_slots),
+                 SrfArg(cl.cl_shift), SrfArg(cl.cl_mask), SrfArg(0u)};
+      stream.tpc(kern, {src_desc, slot_desc, dst_desc}, lp);
+    }
+    return;
+  }
+
+  const TensorDesc sc_desc = TensorDesc::read_write(
+      dst_scale, DType::UINT8, {head_dim / 32u, max_slots})
+      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * kv_format_scale_row_bytes(kv_format, head_dim));
+  const KvStoreClPlan cl =
+      plan_kv_store_cl_partition(stream, kv_format, head_dim, {dst_data, dst_scale});
+  TpcLaunchParams lp{};
+  lp.grid = {cl.num_cores, 1u, 1u, 1u, 1u};
+  lp.box  = {1u, 1u, 1u, 1u, 1u};
+  lp.srfs = {SrfArg(head_dim), SrfArg(num_tokens), SrfArg(max_slots),
+             SrfArg(cl.cl_shift), SrfArg(cl.cl_mask)};
+  stream.tpc(kern, {src_desc, slot_desc, dst_desc, sc_desc}, lp);
+}
+
 void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,
@@ -2965,52 +3182,112 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       uint32_t head_dim, uint32_t max_slots,
                       KvLayout kv_layout, uint32_t page_size,
                       bool logical_slots,
-                      uint32_t k_tok_stride, uint32_t v_tok_stride) {
+                      uint32_t k_tok_stride, uint32_t v_tok_stride,
+                      KvFormat kv_format,
+                      AddrRef k_scale_cache,
+                      AddrRef v_scale_cache) {
   const char* where = "kv_store_inplace";
+  validate_kv_format_head_dim(kv_format, head_dim, where);
   check_tpc_dim_i32(num_tokens, where, "num_tokens");
   check_tpc_dim_i32(num_kv_heads, where, "num_kv_heads");
   check_tpc_dim_i32(head_dim, where, "head_dim");
   check_tpc_dim_i32(max_slots, where, "max_slots");
+  const bool quant_kv = (kv_format != KvFormat::BF16);
+  if (quant_kv && (!has_addr(k_scale_cache) || !has_addr(v_scale_cache))) {
+    throw std::invalid_argument("kv_store_inplace: quantized KvFormat requires non-null k_scale_cache and v_scale_cache");
+  }
   const bool is_hnd = (kv_layout == KvLayout::HND);
-  uint32_t hnd_cap = 0u;
+  uint32_t total_rows = 0u;
   int32_t hnd_page_shift = -1;
+  {
+    const uint64_t cap64 = static_cast<uint64_t>(max_slots) * num_kv_heads;
+    check_tpc_dim_i32(cap64, where, "max_slots * num_kv_heads");
+    total_rows = static_cast<uint32_t>(cap64);
+  }
   if (is_hnd) {
     if (page_size == 0u || (max_slots % page_size) != 0u) {
       throw std::invalid_argument(
           "kv_store_inplace: HND layout requires page_size > 0 and max_slots % page_size == 0");
     }
-    const uint64_t cap64 = static_cast<uint64_t>(max_slots) * num_kv_heads;
-    check_tpc_dim_i32(cap64, where, "max_slots * num_kv_heads");
-    hnd_cap = static_cast<uint32_t>(cap64);
     if ((page_size & (page_size - 1u)) == 0u) {
       hnd_page_shift = __builtin_ctz(page_size);
     }
   }
-  const TpcKernel& kern = cache.load_aot("attention/kv_store_inplace_bf16");
-  TpcLaunchParams lp = make_2d_tile_launch(num_kv_heads, num_tokens);
-  lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
-             SrfArg((is_hnd && logical_slots) ? 1 : 0),
-             SrfArg(hnd_page_shift)};
+  const TpcKernel& kern = cache.load_aot(
+      std::string("attention/kv_store_inplace_") + kv_format_kernel_suffix(kv_format));
   const TensorDesc key_desc = make_3d_read_desc(
       key, DType::BF16, head_dim, num_kv_heads, num_tokens, k_tok_stride, where, "k_tok_stride");
   const TensorDesc val_desc = make_3d_read_desc(
       value, DType::BF16, head_dim, num_kv_heads, num_tokens, v_tok_stride, where, "v_tok_stride");
+  const uint64_t kv_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
   const uint64_t kv_write_bytes =
-      static_cast<uint64_t>(num_tokens) * num_kv_heads * head_dim * 2ull;
-  const TensorDesc k_desc = (is_hnd
-      ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, hnd_cap})
-      : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
+      static_cast<uint64_t>(num_tokens) * num_kv_heads * kv_row_bytes;
+
+  if (!quant_kv) {
+    TpcLaunchParams lp{};
+    if ((kv_row_bytes % 256ull) == 0ull && stream.try_require_aligned({k_cache, v_cache}, 256u)) {
+      lp = make_2d_tile_launch(num_kv_heads, num_tokens);
+    } else if (is_hnd && ((static_cast<uint64_t>(page_size) * kv_row_bytes) % 256ull) == 0ull &&
+               stream.try_require_aligned({k_cache, v_cache}, 256u)) {
+      // Each (page, head) slab is 256B-aligned; parallelize cleanly across kv_heads without splitting tokens.
+      lp.grid = {num_kv_heads, num_tokens, 1u, 1u, 1u};
+      lp.box  = {std::max(1u, div_ceil(num_kv_heads, kNumTpcCores)), num_tokens, 1u, 1u, 1u};
+    } else {
+      lp.grid = {num_kv_heads, num_tokens, 1u, 1u, 1u};
+      lp.box  = {num_kv_heads, num_tokens, 1u, 1u, 1u};
+    }
+    lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
+               SrfArg((is_hnd && logical_slots) ? 1 : 0),
+               SrfArg(hnd_page_shift)};
+    const TensorDesc k_desc = (is_hnd
+        ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, total_rows})
+        : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
+        .with_accessed_bytes(kv_write_bytes);
+    const TensorDesc v_desc = (is_hnd
+        ? TensorDesc::read_write(v_cache, DType::BF16, {head_dim, total_rows})
+        : TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
+        .with_accessed_bytes(kv_write_bytes);
+    stream.tpc(kern,
+               {key_desc,
+                val_desc,
+                TensorDesc::read(slots, DType::INT32, {num_tokens}),
+                k_desc,
+                v_desc},
+               lp);
+    return;
+  }
+
+  const DType kv_dt = kv_format_data_dtype(kv_format);
+  const uint32_t kv_d0 = kv_format_data_dim0(kv_format, head_dim);
+  const uint64_t sc_write_bytes =
+      static_cast<uint64_t>(num_tokens) * num_kv_heads * kv_format_scale_row_bytes(kv_format, head_dim);
+  const TensorDesc k_desc = TensorDesc::read_write(k_cache, kv_dt, {kv_d0, total_rows})
       .with_accessed_bytes(kv_write_bytes);
-  const TensorDesc v_desc = (is_hnd
-      ? TensorDesc::read_write(v_cache, DType::BF16, {head_dim, hnd_cap})
-      : TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
+  const TensorDesc v_desc = TensorDesc::read_write(v_cache, kv_dt, {kv_d0, total_rows})
       .with_accessed_bytes(kv_write_bytes);
+  const TensorDesc ks_desc = TensorDesc::read_write(k_scale_cache, DType::UINT8, {head_dim / 32u, total_rows})
+      .with_accessed_bytes(sc_write_bytes);
+  const TensorDesc vs_desc = TensorDesc::read_write(v_scale_cache, DType::UINT8, {head_dim / 32u, total_rows})
+      .with_accessed_bytes(sc_write_bytes);
+
+  const KvStoreClPlan cl = plan_kv_store_cl_partition(
+      stream, kv_format, head_dim, {k_cache, v_cache, k_scale_cache, v_scale_cache});
+  TpcLaunchParams lp{};
+  lp.grid = {cl.num_cores, 1u, 1u, 1u, 1u};
+  lp.box  = {1u, 1u, 1u, 1u, 1u};
+  lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
+             SrfArg((is_hnd && logical_slots) ? 1 : 0),
+             SrfArg(hnd_page_shift),
+             SrfArg(cl.cl_shift),
+             SrfArg(cl.cl_mask)};
   stream.tpc(kern,
              {key_desc,
               val_desc,
               TensorDesc::read(slots, DType::INT32, {num_tokens}),
               k_desc,
-              v_desc},
+              v_desc,
+              ks_desc,
+              vs_desc},
              lp);
 }
 
@@ -3231,8 +3508,13 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
                                   AddrRef seq_lens,
                                   uint32_t page_size, uint32_t max_num_pages,
                                   AddrRef out_packed,
-                                  bool derive_q_start) {
+                                  bool derive_q_start,
+                                  KvFormat kv_format,
+                                  AddrRef k_scale_cache,
+                                  AddrRef v_scale_cache) {
   const auto& cfg = bucket_plan.cfg;
+  validate_kv_format_head_dim(kv_format, cfg.head_dim, "paged_attention_dynamic_sram");
+  const bool quant_kv = (kv_format != KvFormat::BF16);
   if (batch_size == 0u) {
     throw std::invalid_argument("paged_attention_dynamic_sram: batch_size must be > 0");
   }
@@ -3246,8 +3528,13 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
         "paged_attention_dynamic_sram: batch_size > 1 requires NHD q_layout and out_layout");
   }
   if (!has_addr(q_packed) || !has_addr(k_cache) || !has_addr(v_cache) ||
-      !has_addr(block_tables) || !has_addr(seq_lens) || !has_addr(out_packed)) {
+      !has_addr(block_tables) || !has_addr(seq_lens) || !has_addr(out_packed) ||
+      (quant_kv && (!has_addr(k_scale_cache) || !has_addr(v_scale_cache)))) {
     throw std::invalid_argument("paged_attention_dynamic_sram: null device address");
+  }
+  if (quant_kv && (cfg.head_dim % 128u) == 0u) {
+    stream.require_aligned(k_scale_cache, 4u);
+    stream.require_aligned(v_scale_cache, 4u);
   }
   if (cfg.head_dim != 64u && cfg.head_dim != 128u && cfg.head_dim != 256u) {
     throw std::invalid_argument(
@@ -3285,10 +3572,14 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
       static_cast<uint64_t>(batch_size) * sizeof(int32_t);
   const uint64_t kv_bytes_u64 = checked_mul_u64(
       max_slots64 * cfg.num_kv_heads,
-      static_cast<uint64_t>(cfg.head_dim) * 2ull, "kv_bytes");
+      kv_format_data_row_bytes(kv_format, cfg.head_dim), "kv_bytes");
+  const uint64_t sc_bytes_u64 = quant_kv
+      ? checked_mul_u64(max_slots64 * cfg.num_kv_heads,
+                        kv_format_scale_row_bytes(kv_format, cfg.head_dim), "kv_scale_bytes")
+      : 0ull;
   constexpr uint64_t kMaxSpan = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
   if (total_q_bytes_u64 > kMaxSpan || total_bt_bytes_u64 > kMaxSpan ||
-      total_sl_bytes_u64 > kMaxSpan || kv_bytes_u64 > kMaxSpan) {
+      total_sl_bytes_u64 > kMaxSpan || kv_bytes_u64 > kMaxSpan || sc_bytes_u64 > kMaxSpan) {
     throw std::overflow_error("paged_attention_dynamic_sram: tensor byte span exceeds INT64_MAX");
   }
 
@@ -3309,7 +3600,7 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
                                           : "attention/sram_online_softmax_dyn_bf16");
   (void)cache.load_aot("attention/sram_online_merge_f32");
   (void)cache.load_aot("attention/sram_online_finalize_bf16");
-  (void)cache.load_aot("attention/kv_gather_paged_bf16");
+  (void)cache.load_aot(std::string("attention/kv_gather_paged_") + kv_format_kernel_suffix(kv_format));
 
   const size_t total_q_bytes = static_cast<size_t>(total_q_bytes_u64);
   const size_t total_bt_bytes = static_cast<size_t>(total_bt_bytes_u64);
@@ -3327,6 +3618,11 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
   stream.require_disjoint(out_packed, total_q_bytes, q_packed, total_q_bytes);
   stream.require_disjoint(out_packed, total_q_bytes, k_cache, kv_bytes);
   stream.require_disjoint(out_packed, total_q_bytes, v_cache, kv_bytes);
+  if (quant_kv) {
+    const size_t sc_bytes = static_cast<size_t>(sc_bytes_u64);
+    stream.require_disjoint(out_packed, total_q_bytes, k_scale_cache, sc_bytes);
+    stream.require_disjoint(out_packed, total_q_bytes, v_scale_cache, sc_bytes);
+  }
   stream.require_disjoint(out_packed, total_q_bytes, block_tables, total_bt_bytes);
   stream.require_disjoint(out_packed, total_q_bytes, seq_lens, total_sl_bytes);
 
@@ -3341,6 +3637,9 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
     dyn.max_num_pages = max_num_pages;
     dyn.max_blocks_per_seq = max_blocks_per_seq;
     dyn.derive_q_start = derive_q_start;
+    dyn.kv_format = kv_format;
+    dyn.k_scale = k_scale_cache;
+    dyn.v_scale = v_scale_cache;
     const int64_t q_off = static_cast<int64_t>(b) * q_req_bytes;
     run_sram_attention_core(stream, cache, sram, bucket_plan,
                             q_packed + q_off,

@@ -2233,6 +2233,32 @@ void test_streaming_plans() {
   }
 }
 
+void test_kv_format_helpers() {
+  std::printf("[13] KvFormat storage-orthogonal geometry helpers...\n");
+  CHECK(kv_format_data_dtype(KvFormat::BF16) == DType::BF16, "BF16 data dtype");
+  CHECK(kv_format_data_dtype(KvFormat::FP8_143) == DType::FP8_143, "FP8_143 data dtype");
+  CHECK(kv_format_data_dtype(KvFormat::MXFP4) == DType::UINT8, "MXFP4 data dtype");
+  CHECK(kv_format_data_dim0(KvFormat::BF16, 512u) == 512u, "BF16 dim0");
+  CHECK(kv_format_data_dim0(KvFormat::FP8_143, 512u) == 512u, "FP8_143 dim0");
+  CHECK(kv_format_data_dim0(KvFormat::MXFP4, 512u) == 256u, "MXFP4 dim0");
+  CHECK(kv_format_data_row_bytes(KvFormat::BF16, 512u) == 1024ull, "BF16 row bytes");
+  CHECK(kv_format_data_row_bytes(KvFormat::FP8_143, 512u) == 512ull, "FP8_143 row bytes");
+  CHECK(kv_format_data_row_bytes(KvFormat::MXFP4, 512u) == 256ull, "MXFP4 row bytes");
+  CHECK(kv_format_scale_row_bytes(KvFormat::BF16, 512u) == 0ull, "BF16 scale bytes");
+  CHECK(kv_format_scale_row_bytes(KvFormat::FP8_143, 512u) == 16ull, "FP8_143 scale bytes");
+  CHECK(kv_format_scale_row_bytes(KvFormat::MXFP4, 512u) == 16ull, "MXFP4 scale bytes");
+  CHECK(std::string(kv_format_kernel_suffix(KvFormat::BF16)) == "bf16", "BF16 suffix");
+  CHECK(std::string(kv_format_kernel_suffix(KvFormat::FP8_143)) == "fp8", "FP8 suffix");
+  CHECK(std::string(kv_format_kernel_suffix(KvFormat::MXFP4)) == "mxfp4", "MXFP4 suffix");
+  bool threw = false;
+  try {
+    (void)kv_format_data_dtype(static_cast<KvFormat>(99));
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw, "invalid KvFormat fails fast");
+}
+
 }  // namespace
 
 int main() {
@@ -2249,6 +2275,7 @@ int main() {
   test_indexing_plan();
   test_streaming_plans();
   test_fp8_linear_plan();
+  test_kv_format_helpers();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

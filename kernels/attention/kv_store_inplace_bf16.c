@@ -1,19 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
-// True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor):
+// True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor, 0 SFU LUTs):
+//   KV_FORMAT == 0 : BF16    — k_cache/v_cache BF16 (2 B/elem)
+//   KV_FORMAT == 1 : FP8_143 — k_cache/v_cache FP8_143 (1 B/elem) + k_scale/v_scale UINT8 UE8M0
+//   KV_FORMAT == 2 : MXFP4   — k_cache/v_cache UINT8 E2M1 (0.5 B/elem) + k_scale/v_scale UINT8 UE8M0
 //   key   : [head_dim, num_kv_heads, num_tokens] (BF16)
 //   value : [head_dim, num_kv_heads, num_tokens] (BF16)
 //   slots : [num_tokens] (INT32; negative slots are skipped cleanly)
 //   NHD mode (hnd_page_size == 0):
-//     k_cache, v_cache : [head_dim, num_kv_heads, max_slots] (BF16, ReadWrite)
-//     slots[t]         : page * page_size + off
+//     flat row = slot * num_kv_heads + h
 //   HND mode (hnd_page_size > 0):
-//     k_cache, v_cache : [head_dim, max_slots * num_kv_heads] (BF16, ReadWrite)
-//     hnd_logical_slots == 0:
-//       slots[t]       : page * num_kv_heads * page_size + off
-//     hnd_logical_slots != 0:
-//       slots[t]       : page * page_size + off (layout-agnostic token slot)
-//       base_row       : (slot / page_size) * num_kv_heads * page_size + (slot % page_size)
-//     destination row  : base_row + h * hnd_page_size
+//     hnd_logical_slots == 0: base_row = slot
+//     hnd_logical_slots != 0: base_row = (slot / page_size) * num_kv_heads * page_size + (slot % page_size)
+//     flat row = base_row + h * hnd_page_size
+
+#include "tpc_kv_codec.h"
+
+static inline int kv_store_hnd_base_row(int raw_slot, int kv_heads, int hnd_page_size,
+                                        int hnd_logical_slots, int hnd_page_shift) {
+  if (hnd_logical_slots == 0) return raw_slot;
+  if (hnd_page_shift >= 0) {
+    const int page = raw_slot >> hnd_page_shift;
+    const int off = raw_slot & (hnd_page_size - 1);
+    return ((page * kv_heads) << hnd_page_shift) + off;
+  }
+  int rem = raw_slot;
+  int page = 0;
+  int d_shift = hnd_page_size;
+  int q_bit = 1;
+  while (d_shift <= (rem >> 1)) {
+    d_shift <<= 1;
+    q_bit <<= 1;
+  }
+  while (q_bit > 0) {
+    if (rem >= d_shift) {
+      rem -= d_shift;
+      page += q_bit;
+    }
+    d_shift >>= 1;
+    q_bit >>= 1;
+  }
+  return page * kv_heads * hnd_page_size + rem;
+}
+
+#if KV_FORMAT == 0
+
 // Index space: {num_kv_heads, num_tokens}.
 void main(tensor key, tensor value, tensor slots, tensor k_cache, tensor v_cache,
           int hnd_page_size, int hnd_logical_slots, int hnd_page_shift) {
@@ -76,36 +106,11 @@ void main(tensor key, tensor value, tensor slots, tensor k_cache, tensor v_cache
       }
     }
   } else {
-    const int page_mask = hnd_page_size - 1;
     for (int t = begin[1]; t < t_end; ++t) {
       const int raw_slot = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, slots));
       if (raw_slot < 0) continue;
-      int base_row = raw_slot;
-      if (hnd_logical_slots != 0) {
-        if (hnd_page_shift >= 0) {
-          const int page = raw_slot >> hnd_page_shift;
-          const int off = raw_slot & page_mask;
-          base_row = ((page * kv_heads) << hnd_page_shift) + off;
-        } else {
-          int rem = raw_slot;
-          int page = 0;
-          int d_shift = hnd_page_size;
-          int q_bit = 1;
-          while (d_shift <= (rem >> 1)) {
-            d_shift <<= 1;
-            q_bit <<= 1;
-          }
-          while (q_bit > 0) {
-            if (rem >= d_shift) {
-              rem -= d_shift;
-              page += q_bit;
-            }
-            d_shift >>= 1;
-            q_bit >>= 1;
-          }
-          base_row = page * kv_heads * hnd_page_size + rem;
-        }
-      }
+      const int base_row = kv_store_hnd_base_row(
+          raw_slot, kv_heads, hnd_page_size, hnd_logical_slots, hnd_page_shift);
 
       if (d == 128) {
         for (int h = begin[0]; h < h_end; ++h) {
@@ -158,3 +163,52 @@ void main(tensor key, tensor value, tensor slots, tensor k_cache, tensor v_cache
     }
   }
 }
+
+#else  // KV_FORMAT == 1 (FP8_143) || KV_FORMAT == 2 (MXFP4)
+
+// Index space: {num_cores} with L1D cacheline-ownership partitioning on flattened destination row.
+// k_cache, v_cache : 2D {D_stored, total_rows} (both NHD and HND view flat rows)
+// k_scale, v_scale : 2D {D / 32,   total_rows} UINT8 OCP UE8M0
+void main(tensor key, tensor value, tensor slots,
+          tensor k_cache, tensor v_cache,
+          tensor k_scale, tensor v_scale,
+          int hnd_page_size, int hnd_logical_slots, int hnd_page_shift,
+          int cl_shift, int cl_mask) {
+  const int d = get_dim_size(key, 0);
+  const int kv_heads = get_dim_size(key, 1);
+  const int num_tokens = get_dim_size(key, 2);
+  const int5 beg = get_index_space_offset();
+  const int5 end = beg + get_index_space_size();
+  const uint64 dg_shift = tpc_kv_dg_shift();
+
+  for (int wid = beg[0]; wid < end[0]; ++wid) {
+    if (hnd_page_size <= 0) {
+      for (int t = 0; t < num_tokens; ++t) {
+        const int slot = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, slots));
+        if (slot < 0) continue;
+        const int base_row = slot * kv_heads;
+        for (int h = 0; h < kv_heads; ++h) {
+          const int row = base_row + h;
+          if (((row >> cl_shift) & cl_mask) != wid) continue;
+          tpc_kv_quant_store_row_2d(key,   h, t, k_cache, k_scale, row, d, dg_shift);
+          tpc_kv_quant_store_row_2d(value, h, t, v_cache, v_scale, row, d, dg_shift);
+        }
+      }
+    } else {
+      for (int t = 0; t < num_tokens; ++t) {
+        const int raw_slot = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, slots));
+        if (raw_slot < 0) continue;
+        const int base_row = kv_store_hnd_base_row(
+            raw_slot, kv_heads, hnd_page_size, hnd_logical_slots, hnd_page_shift);
+        for (int h = 0; h < kv_heads; ++h) {
+          const int row = base_row + h * hnd_page_size;
+          if (((row >> cl_shift) & cl_mask) != wid) continue;
+          tpc_kv_quant_store_row_2d(key,   h, t, k_cache, k_scale, row, d, dg_shift);
+          tpc_kv_quant_store_row_2d(value, h, t, v_cache, v_scale, row, d, dg_shift);
+        }
+      }
+    }
+  }
+}
+
+#endif

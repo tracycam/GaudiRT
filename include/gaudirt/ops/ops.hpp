@@ -686,17 +686,71 @@ void rotary_pos_tail(Stream& stream, KernelCache& cache,
                      uint32_t rope_dim, uint32_t max_pos,
                      bool inverse = false, bool positions_are_i64 = false);
 
+// Storage-orthogonal KV cache format (compute inside 48 MiB SRAM always executes in BF16):
+//   BF16    : [..., D]   BF16 (2 B/elem; scale AddrRef unused)
+//   FP8_143 : [..., D]   FP8_143 (1 B/elem) + [..., D/32] UINT8 OCP UE8M0 scale
+//   MXFP4   : [..., D/2] UINT8 packed E2M1 (lo=even, hi=odd) + [..., D/32] UINT8 OCP UE8M0 scale
+// Quantized formats require head_dim % 32 == 0 and non-null scale buffers.
+enum class KvFormat : uint8_t {
+  BF16 = 0,
+  FP8_143 = 1,
+  MXFP4 = 2,
+};
+
+inline DType kv_format_data_dtype(KvFormat fmt) {
+  switch (fmt) {
+    case KvFormat::BF16:    return DType::BF16;
+    case KvFormat::FP8_143: return DType::FP8_143;
+    case KvFormat::MXFP4:   return DType::UINT8;
+  }
+  throw std::invalid_argument("Unknown KvFormat");
+}
+
+inline uint32_t kv_format_data_dim0(KvFormat fmt, uint32_t head_dim) {
+  switch (fmt) {
+    case KvFormat::BF16:    return head_dim;
+    case KvFormat::FP8_143: return head_dim;
+    case KvFormat::MXFP4:   return head_dim / 2u;
+  }
+  throw std::invalid_argument("Unknown KvFormat");
+}
+
+inline uint64_t kv_format_data_row_bytes(KvFormat fmt, uint32_t head_dim) {
+  switch (fmt) {
+    case KvFormat::BF16:    return static_cast<uint64_t>(head_dim) * 2ull;
+    case KvFormat::FP8_143: return static_cast<uint64_t>(head_dim);
+    case KvFormat::MXFP4:   return static_cast<uint64_t>(head_dim) / 2ull;
+  }
+  throw std::invalid_argument("Unknown KvFormat");
+}
+
+inline uint64_t kv_format_scale_row_bytes(KvFormat fmt, uint32_t head_dim) {
+  return (fmt == KvFormat::BF16) ? 0ull : static_cast<uint64_t>(head_dim) / 32ull;
+}
+
+inline const char* kv_format_kernel_suffix(KvFormat fmt) {
+  switch (fmt) {
+    case KvFormat::BF16:    return "bf16";
+    case KvFormat::FP8_143: return "fp8";
+    case KvFormat::MXFP4:   return "mxfp4";
+  }
+  throw std::invalid_argument("Unknown KvFormat");
+}
+
 // General Single/Dual-Source Sparse Indexed KV MQA Attention in 48 MiB SRAM (0 HBM scratch, 0 LUTs):
 //   q         : [T, H_q, D] BF16 (D % 32 == 0)
-//   k_cache_a : [num_slots_a, D] BF16 (shared K=V pool A; may be empty when k_a == 0)
+//   k_cache_a : [num_slots_a, D_stored] (`kv_format`; shared K=V pool A; may be empty when k_a == 0)
 //   indices_a : [T, k_a] INT32 (slot indices into k_cache_a; <0 or >=num_slots_a masked)
 //   lengths_a : optional [T] INT32 (AddrRef{} disables; positions >= lengths_a[t] masked)
-//   k_cache_b : optional [num_slots_b, D] BF16 (AddrRef{} when k_b == 0)
+//   k_cache_b : optional [num_slots_b, D_stored] (AddrRef{} when k_b == 0)
 //   indices_b : optional [T, k_b] INT32 (AddrRef{} when k_b == 0)
 //   lengths_b : optional [T] INT32 (AddrRef{} disables)
 //   attn_sink : optional [H_q] FP32 (AddrRef{} disables; adds exp(attn_sink[h] - m) to denominator)
 //   out       : [T, H_q, D] BF16
 //   out_lse   : optional [T, H_q] FP32 (AddrRef{} disables; log-sum-exp for online softmax merge)
+//   kv_format : storage format of k_cache_a / k_cache_b (default BF16; compute runs in BF16 SRAM)
+//   k_scale_a : required [num_slots_a, D/32] UINT8 OCP UE8M0 when kv_format != BF16 && k_a > 0
+//   k_scale_b : required [num_slots_b, D/32] UINT8 OCP UE8M0 when kv_format != BF16 && k_b > 0
 // Returns the peak SRAM reservation in bytes.
 size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                               AddrRef q,
@@ -707,13 +761,16 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                               uint32_t num_slots_a, uint32_t k_a,
                               uint32_t num_slots_b, uint32_t k_b,
                               float scale,
-                              AddrRef out_lse = AddrRef{});
+                              AddrRef out_lse = AddrRef{},
+                              KvFormat kv_format = KvFormat::BF16,
+                              AddrRef k_scale_a = AddrRef{},
+                              AddrRef k_scale_b = AddrRef{});
 
 // Generic Q-Block Tiled Banded Sliding-Window MQA Attention in 48 MiB SRAM (0 HBM scratch, 0 LUTs):
 // Processes contiguous Q-blocks of each sequence with shared window KV gather (up to 64x less HBM
 // traffic) and full-height 2D MME GEMMs (M = Q_blk * H_q).
 //   q             : [T, H_q, D] BF16 (D % 32 == 0)
-//   k_cache       : [num_slots, D] BF16 (shared K=V pool)
+//   k_cache       : [num_slots, D_stored] (`kv_format`; shared K=V pool)
 //   kv_slots      : optional [total_kv] INT32 (AddrRef{} => identity slots 0..total_kv-1)
 //   cu_seqlens_q  : host cumulative query offsets [batch_size + 1], ending at T
 //   cu_seqlens_kv : host cumulative KV offsets [batch_size + 1] (kv_len_b >= q_len_b)
@@ -721,6 +778,8 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
 //   attn_sink     : optional [H_q] FP32
 //   out           : [T, H_q, D] BF16
 //   out_lse       : optional [T, H_q] FP32 (for exact online-softmax merge with another branch)
+//   kv_format     : storage format of k_cache (default BF16; compute runs in BF16 SRAM)
+//   k_scale       : required [num_slots, D/32] UINT8 OCP UE8M0 when kv_format != BF16
 // Returns the peak SRAM reservation in bytes.
 size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                                      AddrRef q, AddrRef k_cache, AddrRef kv_slots,
@@ -729,7 +788,9 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
                                      AddrRef attn_sink, AddrRef out, AddrRef out_lse,
                                      uint32_t num_tokens, uint32_t num_q_heads, uint32_t head_dim,
                                      uint32_t num_slots, uint32_t total_kv,
-                                     uint32_t window_size, float scale);
+                                     uint32_t window_size, float scale,
+                                     KvFormat kv_format = KvFormat::BF16,
+                                     AddrRef k_scale = AddrRef{});
 
 // Generic Online-Softmax Attention Output Merge (BF16, supports in-place out == out_a or out_b):
 //   out[r, d] = bf16(sigmoid(lse_a[r] - lse_b[r]) * out_a[r, d] + sigmoid(lse_b[r] - lse_a[r]) * out_b[r, d])
@@ -791,7 +852,20 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                                  DType weights_dtype = DType::BF16,
                                  uint32_t num_table_rows = 0u, uint32_t table_cols = 0u,
                                  uint32_t slot_stride = 1u, uint32_t slot_shift = 0u,
-                                 uint32_t block_size = 0u);
+                                 uint32_t block_size = 0u,
+                                 KvFormat kv_format = KvFormat::BF16,
+                                 AddrRef k_scale_pool = AddrRef{});
+
+// Storage-orthogonal 2D row KV scatter store (BF16 / FP8_143+UE8M0 / MXFP4+UE8M0):
+//   src       : [num_tokens, head_dim] BF16
+//   slots     : [num_tokens] INT32 (negative or >= max_slots skipped cleanly)
+//   dst_data  : [max_slots, D_stored] (`kv_format`, ReadWrite)
+//   dst_scale : required [max_slots, head_dim / 32] UINT8 OCP UE8M0 when kv_format != BF16
+void kv_store_rows(Stream& stream, KernelCache& cache,
+                   AddrRef src, AddrRef slots,
+                   AddrRef dst_data, AddrRef dst_scale,
+                   uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
+                   KvFormat kv_format = KvFormat::BF16);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
@@ -804,8 +878,10 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
 //                      row = (slot / page_size) * num_kv_heads * page_size
 //                            + h * page_size + (slot % page_size)
 //                  (HND requires page_size > 0 && max_slots % page_size == 0)
-//   k_cache, v_cache : NHD [max_slots, num_kv_heads, head_dim] or
-//                      HND [num_pages, num_kv_heads, page_size, head_dim] BF16 (ReadWrite)
+//   k_cache, v_cache : NHD [max_slots, num_kv_heads, D_stored] or
+//                      HND [num_pages, num_kv_heads, page_size, D_stored] (`kv_format`, ReadWrite)
+//   k_scale_cache, v_scale_cache : required matching [..., head_dim / 32] UINT8 OCP UE8M0 when
+//                      kv_format != KvFormat::BF16
 void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,
@@ -815,7 +891,10 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       uint32_t page_size = 0,
                       bool logical_slots = false,
                       uint32_t k_tok_stride = 0u,
-                      uint32_t v_tok_stride = 0u);
+                      uint32_t v_tok_stride = 0u,
+                      KvFormat kv_format = KvFormat::BF16,
+                      AddrRef k_scale_cache = AddrRef{},
+                      AddrRef v_scale_cache = AddrRef{});
 
 // 3D Head-major KV gather: pool[capacity, head_dim] + indices[batch, kv_len] -> out[batch, kv_len, head_dim].
 // `kv_len` must be a multiple of 64; `head_dim` in {64, 128, 256}.
@@ -907,7 +986,10 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
                                   AddrRef seq_lens,
                                   uint32_t page_size, uint32_t max_num_pages,
                                   AddrRef out_packed,
-                                  bool derive_q_start = true);
+                                  bool derive_q_start = true,
+                                  KvFormat kv_format = KvFormat::BF16,
+                                  AddrRef k_scale_cache = AddrRef{},
+                                  AddrRef v_scale_cache = AddrRef{});
 
 // Compiled standalone SRAM Attention executable spanning 1..N GraphExec segments.
 // Automatically partitions work units across segments to satisfy Gaudi2 per-GraphExec
