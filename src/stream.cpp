@@ -2136,7 +2136,7 @@ void Stream::launch(const GraphExec& exec) {
   // addresses BEFORE submitting Step 0 (strict fail-fast atomicity, 0 heap allocs).
   const size_t nsteps = ex.steps.size();
   auto& sc = ex.launch_scratch;
-  if (sc.resolved_comms.size() != nsteps) {
+  if (sc.resolved_comms.size() != nsteps || sc.step_submit_idx.size() != nsteps) {
     sc.resolved_comms.resize(nsteps);
     sc.step_long_so.resize(nsteps);
     sc.step_comm_ev.resize(nsteps);

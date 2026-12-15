@@ -2283,6 +2283,7 @@ GraphExec Graph::compile(const Device& dev) const {
   top->launch_scratch.step_long_so.resize(nsteps);
   top->launch_scratch.step_comm_ev.resize(nsteps);
   top->launch_scratch.step_inbox_comm_idx.resize(nsteps, -1);
+  top->launch_scratch.step_submit_idx.resize(nsteps, -1);
 
   return GraphExec(std::move(top));
 }
