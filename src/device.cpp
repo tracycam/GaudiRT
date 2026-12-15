@@ -194,7 +194,7 @@ uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
 detail::SobRef Device::Impl::static_seg_done_sob() const {
   std::lock_guard<std::mutex> lk(static_cq_mu);
   if (!static_seg_done_sob_ref.valid()) {
-    static_seg_done_sob_ref = sync_pool().alloc_sob(detail::SyncDomain::ComputeDcore2, 1u);
+    static_seg_done_sob_ref = sync_pool().alloc_sob(detail::SyncDomain::ComputeDcore0, 1u);
   }
   return static_seg_done_sob_ref;
 }
@@ -204,12 +204,18 @@ const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
   if (!static_pipe_sync_res.valid) {
     auto& sp = sync_pool();
     StaticPipeSync res{};
-    res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore2, 8u);
+    constexpr uint32_t kNumPipeSobs = 128u;
+    res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore0, kNumPipeSobs);
+    if ((res.pipe_sobs.so_idx >> 11) != ((res.pipe_sobs.so_idx + kNumPipeSobs - 1u) >> 11)) {
+      sp.free_sob(res.pipe_sobs, kNumPipeSobs);
+      throw std::runtime_error(
+          "StaticPipeSync: allocated ComputeDcore0 SOB pool straddles a 2048-SOB monitor group");
+    }
     for (uint32_t c = 0u; c < 24u; ++c) {
-      res.tpc_mons[c] = sp.alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+      res.tpc_mons[c] = sp.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
     }
     for (uint32_t m = 0u; m < 2u; ++m) {
-      res.mme_mons[m] = sp.alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+      res.mme_mons[m] = sp.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
     }
     res.valid = true;
     static_pipe_sync_res = res;

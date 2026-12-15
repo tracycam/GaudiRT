@@ -133,7 +133,7 @@ struct StaticPredSubSeg {
   bool has_tpc = false;
   bool has_mme = false;
   uint16_t expected_signals = 0;    // 24 (TPC) + 2 (MME)
-  uint32_t num_pipe_sobs_used = 0;  // 0..8 ComputeDcore2 inline SOBs reset before epoch
+  uint32_t num_pipe_sobs_used = 0;  // 0..128 ComputeDcore0 exclusive inline SOBs reset before epoch
   Buffer tpc_code_buf;  // Single HBM code buffer shared by all TPC chunks in this epoch
   Buffer mme_code_buf;  // Single HBM code buffer shared by all MME chunks in this epoch
   std::vector<uint8_t> tpc_code_cpu;
@@ -431,12 +431,12 @@ struct Device::Impl {
 
   // Lazy shared Static-CQ resources for hardware predication (cmpt_stream_index = 3):
   //   - zero_pred_line_buf: 256B all-zero HBM line for Pitfall #24 pred[0..31]=0 restore
-  //   - static_seg_done_sob_ref: 1 ComputeDcore2 GP SOB signaled by Static-CQ engines
-  //   - static_pipe_sync: 8 ComputeDcore2 GP SOBs + 26 GP Monitors (24 TPC + 2 MME) for
-  //     zero-ARC-stall inline engine-to-engine hardware fences (PACKET_FENCE id=3)
+  //   - static_seg_done_sob_ref: 1 ComputeDcore0 GP SOB signaled by Static-CQ engines
+  //   - static_pipe_sync: 128 exclusive ComputeDcore0 GP SOBs + 26 GP Monitors (24 TPC + 2 MME)
+  //     for zero-ARC-stall inline engine-to-engine hardware fences (PACKET_FENCE id=3)
   struct StaticPipeSync {
     bool valid = false;
-    detail::SobRef pipe_sobs{};  // 8 contiguous ComputeDcore2 SOBs
+    detail::SobRef pipe_sobs{};  // 128 contiguous ComputeDcore0 GP SOBs (1 per producer)
     std::array<detail::MonRef, 24u> tpc_mons{};
     std::array<detail::MonRef, 2u> mme_mons{};
   };

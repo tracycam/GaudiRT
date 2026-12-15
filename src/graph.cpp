@@ -1038,6 +1038,62 @@ struct StaticPredOpRec {
   TpcLaunchParams tpc_params{};
 };
 
+struct TpcRegShadow {
+  // 16 tensors * 12 dwords = 192 dwords, sync_obj_addr = 1 dword, non-tensor desc = 46 + 32 = 78 dwords
+  static constexpr size_t kTensorWords = sizeof(gaudi2::block_tpc_tensor) / 4u;
+  static constexpr size_t kDescWords = sizeof(gaudi2::block_tpc_non_tensor_descriptor) / 4u;
+  std::array<std::array<uint32_t, kTensorWords>, 16u> tensor_val{};
+  std::array<std::array<bool, kTensorWords>, 16u> tensor_valid{};
+  bool wa_sob_valid = false;
+  uint32_t wa_sob_val = 0u;
+  std::array<uint32_t, kDescWords> desc_val{};
+  std::array<bool, kDescWords> desc_valid{};
+
+  void reset() noexcept {
+    for (auto& a : tensor_valid) a.fill(false);
+    wa_sob_valid = false;
+    desc_valid.fill(false);
+  }
+};
+
+struct MmeRegShadow {
+  std::array<uint32_t, Gaudi2MmeDesc::kNumDwords> val{};
+  std::array<bool, Gaudi2MmeDesc::kNumDwords> valid{};
+
+  void reset() noexcept { valid.fill(false); }
+};
+
+void emit_delta_wregs(std::vector<uint8_t>& prog,
+                      uint16_t base_off,
+                      const uint32_t* words,
+                      size_t count,
+                      uint32_t* shadow_val,
+                      bool* shadow_valid,
+                      uint8_t wreg_pred) {
+  size_t i = 0u;
+  while (i < count) {
+    if (shadow_valid[i] && shadow_val[i] == words[i]) {
+      ++i;
+      continue;
+    }
+    const size_t run_beg = i;
+    while (i < count) {
+      if (shadow_valid[i] && shadow_val[i] == words[i]) break;
+      ++i;
+    }
+    emit_wregs_pred(prog, static_cast<uint16_t>(base_off + run_beg * 4u),
+                    words + run_beg, i - run_beg, wreg_pred, /*first_eb=*/false);
+    for (size_t k = run_beg; k < i; ++k) {
+      if (wreg_pred == 0u) {
+        shadow_val[k] = words[k];
+        shadow_valid[k] = true;
+      } else {
+        shadow_valid[k] = false;
+      }
+    }
+  }
+}
+
 void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            std::vector<AddrPatchTarget>& addr_patches,
                            std::vector<SrfPatchTarget>& srf_patches,
@@ -1049,9 +1105,21 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            const detail::MonRef* engine_mon,
                            const detail::SobRef* pipe_sobs,
                            const std::vector<detail::InlineSobWait>& inline_waits,
-                           int8_t signal_sob_slot,
-                           bool emit_comp_signal) {
+                           const std::array<uint16_t, detail::kStaticNumPipeSobs>& core_uncond_waited,
+                           int16_t signal_sob_slot,
+                           bool emit_comp_signal,
+                           bool wreg_uncond,
+                           TpcRegShadow* shadow) {
   const uint8_t pred = op.predicate.pred_id;
+  const uint8_t wreg_pred = wreg_uncond ? 0u : pred;
+
+  // 0a. Unconditional inline waits on predicate-line producers MUST complete BEFORE LOAD_AND_EXE.
+  for (const auto& w : inline_waits) {
+    if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
+      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
+    }
+  }
+
   if (need_pred_load && pred != 0u) {
     const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
     if (op.predicate.line.is_patched()) {
@@ -1065,14 +1133,17 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
     }
   }
 
-  // 0. Optional inline QMAN hardware SOB/Monitor waits (zero ARC involvement, predicated!).
-  if (!inline_waits.empty()) {
-    for (const auto& w : inline_waits) {
+  // 0b. Data-dependency inline waits (predicated so skipped ops skip the wait in ~2 ns!).
+  for (const auto& w : inline_waits) {
+    if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
       emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
     }
   }
 
-  // 1. Write TPC tensor descriptors (qm_tensor_0 .. qm_tensor_{N-1}).
+  // 1. Write TPC tensor descriptors (qm_tensor_0 .. qm_tensor_{N-1}) using shadow-tracked
+  //    delta-WREG: unconditional when the same kernel repeats on this core (amortizing full
+  //    descriptors down to 8-16B), or predicated when alternating kernels (QMAN drops the
+  //    entire WREG_BULK in 1-2 cycles on skipped ops while still omitting shadow matches).
   for (uint32_t t = 0u; t < op.tpc_tensors.size(); ++t) {
     const auto& td = op.tpc_tensors[t];
     gaudi2::block_tpc_tensor hw{};
@@ -1100,24 +1171,41 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
     const auto* words = reinterpret_cast<const uint32_t*>(&hw);
     constexpr size_t kNumWords = sizeof(gaudi2::block_tpc_tensor) / 4u;
     if (td.addr.is_patched()) {
-      const size_t lo_off = emit_wreg32(prog, base_off, words[0], false, true, false, pred);
+      const size_t lo_off = emit_wreg32(prog, base_off, words[0], false, true, false, wreg_pred);
       const size_t hi_off = emit_wreg32(prog, static_cast<uint16_t>(base_off + 4u),
-                                        words[1], false, true, false, pred);
+                                        words[1], false, true, false, wreg_pred);
       addr_patches.push_back(AddrPatchTarget{
           td.addr.patch_id, td.addr.patch_offset, lo_off, hi_off,
           detail::PatchBlobKind::Tpc});
-      emit_wregs_pred(prog, static_cast<uint16_t>(base_off + 8u), words + 2u,
-                      kNumWords - 2u, pred, /*first_eb=*/false);
+      if (shadow != nullptr) {
+        shadow->tensor_valid[t][0] = false;
+        shadow->tensor_valid[t][1] = false;
+        emit_delta_wregs(prog, static_cast<uint16_t>(base_off + 8u), words + 2u,
+                         kNumWords - 2u, shadow->tensor_val[t].data() + 2u,
+                         shadow->tensor_valid[t].data() + 2u, wreg_pred);
+      } else {
+        emit_wregs_pred(prog, static_cast<uint16_t>(base_off + 8u), words + 2u,
+                        kNumWords - 2u, wreg_pred, /*first_eb=*/false);
+      }
+    } else if (shadow != nullptr) {
+      emit_delta_wregs(prog, base_off, words, kNumWords,
+                       shadow->tensor_val[t].data(), shadow->tensor_valid[t].data(), wreg_pred);
     } else {
-      emit_wregs_pred(prog, base_off, words, kNumWords, pred, /*first_eb=*/false);
+      emit_wregs_pred(prog, base_off, words, kNumWords, wreg_pred, /*first_eb=*/false);
     }
   }
 
   // 2. Point qm_sync_object.addr (0xBAE0) at DCORE0 WA SOB 8184 without touching 0xBADC
-  //    (Gaudi2 Pitfall #1: SCAL initializes 0xBADC once and Dynamic-WD relies on it).
+  //    (Gaudi2 Pitfall #2: SCAL initializes 0xBADC once and Dynamic-WD relies on it).
   const uint32_t wa_addr_lo = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
-  emit_wreg32(prog, static_cast<uint16_t>(kTpcQmSyncObjOff + 4u), wa_addr_lo,
-              /*swtc=*/false, /*mb=*/true, /*eb=*/false, pred);
+  if (shadow == nullptr || !shadow->wa_sob_valid || shadow->wa_sob_val != wa_addr_lo) {
+    emit_wreg32(prog, static_cast<uint16_t>(kTpcQmSyncObjOff + 4u), wa_addr_lo,
+                /*swtc=*/false, /*mb=*/true, /*eb=*/false, 0u);
+    if (shadow != nullptr) {
+      shadow->wa_sob_val = wa_addr_lo;
+      shadow->wa_sob_valid = true;
+    }
+  }
 
   // 3. Write TPC non-tensor descriptor (ISA, 5D TID base/size, kernel_config, SRFs).
   gaudi2::block_tpc_non_tensor_descriptor desc{};
@@ -1150,16 +1238,39 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
       offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf[0]) / 4u;
   const auto* desc_words = reinterpret_cast<const uint32_t*>(&desc);
   if (!any_srf_patched) {
-    emit_wregs_pred(prog, kTpcQmDescOff, desc_words,
-                    kSrfWord0 + op.tpc_params.srfs.size(), pred, /*first_eb=*/false);
+    if (shadow != nullptr) {
+      emit_delta_wregs(prog, kTpcQmDescOff, desc_words,
+                       kSrfWord0 + op.tpc_params.srfs.size(),
+                       shadow->desc_val.data(), shadow->desc_valid.data(), wreg_pred);
+    } else {
+      emit_wregs_pred(prog, kTpcQmDescOff, desc_words,
+                      kSrfWord0 + op.tpc_params.srfs.size(), wreg_pred, /*first_eb=*/false);
+    }
   } else {
-    emit_wregs_pred(prog, kTpcQmDescOff, desc_words, kSrfWord0, pred, /*first_eb=*/false);
+    if (shadow != nullptr) {
+      emit_delta_wregs(prog, kTpcQmDescOff, desc_words, kSrfWord0,
+                       shadow->desc_val.data(), shadow->desc_valid.data(), wreg_pred);
+    } else {
+      emit_wregs_pred(prog, kTpcQmDescOff, desc_words, kSrfWord0, wreg_pred, /*first_eb=*/false);
+    }
     for (size_t s = 0u; s < op.tpc_params.srfs.size(); ++s) {
       const uint16_t reg = static_cast<uint16_t>(kTpcQmDescOff + (kSrfWord0 + s) * 4u);
-      const size_t val_off =
-          emit_wreg32(prog, reg, desc_words[kSrfWord0 + s], false, true, false, pred);
+      const size_t widx = kSrfWord0 + s;
       if (op.tpc_params.srfs[s].is_patched()) {
+        const size_t val_off = emit_wreg32(prog, reg, desc_words[widx], false, true, false, wreg_pred);
         srf_patches.push_back(SrfPatchTarget{op.tpc_params.srfs[s].patch_id, val_off});
+        if (shadow != nullptr) shadow->desc_valid[widx] = false;
+      } else if (shadow == nullptr || !shadow->desc_valid[widx] ||
+                 shadow->desc_val[widx] != desc_words[widx]) {
+        (void)emit_wreg32(prog, reg, desc_words[widx], false, true, false, wreg_pred);
+        if (shadow != nullptr) {
+          if (wreg_pred == 0u) {
+            shadow->desc_val[widx] = desc_words[widx];
+            shadow->desc_valid[widx] = true;
+          } else {
+            shadow->desc_valid[widx] = false;
+          }
+        }
       }
     }
   }
@@ -1197,10 +1308,21 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
                                const detail::MonRef* engine_mon,
                                const detail::SobRef* pipe_sobs,
                                const std::vector<detail::InlineSobWait>* inline_waits,
-                               int8_t signal_sob_slot,
+                               const std::array<uint16_t, detail::kStaticNumPipeSobs>& core_uncond_waited,
+                               int16_t signal_sob_slot,
                                bool is_last_act,
-                               bool emit_comp_signal) {
+                               bool emit_comp_signal,
+                               bool wreg_uncond,
+                               MmeRegShadow* shadow) {
   const uint8_t pred = op.predicate.pred_id;
+  const uint8_t wreg_pred = wreg_uncond ? 0u : pred;
+  if (inline_waits != nullptr) {
+    for (const auto& w : *inline_waits) {
+      if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
+        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
+      }
+    }
+  }
   if (need_pred_load && pred != 0u) {
     const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
     if (op.predicate.line.is_patched()) {
@@ -1214,9 +1336,11 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
     }
   }
 
-  if (inline_waits != nullptr && !inline_waits->empty()) {
+  if (inline_waits != nullptr) {
     for (const auto& w : *inline_waits) {
-      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
+      if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
+        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
+      }
     }
   }
 
@@ -1236,25 +1360,46 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
   desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
 
-  const size_t payload_off = emit_wreg_bulk(
-      prog, Gaudi2MmeDesc::kBaseRegOffset, desc.words.data(), Gaudi2MmeDesc::kNumDwords,
-      /*swtc=*/false, /*mb=*/true, /*eb=*/false, pred);
-
-  auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx) {
-    if (!ref.is_patched()) return;
-    const uint64_t core_addr = read_desc_u64(raw_desc, word_idx);
+  auto emit_mme_slice = [&](size_t w0, size_t count) {
+    const uint16_t off = static_cast<uint16_t>(Gaudi2MmeDesc::kBaseRegOffset + w0 * 4u);
+    if (shadow != nullptr) {
+      emit_delta_wregs(prog, off, desc.words.data() + w0, count,
+                       shadow->val.data() + w0, shadow->valid.data() + w0, wreg_pred);
+    } else {
+      emit_wregs_pred(prog, off, desc.words.data() + w0, count, wreg_pred, /*first_eb=*/false);
+    }
+  };
+  auto emit_mme_addr_pair = [&](const AddrRef& ref, size_t w0) {
+    if (!ref.is_patched()) {
+      emit_mme_slice(w0, 2u);
+      return;
+    }
+    const uint16_t off = static_cast<uint16_t>(Gaudi2MmeDesc::kBaseRegOffset + w0 * 4u);
+    const size_t lo_off = emit_wreg32(prog, off, desc.words[w0], false, true, false, wreg_pred);
+    const size_t hi_off = emit_wreg32(prog, static_cast<uint16_t>(off + 4u),
+                                      desc.words[w0 + 1u], false, true, false, wreg_pred);
+    if (shadow != nullptr) {
+      shadow->valid[w0] = false;
+      shadow->valid[w0 + 1u] = false;
+    }
+    const uint64_t core_addr = read_desc_u64(raw_desc, w0);
     const int64_t strip_delta = static_cast<int64_t>(core_addr - ref.addr);
     addr_patches.push_back(AddrPatchTarget{
         ref.patch_id,
         ref.patch_offset + strip_delta,
-        payload_off + word_idx * 4u,
-        payload_off + (word_idx + 1u) * 4u,
+        lo_off,
+        hi_off,
         detail::PatchBlobKind::Mme,
     });
   };
-  record_mme_patch(op.gemm_params.addr_c, 2u);
-  record_mme_patch(op.gemm_params.addr_a, 4u);
-  record_mme_patch(op.gemm_params.addr_b, 6u);
+
+  // MME_COMMIT copy_and_inc latches 0xB008..0xB2DC atomically; repeated tile/expert GEMMs
+  // shrink from 736 B down to 0-32 B even when A/B/C base addresses are patched!
+  emit_mme_slice(0u, 2u);
+  emit_mme_addr_pair(op.gemm_params.addr_c, 2u);
+  emit_mme_addr_pair(op.gemm_params.addr_a, 4u);
+  emit_mme_addr_pair(op.gemm_params.addr_b, 6u);
+  emit_mme_slice(8u, Gaudi2MmeDesc::kNumDwords - 8u);
 
   emit_wreg32(prog, kMmeCommitOff, kMmeCommitRegNormal,
               /*swtc=*/false, /*mb=*/true, /*eb=*/true, pred);
@@ -1422,6 +1567,16 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     for (size_t j = 0u; j < i; ++j) {
       if (static_pred_ops_have_hazard(ops[j], ops[i])) {
         sum.hazard_preds.push_back(j);
+        if (ops[i].predicate.active()) {
+          const detail::Interval pl_iv = detail::Interval::make(
+              ops[i].predicate.line, detail::kPredicateLineBytes);
+          for (const auto& wiv : ops[j].writes) {
+            if (wiv.overlaps_same_domain(pl_iv)) {
+              sum.pred_line_preds.push_back(j);
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -1461,14 +1616,55 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
     std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
+    std::array<std::array<uint16_t, detail::kStaticNumPipeSobs>, detail::kStaticNumTpcCores>
+        tpc_uncond_waited{};
+    std::array<std::array<uint16_t, detail::kStaticNumPipeSobs>, detail::kStaticNumMmeCores>
+        mme_uncond_waited{};
+    std::vector<TpcRegShadow> tpc_shadows(detail::kStaticNumTpcCores);
+    std::vector<MmeRegShadow> mme_shadows(detail::kStaticNumMmeCores);
 
+    // Hardware QMAN registers, predicates, and engine execution persist seamlessly across
+    // back-to-back Static-CQ chunks of the SAME epoch (Pitfall #24 zero-pred restore runs
+    // ONCE on the final chunk of each active group).
+    bool epoch_tpc_used_pred = false;
+    bool epoch_mme_used_pred = false;
     auto start_next_chunk = [&]() {
       if (!drafts.back().has_tpc && !drafts.back().has_mme) return;
       drafts.emplace_back();
-      tpc_pred_loaded.fill(false);
-      tpc_has_op.fill(false);
-      mme_pred_loaded.fill(false);
     };
+
+    // Precompute structural compile-time lookahead inside this epoch:
+    //   - TPC core `c`: whether the next op touching `c` uses the exact same kernel address
+    //     (if so, unconditional delta-WREG amortizes the descriptor; if alternating kernels,
+    //     predicated WREG lets QMAN drop all register writes in 1-2 cycles when skipped).
+    //   - MME: whether another MME op follows in this epoch.
+    const size_t ep_len = ep.op_end - ep.op_begin;
+    std::vector<uint32_t> tpc_next_same_mask(ep_len, 0u);
+    std::vector<bool> mme_has_next(ep_len, false);
+    {
+      std::array<uint64_t, detail::kStaticNumTpcCores> next_kaddr{};
+      std::array<bool, detail::kStaticNumTpcCores> has_next_tpc{};
+      bool seen_mme = false;
+      for (size_t idx = ep.op_end; idx-- > ep.op_begin;) {
+        const size_t rel = idx - ep.op_begin;
+        if (!ops[idx].is_mme) {
+          uint32_t same_m = 0u;
+          const uint32_t cm = summaries[idx].core_mask;
+          for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
+            if (((cm >> c) & 1u) == 0u) continue;
+            if (has_next_tpc[c] && next_kaddr[c] == ops[idx].tpc_kernel_addr) {
+              same_m |= (1u << c);
+            }
+            next_kaddr[c] = ops[idx].tpc_kernel_addr;
+            has_next_tpc[c] = true;
+          }
+          tpc_next_same_mask[rel] = same_m;
+        } else {
+          mme_has_next[rel] = seen_mme;
+          seen_mme = true;
+        }
+      }
+    }
 
     StaticPredSubSeg sub{};
     sub.num_pipe_sobs_used = ep.num_pipe_sobs_used;
@@ -1476,6 +1672,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
       const auto& op = ops[i];
       const auto& sp = dag.ops[i];
+      const size_t rel = i - ep.op_begin;
 
       if (!op.is_mme) {
         const auto& boxes = op_boxes[i];
@@ -1488,11 +1685,15 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               op.predicate.active() &&
               (!tpc_pred_loaded[cb.core_id] ||
                !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
+          const bool wreg_uncond =
+              !op.predicate.active() || (((tpc_next_same_mask[rel] >> cb.core_id) & 1u) != 0u);
+          TpcRegShadow dry_shadow = tpc_shadows[cb.core_id];
           build_static_tpc_qman(
               tmp, tmp_ap, tmp_sp, op, cb, wa_sob_addr, need_load, tpc_has_op[cb.core_id],
               pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
               pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-              sp.waits, sp.signal_sob_slot, sp.emit_comp_signal);
+              sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
+              wreg_uncond, &dry_shadow);
           const size_t after = drafts.back().tpc_progs[cb.core_id].size() + tmp.size();
           if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
               (drafts.back().tpc_progs[cb.core_id].size() > 0u &&
@@ -1510,17 +1711,27 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               op.predicate.active() &&
               (!tpc_pred_loaded[cb.core_id] ||
                !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
+          const bool wreg_uncond =
+              !op.predicate.active() || (((tpc_next_same_mask[rel] >> cb.core_id) & 1u) != 0u);
           build_static_tpc_qman(
               cur.tpc_progs[cb.core_id], cur.tpc_addr_patches[cb.core_id],
               cur.tpc_srf_patches[cb.core_id], op, cb, wa_sob_addr,
               need_load, tpc_has_op[cb.core_id],
               pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
               pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-              sp.waits, sp.signal_sob_slot, sp.emit_comp_signal);
+              sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
+              wreg_uncond, &tpc_shadows[cb.core_id]);
+          for (const auto& w : sp.waits) {
+            if (w.before_pred_load || !op.predicate.active()) {
+              tpc_uncond_waited[cb.core_id][w.sob_slot] =
+                  std::max(tpc_uncond_waited[cb.core_id][w.sob_slot], w.target);
+            }
+          }
           if (need_load) {
             tpc_pred_loaded[cb.core_id] = true;
             tpc_loaded_pred[cb.core_id] = op.predicate.line;
             cur.tpc_used_pred = true;
+            epoch_tpc_used_pred = true;
           }
           tpc_has_op[cb.core_id] = true;
         }
@@ -1543,27 +1754,25 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
           const bool is_first_act = (a == 0u);
           const bool is_last_act = (a + 1u == op.mme_acts.size());
+          const bool wreg_uncond =
+              !op.predicate.active() || !is_last_act || mme_has_next[rel];
           bool overflows = false;
           for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            std::vector<uint8_t> tmp;
+            std::vector<AddrPatchTarget> tmp_ap;
             const bool need_load =
                 op.predicate.active() &&
                 (!mme_pred_loaded[core] ||
                  !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-            constexpr size_t kMmeActBytes =
-                sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc) +
-                sizeof(gaudi2::packet_wreg32);
-            const size_t wait_bytes =
-                is_first_act ? (sp.waits.size() * (sizeof(gaudi2::packet_msg_long) +
-                                                   sizeof(gaudi2::packet_fence)))
-                             : 0u;
-            const size_t comp_bytes =
-                (is_last_act && sp.signal_sob_slot >= 0 && sp.emit_comp_signal)
-                    ? sizeof(gaudi2::packet_msg_long)
-                    : 0u;
-            const size_t need_bytes =
-                kMmeActBytes + wait_bytes + comp_bytes +
-                (need_load ? sizeof(gaudi2::packet_load_and_exe) : 0u);
-            const size_t after = drafts.back().mme_progs[core].size() + need_bytes;
+            MmeRegShadow dry_shadow = mme_shadows[core];
+            build_static_mme_act_qman(
+                tmp, tmp_ap, op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
+                pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
+                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                is_first_act ? &sp.waits : nullptr,
+                mme_uncond_waited[core],
+                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal, wreg_uncond, &dry_shadow);
+            const size_t after = drafts.back().mme_progs[core].size() + tmp.size();
             if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
                 (drafts.back().mme_progs[core].size() > 0u &&
                  after > detail::kStaticChunkFlushBytes)) {
@@ -1586,11 +1795,22 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                 pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
                 pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
                 is_first_act ? &sp.waits : nullptr,
-                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal);
+                mme_uncond_waited[core],
+                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal,
+                wreg_uncond, &mme_shadows[core]);
+            if (is_first_act) {
+              for (const auto& w : sp.waits) {
+                if (w.before_pred_load || !op.predicate.active()) {
+                  mme_uncond_waited[core][w.sob_slot] =
+                      std::max(mme_uncond_waited[core][w.sob_slot], w.target);
+                }
+              }
+            }
             if (need_load) {
               mme_pred_loaded[core] = true;
               mme_loaded_pred[core] = op.predicate.line;
               cur.mme_used_pred = true;
+              epoch_mme_used_pred = true;
             }
           }
           cur.has_mme = true;
@@ -1646,17 +1866,21 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       ch.has_tpc = dr.has_tpc;
       ch.has_mme = dr.has_mme;
       if (dr.has_tpc) {
+        const bool is_last_tpc = (static_cast<int64_t>(c) == last_tpc_c);
         append_static_group_chunk_into_blob(
             dr.tpc_progs, dr.tpc_addr_patches, dr.tpc_srf_patches,
-            seg_done_sob_mmio, zero_pred_va, dr.tpc_used_pred,
-            /*emit_done_signal=*/(static_cast<int64_t>(c) == last_tpc_c),
+            seg_done_sob_mmio, zero_pred_va,
+            /*restore_predicates=*/(is_last_tpc && epoch_tpc_used_pred),
+            /*emit_done_signal=*/is_last_tpc,
             sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
       }
       if (dr.has_mme) {
+        const bool is_last_mme = (static_cast<int64_t>(c) == last_mme_c);
         append_static_group_chunk_into_blob(
             dr.mme_progs, dr.mme_addr_patches, dr.mme_srf_patches,
-            seg_done_sob_mmio, zero_pred_va, dr.mme_used_pred,
-            /*emit_done_signal=*/(static_cast<int64_t>(c) == last_mme_c),
+            seg_done_sob_mmio, zero_pred_va,
+            /*restore_predicates=*/(is_last_mme && epoch_mme_used_pred),
+            /*emit_done_signal=*/is_last_mme,
             sub.mme_code_cpu, ch.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
       }
       sub.chunks.push_back(std::move(ch));

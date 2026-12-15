@@ -3041,8 +3041,19 @@ int main() {
       }
       const auto dag = plan_static_pred_inline_dag(pipe);
       CHECK(dag.epochs.size() == 1u);
-      CHECK(dag.epochs[0].num_pipe_sobs_used == kStaticNumInvariantSobs);
-      CHECK(dag.ops[0].signal_sob_slot >= 0 && dag.ops[0].emit_comp_signal);
+      CHECK(dag.epochs[0].num_pipe_sobs_used == 95u);
+      // Dedicated 1-SOB-per-producer: zero SOB sharing across producers!
+      std::vector<uint8_t> seen_slots(kStaticNumPipeSobs, 0u);
+      for (const auto& sp : dag.ops) {
+        if (sp.signal_sob_slot >= 0) {
+          CHECK(seen_slots[static_cast<size_t>(sp.signal_sob_slot)] == 0u);
+          seen_slots[static_cast<size_t>(sp.signal_sob_slot)] = 1u;
+        }
+      }
+      // Same-pred producer gather(0) -> MME(0) has NO cross-pred consumers, so emit_comp_signal==false!
+      CHECK(dag.ops[0].signal_sob_slot == 0 && !dag.ops[0].emit_comp_signal);
+      // Cross-pred producer MME(0) -> gather(2) (WAR) MUST emit comp_pred_id!
+      CHECK(dag.ops[1].signal_sob_slot == 1 && dag.ops[1].emit_comp_signal);
       CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
       CHECK(dag.ops[2].waits.size() == 1u && dag.ops[2].waits[0].target == 2u);
     }
@@ -3068,10 +3079,68 @@ int main() {
       const auto dag = plan_static_pred_inline_dag(ops);
       CHECK(dag.epochs.size() == 2u);
       CHECK(dag.ops[0].epoch_id == 0u && dag.ops[1].epoch_id == 0u && dag.ops[2].epoch_id == 1u);
-      CHECK(dag.ops[0].signal_sob_slot == static_cast<int8_t>(kStaticNumInvariantSobs));
+      CHECK(dag.ops[0].signal_sob_slot == 0);
       CHECK(!dag.ops[0].emit_comp_signal);
       CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
       CHECK(dag.ops[2].waits.empty());
+    }
+    //    (c) Predicate-line producer owns its own exclusive SOB (slot 0, target=1), never shared
+    //        with later data producers, and transitive same-pred pruning keeps waits minimal!
+    {
+      std::vector<StaticPredOpSummary> pipe;
+      // Op 0: 1-core unconditional pred_prep -> slot 0, target 1.
+      {
+        StaticPredOpSummary prep{};
+        prep.is_tpc = true; prep.core_mask = 0x1u; prep.signal_delta = 1u;
+        pipe.push_back(prep);
+      }
+      // 3 stages of (gather, MME, reduce) sharing single SRAM slot.
+      for (uint32_t t = 0u; t < 3u; ++t) {
+        const uint8_t p = static_cast<uint8_t>(3u + 2u * t);
+        const PredicateRef pr(AddrRef(0x10000ull), p, static_cast<uint8_t>(p + 1u));
+        const size_t g_idx = pipe.size();
+        StaticPredOpSummary g{};
+        g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr;
+        g.hazard_preds.push_back(0u);
+        g.pred_line_preds.push_back(0u);
+        for (uint32_t pt = 0u; pt < t; ++pt) {
+          g.hazard_preds.push_back(1u + pt * 3u + 0u);  // gather(pt) - pruned by reduce(pt)!
+          g.hazard_preds.push_back(1u + pt * 3u + 1u);  // MME(pt)    - pruned by reduce(pt)!
+          g.hazard_preds.push_back(1u + pt * 3u + 2u);  // reduce(pt) - kept!
+        }
+        pipe.push_back(g);
+
+        StaticPredOpSummary m{};
+        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
+        m.hazard_preds.push_back(0u);
+        m.pred_line_preds.push_back(0u);
+        m.hazard_preds.push_back(g_idx);
+        pipe.push_back(m);
+
+        StaticPredOpSummary r{};
+        r.is_tpc = true; r.core_mask = 0xFFFFu; r.signal_delta = 16u; r.predicate = pr;
+        r.hazard_preds.push_back(0u);
+        r.pred_line_preds.push_back(0u);
+        r.hazard_preds.push_back(g_idx + 1u);
+        pipe.push_back(r);
+      }
+      const auto dag = plan_static_pred_inline_dag(pipe);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.ops[0].signal_sob_slot == 0);
+      CHECK(dag.ops[4].signal_sob_slot > 0 && dag.ops[4].signal_sob_slot != dag.ops[0].signal_sob_slot);
+      // Same-pred gather/MME omit comp_pred_id (pruned by reduce!); cross-pred reduce emits it!
+      CHECK(!dag.ops[1].emit_comp_signal && !dag.ops[2].emit_comp_signal && dag.ops[3].emit_comp_signal);
+      // Op 5 = stage 1 MME waits on slot 0 (target=1, before_pred_load) AND Op 4's exclusive slot (target=24, after pred).
+      bool saw_before_1 = false;
+      bool saw_after_24 = false;
+      for (const auto& w : dag.ops[5].waits) {
+        if (w.sob_slot == 0u && w.before_pred_load && w.target == 1u) saw_before_1 = true;
+        if (w.sob_slot == static_cast<uint8_t>(dag.ops[4].signal_sob_slot) &&
+            !w.before_pred_load && w.target == 24u) {
+          saw_after_24 = true;
+        }
+      }
+      CHECK(saw_before_1 && saw_after_24);
     }
   }
 

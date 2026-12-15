@@ -19,14 +19,14 @@ namespace gaudirt::detail {
 
 inline constexpr uint32_t kStaticNumTpcCores = 24u;
 inline constexpr uint32_t kStaticNumMmeCores = 2u;
-inline constexpr uint32_t kStaticNumPipeSobs = 8u;
-inline constexpr uint32_t kStaticNumInvariantSobs = 4u;  // slots 0..3: pred==0 or comp_pred!=0
-inline constexpr uint32_t kStaticNumSamePredSobs = 4u;   // slots 4..7: dedicated same-(line,pred)
+// Exclusive 1-SOB-per-signaling-producer pool inside ComputeDcore0 (all 128 SOBs live
+// in a single 2048-SOB monitor group, avoiding ComputeDcore2 SFG firmware interference
+// and eliminating all out-of-order comp_pred SOB sharing!).
+inline constexpr uint32_t kStaticNumPipeSobs = 128u;
 inline constexpr uint16_t kStaticPipeSobMaxVal = 30000u; // stay below 15-bit signed SOB cap (32767)
 inline constexpr size_t kStaticProgMaxBytes = 8191u;
 // Flush pipelined Static-CQ chunk before 8191B hardware cap (leaves room for largest MME/TPC op + epilogue).
-inline constexpr size_t kStaticChunkFlushBytes = 6800u;
-inline constexpr size_t kStaticMaxChunksPerEpoch = 8u;
+inline constexpr size_t kStaticChunkFlushBytes = 7600u;
 // Epilogue headroom per engine: 16B LOAD_AND_EXE restore + 16B MSG_LONG + 8B NOP + pad.
 inline constexpr size_t kStaticProgEpilogueReserve = 64u;
 inline constexpr size_t kPredicateLineBytes = 256u;
@@ -190,17 +190,20 @@ struct StaticPredOpSummary {
   PredicateRef predicate{};
   // Direct hazard predecessor indices (j < i) computed from buffer access overlap.
   std::vector<size_t> hazard_preds;
+  // Subset of hazard_preds that write this op's predicate.line (must wait unconditionally BEFORE LOAD_AND_EXE).
+  std::vector<size_t> pred_line_preds;
 };
 
 struct InlineSobWait {
   uint8_t sob_slot = 0;          // 0 .. kStaticNumPipeSobs - 1
   uint16_t target = 0;           // Cumulative SOB value >= target
+  bool before_pred_load = false; // True => emit unconditionally (pred=0) BEFORE PACKET_LOAD_AND_EXE
 };
 
 struct StaticPredOpSyncPlan {
-  uint32_t epoch_id = 0;         // Hard-barrier epoch (separate Scheduler ARC FENCE_WAIT)
-  int8_t signal_sob_slot = -1;   // >= 0 iff this op signals pipe_sob[signal_sob_slot]
-  bool emit_comp_signal = false; // True iff signal_sob_slot >= 0 and predicate uses comp_pred_id
+  uint32_t epoch_id = 0;          // Hard-barrier epoch (separate Scheduler ARC FENCE_WAIT)
+  int16_t signal_sob_slot = -1;   // >= 0 iff this op owns dedicated pipe_sob[signal_sob_slot]
+  bool emit_comp_signal = false;  // True iff a cross-predicate consumer waits on this producer
   std::vector<InlineSobWait> waits;
 };
 
@@ -229,183 +232,178 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
   out.ops.resize(n);
   if (n == 0u) return out;
 
-  // Assign hard-barrier epochs and inline SOB edges with guaranteed deadlock freedom:
-  //   - Invariant SOBs [0..3]: carry ops that ALWAYS emit their exact signal_delta
-  //     (either unconditional pred_id == 0 OR predicated with comp_pred_id != 0).
-  //     Any consumer (any predicate or unconditional) may safely wait on them.
-  //   - Dedicated same-pred SOBs [4..7]: each slot is bound exclusively to one
-  //     (line, pred_id) without complement; ONLY consumers with the exact same
-  //     (line, pred_id) may wait on that slot.
-  //   - Any cross-predicate hazard from a producer lacking comp_pred_id (or SOB
-  //     overflow / dedicated-slot exhaustion) opens a clean hard-barrier epoch.
+  // Assign hard-barrier epochs and dedicated 1-SOB-per-producer inline edges with
+  // mathematically airtight deadlock-freedom and zero out-of-order comp_pred interference:
+  //   - Every signaling producer j in an epoch owns its OWN exclusive pipe_sob[slot]
+  //     (never shared with any other producer k != j). Therefore no future skipped op's
+  //     comp_pred MSG_LONG can ever prematurely satisfy an earlier producer's consumer!
+  //   - Transitive wait pruning: if k (j < k < i) waits on j AND (!k.pred || same_pred(j, k))
+  //     AND i waits on k, then k's completion strictly happens-after j under ALL runtime
+  //     predicate outcomes, so i's direct data wait on j is redundant (pred_line_preds are
+  //     never pruned through predicated ops).
+  //   - A predicated producer j emits comp_pred_id ONLY when some non-pruned consumer i
+  //     has a different predicate (or is unconditional / pred_line_pred); pure same-pred
+  //     producers omit comp_pred_id entirely, saving LBW writes when skipped.
+  //   - Any cross-predicate hazard from a producer lacking comp_pred_id, or exhausting
+  //     kStaticNumPipeSobs (128) dedicated SOBs, opens a clean hard-barrier epoch.
   size_t epoch_start = 0u;
   uint32_t epoch_id = 0u;
 
   auto finalize_epoch_range = [&](size_t eb, size_t ee) {
-    // Track per-slot cumulative SOB totals and slot ownership within [eb, ee).
-    std::array<uint32_t, kStaticNumPipeSobs> sob_cum{};
-    uint32_t next_inv_slot = 0u;
-    std::array<bool, kStaticNumSamePredSobs> sp_used{};
-    std::array<PredicateRef, kStaticNumSamePredSobs> sp_pred{};
-    std::vector<uint16_t> op_sig_target(ee - eb, 0u);
-    std::vector<bool> op_needs_signal(ee - eb, false);
-
-    // First identify which ops in [eb, ee) actually have a cross-engine / cross-core
-    // hazard consumer in [eb, ee).
+    const size_t len = ee - eb;
+    // 1. Compute safe happens-before reachability within [eb, ee):
+    //    Edge (u -> v) holds iff u is a hazard predecessor of v AND
+    //    (!ops[v].predicate.active() || same_predicate_ref(ops[u].predicate, ops[v].predicate)).
+    //    (For same-pred (u, v): pred==1 => v waits for u before completing; pred==0 => neither runs.)
+    std::vector<std::vector<uint8_t>> reach(len, std::vector<uint8_t>(len, 0u));
     for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
       for (size_t j : ops[i].hazard_preds) {
         if (j < eb) continue;
-        if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
-        op_needs_signal[j - eb] = true;
+        const size_t uj = j - eb;
+        if (!ops[i].predicate.active() ||
+            same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+          reach[uj][vi] = 1u;
+          for (size_t x = 0u; x < uj; ++x) {
+            if (reach[x][uj]) reach[x][vi] = 1u;
+          }
+        }
       }
     }
 
-    auto find_or_alloc_same_pred_slot = [&](const PredicateRef& pr) -> int {
-      for (uint32_t k = 0u; k < kStaticNumSamePredSobs; ++k) {
-        if (sp_used[k] && same_predicate_ref(sp_pred[k], pr)) {
-          return static_cast<int>(kStaticNumInvariantSobs + k);
-        }
-      }
-      for (uint32_t k = 0u; k < kStaticNumSamePredSobs; ++k) {
-        if (!sp_used[k]) {
-          sp_used[k] = true;
-          sp_pred[k] = pr;
-          return static_cast<int>(kStaticNumInvariantSobs + k);
-        }
-      }
-      return -1;
+    // 2. Collect minimal non-redundant waits per consumer and mark required producers.
+    std::vector<std::vector<size_t>> before_deps(len);
+    std::vector<std::vector<size_t>> after_deps(len);
+    std::vector<bool> op_needs_signal(len, false);
+    std::vector<bool> op_needs_comp(len, false);
+
+    auto add_unique = [](std::vector<size_t>& v, size_t val) {
+      if (std::find(v.begin(), v.end(), val) == v.end()) v.push_back(val);
     };
 
-    uint32_t max_sob_used = 0u;
     for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
+      // 2a. Unconditional pred_line waits (never pruned through predicated ops).
+      for (size_t j : ops[i].pred_line_preds) {
+        if (j < eb) continue;
+        if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
+        add_unique(before_deps[vi], j);
+        op_needs_signal[j - eb] = true;
+        if (ops[j].predicate.active()) op_needs_comp[j - eb] = true;
+      }
+      // 2b. Pruned data-dependency waits.
+      for (size_t j : ops[i].hazard_preds) {
+        if (j < eb) continue;
+        if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
+        if (std::find(before_deps[vi].begin(), before_deps[vi].end(), j) !=
+            before_deps[vi].end()) {
+          continue;
+        }
+        const size_t uj = j - eb;
+        bool redundant = false;
+        for (size_t k : ops[i].hazard_preds) {
+          if (k <= j || k >= i) continue;
+          if (reach[uj][k - eb]) {
+            redundant = true;
+            break;
+          }
+        }
+        if (redundant) continue;
+        add_unique(after_deps[vi], j);
+        op_needs_signal[uj] = true;
+        if (ops[j].predicate.active() &&
+            !same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+          op_needs_comp[uj] = true;
+        }
+      }
+    }
+
+    // 3. Assign one exclusive SOB slot to each signaling producer in [eb, ee).
+    uint32_t next_slot = 0u;
+    for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
       auto& sp = out.ops[i];
       sp.epoch_id = epoch_id;
       sp.signal_sob_slot = -1;
       sp.emit_comp_signal = false;
       sp.waits.clear();
 
-      // Merge consumer waits per SOB slot (keeping max target per slot).
-      std::array<uint16_t, kStaticNumPipeSobs> max_wait{};
-      for (size_t j : ops[i].hazard_preds) {
-        if (j < eb) continue;
-        if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
-        const int8_t slot = out.ops[j].signal_sob_slot;
-        const uint16_t tgt = op_sig_target[j - eb];
-        if (slot >= 0 && tgt > max_wait[static_cast<size_t>(slot)]) {
-          max_wait[static_cast<size_t>(slot)] = tgt;
+      for (size_t j : before_deps[vi]) {
+        const int16_t slot = out.ops[j].signal_sob_slot;
+        if (slot >= 0) {
+          sp.waits.push_back(InlineSobWait{
+              static_cast<uint8_t>(slot), ops[j].signal_delta, /*before_pred_load=*/true});
         }
       }
-      for (uint32_t s = 0u; s < kStaticNumPipeSobs; ++s) {
-        if (max_wait[s] > 0u) {
-          sp.waits.push_back(InlineSobWait{static_cast<uint8_t>(s), max_wait[s]});
+      for (size_t j : after_deps[vi]) {
+        const int16_t slot = out.ops[j].signal_sob_slot;
+        if (slot >= 0) {
+          sp.waits.push_back(InlineSobWait{
+              static_cast<uint8_t>(slot), ops[j].signal_delta, /*before_pred_load=*/false});
         }
       }
 
-      if (op_needs_signal[i - eb]) {
-        int slot = -1;
-        bool use_comp = false;
-        if (!ops[i].predicate.active() || ops[i].predicate.has_complement()) {
-          slot = static_cast<int>(next_inv_slot % kStaticNumInvariantSobs);
-          ++next_inv_slot;
-          use_comp = ops[i].predicate.has_complement();
-        } else {
-          slot = find_or_alloc_same_pred_slot(ops[i].predicate);
-        }
-        sp.signal_sob_slot = static_cast<int8_t>(slot);
-        sp.emit_comp_signal = use_comp;
-        sob_cum[static_cast<size_t>(slot)] += ops[i].signal_delta;
-        op_sig_target[i - eb] = static_cast<uint16_t>(sob_cum[static_cast<size_t>(slot)]);
-        max_sob_used = std::max(max_sob_used, static_cast<uint32_t>(slot + 1));
+      if (op_needs_signal[vi]) {
+        sp.signal_sob_slot = static_cast<int16_t>(next_slot++);
+        sp.emit_comp_signal = op_needs_comp[vi];
       }
     }
 
-    out.epochs.push_back(StaticPredEpochSummary{eb, ee, max_sob_used});
+    out.epochs.push_back(StaticPredEpochSummary{eb, ee, next_slot});
     ++epoch_id;
   };
 
   // Partition into epochs greedily whenever an op cannot be inline-fenced inside current epoch.
-  std::array<uint32_t, kStaticNumPipeSobs> sim_cum{};
-  uint32_t sim_next_inv = 0u;
-  std::array<bool, kStaticNumSamePredSobs> sim_sp_used{};
-  std::array<PredicateRef, kStaticNumSamePredSobs> sim_sp_pred{};
+  uint32_t sim_sobs_used = 0u;
   std::vector<bool> sim_signaled(n, false);
-
-  auto reset_sim = [&]() {
-    sim_cum.fill(0u);
-    sim_next_inv = 0u;
-    sim_sp_used.fill(false);
-    sim_sp_pred.fill(PredicateRef{});
-  };
 
   for (size_t i = 0u; i < n; ++i) {
     bool must_split = false;
-    auto tmp_cum = sim_cum;
-    uint32_t tmp_next_inv = sim_next_inv;
-    auto tmp_sp_used = sim_sp_used;
-    auto tmp_sp_pred = sim_sp_pred;
+    uint32_t tmp_sobs_used = sim_sobs_used;
     std::vector<size_t> new_producers;
-    for (size_t j : ops[i].hazard_preds) {
-      if (j < epoch_start) continue;
-      if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
+
+    auto check_dep = [&](size_t j, bool force_invariant) {
+      if (j < epoch_start) return;
+      if (static_ops_same_single_tpc_core(ops[j], ops[i])) return;
       const auto& pj = ops[j].predicate;
       const auto& pi = ops[i].predicate;
       const bool j_invariant = !pj.active() || pj.has_complement();
-      if (!j_invariant && !same_predicate_ref(pj, pi)) {
+      if ((force_invariant || !same_predicate_ref(pj, pi)) && !j_invariant) {
         must_split = true;
-        break;
+        return;
+      }
+      if (ops[j].signal_delta > kStaticPipeSobMaxVal) {
+        must_split = true;
+        return;
       }
       if (!sim_signaled[j] &&
           std::find(new_producers.begin(), new_producers.end(), j) == new_producers.end()) {
-        new_producers.push_back(j);
-        if (j_invariant) {
-          const uint32_t slot = tmp_next_inv % kStaticNumInvariantSobs;
-          ++tmp_next_inv;
-          if (tmp_cum[slot] + ops[j].signal_delta > kStaticPipeSobMaxVal) {
-            must_split = true;
-            break;
-          }
-          tmp_cum[slot] += ops[j].signal_delta;
-        } else {
-          int found = -1;
-          for (uint32_t k = 0u; k < kStaticNumSamePredSobs; ++k) {
-            if (tmp_sp_used[k] && same_predicate_ref(tmp_sp_pred[k], pj)) {
-              found = static_cast<int>(k);
-              break;
-            }
-          }
-          if (found < 0) {
-            for (uint32_t k = 0u; k < kStaticNumSamePredSobs; ++k) {
-              if (!tmp_sp_used[k]) {
-                tmp_sp_used[k] = true;
-                tmp_sp_pred[k] = pj;
-                found = static_cast<int>(k);
-                break;
-              }
-            }
-            if (found < 0) {
-              must_split = true;
-              break;
-            }
-          }
-          const uint32_t slot = kStaticNumInvariantSobs + static_cast<uint32_t>(found);
-          if (tmp_cum[slot] + ops[j].signal_delta > kStaticPipeSobMaxVal) {
-            must_split = true;
-            break;
-          }
-          tmp_cum[slot] += ops[j].signal_delta;
+        if (tmp_sobs_used >= kStaticNumPipeSobs) {
+          must_split = true;
+          return;
         }
+        new_producers.push_back(j);
+        ++tmp_sobs_used;
+      }
+    };
+
+    for (size_t j : ops[i].pred_line_preds) {
+      check_dep(j, /*force_invariant=*/true);
+      if (must_split) break;
+    }
+    if (!must_split) {
+      for (size_t j : ops[i].hazard_preds) {
+        check_dep(j, /*force_invariant=*/false);
+        if (must_split) break;
       }
     }
 
     if (must_split) {
       finalize_epoch_range(epoch_start, i);
       epoch_start = i;
-      reset_sim();
+      sim_sobs_used = 0u;
     } else {
-      sim_cum = tmp_cum;
-      sim_next_inv = tmp_next_inv;
-      sim_sp_used = tmp_sp_used;
-      sim_sp_pred = tmp_sp_pred;
+      sim_sobs_used = tmp_sobs_used;
       for (size_t j : new_producers) sim_signaled[j] = true;
     }
   }

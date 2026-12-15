@@ -181,7 +181,7 @@ struct Stream::Impl {
 
   // Contiguous ticket list (pre-reserved to 64; moving into QuarantineSlot is noexcept & 0-alloc).
   std::vector<InflightTicket> inflight_tickets;
-  // One-time configuration guard for the 26 ComputeDcore2 inline Static-CQ fence monitors.
+  // One-time configuration guard for the 26 ComputeDcore0 inline Static-CQ fence monitors.
   bool static_pipe_mons_configured = false;
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
@@ -354,7 +354,7 @@ struct Stream::Impl {
   detail::MonRef ensure_gp_mon_d2() {
     auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
     if (!pq.hw_gp_mon_d2.valid()) {
-      pq.hw_gp_mon_d2 = dev.impl().sync_pool().alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+      pq.hw_gp_mon_d2 = dev.impl().sync_pool().alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
     }
     return pq.hw_gp_mon_d2;
   }
@@ -1206,7 +1206,8 @@ struct Stream::Impl {
         std::atomic_thread_fence(std::memory_order_release);
       }
 
-      const uint32_t need_ccb = static_cast<uint32_t>(1024u + sub.chunks.size() * 64u);
+      const uint32_t need_ccb = static_cast<uint32_t>(
+          1024u + sub.num_pipe_sobs_used * 16u + sub.chunks.size() * 64u);
       ensure_ccb_space(need_ccb, flush_cb, flush_ctx);
       const uint32_t ccb_pi_start = pi;
 
