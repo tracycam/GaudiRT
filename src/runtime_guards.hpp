@@ -733,4 +733,52 @@ inline void compute_edma_box_offsets(
   }
 }
 
+// Pure-host linear EDMA dynamic work-descriptor geometry & empty-op completion contract.
+// For `actual_bytes > 0`, mirrors `compute_edma_box_offsets` across all 5 EDMA compute engines.
+// For `actual_bytes == 0`, sets `grid_size0 = 0`, `box_size0 = 1`, `box_offset = {0,1,2,3,4}`
+// so every engine satisfies `box_offset[e] >= grid_size0` (zero bytes transferred) while
+// preserving `EDMA_OP_MEMCPY_LINEAR`, `sig_inc_value = 1`, and Virtual SOB dependencies.
+struct EdmaBytesPatchTarget {
+  uint32_t patch_id = 0;
+  uint32_t max_bytes = 0;
+  size_t wd_byte_offset = 0;  // byte offset of `edma_wd_ctxt_t` inside `dynamic_wds`
+};
+
+struct EdmaLinearWdDims {
+  uint32_t grid_size0 = 0;
+  uint32_t box_size0 = 1;
+  std::array<uint32_t, kEdmaComputeEngines> box_offset{0u, 1u, 2u, 3u, 4u};
+};
+
+inline EdmaLinearWdDims compute_edma_linear_wd_dims(uint32_t actual_bytes) {
+  EdmaLinearWdDims d{};
+  if (actual_bytes == 0u) {
+    d.grid_size0 = 0u;
+    d.box_size0 = 1u;
+    for (uint32_t e = 0u; e < kEdmaComputeEngines; ++e) {
+      d.box_offset[e] = e;
+    }
+    return d;
+  }
+  EdmaOpPlan tmp{};
+  tmp.row_bytes = actual_bytes;
+  tmp.rows = 1u;
+  tmp.is_2d = false;
+  std::array<uint32_t, kEdmaComputeEngines> dst_off{};
+  d.grid_size0 = actual_bytes;
+  compute_edma_box_offsets(tmp, d.box_size0, d.box_offset, dst_off);
+  return d;
+}
+
+inline void validate_edma_bytes_update(size_t actual_bytes,
+                                       uint32_t max_bytes,
+                                       uint32_t patch_id) {
+  if (actual_bytes > static_cast<size_t>(max_bytes)) {
+    throw std::invalid_argument(
+        "GraphExec::set_edma_bytes(): actual_bytes (" + std::to_string(actual_bytes) +
+        ") exceeds captured max_bytes (" + std::to_string(max_bytes) +
+        ") for PatchSlot " + std::to_string(patch_id));
+  }
+}
+
 }  // namespace gaudirt::detail

@@ -139,6 +139,23 @@ class GraphExec {
   void set_srf_f32(const SrfArg& param, float new_val) {
     set_srf_f32(param.slot(), new_val);
   }
+  // Atomically updates an EdmaBytes PatchSlot to `actual_bytes` in [0, max_bytes].
+  // When `actual_bytes == 0`, transfers 0 bytes while preserving exact Virtual SOB signaling.
+  void set_edma_bytes(PatchSlot slot, size_t actual_bytes);
+  void set_edma_bytes(const EdmaBytesArg& param, size_t actual_bytes) {
+    set_edma_bytes(param.slot(), actual_bytes);
+  }
+  // Atomically updates a CommSlices PatchSlot (`send_counts[0..world_size-1]`, and optional
+  // `recv_counts[0..world_size-1]`; pass `nullptr` for `recv_counts` on AllGatherV/ReduceScatterV
+  // to mirror `send_counts`). Also updates any capture-linked local self-copy EdmaBytesSlot.
+  void set_comm_slices(PatchSlot slot,
+                       const size_t* send_counts,
+                       const size_t* recv_counts = nullptr);
+  void set_comm_slices(const CommSliceArg& param,
+                       const size_t* send_counts,
+                       const size_t* recv_counts = nullptr) {
+    set_comm_slices(param.slot(), send_counts, recv_counts);
+  }
 
   // Launch entire graph onto a Compute stream.
   // The Stream retains GraphExec's internal device resources until completion.
@@ -178,6 +195,10 @@ class Graph {
   AddrRef param_addr(uint64_t initial_addr = 0);
   SrfArg param_srf(uint32_t initial_val = 0);
   SrfArg param_srf_f32(float initial_val = 0.0f);
+  EdmaBytesArg param_edma_bytes(size_t max_bytes);
+  CommSliceArg param_comm_slices(uint32_t world_size,
+                                 const size_t* max_send_counts,
+                                 const size_t* max_recv_counts = nullptr);
 
   // Record compute ops in program order (dependencies inferred automatically).
   void add_gemm(const GemmParams& params);
@@ -185,6 +206,7 @@ class Graph {
                const std::vector<TensorDesc>& tensors,
                const TpcLaunchParams& params);
   void add_edma_copy(AddrRef dst, AddrRef src, size_t bytes);
+  void add_edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes);
   void add_edma_copy_2d(const EdmaCopy2DParams& params);
 
   // Explicit full cross-engine hardware Virtual SOB barrier (escape hatch for indirect/aliased ops).

@@ -2669,6 +2669,152 @@ int main() {
     }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin) ===\n");
+  // ---------------------------------------------------------------------------
+  // B2.1: Parameterized Dynamic Graph Slots & Variable-Length RDMA Empty-Op Contracts
+  // ---------------------------------------------------------------------------
+  {
+    using namespace gaudirt::detail;
+
+    // 1. EdmaBytesSlot empty-op completion contract (actual_bytes == 0) & non-zero parity.
+    {
+      const EdmaLinearWdDims d0 = compute_edma_linear_wd_dims(0u);
+      CHECK(d0.grid_size0 == 0u);
+      CHECK(d0.box_size0 == 1u);
+      for (uint32_t e = 0u; e < kEdmaComputeEngines; ++e) {
+        CHECK(d0.box_offset[e] == e);
+        CHECK(d0.box_offset[e] >= d0.grid_size0);  // 0 bytes transferred on every engine
+      }
+
+      const uint32_t test_sizes[] = {1u, 127u, 128u, 639u, 640u, 4096u, 1'048'576u, 1024u * 1024u * 1024u};
+      for (uint32_t sz : test_sizes) {
+        const EdmaLinearWdDims d = compute_edma_linear_wd_dims(sz);
+        EdmaOpPlan p{};
+        p.row_bytes = sz;
+        p.rows = 1u;
+        p.is_2d = false;
+        uint32_t ref_span = 0u;
+        std::array<uint32_t, kEdmaComputeEngines> ref_src{}, ref_dst{};
+        compute_edma_box_offsets(p, ref_span, ref_src, ref_dst);
+        CHECK(d.grid_size0 == sz);
+        CHECK(d.box_size0 == ref_span);
+        for (uint32_t e = 0u; e < kEdmaComputeEngines; ++e) {
+          CHECK(d.box_offset[e] == ref_src[e]);
+        }
+      }
+
+      // Bounds validation: [0, max_bytes] accepted; max_bytes + 1 rejected.
+      validate_edma_bytes_update(0u, 4096u, 1u);
+      validate_edma_bytes_update(4096u, 4096u, 1u);
+      bool threw_edma_oob = false;
+      try {
+        validate_edma_bytes_update(4097u, 4096u, 1u);
+      } catch (const std::invalid_argument&) {
+        threw_edma_oob = true;
+      }
+      CHECK(threw_edma_oob);
+    }
+
+    // 2. Variable-length collective offsets & CommSlices update bounds.
+    {
+      const size_t counts[8] = {8192u, 0u, 128u, 0u, 0u, 256u, 0u, 0u};
+      size_t off[8]{}, len[8]{}, tot = 0u;
+      compute_var_byte_offsets(8u, counts, 2u, off, len, tot, "test_var_off");
+      CHECK(off[0] == 0u && len[0] == 16384u);
+      CHECK(off[1] == 16384u && len[1] == 0u);
+      CHECK(off[2] == 16384u && len[2] == 256u);
+      CHECK(off[5] == 16640u && len[5] == 512u);
+      CHECK(tot == 17152u);
+
+      // Zero round: all zeros valid, total_bytes == 0.
+      const size_t zeros[8]{};
+      compute_var_byte_offsets(8u, zeros, 4u, off, len, tot, "test_var_zero");
+      CHECK(tot == 0u);
+
+      // Overflow rejection.
+      const size_t bad[8] = {std::numeric_limits<size_t>::max(), 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+      bool threw_ovf = false;
+      try {
+        compute_var_byte_offsets(2u, bad, 2u, off, len, tot, "test_var_ovf");
+      } catch (const std::invalid_argument&) {
+        threw_ovf = true;
+      }
+      CHECK(threw_ovf);
+
+      // CommSlices update validation: [0, max] ok, > max throws.
+      const size_t max_s[8] = {1024u, 1024u, 512u, 512u, 0u, 0u, 0u, 0u};
+      const size_t max_r[8] = {1024u, 256u, 512u, 512u, 0u, 0u, 0u, 0u};
+      const size_t ok_s[8]  = {1024u, 0u, 256u, 0u, 0u, 0u, 0u, 0u};
+      const size_t ok_r[8]  = {0u, 256u, 0u, 512u, 0u, 0u, 0u, 0u};
+      validate_comm_slice_update(4u, max_s, max_r, ok_s, ok_r, "test_slice_ok");
+      validate_comm_slice_update(4u, max_s, max_s, ok_s, nullptr, "test_slice_mirror");
+      const size_t bad_r[8] = {0u, 257u, 0u, 0u, 0u, 0u, 0u, 0u};
+      bool threw_slice_oob = false;
+      try {
+        validate_comm_slice_update(4u, max_s, max_r, ok_s, bad_r, "test_slice_oob");
+      } catch (const std::invalid_argument&) {
+        threw_slice_oob = true;
+      }
+      CHECK(threw_slice_oob);
+    }
+
+    // 3. Variable-length RDMA WQE budget: all-zero, single-active-rank 8-way, sparse A2A_v, & overflow.
+    {
+      const int nlinks[8] = {3, 3, 3, 3, 3, 3, 3, 3};
+      const uint32_t wq[8] = {2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u};
+
+      // (a) All-zero round -> exp_p1 == 0 MUST succeed (Phase 0 RTR + LongSO contract!).
+      const size_t z[8]{};
+      CHECK(validate_static_variable_wqe_budget("test_zero", 0u, 8u, z, z, nlinks, wq) == 0ull);
+      CHECK(validate_static_variable_wqe_budget("test_zero", 7u, 8u, z, z, nlinks, wq) == 0ull);
+
+      // (b) Single-active-rank asymmetric 8-way AllGatherV (rank 0 has 16 MiB, ranks 1..7 have 0 B):
+      //     rank 0 TX to 7 peers (16 MiB striped across 3 links = 3 + 3 + 3 = 9 WQEs/peer -> 63 TX, 0 RX)
+      //     rank 1 RX from rank 0 only (0 TX, 9 RX)
+      size_t tx0[8]{}, rx0[8]{};
+      for (uint32_t p = 1u; p < 8u; ++p) tx0[p] = 16u * 1024u * 1024u;
+      const uint64_t exp_r0 = validate_static_variable_wqe_budget(
+          "test_agv_r0", 0u, 8u, tx0, rx0, nlinks, wq);
+      CHECK(exp_r0 == 7ull * count_striped_wqes(16u * 1024u * 1024u, 3));
+
+      size_t tx1[8]{}, rx1[8]{};
+      rx1[0] = 16u * 1024u * 1024u;
+      const uint64_t exp_r1 = validate_static_variable_wqe_budget(
+          "test_agv_r1", 1u, 8u, tx1, rx1, nlinks, wq);
+      CHECK(exp_r1 == count_striped_wqes(16u * 1024u * 1024u, 3));
+
+      // (c) Sparse AllToAllV: only rank 0 -> rank 1 sends 8 KiB; ranks 2..7 have exp_p1 == 0!
+      size_t a2a_tx0[8]{}, a2a_rx0[8]{};
+      a2a_tx0[1] = 8192u;
+      CHECK(validate_static_variable_wqe_budget("test_a2av_r0", 0u, 8u, a2a_tx0, a2a_rx0, nlinks, wq) == 3ull);
+      size_t a2a_tx1[8]{}, a2a_rx1[8]{};
+      a2a_rx1[0] = 8192u;
+      CHECK(validate_static_variable_wqe_budget("test_a2av_r1", 1u, 8u, a2a_tx1, a2a_rx1, nlinks, wq) == 3ull);
+      CHECK(validate_static_variable_wqe_budget("test_a2av_r2", 2u, 8u, z, z, nlinks, wq) == 0ull);
+
+      // (d) QP depth overflow rejected cleanly.
+      const uint32_t tiny_wq[8] = {8u, 8u, 8u, 8u, 8u, 8u, 8u, 8u};
+      bool threw_wq = false;
+      try {
+        (void)validate_static_variable_wqe_budget("test_wq_ovf", 0u, 8u, tx0, rx0, nlinks, tiny_wq);
+      } catch (const std::invalid_argument&) {
+        threw_wq = true;
+      }
+      CHECK(threw_wq);
+
+      // (e) 15-bit GP SOB overflow (> 32767 WQEs) rejected cleanly.
+      const uint32_t huge_wq[8] = {65536u, 65536u, 65536u, 65536u, 65536u, 65536u, 65536u, 65536u};
+      size_t huge_tx[8]{};
+      for (uint32_t p = 1u; p < 8u; ++p) huge_tx[p] = 16ull * 1024ull * 1024ull * 1024ull;
+      bool threw_sob = false;
+      try {
+        (void)validate_static_variable_wqe_budget("test_sob_ovf", 0u, 8u, huge_tx, rx0, nlinks, huge_wq);
+      } catch (const std::invalid_argument&) {
+        threw_sob = true;
+      }
+      CHECK(threw_sob);
+    }
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA) ===\n");
   return 0;
 }

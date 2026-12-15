@@ -358,6 +358,130 @@ inline void validate_static_collective_wqe_budget(
   }
 }
 
+// Compute checked packed byte offsets & lengths for a variable-length per-rank count array.
+inline void compute_var_byte_offsets(uint32_t world_size,
+                                     const size_t* counts,
+                                     size_t elem_bytes,
+                                     size_t out_off[8],
+                                     size_t out_len[8],
+                                     size_t& out_total_bytes,
+                                     const char* op_name) {
+  for (uint32_t r = 0u; r < 8u; ++r) {
+    out_off[r] = 0u;
+    out_len[r] = 0u;
+  }
+  out_total_bytes = 0u;
+  if (world_size < 2u || world_size > 8u) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": world_size must be in [2, 8]");
+  }
+  if (!counts) {
+    throw std::invalid_argument(std::string(op_name) + ": null counts pointer");
+  }
+  if (elem_bytes == 0u) {
+    throw std::invalid_argument(std::string(op_name) + ": unsupported element byte size");
+  }
+  size_t cur = 0u;
+  for (uint32_t r = 0u; r < world_size; ++r) {
+    if (counts[r] > std::numeric_limits<size_t>::max() / elem_bytes) {
+      throw std::invalid_argument(std::string(op_name) + ": rank count overflows byte size");
+    }
+    const size_t b = counts[r] * elem_bytes;
+    if (b > std::numeric_limits<size_t>::max() - cur) {
+      throw std::invalid_argument(std::string(op_name) + ": cumulative byte length overflows size_t");
+    }
+    out_off[r] = cur;
+    out_len[r] = b;
+    cur += b;
+  }
+  out_total_bytes = cur;
+}
+
+// Atomic pre-flight validator for CommSlices PatchSlot hot updates (rejects any count > max).
+inline void validate_comm_slice_update(uint32_t world_size,
+                                       const size_t max_send[8],
+                                       const size_t max_recv[8],
+                                       const size_t* new_send,
+                                       const size_t* new_recv,
+                                       const char* where) {
+  if (world_size < 2u || world_size > 8u) {
+    throw std::invalid_argument(std::string(where) + ": invalid world_size");
+  }
+  if (!new_send) {
+    throw std::invalid_argument(std::string(where) + ": send_counts must be non-null");
+  }
+  const size_t* eff_recv = new_recv ? new_recv : new_send;
+  for (uint32_t r = 0u; r < world_size; ++r) {
+    if (new_send[r] > max_send[r]) {
+      throw std::invalid_argument(
+          std::string(where) + ": send_counts[" + std::to_string(r) + "] (" +
+          std::to_string(new_send[r]) + ") exceeds captured max (" +
+          std::to_string(max_send[r]) + ")");
+    }
+    if (eff_recv[r] > max_recv[r]) {
+      throw std::invalid_argument(
+          std::string(where) + ": recv_counts[" + std::to_string(r) + "] (" +
+          std::to_string(eff_recv[r]) + ") exceeds captured max (" +
+          std::to_string(max_recv[r]) + ")");
+    }
+  }
+}
+
+// Static QP depth & 15-bit GP SOB validator for variable-length 1-phase collectives
+// (AllGatherV / ReduceScatterV / AllToAllV).
+// Explicitly allows `exp_p1 == 0` (idle rank / all-zero round: Phase 0 RTR still synchronizes
+// all ranks and LongSO still advances cleanly with zero data WQEs).
+inline uint64_t validate_static_variable_wqe_budget(
+    const char* op_name,
+    uint32_t rank,
+    uint32_t world_size,
+    const size_t tx_peer_bytes[8],
+    const size_t rx_peer_bytes[8],
+    const int peer_num_links[8],
+    const uint32_t peer_wq_size[8],
+    uint32_t max_wqe_bytes = kSuMaxWqeBytes) {
+  auto ceil_div_u64 = [](uint64_t num, uint64_t den) noexcept -> uint64_t {
+    return (num / den) + ((num % den) != 0ull ? 1ull : 0ull);
+  };
+  uint64_t p1_tx = 0ull, p1_rx = 0ull;
+  for (uint32_t p = 0u; p < world_size; ++p) {
+    if (p == rank) continue;
+    const int nlinks = peer_num_links[p];
+    const uint32_t wq_cap = peer_wq_size[p];
+    uint64_t link_wqes[3] = {1ull, 0ull, 0ull};  // Phase 0 RTR = 1 WQE on link 0
+    if (tx_peer_bytes[p] > 0u) {
+      size_t off[3]{}, len[3]{};
+      const int nl = stripe_bytes(tx_peer_bytes[p], nlinks, off, len);
+      for (int l = 0; l < nl; ++l) {
+        const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+        link_wqes[l] += nw;
+        p1_tx += nw;
+      }
+    }
+    if (rx_peer_bytes[p] > 0u) {
+      size_t off[3]{}, len[3]{};
+      const int nl = stripe_bytes(rx_peer_bytes[p], nlinks, off, len);
+      for (int l = 0; l < nl; ++l) {
+        p1_rx += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+      }
+    }
+    for (int l = 0; l < nlinks; ++l) {
+      if (wq_cap <= 4u || link_wqes[l] >= static_cast<uint64_t>(wq_cap - 4u)) {
+        throw std::invalid_argument(
+            std::string(op_name) + ": single collective requires more WQEs (" +
+            std::to_string(link_wqes[l]) + ") than QP depth (" +
+            std::to_string(wq_cap) + ")");
+      }
+    }
+  }
+  const uint64_t exp_p1 = p1_rx + p1_tx;
+  if (exp_p1 > 0x7FFFull) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": message exceeds 15-bit GP SOB WQE count");
+  }
+  return exp_p1;
+}
+
 // Static, allocation-free QP depth & 15-bit GP SOB validator for Broadcast(root).
 inline void validate_static_broadcast_wqe_budget(
     uint32_t rank,

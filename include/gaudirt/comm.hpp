@@ -149,6 +149,55 @@ class Comm {
                  DType dtype = DType::BF16,
                  uint32_t root = 0);
 
+  // Descriptor-driven variable-length AllGatherV (dtype-agnostic; zero max-size padding):
+  //   `counts[r]` = number of elements contributed by rank r (may be 0 for any subset of ranks).
+  //   `send` holds `counts[rank]` elements; `recv` holds `sum(counts)` packed elements ordered by rank.
+  //   Supports Compute streams and `comm.stream()` (when `comm.stream()`, peer transfers run
+  //   asynchronously via HW SOB; caller ensures local self-slice is placed if out-of-place).
+  void all_gather_v(Stream& stream,
+                    AddrRef send,
+                    AddrRef recv,
+                    const size_t* counts,
+                    DType dtype = DType::BF16);
+  void all_gather_v(Stream& stream,
+                    AddrRef send,
+                    AddrRef recv,
+                    const CommSliceArg& slices,
+                    DType dtype = DType::BF16);
+
+  // Descriptor-driven variable-length ReduceScatterV (strictly hardware In-NIC BF16 SUM):
+  //   `recv_counts[r]` = number of reduced elements owned by rank r (may be 0 for any subset).
+  //   `send` holds `sum(recv_counts)` packed elements; `recv` holds `recv_counts[rank]` elements.
+  //   Rejects unsupported dtype/ReduceOp fail-fast. Supports Compute streams and `comm.stream()`.
+  void reduce_scatter_v(Stream& stream,
+                        AddrRef send,
+                        AddrRef recv,
+                        const size_t* recv_counts,
+                        DType dtype = DType::BF16,
+                        ReduceOp op = ReduceOp::Sum);
+  void reduce_scatter_v(Stream& stream,
+                        AddrRef send,
+                        AddrRef recv,
+                        const CommSliceArg& slices,
+                        DType dtype = DType::BF16,
+                        ReduceOp op = ReduceOp::Sum);
+
+  // Descriptor-driven variable-length AllToAllV (dtype-agnostic; zero max-size padding):
+  //   `send_counts[p]` = elements sent from this rank to peer p (packed sequentially in `send`).
+  //   `recv_counts[p]` = elements received by this rank from peer p (packed sequentially in `recv`).
+  //   Requires disjoint out-of-place `send` / `recv`. Supports Compute streams and `comm.stream()`.
+  void all_to_all_v(Stream& stream,
+                    AddrRef send,
+                    AddrRef recv,
+                    const size_t* send_counts,
+                    const size_t* recv_counts,
+                    DType dtype = DType::BF16);
+  void all_to_all_v(Stream& stream,
+                    AddrRef send,
+                    AddrRef recv,
+                    const CommSliceArg& slices,
+                    DType dtype = DType::BF16);
+
   CommStats stats() const;
   void reset_stats();
 

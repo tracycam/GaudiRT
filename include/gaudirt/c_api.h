@@ -272,6 +272,32 @@ int32_t grt_capture_param_addr(grt_context_t* ctx,
                                uint64_t initial_addr,
                                grt_addr_t* out_param);
 
+typedef struct grt_patch_slot_t {
+  uint64_t graph_id;
+  uint32_t patch_id;
+  uint32_t reserved;
+} grt_patch_slot_t;
+
+int32_t grt_capture_param_srf(grt_context_t* ctx,
+                              uint32_t initial_val,
+                              grt_patch_slot_t* out_slot);
+
+int32_t grt_capture_param_edma_bytes(grt_context_t* ctx,
+                                     size_t max_bytes,
+                                     grt_patch_slot_t* out_slot);
+
+int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
+                                      grt_addr_t dst_addr,
+                                      grt_addr_t src_addr,
+                                      grt_patch_slot_t bytes_slot,
+                                      size_t max_bytes);
+
+int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
+                                      uint32_t world_size,
+                                      const size_t* max_send_counts,
+                                      const size_t* max_recv_counts,
+                                      grt_patch_slot_t* out_slot);
+
 int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph);
 
 void grt_capture_abort(grt_context_t* ctx);
@@ -287,6 +313,17 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
                                    grt_release_fn_t external_release_fn);
 
 int32_t grt_graph_set_addr(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr);
+
+int32_t grt_graph_set_srf(grt_graph_t* graph, grt_patch_slot_t slot, uint32_t new_val);
+
+int32_t grt_graph_set_edma_bytes(grt_graph_t* graph,
+                                 grt_patch_slot_t slot,
+                                 size_t actual_bytes);
+
+int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
+                                  grt_patch_slot_t slot,
+                                  const size_t* send_counts,
+                                  const size_t* recv_counts);
 
 uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param);
 
@@ -409,6 +446,36 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
                            grt_dtype_t dtype,
                            uint32_t root,
                            uint32_t on_comm_stream);
+
+// Descriptor-driven variable-length collectives (`counts` / `send_counts` / `recv_counts` have
+// `world_size` entries; zero-length edges and all-zero rounds preserve exact completion signals).
+// Pass `slice_slot.patch_id == 0` for static counts, or a valid `CommSlices` slot during Capture.
+int32_t grt_comm_all_gather_v(grt_comm_t* comm,
+                              grt_context_t* ctx,
+                              grt_addr_t send_addr,
+                              grt_addr_t recv_addr,
+                              const size_t* counts,
+                              grt_dtype_t dtype,
+                              uint32_t on_comm_stream,
+                              grt_patch_slot_t slice_slot);
+
+int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
+                                           grt_context_t* ctx,
+                                           grt_addr_t send_addr,
+                                           grt_addr_t recv_addr,
+                                           const size_t* recv_counts,
+                                           uint32_t on_comm_stream,
+                                           grt_patch_slot_t slice_slot);
+
+int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
+                              grt_context_t* ctx,
+                              grt_addr_t send_addr,
+                              grt_addr_t recv_addr,
+                              const size_t* send_counts,
+                              const size_t* recv_counts,
+                              grt_dtype_t dtype,
+                              uint32_t on_comm_stream,
+                              grt_patch_slot_t slice_slot);
 
 // =============================================================================
 // Zero-Stall Hardware Completion-Group Timestamp Profiler

@@ -62,6 +62,35 @@ enum class CommOpKind : uint8_t {
   AllGather = 2,
   AllToAll = 3,
   Broadcast = 4,
+  AllGatherV = 5,
+  ReduceScatterV = 6,
+  AllToAllV = 7,
+};
+
+inline constexpr bool is_variable_comm_op(CommOpKind kind) noexcept {
+  return kind == CommOpKind::AllGatherV ||
+         kind == CommOpKind::ReduceScatterV ||
+         kind == CommOpKind::AllToAllV;
+}
+
+struct CommSliceSlotData {
+  uint32_t world_size = 0;
+  std::array<size_t, 8> max_send_counts{};
+  std::array<size_t, 8> max_recv_counts{};
+  std::array<size_t, 8> cur_send_counts{};
+  std::array<size_t, 8> cur_recv_counts{};
+};
+
+struct LinkedCommSelfCopy {
+  uint32_t comm_slice_patch_id = 0;
+  uint32_t edma_bytes_patch_id = 0;
+  uint32_t src_addr_patch_id = 0;
+  uint32_t dst_addr_patch_id = 0;
+  AddrRef orig_send{};
+  AddrRef orig_recv{};
+  CommOpKind kind = CommOpKind::AllGatherV;
+  uint32_t rank = 0;
+  size_t elem_bytes = 0;
 };
 
 struct CommStep {
@@ -72,11 +101,14 @@ struct CommStep {
   AddrRef send{};
   AddrRef recv{};
   size_t count = 0;       // total elems (AllReduce/Broadcast) or per-rank shard elems (RS / AG / A2A)
-  size_t send_bytes = 0;  // exact byte span read by NIC on `send`
-  size_t recv_bytes = 0;  // exact byte span written by NIC on `recv`
+  size_t send_bytes = 0;  // exact byte span read by NIC on `send` (max span for *_v slots)
+  size_t recv_bytes = 0;  // exact byte span written by NIC on `recv` (max span for *_v slots)
   DType dtype = DType::BF16;
   ReduceOp op = ReduceOp::Sum;
   uint32_t root = 0;      // Root rank when kind == CommOpKind::Broadcast
+  uint32_t comm_slice_patch_id = 0;       // >0 iff bound to a hot-patchable CommSlices PatchSlot
+  std::array<size_t, 8> var_send_counts{};  // Static or max per-rank send counts (*_v ops)
+  std::array<size_t, 8> var_recv_counts{};  // Static or max per-rank recv counts (*_v ops)
   bool use_small_inbox = false;
   bool use_small_broadcast = false;
   uint8_t small_inbox_slot = 0;  // Fixed capture-time ring slot (0..kNumSyncSlots-1) -> 0 PatchSlots, 100% HBM descriptors!
@@ -127,6 +159,13 @@ struct StreamInternalAccess {
   static uint64_t comm_attached_graph_id(const Stream& comm_stream);
   static bool is_comm_capture_attached(const Stream& comm_stream);
   static void validate_capture_addr_ref(const Stream& compute_stream, const AddrRef& ref);
+  static void validate_capture_comm_slice_arg(const Stream& compute_stream,
+                                              const CommSliceArg& slices,
+                                              uint32_t expected_world_size);
+  static void validate_forked_comm_slice_arg(const Stream& comm_stream,
+                                             const CommSliceArg& slices,
+                                             uint32_t expected_world_size);
+  static void add_linked_comm_self_copy(Stream& compute_stream, LinkedCommSelfCopy link);
   static void join_comm_frontier_into_compute(Stream& compute_stream, Stream& comm_stream);
   static uint32_t next_comm_inbox_slot(Stream& compute_stream, const void* comm_identity);
   static void record_captured_comm_step(Stream& compute_stream, Stream& comm_stream, CommStep step);
@@ -185,6 +224,27 @@ struct CommInternalAccess {
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
   static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
+  static void validate_comm_v_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
+                                         CommOpKind kind,
+                                         uint64_t send_addr, uint64_t recv_addr,
+                                         const size_t* send_counts,
+                                         const size_t* recv_counts,
+                                         DType dtype, ReduceOp op,
+                                         bool require_registered);
+  static Event enqueue_comm_v_step_async(const std::shared_ptr<Comm::Impl>& impl,
+                                         CommOpKind kind,
+                                         uint64_t send_addr, uint64_t recv_addr,
+                                         const size_t* send_counts,
+                                         const size_t* recv_counts,
+                                         DType dtype, ReduceOp op,
+                                         const detail::LongSoRef* wait_refs,
+                                         size_t num_wait_refs,
+                                         bool* has_cached_peer_vas,
+                                         uint64_t* cached_peer_recv_vas,
+                                         bool allow_dynamic_va_exchange,
+                                         bool submit_now = true,
+                                         void (*flush_cb)(void*) = nullptr,
+                                         void* flush_ctx = nullptr);
   static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
                                 Stream& compute_stream,
                                 CommOpKind kind,
@@ -204,6 +264,9 @@ struct PackedEagerBatch {
 struct GraphInternalAccess {
   static uint64_t graph_id(const Graph& g);
   static void validate_addr_ref(const Graph& g, const AddrRef& ref);
+  static void validate_comm_slice_arg(const Graph& g, const CommSliceArg& slices,
+                                      uint32_t expected_world_size);
+  static void add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link);
   static int32_t seal_compute_segment(Graph& g);
   static std::vector<int32_t> compute_frontier(const Graph& g);
   static bool is_comm_launch_step(const Graph& g, int32_t step_idx);
@@ -221,10 +284,13 @@ enum class PatchSlotKind : uint8_t {
   None = 0,
   Addr = 1,
   Srf = 2,
+  EdmaBytes = 3,
+  CommSlices = 4,
 };
 
 using AddrPatchTarget = detail::AddrPatchTarget;
 using SrfPatchTarget = detail::SrfPatchTarget;
+using EdmaBytesPatchTarget = detail::EdmaBytesPatchTarget;
 
 struct InflightTicket {
   size_t host_lo = 0;  // [host_lo, host_hi) inside Stream's host_shared ring
@@ -377,6 +443,7 @@ struct PackedGraph {
   detail::HwWorkMetrics work{};
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
+  std::vector<EdmaBytesPatchTarget> edma_bytes_patches;
 };
 
 struct DispatchMeta {
@@ -421,6 +488,9 @@ struct GraphExec::Impl {
   //   - [Mme], [Tpc] -> single zero-PDMA host_shared Stream ring reservation per launch
   //   - [Edma]       -> hbm_shared Stream ring (only when non-empty)
   std::array<std::vector<uint8_t>, detail::kNumEngineBlobDomains> patched_blobs_cpu;
+  // Host copy of `dynamic_wds` ONLY when this segment contains an EdmaBytes PatchSlot
+  // (snapshotted into hbm_shared Stream ring alongside EDMA patched blobs at launch).
+  std::vector<uint8_t> dynamic_wds_cpu;
 
   DispatchMeta dispatch{};
   size_t num_mme_ops = 0;
@@ -432,6 +502,10 @@ struct GraphExec::Impl {
 
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
+  std::vector<EdmaBytesPatchTarget> edma_bytes_patches;
+  std::vector<uint32_t> edma_slot_max_bytes;      // indexed by patch_id (1-based)
+  std::vector<CommSliceSlotData> comm_slice_slots;  // indexed by patch_id (1-based)
+  std::vector<LinkedCommSelfCopy> linked_comm_self_copies;
   std::vector<detail::SlotOffsetBounds> addr_slot_bounds;  // indexed by patch_id (1-based)
   std::vector<detail::SlotAlignmentConstraint> addr_slot_aligns;  // indexed by patch_id (1-based)
   std::vector<PatchSlotKind> slot_kinds;   // indexed by patch_id (1-based)

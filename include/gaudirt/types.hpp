@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -121,6 +122,37 @@ struct SrfArg {
     std::memcpy(&bits, &v, sizeof(bits));
     return SrfArg(bits);
   }
+
+  constexpr bool is_patched() const { return patch_id != 0; }
+  constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
+};
+
+// Dynamic EDMA linear byte count argument (fixed or hot-patchable EdmaBytes PatchSlot).
+// Preserves exact GraphExec topology and Virtual SOB completion signaling for all
+// actual_bytes in [0, max_bytes] (including actual_bytes == 0).
+struct EdmaBytesArg {
+  size_t max_bytes = 0;       // Capture-time maximum byte capacity (<= 1 GiB)
+  uint64_t graph_id = 0;      // Owning Graph id when patched (0 if fixed)
+  uint32_t patch_id = 0;      // 0 = fixed; >0 = bound to EdmaBytes PatchSlot
+
+  constexpr EdmaBytesArg() = default;
+  constexpr EdmaBytesArg(size_t fixed_bytes) : max_bytes(fixed_bytes) {}
+  constexpr EdmaBytesArg(size_t max_b, uint64_t gid, uint32_t pid)
+      : max_bytes(max_b), graph_id(gid), patch_id(pid) {}
+
+  constexpr bool is_patched() const { return patch_id != 0; }
+  constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
+};
+
+// Dynamic variable-length collective split specification (fixed or hot-patchable CommSlices
+// PatchSlot). Preserves exact GraphExec topology, Phase 0 RTR consensus, and LongSO completion
+// signaling across all valid splits in [0, max_*_counts] (including empty edges / all-zero).
+struct CommSliceArg {
+  uint32_t world_size = 0;
+  std::array<size_t, 8> max_send_counts{};
+  std::array<size_t, 8> max_recv_counts{};
+  uint64_t graph_id = 0;
+  uint32_t patch_id = 0;
 
   constexpr bool is_patched() const { return patch_id != 0; }
   constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }

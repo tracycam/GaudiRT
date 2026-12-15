@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "comm/comm_protocol.hpp"
 #include "hw/dma_core_regs.h"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
@@ -326,6 +327,8 @@ struct TpcOpRec {
 struct EdmaOpRec {
   detail::EdmaOpPlan plan;
   detail::OpStamp wait;
+  uint32_t edma_bytes_patch_id = 0;
+  uint32_t edma_bytes_max = 0;
 };
 
 uint64_t read_desc_u64(const Gaudi2MmeDesc& d, size_t word_idx) {
@@ -825,6 +828,13 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
 
       const auto* wdp = reinterpret_cast<const uint8_t*>(&wd);
       out.dynamic_wds.insert(out.dynamic_wds.end(), wdp, wdp + sizeof(wd));
+      if (op.edma_bytes_patch_id != 0u) {
+        out.edma_bytes_patches.push_back(EdmaBytesPatchTarget{
+            op.edma_bytes_patch_id,
+            op.edma_bytes_max,
+            wd_off,
+        });
+      }
 
       eng_arc_cmd_sched_dma_t sdma{};
       sdma.cmd_type = ECB_CMD_SCHED_DMA;
@@ -871,7 +881,7 @@ std::vector<EdmaOpRec> build_edma_linear_ops(AddrRef dst, AddrRef src, size_t by
   auto plans = detail::plan_edma_linear_ops(dst, src, bytes);
   std::vector<EdmaOpRec> ops;
   ops.reserve(plans.size());
-  for (auto& pl : plans) ops.push_back(EdmaOpRec{pl, detail::OpStamp{}});
+  for (auto& pl : plans) ops.push_back(EdmaOpRec{pl, detail::OpStamp{}, 0u, 0u});
   return ops;
 }
 
@@ -883,7 +893,7 @@ std::vector<EdmaOpRec> build_edma_2d_ops(const EdmaCopy2DParams& p,
                                         src_span_out, dst_span_out);
   std::vector<EdmaOpRec> ops;
   ops.reserve(plans.size());
-  for (auto& pl : plans) ops.push_back(EdmaOpRec{pl, detail::OpStamp{}});
+  for (auto& pl : plans) ops.push_back(EdmaOpRec{pl, detail::OpStamp{}, 0u, 0u});
   return ops;
 }
 
@@ -1025,6 +1035,10 @@ struct Graph::Impl {
   std::vector<detail::SlotOffsetBounds> extra_addr_bounds{detail::SlotOffsetBounds{}};
   // Graph-wide per-PatchSlot congruence alignment constraints (require_aligned / try_require_aligned).
   std::vector<detail::SlotAlignmentConstraint> addr_slot_aligns{detail::SlotAlignmentConstraint{}};
+  // Per-PatchSlot metadata for EdmaBytes and CommSlices slots (1-based).
+  std::vector<uint32_t> edma_slot_max_bytes{0u};
+  std::vector<CommSliceSlotData> comm_slice_slots{CommSliceSlotData{}};
+  std::vector<LinkedCommSelfCopy> linked_comm_self_copies;
   // Graph-wide unconditional disjointness contracts declared via require_disjoint().
   // Owned by Graph::Impl (never tied to an ephemeral per-segment HazardEngine).
   std::vector<detail::UnorderedAliasPair> graph_disjoint_pairs;
@@ -1062,6 +1076,50 @@ struct Graph::Impl {
     if (slot_kinds[srf.patch_id] != PatchSlotKind::Srf) {
       throw std::invalid_argument(
           "PatchSlot used as SrfArg is not an SRF parameter");
+    }
+  }
+
+  void validate_edma_bytes_arg(const EdmaBytesArg& arg) const {
+    if (!arg.is_patched()) return;
+    if (arg.graph_id != graph_id || arg.patch_id >= slot_kinds.size()) {
+      throw std::invalid_argument(
+          "EdmaBytesArg PatchSlot does not belong to this Graph");
+    }
+    if (slot_kinds[arg.patch_id] != PatchSlotKind::EdmaBytes) {
+      throw std::invalid_argument(
+          "PatchSlot used as EdmaBytesArg is not an EdmaBytes parameter");
+    }
+    if (arg.max_bytes != static_cast<size_t>(edma_slot_max_bytes[arg.patch_id])) {
+      throw std::invalid_argument(
+          "EdmaBytesArg max_bytes does not match captured EdmaBytes PatchSlot");
+    }
+  }
+
+  void validate_comm_slice_arg(const CommSliceArg& arg, uint32_t expected_world_size) const {
+    if (!arg.is_patched()) return;
+    if (arg.graph_id != graph_id || arg.patch_id >= slot_kinds.size()) {
+      throw std::invalid_argument(
+          "CommSliceArg PatchSlot does not belong to this Graph");
+    }
+    if (slot_kinds[arg.patch_id] != PatchSlotKind::CommSlices) {
+      throw std::invalid_argument(
+          "PatchSlot used as CommSliceArg is not a CommSlices parameter");
+    }
+    const auto& sd = comm_slice_slots[arg.patch_id];
+    if (expected_world_size != 0u && sd.world_size != expected_world_size) {
+      throw std::invalid_argument(
+          "CommSliceArg world_size does not match Comm::world_size()");
+    }
+    if (arg.world_size != sd.world_size) {
+      throw std::invalid_argument(
+          "CommSliceArg world_size does not match captured CommSlices PatchSlot");
+    }
+    for (uint32_t r = 0u; r < sd.world_size; ++r) {
+      if (arg.max_send_counts[r] != sd.max_send_counts[r] ||
+          arg.max_recv_counts[r] != sd.max_recv_counts[r]) {
+        throw std::invalid_argument(
+            "CommSliceArg max counts do not match captured CommSlices PatchSlot");
+      }
     }
   }
 
@@ -1179,6 +1237,13 @@ struct Graph::Impl {
                          "Graph: Comm belongs to a different Device than previously recorded ops");
     validate_addr_ref(step.send);
     validate_addr_ref(step.recv);
+    if (step.comm_slice_patch_id != 0u) {
+      if (step.comm_slice_patch_id >= slot_kinds.size() ||
+          slot_kinds[step.comm_slice_patch_id] != PatchSlotKind::CommSlices) {
+        throw std::invalid_argument(
+            "Graph: CommStep references invalid CommSlices PatchSlot");
+      }
+    }
 
     std::vector<int32_t> clean_waits;
     clean_waits.reserve(step.wait_steps.size());
@@ -1196,6 +1261,9 @@ struct Graph::Impl {
     mark_addr_used(step.recv);
     mark_extra_addr_bounds(step.send);
     mark_extra_addr_bounds(step.recv);
+    if (step.comm_slice_patch_id != 0u) {
+      patch_required[step.comm_slice_patch_id] = 1u;
+    }
 
     RecordedSegment cseg{};
     cseg.kind = RecordedSegment::Kind::CommLaunch;
@@ -1299,6 +1367,15 @@ void GraphInternalAccess::validate_addr_ref(const Graph& g, const AddrRef& ref) 
   g.impl_->validate_addr_ref(ref);
 }
 
+void GraphInternalAccess::validate_comm_slice_arg(const Graph& g, const CommSliceArg& slices,
+                                                  uint32_t expected_world_size) {
+  g.impl_->validate_comm_slice_arg(slices, expected_world_size);
+}
+
+void GraphInternalAccess::add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link) {
+  g.impl_->linked_comm_self_copies.push_back(std::move(link));
+}
+
 int32_t GraphInternalAccess::seal_compute_segment(Graph& g) {
   return g.impl_->seal_compute_segment();
 }
@@ -1386,6 +1463,8 @@ AddrRef Graph::param_addr(uint64_t initial_addr) {
   impl_->patch_initial_bases.push_back(initial_addr);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
+  impl_->edma_slot_max_bytes.push_back(0u);
+  impl_->comm_slice_slots.push_back(CommSliceSlotData{});
   return AddrRef(initial_addr, impl_->graph_id, pid, 0);
 }
 
@@ -1397,6 +1476,8 @@ SrfArg Graph::param_srf(uint32_t initial_val) {
   impl_->patch_initial_bases.push_back(0ull);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
+  impl_->edma_slot_max_bytes.push_back(0u);
+  impl_->comm_slice_slots.push_back(CommSliceSlotData{});
   return SrfArg(initial_val, impl_->graph_id, pid);
 }
 
@@ -1404,6 +1485,64 @@ SrfArg Graph::param_srf_f32(float initial_val) {
   uint32_t bits = 0;
   std::memcpy(&bits, &initial_val, sizeof(bits));
   return param_srf(bits);
+}
+
+EdmaBytesArg Graph::param_edma_bytes(size_t max_bytes) {
+  if (max_bytes == 0u || max_bytes > detail::kEdmaMaxLinearChunk) {
+    throw std::invalid_argument(
+        "Graph::param_edma_bytes: max_bytes must be in [1, 1 GiB] (got " +
+        std::to_string(max_bytes) + ")");
+  }
+  const uint32_t pid = impl_->next_patch_id++;
+  impl_->slot_kinds.push_back(PatchSlotKind::EdmaBytes);
+  impl_->patch_required.push_back(0u);
+  impl_->patch_initially_bound.push_back(1u);
+  impl_->patch_initial_bases.push_back(0ull);
+  impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
+  impl_->edma_slot_max_bytes.push_back(static_cast<uint32_t>(max_bytes));
+  impl_->comm_slice_slots.push_back(CommSliceSlotData{});
+  return EdmaBytesArg(max_bytes, impl_->graph_id, pid);
+}
+
+CommSliceArg Graph::param_comm_slices(uint32_t world_size,
+                                      const size_t* max_send_counts,
+                                      const size_t* max_recv_counts) {
+  if (world_size < 2u || world_size > 8u) {
+    throw std::invalid_argument(
+        "Graph::param_comm_slices: world_size must be in [2, 8] (got " +
+        std::to_string(world_size) + ")");
+  }
+  if (!max_send_counts) {
+    throw std::invalid_argument(
+        "Graph::param_comm_slices: max_send_counts must be non-null");
+  }
+  const size_t* eff_recv = max_recv_counts ? max_recv_counts : max_send_counts;
+  CommSliceSlotData sd{};
+  sd.world_size = world_size;
+  for (uint32_t r = 0u; r < world_size; ++r) {
+    sd.max_send_counts[r] = max_send_counts[r];
+    sd.max_recv_counts[r] = eff_recv[r];
+    sd.cur_send_counts[r] = max_send_counts[r];
+    sd.cur_recv_counts[r] = eff_recv[r];
+  }
+  const uint32_t pid = impl_->next_patch_id++;
+  impl_->slot_kinds.push_back(PatchSlotKind::CommSlices);
+  impl_->patch_required.push_back(0u);
+  impl_->patch_initially_bound.push_back(1u);
+  impl_->patch_initial_bases.push_back(0ull);
+  impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
+  impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
+  impl_->edma_slot_max_bytes.push_back(0u);
+  impl_->comm_slice_slots.push_back(sd);
+
+  CommSliceArg out{};
+  out.world_size = world_size;
+  out.max_send_counts = sd.max_send_counts;
+  out.max_recv_counts = sd.max_recv_counts;
+  out.graph_id = impl_->graph_id;
+  out.patch_id = pid;
+  return out;
 }
 
 void Graph::barrier() {
@@ -1614,6 +1753,38 @@ void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   }
 }
 
+void Graph::add_edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes) {
+  if (!bytes.is_patched()) {
+    add_edma_copy(dst, src, bytes.max_bytes);
+    return;
+  }
+  impl_->validate_addr_ref(dst);
+  impl_->validate_addr_ref(src);
+  impl_->validate_edma_bytes_arg(bytes);
+
+  // Validates fixed addresses, 64-bit overflow, and Pitfall #10 non-Host-PMMU for max_bytes.
+  auto ops = build_edma_linear_ops(dst, src, bytes.max_bytes);
+  if (ops.size() != 1u) {
+    throw std::invalid_argument(
+        "Graph::add_edma_copy(EdmaBytesArg): dynamic EDMA copy must fit in a single <= 1 GiB WD");
+  }
+  ops[0].edma_bytes_patch_id = bytes.patch_id;
+  ops[0].edma_bytes_max = static_cast<uint32_t>(bytes.max_bytes);
+
+  const detail::Interval r_iv = detail::Interval::make(src, bytes.max_bytes);
+  const detail::Interval w_iv = detail::Interval::make(dst, bytes.max_bytes);
+  impl_->ensure_segment_capacity(0u, 0u, 1u, "Graph::add_edma_copy");
+  const detail::OpStamp wait = impl_->hazard.add_op(
+      detail::EngineKind::Edma, 1u, &r_iv, 1u, &w_iv, 1u);
+
+  impl_->mark_addr_used(dst);
+  impl_->mark_addr_used(src);
+  impl_->patch_required[bytes.patch_id] = 1u;
+
+  ops[0].wait = wait;
+  impl_->edma_ops.push_back(ops[0]);
+}
+
 void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
   impl_->validate_addr_ref(params.dst);
   impl_->validate_addr_ref(params.src);
@@ -1693,6 +1864,10 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   }
   ex->addr_patches = std::move(packed.addr_patches);
   ex->srf_patches = std::move(packed.srf_patches);
+  ex->edma_bytes_patches = std::move(packed.edma_bytes_patches);
+  if (!ex->edma_bytes_patches.empty()) {
+    ex->dynamic_wds_cpu = packed.dynamic_wds;
+  }
   ex->slot_kinds = slot_kinds;
   ex->addr_slot_bounds = detail::build_slot_offset_bounds(
       ex->slot_kinds.size(), ex->addr_patches);
@@ -1874,6 +2049,9 @@ GraphExec Graph::compile(const Device& dev) const {
         impl_->patch_initial_bases);
     merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
     ex->addr_slot_aligns = impl_->addr_slot_aligns;
+    ex->edma_slot_max_bytes = impl_->edma_slot_max_bytes;
+    ex->comm_slice_slots = impl_->comm_slice_slots;
+    ex->linked_comm_self_copies = impl_->linked_comm_self_copies;
     for (size_t pid = 1; pid < ex->addr_slot_aligns.size(); ++pid) {
       if (ex->patch_bound[pid]) {
         if (ex->addr_slot_bounds[pid].has_targets) {
@@ -2031,6 +2209,9 @@ GraphExec Graph::compile(const Device& dev) const {
   top->patch_bases = impl_->patch_initial_bases;
   top->addr_slot_bounds = impl_->extra_addr_bounds;
   top->addr_slot_aligns = impl_->addr_slot_aligns;
+  top->edma_slot_max_bytes = impl_->edma_slot_max_bytes;
+  top->comm_slice_slots = impl_->comm_slice_slots;
+  top->linked_comm_self_copies = impl_->linked_comm_self_copies;
   top->alias_pairs = std::move(concurrent_pairs);
   top->alias_pairs.insert(top->alias_pairs.end(),
                           impl_->graph_disjoint_pairs.begin(),
@@ -2050,7 +2231,7 @@ GraphExec Graph::compile(const Device& dev) const {
     top->num_virtual_sob_waits += sub->num_virtual_sob_waits;
     top->immutable_blob_bytes += sub->immutable_blob_bytes;
     top->work += sub->work;
-    size_t pb = 0u;
+    size_t pb = sub->dynamic_wds_cpu.size();
     for (const auto& b : sub->patched_blobs_cpu) pb += b.size();
     top->total_patched_blob_bytes += pb;
     if (pb > 0u) top->composite_has_patches = true;
@@ -2069,7 +2250,8 @@ GraphExec Graph::compile(const Device& dev) const {
     if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
       append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
     } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
-      if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched()) {
+      if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched() ||
+          seg.comm_step.comm_slice_patch_id != 0u) {
         top->composite_has_patches = true;
       }
       GraphStep st{};
@@ -2114,6 +2296,131 @@ GraphExec::GraphExec(GraphExec&&) noexcept = default;
 GraphExec& GraphExec::operator=(GraphExec&&) noexcept = default;
 GraphExec::GraphExec(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
+namespace {
+
+uint64_t resolve_addr_ref_current(const AddrRef& ref,
+                                  const std::vector<uint64_t>& patch_bases) {
+  if (!ref.is_patched()) return ref.addr;
+  return detail::apply_signed_offset(patch_bases[ref.patch_id], ref.patch_offset);
+}
+
+bool addr_ref_is_bound(const AddrRef& ref, const std::vector<uint8_t>& patch_bound) {
+  return !ref.is_patched() || (ref.patch_id < patch_bound.size() && patch_bound[ref.patch_id] != 0u);
+}
+
+void validate_addr_slot_update(const GraphExec::Impl& ex, uint32_t pid, uint64_t new_base_addr) {
+  if (new_base_addr == 0ull) {
+    throw std::invalid_argument("GraphExec::set_addr requires non-zero device address");
+  }
+  if (pid < ex.addr_slot_aligns.size()) {
+    detail::validate_addr_slot_alignment(new_base_addr, ex.addr_slot_aligns[pid]);
+  }
+  if (ex.patch_required[pid] && ex.addr_slot_bounds[pid].has_targets) {
+    detail::validate_addr_slot_bounds(new_base_addr, ex.addr_slot_bounds[pid]);
+  }
+}
+
+void commit_addr_slot_update(GraphExec::Impl& ex, uint32_t pid, uint64_t new_base_addr) {
+  auto blob_ptrs = [](GraphExec::Impl& target) {
+    return std::array<std::vector<uint8_t>*, detail::kNumEngineBlobDomains>{
+        &target.patched_blobs_cpu[0],
+        &target.patched_blobs_cpu[1],
+        &target.patched_blobs_cpu[2],
+    };
+  };
+  if (ex.steps.empty()) {
+    if (ex.patch_required[pid]) {
+      detail::apply_addr_patches_atomic(
+          blob_ptrs(ex), pid, new_base_addr,
+          ex.addr_slot_bounds[pid], ex.addr_patches);
+    }
+    ex.patch_bases[pid] = new_base_addr;
+    ex.patch_bound[pid] = 1u;
+    if (!ex.alias_pairs.empty()) ex.addr_dirty = true;
+    return;
+  }
+  for (auto& st : ex.steps) {
+    if (st.kind != GraphStep::Kind::Compute) continue;
+    auto& sub = *st.compute_seg;
+    if (sub.addr_slot_bounds[pid].has_targets) {
+      detail::apply_addr_patches_atomic(
+          blob_ptrs(sub), pid, new_base_addr,
+          sub.addr_slot_bounds[pid], sub.addr_patches);
+    }
+    sub.patch_bases[pid] = new_base_addr;
+    sub.patch_bound[pid] = 1u;
+  }
+  ex.patch_bases[pid] = new_base_addr;
+  ex.patch_bound[pid] = 1u;
+  if (!ex.alias_pairs.empty()) ex.addr_dirty = true;
+}
+
+void patch_edma_bytes_in_seg(GraphExec::Impl& seg, uint32_t pid,
+                             const detail::EdmaLinearWdDims& dims) {
+  if (seg.dynamic_wds_cpu.empty()) return;
+  uint8_t* base = seg.dynamic_wds_cpu.data();
+  for (const auto& t : seg.edma_bytes_patches) {
+    if (t.patch_id != pid) continue;
+    edma_wd_ctxt_t wd{};
+    std::memcpy(&wd, base + t.wd_byte_offset, sizeof(wd));
+    wd.src_tensor.grid_size[0] = dims.grid_size0;
+    wd.src_tensor.box_size[0] = dims.box_size0;
+    wd.dst_tensor.grid_size[0] = dims.grid_size0;
+    wd.dst_tensor.box_size[0] = dims.box_size0;
+    for (uint32_t e = 0u; e < ENG_EDMA_COMPUTE_COUNT; ++e) {
+      wd.src_tensor.box_offset[e] = dims.box_offset[e];
+      wd.dst_tensor.box_offset[e] = dims.box_offset[e];
+    }
+    std::memcpy(base + t.wd_byte_offset, &wd, sizeof(wd));
+  }
+}
+
+void commit_edma_bytes_slot_update(GraphExec::Impl& ex, uint32_t pid, size_t actual_bytes) {
+  const auto dims = detail::compute_edma_linear_wd_dims(static_cast<uint32_t>(actual_bytes));
+  if (ex.steps.empty()) {
+    patch_edma_bytes_in_seg(ex, pid, dims);
+    return;
+  }
+  for (auto& st : ex.steps) {
+    if (st.kind != GraphStep::Kind::Compute) continue;
+    patch_edma_bytes_in_seg(*st.compute_seg, pid, dims);
+  }
+}
+
+void compute_linked_self_copy_geom(const LinkedCommSelfCopy& lc,
+                                   uint32_t world_size,
+                                   const size_t* send_counts,
+                                   const size_t* recv_counts,
+                                   size_t& self_bytes_out,
+                                   size_t& self_src_off_out,
+                                   size_t& self_dst_off_out) {
+  size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
+  size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
+  detail::compute_var_byte_offsets(world_size, send_counts, lc.elem_bytes,
+                                   s_off, s_len, s_tot, "GraphExec::set_comm_slices");
+  detail::compute_var_byte_offsets(world_size, recv_counts, lc.elem_bytes,
+                                   r_off, r_len, r_tot, "GraphExec::set_comm_slices");
+  if (lc.kind == CommOpKind::AllGatherV) {
+    self_bytes_out = s_len[lc.rank];
+    self_src_off_out = 0u;
+    self_dst_off_out = r_off[lc.rank];
+  } else if (lc.kind == CommOpKind::ReduceScatterV) {
+    self_bytes_out = r_len[lc.rank];
+    self_src_off_out = s_off[lc.rank];
+    self_dst_off_out = 0u;
+  } else {
+    if (send_counts[lc.rank] != recv_counts[lc.rank]) {
+      throw std::invalid_argument(
+          "GraphExec::set_comm_slices: AllToAllV requires send_counts[rank] == recv_counts[rank]");
+    }
+    self_bytes_out = s_len[lc.rank];
+    self_src_off_out = s_off[lc.rank];
+    self_dst_off_out = r_off[lc.rank];
+  }
+}
+
+}  // namespace
+
 void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   if (!impl_ || !slot.valid()) {
     throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_addr");
@@ -2124,58 +2431,45 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
   }
   if (impl_->slot_kinds[slot.id] != PatchSlotKind::Addr) {
     throw std::invalid_argument(
-        "PatchSlot is an SRF slot, not an address slot, in set_addr()");
-  }
-  if (new_base_addr == 0) {
-    throw std::invalid_argument("GraphExec::set_addr requires non-zero device address");
-  }
-  if (slot.id < impl_->addr_slot_aligns.size()) {
-    detail::validate_addr_slot_alignment(new_base_addr, impl_->addr_slot_aligns[slot.id]);
+        "PatchSlot is not an address slot in set_addr()");
   }
 
-  auto blob_ptrs = [](GraphExec::Impl& target) {
-    return std::array<std::vector<uint8_t>*, detail::kNumEngineBlobDomains>{
-        &target.patched_blobs_cpu[0],
-        &target.patched_blobs_cpu[1],
-        &target.patched_blobs_cpu[2],
-    };
+  // Phase 1: Atomic validation of primary slot AND any linked Comm self-copy address slots.
+  validate_addr_slot_update(*impl_, slot.id, new_base_addr);
+  struct StagedLinkedAddr {
+    uint32_t pid = 0;
+    uint64_t addr = 0;
   };
-
-  if (impl_->steps.empty()) {
-    if (impl_->patch_required[slot.id]) {
-      // Strong exception safety: validates [min_offset, max_offset] before
-      // mutating any byte across MME, TPC, or EDMA patched blobs.
-      detail::apply_addr_patches_atomic(
-          blob_ptrs(*impl_), slot.id, new_base_addr,
-          impl_->addr_slot_bounds[slot.id], impl_->addr_patches);
+  std::vector<StagedLinkedAddr> linked_updates;
+  for (const auto& lc : impl_->linked_comm_self_copies) {
+    const bool touches_send = (lc.src_addr_patch_id != 0u && lc.orig_send.is_patched() &&
+                               lc.orig_send.patch_id == slot.id);
+    const bool touches_recv = (lc.dst_addr_patch_id != 0u && lc.orig_recv.is_patched() &&
+                               lc.orig_recv.patch_id == slot.id);
+    if (!touches_send && !touches_recv) continue;
+    const auto& sd = impl_->comm_slice_slots[lc.comm_slice_patch_id];
+    size_t self_bytes = 0u, self_src_off = 0u, self_dst_off = 0u;
+    compute_linked_self_copy_geom(lc, sd.world_size,
+                                  sd.cur_send_counts.data(), sd.cur_recv_counts.data(),
+                                  self_bytes, self_src_off, self_dst_off);
+    if (touches_send) {
+      const uint64_t base = detail::apply_signed_offset(new_base_addr, lc.orig_send.patch_offset);
+      const uint64_t eff = detail::apply_signed_offset(base, static_cast<int64_t>(self_src_off));
+      validate_addr_slot_update(*impl_, lc.src_addr_patch_id, eff);
+      linked_updates.push_back(StagedLinkedAddr{lc.src_addr_patch_id, eff});
     }
-    impl_->patch_bases[slot.id] = new_base_addr;
-    impl_->patch_bound[slot.id] = 1u;
-    if (!impl_->alias_pairs.empty()) {
-      impl_->addr_dirty = true;
+    if (touches_recv) {
+      const uint64_t base = detail::apply_signed_offset(new_base_addr, lc.orig_recv.patch_offset);
+      const uint64_t eff = detail::apply_signed_offset(base, static_cast<int64_t>(self_dst_off));
+      validate_addr_slot_update(*impl_, lc.dst_addr_patch_id, eff);
+      linked_updates.push_back(StagedLinkedAddr{lc.dst_addr_patch_id, eff});
     }
-    return;
   }
 
-  // Composite GraphExec: validate merged offset bounds & EDMA constraints across ALL steps FIRST!
-  if (impl_->patch_required[slot.id] && impl_->addr_slot_bounds[slot.id].has_targets) {
-    detail::validate_addr_slot_bounds(new_base_addr, impl_->addr_slot_bounds[slot.id]);
-  }
-  for (auto& st : impl_->steps) {
-    if (st.kind != GraphStep::Kind::Compute) continue;
-    auto& sub = *st.compute_seg;
-    if (sub.addr_slot_bounds[slot.id].has_targets) {
-      detail::apply_addr_patches_atomic(
-          blob_ptrs(sub), slot.id, new_base_addr,
-          sub.addr_slot_bounds[slot.id], sub.addr_patches);
-    }
-    sub.patch_bases[slot.id] = new_base_addr;
-    sub.patch_bound[slot.id] = 1u;
-  }
-  impl_->patch_bases[slot.id] = new_base_addr;
-  impl_->patch_bound[slot.id] = 1u;
-  if (!impl_->alias_pairs.empty()) {
-    impl_->addr_dirty = true;
+  // Phase 2: Commit primary slot + linked self-copy slots.
+  commit_addr_slot_update(*impl_, slot.id, new_base_addr);
+  for (const auto& lu : linked_updates) {
+    commit_addr_slot_update(*impl_, lu.pid, lu.addr);
   }
 }
 
@@ -2189,7 +2483,7 @@ void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {
   }
   if (impl_->slot_kinds[slot.id] != PatchSlotKind::Srf) {
     throw std::invalid_argument(
-        "PatchSlot is an address slot, not an SRF slot, in set_srf()");
+        "PatchSlot is not an SRF slot in set_srf()");
   }
 
   constexpr size_t kTpc = static_cast<size_t>(detail::PatchBlobKind::Tpc);
@@ -2222,6 +2516,90 @@ void GraphExec::set_srf_f32(PatchSlot slot, float new_val) {
   set_srf(slot, bits);
 }
 
+void GraphExec::set_edma_bytes(PatchSlot slot, size_t actual_bytes) {
+  if (!impl_ || !slot.valid()) {
+    throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_edma_bytes");
+  }
+  if (slot.graph_id != impl_->graph_id || slot.id >= impl_->slot_kinds.size()) {
+    throw std::invalid_argument(
+        "PatchSlot does not belong to this GraphExec in set_edma_bytes()");
+  }
+  if (impl_->slot_kinds[slot.id] != PatchSlotKind::EdmaBytes) {
+    throw std::invalid_argument(
+        "PatchSlot is not an EdmaBytes slot in set_edma_bytes()");
+  }
+  detail::validate_edma_bytes_update(
+      actual_bytes, impl_->edma_slot_max_bytes[slot.id], slot.id);
+  commit_edma_bytes_slot_update(*impl_, slot.id, actual_bytes);
+}
+
+void GraphExec::set_comm_slices(PatchSlot slot,
+                                const size_t* send_counts,
+                                const size_t* recv_counts) {
+  if (!impl_ || !slot.valid()) {
+    throw std::invalid_argument("Invalid PatchSlot in GraphExec::set_comm_slices");
+  }
+  if (slot.graph_id != impl_->graph_id || slot.id >= impl_->slot_kinds.size()) {
+    throw std::invalid_argument(
+        "PatchSlot does not belong to this GraphExec in set_comm_slices()");
+  }
+  if (impl_->slot_kinds[slot.id] != PatchSlotKind::CommSlices) {
+    throw std::invalid_argument(
+        "PatchSlot is not a CommSlices slot in set_comm_slices()");
+  }
+  auto& sd = impl_->comm_slice_slots[slot.id];
+  detail::validate_comm_slice_update(
+      sd.world_size, sd.max_send_counts.data(), sd.max_recv_counts.data(),
+      send_counts, recv_counts, "GraphExec::set_comm_slices");
+  const size_t* eff_recv = recv_counts ? recv_counts : send_counts;
+
+  // Phase 1: Atomically validate every capture-linked self-copy EDMA bytes + address update.
+  struct StagedLinkedSelf {
+    uint32_t edma_bytes_pid = 0;
+    size_t self_bytes = 0;
+    uint32_t src_addr_pid = 0;
+    uint64_t src_addr = 0;
+    uint32_t dst_addr_pid = 0;
+    uint64_t dst_addr = 0;
+  };
+  std::vector<StagedLinkedSelf> staged;
+  for (const auto& lc : impl_->linked_comm_self_copies) {
+    if (lc.comm_slice_patch_id != slot.id) continue;
+    size_t self_bytes = 0u, self_src_off = 0u, self_dst_off = 0u;
+    compute_linked_self_copy_geom(lc, sd.world_size, send_counts, eff_recv,
+                                  self_bytes, self_src_off, self_dst_off);
+    detail::validate_edma_bytes_update(
+        self_bytes, impl_->edma_slot_max_bytes[lc.edma_bytes_patch_id], lc.edma_bytes_patch_id);
+    StagedLinkedSelf st{};
+    st.edma_bytes_pid = lc.edma_bytes_patch_id;
+    st.self_bytes = self_bytes;
+    if (lc.src_addr_patch_id != 0u && addr_ref_is_bound(lc.orig_send, impl_->patch_bound)) {
+      const uint64_t base = resolve_addr_ref_current(lc.orig_send, impl_->patch_bases);
+      st.src_addr = detail::apply_signed_offset(base, static_cast<int64_t>(self_src_off));
+      validate_addr_slot_update(*impl_, lc.src_addr_patch_id, st.src_addr);
+      st.src_addr_pid = lc.src_addr_patch_id;
+    }
+    if (lc.dst_addr_patch_id != 0u && addr_ref_is_bound(lc.orig_recv, impl_->patch_bound)) {
+      const uint64_t base = resolve_addr_ref_current(lc.orig_recv, impl_->patch_bases);
+      st.dst_addr = detail::apply_signed_offset(base, static_cast<int64_t>(self_dst_off));
+      validate_addr_slot_update(*impl_, lc.dst_addr_patch_id, st.dst_addr);
+      st.dst_addr_pid = lc.dst_addr_patch_id;
+    }
+    staged.push_back(st);
+  }
+
+  // Phase 2: Commit slice counts + linked self-copy updates.
+  for (uint32_t r = 0u; r < sd.world_size; ++r) {
+    sd.cur_send_counts[r] = send_counts[r];
+    sd.cur_recv_counts[r] = eff_recv[r];
+  }
+  for (const auto& st : staged) {
+    commit_edma_bytes_slot_update(*impl_, st.edma_bytes_pid, st.self_bytes);
+    if (st.src_addr_pid != 0u) commit_addr_slot_update(*impl_, st.src_addr_pid, st.src_addr);
+    if (st.dst_addr_pid != 0u) commit_addr_slot_update(*impl_, st.dst_addr_pid, st.dst_addr);
+  }
+}
+
 void GraphExec::launch(Stream& compute_stream) const {
   compute_stream.launch(*this);
 }
@@ -2238,13 +2616,14 @@ size_t GraphExec::immutable_blob_bytes() const {
 size_t GraphExec::patched_blob_bytes() const {
   if (!impl_) return 0;
   if (!impl_->steps.empty()) return impl_->total_patched_blob_bytes;
-  size_t total = 0u;
+  size_t total = impl_->dynamic_wds_cpu.size();
   for (const auto& b : impl_->patched_blobs_cpu) total += b.size();
   return total;
 }
 bool GraphExec::has_patches() const {
   if (!impl_) return false;
   if (!impl_->steps.empty()) return impl_->composite_has_patches;
+  if (!impl_->dynamic_wds_cpu.empty()) return true;
   for (const auto& b : impl_->patched_blobs_cpu) {
     if (!b.empty()) return true;
   }

@@ -48,6 +48,7 @@ class Stream {
            const std::vector<TensorDesc>& tensors,
            const TpcLaunchParams& params);
   void edma_copy(AddrRef dst, AddrRef src, size_t bytes);
+  void edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes);
   void edma_copy_2d(const EdmaCopy2DParams& params);
   void barrier();
   // Declare an unconditional logical non-aliasing contract between [a, a + a_bytes)
@@ -90,6 +91,10 @@ class Stream {
   AddrRef param_addr(uint64_t initial_addr = 0);
   SrfArg param_srf(uint32_t initial_val = 0);
   SrfArg param_srf_f32(float initial_val = 0.0f);
+  EdmaBytesArg param_edma_bytes(size_t max_bytes);
+  CommSliceArg param_comm_slices(uint32_t world_size,
+                                 const size_t* max_send_counts,
+                                 const size_t* max_recv_counts = nullptr);
   GraphExec end_capture();
   // Discard an active capture without compiling and restore Eager mode.
   // Idempotent no-op when not capturing (noexcept, safe in RAII unwind).
