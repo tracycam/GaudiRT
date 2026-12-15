@@ -49,7 +49,7 @@
 
 | 步骤编号与内容 | 预期目标与判据 | 完成情况 | Commit ID | 实际效果（实测数据与代价） |
 | :--- | :--- | :---: | :---: | :--- |
-| D0.1 L1 定长通信全字节契约、物理策略收口与动态槽位异步正交 | 将定长 `all_gather`/`all_to_all`/`broadcast` 统一为字节接口并消除 `int64 -> 2×int32` 拆分需求；将 64 KiB 小包直投策略收口至 L1 单一真源；打通 `CommSliceSlot` 热修补与 `comm.stream()` 异步 Fork-Join 正交组合（含 2 卡物理重叠门禁） | [ ] | — | 待执行 |
+| D0.1 L1 定长通信全字节契约、物理策略收口与动态槽位异步正交 | 将定长 `all_gather`/`all_to_all`/`broadcast` 统一为字节接口并消除 `int64 -> 2×int32` 拆分需求；将 64 KiB 小包直投策略收口至 L1 单一真源；打通 `CommSliceSlot` 热修补与 `comm.stream()` 异步 Fork-Join 正交组合（含 2 卡物理重叠门禁） | [x] | 00f83c8、6d16b97 | 定长集体通信收口为字节单一契约，64 KiB 小包直投收口至 L1 单一真源，`CommSliceSlot` + `*_v_async` 硬件 Fork-Join 正交通过；同步加固 `moe_router_topk` 256B 对齐与缓存行分片（`6d16b97`）；主机 Debug+UBSan 5/5、Release `test_00_*` 8/8、单卡 MoE 回归、2 卡动态异步物理重叠与 8 卡整模 Pass 1/2 账单全过 |
 | D1.1 L0 原生 QMAN 硬件谓词（`PredBlock`）与统一 MME 索引/空专家跳过 | 在 L0 封装 `PACKET_LOAD_AND_EXE` 32 位硬件谓词（内置退出前全归零尾声，免疫硅片陷阱 #24）与冒险感知；**连根拆除 `max_cols > 16384` 经验阈值、TPC 硬算 $QK^T$ 平行路径与伪通用参数**，统一走 SRAM 双缓冲 MME + 硬件谓词；接入 `moe.cpp` 硬件跳过空专家（`<0.5 µs`、0 HBM） | [ ] | — | 待执行 |
 | D1.2 L0/L1 硅片提效（SRAM 屏障、子核切分、纯写 FP32 归约与去 `SW_LINEAR`） | 启用 `tpc_barrier_in_sram`；L0 支持 TPC `CoreRange` 子核切分与 MME 真并行；L1 增加纯 RDMA-Write (`red_op=0`) + 24-TPC 确定性 FP32 归约与 RDMA 窗口 SRAM 权重预取；`codegen.cpp` 与 VLIW 融合内核移除非必要 `SW_LINEAR` 并做反汇编/ABBA 验收 | [ ] | — | 待执行 |
 | D2.1 存算正交低比特 KV SRAM Loader（`FP8_143` / `MXFP4 e2m1`） | 在统一 SRAM Loader 层实现 `BF16`/`FP8_143`/`MXFP4` 在线解包（MME/Softmax 计算核零改动）；分项验收容量、HBM 流量、解包开销与精度 | [ ] | — | 待执行 |
