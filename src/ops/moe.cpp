@@ -19,6 +19,7 @@ using detail::get_cached_spec;
 using detail::has_addr;
 using detail::kNumTpcCores;
 using detail::make_2d_tile_launch;
+using detail::make_cacheline_row_launch;
 using detail::make_row_launch;
 
 // =============================================================================
@@ -57,7 +58,15 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
       ? TensorDesc::read(correction_bias, DType::FP32, {num_experts})
       : TensorDesc::read(logits, logits_dtype, {1u});
 
-  TpcLaunchParams lp = make_row_launch(rows);
+  const TensorDesc out_w_desc = TensorDesc::write(out_weights, DType::FP32, {top_k, rows});
+  const TensorDesc out_id_desc = TensorDesc::write(out_ids, DType::INT32, {top_k, rows});
+  TpcLaunchParams lp{};
+  if (stream.try_require_aligned({out_weights, out_ids}, 256u)) {
+    lp = make_cacheline_row_launch(rows, {out_w_desc, out_id_desc});
+  } else {
+    lp.grid = {rows, 1u, 1u, 1u, 1u};
+    lp.box = {rows, 1u, 1u, 1u, 1u};
+  }
   lp.srfs = {
       SrfArg(top_k),
       SrfArg(static_cast<uint32_t>(scoring_mode)),
@@ -68,8 +77,8 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
   stream.tpc(kern,
              {TensorDesc::read(logits, logits_dtype, {num_experts, rows}),
               bias_desc,
-              TensorDesc::write(out_weights, DType::FP32, {top_k, rows}),
-              TensorDesc::write(out_ids, DType::INT32, {top_k, rows})},
+              out_w_desc,
+              out_id_desc},
              lp);
 }
 
