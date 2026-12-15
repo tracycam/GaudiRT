@@ -288,6 +288,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_10_stage3_comm_multicard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_10_stage3_comm_multicard PRIVATE -Wall -Wextra)
 
+  add_executable(test_11_static_pred_corerange tests/test_11_static_pred_corerange.cpp)
+  target_link_libraries(test_11_static_pred_corerange PRIVATE gaudirt)
+  target_include_directories(test_11_static_pred_corerange PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_11_static_pred_corerange PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
@@ -486,6 +491,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_08_stage2_5b_linear_ssm
       COMMAND test_08_stage2_5b_linear_ssm ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_11_static_pred_corerange
+      COMMAND test_11_static_pred_corerange "${VEC_ADD_OBJ}" "${VEC_SCALE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()

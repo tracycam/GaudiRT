@@ -101,6 +101,11 @@ struct TpcLaunchParams {
   bool enable_two_boxes = false;
   uint8_t two_box_dim = 0;
   uint8_t two_box_tpc_idx = 0;
+
+  // Optional Gaudi2 QMAN hardware predicate (pred_id == 0 => unconditional) and
+  // explicit compute TPC core sub-range [lo, hi) (default {0, 24} = all 24 cores).
+  PredicateRef predicate{};
+  CoreRange core_range{};
 };
 
 // 2D strided copy descriptor for 5xEDMA compute engines (HBM <-> SRAM, HBM <-> HBM, SRAM <-> SRAM).

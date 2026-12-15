@@ -348,6 +348,14 @@ struct Stream::Impl {
     return pq.hw_long_mon;
   }
 
+  detail::MonRef ensure_gp_mon_d2() {
+    auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
+    if (!pq.hw_gp_mon_d2.valid()) {
+      pq.hw_gp_mon_d2 = dev.impl().sync_pool().alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+    }
+    return pq.hw_gp_mon_d2;
+  }
+
   void emit_wait_long_so(const detail::LongSoRef& ref, uint32_t fence_id, bool do_submit) {
     if (!ref.valid()) return;
     if (ref.sm_idx != 3u || (ref.so_idx % 4u) != 0u) {
@@ -1055,25 +1063,200 @@ struct Stream::Impl {
     dispatch_eager_packed(packed, std::move(kernel_ref), {});
   }
 
+  void dispatch_static_pred_seg(const StaticPredSegment& seg,
+                                std::shared_ptr<GraphExec::Impl> keep_graph,
+                                std::shared_ptr<Buffer> single_kernel_ref,
+                                std::vector<std::shared_ptr<Buffer>> extra_kernel_refs,
+                                bool do_submit,
+                                void (*flush_cb)(void*) = nullptr,
+                                void* flush_ctx = nullptr,
+                                int32_t graph_step_idx = -1,
+                                int32_t* out_submit_idx = nullptr) {
+    if (seg.sub_segs.empty()) return;
+    const detail::SobRef done_sob = dev.impl().static_seg_done_sob();
+    const detail::MonRef done_mon = ensure_gp_mon_d2();
+
+    // Hardware barrier against any prior in-flight Dynamic-WD Compute work (cmpt_stream_index=0)
+    // before issuing cmpt_stream_index=3 Static-CQ programs (e.g. pred-line producer -> consumer).
+    if (expected_target > completed_target) {
+      ensure_ccb_space(512u, flush_cb, flush_ctx);
+      emit_wait_long_so(current_long_so(), hw_wait_fence_id, /*do_submit=*/false);
+    }
+
+    struct alignas(4) UpdateBase1Cmd {
+      sched_arc_cmd_update_recipe_base_v2_t hdr;
+      uint64_t addr0;
+    } __attribute__((packed));
+    static_assert(sizeof(UpdateBase1Cmd) == 16u, "Unexpected UpdateBase1Cmd size");
+
+    auto push_static_group = [&](uint8_t engine_group, uint64_t code_dev_addr,
+                                 uint32_t meta_core_addr) {
+      UpdateBase1Cmd upd{};
+      std::memset(&upd, 0, sizeof(upd));
+      upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
+      upd.hdr.num_recipe_addrs = 1u;
+      upd.hdr.num_engine_group_type = 1u;
+      upd.hdr.recipe_base_index0 = 0u;
+      upd.hdr.engine_group_type[0] = engine_group;
+      upd.addr0 = code_dev_addr;
+      push_cmd(&upd, sizeof(upd));
+
+      sched_arc_cmd_dispatch_compute_ecb_list_t disp{};
+      std::memset(&disp, 0, sizeof(disp));
+      disp.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_COMPUTE_ECB_LIST_V3;
+      disp.cmpt_stream_index = 3u;
+      disp.use_gc_nop = 0u;
+      disp.engine_group_type = engine_group;
+      disp.single_static_chunk = 1u;
+      disp.single_dynamic_chunk = 1u;
+      disp.static_ecb_list_offset = 1u;
+      disp.static_ecb_list_eng_offset = 0u;
+      disp.dynamic_ecb_list_addr_256 = meta_core_addr >> 8;
+      push_cmd(&disp, sizeof(disp));
+    };
+
+    const size_t n_sub = seg.sub_segs.size();
+    for (size_t si = 0u; si < n_sub; ++si) {
+      const auto& sub = seg.sub_segs[si];
+      const bool is_last = (si + 1u == n_sub);
+
+      const bool tpc_meta_on_ring = sub.has_tpc && !sub.tpc_meta_buf;
+      const bool mme_meta_on_ring = sub.has_mme && !sub.mme_meta_buf;
+      const bool tpc_code_on_ring = sub.has_tpc && !sub.tpc_code_cpu.empty();
+      const bool mme_code_on_ring = sub.has_mme && !sub.mme_code_cpu.empty();
+
+      size_t ring_need = 0u;
+      size_t tpc_meta_off = 0u, mme_meta_off = 0u, tpc_code_off = 0u, mme_code_off = 0u;
+      if (tpc_meta_on_ring) {
+        tpc_meta_off = ring_need;
+        ring_need += sub.tpc_meta_cpu.size();
+      }
+      if (mme_meta_on_ring) {
+        mme_meta_off = ring_need;
+        ring_need += sub.mme_meta_cpu.size();
+      }
+      if (tpc_code_on_ring) {
+        tpc_code_off = ring_need;
+        ring_need += align_up(std::max<size_t>(sub.tpc_code_cpu.size(), 256u), 256u);
+      }
+      if (mme_code_on_ring) {
+        mme_code_off = ring_need;
+        ring_need += align_up(std::max<size_t>(sub.mme_code_cpu.size(), 256u), 256u);
+      }
+
+      size_t host_lo = 0u, host_hi = 0u;
+      if (ring_need > 0u) {
+        std::tie(host_lo, host_hi) = reserve_ring_slice(ring_need, flush_cb, flush_ctx);
+        auto* dst = static_cast<uint8_t*>(ring_buf.host_ptr) + host_lo;
+        if (tpc_meta_on_ring) {
+          std::memcpy(dst + tpc_meta_off, sub.tpc_meta_cpu.data(), sub.tpc_meta_cpu.size());
+        }
+        if (mme_meta_on_ring) {
+          std::memcpy(dst + mme_meta_off, sub.mme_meta_cpu.data(), sub.mme_meta_cpu.size());
+        }
+        if (tpc_code_on_ring) {
+          std::memcpy(dst + tpc_code_off, sub.tpc_code_cpu.data(), sub.tpc_code_cpu.size());
+        }
+        if (mme_code_on_ring) {
+          std::memcpy(dst + mme_code_off, sub.mme_code_cpu.data(), sub.mme_code_cpu.size());
+        }
+        detail::flush_host_dma_if_remote_numa(dst, ring_need, dev.props().numa_node);
+        std::atomic_thread_fence(std::memory_order_release);
+      }
+
+      ensure_ccb_space(1024u, flush_cb, flush_ctx);
+      const uint32_t ccb_pi_start = pi;
+
+      // 1. Reset ComputeDcore2 seg_done_sob = 0 and arm GP Monitor BEFORE ECB dispatch.
+      push_lbw_write(done_sob.mmio_addr(), detail::encode_sob_set(0u, /*is_long=*/false));
+      const uint64_t sm = done_mon.sm_base;
+      const uint32_t m = done_mon.mon_idx;
+      push_lbw_write(detail::sm_mon_cfg(sm, m),
+                     detail::encode_mon_config(done_sob.so_idx, /*wr_num_m1=*/0u, /*is_long=*/false));
+      push_lbw_write(detail::sm_mon_addrh(sm, m),
+                     static_cast<uint32_t>(dccm_msg_q_addr >> 32));
+      push_lbw_write(detail::sm_mon_addrl(sm, m),
+                     static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFull));
+      push_lbw_write(detail::sm_mon_data(sm, m),
+                     detail::encode_fence_update_payload(hw_wait_fence_id));
+      push_lbw_write(detail::sm_mon_arm(sm, m),
+                     detail::encode_mon_arm_ge(done_sob.so_idx, sub.expected_signals));
+
+      // 2. Dispatch TPC and/or MME Static-CQ groups on isolated cmpt_stream_index = 3.
+      if (sub.has_tpc) {
+        const uint64_t code_va = tpc_code_on_ring ? (ring_buf.dev_addr + host_lo + tpc_code_off)
+                                                  : sub.tpc_code_buf.dev_addr;
+        const uint32_t meta_ca = tpc_meta_on_ring
+                                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_off)
+                                     : sub.tpc_meta_buf.core_addr;
+        push_static_group(SCAL_TPC_COMPUTE_GROUP, code_va, meta_ca);
+      }
+      if (sub.has_mme) {
+        const uint64_t code_va = mme_code_on_ring ? (ring_buf.dev_addr + host_lo + mme_code_off)
+                                                  : sub.mme_code_buf.dev_addr;
+        const uint32_t meta_ca = mme_meta_on_ring
+                                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_off)
+                                     : sub.mme_meta_buf.core_addr;
+        push_static_group(SCAL_MME_COMPUTE_GROUP, code_va, meta_ca);
+      }
+
+      // 3. Stall Compute scheduler ARC on hw_wait_fence_id until all Static-CQ engines complete.
+      push_fence_wait(hw_wait_fence_id, 1u);
+
+      // 4. Advance CG counter whenever ring memory must be tracked or on the final sub-segment.
+      if (ring_need > 0u || is_last) {
+        const bool submit_here = is_last && do_submit;
+        const uint64_t target = emit_empty_barrier(submit_here, flush_cb, flush_ctx);
+        if (is_last) {
+          inflight_tickets.push_back(InflightTicket{
+              host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
+              std::move(keep_graph), std::move(single_kernel_ref),
+              std::move(extra_kernel_refs)});
+        } else {
+          inflight_tickets.push_back(InflightTicket{
+              host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
+              keep_graph, single_kernel_ref, extra_kernel_refs});
+        }
+        if (ring_need > 0u) ring_head = host_hi;
+        if (is_last && profiler != nullptr) {
+          const int32_t sidx = profiler->on_hw_submit(
+              target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
+              /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submit_here,
+              seg.work.bf16_flops, seg.work.fp8_flops,
+              seg.work.mme_hbm_bytes, seg.work.tpc_hbm_bytes, seg.work.edma_hbm_bytes,
+              /*comm_has_fork=*/false, -1, 0ull,
+              seg.work.known_hbm_ops, seg.work.unknown_hbm_ops);
+          if (out_submit_idx != nullptr) *out_submit_idx = sidx;
+        }
+      }
+    }
+  }
+
   void flush_eager_batch() {
     if (!eager_batch_graph || !GraphInternalAccess::has_ops(*eager_batch_graph)) {
       return;
     }
     PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(
-        *eager_batch_graph, dev.props().sram_base, dev.props().sram_size);
+        *eager_batch_graph, dev);
     const size_t n_seg = batch.segments.size();
     for (size_t i = 0u; i < n_seg; ++i) {
       const bool is_last = (i + 1u == n_seg);
+      std::shared_ptr<Buffer> first;
+      std::vector<std::shared_ptr<Buffer>> extras;
       if (is_last) {
-        std::shared_ptr<Buffer> first;
         if (!batch.kernel_refs.empty()) {
           first = std::move(batch.kernel_refs.back());
           batch.kernel_refs.pop_back();
         }
-        dispatch_eager_packed(batch.segments[i], std::move(first),
-                              std::move(batch.kernel_refs));
+        extras = std::move(batch.kernel_refs);
       } else {
-        dispatch_eager_packed(batch.segments[i], {}, batch.kernel_refs);
+        extras = batch.kernel_refs;
+      }
+      if (batch.segments[i].is_static_pred) {
+        dispatch_static_pred_seg(batch.segments[i].static_pred, {},
+                                 std::move(first), std::move(extras), /*do_submit=*/true);
+      } else {
+        dispatch_eager_packed(batch.segments[i].compute, std::move(first), std::move(extras));
       }
     }
   }
@@ -1894,11 +2077,17 @@ void Stream::gemm(const GemmParams& params) {
   }
   if (s.eager_batch_depth > 0u) {
     if (params.addr_a.is_patched() || params.addr_b.is_patched() ||
-        params.addr_c.is_patched()) {
+        params.addr_c.is_patched() ||
+        (params.predicate.active() && params.predicate.line.is_patched())) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
     if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
     s.eager_batch_graph->add_gemm(params);
+    return;
+  }
+  if (params.predicate.active()) {
+    s.dispatch_static_pred_seg(pack_single_static_gemm(s.dev, params), {}, {}, {},
+                               /*do_submit=*/true);
     return;
   }
   s.dispatch_eager(pack_single_gemm(params, s.dev.props().sram_base, s.dev.props().sram_size), {});
@@ -1923,6 +2112,9 @@ void Stream::tpc(const TpcKernel& kernel,
     return;
   }
   if (s.eager_batch_depth > 0u) {
+    if (params.predicate.active() && params.predicate.line.is_patched()) {
+      throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+    }
     for (const auto& t : tensors) {
       if (t.addr.is_patched()) {
         throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
@@ -1935,6 +2127,11 @@ void Stream::tpc(const TpcKernel& kernel,
     }
     if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
     s.eager_batch_graph->add_tpc(kernel, tensors, params);
+    return;
+  }
+  if (params.predicate.active() || !params.core_range.is_full()) {
+    s.dispatch_static_pred_seg(pack_single_static_tpc(s.dev, kernel, tensors, params),
+                               {}, TpcKernelAccess::code_buf(kernel), {}, /*do_submit=*/true);
     return;
   }
   s.dispatch_eager(pack_single_tpc(kernel, tensors, params,
@@ -2241,6 +2438,15 @@ void Stream::launch(const GraphExec& exec) {
           kStreamHbmRingBytes) {
         throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
       }
+    } else if (step.kind == GraphStep::Kind::StaticPredCompute) {
+      last_compute_idx = static_cast<int32_t>(i);
+      for (const auto& sub : step.static_pred_seg->sub_segs) {
+        const size_t host_snap =
+            aligned_snap(sub.tpc_code_cpu) + aligned_snap(sub.mme_code_cpu);
+        if (host_snap > kStreamRingBytes) {
+          throw std::runtime_error("Static-CQ payload exceeds 16 MiB Stream host_shared ring buffer");
+        }
+      }
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
       auto comm_sp = step.comm_step.comm_wp.lock();
       if (!comm_sp) {
@@ -2358,12 +2564,26 @@ void Stream::launch(const GraphExec& exec) {
         CommInternalAccess::record_inbox_consumer_lso(
             resolved_comms[ci].comm_sp, step_long_so[i]);
       }
+    } else if (step.kind == GraphStep::Kind::StaticPredCompute) {
+      int32_t sidx = -1;
+      s.dispatch_static_pred_seg(*step.static_pred_seg, exec_sp, {}, {},
+                                 /*do_submit=*/false,
+                                 &CompositeFlushCtx::callback, &flush_ctx,
+                                 static_cast<int32_t>(i), &sidx);
+      step_submit_idx[i] = sidx;
+      step_long_so[i] = s.current_long_so();
+      if (step_inbox_comm_idx[i] >= 0) {
+        const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
+        CommInternalAccess::record_inbox_consumer_lso(
+            resolved_comms[ci].comm_sp, step_long_so[i]);
+      }
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
       detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
       for (int32_t w : step.comm_step.wait_steps) {
         const size_t wu = static_cast<size_t>(w);
-        if (ex.steps[wu].kind == GraphStep::Kind::Compute) {
+        if (ex.steps[wu].kind == GraphStep::Kind::Compute ||
+            ex.steps[wu].kind == GraphStep::Kind::StaticPredCompute) {
           waits_on_in_graph_compute = true;
         }
         wait_refs.merge(step_long_so[wu]);
@@ -2381,7 +2601,10 @@ void Stream::launch(const GraphExec& exec) {
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
             /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
         for (size_t j = i + 1u; j < nsteps; ++j) {
-          if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
+          if (ex.steps[j].kind != GraphStep::Kind::Compute &&
+              ex.steps[j].kind != GraphStep::Kind::StaticPredCompute) {
+            continue;
+          }
           step_inbox_comm_idx[j] = static_cast<int32_t>(i);
           break;
         }
@@ -2394,7 +2617,10 @@ void Stream::launch(const GraphExec& exec) {
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
             /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
         for (size_t j = i + 1u; j < nsteps; ++j) {
-          if (ex.steps[j].kind != GraphStep::Kind::Compute) continue;
+          if (ex.steps[j].kind != GraphStep::Kind::Compute &&
+              ex.steps[j].kind != GraphStep::Kind::StaticPredCompute) {
+            continue;
+          }
           step_inbox_comm_idx[j] = static_cast<int32_t>(i);
           break;
         }
@@ -2449,7 +2675,8 @@ void Stream::launch(const GraphExec& exec) {
         int32_t fork_submit_idx = pre_graph_submit_idx;
         for (int32_t w : step.comm_step.wait_steps) {
           const size_t wu = static_cast<size_t>(w);
-          if (ex.steps[wu].kind == GraphStep::Kind::Compute &&
+          if ((ex.steps[wu].kind == GraphStep::Kind::Compute ||
+               ex.steps[wu].kind == GraphStep::Kind::StaticPredCompute) &&
               step_submit_idx[wu] > fork_submit_idx) {
             fork_submit_idx = step_submit_idx[wu];
           }

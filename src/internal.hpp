@@ -120,10 +120,40 @@ struct CommStep {
   std::vector<int32_t> wait_steps;  // Fork / predecessor step indices to hardware-wait on before launch
 };
 
+struct StaticPredSubSeg {
+  bool has_tpc = false;
+  bool has_mme = false;
+  uint16_t expected_signals = 0;  // 24 (TPC) + 2 (MME)
+  Buffer tpc_code_buf;  // HBM (used when unpatched in GraphExec)
+  Buffer tpc_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
+  Buffer mme_code_buf;  // HBM (used when unpatched in GraphExec)
+  Buffer mme_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
+  std::vector<uint8_t> tpc_code_cpu;
+  std::vector<uint8_t> mme_code_cpu;
+  std::array<uint8_t, 512u> tpc_meta_cpu{};
+  std::array<uint8_t, 512u> mme_meta_cpu{};
+  std::vector<detail::AddrPatchTarget> addr_patches;
+  std::vector<detail::SrfPatchTarget> srf_patches;
+  std::vector<detail::SlotOffsetBounds> addr_slot_bounds;
+  size_t num_mme_ops = 0;
+  size_t num_tpc_ops = 0;
+  detail::HwWorkMetrics work{};
+};
+
+struct StaticPredSegment {
+  std::vector<StaticPredSubSeg> sub_segs;
+  size_t num_mme_ops = 0;
+  size_t num_tpc_ops = 0;
+  size_t immutable_blob_bytes = 0;
+  size_t patched_blob_bytes = 0;
+  detail::HwWorkMetrics work{};
+};
+
 struct GraphStep {
-  enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2 };
+  enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2, StaticPredCompute = 3 };
   Kind kind = Kind::Compute;
   std::shared_ptr<GraphExec::Impl> compute_seg;
+  std::shared_ptr<StaticPredSegment> static_pred_seg;
   CommStep comm_step;
   int32_t wait_comm_step = -1;  // Target CommLaunch step index when kind == ComputeWaitComm
 };
@@ -266,11 +296,7 @@ struct CommInternalAccess {
 };
 
 struct PackedGraph;
-
-struct PackedEagerBatch {
-  std::vector<PackedGraph> segments;
-  std::vector<std::shared_ptr<Buffer>> kernel_refs;
-};
+struct PackedEagerBatch;
 
 struct GraphInternalAccess {
   static uint64_t graph_id(const Graph& g);
@@ -288,8 +314,7 @@ struct GraphInternalAccess {
   static int32_t add_sequential_comm_step(Graph& g, CommStep step);
   static bool has_ops(const Graph& g);
   static PackedEagerBatch pack_for_eager_dispatch(Graph& g,
-                                                  uint64_t sram_base = 0,
-                                                  uint64_t sram_size = 0);
+                                                  const Device& dev);
 };
 
 enum class PatchSlotKind : uint8_t {
@@ -397,6 +422,13 @@ struct Device::Impl {
   mutable std::unique_ptr<Stream> sys_rx;
   mutable HostBuffer dma_stage;
 
+  // Lazy shared Static-CQ resources for hardware predication (cmpt_stream_index = 3):
+  //   - zero_pred_line_buf: 256B all-zero HBM line for Pitfall #24 pred[0..31]=0 restore
+  //   - static_seg_done_sob_ref: 1 ComputeDcore2 GP SOB signaled by Static-CQ engines
+  mutable std::mutex static_cq_mu;
+  mutable Buffer zero_pred_line_buf;
+  mutable detail::SobRef static_seg_done_sob_ref{};
+
   void acquire_stream_slot(int slot, const char* name) const;
   int acquire_first_free_comm_slot() const;
   void release_stream_slot(int slot) const noexcept;
@@ -405,6 +437,8 @@ struct Device::Impl {
 
   detail::SyncPool& sync_pool() const;
   detail::HblTransport& hbl_transport() const;
+  uint64_t zero_pred_line_addr(const Device& dev) const;
+  detail::SobRef static_seg_done_sob() const;
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;
@@ -459,6 +493,17 @@ struct PackedGraph {
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
   std::vector<EdmaBytesPatchTarget> edma_bytes_patches;
+};
+
+struct PackedEagerSeg {
+  bool is_static_pred = false;
+  PackedGraph compute;
+  StaticPredSegment static_pred;
+};
+
+struct PackedEagerBatch {
+  std::vector<PackedEagerSeg> segments;
+  std::vector<std::shared_ptr<Buffer>> kernel_refs;
 };
 
 struct DispatchMeta {
@@ -559,6 +604,11 @@ PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
                             const TpcLaunchParams& params,
                             uint64_t sram_base = 0, uint64_t sram_size = 0);
+StaticPredSegment pack_single_static_gemm(const Device& dev, const GemmParams& params);
+StaticPredSegment pack_single_static_tpc(const Device& dev,
+                                         const TpcKernel& kernel,
+                                         const std::vector<TensorDesc>& tensors,
+                                         const TpcLaunchParams& params);
 PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes,
                                   uint64_t sram_base = 0, uint64_t sram_size = 0);
 PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params,

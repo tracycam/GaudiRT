@@ -160,4 +160,43 @@ struct CommSliceArg {
   constexpr PatchSlot slot() const { return PatchSlot{graph_id, patch_id}; }
 };
 
+// Gaudi2 QMAN 32-bit hardware predicate reference (loaded via PACKET_LOAD_AND_EXE).
+// `line` points to a 128B-aligned (256B recommended for TPC writes) device line of
+// int32_t pred[64] where bit 0 of pred[pred_id] controls execution (0 = hardware skip
+// in ~0.05 us with zero HBM traffic; 1 = execute).
+// pred_id == 0 denotes unconditional execution; valid hardware predicate IDs are [3, 31]
+// (IDs 1 and 2 are reserved by Gaudi2 SCAL Engine ARC firmware).
+struct PredicateRef {
+  AddrRef line{};
+  uint8_t pred_id = 0;
+
+  constexpr PredicateRef() = default;
+  constexpr PredicateRef(AddrRef pred_line, uint8_t id)
+      : line(pred_line), pred_id(id) {}
+
+  constexpr bool active() const noexcept { return pred_id != 0u; }
+};
+
+// Explicit TPC compute core sub-range [lo, hi) within Gaudi2's 24 compute TPC cores.
+// Default {0, 24} targets all 24 compute cores via the Dynamic+Static Virtual SOB path;
+// sub-ranges (e.g. {0, 12} and {12, 24}) execute concurrently on disjoint cores via
+// Static-CQ ECB dispatch.
+struct CoreRange {
+  uint8_t lo = 0;
+  uint8_t hi = 24;
+
+  constexpr CoreRange() = default;
+  constexpr CoreRange(uint8_t begin_core, uint8_t end_core)
+      : lo(begin_core), hi(end_core) {}
+
+  constexpr uint8_t count() const noexcept {
+    return (hi > lo) ? static_cast<uint8_t>(hi - lo) : 0u;
+  }
+  constexpr bool valid() const noexcept { return lo < hi && hi <= 24u; }
+  constexpr bool is_full() const noexcept { return lo == 0u && hi == 24u; }
+  constexpr bool overlaps(const CoreRange& o) const noexcept {
+    return lo < o.hi && o.lo < hi;
+  }
+};
+
 }  // namespace gaudirt

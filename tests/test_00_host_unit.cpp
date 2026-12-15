@@ -29,6 +29,7 @@
 #include "numeric_check.hpp"
 #include "profiler_math.hpp"
 #include "runtime_guards.hpp"
+#include "static_pred_plan.hpp"
 #include "tpc_elf_parse.hpp"
 #include "tpc_launch_validate.hpp"
 #include "tpc_tensor_validate.hpp"
@@ -2908,6 +2909,79 @@ int main() {
     }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA) ===\n");
+  // =========================================================================
+  // D1.1 Pure-host Static-CQ Hardware Predication & CoreRange unit tests
+  // =========================================================================
+  {
+    using namespace gaudirt;
+    using namespace gaudirt::detail;
+
+    // 1. PredicateRef validation: pred_id=0 unconditional, [3..31] valid, 1..2 & >=32 rejected.
+    validate_predicate_ref(PredicateRef{}, "uncond");
+    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u), "pred3");
+    validate_predicate_ref(PredicateRef(AddrRef(0x1080ull), 31u), "pred31");
+    validate_predicate_ref(PredicateRef(AddrRef(0ull, 1ull, 1u, 0ll), 4u), "patched");
+    for (uint8_t bad_id : {uint8_t(1u), uint8_t(2u), uint8_t(32u), uint8_t(255u)}) {
+      bool threw = false;
+      try {
+        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), bad_id), "bad_id");
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+    // Unaligned or null fixed predicate line address rejected fail-fast.
+    for (uint64_t bad_addr : {0ull, 0x1040ull, 0x1004ull}) {
+      bool threw = false;
+      try {
+        validate_predicate_ref(PredicateRef(AddrRef(bad_addr), 3u), "bad_addr");
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+
+    // 2. CoreRange invariants & box distribution.
+    CHECK(CoreRange().is_full());
+    CHECK(CoreRange().count() == 24u);
+    CHECK(CoreRange(0u, 12u).valid());
+    CHECK(!CoreRange(0u, 12u).is_full());
+    CHECK(!CoreRange(0u, 12u).overlaps(CoreRange(12u, 24u)));
+    CHECK(CoreRange(0u, 13u).overlaps(CoreRange(12u, 24u)));
+    CHECK(!CoreRange(12u, 12u).valid());
+    CHECK(!CoreRange(12u, 25u).valid());
+
+    TpcLaunchParams lp{};
+    lp.grid = {2u, 6u, 1u, 1u, 1u};
+    lp.box = {1u, 1u, 1u, 1u, 1u};
+    auto boxes = compute_tpc_core_boxes(lp, CoreRange(12u, 24u));
+    CHECK(boxes.size() == 12u);
+    CHECK(boxes[0].core_id == 12u && boxes[0].tid_base[0] == 0u && boxes[0].tid_base[1] == 0u);
+    CHECK(boxes[11].core_id == 23u && boxes[11].tid_base[0] == 1u && boxes[11].tid_base[1] == 5u);
+
+    // Overflowing CoreRange capacity throws cleanly.
+    bool threw_cap = false;
+    try {
+      (void)compute_tpc_core_boxes(lp, CoreRange(0u, 8u));
+    } catch (const std::invalid_argument&) {
+      threw_cap = true;
+    }
+    CHECK(threw_cap);
+
+    // Two-box load balancing onto CoreRange(4, 14) (10 cores, grid=23 -> 3 cores of 3 + 7 cores of 2).
+    TpcLaunchParams lp2{};
+    lp2.grid = {23u, 1u, 1u, 1u, 1u};
+    lp2.box = {3u, 1u, 1u, 1u, 1u};
+    lp2.enable_two_boxes = true;
+    lp2.two_box_dim = 0u;
+    lp2.two_box_tpc_idx = 3u;
+    auto boxes2 = compute_tpc_core_boxes(lp2, CoreRange(4u, 14u));
+    CHECK(boxes2.size() == 10u);
+    CHECK(boxes2[0].core_id == 4u && boxes2[0].tid_base[0] == 0u && boxes2[0].tid_size[0] == 3u);
+    CHECK(boxes2[3].core_id == 7u && boxes2[3].tid_base[0] == 9u && boxes2[3].tid_size[0] == 2u);
+    CHECK(boxes2[9].core_id == 13u && boxes2[9].tid_base[0] == 21u && boxes2[9].tid_size[0] == 2u);
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange) ===\n");
   return 0;
 }

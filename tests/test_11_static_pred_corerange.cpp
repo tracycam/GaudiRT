@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: Apache-2.0
+// Silicon hardware verification for D1.1 native L0 QMAN hardware predication
+// (PACKET_LOAD_AND_EXE + Pitfall #24 pred[0..31]=0 restore) and TPC CoreRange
+// sub-core partitioning across Eager, Graph Capture, and PatchSlot hot-rebind.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+#include "gaudirt/device.hpp"
+#include "gaudirt/graph.hpp"
+#include "gaudirt/mme_desc.hpp"
+#include "gaudirt/stream.hpp"
+#include "gaudirt/tpc_elf.hpp"
+
+using namespace gaudirt;
+
+namespace {
+
+uint16_t f32_to_bf16(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  return static_cast<uint16_t>(u >> 16);
+}
+
+#define REQUIRE(cond)                                                              \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::cerr << "FAIL at line " << __LINE__ << ": " #cond << std::endl;        \
+      return 1;                                                                    \
+    }                                                                              \
+  } while (0)
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 3) {
+    std::cerr << "Usage: " << argv[0] << " <vec_add_f32.o> <vec_scale_f32.o> [module_id]\n";
+    return 1;
+  }
+  const std::string add_elf = argv[1];
+  const std::string scale_elf = argv[2];
+  const uint32_t mod_id = (argc >= 4) ? static_cast<uint32_t>(std::atoi(argv[3])) : 4u;
+
+  auto dev = Device::open(mod_id);
+  Stream s(*dev, StreamKind::Compute, 0);
+  TpcKernel k_add = TpcKernel::load(*dev, add_elf);
+  TpcKernel k_scale = TpcKernel::load(*dev, scale_elf);
+
+  // Allocate two 256B-aligned predicate lines in HBM.
+  Buffer pred_line_a = dev->alloc_hbm(256u, 256u);
+  Buffer pred_line_b = dev->alloc_hbm(256u, 256u);
+  auto write_pred_line = [&](const Buffer& buf, const std::vector<std::pair<uint32_t, int32_t>>& kvs) {
+    std::array<int32_t, 64> line{};
+    for (const auto& kv : kvs) line[kv.first] = kv.second;
+    dev->copy_h2d(buf.dev_addr, line.data(), 256u);
+  };
+
+  // =========================================================================
+  // Test 1: Predicated MME GEMM (pred=0 skip vs pred=1 execute) + Skip Latency
+  //         + Pitfall #24 subsequent Dynamic-WD MME/TPC integrity
+  // =========================================================================
+  {
+    const uint32_t M = 128, N = 128, K = 128;
+    Buffer ba = dev->alloc_hbm(M * K * 2u, 256u);
+    Buffer bb = dev->alloc_hbm(K * N * 2u, 256u);
+    Buffer bc = dev->alloc_hbm(M * N * 4u, 256u);
+    std::vector<uint16_t> ha(M * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hb(K * N, f32_to_bf16(0.5f));
+    std::vector<float> h_sentinel(M * N, -777.0f);
+    dev->copy_h2d(ba.dev_addr, ha.data(), ha.size() * 2u);
+    dev->copy_h2d(bb.dev_addr, hb.data(), hb.size() * 2u);
+    dev->copy_h2d(bc.dev_addr, h_sentinel.data(), h_sentinel.size() * 4u);
+
+    GemmParams gp{};
+    gp.addr_a = ba.dev_addr;
+    gp.addr_b = bb.dev_addr;
+    gp.addr_c = bc.dev_addr;
+    gp.M = M; gp.N = N; gp.K = K;
+    gp.dtype_in = DType::BF16;
+    gp.dtype_out = DType::FP32;
+    gp.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
+
+    // 1a. Eager pred=0 -> output MUST stay untouched (-777.0f)
+    write_pred_line(pred_line_a, {{3u, 0}});
+    s.gemm(gp);
+    s.sync();
+    std::vector<float> hc(M * N, 0.0f);
+    dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+    for (float v : hc) REQUIRE(v == -777.0f);
+
+    // 1b. Eager pred=1 -> output MUST equal K * 1.0 * 0.5 = 64.0f
+    write_pred_line(pred_line_a, {{3u, 1}});
+    s.gemm(gp);
+    s.sync();
+    dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+    for (float v : hc) REQUIRE(std::fabs(v - 64.0f) < 1e-3f);
+
+    // 1c. Pitfall #24 recovery: normal Dynamic-WD MME + TPC right after predicated op!
+    Buffer td_in = dev->alloc_hbm(64u * 12u * 4u, 256u);
+    Buffer td_out = dev->alloc_hbm(64u * 12u * 4u, 256u);
+    std::vector<float> htin(64u * 12u, 3.5f);
+    dev->copy_h2d(td_in.dev_addr, htin.data(), htin.size() * 4u);
+    TpcLaunchParams dyn_lp{};
+    dyn_lp.grid = {1u, 12u, 1u, 1u, 1u};
+    dyn_lp.box = {1u, 1u, 1u, 1u, 1u};
+    dyn_lp.srfs = {SrfArg::f32(2.0f)};
+    s.tpc(k_scale, {TensorDesc::read(td_in.dev_addr, DType::FP32, {64u, 12u}),
+                    TensorDesc::write(td_out.dev_addr, DType::FP32, {64u, 12u})},
+          dyn_lp);
+    gp.predicate = PredicateRef{};  // unconditional Dynamic-WD MME
+    dev->copy_h2d(bc.dev_addr, h_sentinel.data(), h_sentinel.size() * 4u);
+    s.gemm(gp);
+    s.sync();
+    std::vector<float> htout(64u * 12u, 0.0f);
+    dev->copy_d2h(htout.data(), td_out.dev_addr, htout.size() * 4u);
+    for (float v : htout) REQUIRE(std::fabs(v - 7.0f) < 1e-5f);
+    dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+    for (float v : hc) REQUIRE(std::fabs(v - 64.0f) < 1e-3f);
+
+    // 1d. Measure hardware skip vs execute for 8 disjoint 128x1024x4096 BF16->FP32 GEMMs
+    //     (1 activation/GEMM -> all 8 pack into ONE 8191B Static-CQ sub-segment!).
+    const uint32_t BM = 128, BN = 1024, BK = 4096;
+    const size_t c_bytes = static_cast<size_t>(BM) * BN * 4u;
+    Buffer big_a = dev->alloc_hbm(static_cast<size_t>(BM) * BK * 2u, 256u);
+    Buffer big_b = dev->alloc_hbm(static_cast<size_t>(BK) * BN * 2u, 256u);
+    Buffer big_c = dev->alloc_hbm(c_bytes * 8u, 256u);
+    Graph g_skip;
+    for (uint32_t i = 0; i < 8u; ++i) {
+      GemmParams bg{};
+      bg.addr_a = big_a.dev_addr;
+      bg.addr_b = big_b.dev_addr;
+      bg.addr_c = big_c.dev_addr + static_cast<uint64_t>(i) * c_bytes;
+      bg.M = BM; bg.N = BN; bg.K = BK;
+      bg.dtype_in = DType::BF16;
+      bg.dtype_out = DType::FP32;
+      bg.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
+      g_skip.add_gemm(bg);
+    }
+    GraphExec ex_skip = g_skip.compile(*dev);
+
+    const int iters = 50;
+    write_pred_line(pred_line_a, {{3u, 1}});
+    ex_skip.launch(s);
+    s.sync();
+    auto t0_on = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) ex_skip.launch(s);
+    s.sync();
+    auto t1_on = std::chrono::steady_clock::now();
+    const double us_on = std::chrono::duration<double, std::micro>(t1_on - t0_on).count() / iters;
+
+    write_pred_line(pred_line_a, {{3u, 0}});
+    ex_skip.launch(s);
+    s.sync();
+    auto t0_off = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) ex_skip.launch(s);
+    s.sync();
+    auto t1_off = std::chrono::steady_clock::now();
+    const double us_off = std::chrono::duration<double, std::micro>(t1_off - t0_off).count() / iters;
+
+    std::printf("[Test 1] 8x %ux%ux%u MME GEMMs: ON=%.2f us, OFF=%.2f us (%.2f us/GEMM, %.1fx skip speedup)\n",
+                BM, BN, BK, us_on, us_off, us_off / 8.0, us_on / std::max(us_off, 1e-6));
+    REQUIRE(us_off < 25.0);
+    REQUIRE(us_on > us_off * 4.0);
+  }
+
+  // =========================================================================
+  // Test 2: Captured Graph with PatchSlot (PredicateRef::line + Tensor + SRF)
+  //         + Concurrent CoreRange{0,12} || CoreRange{12,24} + MME in 1 segment
+  // =========================================================================
+  {
+    const uint32_t R = 12u, C = 64u;
+    const size_t n = R * C;
+    Buffer x1 = dev->alloc_hbm(n * 4u, 256u);
+    Buffer x2 = dev->alloc_hbm(n * 4u, 256u);
+    Buffer y1 = dev->alloc_hbm(n * 4u, 256u);
+    Buffer y2 = dev->alloc_hbm(n * 4u, 256u);
+    Buffer z1 = dev->alloc_hbm(n * 4u, 256u);
+    Buffer ma = dev->alloc_hbm(128u * 128u * 2u, 256u);
+    Buffer mb = dev->alloc_hbm(128u * 128u * 2u, 256u);
+    Buffer mc = dev->alloc_hbm(128u * 128u * 4u, 256u);
+
+    std::vector<float> hx1(n, 2.0f), hx2(n, 5.0f), hzero(n, -99.0f);
+    std::vector<uint16_t> hma(128u * 128u, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hmb(128u * 128u, f32_to_bf16(0.25f));
+    std::vector<float> hmc_init(128u * 128u, -55.0f);
+    dev->copy_h2d(x1.dev_addr, hx1.data(), n * 4u);
+    dev->copy_h2d(x2.dev_addr, hx2.data(), n * 4u);
+    dev->copy_h2d(ma.dev_addr, hma.data(), hma.size() * 2u);
+    dev->copy_h2d(mb.dev_addr, hmb.data(), hmb.size() * 2u);
+
+    s.begin_capture();
+    AddrRef p_pred = s.param_addr(pred_line_a.dev_addr);
+    AddrRef p_out1 = s.param_addr(y1.dev_addr);
+    SrfArg p_alpha = s.param_srf_f32(3.0f);
+
+    // Concurrent in ONE Static-CQ sub-segment:
+    //   - CoreRange{0,12} pred=3: p_out1 = p_alpha * x1
+    //   - CoreRange{12,24} pred=4: y2 = x1 + x2
+    //   - MME pred=5: mc = ma @ mb (= 32.0f)
+    {
+      TpcLaunchParams lp1{};
+      lp1.grid = {1u, R, 1u, 1u, 1u};
+      lp1.box = {1u, 1u, 1u, 1u, 1u};
+      lp1.srfs = {p_alpha};
+      lp1.core_range = CoreRange(0u, 12u);
+      lp1.predicate = PredicateRef(p_pred, 3u);
+      s.tpc(k_scale, {TensorDesc::read(x1.dev_addr, DType::FP32, {C, R}),
+                      TensorDesc::write(p_out1, DType::FP32, {C, R})},
+            lp1);
+    }
+    {
+      TpcLaunchParams lp2{};
+      lp2.grid = {1u, R, 1u, 1u, 1u};
+      lp2.box = {1u, 1u, 1u, 1u, 1u};
+      lp2.core_range = CoreRange(12u, 24u);
+      lp2.predicate = PredicateRef(p_pred, 4u);
+      s.tpc(k_add, {TensorDesc::read(x1.dev_addr, DType::FP32, {C, R}),
+                    TensorDesc::read(x2.dev_addr, DType::FP32, {C, R}),
+                    TensorDesc::write(y2.dev_addr, DType::FP32, {C, R})},
+            lp2);
+    }
+    {
+      GemmParams gp{};
+      gp.addr_a = ma.dev_addr;
+      gp.addr_b = mb.dev_addr;
+      gp.addr_c = mc.dev_addr;
+      gp.M = 128; gp.N = 128; gp.K = 128;
+      gp.dtype_in = DType::BF16;
+      gp.dtype_out = DType::FP32;
+      gp.predicate = PredicateRef(p_pred, 5u);
+      s.gemm(gp);
+    }
+    GraphExec ex = s.end_capture();
+
+    // Replay A: pred_line_a = {3:1, 4:0, 5:1}, p_out1 = y1, alpha = 3.0
+    write_pred_line(pred_line_a, {{3u, 1}, {4u, 0}, {5u, 1}});
+    dev->copy_h2d(y1.dev_addr, hzero.data(), n * 4u);
+    dev->copy_h2d(y2.dev_addr, hzero.data(), n * 4u);
+    dev->copy_h2d(mc.dev_addr, hmc_init.data(), hmc_init.size() * 4u);
+    ex.launch(s);
+    s.sync();
+
+    std::vector<float> got(n), got_m(128u * 128u);
+    dev->copy_d2h(got.data(), y1.dev_addr, n * 4u);
+    for (float v : got) REQUIRE(std::fabs(v - 6.0f) < 1e-5f);
+    dev->copy_d2h(got.data(), y2.dev_addr, n * 4u);
+    for (float v : got) REQUIRE(v == -99.0f);  // pred=4 skipped!
+    dev->copy_d2h(got_m.data(), mc.dev_addr, got_m.size() * 4u);
+    for (float v : got_m) REQUIRE(std::fabs(v - 32.0f) < 1e-3f);
+
+    // Replay B: hot-rebind predicate line -> pred_line_b = {3:1, 4:1, 5:0}, p_out1 -> z1, alpha -> 4.5
+    write_pred_line(pred_line_b, {{3u, 1}, {4u, 1}, {5u, 0}});
+    dev->copy_h2d(z1.dev_addr, hzero.data(), n * 4u);
+    dev->copy_h2d(y2.dev_addr, hzero.data(), n * 4u);
+    dev->copy_h2d(mc.dev_addr, hmc_init.data(), hmc_init.size() * 4u);
+    ex.set_addr(p_pred, pred_line_b.dev_addr);
+    ex.set_addr(p_out1, z1.dev_addr);
+    ex.set_srf_f32(p_alpha, 4.5f);
+    ex.launch(s);
+    s.sync();
+
+    dev->copy_d2h(got.data(), z1.dev_addr, n * 4u);
+    for (float v : got) REQUIRE(std::fabs(v - 9.0f) < 1e-5f);
+    dev->copy_d2h(got.data(), y2.dev_addr, n * 4u);
+    for (float v : got) REQUIRE(std::fabs(v - 7.0f) < 1e-5f);
+    dev->copy_d2h(got_m.data(), mc.dev_addr, got_m.size() * 4u);
+    for (float v : got_m) REQUIRE(v == -55.0f);  // pred=5 skipped!
+    std::printf("[Test 2] PatchSlot (pred_line + tensor + SRF) + CoreRange{0,12}||{12,24}||MME PASS\n");
+  }
+
+  // =========================================================================
+  // Test 3: Dynamic-WD TPC producer writes SRAM predicate line ->
+  //         Static-CQ predicated MME consumer -> Dynamic-WD TPC consumer
+  //         inside ONE captured GraphExec (zero host sync!)
+  // =========================================================================
+  {
+    SramArena sram = dev->sram_arena();
+    SramSlice sram_pred = sram.alloc(256u, 256u);
+    SramSlice sram_c = sram.alloc(128u * 128u * 4u, 256u);
+
+    Buffer src_pred_hi = dev->alloc_hbm(256u, 256u);
+    Buffer src_pred_lo = dev->alloc_hbm(256u, 256u);
+    Buffer ma = dev->alloc_hbm(128u * 128u * 2u, 256u);
+    Buffer mb = dev->alloc_hbm(128u * 128u * 2u, 256u);
+    Buffer out_hbm = dev->alloc_hbm(128u * 128u * 4u, 256u);
+
+    // Note: vec_scale_f32 treats data as FP32; bit pattern of 1.0f has bit0=0, while
+    // 0.0f has bit0=0 and we want exact int32 bit0=1 vs 0 -> use edma_copy into SRAM pred line!
+    write_pred_line(src_pred_hi, {{3u, 1}});
+    write_pred_line(src_pred_lo, {{3u, 0}});
+    std::vector<uint16_t> hma(128u * 128u, f32_to_bf16(2.0f));
+    std::vector<uint16_t> hmb(128u * 128u, f32_to_bf16(0.5f));
+    dev->copy_h2d(ma.dev_addr, hma.data(), hma.size() * 2u);
+    dev->copy_h2d(mb.dev_addr, hmb.data(), hmb.size() * 2u);
+
+    s.begin_capture();
+    AddrRef p_src_pred = s.param_addr(src_pred_hi.dev_addr);
+    // Stage 1 (Dynamic-WD Compute segment): copy runtime predicate line into SRAM!
+    s.edma_copy(sram_pred, p_src_pred, 256u);
+    // Stage 2 (Static-CQ PredicatedCompute segment): predicated MME -> SRAM sram_c
+    {
+      GemmParams gp{};
+      gp.addr_a = ma.dev_addr;
+      gp.addr_b = mb.dev_addr;
+      gp.addr_c = sram_c;
+      gp.M = 128; gp.N = 128; gp.K = 128;
+      gp.dtype_in = DType::BF16;
+      gp.dtype_out = DType::FP32;
+      gp.predicate = PredicateRef(sram_pred, 3u);
+      s.gemm(gp);
+    }
+    // Stage 3 (Dynamic-WD Compute segment): scale sram_c by 2.0 -> out_hbm
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {2u, 128u, 1u, 1u, 1u};
+      lp.box = {2u, 6u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg::f32(2.0f)};
+      s.tpc(k_scale, {TensorDesc::read(sram_c, DType::FP32, {128u, 128u}),
+                      TensorDesc::write(out_hbm.dev_addr, DType::FP32, {128u, 128u})},
+            lp);
+    }
+    GraphExec ex = s.end_capture();
+
+    // First run with pred=1 -> sram_c = 128.0 -> out_hbm = 256.0
+    ex.set_addr(p_src_pred, src_pred_hi.dev_addr);
+    ex.launch(s);
+    s.sync();
+    std::vector<float> got(128u * 128u, 0.0f);
+    dev->copy_d2h(got.data(), out_hbm.dev_addr, got.size() * 4u);
+    for (float v : got) REQUIRE(std::fabs(v - 256.0f) < 1e-2f);
+
+    // Overwrite sram_c with 10.0f, then replay with pred=0 -> MME skipped -> out_hbm = 20.0f!
+    std::vector<float> h10(128u * 128u, 10.0f);
+    dev->copy_h2d(sram_c.addr, h10.data(), h10.size() * 4u);
+    ex.set_addr(p_src_pred, src_pred_lo.dev_addr);
+    ex.launch(s);
+    s.sync();
+    dev->copy_d2h(got.data(), out_hbm.dev_addr, got.size() * 4u);
+    for (float v : got) REQUIRE(std::fabs(v - 20.0f) < 1e-3f);
+    std::printf("[Test 3] Dynamic-WD -> SRAM PredLine -> Static-CQ MME -> Dynamic-WD TPC PASS\n");
+  }
+
+  std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");
+  return 0;
+}

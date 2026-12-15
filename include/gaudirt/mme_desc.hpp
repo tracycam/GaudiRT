@@ -79,6 +79,9 @@ struct GemmParams {
   uint8_t fp8_bias_a = 7;
   uint8_t fp8_bias_b = 7;
   uint8_t fp8_bias_out = 7;
+
+  // Optional Gaudi2 QMAN hardware predicate (pred_id == 0 => unconditional).
+  PredicateRef predicate{};
 };
 
 // Pure-host analytical geometry selector (resolves MmeGeometry::Auto to a concrete

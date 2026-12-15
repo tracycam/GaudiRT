@@ -180,6 +180,25 @@ detail::HblTransport& Device::Impl::hbl_transport() const {
   return *hbl_transport_ptr;
 }
 
+uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
+  std::lock_guard<std::mutex> lk(static_cq_mu);
+  if (!zero_pred_line_buf) {
+    Buffer buf = dev.alloc_hbm(256u, 256u);
+    std::array<uint8_t, 256u> zeros{};
+    dev.copy_h2d(buf.dev_addr, zeros.data(), zeros.size());
+    zero_pred_line_buf = std::move(buf);
+  }
+  return zero_pred_line_buf.dev_addr;
+}
+
+detail::SobRef Device::Impl::static_seg_done_sob() const {
+  std::lock_guard<std::mutex> lk(static_cq_mu);
+  if (!static_seg_done_sob_ref.valid()) {
+    static_seg_done_sob_ref = sync_pool().alloc_sob(detail::SyncDomain::ComputeDcore2, 1u);
+  }
+  return static_seg_done_sob_ref;
+}
+
 Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                                      size_t alignment) const {
   if (bytes == 0) return {};
@@ -385,6 +404,11 @@ Device::~Device() {
     pq.ccb_buf.reset();
     pq.ccb_host = nullptr;
     pq.initialized = false;
+  }
+  impl_->zero_pred_line_buf.reset();
+  if (impl_->sync_pool_ptr && impl_->static_seg_done_sob_ref.valid()) {
+    impl_->sync_pool_ptr->free_sob(impl_->static_seg_done_sob_ref, 1u);
+    impl_->static_seg_done_sob_ref = {};
   }
   impl_->hbl_transport_ptr.reset();
   impl_->sync_pool_ptr.reset();
