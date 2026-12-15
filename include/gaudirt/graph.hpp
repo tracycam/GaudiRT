@@ -34,6 +34,17 @@ struct TensorDesc {
   std::array<uint32_t, 5> dims{1, 1, 1, 1, 1};
   std::array<uint32_t, 5> strides{1, 1, 1, 1, 1};  // in elements
   uint32_t padding_value = 0;
+  // Optional override for profiler HBM traffic accounting on sparse/indexed pools
+  // (e.g., paged KV caches, embedding tables, state pools) or tiled sub-views where
+  // AGU bounds cover a larger allocation than the active bytes touched by this op.
+  // 0 (default) = dense logical footprint (prod(dims) * dtype_size * (ReadWrite ? 2 : 1)).
+  uint64_t accessed_bytes_hint = 0;
+
+  TensorDesc with_accessed_bytes(uint64_t bytes) const noexcept {
+    TensorDesc copy = *this;
+    copy.accessed_bytes_hint = bytes;
+    return copy;
+  }
 
   // Row-major helpers: dims[0] is the fastest-varying (contiguous) dimension.
   static TensorDesc contiguous(AddrRef addr, DType dt, Access access,

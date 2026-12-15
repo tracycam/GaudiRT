@@ -140,29 +140,43 @@ TensorDesc make_mxfp4_weight_desc(AddrRef w, uint32_t N, uint32_t K, uint32_t E,
 MoeWeightDescs make_moe_weight_descs(MoeQuantMode qmode,
                                      AddrRef w13, AddrRef w13_scale,
                                      AddrRef w2, AddrRef w2_scale,
-                                     uint32_t H, uint32_t I, uint32_t E) {
+                                     uint32_t H, uint32_t I, uint32_t E,
+                                     uint32_t max_active_e = 0u) {
   const uint32_t N13 = 2u * I;
+  const uint64_t eff_e = (max_active_e > 0u && max_active_e < E)
+                             ? static_cast<uint64_t>(max_active_e)
+                             : static_cast<uint64_t>(E);
   if (qmode == MoeQuantMode::MXFP4) {
     return {
         // VPU up_act accesses Gate at n0 = 0..I and Up at n0 = I..2*I; require I % 256 == 0 for 4D.
-        make_mxfp4_weight_desc(w13, N13, H, E, (I % 256u) == 0u),
-        TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E}),
-        make_mxfp4_weight_desc(w2, H, I, E, true),
-        TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E}),
+        make_mxfp4_weight_desc(w13, N13, H, E, (I % 256u) == 0u)
+            .with_accessed_bytes(eff_e * H * (N13 / 2u)),
+        TensorDesc::read(w13_scale, DType::UINT8, {N13, H / 32u, E})
+            .with_accessed_bytes(eff_e * (H / 32u) * N13),
+        make_mxfp4_weight_desc(w2, H, I, E, true)
+            .with_accessed_bytes(eff_e * I * (H / 2u)),
+        TensorDesc::read(w2_scale, DType::UINT8, {H, I / 32u, E})
+            .with_accessed_bytes(eff_e * (I / 32u) * H),
     };
   }
   if (qmode == MoeQuantMode::BlockFP8_128) {
     return {
-        TensorDesc::read(w13, DType::FP8_143, {N13, H, E}),
-        TensorDesc::read(w13_scale, DType::FP32, {div_ceil(N13, 128u), div_ceil(H, 128u), E}),
-        TensorDesc::read(w2, DType::FP8_143, {H, I, E}),
-        TensorDesc::read(w2_scale, DType::FP32, {div_ceil(H, 128u), div_ceil(I, 128u), E}),
+        TensorDesc::read(w13, DType::FP8_143, {N13, H, E})
+            .with_accessed_bytes(eff_e * H * N13),
+        TensorDesc::read(w13_scale, DType::FP32, {div_ceil(N13, 128u), div_ceil(H, 128u), E})
+            .with_accessed_bytes(eff_e * div_ceil(H, 128u) * div_ceil(N13, 128u) * 4ull),
+        TensorDesc::read(w2, DType::FP8_143, {H, I, E})
+            .with_accessed_bytes(eff_e * I * H),
+        TensorDesc::read(w2_scale, DType::FP32, {div_ceil(H, 128u), div_ceil(I, 128u), E})
+            .with_accessed_bytes(eff_e * div_ceil(I, 128u) * div_ceil(H, 128u) * 4ull),
     };
   }
   return {
-      TensorDesc::read(w13, DType::BF16, {N13, H, E}),
+      TensorDesc::read(w13, DType::BF16, {N13, H, E})
+          .with_accessed_bytes(eff_e * H * N13 * 2ull),
       TensorDesc::read(w13, DType::BF16, {1u, 1u, 1u}),
-      TensorDesc::read(w2, DType::BF16, {H, I, E}),
+      TensorDesc::read(w2, DType::BF16, {H, I, E})
+          .with_accessed_bytes(eff_e * I * H * 2ull),
       TensorDesc::read(w2, DType::BF16, {1u, 1u, 1u}),
   };
 }
@@ -245,8 +259,10 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
   }
 
   // 3. 24-core cyclic Gate+Up projection + fused gated activation -> inter_act [P, i_pad].
+  const uint32_t max_active_e = static_cast<uint32_t>(
+      std::min<uint64_t>(E, static_cast<uint64_t>(T) * K));
   const MoeWeightDescs wd = make_moe_weight_descs(
-      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
+      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E, max_active_e);
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
@@ -856,8 +872,10 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
   const TpcKernel& k_acc = cache.load_aot(
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
+  const uint32_t max_active_e = static_cast<uint32_t>(
+      std::min<uint64_t>(E, static_cast<uint64_t>(T) * K));
   const MoeWeightDescs wd = make_moe_weight_descs(
-      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
+      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E, max_active_e);
   {
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};

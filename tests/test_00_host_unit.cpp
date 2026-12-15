@@ -27,6 +27,7 @@
 #include "hw/sync_pool.hpp"
 #include "mme_internal.hpp"
 #include "numeric_check.hpp"
+#include "profiler_math.hpp"
 #include "runtime_guards.hpp"
 #include "tpc_elf_parse.hpp"
 #include "tpc_launch_validate.hpp"
@@ -2448,6 +2449,221 @@ int main() {
           CHECK(cneg.align == 256 && cneg.required_base_mod == 4);
           validate_addr_slot_alignment(0x200004ull, cneg);
           CHECK(expect_throws([&]() { validate_addr_slot_alignment(0x200000ull, cneg); }));
+        }
+
+        // ---------------------------------------------------------------------
+        // Calibrated Multi-Engine Profiler, Roofline, and Fork-Join Overlap Tests
+        // ---------------------------------------------------------------------
+        {
+          auto near_eq = [](double a, double b, double tol = 1e-3) {
+            return std::fabs(a - b) <= tol;
+          };
+
+          // 1. SRAM exclusion + strided logical bytes + sparse pool hint accounting.
+          constexpr uint64_t kSramBase = 0x10000000ull;
+          constexpr uint64_t kSramSize = 48ull * 1024ull * 1024ull;
+          constexpr uint64_t kHbmBase = 0x1000000000ull;
+          CHECK(is_sram_ref(AddrRef(kSramBase + 4096ull), kSramBase, kSramSize));
+          CHECK(!is_sram_ref(AddrRef(kHbmBase), kSramBase, kSramSize));
+          CHECK(!is_sram_ref(AddrRef(kSramBase, 1u, 1u, 0ll), kSramBase, kSramSize));
+
+          // Mixed SRAM/HBM GEMM: A in SRAM (excluded), B in HBM (included), C in HBM (accumulate=2x).
+          GemmParams gp_bf16{};
+          gp_bf16.addr_a = AddrRef(kSramBase + 1024ull);
+          gp_bf16.addr_b = AddrRef(kHbmBase + 0x100000ull);
+          gp_bf16.addr_c = AddrRef(kHbmBase + 0x200000ull);
+          gp_bf16.M = 128; gp_bf16.N = 256; gp_bf16.K = 512;
+          gp_bf16.dtype_in = DType::BF16; gp_bf16.dtype_out = DType::FP32;
+          gp_bf16.accumulate = true;
+          const HwWorkMetrics w_bf16 = compute_gemm_work(gp_bf16, kSramBase, kSramSize);
+          CHECK(w_bf16.bf16_flops == 2ull * 128ull * 256ull * 512ull);
+          CHECK(w_bf16.fp8_flops == 0ull);
+          CHECK(w_bf16.mme_hbm_bytes == (512ull * 256ull * 2ull) + (128ull * 256ull * 4ull * 2ull));
+
+          // FP8 GEMM with broadcast B (batch=4, stride_b=0): B counted once.
+          GemmParams gp_fp8{};
+          gp_fp8.addr_a = AddrRef(kHbmBase);
+          gp_fp8.addr_b = AddrRef(kHbmBase + 0x1000000ull);
+          gp_fp8.addr_c = AddrRef(kSramBase + 4096ull);
+          gp_fp8.M = 64; gp_fp8.N = 512; gp_fp8.K = 1024;
+          gp_fp8.batch = 4; gp_fp8.stride_a = 64 * 1024; gp_fp8.stride_b = 0;
+          gp_fp8.dtype_in = DType::FP8_143; gp_fp8.dtype_out = DType::BF16;
+          const HwWorkMetrics w_fp8 = compute_gemm_work(gp_fp8, kSramBase, kSramSize);
+          CHECK(w_fp8.bf16_flops == 0ull);
+          CHECK(w_fp8.fp8_flops == 2ull * 4ull * 64ull * 512ull * 1024ull);
+          CHECK(w_fp8.mme_hbm_bytes == (4ull * 64ull * 1024ull) + (1024ull * 512ull));
+
+          // TPC HBM bytes: SRAM excluded, strided dense counts prod(dims), sparse hint overrides pool.
+          std::vector<TensorDesc> tpc_tds = {
+              make_contiguous_tensor_desc(AddrRef(kSramBase), DType::BF16, Access::Read, {1024u, 1024u}),  // SRAM -> 0
+              make_strided_tensor_desc(AddrRef(kHbmBase), DType::BF16, Access::Read,
+                                       {64u, 8u}, {1u, 100000u}),                                          // logical = 1024B
+              make_contiguous_tensor_desc(AddrRef(kHbmBase + 0x10000ull), DType::BF16, Access::Read,
+                                          {512u, 1000000u}).with_accessed_bytes(4096ull),                  // sparse -> 4096B
+              make_contiguous_tensor_desc(AddrRef(kHbmBase + 0x20000ull), DType::FP32, Access::ReadWrite,
+                                          {256u}),                                                         // RW -> 2*1024B
+          };
+          CHECK(compute_tpc_hbm_bytes(tpc_tds, kSramBase, kSramSize) == 1024ull + 4096ull + 2048ull);
+
+          // EDMA HBM bytes: HBM->SRAM counts 1x, HBM->HBM counts 2x, SRAM->SRAM counts 0x.
+          EdmaOpPlan p_h2s{AddrRef(kSramBase), AddrRef(kHbmBase), 1024u, 4u, 1024u, 1024u};
+          EdmaOpPlan p_h2h{AddrRef(kHbmBase + 8192ull), AddrRef(kHbmBase), 1024u, 4u, 1024u, 1024u};
+          EdmaOpPlan p_s2s{AddrRef(kSramBase + 8192ull), AddrRef(kSramBase), 1024u, 4u, 1024u, 1024u};
+          CHECK(compute_edma_hbm_bytes(p_h2s, kSramBase, kSramSize) == 4096ull);
+          CHECK(compute_edma_hbm_bytes(p_h2h, kSramBase, kSramSize) == 8192ull);
+          CHECK(compute_edma_hbm_bytes(p_s2s, kSramBase, kSramSize) == 0ull);
+
+          // 2. Serial baseline: 1 ms mixed BF16+FP8 MME + 1 ms TPC + 2 ms serial Comm.
+          {
+            std::vector<ProfSubmitInput> subs(3);
+            // Sub 0: MME 1 ms (t=1000..2000us), BF16=216G (50% of 432T) + FP8=216.25G (25% of 865T)
+            // => weighted MME kernel util = 75.0% in 1 ms; over 4 ms active = 18.75%!
+            subs[0].host_submit_ns = 1'000'000ull;
+            subs[0].hw_end_ns = 2'000'000ull;
+            subs[0].hw_ts_resolved = true;
+            subs[0].mme_ops = 1;
+            subs[0].work.bf16_flops = 216'000'000'000ull;
+            subs[0].work.fp8_flops = 216'250'000'000ull;
+            subs[0].work.mme_hbm_bytes = 2'450'000'000ull;  // 2.45 GB
+            // Sub 1: TPC 1 ms (t=2000..3000us), 1.225 GB HBM => 1225 GB/s
+            subs[1].host_submit_ns = 1'500'000ull;
+            subs[1].hw_end_ns = 3'000'000ull;
+            subs[1].hw_ts_resolved = true;
+            subs[1].tpc_ops = 1;
+            subs[1].work.tpc_hbm_bytes = 1'225'000'000ull;
+            // Sub 2: Serial Comm 2 ms (t=3000..5000us), 20 MB => 10 GB/s = 80 Gbps
+            subs[2].host_submit_ns = 2'000'000ull;
+            subs[2].hw_end_ns = 5'000'000ull;
+            subs[2].hw_ts_resolved = true;
+            subs[2].is_comm = true;
+            subs[2].comm_bytes = 20'000'000ull;
+
+            const ProfReport rep = analyze_prof_timeline({}, subs, 0u, 0u);
+            CHECK(rep.total_active_ns == 4'000'000ull);
+            CHECK(rep.compute_active_ns == 2'000'000ull);
+            CHECK(rep.exposed_comm_ns == 2'000'000ull);
+            CHECK(rep.roofline.serial_comm_count == 1u);
+            CHECK(rep.roofline.overlapped_comm_count == 0u);
+            CHECK(near_eq(rep.roofline.serial_comm_ms, 2.0));
+            CHECK(near_eq(rep.roofline.overlap_compute_window_ms, 0.0));
+            CHECK(near_eq(rep.roofline.mme_kernel_util_pct, 75.0, 1e-2));
+            CHECK(near_eq(rep.roofline.mme_peak_util_pct, 18.75, 1e-2));
+            CHECK(near_eq(rep.roofline.tpc_effective_hbm_gbps, 1225.0, 1e-2));
+            // Total HBM = 3.675 GB in 4 ms => 918.75 GB/s => 37.5% of 2450 GB/s.
+            CHECK(near_eq(rep.roofline.hbm_achieved_gbps, 918.75, 1e-2));
+            CHECK(near_eq(rep.roofline.hbm_peak_util_pct, 37.5, 1e-2));
+            CHECK(near_eq(rep.roofline.nic_effective_exposed_gbs, 10.0, 1e-2));
+            CHECK(near_eq(rep.roofline.nic_effective_exposed_gbps, 80.0, 1e-2));
+          }
+
+          // 3. 100%-hidden Fork-Join Compute || Comm: exposed_comm == 0, overlap_window == 3 ms!
+          {
+            std::vector<ProfSubmitInput> subs(3);
+            // Step 0: Pre-fork compute (1 ms: 1..2 ms)
+            subs[0].host_submit_ns = 1'000'000ull;
+            subs[0].hw_end_ns = 2'000'000ull;
+            subs[0].hw_ts_resolved = true;
+            subs[0].mme_ops = 1;
+            subs[0].graph_step_idx = 0;
+            subs[0].graph_replay_id = 1;
+            // Step 1: Overlapped compute (3 ms: 2..5 ms) while Comm runs in background
+            subs[1].host_submit_ns = 1'100'000ull;
+            subs[1].hw_end_ns = 5'000'000ull;
+            subs[1].hw_ts_resolved = true;
+            subs[1].mme_ops = 2;
+            subs[1].graph_step_idx = 2;
+            subs[1].graph_replay_id = 1;
+            // Step 2: Join barrier finishes immediately at 5.0 ms (comm finished during step 1!)
+            subs[2].host_submit_ns = 1'200'000ull;
+            subs[2].hw_end_ns = 5'000'000ull;
+            subs[2].hw_ts_resolved = true;
+            subs[2].is_comm = true;
+            subs[2].comm_bytes = 30'000'000ull;
+            subs[2].comm_has_fork = true;
+            subs[2].comm_fork_submit_idx = 0;
+            subs[2].graph_step_idx = 3;
+            subs[2].graph_replay_id = 1;
+
+            const ProfReport rep = analyze_prof_timeline({}, subs, 0u, 1u);
+            CHECK(rep.total_active_ns == 4'000'000ull);
+            CHECK(rep.compute_active_ns == 4'000'000ull);
+            CHECK(rep.exposed_comm_ns == 0ull);
+            CHECK(rep.roofline.overlapped_comm_count == 1u);
+            CHECK(rep.roofline.serial_comm_count == 0u);
+            CHECK(near_eq(rep.roofline.overlap_compute_window_ms, 3.0));
+            CHECK(near_eq(rep.roofline.fork_to_join_span_ms, 3.0));
+            CHECK(near_eq(rep.roofline.nic_effective_span_gbs, 10.0, 1e-2));
+            CHECK(rep.graph_overlap_window_ns == 3'000'000ull);
+            CHECK(rep.graph_exposed_comm_ns == 0ull);
+            CHECK(rep.graph_overlapped_comm_steps == 1u);
+            CHECK(rep.graph_serial_comm_steps == 0u);
+          }
+
+          // 4. Multiple concurrent Fork-Join comms overlapping the SAME compute segment:
+          //    overlap_compute_window_ms MUST be the exact union (zero double-counting!).
+          {
+            std::vector<ProfSubmitInput> subs(5);
+            // Sub 0: pre-fork compute (0..1 ms)
+            subs[0].host_submit_ns = 1'000'000ull;
+            subs[0].hw_end_ns = 2'000'000ull;
+            subs[0].hw_ts_resolved = true;
+            subs[0].mme_ops = 1;
+            subs[0].graph_step_idx = 0;
+            subs[0].graph_replay_id = 1;
+            // Sub 1: compute A (2..4 ms, dur=2 ms) overlapped by BOTH Comm1 & Comm2
+            subs[1].host_submit_ns = 1'000'000ull;
+            subs[1].hw_end_ns = 4'000'000ull;
+            subs[1].hw_ts_resolved = true;
+            subs[1].mme_ops = 1;
+            subs[1].graph_step_idx = 1;
+            subs[1].graph_replay_id = 1;
+            // Sub 2: Comm1 joins (forked after Sub 0, exposed tail 0.5 ms: 4..4.5 ms)
+            subs[2].host_submit_ns = 1'000'000ull;
+            subs[2].hw_end_ns = 4'500'000ull;
+            subs[2].hw_ts_resolved = true;
+            subs[2].is_comm = true;
+            subs[2].comm_bytes = 10'000'000ull;
+            subs[2].comm_has_fork = true;
+            subs[2].comm_fork_submit_idx = 0;
+            subs[2].graph_step_idx = 2;
+            subs[2].graph_replay_id = 1;
+            // Sub 3: compute B (4.5..5.5 ms, dur=1 ms) overlapped by Comm2 only
+            subs[3].host_submit_ns = 1'000'000ull;
+            subs[3].hw_end_ns = 5'500'000ull;
+            subs[3].hw_ts_resolved = true;
+            subs[3].tpc_ops = 1;
+            subs[3].graph_step_idx = 3;
+            subs[3].graph_replay_id = 1;
+            // Sub 4: Comm2 joins (also forked after Sub 0, exposed tail 0.5 ms: 5.5..6.0 ms)
+            subs[4].host_submit_ns = 1'000'000ull;
+            subs[4].hw_end_ns = 6'000'000ull;
+            subs[4].hw_ts_resolved = true;
+            subs[4].is_comm = true;
+            subs[4].comm_bytes = 20'000'000ull;
+            subs[4].comm_has_fork = true;
+            subs[4].comm_fork_submit_idx = 0;
+            subs[4].graph_step_idx = 4;
+            subs[4].graph_replay_id = 1;
+
+            const ProfReport rep = analyze_prof_timeline({}, subs, 0u, 1u);
+            // Total active = 1 + 2 + 0.5 + 1 + 0.5 = 5 ms; compute = 4 ms; exposed_comm = 1 ms.
+            // Overlapped compute union = Sub 1 (2 ms) + Sub 3 (1 ms) = 3 ms (NOT 2 + 3 = 5 ms!).
+            CHECK(rep.total_active_ns == 5'000'000ull);
+            CHECK(rep.compute_active_ns == 4'000'000ull);
+            CHECK(rep.exposed_comm_ns == 1'000'000ull);
+            CHECK(rep.roofline.overlapped_comm_count == 2u);
+            CHECK(near_eq(rep.roofline.overlapped_exposed_comm_ms, 1.0));
+            CHECK(near_eq(rep.roofline.overlap_compute_window_ms, 3.0));
+            CHECK(rep.graph_overlap_window_ns == 3'000'000ull);
+
+            // Verify JSON structure contains calibrated roofline & overlap keys.
+            const std::string js = format_prof_report_json(rep);
+            CHECK(js.find("\"roofline\":") != std::string::npos);
+            CHECK(js.find("\"peak_util_pct\":") != std::string::npos);
+            CHECK(js.find("\"time_share_pct\":") != std::string::npos);
+            CHECK(js.find("\"exposed_comm_hw_ms\":") != std::string::npos);
+            CHECK(js.find("\"overlap_compute_window_ms\":") != std::string::npos);
+          }
         }
       }
     }

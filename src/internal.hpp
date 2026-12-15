@@ -18,6 +18,7 @@
 
 #include "hazard_engine.hpp"
 #include "mme_internal.hpp"
+#include "profiler_math.hpp"
 #include "runtime_guards.hpp"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
@@ -136,6 +137,10 @@ struct StreamInternalAccess {
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
   static uint64_t emit_empty_barrier(Stream& s, bool do_submit);
+  static void profiler_on_eager_comm_fork(Stream& s, uint64_t comm_token, uint64_t comm_bytes);
+  static void profiler_on_eager_comm_join(Stream& s, uint64_t comm_token, uint64_t comm_bytes,
+                                          bool do_submit = true);
+  static void note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept;
 };
 
 struct CommInternalAccess {
@@ -207,7 +212,9 @@ struct GraphInternalAccess {
   static int32_t add_compute_wait_comm_step(Graph& g, int32_t wait_comm_step);
   static int32_t add_sequential_comm_step(Graph& g, CommStep step);
   static bool has_ops(const Graph& g);
-  static PackedEagerBatch pack_for_eager_dispatch(Graph& g);
+  static PackedEagerBatch pack_for_eager_dispatch(Graph& g,
+                                                  uint64_t sram_base = 0,
+                                                  uint64_t sram_size = 0);
 };
 
 enum class PatchSlotKind : uint8_t {
@@ -367,6 +374,7 @@ struct PackedGraph {
   size_t num_edma_ops = 0;
 
   size_t num_virtual_sob_waits = 0;
+  detail::HwWorkMetrics work{};
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
 };
@@ -420,6 +428,7 @@ struct GraphExec::Impl {
   size_t num_edma_ops = 0;
   size_t num_virtual_sob_waits = 0;
   size_t immutable_blob_bytes = 0;
+  detail::HwWorkMetrics work{};
 
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
@@ -446,6 +455,7 @@ struct GraphExec::Impl {
     std::vector<detail::LongSoRef> step_long_so;
     std::vector<Event> step_comm_ev;
     std::vector<int32_t> step_inbox_comm_idx;
+    std::vector<int32_t> step_submit_idx;
   };
   std::vector<GraphStep> steps;
   mutable CompositeLaunchScratch launch_scratch;  // Pre-sized in Graph::compile() -> 0 heap allocs per launch!
@@ -454,11 +464,15 @@ struct GraphExec::Impl {
 };
 
 // Shared packers used by both Graph::compile() and Stream eager dispatch (single source of truth).
-PackedGraph pack_single_gemm(const GemmParams& params);
+PackedGraph pack_single_gemm(const GemmParams& params,
+                             uint64_t sram_base = 0, uint64_t sram_size = 0);
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
-                            const TpcLaunchParams& params);
-PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes);
-PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params);
+                            const TpcLaunchParams& params,
+                            uint64_t sram_base = 0, uint64_t sram_size = 0);
+PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes,
+                                  uint64_t sram_base = 0, uint64_t sram_size = 0);
+PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params,
+                                     uint64_t sram_base = 0, uint64_t sram_size = 0);
 
 }  // namespace gaudirt

@@ -288,7 +288,33 @@ struct MmeOpRec {
   AddrRef addr_a;
   AddrRef addr_b;
   AddrRef addr_c;
+  bool is_gemm_head = false;
+  uint64_t bf16_flops = 0;
+  uint64_t fp8_flops = 0;
+  uint64_t a_bytes = 0;
+  uint64_t b_bytes = 0;
+  uint64_t c_bytes = 0;
 };
+
+void populate_mme_work_fields(MmeOpRec& rec, const GemmParams& params) noexcept {
+  rec.is_gemm_head = true;
+  const uint64_t b = std::max<uint64_t>(params.batch, 1ull);
+  const uint64_t flops = 2ull * b * params.M * params.N * params.K;
+  const bool is_fp8 =
+      (params.dtype_in == DType::FP8_143 || params.dtype_in == DType::FP8_152);
+  if (is_fp8) {
+    rec.fp8_flops = flops;
+  } else {
+    rec.bf16_flops = flops;
+  }
+  const uint64_t in_esz = dtype_size(params.dtype_in);
+  const uint64_t out_esz = dtype_size(params.dtype_out);
+  const uint64_t a_batches = (b > 1ull && params.stride_a == 0) ? 1ull : b;
+  const uint64_t b_batches = (b > 1ull && params.stride_b == 0) ? 1ull : b;
+  rec.a_bytes = a_batches * params.M * params.K * in_esz;
+  rec.b_bytes = b_batches * params.K * params.N * in_esz;
+  rec.c_bytes = b * params.M * params.N * out_esz * (params.accumulate ? 2ull : 1ull);
+}
 
 struct TpcOpRec {
   uint64_t kernel_addr = 0;
@@ -309,8 +335,24 @@ uint64_t read_desc_u64(const Gaudi2MmeDesc& d, size_t word_idx) {
 
 PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
                      const std::vector<TpcOpRec>& tpc_ops,
-                     const std::vector<EdmaOpRec>& edma_ops) {
+                     const std::vector<EdmaOpRec>& edma_ops,
+                     uint64_t sram_base = 0,
+                     uint64_t sram_size = 0) {
   PackedGraph out{};
+  for (const auto& op : mme_ops) {
+    if (!op.is_gemm_head) continue;
+    out.work.bf16_flops += op.bf16_flops;
+    out.work.fp8_flops += op.fp8_flops;
+    if (!detail::is_sram_ref(op.addr_a, sram_base, sram_size)) out.work.mme_hbm_bytes += op.a_bytes;
+    if (!detail::is_sram_ref(op.addr_b, sram_base, sram_size)) out.work.mme_hbm_bytes += op.b_bytes;
+    if (!detail::is_sram_ref(op.addr_c, sram_base, sram_size)) out.work.mme_hbm_bytes += op.c_bytes;
+  }
+  for (const auto& op : tpc_ops) {
+    out.work.tpc_hbm_bytes += detail::compute_tpc_hbm_bytes(op.tensors, sram_base, sram_size);
+  }
+  for (const auto& op : edma_ops) {
+    out.work.edma_hbm_bytes += detail::compute_edma_hbm_bytes(op.plan, sram_base, sram_size);
+  }
 
   auto mme_is_patched = [](const MmeOpRec& op) {
     return op.addr_a.is_patched() || op.addr_b.is_patched() || op.addr_c.is_patched();
@@ -868,7 +910,8 @@ size_t TensorDesc::byte_span() const {
 // -----------------------------------------------------------------------------
 // Shared Single-Op Packers (used by Stream Eager mode)
 // -----------------------------------------------------------------------------
-PackedGraph pack_single_gemm(const GemmParams& params) {
+PackedGraph pack_single_gemm(const GemmParams& params,
+                             uint64_t sram_base, uint64_t sram_size) {
   if (params.addr_a.is_patched() || params.addr_b.is_patched() ||
       params.addr_c.is_patched()) {
     throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
@@ -879,15 +922,22 @@ PackedGraph pack_single_gemm(const GemmParams& params) {
   }
   std::vector<MmeOpRec> mme_ops;
   mme_ops.reserve(acts.size());
-  for (const auto& pair : acts) {
-    mme_ops.push_back(MmeOpRec{pair, detail::OpStamp{}, params.addr_a, params.addr_b, params.addr_c});
+  for (size_t i = 0; i < acts.size(); ++i) {
+    MmeOpRec rec{};
+    rec.pair = acts[i];
+    rec.addr_a = params.addr_a;
+    rec.addr_b = params.addr_b;
+    rec.addr_c = params.addr_c;
+    if (i == 0u) populate_mme_work_fields(rec, params);
+    mme_ops.push_back(rec);
   }
-  return pack_ops(mme_ops, {}, {});
+  return pack_ops(mme_ops, {}, {}, sram_base, sram_size);
 }
 
 PackedGraph pack_single_tpc(const TpcKernel& kernel,
                             const std::vector<TensorDesc>& tensors,
-                            const TpcLaunchParams& params) {
+                            const TpcLaunchParams& params,
+                            uint64_t sram_base, uint64_t sram_size) {
   if (!kernel) throw std::invalid_argument("Invalid TpcKernel");
   if (tensors.size() > 16) throw std::invalid_argument("Gaudi2 TPC supports at most 16 tensors");
   if (params.srfs.size() > 32) throw std::invalid_argument("Gaudi2 TPC supports at most 32 SRFs");
@@ -908,10 +958,11 @@ PackedGraph pack_single_tpc(const TpcKernel& kernel,
   op.tensors = tensors;
   op.params = params;
   op.params.small_vlm = params.small_vlm || kernel.small_vlm();
-  return pack_ops({}, {std::move(op)}, {});
+  return pack_ops({}, {std::move(op)}, {}, sram_base, sram_size);
 }
 
-PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
+PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes,
+                                  uint64_t sram_base, uint64_t sram_size) {
   if (dst.is_patched() || src.is_patched()) {
     throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
   }
@@ -919,10 +970,11 @@ PackedGraph pack_single_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   if (ops.size() > 1023u) {
     throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
   }
-  return pack_ops({}, {}, ops);
+  return pack_ops({}, {}, ops, sram_base, sram_size);
 }
 
-PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params) {
+PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params,
+                                     uint64_t sram_base, uint64_t sram_size) {
   if (params.dst.is_patched() || params.src.is_patched()) {
     throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
   }
@@ -931,7 +983,7 @@ PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params) {
   if (ops.size() > 1023u) {
     throw std::runtime_error("Single edma_copy_2d exceeds 1023 EDMA virtual SOB limit");
   }
-  return pack_ops({}, {}, ops);
+  return pack_ops({}, {}, ops, sram_base, sram_size);
 }
 
 // -----------------------------------------------------------------------------
@@ -1279,7 +1331,8 @@ bool GraphInternalAccess::has_ops(const Graph& g) {
   return !g.empty();
 }
 
-PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(Graph& g) {
+PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(
+    Graph& g, uint64_t sram_base, uint64_t sram_size) {
   PackedEagerBatch out{};
   if (g.empty()) return out;
 
@@ -1291,7 +1344,8 @@ PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(Graph& g) {
     for (size_t i = 0; i < seg.tpc_ops.size(); ++i) {
       seg.tpc_ops[i].wait = finalized.tpc_waits[i];
     }
-    out.segments.push_back(pack_ops(seg.mme_ops, seg.tpc_ops, seg.edma_ops));
+    out.segments.push_back(pack_ops(seg.mme_ops, seg.tpc_ops, seg.edma_ops,
+                                    sram_base, sram_size));
   }
   out.kernel_refs = std::move(g.impl_->kernel_refs);
 
@@ -1480,6 +1534,7 @@ void Graph::add_gemm(const GemmParams& params) {
     rec.addr_a = params.addr_a;
     rec.addr_b = params.addr_b;
     rec.addr_c = params.addr_c;
+    if (i == 0u) populate_mme_work_fields(rec, params);
     impl_->mme_ops.push_back(rec);
   }
 }
@@ -1605,7 +1660,8 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   for (size_t i = 0; i < tpc_ops_final.size(); ++i) {
     tpc_ops_final[i].wait = finalized.tpc_waits[i];
   }
-  PackedGraph packed = pack_ops(mme_ops, tpc_ops_final, edma_ops);
+  PackedGraph packed = pack_ops(mme_ops, tpc_ops_final, edma_ops,
+                                dev.props().sram_base, dev.props().sram_size);
 
   constexpr size_t kMme = static_cast<size_t>(detail::PatchBlobKind::Mme);
   constexpr size_t kTpc = static_cast<size_t>(detail::PatchBlobKind::Tpc);
@@ -1630,6 +1686,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   ex->num_edma_ops = packed.num_edma_ops;
   ex->num_virtual_sob_waits = packed.num_virtual_sob_waits;
   ex->immutable_blob_bytes = total_imm_raw;
+  ex->work = packed.work;
   ex->kernel_refs = kernel_refs;
   for (size_t e = 0; e < detail::kNumEngineBlobDomains; ++e) {
     ex->patched_blobs_cpu[e] = std::move(packed.blobs[e].patched);
@@ -1992,6 +2049,7 @@ GraphExec Graph::compile(const Device& dev) const {
     top->num_edma_ops += sub->num_edma_ops;
     top->num_virtual_sob_waits += sub->num_virtual_sob_waits;
     top->immutable_blob_bytes += sub->immutable_blob_bytes;
+    top->work += sub->work;
     size_t pb = 0u;
     for (const auto& b : sub->patched_blobs_cpu) pb += b.size();
     top->total_patched_blob_bytes += pb;

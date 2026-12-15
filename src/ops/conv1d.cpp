@@ -118,7 +118,9 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
               TensorDesc::read(cache_indices, DType::INT32, {batch_size}),
               TensorDesc::read(has_initial_state, DType::INT32, {batch_size}),
               TensorDesc::read_write(conv_state, DType::BF16,
-                                     {cfg.dim, cfg.state_len, cfg.num_slots}),
+                                     {cfg.dim, cfg.state_len, cfg.num_slots})
+                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
+                                       cfg.dim * 2ull * 2ull),
               TensorDesc::write(out, DType::BF16, {cfg.dim, num_tokens})},
              lp);
 }
@@ -183,7 +185,9 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
               bias_desc,
               TensorDesc::read(state_indices, DType::INT32, {batch_size}),
               TensorDesc::read_write(conv_state, DType::BF16,
-                                     {cfg.dim, cfg.state_len, cfg.num_slots}),
+                                     {cfg.dim, cfg.state_len, cfg.num_slots})
+                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
+                                       cfg.dim * 2ull * 2ull),
               TensorDesc::write(out, DType::BF16, {cfg.dim, batch_size})},
              lp);
 }
@@ -276,7 +280,9 @@ void causal_conv1d_verify(Stream& stream, KernelCache& cache,
               bias_desc,
               TensorDesc::read(state_indices, DType::INT32, {batch_size}),
               TensorDesc::read(conv_state, DType::BF16,
-                               {cfg.dim, cfg.state_len, cfg.num_slots}),
+                               {cfg.dim, cfg.state_len, cfg.num_slots})
+                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
+                                       cfg.dim * 2ull),
               inter_desc,
               TensorDesc::write(out, DType::BF16, {cfg.dim, num_tokens}),
               par_desc},

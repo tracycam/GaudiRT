@@ -279,7 +279,10 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
               TensorDesc::read(cache_indices, DType::INT32, {batch_size}),
               TensorDesc::read(has_initial_state, DType::INT32, {batch_size}),
               TensorDesc::read_write(ssm_state, cfg.state_dtype,
-                                     {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots}),
+                                     {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots})
+                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.num_v_heads *
+                                       cfg.head_v_dim * cfg.head_k_dim *
+                                       static_cast<uint64_t>(dtype_size(cfg.state_dtype)) * 2ull),
               TensorDesc::write(out, DType::BF16, {cfg.head_v_dim, cfg.num_v_heads, num_tokens})},
              lp);
 }
@@ -541,7 +544,9 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
           SrfArg(0u),  // mode = 0 (load)
       };
       stream.tpc(kern_state_io,
-                 {TensorDesc::read(ssm_state, cfg.state_dtype, {K, V, H_v, cfg.num_slots}),
+                 {TensorDesc::read(ssm_state, cfg.state_dtype, {K, V, H_v, cfg.num_slots})
+                      .with_accessed_bytes(static_cast<uint64_t>(K) * V * H_v *
+                                           static_cast<uint64_t>(dtype_size(cfg.state_dtype))),
                   TensorDesc::write(a_s_f32, DType::FP32, {K, V, H_v}),
                   TensorDesc::write(a_s_bf16, DType::BF16, {K, V, H_v}),
                   d_cid, d_ini},
@@ -654,7 +659,8 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
           SrfArg(1u),  // mode = 1 (store)
       };
       stream.tpc(kern_state_io,
-                 {d_ssm,
+                 {d_ssm.with_accessed_bytes(static_cast<uint64_t>(K) * V * H_v *
+                                            static_cast<uint64_t>(dtype_size(cfg.state_dtype))),
                   TensorDesc::read(a_s_f32, DType::FP32, {K, V, H_v}),
                   TensorDesc::read(a_s_bf16, DType::BF16, {K, V, H_v}),
                   d_cid, d_ini},
@@ -699,7 +705,10 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
                     TensorDesc::read(a_u_bf16, DType::BF16, {V, C, B_hv}),
                     TensorDesc::read(a_o_intra, DType::FP32, {V, C, B_hv}),
                     TensorDesc::read(a_gate_meta, DType::FP32, {C, 4u, B_hv}),
-                    d_qsl, d_cid, d_ini, d_ssm, d_out},
+                    d_qsl, d_cid, d_ini,
+                    d_ssm.with_accessed_bytes(static_cast<uint64_t>(B) * K * V * H_v *
+                                              static_cast<uint64_t>(dtype_size(cfg.state_dtype)) * 2ull),
+                    d_out},
                    lp);
       }
     }
@@ -830,7 +839,10 @@ void delta_rule_verify(Stream& stream, KernelCache& cache,
               TensorDesc::read(beta, DType::FP32, {cfg.num_v_heads, num_tokens}),
               TensorDesc::read(cache_indices, DType::INT32, {batch_size}),
               TensorDesc::read(ssm_state, cfg.state_dtype,
-                               {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots}),
+                               {cfg.head_k_dim, cfg.head_v_dim, cfg.num_v_heads, cfg.num_slots})
+                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.num_v_heads *
+                                       cfg.head_v_dim * cfg.head_k_dim *
+                                       static_cast<uint64_t>(dtype_size(cfg.state_dtype))),
               inter_desc,
               TensorDesc::write(out, DType::BF16,
                                 {cfg.head_v_dim, cfg.num_v_heads, num_tokens}),
@@ -932,11 +944,14 @@ void state_pool_spec_commit(Stream& stream, KernelCache& cache,
         SrfArg(chunk_u32),
         SrfArg(has_track ? 1u : 0u),
     };
+    const uint64_t commit_bytes = static_cast<uint64_t>(l_cnt) * batch_size * state_bytes;
     stream.tpc(kern,
                {TensorDesc::read_write(dst_pool + dst_off, DType::FP32,
-                                       {state_u32, dst_num_slots, l_cnt}),
+                                       {state_u32, dst_num_slots, l_cnt})
+                    .with_accessed_bytes(commit_bytes),
                 TensorDesc::read(src_inter + src_off, DType::FP32,
-                                 {state_u32, inter_flat, l_cnt}),
+                                 {state_u32, inter_flat, l_cnt})
+                    .with_accessed_bytes(commit_bytes),
                 d_slots,
                 d_steps,
                 d_tslots,

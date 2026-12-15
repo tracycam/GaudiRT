@@ -109,7 +109,8 @@ void row_gather(Stream& stream, KernelCache& cache,
                           indices, static_cast<size_t>(idx_bytes));
 
   const TensorDesc src_desc = TensorDesc::read(
-      src, dtype, {static_cast<uint32_t>(eff_src_stride), num_src_rows});
+      src, dtype, {static_cast<uint32_t>(eff_src_stride), num_src_rows})
+      .with_accessed_bytes(out_bytes);
   const TensorDesc idx_desc = make_indices_1d_desc(indices, num_out_rows, indices_are_i64);
   const TensorDesc out_desc = TensorDesc::contiguous(
       out, dtype, skip_negative ? Access::ReadWrite : Access::Write,
@@ -198,7 +199,8 @@ size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
         TensorDesc::read(starts, dt, {spans}),
         TensorDesc::read(ends, dt, {spans}),
         TensorDesc::read(offsets, dt, {spans}),
-        TensorDesc::read_write(dst, dt, {width, height})}, lp);
+        TensorDesc::read_write(dst, dt, {width, height})
+            .with_accessed_bytes(static_cast<uint64_t>(count) * 4ull)}, lp);
   });
   return workspace.bytes();
 }
@@ -241,10 +243,13 @@ void row_scatter(Stream& stream, KernelCache& cache,
   });
 
   const TensorDesc idx_desc = make_indices_1d_desc(indices, num_in_rows, indices_are_i64);
-  const TensorDesc dst_desc = (eff_dst_stride == row_elems)
+  const uint64_t scatter_write_bytes =
+      static_cast<uint64_t>(num_in_rows) * row_elems * esz;
+  const TensorDesc dst_desc = ((eff_dst_stride == row_elems)
       ? TensorDesc::read_write(dst, dtype, {row_elems, num_dst_rows})
       : TensorDesc::strided(dst, dtype, Access::ReadWrite,
-                            {row_elems, num_dst_rows}, {1u, eff_dst_stride});
+                            {row_elems, num_dst_rows}, {1u, eff_dst_stride}))
+      .with_accessed_bytes(scatter_write_bytes);
 
   const uint32_t col_blocks = div_ceil(row_elems, elems_per_vec);
   const uint64_t stride_bytes = static_cast<uint64_t>(eff_dst_stride) * esz;
@@ -294,7 +299,8 @@ void gather_dim1(Stream& stream, KernelCache& cache,
     return vliw::emit_gather_dim1_vliw(indices_are_i64);
   });
 
-  const TensorDesc src_desc = TensorDesc::read(src, dtype, {src_cols, rows});
+  const TensorDesc src_desc =
+      TensorDesc::read(src, dtype, {src_cols, rows}).with_accessed_bytes(out_bytes);
   const TensorDesc idx_desc = make_indices_2d_desc(indices, out_cols, rows, indices_are_i64);
   const TensorDesc out_desc = TensorDesc::write(out, dtype, {out_cols, rows});
   const auto lp = gather_launch(stream, out, out_desc, rows, out_cols, elems_per_vec);
@@ -332,7 +338,9 @@ void scatter_dim1(Stream& stream, KernelCache& cache,
   });
 
   const TensorDesc idx_desc = make_indices_2d_desc(indices, src_cols, rows, indices_are_i64);
-  const TensorDesc dst_desc = TensorDesc::read_write(dst, dtype, {dst_cols, rows});
+  const TensorDesc dst_desc =
+      TensorDesc::read_write(dst, dtype, {dst_cols, rows})
+          .with_accessed_bytes(static_cast<uint64_t>(rows) * src_cols * esz);
   TpcLaunchParams lp = make_cacheline_row_launch(rows, {dst_desc});
   if (fill_scalar) {
     lp.srfs = {SrfArg(scalar_bits)};

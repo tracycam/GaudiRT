@@ -7,19 +7,16 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <ctime>
-#include <iomanip>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "internal.hpp"
+#include "profiler_math.hpp"
 
 namespace gaudirt {
 
@@ -36,44 +33,6 @@ uint64_t monotonic_now_ns() noexcept {
 
 size_t align_up_sz(size_t v, size_t a) noexcept {
   return (v + a - 1u) & ~(a - 1u);
-}
-
-const char* category_name(ProfCategory c) noexcept {
-  switch (c) {
-    case ProfCategory::Mme:   return "mme";
-    case ProfCategory::Tpc:   return "tpc";
-    case ProfCategory::Edma:  return "edma";
-    case ProfCategory::Comm:  return "comm";
-    case ProfCategory::Graph: return "graph";
-    case ProfCategory::Host:  return "host";
-    default:                  return "other";
-  }
-}
-
-std::string json_escape(const std::string& in) {
-  std::string out;
-  out.reserve(in.size() + 8u);
-  for (unsigned char c : in) {
-    switch (c) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20u) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  return out;
 }
 
 struct ScopeRec {
@@ -94,14 +53,24 @@ struct SubmitRec {
   uint64_t host_submit_ns = 0;
   uint32_t ts_idx = UINT32_MAX;
   bool ts_registered = false;
-  int32_t leaf_scope_idx = -1;  // Index into scopes (-1 = unscoped)
+  int32_t leaf_scope_idx = -1;
   size_t mme_ops = 0;
   size_t tpc_ops = 0;
   size_t edma_ops = 0;
   bool is_comm = false;
   uint64_t comm_bytes = 0;
-  int32_t graph_step_idx = -1;  // >= 0 iff emitted inside Stream::launch(GraphExec)
-  uint32_t graph_replay_id = 0; // 1-based replay index inside this profiling window
+  bool comm_has_fork = false;
+  int32_t comm_fork_submit_idx = -1;
+  uint64_t comm_fork_host_ns = 0;
+  int32_t graph_step_idx = -1;
+  uint32_t graph_replay_id = 0;
+  detail::HwWorkMetrics work{};
+};
+
+struct PendingCommFork {
+  int32_t fork_submit_idx = -1;
+  uint64_t fork_host_ns = 0;
+  uint64_t comm_bytes = 0;
 };
 
 }  // namespace
@@ -123,6 +92,7 @@ struct StreamProfiler::Impl {
   std::vector<ScopeRec> scopes;
   std::vector<int32_t> scope_stack;
   std::vector<SubmitRec> submits;
+  std::unordered_map<uint64_t, PendingCommFork> pending_comm_forks;
   size_t next_ts_reg_idx = 0;
   uint32_t active_graph_replay_id = 0;
   uint32_t total_graph_replays = 0;
@@ -209,7 +179,6 @@ bool StreamProfiler::is_enabled() const noexcept {
 
 void StreamProfiler::reset() {
   auto& p = *impl_;
-  // Drain in-flight work before reusing hardware timestamp buffer slots from 0.
   if (!p.submits.empty()) {
     try {
       p.stream.sync();
@@ -219,6 +188,7 @@ void StreamProfiler::reset() {
   p.scopes.clear();
   p.scope_stack.clear();
   p.submits.clear();
+  p.pending_comm_forks.clear();
   p.next_ts_reg_idx = 0;
   p.ts_next = 0;
   p.ts_overflow = 0;
@@ -255,16 +225,19 @@ void StreamProfiler::scope_end(uint64_t handle) {
   const int32_t idx = static_cast<int32_t>(handle - 1ull);
   auto& rec = p.scopes[static_cast<size_t>(idx)];
 
-  // Large eager RDMA collectives wait on Comm's Long-SO on the Compute stream without
+  // Synchronous eager RDMA collectives wait on Comm's Long-SO on Compute without
   // bumping Compute's completion-group target. Emit one zero-op barrier when profiling
   // is active so the collective gets its own exact hardware completion timestamp.
   if (p.enabled.load(std::memory_order_relaxed) &&
       rec.category == ProfCategory::Comm &&
       !p.stream.is_capturing() &&
       StreamInternalAccess::expected_target(p.stream) == rec.target_before) {
+    const int32_t prev_idx = last_submit_idx();
     const uint64_t t = StreamInternalAccess::emit_empty_barrier(p.stream, /*do_submit=*/true);
-    on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
-                 /*graph_step_idx=*/-1, /*submitted_now=*/true);
+    (void)on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
+                       /*graph_step_idx=*/-1, /*submitted_now=*/true,
+                       0u, 0u, 0u, 0u, 0u,
+                       /*comm_has_fork=*/true, prev_idx, rec.host_begin_ns);
   }
 
   rec.host_end_ns = monotonic_now_ns();
@@ -289,16 +262,63 @@ void StreamProfiler::on_graph_replay_end() {
   impl_->active_graph_replay_id = 0;
 }
 
-void StreamProfiler::on_hw_submit(uint64_t target,
-                                  size_t mme_ops,
-                                  size_t tpc_ops,
-                                  size_t edma_ops,
-                                  bool is_comm,
+int32_t StreamProfiler::last_submit_idx() const noexcept {
+  if (!impl_ || impl_->submits.empty()) return -1;
+  return static_cast<int32_t>(impl_->submits.size() - 1u);
+}
+
+void StreamProfiler::on_comm_fork(uint64_t comm_token,
                                   uint64_t comm_bytes,
-                                  int32_t graph_step_idx,
-                                  bool submitted_now) {
+                                  int32_t fork_submit_idx) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return;
+  p.pending_comm_forks[comm_token] = PendingCommFork{
+      fork_submit_idx, monotonic_now_ns(), comm_bytes};
+}
+
+int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
+                                     uint64_t join_target,
+                                     uint64_t comm_bytes,
+                                     int32_t graph_step_idx,
+                                     bool submitted_now) {
+  auto& p = *impl_;
+  if (!p.enabled.load(std::memory_order_relaxed)) return -1;
+  bool has_fork = false;
+  int32_t fork_idx = -1;
+  uint64_t fork_host_ns = 0ull;
+  uint64_t bytes = comm_bytes;
+  auto it = p.pending_comm_forks.find(comm_token);
+  if (it != p.pending_comm_forks.end()) {
+    has_fork = true;
+    fork_idx = it->second.fork_submit_idx;
+    fork_host_ns = it->second.fork_host_ns;
+    if (bytes == 0ull) bytes = it->second.comm_bytes;
+    p.pending_comm_forks.erase(it);
+  }
+  return on_hw_submit(join_target, 0u, 0u, 0u, /*is_comm=*/true, bytes,
+                      graph_step_idx, submitted_now,
+                      0u, 0u, 0u, 0u, 0u,
+                      has_fork, fork_idx, fork_host_ns);
+}
+
+int32_t StreamProfiler::on_hw_submit(uint64_t target,
+                                     size_t mme_ops,
+                                     size_t tpc_ops,
+                                     size_t edma_ops,
+                                     bool is_comm,
+                                     uint64_t comm_bytes,
+                                     int32_t graph_step_idx,
+                                     bool submitted_now,
+                                     uint64_t bf16_flops,
+                                     uint64_t fp8_flops,
+                                     uint64_t mme_hbm_bytes,
+                                     uint64_t tpc_hbm_bytes,
+                                     uint64_t edma_hbm_bytes,
+                                     bool comm_has_fork,
+                                     int32_t comm_fork_submit_idx,
+                                     uint64_t comm_fork_host_ns) {
+  auto& p = *impl_;
+  if (!p.enabled.load(std::memory_order_relaxed)) return -1;
   SubmitRec rec{};
   rec.target = target;
   rec.host_submit_ns = monotonic_now_ns();
@@ -308,12 +328,22 @@ void StreamProfiler::on_hw_submit(uint64_t target,
   rec.edma_ops = edma_ops;
   rec.is_comm = is_comm;
   rec.comm_bytes = comm_bytes;
+  rec.comm_has_fork = comm_has_fork;
+  rec.comm_fork_submit_idx = comm_fork_submit_idx;
+  rec.comm_fork_host_ns = comm_fork_host_ns;
   rec.graph_step_idx = graph_step_idx;
   rec.graph_replay_id = p.active_graph_replay_id;
+  rec.work.bf16_flops = bf16_flops;
+  rec.work.fp8_flops = fp8_flops;
+  rec.work.mme_hbm_bytes = mme_hbm_bytes;
+  rec.work.tpc_hbm_bytes = tpc_hbm_bytes;
+  rec.work.edma_hbm_bytes = edma_hbm_bytes;
+  const int32_t idx = static_cast<int32_t>(p.submits.size());
   p.submits.push_back(rec);
   if (submitted_now) {
     flush_pending_timestamps(target);
   }
+  return idx;
 }
 
 void StreamProfiler::flush_pending_timestamps(uint64_t submitted_target) {
@@ -328,337 +358,47 @@ void StreamProfiler::flush_pending_timestamps(uint64_t submitted_target) {
 
 std::string StreamProfiler::export_json() {
   auto& p = *impl_;
-  // Drain stream so every hardware completion timestamp is materialized in ts_buf.
   p.stream.sync();
   std::atomic_thread_fence(std::memory_order_acquire);
 
-  const size_t n_sub = p.submits.size();
-  std::vector<uint64_t> hw_end(n_sub, 0ull);
-  std::vector<uint64_t> hw_dur(n_sub, 0ull);
-  std::vector<uint64_t> bubble_before(n_sub, 0ull);
-  uint64_t resolved_hw_ts = 0;
+  std::vector<detail::ProfScopeInput> scopes_in;
+  scopes_in.reserve(p.scopes.size());
+  for (const auto& sc : p.scopes) {
+    scopes_in.push_back(detail::ProfScopeInput{
+        sc.name, sc.category, sc.parent_idx, sc.host_begin_ns, sc.host_end_ns,
+        sc.flops, sc.hbm_bytes, sc.comm_bytes});
+  }
 
-  uint64_t prev_end = 0;
-  for (size_t i = 0; i < n_sub; ++i) {
-    const auto& s = p.submits[i];
-    uint64_t t_end = s.host_submit_ns;
+  std::vector<detail::ProfSubmitInput> submits_in;
+  submits_in.reserve(p.submits.size());
+  for (const auto& s : p.submits) {
+    detail::ProfSubmitInput in{};
+    in.host_submit_ns = s.host_submit_ns;
     if (s.ts_registered && p.ts_buf != nullptr && s.ts_idx < p.ts_capacity) {
       const uint64_t v = p.ts_buf[s.ts_idx];
       if (v != 0ull && v != UINT64_MAX) {
-        t_end = v;
-        ++resolved_hw_ts;
+        in.hw_end_ns = v;
+        in.hw_ts_resolved = true;
       }
     }
-    if (i > 0 && t_end < prev_end) {
-      t_end = prev_end;
-    }
-    hw_end[i] = t_end;
-    if (i == 0) {
-      const uint64_t t_start = std::min(s.host_submit_ns, t_end);
-      hw_dur[i] = t_end - t_start;
-      bubble_before[i] = 0ull;
-    } else {
-      if (s.host_submit_ns > prev_end) {
-        bubble_before[i] = s.host_submit_ns - prev_end;
-        hw_dur[i] = (t_end > s.host_submit_ns) ? (t_end - s.host_submit_ns) : 0ull;
-      } else {
-        bubble_before[i] = 0ull;
-        hw_dur[i] = (t_end > prev_end) ? (t_end - prev_end) : 0ull;
-      }
-    }
-    prev_end = t_end;
+    in.leaf_scope_idx = s.leaf_scope_idx;
+    in.mme_ops = s.mme_ops;
+    in.tpc_ops = s.tpc_ops;
+    in.edma_ops = s.edma_ops;
+    in.is_comm = s.is_comm;
+    in.comm_bytes = s.comm_bytes;
+    in.comm_has_fork = s.comm_has_fork;
+    in.comm_fork_submit_idx = s.comm_fork_submit_idx;
+    in.comm_fork_host_ns = s.comm_fork_host_ns;
+    in.graph_step_idx = s.graph_step_idx;
+    in.graph_replay_id = s.graph_replay_id;
+    in.work = s.work;
+    submits_in.push_back(in);
   }
 
-  uint64_t total_active_ns = 0;
-  uint64_t total_bubble_ns = 0;
-  uint64_t total_mme_ops = 0;
-  uint64_t total_tpc_ops = 0;
-  uint64_t total_edma_ops = 0;
-  uint64_t total_comm_bytes = 0;
-
-  struct AggScope {
-    std::string name;
-    ProfCategory cat = ProfCategory::Other;
-    uint64_t calls = 0;
-    uint64_t self_hw_ns = 0;
-    uint64_t incl_hw_ns = 0;
-    uint64_t host_ns = 0;
-    uint64_t mme_ops = 0;
-    uint64_t tpc_ops = 0;
-    uint64_t edma_ops = 0;
-    uint64_t dispatches = 0;
-    uint64_t flops = 0;
-    uint64_t hbm_bytes = 0;
-    uint64_t comm_bytes = 0;
-  };
-  std::unordered_map<std::string, AggScope> agg_scopes;
-  std::array<AggScope, 7> agg_cats{};
-  for (size_t c = 0; c < agg_cats.size(); ++c) {
-    agg_cats[c].name = category_name(static_cast<ProfCategory>(c));
-    agg_cats[c].cat = static_cast<ProfCategory>(c);
-  }
-
-  // Account per-scope calls, host duration, flops, hbm_bytes, comm_bytes.
-  for (const auto& sc : p.scopes) {
-    auto& a = agg_scopes[sc.name];
-    if (a.name.empty()) {
-      a.name = sc.name;
-      a.cat = sc.category;
-    }
-    a.calls += 1u;
-    if (sc.host_end_ns > sc.host_begin_ns) {
-      a.host_ns += (sc.host_end_ns - sc.host_begin_ns);
-    }
-    a.flops += sc.flops;
-    a.hbm_bytes += sc.hbm_bytes;
-    a.comm_bytes += sc.comm_bytes;
-  }
-
-  // Graph step aggregation across replays.
-  struct AggGraphStep {
-    int32_t step_idx = 0;
-    bool is_comm = false;
-    uint64_t count = 0;
-    uint64_t hw_ns = 0;
-    uint64_t mme_ops = 0;
-    uint64_t tpc_ops = 0;
-    uint64_t edma_ops = 0;
-    uint64_t comm_bytes = 0;
-  };
-  std::unordered_map<int32_t, AggGraphStep> graph_steps;
-  uint64_t graph_compute_ns = 0;
-  uint64_t graph_comm_ns = 0;
-  uint64_t graph_comm_bytes = 0;
-  uint64_t graph_compute_segs = 0;
-  uint64_t graph_comm_steps = 0;
-
-  // Attribute EVERY single hardware submission's exact hw_dur[i] with zero double-counting:
-  //   - self_hw_ns -> leaf_scope (or "unscoped")
-  //   - incl_hw_ns -> leaf_scope AND all ancestor scopes
-  //   - category   -> exact engine/comm category of the submission
-  for (size_t i = 0; i < n_sub; ++i) {
-    const auto& s = p.submits[i];
-    const uint64_t dur = hw_dur[i];
-    total_active_ns += dur;
-    total_bubble_ns += bubble_before[i];
-    total_mme_ops += s.mme_ops;
-    total_tpc_ops += s.tpc_ops;
-    total_edma_ops += s.edma_ops;
-    total_comm_bytes += s.comm_bytes;
-
-    ProfCategory sub_cat = ProfCategory::Other;
-    if (s.is_comm) {
-      sub_cat = ProfCategory::Comm;
-    } else if (s.leaf_scope_idx >= 0 &&
-               static_cast<size_t>(s.leaf_scope_idx) < p.scopes.size() &&
-               p.scopes[static_cast<size_t>(s.leaf_scope_idx)].category != ProfCategory::Other) {
-      sub_cat = p.scopes[static_cast<size_t>(s.leaf_scope_idx)].category;
-    } else if (s.mme_ops > 0u) {
-      sub_cat = ProfCategory::Mme;
-    } else if (s.tpc_ops > 0u) {
-      sub_cat = ProfCategory::Tpc;
-    } else if (s.edma_ops > 0u) {
-      sub_cat = ProfCategory::Edma;
-    }
-    auto& ca = agg_cats[static_cast<size_t>(sub_cat) < agg_cats.size()
-                            ? static_cast<size_t>(sub_cat)
-                            : 0u];
-    ca.self_hw_ns += dur;
-    ca.mme_ops += s.mme_ops;
-    ca.tpc_ops += s.tpc_ops;
-    ca.edma_ops += s.edma_ops;
-    ca.dispatches += 1u;
-    ca.comm_bytes += s.comm_bytes;
-
-    if (s.leaf_scope_idx < 0 || static_cast<size_t>(s.leaf_scope_idx) >= p.scopes.size()) {
-      auto& a = agg_scopes["unscoped"];
-      if (a.name.empty()) {
-        a.name = "unscoped";
-        a.cat = sub_cat;
-      }
-      a.self_hw_ns += dur;
-      a.incl_hw_ns += dur;
-      a.mme_ops += s.mme_ops;
-      a.tpc_ops += s.tpc_ops;
-      a.edma_ops += s.edma_ops;
-      a.dispatches += 1u;
-      a.comm_bytes += s.comm_bytes;
-    } else {
-      const auto& leaf = p.scopes[static_cast<size_t>(s.leaf_scope_idx)];
-      auto& la = agg_scopes[leaf.name];
-      la.self_hw_ns += dur;
-      la.mme_ops += s.mme_ops;
-      la.tpc_ops += s.tpc_ops;
-      la.edma_ops += s.edma_ops;
-      la.dispatches += 1u;
-
-      // Walk parent chain for inclusive time (avoiding double credit on recursive same-name scopes).
-      std::vector<const std::string*> seen_names;
-      int32_t cur = s.leaf_scope_idx;
-      while (cur >= 0 && static_cast<size_t>(cur) < p.scopes.size()) {
-        const auto& sc = p.scopes[static_cast<size_t>(cur)];
-        bool dup = false;
-        for (const auto* sn : seen_names) {
-          if (*sn == sc.name) { dup = true; break; }
-        }
-        if (!dup) {
-          agg_scopes[sc.name].incl_hw_ns += dur;
-          seen_names.push_back(&sc.name);
-        }
-        cur = sc.parent_idx;
-      }
-    }
-
-    if (s.graph_step_idx >= 0) {
-      if (s.is_comm) {
-        graph_comm_ns += dur;
-        graph_comm_bytes += s.comm_bytes;
-        ++graph_comm_steps;
-      } else {
-        graph_compute_ns += dur;
-        ++graph_compute_segs;
-      }
-      auto& gs = graph_steps[s.graph_step_idx];
-      gs.step_idx = s.graph_step_idx;
-      gs.is_comm = s.is_comm;
-      gs.count += 1u;
-      gs.hw_ns += dur;
-      gs.mme_ops += s.mme_ops;
-      gs.tpc_ops += s.tpc_ops;
-      gs.edma_ops += s.edma_ops;
-      gs.comm_bytes += s.comm_bytes;
-    }
-  }
-
-  // Sort scopes descending by self_hw_ns, then incl_hw_ns.
-  std::vector<AggScope> sorted_scopes;
-  sorted_scopes.reserve(agg_scopes.size());
-  for (auto& kv : agg_scopes) {
-    sorted_scopes.push_back(std::move(kv.second));
-  }
-  std::sort(sorted_scopes.begin(), sorted_scopes.end(), [](const AggScope& a, const AggScope& b) {
-    if (a.self_hw_ns != b.self_hw_ns) return a.self_hw_ns > b.self_hw_ns;
-    return a.incl_hw_ns > b.incl_hw_ns;
-  });
-
-  std::vector<AggGraphStep> sorted_steps;
-  sorted_steps.reserve(graph_steps.size());
-  for (auto& kv : graph_steps) sorted_steps.push_back(kv.second);
-  std::sort(sorted_steps.begin(), sorted_steps.end(),
-            [](const AggGraphStep& a, const AggGraphStep& b) { return a.step_idx < b.step_idx; });
-
-  const uint64_t total_wall_ns = total_active_ns + total_bubble_ns;
-  const double wall_ms = static_cast<double>(total_wall_ns) * 1e-6;
-  const double active_ms = static_cast<double>(total_active_ns) * 1e-6;
-  const double bubble_ms = static_cast<double>(total_bubble_ns) * 1e-6;
-  const double bubble_pct = (total_wall_ns > 0) ? (100.0 * static_cast<double>(total_bubble_ns) /
-                                                   static_cast<double>(total_wall_ns)) : 0.0;
-
-  std::ostringstream os;
-  os << std::fixed << std::setprecision(4);
-  os << "{\n";
-  os << "  \"summary\": {\n";
-  os << "    \"total_wall_ms\": " << wall_ms << ",\n";
-  os << "    \"device_active_ms\": " << active_ms << ",\n";
-  os << "    \"host_bubble_ms\": " << bubble_ms << ",\n";
-  os << "    \"bubble_pct\": " << bubble_pct << ",\n";
-  os << "    \"total_dispatches\": " << n_sub << ",\n";
-  os << "    \"hw_timestamps_resolved\": " << resolved_hw_ts << ",\n";
-  os << "    \"hw_timestamps_overflow\": " << p.ts_overflow << ",\n";
-  os << "    \"total_mme_ops\": " << total_mme_ops << ",\n";
-  os << "    \"total_tpc_ops\": " << total_tpc_ops << ",\n";
-  os << "    \"total_edma_ops\": " << total_edma_ops << ",\n";
-  os << "    \"total_comm_bytes\": " << total_comm_bytes << "\n";
-  os << "  },\n";
-
-  os << "  \"categories\": [\n";
-  bool first_cat = true;
-  for (const auto& c : agg_cats) {
-    if (c.dispatches == 0u && c.self_hw_ns == 0u) continue;
-    if (!first_cat) os << ",\n";
-    first_cat = false;
-    const double ms = static_cast<double>(c.self_hw_ns) * 1e-6;
-    const double pct = (total_active_ns > 0) ? (100.0 * static_cast<double>(c.self_hw_ns) /
-                                                static_cast<double>(total_active_ns)) : 0.0;
-    os << "    {\"category\": \"" << c.name << "\", \"hw_ms\": " << ms
-       << ", \"active_pct\": " << pct
-       << ", \"dispatches\": " << c.dispatches
-       << ", \"mme_ops\": " << c.mme_ops
-       << ", \"tpc_ops\": " << c.tpc_ops
-       << ", \"edma_ops\": " << c.edma_ops
-       << ", \"comm_bytes\": " << c.comm_bytes << "}";
-  }
-  os << "\n  ],\n";
-
-  os << "  \"scopes\": [\n";
-  for (size_t i = 0; i < sorted_scopes.size(); ++i) {
-    const auto& s = sorted_scopes[i];
-    const double self_ms = static_cast<double>(s.self_hw_ns) * 1e-6;
-    const double incl_ms = static_cast<double>(s.incl_hw_ns) * 1e-6;
-    const double host_ms = static_cast<double>(s.host_ns) * 1e-6;
-    const double self_pct = (total_active_ns > 0) ? (100.0 * static_cast<double>(s.self_hw_ns) /
-                                                     static_cast<double>(total_active_ns)) : 0.0;
-    const double ref_s = (s.incl_hw_ns > 0) ? (static_cast<double>(s.incl_hw_ns) * 1e-9) : 0.0;
-    const double tflops = (ref_s > 0.0 && s.flops > 0u) ? (static_cast<double>(s.flops) / (ref_s * 1e12)) : 0.0;
-    const double hbm_gbps = (ref_s > 0.0 && s.hbm_bytes > 0u) ? (static_cast<double>(s.hbm_bytes) / (ref_s * 1e9)) : 0.0;
-    const double comm_gbps = (ref_s > 0.0 && s.comm_bytes > 0u) ? (static_cast<double>(s.comm_bytes) * 8.0 / (ref_s * 1e9)) : 0.0;
-    if (i > 0) os << ",\n";
-    os << "    {\"name\": \"" << json_escape(s.name) << "\""
-       << ", \"category\": \"" << category_name(s.cat) << "\""
-       << ", \"calls\": " << s.calls
-       << ", \"self_hw_ms\": " << self_ms
-       << ", \"self_pct\": " << self_pct
-       << ", \"incl_hw_ms\": " << incl_ms
-       << ", \"host_ms\": " << host_ms
-       << ", \"dispatches\": " << s.dispatches
-       << ", \"mme_ops\": " << s.mme_ops
-       << ", \"tpc_ops\": " << s.tpc_ops
-       << ", \"edma_ops\": " << s.edma_ops
-       << ", \"flops\": " << s.flops
-       << ", \"hbm_bytes\": " << s.hbm_bytes
-       << ", \"comm_bytes\": " << s.comm_bytes
-       << ", \"tflops\": " << tflops
-       << ", \"hbm_gbps\": " << hbm_gbps
-       << ", \"comm_gbps\": " << comm_gbps << "}";
-  }
-  os << "\n  ],\n";
-
-  const double gc_ms = static_cast<double>(graph_compute_ns) * 1e-6;
-  const double gm_ms = static_cast<double>(graph_comm_ns) * 1e-6;
-  const double g_tot = gc_ms + gm_ms;
-  const double g_rdma_gbps = (graph_comm_ns > 0 && graph_comm_bytes > 0)
-                                 ? (static_cast<double>(graph_comm_bytes) * 8.0 /
-                                    static_cast<double>(graph_comm_ns))
-                                 : 0.0;
-  os << "  \"graph_replays\": {\n";
-  os << "    \"replays\": " << p.total_graph_replays << ",\n";
-  os << "    \"total_hw_ms\": " << g_tot << ",\n";
-  os << "    \"compute_hw_ms\": " << gc_ms << ",\n";
-  os << "    \"comm_hw_ms\": " << gm_ms << ",\n";
-  os << "    \"compute_pct\": " << (g_tot > 0.0 ? 100.0 * gc_ms / g_tot : 0.0) << ",\n";
-  os << "    \"comm_pct\": " << (g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0) << ",\n";
-  os << "    \"compute_segments\": " << graph_compute_segs << ",\n";
-  os << "    \"comm_steps\": " << graph_comm_steps << ",\n";
-  os << "    \"comm_bytes\": " << graph_comm_bytes << ",\n";
-  os << "    \"rdma_gbps\": " << g_rdma_gbps << ",\n";
-  os << "    \"steps\": [\n";
-  for (size_t i = 0; i < sorted_steps.size(); ++i) {
-    const auto& gs = sorted_steps[i];
-    const double avg_ms = gs.count > 0 ? (static_cast<double>(gs.hw_ns) * 1e-6 / static_cast<double>(gs.count)) : 0.0;
-    if (i > 0) os << ",\n";
-    os << "      {\"step\": " << gs.step_idx
-       << ", \"kind\": \"" << (gs.is_comm ? "comm" : "compute") << "\""
-       << ", \"count\": " << gs.count
-       << ", \"avg_hw_ms\": " << avg_ms
-       << ", \"mme_ops\": " << (gs.count > 0 ? gs.mme_ops / gs.count : 0u)
-       << ", \"tpc_ops\": " << (gs.count > 0 ? gs.tpc_ops / gs.count : 0u)
-       << ", \"edma_ops\": " << (gs.count > 0 ? gs.edma_ops / gs.count : 0u)
-       << ", \"comm_bytes\": " << (gs.count > 0 ? gs.comm_bytes / gs.count : 0u) << "}";
-  }
-  os << "\n    ]\n";
-  os << "  }\n";
-  os << "}\n";
-  return os.str();
+  const detail::ProfReport report = detail::analyze_prof_timeline(
+      scopes_in, submits_in, p.ts_overflow, p.total_graph_replays);
+  return detail::format_prof_report_json(report);
 }
 
 }  // namespace gaudirt

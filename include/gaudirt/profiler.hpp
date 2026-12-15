@@ -60,14 +60,29 @@ class StreamProfiler {
  private:
   friend struct StreamInternalAccess;
   friend class Stream;
-  void on_hw_submit(uint64_t target,
-                    size_t mme_ops,
-                    size_t tpc_ops,
-                    size_t edma_ops,
-                    bool is_comm,
-                    uint64_t comm_bytes,
-                    int32_t graph_step_idx,
-                    bool submitted_now);
+  int32_t on_hw_submit(uint64_t target,
+                       size_t mme_ops,
+                       size_t tpc_ops,
+                       size_t edma_ops,
+                       bool is_comm,
+                       uint64_t comm_bytes,
+                       int32_t graph_step_idx,
+                       bool submitted_now,
+                       uint64_t bf16_flops = 0,
+                       uint64_t fp8_flops = 0,
+                       uint64_t mme_hbm_bytes = 0,
+                       uint64_t tpc_hbm_bytes = 0,
+                       uint64_t edma_hbm_bytes = 0,
+                       bool comm_has_fork = false,
+                       int32_t comm_fork_submit_idx = -1,
+                       uint64_t comm_fork_host_ns = 0);
+  void on_comm_fork(uint64_t comm_token, uint64_t comm_bytes, int32_t fork_submit_idx);
+  int32_t on_comm_join(uint64_t comm_token,
+                       uint64_t join_target,
+                       uint64_t comm_bytes,
+                       int32_t graph_step_idx,
+                       bool submitted_now);
+  int32_t last_submit_idx() const noexcept;
   void flush_pending_timestamps(uint64_t submitted_target);
   void on_graph_replay_begin();
   void on_graph_replay_end();

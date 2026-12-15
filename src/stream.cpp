@@ -181,6 +181,10 @@ struct Stream::Impl {
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
   StreamProfiler* profiler = nullptr;
+  // Lightweight eager Fork-Join profiler attribution state on Comm streams (0 when unused).
+  uint64_t eager_prof_fork_seq = 0;
+  uint64_t eager_prof_fork_token = 0;
+  uint64_t eager_prof_comm_bytes = 0;
 
   // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
   detail::QuarantineSlot<QuarantinedStream> quarantine_slot;
@@ -994,9 +998,12 @@ struct Stream::Impl {
     const uint32_t ccb_pi_start = pi;
     const uint64_t target = dispatch(meta, /*do_submit=*/true);
     if (profiler != nullptr) {
-      profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
-                             packed.num_edma_ops, /*is_comm=*/false, 0u,
-                             /*graph_step_idx=*/-1, /*submitted_now=*/true);
+      (void)profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
+                                   packed.num_edma_ops, /*is_comm=*/false, 0u,
+                                   /*graph_step_idx=*/-1, /*submitted_now=*/true,
+                                   packed.work.bf16_flops, packed.work.fp8_flops,
+                                   packed.work.mme_hbm_bytes, packed.work.tpc_hbm_bytes,
+                                   packed.work.edma_hbm_bytes);
     }
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
@@ -1020,7 +1027,8 @@ struct Stream::Impl {
     if (!eager_batch_graph || !GraphInternalAccess::has_ops(*eager_batch_graph)) {
       return;
     }
-    PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(*eager_batch_graph);
+    PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(
+        *eager_batch_graph, dev.props().sram_base, dev.props().sram_size);
     const size_t n_seg = batch.segments.size();
     for (size_t i = 0u; i < n_seg; ++i) {
       const bool is_last = (i + 1u == n_seg);
@@ -1553,6 +1561,26 @@ uint64_t StreamInternalAccess::emit_empty_barrier(Stream& s, bool do_submit) {
   return si.emit_empty_barrier(do_submit);
 }
 
+void StreamInternalAccess::profiler_on_eager_comm_fork(
+    Stream& s, uint64_t comm_token, uint64_t comm_bytes) {
+  if (!s.impl_ || s.impl_->profiler == nullptr) return;
+  auto* prof = s.impl_->profiler;
+  prof->on_comm_fork(comm_token, comm_bytes, prof->last_submit_idx());
+}
+
+void StreamInternalAccess::profiler_on_eager_comm_join(
+    Stream& s, uint64_t comm_token, uint64_t comm_bytes, bool do_submit) {
+  if (!s.impl_ || s.impl_->profiler == nullptr) return;
+  const uint64_t t = s.impl_->emit_empty_barrier(do_submit);
+  (void)s.impl_->profiler->on_comm_join(comm_token, t, comm_bytes,
+                                        /*graph_step_idx=*/-1, do_submit);
+}
+
+void StreamInternalAccess::note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept {
+  if (!comm_stream.impl_) return;
+  comm_stream.impl_->eager_prof_comm_bytes += bytes;
+}
+
 // -----------------------------------------------------------------------------
 // Event (Move-safe weak reference to Stream::Impl)
 // -----------------------------------------------------------------------------
@@ -1753,7 +1781,7 @@ void Stream::gemm(const GemmParams& params) {
     s.eager_batch_graph->add_gemm(params);
     return;
   }
-  s.dispatch_eager(pack_single_gemm(params), {});
+  s.dispatch_eager(pack_single_gemm(params, s.dev.props().sram_base, s.dev.props().sram_size), {});
 }
 
 void Stream::tpc(const TpcKernel& kernel,
@@ -1789,7 +1817,8 @@ void Stream::tpc(const TpcKernel& kernel,
     s.eager_batch_graph->add_tpc(kernel, tensors, params);
     return;
   }
-  s.dispatch_eager(pack_single_tpc(kernel, tensors, params),
+  s.dispatch_eager(pack_single_tpc(kernel, tensors, params,
+                                   s.dev.props().sram_base, s.dev.props().sram_size),
                    TpcKernelAccess::code_buf(kernel));
 }
 
@@ -1810,7 +1839,8 @@ void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
     s.eager_batch_graph->add_edma_copy(dst, src, bytes);
     return;
   }
-  s.dispatch_eager(pack_single_edma_copy(dst, src, bytes), {});
+  s.dispatch_eager(pack_single_edma_copy(dst, src, bytes,
+                                         s.dev.props().sram_base, s.dev.props().sram_size), {});
 }
 
 void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
@@ -1830,7 +1860,8 @@ void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
     s.eager_batch_graph->add_edma_copy_2d(params);
     return;
   }
-  s.dispatch_eager(pack_single_edma_copy_2d(params), {});
+  s.dispatch_eager(pack_single_edma_copy_2d(params,
+                                            s.dev.props().sram_base, s.dev.props().sram_size), {});
 }
 
 void Stream::barrier() {
@@ -2014,9 +2045,12 @@ void Stream::launch(const GraphExec& exec) {
     if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
     launch_single_compute_seg(ex, std::move(exec_sp), /*do_submit=*/true, nullptr, nullptr);
     if (s.profiler != nullptr) {
-      s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
-                               ex.num_edma_ops, /*is_comm=*/false, 0u,
-                               /*graph_step_idx=*/0, /*submitted_now=*/true);
+      (void)s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
+                                     ex.num_edma_ops, /*is_comm=*/false, 0u,
+                                     /*graph_step_idx=*/0, /*submitted_now=*/true,
+                                     ex.work.bf16_flops, ex.work.fp8_flops,
+                                     ex.work.mme_hbm_bytes, ex.work.tpc_hbm_bytes,
+                                     ex.work.edma_hbm_bytes);
       s.profiler->on_graph_replay_end();
     }
     return;
@@ -2032,6 +2066,7 @@ void Stream::launch(const GraphExec& exec) {
     sc.step_long_so.resize(nsteps);
     sc.step_comm_ev.resize(nsteps);
     sc.step_inbox_comm_idx.resize(nsteps);
+    sc.step_submit_idx.resize(nsteps);
   }
   struct ScratchGuard {
     GraphExec::Impl::CompositeLaunchScratch& s;
@@ -2127,8 +2162,15 @@ void Stream::launch(const GraphExec& exec) {
   auto& step_long_so = sc.step_long_so;
   auto& step_comm_ev = sc.step_comm_ev;
   auto& step_inbox_comm_idx = sc.step_inbox_comm_idx;
+  auto& step_submit_idx = sc.step_submit_idx;
   std::fill(step_long_so.begin(), step_long_so.end(), detail::LongSoRef{});
   std::fill(step_inbox_comm_idx.begin(), step_inbox_comm_idx.end(), -1);
+  std::fill(step_submit_idx.begin(), step_submit_idx.end(), -1);
+
+  const uint64_t replay_token_base =
+      (reinterpret_cast<uintptr_t>(&ex) ^ (static_cast<uint64_t>(nsteps) << 32)) << 16;
+  const int32_t pre_graph_submit_idx =
+      (s.profiler != nullptr) ? s.profiler->last_submit_idx() : -1;
 
   if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
   for (size_t i = 0; i < nsteps; ++i) {
@@ -2137,10 +2179,14 @@ void Stream::launch(const GraphExec& exec) {
       launch_single_compute_seg(*step.compute_seg, exec_sp, /*do_submit=*/false,
                                 &CompositeFlushCtx::callback, &flush_ctx);
       if (s.profiler != nullptr) {
-        s.profiler->on_hw_submit(s.expected_target, step.compute_seg->num_mme_ops,
-                                 step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
-                                 /*is_comm=*/false, 0u, static_cast<int32_t>(i),
-                                 /*submitted_now=*/false);
+        step_submit_idx[i] = s.profiler->on_hw_submit(
+            s.expected_target, step.compute_seg->num_mme_ops,
+            step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
+            /*is_comm=*/false, 0u, static_cast<int32_t>(i),
+            /*submitted_now=*/false,
+            step.compute_seg->work.bf16_flops, step.compute_seg->work.fp8_flops,
+            step.compute_seg->work.mme_hbm_bytes, step.compute_seg->work.tpc_hbm_bytes,
+            step.compute_seg->work.edma_hbm_bytes);
       }
       step_long_so[i] = s.current_long_so();
       if (step_inbox_comm_idx[i] >= 0) {
@@ -2204,6 +2250,18 @@ void Stream::launch(const GraphExec& exec) {
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
+      if (s.profiler != nullptr) {
+        int32_t fork_submit_idx = pre_graph_submit_idx;
+        for (int32_t w : step.comm_step.wait_steps) {
+          const size_t wu = static_cast<size_t>(w);
+          if (ex.steps[wu].kind == GraphStep::Kind::Compute &&
+              step_submit_idx[wu] > fork_submit_idx) {
+            fork_submit_idx = step_submit_idx[wu];
+          }
+        }
+        s.profiler->on_comm_fork(replay_token_base + static_cast<uint64_t>(i),
+                                 step.comm_step.send_bytes, fork_submit_idx);
+      }
     } else {
       const size_t w = static_cast<size_t>(step.wait_comm_step);
       const detail::LongSoRef& comm_ref = step_long_so[w];
@@ -2215,9 +2273,10 @@ void Stream::launch(const GraphExec& exec) {
       if (s.profiler != nullptr) {
         const uint64_t comm_t = s.emit_empty_barrier(
             /*do_submit=*/false, &CompositeFlushCtx::callback, &flush_ctx);
-        s.profiler->on_hw_submit(comm_t, 0u, 0u, 0u, /*is_comm=*/true,
-                                 ex.steps[w].comm_step.send_bytes,
-                                 static_cast<int32_t>(i), /*submitted_now=*/false);
+        step_submit_idx[i] = s.profiler->on_comm_join(
+            replay_token_base + static_cast<uint64_t>(w), comm_t,
+            ex.steps[w].comm_step.send_bytes,
+            static_cast<int32_t>(i), /*submitted_now=*/false);
       }
       if (!has_later_compute) {
         s.merge_pending_wait_flattened(step_comm_ev[w]);
@@ -2372,10 +2431,12 @@ Event Stream::record() {
   if (!uncovered.empty()) {
     extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
   }
+  const uint64_t prof_tok = (s.kind == StreamKind::Comm) ? s.eager_prof_fork_token : 0ull;
+  const uint64_t prof_bytes = (s.kind == StreamKind::Comm) ? s.eager_prof_comm_bytes : 0ull;
   return Event(impl_, s.drain_failed, s.expected_target,
                s.dev.impl().device_uid,
                lso.sm_base, lso.sm_idx, lso.so_idx,
-               std::move(extra_deps));
+               std::move(extra_deps), prof_tok, prof_bytes);
 }
 
 void Stream::wait(const Event& ev) {
@@ -2474,18 +2535,35 @@ void Stream::wait(const Event& ev) {
         throw std::runtime_error(
             "Stream::wait() failed: producer Stream failed to drain during destruction");
       }
-    } else if (src.get() != &self && !src->poll_target(ev.target_)) {
-      if (ev.device_uid_ != self.dev.impl().device_uid) {
-        src->wait_target(ev.target_, 10'000'000ULL);
-      } else {
-        // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
-        const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
-                                    ev.long_so_idx_, ev.target_};
-        self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
-        Event leaf = ev;
-        leaf.extra_deps_.reset();
-        self.pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
-                                      ev.long_so_idx_, ev.target_, std::move(leaf));
+    } else if (src.get() != &self) {
+      if (!src->poll_target(ev.target_)) {
+        if (ev.device_uid_ != self.dev.impl().device_uid) {
+          src->wait_target(ev.target_, 10'000'000ULL);
+        } else {
+          // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
+          const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
+                                      ev.long_so_idx_, ev.target_};
+          self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
+          Event leaf = ev;
+          leaf.extra_deps_.reset();
+          self.pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
+                                        ev.long_so_idx_, ev.target_, std::move(leaf));
+        }
+      }
+      if (self.kind == StreamKind::Comm && src->kind == StreamKind::Compute &&
+          src->profiler != nullptr) {
+        const uint64_t tok =
+            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
+            (++self.eager_prof_fork_seq);
+        self.eager_prof_fork_token = tok ? tok : 1ull;
+        self.eager_prof_comm_bytes = 0ull;
+        src->profiler->on_comm_fork(self.eager_prof_fork_token, 0ull,
+                                    src->profiler->last_submit_idx());
+      } else if (self.kind == StreamKind::Compute && src->kind == StreamKind::Comm &&
+                 self.profiler != nullptr && ev.prof_comm_token_ != 0ull) {
+        const uint64_t comm_t = self.emit_empty_barrier(/*do_submit=*/true);
+        (void)self.profiler->on_comm_join(ev.prof_comm_token_, comm_t,
+                                          ev.prof_comm_bytes_, -1, /*submitted_now=*/true);
       }
     }
   }

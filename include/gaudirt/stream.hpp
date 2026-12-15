@@ -174,7 +174,9 @@ class Event {
         uint64_t long_so_sm_base,
         uint32_t long_so_sm_idx,
         uint32_t long_so_idx,
-        std::shared_ptr<std::vector<Event>> extra_deps = {})
+        std::shared_ptr<std::vector<Event>> extra_deps = {},
+        uint64_t prof_comm_token = 0,
+        uint64_t prof_comm_bytes = 0)
       : impl_(std::move(impl)),
         drain_failed_(std::move(drain_failed)),
         target_(target),
@@ -183,7 +185,9 @@ class Event {
         long_so_sm_idx_(long_so_sm_idx),
         long_so_idx_(long_so_idx),
         valid_(true),
-        extra_deps_(std::move(extra_deps)) {}
+        extra_deps_(std::move(extra_deps)),
+        prof_comm_token_(prof_comm_token),
+        prof_comm_bytes_(prof_comm_bytes) {}
   Event(uint64_t device_uid,
         uint64_t capture_graph_id,
         uint8_t capture_origin_kind,
@@ -208,6 +212,8 @@ class Event {
   uint64_t capture_graph_id_ = 0;
   uint8_t capture_origin_kind_ = 0;  // 0 = Eager, 1 = Compute, 2 = Comm
   std::shared_ptr<std::vector<int32_t>> capture_frontier_;
+  uint64_t prof_comm_token_ = 0;
+  uint64_t prof_comm_bytes_ = 0;
 };
 
 }  // namespace gaudirt

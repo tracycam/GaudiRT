@@ -1367,6 +1367,7 @@ struct Comm::Impl {
       (void)enqueue_collective(kind, send.addr, recv.addr, count, dtype, op, root,
                                /*wait_refs=*/nullptr, /*num_wait_refs=*/0u,
                                nullptr, nullptr, /*allow_dynamic_va_exchange=*/true);
+      StreamInternalAccess::note_comm_stream_bytes(comm_stream, send_bytes);
       return;
     }
 
