@@ -3175,6 +3175,67 @@ void kv_store_rows(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, slot_desc, dst_desc, sc_desc}, lp);
 }
 
+void kv_gather_rows(Stream& stream, KernelCache& cache,
+                    AddrRef src_data, AddrRef src_scale,
+                    AddrRef slots, AddrRef dst,
+                    uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
+                    KvFormat kv_format) {
+  const char* where = "kv_gather_rows";
+  validate_kv_format_head_dim(kv_format, head_dim, where);
+  if (num_tokens == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(head_dim, where, "head_dim");
+  check_tpc_dim_i32(max_slots, where, "max_slots");
+  const bool quant_kv = (kv_format != KvFormat::BF16);
+  if (!has_addr(src_data) || !has_addr(slots) || !has_addr(dst) ||
+      (quant_kv && !has_addr(src_scale))) {
+    throw std::invalid_argument("kv_gather_rows: null device address");
+  }
+  const uint64_t src_row_bytes = kv_format_data_row_bytes(kv_format, head_dim);
+  const uint64_t src_bytes = static_cast<uint64_t>(max_slots) * src_row_bytes;
+  const uint64_t slot_bytes = static_cast<uint64_t>(num_tokens) * sizeof(int32_t);
+  const uint64_t dst_bytes = static_cast<uint64_t>(num_tokens) * head_dim * 2ull;
+  stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), src_data, static_cast<size_t>(src_bytes));
+  stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), slots, static_cast<size_t>(slot_bytes));
+  if (quant_kv) {
+    const uint64_t sc_bytes = static_cast<uint64_t>(max_slots) * kv_format_scale_row_bytes(kv_format, head_dim);
+    stream.require_disjoint(dst, static_cast<size_t>(dst_bytes), src_scale, static_cast<size_t>(sc_bytes));
+  }
+
+  uint32_t rows_per_blk = num_tokens;
+  if (stream.try_require_aligned(dst, 256u)) {
+    uint32_t a = 256u;
+    uint32_t b = head_dim * 2u;
+    while (b != 0u) {
+      const uint32_t tmp = a % b;
+      a = b;
+      b = tmp;
+    }
+    rows_per_blk = 256u / a;
+  }
+  const uint32_t num_blks = (num_tokens + rows_per_blk - 1u) / rows_per_blk;
+
+  const TpcKernel& kern = cache.load_aot(
+      std::string("attention/kv_gather_rows_") + kv_format_kernel_suffix(kv_format));
+  const TensorDesc src_desc = TensorDesc::read(
+      src_data, kv_format_data_dtype(kv_format),
+      {kv_format_data_dim0(kv_format, head_dim), max_slots})
+      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * src_row_bytes);
+  const TensorDesc slot_desc = TensorDesc::read(slots, DType::INT32, {num_tokens});
+  const TensorDesc dst_desc = TensorDesc::write(dst, DType::BF16, {head_dim, num_tokens});
+
+  TpcLaunchParams lp = make_row_launch(num_blks);
+  lp.srfs = {SrfArg(head_dim), SrfArg(num_tokens), SrfArg(max_slots), SrfArg(rows_per_blk)};
+  if (!quant_kv) {
+    stream.tpc(kern, {src_desc, slot_desc, dst_desc}, lp);
+    return;
+  }
+  const TensorDesc sc_desc = TensorDesc::read(
+      src_scale, DType::UINT8, {head_dim / 32u, max_slots})
+      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * kv_format_scale_row_bytes(kv_format, head_dim));
+  stream.tpc(kern, {src_desc, sc_desc, slot_desc, dst_desc}, lp);
+}
+
 void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef key, AddrRef value, AddrRef slots,
                       AddrRef k_cache, AddrRef v_cache,

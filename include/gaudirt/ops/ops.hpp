@@ -867,6 +867,17 @@ void kv_store_rows(Stream& stream, KernelCache& cache,
                    uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
                    KvFormat kv_format = KvFormat::BF16);
 
+// Symmetric storage-orthogonal 2D row KV gather + dequant to BF16:
+//   src_data  : [max_slots, D_stored] (`kv_format`, ReadOnly)
+//   src_scale : required [max_slots, head_dim / 32] UINT8 OCP UE8M0 when kv_format != BF16
+//   slots     : [num_tokens] INT32 (negative or >= max_slots zero-filled cleanly)
+//   dst       : [num_tokens, head_dim] BF16
+void kv_gather_rows(Stream& stream, KernelCache& cache,
+                    AddrRef src_data, AddrRef src_scale,
+                    AddrRef slots, AddrRef dst,
+                    uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
+                    KvFormat kv_format = KvFormat::BF16);
+
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
 //   slots      : [num_tokens] INT32 (negative slots skipped cleanly):
