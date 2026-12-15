@@ -31,80 +31,12 @@ static inline int pg_lookup_slot(tensor slot_table, int indirect, int req_r, int
   return (raw >= 0 && raw < num_pool_rows) ? raw : -1;
 }
 
-static inline int64 pg_load_slots_vec64(
-    tensor slot_table, int indirect, int req_r, int b, int c0, int n_valid_c,
-    int slot_stride, int slot_shift, int table_cols, int num_pool_rows,
-    uint64 lid, uchar256 mr1, uchar256 mr2, uchar256 mr4,
-    uchar256 ml1, uchar256 ml2, uchar256 ml4) {
-  int64 raw = (int64)-1;
-  if (indirect == 0) {
-    if (n_valid_c == 64) {
-      raw = (int64)v_u32_ld_tnsr_b((int5){c0, b, 0, 0, 0}, slot_table);
-    } else if (n_valid_c > 0) {
-      raw = (int64)v_u32_ld_tnsr_partial_b((int5){c0, b, 0, 0, 0}, slot_table,
-                                           (char)(n_valid_c - 1), 0);
-    }
-    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_valid_c, raw, -1);
-  } else if (req_r >= 0 && slot_stride == 1) {
-    const int n_eff = s_i32_min(n_valid_c, s_i32_max(0, table_cols - c0));
-    if (n_eff == 64) {
-      raw = (int64)v_u32_ld_tnsr_b((int5){c0, req_r, 0, 0, 0}, slot_table);
-    } else if (n_eff > 0) {
-      raw = (int64)v_u32_ld_tnsr_partial_b((int5){c0, req_r, 0, 0, 0}, slot_table,
-                                           (char)(n_eff - 1), 0);
-    }
-    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_eff, raw, -1);
-    const int64 shifted = (int64)v_u32_shr_b((uint64)raw, (unsigned)slot_shift);
-    raw = v_i32_sel_geq_i32_b(raw, 0, shifted, -1);
-  } else if (req_r >= 0 && slot_stride == 2) {
-    const int tc0 = c0 * 2;
-    const int n0 = s_i32_min(64, s_i32_max(0, table_cols - tc0));
-    const int tc1 = tc0 + 64;
-    const int n1 = s_i32_min(64, s_i32_max(0, table_cols - tc1));
-    int64 v0 = (int64)-1;
-    int64 v1 = (int64)-1;
-    if (n0 == 64) {
-      v0 = (int64)v_u32_ld_tnsr_b((int5){tc0, req_r, 0, 0, 0}, slot_table);
-    } else if (n0 > 0) {
-      v0 = (int64)v_u32_ld_tnsr_partial_b((int5){tc0, req_r, 0, 0, 0}, slot_table,
-                                          (char)(n0 - 1), 0);
-      v0 = v_i32_sel_less_u32_b(lid, (unsigned)n0, v0, -1);
-    }
-    if (n1 == 64) {
-      v1 = (int64)v_u32_ld_tnsr_b((int5){tc1, req_r, 0, 0, 0}, slot_table);
-    } else if (n1 > 0) {
-      v1 = (int64)v_u32_ld_tnsr_partial_b((int5){tc1, req_r, 0, 0, 0}, slot_table,
-                                          (char)(n1 - 1), 0);
-      v1 = v_i32_sel_less_u32_b(lid, (unsigned)n1, v1, -1);
-    }
-    const uint64 even_m = v_u32_sel_eq_u32_b(lid & 1u, 0u, 1u, 0u);
-    const StPacked64 p0 = st_left_pack_64((uint64)v0, lid, even_m, lid,
-                                          mr1, mr2, mr4, ml1, ml2, ml4);
-    const StPacked64 p1 = st_left_pack_64((uint64)v1, lid, even_m, lid,
-                                          mr1, mr2, mr4, ml1, ml2, ml4);
-    raw = (int64)v_u32_sel_less_u32_b(lid, 32u, p0.val, st_rot_r32_u32(p1.val));
-    raw = v_i32_sel_less_u32_b(lid, (unsigned)n_valid_c, raw, -1);
-    const int64 shifted = (int64)v_u32_shr_b((uint64)raw, (unsigned)slot_shift);
-    raw = v_i32_sel_geq_i32_b(raw, 0, shifted, -1);
-  } else if (req_r >= 0) {
-    for (int j = 0; j < n_valid_c; ++j) {
-      const int sl = pg_lookup_slot(slot_table, 1, req_r, b, c0 + j,
-                                    slot_stride, slot_shift, table_cols, num_pool_rows);
-      raw = v_i32_sel_eq_u32_b(lid, (unsigned)j, sl, raw);
-    }
-    return raw;
-  }
-  const uint64 ok = v_u32_sel_geq_i32_b(
-      raw, 0, v_u32_sel_less_i32_b(raw, num_pool_rows, 1u, 0u), 0u);
-  return v_i32_sel_eq_u32_b(ok, 1u, raw, -1);
-}
-
 void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
           tensor k_sram, tensor mask_sram,
           int batch, int D, int num_pool_rows, int max_cols,
           int tile_col0, int tile_k, int indirect, int slot_stride,
           int slot_shift, int has_row_lens, int k, int block_size,
-          int emit_vals, int bmax_skip_thresh) {
+          int emit_vals) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int n_chunks = tile_k >> 6;
@@ -114,20 +46,15 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
   const int table_cols = get_dim_size(slot_table, 0);
   const int num_table_rows = get_dim_size(slot_table, 1);
   const int d_pairs = D >> 1;
+  const int allow_short = (emit_vals == 0) && (block_size == 0);
   const uint64 lid = read_lane_id_4b_b();
   const uint64 neg_one_v = (uint64)0xffffffffu;
-  const uchar256 mr1 = (uchar256)((128u + ((lid - 1u) & 7u)) * 0x01010101u);
-  const uchar256 mr2 = (uchar256)((128u + ((lid - 2u) & 7u)) * 0x01010101u);
-  const uchar256 mr4 = (uchar256)((128u + ((lid - 4u) & 7u)) * 0x01010101u);
-  const uchar256 ml1 = (uchar256)((128u + ((lid + 1u) & 7u)) * 0x01010101u);
-  const uchar256 ml2 = (uchar256)((128u + ((lid + 2u) & 7u)) * 0x01010101u);
-  const uchar256 ml4 = (uchar256)((128u + ((lid + 4u) & 7u)) * 0x01010101u);
 
   int slots_slm[64];
   int cached_b = -1;
   int req_r = -1;
   int eff_len = 0;
-  int short_circuit = 0;
+  int is_fast = 0;
 
   for (int item = beg[0]; item < i_end; ++item) {
     const int b = item / n_chunks;
@@ -145,29 +72,17 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
         row_len = s_i32_min(max_cols, s_i32_max(0, row_len));
       }
       eff_len = (indirect != 0 && req_r < 0) ? 0 : row_len;
-      const int valid_blocks = (block_size > 0) ? ((eff_len + block_size - 1) / block_size) : 0;
-      short_circuit =
-          (emit_vals == 0) && (eff_len <= k) &&
-          ((block_size == 0) || (valid_blocks <= bmax_skip_thresh));
+      is_fast = (eff_len == 0) || (allow_short && (eff_len <= k));
     }
 
     const int tc0 = tc << 6;
     const int c0 = tile_col0 + tc0;
-    if (c0 >= eff_len) {
+    if (is_fast != 0 || c0 >= eff_len) {
       v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, neg_one_v);
       continue;
     }
 
     const int n_valid_c = s_i32_min(64, eff_len - c0);
-    if (short_circuit != 0) {
-      const int64 slots = pg_load_slots_vec64(
-          slot_table, indirect, req_r, b, c0, n_valid_c,
-          slot_stride, slot_shift, table_cols, num_pool_rows,
-          lid, mr1, mr2, mr4, ml1, ml2, ml4);
-      const int64 mask_v = v_i32_sel_geq_i32_b(slots, 0, (int64)(lid + (unsigned)c0), -1);
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
-      continue;
-    }
 
     // Fast hoisted branchless D == 128 hot path (4 concurrent 256B HBM loads in flight).
     // Negative slot coordinates (-1) automatically zero-pad in Gaudi2 TPC tensor hardware.

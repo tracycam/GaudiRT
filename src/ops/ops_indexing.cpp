@@ -1164,8 +1164,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                                  DType weights_dtype,
                                  uint32_t num_table_rows, uint32_t table_cols,
                                  uint32_t slot_stride, uint32_t slot_shift,
-                                 uint32_t block_size,
-                                 uint32_t bmax_skip_threshold) {
+                                 uint32_t block_size) {
   const char* where = "paged_weighted_score_topk";
   if (batch == 0u || k == 0u) return 0u;
   const bool emit_vals = has_addr(out_topk_vals);
@@ -1273,300 +1272,381 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         {align_addrs[0], align_addrs[1], align_addrs[2]}, 256u);
   }
 
-  const TensorDesc q_d = TensorDesc::read(q, DType::INT32, {head_dim / 2u, num_heads, batch});
-  const TensorDesc w_d = TensorDesc::read(weights, weights_dtype, {num_heads, batch});
-  // `k_pool` and `slot_table` are capacity-sized indirect pools. When per-row lengths are
-  // device-side (`has_lens`), actual HBM traffic is runtime-dependent (DynamicUnknown); when
-  // fixed (`!has_lens`), logical read footprint is strictly bounded by `batch * max_cols`.
-  const TensorDesc kp_d = has_lens
-      ? TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
-            .with_dynamic_unknown_bytes()
-      : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
-            .with_accessed_bytes(static_cast<uint64_t>(batch) * max_cols * head_dim * 2ull);
-  const TensorDesc st_d = has_lens
-      ? TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
-            .with_dynamic_unknown_bytes()
-      : TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
-            .with_accessed_bytes(static_cast<uint64_t>(batch) * max_cols * sizeof(int32_t));
-  const TensorDesc req_d = indirect
-      ? TensorDesc::read(req_rows, DType::INT32, {batch})
-      : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
-  const TensorDesc len_d = has_lens
-      ? TensorDesc::read(row_lens, DType::INT32, {batch})
-      : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
-  const TensorDesc bmax_d = emit_bmax
-      ? (has_lens ? TensorDesc::write(out_block_max, DType::FP32, {max_blocks, batch})
-                        .with_dynamic_unknown_bytes()
-                  : TensorDesc::write(out_block_max, DType::FP32, {max_blocks, batch}))
-      : TensorDesc::read(q, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
   const uint32_t w_bf16 = (weights_dtype == DType::BF16) ? 1u : 0u;
   const uint32_t emit_v_u = emit_vals ? 1u : 0u;
+  const uint32_t emit_bm_u = emit_bmax ? 1u : 0u;
 
-  // Single-source hardware dispatch: double-buffered 48 MiB SRAM MME-tiled scoring
-  // when exact-width or bounded candidate window <= 16384; TPC-fused with device-side
-  // L <= K short-circuit for unbounded dynamic captures or tight SRAM/alignment.
-  const auto mp = detail::plan_paged_score_topk_mme(
+  const TpcKernel& k_short = cache.load_aot("common/paged_score_short_circuit");
+
+  // Mathematical identity: when max_cols <= k and neither scores nor block_max are requested,
+  // every valid column in [0, row_len[b]) is guaranteed selected with zero scoring required.
+  if (max_cols <= k && !emit_vals && !emit_bmax) {
+    const TensorDesc st_d = has_lens
+        ? TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
+              .with_dynamic_unknown_bytes()
+        : TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
+              .with_accessed_bytes(static_cast<uint64_t>(batch) * max_cols * sizeof(int32_t));
+    const TensorDesc req_d = indirect
+        ? TensorDesc::read(req_rows, DType::INT32, {batch})
+        : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
+    const TensorDesc len_d = has_lens
+        ? TensorDesc::read(row_lens, DType::INT32, {batch})
+        : TensorDesc::read(slot_table, DType::INT32, {batch}).with_accessed_bytes(0ull);
+    const TensorDesc ov_dummy = TensorDesc::read(q, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
+    const TensorDesc oi_d = TensorDesc::write(out_topk_idx, DType::INT32, {k, batch});
+    TpcLaunchParams lp{};
+    if (!outputs_aligned) {
+      lp.grid = {batch, 1u, 1u, 1u, 1u};
+      lp.box = {batch, 1u, 1u, 1u, 1u};
+    } else {
+      lp = make_cacheline_row_launch(batch, {oi_d});
+    }
+    lp.srfs = {
+        SrfArg(batch), SrfArg(num_pool_rows), SrfArg(max_cols), SrfArg(k),
+        SrfArg(indirect ? 1u : 0u), SrfArg(slot_stride), SrfArg(slot_shift),
+        SrfArg(has_lens ? 1u : 0u), SrfArg(0u), SrfArg(0u),
+    };
+    stream.tpc(k_short, {st_d, req_d, len_d, ov_dummy, oi_d}, lp);
+    return 0u;
+  }
+
+  // Single unified SRAM MME-tiled + hardware-predicated online streaming Top-K trunk:
+  //   - Zero [B, max_cols] score materialization in HBM or SRAM.
+  //   - Hardware QMAN predication skips inactive tiles & short-circuits L <= K in 1 epoch.
+  const auto plan = detail::plan_paged_score_topk(
       batch, num_heads, head_dim, max_cols, k, block_size, max_blocks,
-      outputs_aligned, sram.used(), sram.remaining());
-  if (detail::should_use_paged_score_mme(
-          stream.is_capturing(), has_lens, num_heads, max_cols, k, mp)) {
+      has_lens, outputs_aligned, sram.used(), sram.remaining());
+  if (!plan.supported) {
+    throw std::runtime_error(
+        "paged_weighted_score_topk: insufficient SRAM for minimal MME scoring tile");
+  }
 
+  const TpcKernel& k_prep   = cache.load_aot("common/paged_score_pred_prep");
+  const TpcKernel& k_gather = cache.load_aot("common/paged_k_gather_bf16");
+  const TpcKernel& k_reduce = cache.load_aot("common/paged_mme_reduce_f32");
+  const TpcKernel& k_merge  = cache.load_aot("common/paged_score_online_merge");
+
+  detail::SramReservation workspace(sram);
+  const AddrRef base = sram.alloc(plan.sram_bytes, 256u);
+  int64_t off = 0;
+  AddrRef pred_sram{};
+  if (has_lens) {
+    pred_sram = base + off;
+    off += static_cast<int64_t>(plan.pred_bytes);
+  }
+  const AddrRef run_vals = base + off;
+  off += static_cast<int64_t>(plan.run_vals_bytes);
+  const AddrRef run_idx = base + off;
+  off += static_cast<int64_t>(plan.run_idx_bytes);
+  AddrRef part_vals{};
+  AddrRef part_idx{};
+  if (plan.num_splits > 1u) {
+    part_vals = base + off;
+    off += static_cast<int64_t>(plan.part_vals_bytes);
+    part_idx = base + off;
+    off += static_cast<int64_t>(plan.part_idx_bytes);
+  }
+  AddrRef k_sram[2]{};
+  AddrRef dots_sram[2]{};
+  AddrRef mask_sram[2]{};
+  for (uint32_t sl = 0u; sl < plan.num_slots; ++sl) {
+    k_sram[sl] = base + off;
+    off += static_cast<int64_t>(plan.k_slot_bytes);
+    dots_sram[sl] = base + off;
+    off += static_cast<int64_t>(plan.dots_slot_bytes);
+    mask_sram[sl] = base + off;
+    off += static_cast<int64_t>(plan.mask_slot_bytes);
+  }
+
+  auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
+    if (!has_lens) return PredicateRef{};
+    const uint32_t li = pair_idx / 14u;
+    const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
+    return PredicateRef(pred_sram + static_cast<int64_t>(li) * 256,
+                        pid, static_cast<uint8_t>(pid + 1u));
+  };
+
+  if (!has_lens) {
     GemmParams probe_gp{};
     probe_gp.addr_a = AddrRef(0x1000ull);
     probe_gp.addr_b = AddrRef(0x2000ull);
     probe_gp.addr_c = AddrRef(0x3000ull);
     probe_gp.M = num_heads;
-    probe_gp.N = mp.tile_k;
+    probe_gp.N = plan.tile_k;
     probe_gp.K = head_dim;
-    probe_gp.batch = batch;
+    probe_gp.batch = plan.batch_chunk;
     probe_gp.dtype_in = DType::BF16;
     probe_gp.dtype_out = DType::FP32;
     probe_gp.trans_b = true;
     probe_gp.relu = true;
+    const size_t n_chunks = div_ceil(batch, plan.batch_chunk);
     const size_t mme_per_tile = count_gemm_activations(probe_gp);
-    const size_t need_tpc = static_cast<size_t>(mp.num_tiles) * 2u +
-                            ((mp.topk_splits > 1u) ? 2u : 1u);
-    const size_t need_mme = static_cast<size_t>(mp.num_tiles) * mme_per_tile;
-    detail::check_capture_op_budget(stream, need_tpc, need_mme, where);
+    const size_t tpc_per_chunk =
+        static_cast<size_t>(plan.num_tiles) * (plan.num_splits > 1u ? 3u : 2u) +
+        ((plan.num_tiles == 1u && plan.num_splits > 1u) ? 0u : 1u);
+    detail::check_capture_op_budget(
+        stream, n_chunks * tpc_per_chunk,
+        n_chunks * static_cast<size_t>(plan.num_tiles) * mme_per_tile, where);
+  }
 
-    detail::SramReservation workspace(sram);
-    const AddrRef base = sram.alloc(mp.sram_bytes, 256u);
-    int64_t off = 0;
-    const AddrRef reduced_sram = base + off;
-    off += static_cast<int64_t>(mp.reduced_bytes);
-    AddrRef part_vals{};
-    AddrRef part_idx{};
-    if (mp.topk_splits > 1u) {
-      part_vals = base + off;
-      off += static_cast<int64_t>(mp.part_vals_bytes);
-      part_idx = base + off;
-      off += static_cast<int64_t>(mp.part_idx_bytes);
-    }
-    AddrRef k_sram[2]{};
-    AddrRef dots_sram[2]{};
-    AddrRef mask_sram[2]{};
-    for (uint32_t sl = 0u; sl < mp.num_slots; ++sl) {
-      k_sram[sl] = base + off;
-      off += static_cast<int64_t>(mp.k_slot_bytes);
-      dots_sram[sl] = base + off;
-      off += static_cast<int64_t>(mp.dots_slot_bytes);
-      mask_sram[sl] = base + off;
-      off += static_cast<int64_t>(mp.mask_slot_bytes);
-    }
+  const uint32_t gather_chunks = plan.tile_k / 64u;
+  const uint32_t is_running_u = (plan.num_splits == 1u) ? 1u : 0u;
+  const bool direct_single_tile_merge =
+      (!has_lens) && (plan.num_tiles == 1u) && (plan.num_splits > 1u);
 
-    const TpcKernel& k_gather = cache.load_aot("common/paged_k_gather_bf16");
-    const TpcKernel& k_reduce = cache.load_aot("common/paged_mme_reduce_f32");
-    const TpcKernel& k_tdl    = cache.load_aot("common/topk_dynamic_len");
-    const uint32_t unit_tiles = (block_size > 0u) ? block_size : 1u;
-    const uint32_t red_units = mp.tile_k / (unit_tiles * 64u);
-    const uint32_t gather_chunks = mp.tile_k / 64u;
+  stream.run_batched([&] {
+    for (uint32_t b0 = 0u; b0 < batch; b0 += plan.batch_chunk) {
+      const uint32_t cur_b = std::min(plan.batch_chunk, batch - b0);
+      const AddrRef q_c =
+          q + static_cast<int64_t>(b0) * num_heads * head_dim * static_cast<int64_t>(sizeof(uint16_t));
+      const AddrRef w_c =
+          weights + static_cast<int64_t>(b0) * num_heads * static_cast<int64_t>(dtype_size(weights_dtype));
+      const AddrRef st_c =
+          indirect ? slot_table
+                   : (slot_table + static_cast<int64_t>(b0) * max_cols * static_cast<int64_t>(sizeof(int32_t)));
+      const uint32_t st_rows_c = indirect ? num_table_rows : cur_b;
+      const AddrRef req_c =
+          indirect ? (req_rows + static_cast<int64_t>(b0) * static_cast<int64_t>(sizeof(int32_t)))
+                   : AddrRef{};
+      const AddrRef len_c =
+          has_lens ? (row_lens + static_cast<int64_t>(b0) * static_cast<int64_t>(sizeof(int32_t)))
+                   : AddrRef{};
+      const AddrRef ov_c =
+          emit_vals ? (out_topk_vals + static_cast<int64_t>(b0) * k * static_cast<int64_t>(sizeof(float)))
+                    : AddrRef{};
+      const AddrRef oi_c =
+          out_topk_idx + static_cast<int64_t>(b0) * k * static_cast<int64_t>(sizeof(int32_t));
+      const AddrRef bm_c =
+          emit_bmax ? (out_block_max + static_cast<int64_t>(b0) * max_blocks * static_cast<int64_t>(sizeof(float)))
+                    : AddrRef{};
 
-    stream.run_batched([&] {
+      const TensorDesc w_d = TensorDesc::read(w_c, weights_dtype, {num_heads, cur_b});
+      const TensorDesc req_d = indirect
+          ? TensorDesc::read(req_c, DType::INT32, {cur_b})
+          : TensorDesc::read(st_c, DType::INT32, {cur_b}).with_accessed_bytes(0ull);
+      const TensorDesc len_d = has_lens
+          ? TensorDesc::read(len_c, DType::INT32, {cur_b})
+          : TensorDesc::read(st_c, DType::INT32, {cur_b}).with_accessed_bytes(0ull);
+      const TensorDesc ov_dummy = TensorDesc::read(q_c, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
+      const TensorDesc bmax_dummy = TensorDesc::read(q_c, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
+
+      auto make_out_row_launch = [&]() -> TpcLaunchParams {
+        if (!outputs_aligned) {
+          TpcLaunchParams lp{};
+          lp.grid = {cur_b, 1u, 1u, 1u, 1u};
+          lp.box = {cur_b, 1u, 1u, 1u, 1u};
+          return lp;
+        }
+        std::vector<TensorDesc> out_descs = {
+            TensorDesc::write(oi_c, DType::INT32, {k, cur_b}),
+        };
+        if (emit_vals) out_descs.push_back(TensorDesc::write(ov_c, DType::FP32, {k, cur_b}));
+        return make_cacheline_row_launch(cur_b, out_descs);
+      };
+
+      const PredicateRef pred_fast = make_pair_pred(0u);
+      const PredicateRef pred_any_scored = make_pair_pred(1u);
+
+      // Stage 0 (1-core Static-CQ inside the SAME epoch via CoreRange{0,1}): compute
+      // hardware predicate lines in SRAM from device `row_lens` with ZERO ARC barrier!
+      if (has_lens) {
+        const TensorDesc pred_w =
+            TensorDesc::write(pred_sram, DType::INT32, {64u, plan.num_pred_lines});
+        TpcLaunchParams lp{};
+        lp.grid = {1u, 1u, 1u, 1u, 1u};
+        lp.box = {1u, 1u, 1u, 1u, 1u};
+        lp.core_range = CoreRange(0u, 1u);
+        lp.srfs = {
+            SrfArg(cur_b), SrfArg(max_cols), SrfArg(k), SrfArg(1u),
+            SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
+            SrfArg(emit_v_u), SrfArg(emit_bm_u),
+            SrfArg(plan.tile_k), SrfArg(plan.num_tiles),
+        };
+        stream.tpc(k_prep, {len_d, req_d, pred_w}, lp);
+
+        // Op 0 (Static-CQ predicated on pred_fast): zero-score short-circuit for fast rows.
+        const TensorDesc st_sc =
+            TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
+                .with_dynamic_unknown_bytes();
+        const TensorDesc ov_sc =
+            emit_vals ? TensorDesc::write(ov_c, DType::FP32, {k, cur_b}) : ov_dummy;
+        const TensorDesc oi_sc = TensorDesc::write(oi_c, DType::INT32, {k, cur_b});
+        TpcLaunchParams lp_sc = make_out_row_launch();
+        lp_sc.predicate = pred_fast;
+        lp_sc.srfs = {
+            SrfArg(cur_b), SrfArg(num_pool_rows), SrfArg(max_cols), SrfArg(k),
+            SrfArg(indirect ? 1u : 0u), SrfArg(slot_stride), SrfArg(slot_shift),
+            SrfArg(1u), SrfArg(emit_v_u), SrfArg(emit_bm_u),
+        };
+        stream.tpc(k_short, {st_sc, req_d, len_d, ov_sc, oi_sc}, lp_sc);
+      }
+
       auto emit_gather = [&](uint32_t t) {
-        const uint32_t sl = t % mp.num_slots;
-        const uint32_t tile_col0 = t * mp.tile_k;
-        const uint32_t eff_tile_cols = std::min(mp.tile_k, max_cols - tile_col0);
+        const uint32_t sl = t % plan.num_slots;
+        const uint32_t tile_col0 = t * plan.tile_k;
+        const uint32_t eff_tile_cols = std::min(plan.tile_k, max_cols - tile_col0);
         const TensorDesc kp_t = has_lens
             ? TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
                   .with_dynamic_unknown_bytes()
             : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch) * eff_tile_cols * head_dim * 2ull);
+                  .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * head_dim * 2ull);
         const TensorDesc st_t = has_lens
-            ? TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
+            ? TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
                   .with_dynamic_unknown_bytes()
-            : TensorDesc::read(slot_table, DType::INT32, {table_cols, num_table_rows})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch) * eff_tile_cols * sizeof(int32_t));
-        const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::INT32, {head_dim / 2u, mp.tile_k, batch});
-        const TensorDesc ms_w = TensorDesc::write(mask_sram[sl], DType::INT32, {mp.tile_k, batch});
-        TpcLaunchParams lp = detail::make_row_launch(gather_chunks * batch);
+            : TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
+                  .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * sizeof(int32_t));
+        const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::INT32, {head_dim / 2u, plan.tile_k, cur_b});
+        const TensorDesc ms_w = TensorDesc::write(mask_sram[sl], DType::INT32, {plan.tile_k, cur_b});
+        TpcLaunchParams lp = detail::make_row_launch(gather_chunks * cur_b);
+        lp.predicate = make_pair_pred(2u + t);
         lp.srfs = {
-            SrfArg(batch), SrfArg(head_dim), SrfArg(num_pool_rows), SrfArg(max_cols),
-            SrfArg(tile_col0), SrfArg(mp.tile_k), SrfArg(indirect ? 1u : 0u),
+            SrfArg(cur_b), SrfArg(head_dim), SrfArg(num_pool_rows), SrfArg(max_cols),
+            SrfArg(tile_col0), SrfArg(plan.tile_k), SrfArg(indirect ? 1u : 0u),
             SrfArg(slot_stride), SrfArg(slot_shift), SrfArg(has_lens ? 1u : 0u),
-            SrfArg(k), SrfArg(block_size), SrfArg(emit_v_u), SrfArg(bmax_skip_threshold),
+            SrfArg(k), SrfArg(block_size), SrfArg(emit_v_u),
         };
         stream.tpc(k_gather, {kp_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
       };
 
       auto emit_mme = [&](uint32_t t) {
-        const uint32_t sl = t % mp.num_slots;
-        GemmParams gp = probe_gp;
-        gp.addr_a = q;
+        const uint32_t sl = t % plan.num_slots;
+        GemmParams gp{};
+        gp.addr_a = q_c;
         gp.addr_b = k_sram[sl];
         gp.addr_c = dots_sram[sl];
+        gp.M = num_heads;
+        gp.N = plan.tile_k;
+        gp.K = head_dim;
+        gp.batch = cur_b;
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.trans_b = true;
+        gp.relu = true;
+        gp.predicate = make_pair_pred(2u + t);
         stream.gemm(gp);
       };
 
-      auto emit_reduce = [&](uint32_t t) {
-        const uint32_t sl = t % mp.num_slots;
-        const uint32_t tile_col0 = t * mp.tile_k;
-        const uint32_t eff_tile_cols = std::min(mp.tile_k, max_cols - tile_col0);
-        const TensorDesc ds_r = TensorDesc::read(dots_sram[sl], DType::FP32, {mp.tile_k, num_heads, batch});
-        const TensorDesc ms_r = TensorDesc::read(mask_sram[sl], DType::INT32, {mp.tile_k, batch});
-        const TensorDesc red_w = TensorDesc::contiguous(
-            reduced_sram, DType::INT32,
-            (t == 0u) ? Access::Write : Access::ReadWrite,
-            {mp.reduced_cols, batch});
+      auto emit_reduce_and_merge = [&](uint32_t t) {
+        const uint32_t sl = t % plan.num_slots;
+        const uint32_t tile_col0 = t * plan.tile_k;
+        const uint32_t eff_tile_cols = std::min(plan.tile_k, max_cols - tile_col0);
+        const PredicateRef pr_t = make_pair_pred(2u + t);
+
+        const TensorDesc ds_r = TensorDesc::read(dots_sram[sl], DType::FP32, {plan.tile_k, num_heads, cur_b});
+        const TensorDesc ms_r = TensorDesc::read(mask_sram[sl], DType::INT32, {plan.tile_k, cur_b});
+        const AddrRef out_v_sram = (plan.num_splits == 1u) ? run_vals : part_vals;
+        const AddrRef out_i_sram = (plan.num_splits == 1u) ? run_idx : part_idx;
+        const Access state_acc = (plan.num_splits == 1u && t > 0u) ? Access::ReadWrite : Access::Write;
+        const TensorDesc ov_sram = TensorDesc::contiguous(
+            out_v_sram, DType::FP32, state_acc, {plan.k_aligned, plan.num_splits, cur_b});
+        const TensorDesc oi_sram = TensorDesc::contiguous(
+            out_i_sram, DType::INT32, state_acc, {plan.k_aligned, plan.num_splits, cur_b});
         const TensorDesc bm_t = emit_bmax
             ? (has_lens
                   ? TensorDesc::contiguous(
-                        out_block_max, DType::FP32,
+                        bm_c, DType::FP32,
                         (t == 0u) ? Access::Write : Access::ReadWrite,
-                        {max_blocks, batch}).with_dynamic_unknown_bytes()
+                        {max_blocks, cur_b}).with_dynamic_unknown_bytes()
                   : TensorDesc::contiguous(
-                        out_block_max, DType::FP32,
+                        bm_c, DType::FP32,
                         (t == 0u) ? Access::Write : Access::ReadWrite,
-                        {max_blocks, batch})
+                        {max_blocks, cur_b})
                         .with_accessed_bytes(
-                            static_cast<uint64_t>(batch) * div_ceil(eff_tile_cols, block_size) * sizeof(float)))
-            : bmax_d;
-        TpcLaunchParams lp = detail::make_row_launch(red_units * batch);
-        lp.srfs = {
-            SrfArg(batch), SrfArg(num_heads), SrfArg(max_cols), SrfArg(tile_col0),
-            SrfArg(mp.tile_k), SrfArg(w_bf16), SrfArg(has_lens ? 1u : 0u),
-            SrfArg(k), SrfArg(block_size), SrfArg(emit_v_u), SrfArg(bmax_skip_threshold),
-        };
-        stream.tpc(k_reduce, {ds_r, w_d, ms_r, len_d, red_w, bm_t}, lp);
-      };
+                            static_cast<uint64_t>(cur_b) * div_ceil(eff_tile_cols, block_size) * sizeof(float)))
+            : bmax_dummy;
 
-      // True software-pipelined MME || TPC ping-pong schedule:
-      //   gather(0), MME(0) -> [gather(t) || MME(t-1), MME(t) || reduce(t-1)] -> reduce(N-1)
-      emit_gather(0u);
-      emit_mme(0u);
-      for (uint32_t t = 1u; t < mp.num_tiles; ++t) {
-        emit_gather(t);
-        emit_mme(t);
-        emit_reduce(t - 1u);
-      }
-      emit_reduce(mp.num_tiles - 1u);
-
-      const TensorDesc red_r = TensorDesc::read(reduced_sram, DType::FP32, {mp.reduced_cols, batch});
-      if (mp.topk_splits == 1u) {
-        const TensorDesc ov_d = emit_vals
-            ? TensorDesc::write(out_topk_vals, DType::FP32, {k, 1u, batch})
-            : TensorDesc::read(q, DType::FP32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
-        const TensorDesc oi_d = TensorDesc::write(out_topk_idx, DType::INT32, {k, 1u, batch});
-        std::vector<TensorDesc> out_descs = {
-            TensorDesc::write(out_topk_idx, DType::INT32, {k, batch}),
-        };
-        if (emit_vals) out_descs.push_back(TensorDesc::write(out_topk_vals, DType::FP32, {k, batch}));
-        const auto row_lp = make_cacheline_row_launch(batch, out_descs);
         TpcLaunchParams lp{};
-        lp.grid = {1u, batch, 1u, 1u, 1u};
-        lp.box = {1u, row_lp.box[0], 1u, 1u, 1u};
-        lp.srfs = {
-            SrfArg(batch), SrfArg(max_cols), SrfArg(k), SrfArg(1u),
-            SrfArg(0u), SrfArg(has_lens ? 1u : 0u), SrfArg(0u),
-            SrfArg(emit_v_u), SrfArg(1u),
-        };
-        stream.tpc(k_tdl, {red_r, len_d, ov_d, oi_d}, lp);
-      } else {
-        const TpcKernel& k_merge = cache.load_aot("common/paged_score_topk_merge");
-        const TensorDesc pv_w = TensorDesc::write(part_vals, DType::FP32, {mp.k_aligned, mp.topk_splits, batch});
-        const TensorDesc pi_w = TensorDesc::write(part_idx,  DType::INT32, {mp.k_aligned, mp.topk_splits, batch});
-        const TensorDesc pv_r = TensorDesc::read(part_vals,  DType::FP32, {mp.k_aligned, mp.topk_splits, batch});
-        const TensorDesc pi_r = TensorDesc::read(part_idx,   DType::INT32, {mp.k_aligned, mp.topk_splits, batch});
-        const TensorDesc ov_final = emit_vals
-            ? TensorDesc::write(out_topk_vals, DType::FP32, {k, batch})
-            : TensorDesc::read(q, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
-        const TensorDesc oi_final = TensorDesc::write(out_topk_idx, DType::INT32, {k, batch});
-        {
-          TpcLaunchParams lp = make_2d_tile_launch(mp.topk_splits, batch);
-          lp.srfs = {
-              SrfArg(batch), SrfArg(max_cols), SrfArg(k), SrfArg(mp.topk_splits),
-              SrfArg(0u), SrfArg(has_lens ? 1u : 0u), SrfArg(0u),
-              SrfArg(emit_v_u), SrfArg(1u),
-          };
-          stream.tpc(k_tdl, {red_r, len_d, pv_w, pi_w}, lp);
+        if (plan.force_row_grouped_bmax) {
+          lp.grid = {1u, cur_b, 1u, 1u, 1u};
+          if (!outputs_aligned) {
+            lp.box = {1u, cur_b, 1u, 1u, 1u};
+          } else {
+            const auto row_lp = make_cacheline_row_launch(cur_b, {bm_t});
+            lp.box = {1u, row_lp.box[0], 1u, 1u, 1u};
+          }
+        } else {
+          lp = make_2d_tile_launch(plan.num_splits, cur_b);
         }
-        {
-          std::vector<TensorDesc> out_descs = {oi_final};
-          if (emit_vals) out_descs.push_back(ov_final);
-          TpcLaunchParams lp = make_cacheline_row_launch(batch, out_descs);
-          lp.srfs = {SrfArg(batch), SrfArg(mp.topk_splits), SrfArg(k), SrfArg(emit_v_u)};
-          stream.tpc(k_merge, {pv_r, pi_r, ov_final, oi_final}, lp);
+        lp.predicate = pr_t;
+        lp.srfs = {
+            SrfArg(cur_b), SrfArg(num_heads), SrfArg(max_cols), SrfArg(tile_col0),
+            SrfArg(plan.tile_k), SrfArg(t), SrfArg(k), SrfArg(plan.num_splits),
+            SrfArg(w_bf16), SrfArg(has_lens ? 1u : 0u),
+            SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
+            SrfArg(block_size), SrfArg(emit_v_u), SrfArg(is_running_u),
+        };
+        stream.tpc(k_reduce, {ds_r, w_d, ms_r, len_d, req_d, ov_sram, oi_sram, bm_t}, lp);
+
+        if (plan.num_splits > 1u) {
+          const TensorDesc pv_r = TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, plan.num_splits, cur_b});
+          const TensorDesc pi_r = TensorDesc::read(part_idx,  DType::INT32, {plan.k_aligned, plan.num_splits, cur_b});
+          const Access run_acc = (t > 0u) ? Access::ReadWrite : Access::Write;
+          const TensorDesc rv_d = direct_single_tile_merge
+              ? TensorDesc::read(run_vals, DType::FP32, {plan.k_aligned, 1u, cur_b}).with_accessed_bytes(0ull)
+              : TensorDesc::contiguous(run_vals, DType::FP32, run_acc, {plan.k_aligned, 1u, cur_b});
+          const TensorDesc ri_d = direct_single_tile_merge
+              ? TensorDesc::read(run_idx, DType::INT32, {plan.k_aligned, 1u, cur_b}).with_accessed_bytes(0ull)
+              : TensorDesc::contiguous(run_idx, DType::INT32, run_acc, {plan.k_aligned, 1u, cur_b});
+          const TensorDesc ov_f = (direct_single_tile_merge && emit_vals)
+              ? TensorDesc::write(ov_c, DType::FP32, {k, cur_b})
+              : ov_dummy;
+          const TensorDesc oi_f = direct_single_tile_merge
+              ? TensorDesc::write(oi_c, DType::INT32, {k, cur_b})
+              : TensorDesc::read(oi_c, DType::INT32, {k, cur_b}).with_accessed_bytes(0ull);
+          TpcLaunchParams lp_m =
+              direct_single_tile_merge ? make_out_row_launch() : detail::make_row_launch(cur_b);
+          lp_m.predicate = pr_t;
+          lp_m.srfs = {
+              SrfArg(cur_b), SrfArg(max_cols), SrfArg(k), SrfArg(plan.num_splits),
+              SrfArg(tile_col0), SrfArg(t), SrfArg(has_lens ? 1u : 0u),
+              SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
+              SrfArg(emit_v_u), SrfArg(emit_bm_u),
+              SrfArg(0u), SrfArg(direct_single_tile_merge ? 1u : 0u),
+          };
+          stream.tpc(k_merge, {len_d, req_d, pv_r, pi_r, rv_d, ri_d, ov_f, oi_f}, lp_m);
+        }
+      };
+
+      if (plan.num_slots == 2u && plan.num_tiles >= 2u) {
+        // Software-pipelined MME || TPC ping-pong across 2 SRAM slots:
+        //   gather(0), MME(0) -> [gather(t) || MME(t-1), MME(t) || reduce(t-1)] -> reduce(T-1)
+        emit_gather(0u);
+        emit_mme(0u);
+        for (uint32_t t = 1u; t < plan.num_tiles; ++t) {
+          emit_gather(t);
+          emit_mme(t);
+          emit_reduce_and_merge(t - 1u);
+        }
+        emit_reduce_and_merge(plan.num_tiles - 1u);
+      } else {
+        for (uint32_t t = 0u; t < plan.num_tiles; ++t) {
+          emit_gather(t);
+          emit_mme(t);
+          emit_reduce_and_merge(t);
         }
       }
-    });
-    return workspace.bytes();
-  }
 
-  // Default TPC-fused 24-core 0-LUT VLM-transposed path (with device-side L <= K short-circuit).
-  const auto plan = detail::plan_paged_score_topk(
-      batch, max_cols, k, block_size, max_blocks, outputs_aligned,
-      sram.used(), sram.remaining());
-
-  const TpcKernel& k_chunk = cache.load_aot(
-      head_dim > 128u ? "common/paged_score_topk_chunk_d256" : "common/paged_score_topk_chunk");
-
-  if (plan.num_splits == 1u) {
-    const TensorDesc ov_d = emit_vals
-        ? TensorDesc::write(out_topk_vals, DType::FP32, {k, 1u, batch})
-        : TensorDesc::read(q, DType::FP32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
-    const TensorDesc oi_d = TensorDesc::write(out_topk_idx, DType::INT32, {k, 1u, batch});
-    std::vector<TensorDesc> out_descs = {
-        TensorDesc::write(out_topk_idx, DType::INT32, {k, batch}),
-    };
-    if (emit_vals) out_descs.push_back(TensorDesc::write(out_topk_vals, DType::FP32, {k, batch}));
-    if (emit_bmax) out_descs.push_back(bmax_d);
-
-    TpcLaunchParams lp{};
-    if (!outputs_aligned) {
-      lp.grid = {1u, batch, 1u, 1u, 1u};
-      lp.box = {1u, batch, 1u, 1u, 1u};
-    } else {
-      const auto row_lp = make_cacheline_row_launch(batch, out_descs);
-      lp.grid = {1u, batch, 1u, 1u, 1u};
-      lp.box = {1u, row_lp.box[0], 1u, 1u, 1u};
-    }
-    lp.srfs = {
-        SrfArg(batch), SrfArg(num_heads), SrfArg(head_dim), SrfArg(num_pool_rows),
-        SrfArg(max_cols), SrfArg(k), SrfArg(1u), SrfArg(w_bf16),
-        SrfArg(indirect ? 1u : 0u), SrfArg(slot_stride), SrfArg(slot_shift),
-        SrfArg(has_lens ? 1u : 0u), SrfArg(block_size), SrfArg(max_blocks),
-        SrfArg(emit_v_u), SrfArg(bmax_skip_threshold),
-    };
-    stream.tpc(k_chunk, {q_d, w_d, kp_d, st_d, req_d, len_d, ov_d, oi_d, bmax_d}, lp);
-    return 0u;
-  }
-
-  // 2-stage SRAM-resident multi-split execution: Stage 1 saturates 24 TPC cores across
-  // (num_splits, batch), writing compact SRAM partials (<= 192 KiB total); Stage 2 merges
-  // splits 0..num_splits-1 in ascending order with exact smallest-index tie-breaking.
-  detail::check_capture_op_budget(stream, 2u, 0u, where);
-  detail::SramReservation workspace(sram);
-  const AddrRef part_base = sram.alloc(plan.sram_bytes, 256u);
-  const AddrRef part_vals = part_base;
-  const AddrRef part_idx  = part_base + static_cast<int64_t>(plan.part_vals_bytes);
-
-  const TpcKernel& k_merge = cache.load_aot("common/paged_score_topk_merge");
-  const TensorDesc pv_w = TensorDesc::write(part_vals, DType::FP32, {plan.k_aligned, plan.num_splits, batch});
-  const TensorDesc pi_w = TensorDesc::write(part_idx,  DType::INT32, {plan.k_aligned, plan.num_splits, batch});
-  const TensorDesc pv_r = TensorDesc::read(part_vals,  DType::FP32, {plan.k_aligned, plan.num_splits, batch});
-  const TensorDesc pi_r = TensorDesc::read(part_idx,   DType::INT32, {plan.k_aligned, plan.num_splits, batch});
-  const TensorDesc ov_final = emit_vals
-      ? TensorDesc::write(out_topk_vals, DType::FP32, {k, batch})
-      : TensorDesc::read(q, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
-  const TensorDesc oi_final = TensorDesc::write(out_topk_idx, DType::INT32, {k, batch});
-
-  stream.run_batched([&] {
-    {
-      TpcLaunchParams lp = make_2d_tile_launch(plan.num_splits, batch);
-      lp.srfs = {
-          SrfArg(batch), SrfArg(num_heads), SrfArg(head_dim), SrfArg(num_pool_rows),
-          SrfArg(max_cols), SrfArg(k), SrfArg(plan.num_splits), SrfArg(w_bf16),
-          SrfArg(indirect ? 1u : 0u), SrfArg(slot_stride), SrfArg(slot_shift),
-          SrfArg(has_lens ? 1u : 0u), SrfArg(block_size), SrfArg(max_blocks),
-          SrfArg(emit_v_u), SrfArg(bmax_skip_threshold),
-      };
-      stream.tpc(k_chunk, {q_d, w_d, kp_d, st_d, req_d, len_d, pv_w, pi_w, bmax_d}, lp);
-    }
-    {
-      std::vector<TensorDesc> out_descs = {oi_final};
-      if (emit_vals) out_descs.push_back(ov_final);
-      TpcLaunchParams lp = make_cacheline_row_launch(batch, out_descs);
-      lp.srfs = {SrfArg(batch), SrfArg(plan.num_splits), SrfArg(k), SrfArg(emit_v_u)};
-      stream.tpc(k_merge, {pv_r, pi_r, ov_final, oi_final}, lp);
+      if (!direct_single_tile_merge) {
+        const TensorDesc pv_dummy = TensorDesc::read(run_vals, DType::FP32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
+        const TensorDesc pi_dummy = TensorDesc::read(run_idx, DType::INT32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
+        const TensorDesc rv_r = TensorDesc::read(run_vals, DType::FP32, {plan.k_aligned, 1u, cur_b});
+        const TensorDesc ri_r = TensorDesc::read(run_idx, DType::INT32, {plan.k_aligned, 1u, cur_b});
+        const Access out_acc = has_lens ? Access::ReadWrite : Access::Write;
+        const TensorDesc ov_f = emit_vals
+            ? TensorDesc::contiguous(ov_c, DType::FP32, out_acc, {k, cur_b})
+            : ov_dummy;
+        const TensorDesc oi_f = TensorDesc::contiguous(oi_c, DType::INT32, out_acc, {k, cur_b});
+        TpcLaunchParams lp_f = make_out_row_launch();
+        lp_f.predicate = pred_any_scored;
+        lp_f.srfs = {
+            SrfArg(cur_b), SrfArg(max_cols), SrfArg(k), SrfArg(1u),
+            SrfArg(0u), SrfArg(0u), SrfArg(has_lens ? 1u : 0u),
+            SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
+            SrfArg(emit_v_u), SrfArg(emit_bm_u),
+            SrfArg(1u), SrfArg(0u),
+        };
+        stream.tpc(k_merge, {len_d, req_d, pv_dummy, pi_dummy, rv_r, ri_r, ov_f, oi_f}, lp_f);
+      }
     }
   });
   return workspace.bytes();

@@ -762,11 +762,9 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
                        uint32_t num_table_rows, uint32_t table_cols,
                        uint32_t col_stride = 1u, uint32_t val_shift = 0u);
 
-// 24-core 0-LUT Composable Block-Streaming Paged Multi-Head Score, Block-Max Reduction,
-// and Deterministic Streaming Top-K (zero [batch, max_cols] HBM score materialization):
-// Automatically dispatches between double-buffered 48 MiB SRAM MME-tiled scoring (when
-// exact-width or bounded candidate window <= 16384) and 24-core TPC-fused VLM scoring
-// (for unbounded dynamic-length captures with device-side L <= K short-circuit).
+// Unified SRAM MME-Tiled Paged Multi-Head Score, Block-Max Reduction, and
+// Online Streaming Top-K with Hardware QMAN Predication (zero [batch, max_cols]
+// score materialization in HBM or SRAM):
 //   q             : [batch, num_heads, head_dim] BF16 (head_dim multiple of 16, <= 256)
 //   weights       : [batch, num_heads] BF16 or FP32 (`weights_dtype`)
 //   k_pool        : [num_pool_rows, head_dim] BF16
@@ -776,15 +774,12 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
 //                     slot(b, c) = slot_table[b, c]
 //   row_lens      : optional [batch] INT32 (runtime device lengths in [0, max_cols]; null => max_cols)
 //   out_topk_vals : optional [batch, k] FP32 (pass AddrRef{} when scores are not needed, enabling
-//                     device-side zero-score short-circuit whenever row_len[b] <= k)
+//                     hardware-predicated zero-score short-circuit when block_size == 0 && row_len[b] <= k)
 //   out_topk_idx  : [batch, k] INT32 (logical col c in [0, row_len[b]), ascending order,
 //                     exact smallest-index tie-breaking, -1 past valid count; 1 <= k <= 1024)
 //   out_block_max : optional [batch, ceil(max_cols / block_size)] FP32 when block_size > 0
 //                     (power-of-2 block_size in {1,2,4,8,16,32,64}; strictly O(valid_blocks)
 //                     written, caller must inspect only [0, ceil(row_len[b] / block_size)))
-//   bmax_skip_threshold : when out_topk_vals is null and block_size > 0, allows zero-score
-//                     short-circuit (writing 0.0f for non-empty blocks and -inf for empty blocks)
-//                     whenever ceil(row_len[b] / block_size) <= bmax_skip_threshold.
 // Returns peak temporary SRAM bytes used.
 size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& sram,
                                  AddrRef q, AddrRef weights, AddrRef k_pool,
@@ -796,8 +791,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                                  DType weights_dtype = DType::BF16,
                                  uint32_t num_table_rows = 0u, uint32_t table_cols = 0u,
                                  uint32_t slot_stride = 1u, uint32_t slot_shift = 0u,
-                                 uint32_t block_size = 0u,
-                                 uint32_t bmax_skip_threshold = 0u);
+                                 uint32_t block_size = 0u);
 
 // True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16

@@ -229,60 +229,7 @@ inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
 }
 
 // -----------------------------------------------------------------------------
-// 4. Composable Block-Streaming Paged Multi-Head Score + Top-K Planner
-// -----------------------------------------------------------------------------
-struct PagedScoreTopKPlan {
-  uint32_t num_splits = 1;
-  uint32_t k_aligned = 64;
-  size_t part_vals_bytes = 0;
-  size_t part_idx_bytes = 0;
-  size_t sram_bytes = 0;
-  bool force_row_grouped_single = false;
-};
-
-inline PagedScoreTopKPlan plan_paged_score_topk(uint32_t batch,
-                                                uint32_t max_cols,
-                                                uint32_t k,
-                                                uint32_t block_size,
-                                                uint32_t max_blocks,
-                                                bool outputs_aligned_256,
-                                                size_t sram_used,
-                                                size_t sram_remaining) noexcept {
-  PagedScoreTopKPlan p{};
-  if (batch == 0u || max_cols == 0u || k == 0u) return p;
-
-  p.k_aligned = streaming_div_ceil(k, 64u) * 64u;
-  const uint32_t unit_cols = 64u * ((block_size > 0u) ? block_size : 1u);
-  const uint32_t max_units = streaming_div_ceil(max_cols, unit_cols);
-  const bool bmax_row_unaligned =
-      (block_size > 0u) && (batch > 1u) && ((max_blocks % 64u) != 0u);
-  p.force_row_grouped_single = bmax_row_unaligned || !outputs_aligned_256;
-
-  if (p.force_row_grouped_single || batch >= kStreamingNumTpcCores ||
-      max_units < 2u || sram_remaining == 0u) {
-    return p;
-  }
-
-  const uint32_t target_splits = kStreamingNumTpcCores / batch;
-  const uint32_t splits = std::min<uint32_t>(target_splits, max_units);
-  if (splits < 2u) return p;
-
-  const size_t pad = (-sram_used) & 255u;
-  const size_t half =
-      static_cast<size_t>(batch) * splits * p.k_aligned * sizeof(uint32_t);
-  const size_t half_aligned = (half + 255u) & ~size_t(255u);
-  const size_t total = half_aligned * 2u;
-  if (sram_remaining >= pad && (sram_remaining - pad) >= total) {
-    p.num_splits = splits;
-    p.part_vals_bytes = half_aligned;
-    p.part_idx_bytes = half_aligned;
-    p.sram_bytes = total;
-  }
-  return p;
-}
-
-// -----------------------------------------------------------------------------
-// 5. Device-Dynamic-Length Per-Row Top-K Planner (row_topk_dynamic)
+// 4. Device-Dynamic-Length Per-Row Top-K Planner (row_topk_dynamic)
 // -----------------------------------------------------------------------------
 struct RowTopkDynamicPlan {
   uint32_t num_splits = 1;
@@ -336,148 +283,162 @@ inline RowTopkDynamicPlan plan_row_topk_dynamic(uint32_t rows,
 }
 
 // -----------------------------------------------------------------------------
-// 6. Double-Buffered SRAM MME-Tiled Paged Multi-Head Scoring + Top-K Planner
+// 5. Unified SRAM MME-Tiled + Hardware-Predicated Online Top-K Planner
 // -----------------------------------------------------------------------------
-struct PagedScoreMmePlan {
+// Single-trunk planner for `paged_weighted_score_topk` with O(batch_chunk *
+// (tile_k * (D + H) + k)) SRAM footprint (independent of max_cols):
+//   - Zero [B, max_cols] score materialization in HBM or SRAM.
+//   - Prefers 2-slot SRAM double-buffering whenever num_tiles <= 24; switches to
+//     1-slot larger tile_k when 2-slot would create > 24 predicated tiles, and
+//     micro-batches `batch_chunk` if a huge batch cannot fit even 1 unit tile.
+struct PagedScorePlan {
   bool supported = false;
+  uint32_t batch_chunk = 0;
   uint32_t tile_k = 0;
   uint32_t num_tiles = 0;
   uint32_t num_slots = 1;
-  uint32_t reduced_cols = 0;
-  uint32_t topk_splits = 1;
+  uint32_t num_splits = 1;
   uint32_t k_aligned = 64;
+  uint32_t num_pred_lines = 0;
+  bool force_row_grouped_bmax = false;
+  size_t pred_bytes = 0;
+  size_t run_vals_bytes = 0;
+  size_t run_idx_bytes = 0;
+  size_t part_vals_bytes = 0;
+  size_t part_idx_bytes = 0;
   size_t k_slot_bytes = 0;
   size_t dots_slot_bytes = 0;
   size_t mask_slot_bytes = 0;
-  size_t reduced_bytes = 0;
-  size_t part_vals_bytes = 0;
-  size_t part_idx_bytes = 0;
   size_t sram_bytes = 0;
 };
 
-inline PagedScoreMmePlan plan_paged_score_topk_mme(uint32_t batch,
-                                                   uint32_t num_heads,
-                                                   uint32_t head_dim,
-                                                   uint32_t max_cols,
-                                                   uint32_t k,
-                                                   uint32_t block_size,
-                                                   uint32_t max_blocks,
-                                                   bool outputs_aligned_256,
-                                                   size_t sram_used,
-                                                   size_t sram_remaining) noexcept {
-  PagedScoreMmePlan p{};
+inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
+                                            uint32_t num_heads,
+                                            uint32_t head_dim,
+                                            uint32_t max_cols,
+                                            uint32_t k,
+                                            uint32_t block_size,
+                                            uint32_t max_blocks,
+                                            bool has_row_lens,
+                                            bool outputs_aligned_256,
+                                            size_t sram_used,
+                                            size_t sram_remaining) noexcept {
+  PagedScorePlan p{};
   if (batch == 0u || num_heads == 0u || head_dim == 0u || max_cols == 0u || k == 0u ||
       sram_remaining == 0u) {
     return p;
   }
-  // Prevent cross-row / cross-tile 256B cacheline sharing in out_block_max.
-  const bool bmax_row_unaligned =
-      (block_size > 0u) && (batch > 1u) && ((max_blocks % 64u) != 0u);
-  if (bmax_row_unaligned || !outputs_aligned_256) return p;
 
   auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
   const uint32_t unit_cols = (block_size > 0u) ? (64u * block_size) : 64u;
-  const uint32_t max_cols_unit = streaming_div_ceil(max_cols, unit_cols) * unit_cols;
-  const uint32_t reduced_cols = streaming_div_ceil(max_cols, 64u) * 64u;
+  const uint32_t max_units_needed = streaming_div_ceil(max_cols, unit_cols);
   const uint32_t k_aligned = streaming_div_ceil(k, 64u) * 64u;
+  const bool bmax_row_unaligned =
+      (block_size > 0u) && (batch > 1u) && ((max_blocks % 64u) != 0u);
+  const bool force_row_grouped_bmax = bmax_row_unaligned || !outputs_aligned_256;
 
   const size_t pad = (-sram_used) & 255u;
   if (sram_remaining <= pad) return p;
   const size_t avail = sram_remaining - pad;
 
-  const uint64_t red_bytes64 =
-      static_cast<uint64_t>(batch) * reduced_cols * sizeof(float);
-  if (red_bytes64 > avail) return p;
-  const size_t reduced_bytes = align256(static_cast<size_t>(red_bytes64));
+  // Cap per-tile columns at 32768 so MME batched QK^T stays within hardware ROI limits.
+  const uint32_t max_tile_units = std::max<uint32_t>(1u, 32768u / unit_cols);
+  const uint32_t cap_units = std::min(max_units_needed, max_tile_units);
 
-  // Optional multi-split SRAM Top-K over Reduced_sram when batch < 24.
-  // Cap splits so Stage-2 merge runs in a single 64-vec VLM radix pass (splits * n_keep <= 64)
-  // and each split processes >= 2*k columns.
-  uint32_t topk_splits = 1u;
-  size_t part_half = 0u;
-  const uint32_t max_tiles64 = streaming_div_ceil(max_cols, 64u);
-  const uint32_t n_keep = k_aligned / 64u;
-  const uint32_t max_merge_splits = std::max<uint32_t>(1u, 64u / std::max<uint32_t>(1u, n_keep));
-  const uint32_t max_useful_splits =
-      std::max<uint32_t>(1u, max_cols / std::max<uint32_t>(512u, 2u * k));
-  if (batch < kStreamingNumTpcCores && max_tiles64 >= 2u) {
-    const uint32_t splits = std::min<uint32_t>(
-        kStreamingNumTpcCores / batch,
-        std::min<uint32_t>(max_tiles64, std::min<uint32_t>(max_merge_splits, max_useful_splits)));
-    if (splits >= 2u) {
-      const size_t h = align256(
-          static_cast<size_t>(batch) * splits * k_aligned * sizeof(uint32_t));
-      if (reduced_bytes + h * 2u < avail) {
-        topk_splits = splits;
-        part_half = h;
-      }
-    }
-  }
-  const size_t fixed_bytes = reduced_bytes + part_half * 2u;
-
-  // Pick the largest power-of-2 tile_k (clamped to max_cols_unit) that fits in SRAM
-  // with 2-slot double-buffering (1-slot when num_tiles == 1).
-  static constexpr uint32_t kTileLadder[] = {
-      16384u, 8192u, 4096u, 2048u, 1024u, 512u, 256u, 128u, 64u
-  };
-  for (uint32_t cand : kTileLadder) {
-    uint32_t tk = std::min(cand, max_cols_unit);
-    if (tk < unit_cols) continue;
-    tk = (tk / unit_cols) * unit_cols;
-    if (tk == 0u) continue;
+  auto try_config = [&](uint32_t bc, uint32_t req_slots, uint32_t units,
+                        PagedScorePlan& out) -> bool {
+    if (bc == 0u || units == 0u) return false;
+    const uint32_t tk = units * unit_cols;
     const uint32_t num_tiles = streaming_div_ceil(max_cols, tk);
-    if (num_tiles > 256u) continue;
-    const uint32_t num_slots = (num_tiles >= 2u) ? 2u : 1u;
+    const uint32_t num_slots = (num_tiles >= 2u) ? req_slots : 1u;
+    const uint32_t num_pred_lines =
+        has_row_lens ? streaming_div_ceil(2u + num_tiles, 14u) : 0u;
+    const size_t pred_b = static_cast<size_t>(num_pred_lines) * 256u;
 
-    const uint64_t k_b64 = static_cast<uint64_t>(batch) * tk * head_dim * 2ull;
-    const uint64_t d_b64 = static_cast<uint64_t>(batch) * num_heads * tk * 4ull;
-    const uint64_t m_b64 = static_cast<uint64_t>(batch) * tk * 4ull;
-    if (k_b64 > avail || d_b64 > avail || m_b64 > avail) continue;
+    uint32_t splits = 1u;
+    if (!force_row_grouped_bmax && bc < 12u && units >= 2u) {
+      splits = std::min<uint32_t>(kStreamingNumTpcCores / bc, units);
+    }
+
+    const uint64_t run_h64 = static_cast<uint64_t>(bc) * k_aligned * sizeof(uint32_t);
+    const uint64_t part_h64 =
+        (splits > 1u) ? (static_cast<uint64_t>(bc) * splits * k_aligned * sizeof(uint32_t)) : 0ull;
+    const uint64_t k_b64 = static_cast<uint64_t>(bc) * tk * head_dim * 2ull;
+    const uint64_t d_b64 = static_cast<uint64_t>(bc) * num_heads * tk * 4ull;
+    const uint64_t m_b64 = static_cast<uint64_t>(bc) * tk * 4ull;
+    if (run_h64 > avail || part_h64 > avail || k_b64 > avail || d_b64 > avail || m_b64 > avail) {
+      return false;
+    }
+
+    const size_t run_h = align256(static_cast<size_t>(run_h64));
+    const size_t part_h = align256(static_cast<size_t>(part_h64));
     const size_t k_b = align256(static_cast<size_t>(k_b64));
     const size_t d_b = align256(static_cast<size_t>(d_b64));
     const size_t m_b = align256(static_cast<size_t>(m_b64));
-    const size_t slot_b = k_b + d_b + m_b;
-    const size_t total = fixed_bytes + slot_b * num_slots;
-    if (total <= avail) {
-      p.supported = true;
-      p.tile_k = tk;
-      p.num_tiles = num_tiles;
-      p.num_slots = num_slots;
-      p.reduced_cols = reduced_cols;
-      p.topk_splits = topk_splits;
-      p.k_aligned = k_aligned;
-      p.k_slot_bytes = k_b;
-      p.dots_slot_bytes = d_b;
-      p.mask_slot_bytes = m_b;
-      p.reduced_bytes = reduced_bytes;
-      p.part_vals_bytes = part_half;
-      p.part_idx_bytes = part_half;
-      p.sram_bytes = total;
-      return p;
+    const size_t total = pred_b + run_h * 2u + part_h * 2u + (k_b + d_b + m_b) * num_slots;
+    if (total > avail) return false;
+
+    out = PagedScorePlan{};
+    out.supported = true;
+    out.batch_chunk = bc;
+    out.tile_k = tk;
+    out.num_tiles = num_tiles;
+    out.num_slots = num_slots;
+    out.num_splits = splits;
+    out.k_aligned = k_aligned;
+    out.num_pred_lines = num_pred_lines;
+    out.force_row_grouped_bmax = force_row_grouped_bmax;
+    out.pred_bytes = pred_b;
+    out.run_vals_bytes = run_h;
+    out.run_idx_bytes = run_h;
+    out.part_vals_bytes = part_h;
+    out.part_idx_bytes = part_h;
+    out.k_slot_bytes = k_b;
+    out.dots_slot_bytes = d_b;
+    out.mask_slot_bytes = m_b;
+    out.sram_bytes = total;
+    return true;
+  };
+
+  auto best_units_for = [&](uint32_t bc, uint32_t req_slots, PagedScorePlan& best) -> bool {
+    // Binary search for the largest unit count in [1, cap_units] that fits in `avail`.
+    uint32_t lo = 1u, hi = cap_units;
+    bool ok = false;
+    while (lo <= hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1u);
+      PagedScorePlan cand{};
+      if (try_config(bc, req_slots, mid, cand)) {
+        best = cand;
+        ok = true;
+        lo = mid + 1u;
+      } else {
+        if (mid == 1u) break;
+        hi = mid - 1u;
+      }
     }
+    return ok;
+  };
+
+  // Start with full batch; halve `batch_chunk` only if 1-slot minimal tile exceeds SRAM.
+  for (uint32_t bc = batch; bc >= 1u;) {
+    PagedScorePlan plan2{};
+    const bool ok2 = best_units_for(bc, 2u, plan2);
+    if (ok2 && (!has_row_lens || plan2.num_tiles <= 24u)) {
+      return plan2;
+    }
+    PagedScorePlan plan1{};
+    const bool ok1 = best_units_for(bc, 1u, plan1);
+    if (ok1) {
+      // For dynamic-length single-graph capture, prefer 1-slot larger tile_k when 2-slot
+      // would exceed 24 predicated tiles (halving QMAN skip overhead on short contexts).
+      if (ok2 && plan2.num_tiles <= plan1.num_tiles) return plan2;
+      return plan1;
+    }
+    if (ok2) return plan2;
+    if (bc == 1u) break;
+    bc = std::max<uint32_t>(1u, bc / 2u);
   }
   return p;
-}
-
-// Hardware-grounded single-source engine selection for `paged_weighted_score_topk`:
-//   - Gaudi2 MME has no device-side conditional execution, so an MME-tiled plan statically
-//     executes `num_tiles` GEMMs over `max_cols`.
-//   - When lengths are exact (`!has_row_lens` or `!is_capturing`) or bounded to a compact
-//     candidate window (`max_cols <= 16384`), MME-tiled dominates by 1.9x-6.4x whenever
-//     `max_cols > k`, `num_heads >= 4`, and the double-buffered SRAM plan fits.
-//   - When capturing an unbounded dynamic capacity (`is_capturing && has_row_lens &&
-//     max_cols > 16384`), TPC-fused preserves device-side L <= K short-circuit (12-25 us
-//     with zero empty-MME work) and compact 2-op Virtual SOB footprint.
-inline bool should_use_paged_score_mme(bool is_capturing,
-                                       bool has_row_lens,
-                                       uint32_t num_heads,
-                                       uint32_t max_cols,
-                                       uint32_t k,
-                                       const PagedScoreMmePlan& mme_plan) noexcept {
-  if (!mme_plan.supported) return false;
-  if (max_cols <= k || num_heads < 4u) return false;
-  if (is_capturing && has_row_lens && max_cols > 16384u) return false;
-  return true;
 }
 
 }  // namespace gaudirt::ops::detail
