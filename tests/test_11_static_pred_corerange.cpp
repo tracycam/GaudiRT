@@ -349,6 +349,172 @@ int main(int argc, char** argv) {
     std::printf("[Test 3] Dynamic-WD -> SRAM PredLine -> Static-CQ MME -> Dynamic-WD TPC PASS\n");
   }
 
+  // =========================================================================
+  // Test 4: 32-stage Pipelined Double-Buffered TPC -> MME -> TPC in ONE Epoch
+  //         via Inline QMAN SOB/Monitor Fences + Complement Predicates + Multi-Chunk
+  // =========================================================================
+  {
+    constexpr uint32_t kStages = 32u;
+    constexpr uint32_t M = 128u, N = 128u, K = 128u;
+    constexpr size_t ab_bytes = M * K * 2u;   // 32 KiB BF16
+    constexpr size_t c_bytes = M * N * 4u;    // 64 KiB FP32
+    // 3 predicate lines (14 pairs per 256B line => up to 42 stages).
+    Buffer pred_lines = dev->alloc_hbm(3u * 256u, 256u);
+    Buffer a_buf = dev->alloc_hbm(ab_bytes, 256u);
+    Buffer b_buf = dev->alloc_hbm(ab_bytes, 256u);
+    Buffer out_buf = dev->alloc_hbm(static_cast<size_t>(kStages) * c_bytes, 256u);
+
+    // Double-buffered SRAM slots for A_scaled[2] (BF16? use FP32 scale -> MME reads a_buf,
+    // writes c_sram[sl] -> TPC vec_scale scales c_sram[sl] -> out_buf[t], plus TPC pre-op
+    // writes sram_tmp[sl] -> TPC post-op adds sram_tmp[sl] + c_sram[sl] -> out_buf[t]!).
+    const uint64_t sram_base = dev->props().sram_base;
+    const AddrRef sram_c0(sram_base + 0x100000ull);
+    const AddrRef sram_c1(sram_base + 0x120000ull);
+    const AddrRef sram_t0(sram_base + 0x140000ull);
+    const AddrRef sram_t1(sram_base + 0x160000ull);
+    Buffer dummy_in = dev->alloc_hbm(c_bytes, 256u);
+    std::vector<uint16_t> ha(M * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hb(K * N, f32_to_bf16(0.5f));  // A @ B = 64.0f everywhere
+    std::vector<float> hd(M * N, 1.0f);
+    dev->copy_h2d(a_buf.dev_addr, ha.data(), ab_bytes);
+    dev->copy_h2d(b_buf.dev_addr, hb.data(), ab_bytes);
+    dev->copy_h2d(dummy_in.dev_addr, hd.data(), c_bytes);
+
+    auto set_stage_mask = [&](const std::vector<bool>& active) {
+      std::array<int32_t, 3u * 64u> lines{};
+      for (uint32_t t = 0u; t < kStages; ++t) {
+        const uint32_t li = t / 14u;
+        const uint32_t pid = 3u + 2u * (t % 14u);
+        lines[li * 64u + pid] = active[t] ? 1 : 0;
+        lines[li * 64u + pid + 1u] = active[t] ? 0 : 1;  // exact complement!
+      }
+      dev->copy_h2d(pred_lines.dev_addr, lines.data(), lines.size() * sizeof(int32_t));
+    };
+
+    Graph g_pipe;
+    for (uint32_t t = 0u; t < kStages; ++t) {
+      const uint32_t li = t / 14u;
+      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (t % 14u));
+      const PredicateRef pr(pred_lines.dev_addr + static_cast<uint64_t>(li) * 256ull,
+                            pid, static_cast<uint8_t>(pid + 1u));
+      const AddrRef s_c = (t % 2u == 0u) ? sram_c0 : sram_c1;
+      const AddrRef s_t = (t % 2u == 0u) ? sram_t0 : sram_t1;
+      const AddrRef dst_t(out_buf.dev_addr + static_cast<uint64_t>(t) * c_bytes);
+
+      // Stage t.1 (TPC, 24 cores): sram_t[sl] = dummy_in * float(t + 1)
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {2u, 128u, 1u, 1u, 1u};
+        lp.box = {2u, 6u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg::f32(static_cast<float>(t + 1u))};
+        lp.predicate = pr;
+        g_pipe.add_tpc(k_scale, {TensorDesc::read(dummy_in.dev_addr, DType::FP32, {128u, 128u}),
+                                 TensorDesc::write(s_t, DType::FP32, {128u, 128u})}, lp);
+      }
+      // Stage t.2 (MME): sram_c[sl] = a_buf @ b_buf (= 64.0f)
+      {
+        GemmParams gp{};
+        gp.addr_a = a_buf.dev_addr;
+        gp.addr_b = b_buf.dev_addr;
+        gp.addr_c = s_c;
+        gp.M = M; gp.N = N; gp.K = K;
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.predicate = pr;
+        g_pipe.add_gemm(gp);
+      }
+      // Stage t.3 (TPC, 24 cores): out_buf[t] = sram_c[sl] + sram_t[sl] (= 64 + t + 1)
+      // Depends on BOTH t.1 (TPC -> TPC inline fence) and t.2 (MME -> TPC inline fence)!
+      // Next stage t+2 reuses sram_t[sl] & sram_c[sl] (WAR inline fence across comp_pred)!
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {2u, 128u, 1u, 1u, 1u};
+        lp.box = {2u, 6u, 1u, 1u, 1u};
+        lp.predicate = pr;
+        g_pipe.add_tpc(k_add, {TensorDesc::read(s_c, DType::FP32, {128u, 128u}),
+                               TensorDesc::read(s_t, DType::FP32, {128u, 128u}),
+                               TensorDesc::write(dst_t, DType::FP32, {128u, 128u})}, lp);
+      }
+    }
+    GraphExec ex_pipe = g_pipe.compile(*dev);
+
+    auto verify_mask = [&](const std::vector<bool>& active, const char* tag) {
+      std::vector<float> sentinel(static_cast<size_t>(kStages) * M * N, -777.0f);
+      dev->copy_h2d(out_buf.dev_addr, sentinel.data(), sentinel.size() * 4u);
+      set_stage_mask(active);
+      ex_pipe.launch(s);
+      s.sync();
+      std::vector<float> got(static_cast<size_t>(kStages) * M * N, 0.0f);
+      dev->copy_d2h(got.data(), out_buf.dev_addr, got.size() * 4u);
+      for (uint32_t t = 0u; t < kStages; ++t) {
+        const float exp = active[t] ? (64.0f + static_cast<float>(t + 1u)) : -777.0f;
+        const size_t base = static_cast<size_t>(t) * M * N;
+        for (size_t idx : {size_t(0), size_t(127), size_t(M * N / 2), size_t(M * N - 1)}) {
+          if (std::fabs(got[base + idx] - exp) > 1e-2f) {
+            std::fprintf(stderr, "Test 4 [%s] stage=%u idx=%zu got=%.3f exp=%.3f\n",
+                         tag, t, idx, got[base + idx], exp);
+            std::exit(1);
+          }
+        }
+      }
+    };
+
+    // 4a. All 32 stages ON
+    verify_mask(std::vector<bool>(kStages, true), "all-ON");
+    // 4b. Prefix [0..3] ON, [4..31] OFF
+    {
+      std::vector<bool> m(kStages, false);
+      for (uint32_t t = 0u; t < 4u; ++t) m[t] = true;
+      verify_mask(m, "prefix-4");
+    }
+    // 4c. Arbitrary sparse subset {1, 7, 19, 30} ON (non-monotone comp_pred invariant!)
+    {
+      std::vector<bool> m(kStages, false);
+      m[1] = m[7] = m[19] = m[30] = true;
+      verify_mask(m, "sparse-{1,7,19,30}");
+    }
+    // 4d. All 32 stages OFF
+    verify_mask(std::vector<bool>(kStages, false), "all-OFF");
+
+    // 4e. Measure 32-stage all-ON vs all-OFF skip latency (1 epoch, multi-chunk inline fences!)
+    const int reps = 40;
+    set_stage_mask(std::vector<bool>(kStages, true));
+    ex_pipe.launch(s); s.sync();
+    auto t0_on = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) ex_pipe.launch(s);
+    s.sync();
+    auto t1_on = std::chrono::steady_clock::now();
+    const double us_on = std::chrono::duration<double, std::micro>(t1_on - t0_on).count() / reps;
+
+    set_stage_mask(std::vector<bool>(kStages, false));
+    ex_pipe.launch(s); s.sync();
+    auto t0_off = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) ex_pipe.launch(s);
+    s.sync();
+    auto t1_off = std::chrono::steady_clock::now();
+    const double us_off = std::chrono::duration<double, std::micro>(t1_off - t0_off).count() / reps;
+
+    std::printf("[Test 4] 32-stage (96-op) TPC->MME->TPC inline-fenced pipeline: ON=%.2f us, OFF=%.2f us (%.2f us/stage, %.1fx skip speedup)\n",
+                us_on, us_off, us_off / static_cast<double>(kStages), us_on / std::max(us_off, 1e-6));
+    REQUIRE(us_off < 80.0);
+    REQUIRE(us_on > us_off * 2.0);
+
+    // 4f. Dynamic-WD recovery check right after multi-chunk inline-fenced Static-CQ!
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {2u, 128u, 1u, 1u, 1u};
+      lp.box = {2u, 6u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg::f32(3.0f)};
+      s.tpc(k_scale, {TensorDesc::read(dummy_in.dev_addr, DType::FP32, {128u, 128u}),
+                      TensorDesc::write(out_buf.dev_addr, DType::FP32, {128u, 128u})}, lp);
+      s.sync();
+      std::vector<float> rec(M * N, 0.0f);
+      dev->copy_d2h(rec.data(), out_buf.dev_addr, c_bytes);
+      for (float v : rec) REQUIRE(std::fabs(v - 3.0f) < 1e-3f);
+    }
+    std::printf("[Test 4] 32-stage multi-chunk inline-fenced pipeline + Dynamic-WD recovery PASS\n");
+  }
+
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");
   return 0;
 }

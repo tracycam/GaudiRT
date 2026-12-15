@@ -2980,6 +2980,99 @@ int main() {
     CHECK(boxes2[0].core_id == 4u && boxes2[0].tid_base[0] == 0u && boxes2[0].tid_size[0] == 3u);
     CHECK(boxes2[3].core_id == 7u && boxes2[3].tid_base[0] == 9u && boxes2[3].tid_size[0] == 2u);
     CHECK(boxes2[9].core_id == 13u && boxes2[9].tid_base[0] == 21u && boxes2[9].tid_size[0] == 2u);
+
+    // 3. Complement PredicateRef validation & Gaudi2 FENCE3 LBW address mapping.
+    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u, 4u), "comp_ok");
+    {
+      bool threw_same = false;
+      try {
+        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 5u, 5u), "comp_same");
+      } catch (const std::invalid_argument&) {
+        threw_same = true;
+      }
+      CHECK(threw_same);
+      bool threw_uncond_comp = false;
+      try {
+        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 0u, 4u), "uncond_comp");
+      } catch (const std::invalid_argument&) {
+        threw_uncond_comp = true;
+      }
+      CHECK(threw_uncond_comp);
+      bool threw_bad_comp = false;
+      try {
+        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u, 2u), "comp_reserved");
+      } catch (const std::invalid_argument&) {
+        threw_bad_comp = true;
+      }
+      CHECK(threw_bad_comp);
+    }
+    CHECK(tpc_static_fence3_addr(0u) == 0x1000007FFC00A2DCULL);
+    CHECK(tpc_static_fence3_addr(5u) == 0x1000007FFC05A2DCULL);
+    CHECK(tpc_static_fence3_addr(6u) == 0x1000007FFC20A2DCULL);
+    CHECK(tpc_static_fence3_addr(23u) == 0x1000007FFC65A2DCULL);
+    CHECK(mme_static_fence3_addr(0u) == 0x1000007FFC0CA2DCULL);
+    CHECK(mme_static_fence3_addr(1u) == 0x1000007FFC4CA2DCULL);
+
+    // 4. Inline QMAN SOB/Fence DAG planner:
+    //    (a) 32-stage double-buffered TPC -> MME -> TPC pipeline with comp_pred_id stays in 1 epoch.
+    {
+      std::vector<StaticPredOpSummary> pipe;
+      for (uint32_t t = 0u; t < 32u; ++t) {
+        const uint64_t line_va = 0x10000ull + (t / 14u) * 256ull;
+        const uint8_t p = static_cast<uint8_t>(3u + 2u * (t % 14u));
+        const PredicateRef pr(AddrRef(line_va), p, static_cast<uint8_t>(p + 1u));
+        const size_t idx_g = pipe.size();
+        StaticPredOpSummary g{};
+        g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr;
+        if (t >= 2u) g.hazard_preds.push_back((t - 2u) * 3u + 1u);  // WAR on slot k_sram[t%2] after MME(t-2)
+        pipe.push_back(std::move(g));
+
+        StaticPredOpSummary m{};
+        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
+        m.hazard_preds.push_back(idx_g);
+        if (t >= 2u) m.hazard_preds.push_back((t - 2u) * 3u + 2u);  // WAR on dots_sram[t%2] after reduce(t-2)
+        pipe.push_back(std::move(m));
+
+        StaticPredOpSummary r{};
+        r.is_tpc = true; r.core_mask = 0xFFFFFFu; r.signal_delta = 24u; r.predicate = pr;
+        r.hazard_preds.push_back(idx_g + 1u);
+        if (t >= 1u) r.hazard_preds.push_back((t - 1u) * 3u + 2u);  // RAW/WAW on running topk buffer
+        pipe.push_back(std::move(r));
+      }
+      const auto dag = plan_static_pred_inline_dag(pipe);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.epochs[0].num_pipe_sobs_used == kStaticNumInvariantSobs);
+      CHECK(dag.ops[0].signal_sob_slot >= 0 && dag.ops[0].emit_comp_signal);
+      CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
+      CHECK(dag.ops[2].waits.size() == 1u && dag.ops[2].waits[0].target == 2u);
+    }
+    //    (b) Same-predicate without comp_pred_id still fuses in 1 epoch (dedicated same-pred SOB),
+    //        while cross-predicate without comp_pred_id splits into 2 safe hard-barrier epochs!
+    {
+      std::vector<StaticPredOpSummary> ops;
+      StaticPredOpSummary a{};
+      a.is_tpc = true; a.core_mask = 0xFFFFFFu; a.signal_delta = 24u;
+      a.predicate = PredicateRef(AddrRef(0x1000ull), 3u);  // NO complement!
+      ops.push_back(a);
+      StaticPredOpSummary b{};
+      b.is_tpc = false; b.core_mask = 0x3u; b.signal_delta = 2u;
+      b.predicate = PredicateRef(AddrRef(0x1000ull), 3u);  // SAME pred
+      b.hazard_preds = {0u};
+      ops.push_back(b);
+      StaticPredOpSummary c{};
+      c.is_tpc = true; c.core_mask = 0xFFFFFFu; c.signal_delta = 24u;
+      c.predicate = PredicateRef(AddrRef(0x1000ull), 4u);  // DIFFERENT pred -> must hard-split!
+      c.hazard_preds = {1u};
+      ops.push_back(c);
+
+      const auto dag = plan_static_pred_inline_dag(ops);
+      CHECK(dag.epochs.size() == 2u);
+      CHECK(dag.ops[0].epoch_id == 0u && dag.ops[1].epoch_id == 0u && dag.ops[2].epoch_id == 1u);
+      CHECK(dag.ops[0].signal_sob_slot == static_cast<int8_t>(kStaticNumInvariantSobs));
+      CHECK(!dag.ops[0].emit_comp_signal);
+      CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
+      CHECK(dag.ops[2].waits.empty());
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange) ===\n");

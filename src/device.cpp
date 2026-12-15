@@ -199,6 +199,24 @@ detail::SobRef Device::Impl::static_seg_done_sob() const {
   return static_seg_done_sob_ref;
 }
 
+const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
+  std::lock_guard<std::mutex> lk(static_cq_mu);
+  if (!static_pipe_sync_res.valid) {
+    auto& sp = sync_pool();
+    StaticPipeSync res{};
+    res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore2, 8u);
+    for (uint32_t c = 0u; c < 24u; ++c) {
+      res.tpc_mons[c] = sp.alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+    }
+    for (uint32_t m = 0u; m < 2u; ++m) {
+      res.mme_mons[m] = sp.alloc_mon(detail::SyncDomain::ComputeDcore2, 1u);
+    }
+    res.valid = true;
+    static_pipe_sync_res = res;
+  }
+  return static_pipe_sync_res;
+}
+
 Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                                      size_t alignment) const {
   if (bytes == 0) return {};
@@ -409,6 +427,19 @@ Device::~Device() {
   if (impl_->sync_pool_ptr && impl_->static_seg_done_sob_ref.valid()) {
     impl_->sync_pool_ptr->free_sob(impl_->static_seg_done_sob_ref, 1u);
     impl_->static_seg_done_sob_ref = {};
+  }
+  if (impl_->sync_pool_ptr && impl_->static_pipe_sync_res.valid) {
+    impl_->sync_pool_ptr->free_sob(impl_->static_pipe_sync_res.pipe_sobs, 8u);
+    for (auto& m : impl_->static_pipe_sync_res.tpc_mons) {
+      if (m.valid()) impl_->sync_pool_ptr->free_mon(m);
+      m = {};
+    }
+    for (auto& m : impl_->static_pipe_sync_res.mme_mons) {
+      if (m.valid()) impl_->sync_pool_ptr->free_mon(m);
+      m = {};
+    }
+    impl_->static_pipe_sync_res.pipe_sobs = {};
+    impl_->static_pipe_sync_res.valid = false;
   }
   impl_->hbl_transport_ptr.reset();
   impl_->sync_pool_ptr.reset();

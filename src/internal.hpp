@@ -120,18 +120,25 @@ struct CommStep {
   std::vector<int32_t> wait_steps;  // Fork / predecessor step indices to hardware-wait on before launch
 };
 
+struct StaticPredChunk {
+  bool has_tpc = false;
+  bool has_mme = false;
+  Buffer tpc_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
+  Buffer mme_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
+  std::array<uint8_t, 512u> tpc_meta_cpu{};
+  std::array<uint8_t, 512u> mme_meta_cpu{};
+};
+
 struct StaticPredSubSeg {
   bool has_tpc = false;
   bool has_mme = false;
-  uint16_t expected_signals = 0;  // 24 (TPC) + 2 (MME)
-  Buffer tpc_code_buf;  // HBM (used when unpatched in GraphExec)
-  Buffer tpc_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
-  Buffer mme_code_buf;  // HBM (used when unpatched in GraphExec)
-  Buffer mme_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
+  uint16_t expected_signals = 0;    // 24 (TPC) + 2 (MME)
+  uint32_t num_pipe_sobs_used = 0;  // 0..8 ComputeDcore2 inline SOBs reset before epoch
+  Buffer tpc_code_buf;  // Single HBM code buffer shared by all TPC chunks in this epoch
+  Buffer mme_code_buf;  // Single HBM code buffer shared by all MME chunks in this epoch
   std::vector<uint8_t> tpc_code_cpu;
   std::vector<uint8_t> mme_code_cpu;
-  std::array<uint8_t, 512u> tpc_meta_cpu{};
-  std::array<uint8_t, 512u> mme_meta_cpu{};
+  std::vector<StaticPredChunk> chunks;  // Pipelined <=8191B chunks queued without ARC stall
   std::vector<detail::AddrPatchTarget> addr_patches;
   std::vector<detail::SrfPatchTarget> srf_patches;
   std::vector<detail::SlotOffsetBounds> addr_slot_bounds;
@@ -425,9 +432,18 @@ struct Device::Impl {
   // Lazy shared Static-CQ resources for hardware predication (cmpt_stream_index = 3):
   //   - zero_pred_line_buf: 256B all-zero HBM line for Pitfall #24 pred[0..31]=0 restore
   //   - static_seg_done_sob_ref: 1 ComputeDcore2 GP SOB signaled by Static-CQ engines
+  //   - static_pipe_sync: 8 ComputeDcore2 GP SOBs + 26 GP Monitors (24 TPC + 2 MME) for
+  //     zero-ARC-stall inline engine-to-engine hardware fences (PACKET_FENCE id=3)
+  struct StaticPipeSync {
+    bool valid = false;
+    detail::SobRef pipe_sobs{};  // 8 contiguous ComputeDcore2 SOBs
+    std::array<detail::MonRef, 24u> tpc_mons{};
+    std::array<detail::MonRef, 2u> mme_mons{};
+  };
   mutable std::mutex static_cq_mu;
   mutable Buffer zero_pred_line_buf;
   mutable detail::SobRef static_seg_done_sob_ref{};
+  mutable StaticPipeSync static_pipe_sync_res{};
 
   void acquire_stream_slot(int slot, const char* name) const;
   int acquire_first_free_comm_slot() const;
@@ -439,6 +455,7 @@ struct Device::Impl {
   detail::HblTransport& hbl_transport() const;
   uint64_t zero_pred_line_addr(const Device& dev) const;
   detail::SobRef static_seg_done_sob() const;
+  const StaticPipeSync& static_pipe_sync() const;
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;

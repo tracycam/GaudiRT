@@ -166,15 +166,20 @@ struct CommSliceArg {
 // in ~0.05 us with zero HBM traffic; 1 = execute).
 // pred_id == 0 denotes unconditional execution; valid hardware predicate IDs are [3, 31]
 // (IDs 1 and 2 are reserved by Gaudi2 SCAL Engine ARC firmware).
+// Optional `comp_pred_id` (in [3, 31], != pred_id) names a complement slot on the same
+// line that holds `!line[pred_id]`, enabling zero-ARC-stall inline QMAN fences across
+// consumers with different predicates or unconditional post-stages.
 struct PredicateRef {
   AddrRef line{};
   uint8_t pred_id = 0;
+  uint8_t comp_pred_id = 0;
 
   constexpr PredicateRef() = default;
-  constexpr PredicateRef(AddrRef pred_line, uint8_t id)
-      : line(pred_line), pred_id(id) {}
+  constexpr PredicateRef(AddrRef pred_line, uint8_t id, uint8_t comp_id = 0u)
+      : line(pred_line), pred_id(id), comp_pred_id(comp_id) {}
 
   constexpr bool active() const noexcept { return pred_id != 0u; }
+  constexpr bool has_complement() const noexcept { return pred_id != 0u && comp_pred_id != 0u; }
 };
 
 // Explicit TPC compute core sub-range [lo, hi) within Gaudi2's 24 compute TPC cores.

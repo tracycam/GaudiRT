@@ -273,6 +273,33 @@ void emit_msg_long(std::vector<uint8_t>& out, uint64_t addr64, uint32_t value,
   out.insert(out.end(), p, p + sizeof(pkt));
 }
 
+void emit_fence3(std::vector<uint8_t>& out, uint8_t pred = 0u, bool eb = false, bool mb = true) {
+  gaudi2::packet_fence pkt{};
+  std::memset(&pkt, 0, sizeof(pkt));
+  pkt.dec_val = 1u;
+  pkt.target_val = 1u;
+  pkt.id = 3u;
+  pkt.pred = pred & 0x1Fu;
+  pkt.opcode = gaudi2::PACKET_FENCE;
+  pkt.eng_barrier = eb ? 1u : 0u;
+  pkt.swtc = 0u;
+  pkt.msg_barrier = mb ? 1u : 0u;
+  const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
+  out.insert(out.end(), p, p + sizeof(pkt));
+}
+
+void emit_inline_mon_wait(std::vector<uint8_t>& out,
+                          const detail::MonRef& engine_mon,
+                          const detail::SobRef& pipe_sobs,
+                          const detail::InlineSobWait& w,
+                          uint8_t pred) {
+  const uint32_t so_idx = pipe_sobs.so_idx + w.sob_slot;
+  const uint64_t arm_addr = detail::sm_mon_arm(engine_mon.sm_base, engine_mon.mon_idx);
+  const uint32_t arm_val = detail::encode_mon_arm_ge(so_idx, w.target);
+  emit_msg_long(out, arm_addr, arm_val, pred, /*eb=*/false, /*mb=*/true);
+  emit_fence3(out, pred, /*eb=*/false, /*mb=*/true);
+}
+
 void emit_nop(std::vector<uint8_t>& out, bool swtc = false, bool mb = false,
               bool eb = false) {
   gaudi2::packet_nop pkt{};
@@ -1000,6 +1027,8 @@ struct StaticPredOpRec {
   detail::OpStamp wait{};
   uint16_t start_seq = 0;  // 1-based start seq on own engine inside this segment
   PredicateRef predicate{};
+  std::vector<detail::Interval> reads;
+  std::vector<detail::Interval> writes;
   // MME payload
   GemmParams gemm_params{};
   std::vector<MmeActivationPair> mme_acts;
@@ -1016,7 +1045,12 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            const detail::TpcCoreBox& cb,
                            uint64_t wa_sob_addr,
                            bool need_pred_load,
-                           bool has_prior_on_core) {
+                           bool has_prior_on_core,
+                           const detail::MonRef* engine_mon,
+                           const detail::SobRef* pipe_sobs,
+                           const std::vector<detail::InlineSobWait>& inline_waits,
+                           int8_t signal_sob_slot,
+                           bool emit_comp_signal) {
   const uint8_t pred = op.predicate.pred_id;
   if (need_pred_load && pred != 0u) {
     const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
@@ -1028,6 +1062,13 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
           addr_off + 4u,
           detail::PatchBlobKind::Tpc,
       });
+    }
+  }
+
+  // 0. Optional inline QMAN hardware SOB/Monitor waits (zero ARC involvement, predicated!).
+  if (!inline_waits.empty()) {
+    for (const auto& w : inline_waits) {
+      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
     }
   }
 
@@ -1135,6 +1176,16 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   }
   emit_wreg32(prog, kTpcExecuteOff, 1u, /*swtc=*/false, /*mb=*/true,
               /*eb=*/(!op.tpc_params.invalidate_caches && has_prior_on_core), pred);
+
+  // 5. Optional inline SOB completion signal (Pitfall #2 safe: never touches 0xBADC).
+  if (signal_sob_slot >= 0) {
+    const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
+    emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, pred, /*eb=*/true, /*mb=*/true);
+    if (emit_comp_signal && op.predicate.has_complement()) {
+      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, op.predicate.comp_pred_id,
+                    /*eb=*/false, /*mb=*/true);
+    }
+  }
 }
 
 void build_static_mme_act_qman(std::vector<uint8_t>& prog,
@@ -1142,7 +1193,13 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
                                const StaticPredOpRec& op,
                                const Gaudi2MmeDesc& raw_desc,
                                uint64_t wa_sob_addr,
-                               bool need_pred_load) {
+                               bool need_pred_load,
+                               const detail::MonRef* engine_mon,
+                               const detail::SobRef* pipe_sobs,
+                               const std::vector<detail::InlineSobWait>* inline_waits,
+                               int8_t signal_sob_slot,
+                               bool is_last_act,
+                               bool emit_comp_signal) {
   const uint8_t pred = op.predicate.pred_id;
   if (need_pred_load && pred != 0u) {
     const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
@@ -1157,11 +1214,24 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
     }
   }
 
+  if (inline_waits != nullptr && !inline_waits->empty()) {
+    for (const auto& w : *inline_waits) {
+      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, pred);
+    }
+  }
+
   Gaudi2MmeDesc desc = raw_desc;
-  // Redirect MME so0 to DCORE0 WA SOB 8184 (SET 0) so master waits for slave COUT writeback
-  // without touching SCAL Virtual SOB sets.
-  desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
-  desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
+  if (signal_sob_slot >= 0) {
+    // Hardware MME so0 ADD +1 on master after master_wait_for_slv guarantees both master & slave COUT.
+    const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
+    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
+    desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
+  } else {
+    // Redirect MME so0 to DCORE0 WA SOB 8184 (SET 0) so master waits for slave COUT writeback
+    // without touching SCAL Virtual SOB sets.
+    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
+    desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
+  }
   desc.words[kMmeSyncObjWordIdx + 3u] = 0u;
   desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
   desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
@@ -1188,15 +1258,24 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
 
   emit_wreg32(prog, kMmeCommitOff, kMmeCommitRegNormal,
               /*swtc=*/false, /*mb=*/true, /*eb=*/true, pred);
+
+  if (is_last_act && signal_sob_slot >= 0 && emit_comp_signal && op.predicate.has_complement()) {
+    const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
+    const uint32_t add_n =
+        detail::encode_sob_add(static_cast<int16_t>(op.mme_acts.size()), /*is_long=*/false);
+    emit_msg_long(prog, sob_mmio, add_n, op.predicate.comp_pred_id,
+                  /*eb=*/false, /*mb=*/true);
+  }
 }
 
-void build_static_group_blob_and_meta(
+void append_static_group_chunk_into_blob(
     std::vector<std::vector<uint8_t>>& progs,
     std::vector<std::vector<AddrPatchTarget>>& core_addr_patches,
     std::vector<std::vector<SrfPatchTarget>>& core_srf_patches,
     uint64_t seg_done_sob_mmio,
     uint64_t zero_pred_line_va,
     bool restore_predicates,
+    bool emit_done_signal,
     std::vector<uint8_t>& out_code,
     std::array<uint8_t, 512u>& out_meta,
     std::vector<AddrPatchTarget>& out_addr_patches,
@@ -1204,7 +1283,6 @@ void build_static_group_blob_and_meta(
   const uint32_t num_engines = static_cast<uint32_t>(progs.size());
   std::vector<uint32_t> offsets(num_engines, 0u);
   std::vector<uint32_t> sizes(num_engines, 0u);
-  out_code.clear();
 
   for (uint32_t i = 0u; i < num_engines; ++i) {
     if (restore_predicates) {
@@ -1213,8 +1291,10 @@ void build_static_group_blob_and_meta(
       // never observe corrupted pred[1..2] == 1.
       emit_load_pred(progs[i], zero_pred_line_va);
     }
-    emit_msg_long(progs[i], seg_done_sob_mmio, kGaudi2SobAdd1,
-                  /*pred=*/0u, /*eb=*/true, /*mb=*/true);
+    if (emit_done_signal) {
+      emit_msg_long(progs[i], seg_done_sob_mmio, kGaudi2SobAdd1,
+                    /*pred=*/0u, /*eb=*/true, /*mb=*/true);
+    }
     emit_nop(progs[i], /*swtc=*/true, /*mb=*/true, /*eb=*/true);
 
     if (progs[i].size() > detail::kStaticProgMaxBytes) {
@@ -1238,8 +1318,6 @@ void build_static_group_blob_and_meta(
       out_srf_patches.push_back(s);
     }
   }
-  const size_t code_sz = align_up(std::max<size_t>(out_code.size(), 256u), 256u);
-  out_code.resize(code_sz, 0u);
 
   out_meta.fill(0u);
   for (size_t part = 0u; part < 2u; ++part) {
@@ -1283,6 +1361,22 @@ void build_static_group_blob_and_meta(
   }
 }
 
+bool static_pred_ops_have_hazard(const StaticPredOpRec& a,
+                                 const StaticPredOpRec& b) noexcept {
+  auto list_overlaps = [](const std::vector<detail::Interval>& x,
+                          const std::vector<detail::Interval>& y) -> bool {
+    for (const auto& ix : x) {
+      for (const auto& iy : y) {
+        if (ix.overlaps_same_domain(iy)) return true;
+      }
+    }
+    return false;
+  };
+  return list_overlaps(a.writes, b.reads) ||
+         list_overlaps(a.reads, b.writes) ||
+         list_overlaps(a.writes, b.writes);
+}
+
 StaticPredSegment pack_static_pred_ops(const Device& dev,
                                        const std::vector<StaticPredOpRec>& ops,
                                        size_t num_patch_slots,
@@ -1305,78 +1399,276 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   const uint64_t zero_pred_va =
       any_pred_active ? dev.impl().zero_pred_line_addr(dev) : 0ull;
 
-  std::vector<std::vector<uint8_t>> tpc_progs(detail::kStaticNumTpcCores);
-  std::vector<std::vector<AddrPatchTarget>> tpc_addr_patches(detail::kStaticNumTpcCores);
-  std::vector<std::vector<SrfPatchTarget>> tpc_srf_patches(detail::kStaticNumTpcCores);
-  std::vector<std::vector<uint8_t>> mme_progs(detail::kStaticNumMmeCores);
-  std::vector<std::vector<AddrPatchTarget>> mme_addr_patches(detail::kStaticNumMmeCores);
-  std::vector<std::vector<SrfPatchTarget>> mme_srf_patches(detail::kStaticNumMmeCores);
+  // Pass 1: Precompute TPC core boxes, exact pairwise hazard edges, and inline SOB/Fence DAG.
+  const size_t n_ops = ops.size();
+  std::vector<std::vector<detail::TpcCoreBox>> op_boxes(n_ops);
+  std::vector<detail::StaticPredOpSummary> summaries(n_ops);
+  for (size_t i = 0u; i < n_ops; ++i) {
+    auto& sum = summaries[i];
+    sum.is_tpc = !ops[i].is_mme;
+    sum.predicate = ops[i].predicate;
+    if (!ops[i].is_mme) {
+      op_boxes[i] = detail::compute_tpc_core_boxes(ops[i].tpc_params, ops[i].tpc_params.core_range);
+      uint32_t mask = 0u;
+      for (const auto& cb : op_boxes[i]) {
+        mask |= (1u << cb.core_id);
+      }
+      sum.core_mask = mask;
+      sum.signal_delta = static_cast<uint16_t>(op_boxes[i].size());
+    } else {
+      sum.core_mask = 0x3u;
+      sum.signal_delta = static_cast<uint16_t>(ops[i].mme_acts.size() * detail::kStaticNumMmeCores);
+    }
+    for (size_t j = 0u; j < i; ++j) {
+      if (static_pred_ops_have_hazard(ops[j], ops[i])) {
+        sum.hazard_preds.push_back(j);
+      }
+    }
+  }
 
-  std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
-  std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
-  std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
-  std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
-  std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
+  const detail::StaticPredDagPlan dag = detail::plan_static_pred_inline_dag(summaries);
+  bool any_pipe_sobs = false;
+  for (const auto& ep : dag.epochs) {
+    if (ep.num_pipe_sobs_used > 0u) {
+      any_pipe_sobs = true;
+      break;
+    }
+  }
+  const Device::Impl::StaticPipeSync* pipe_sync =
+      any_pipe_sobs ? &dev.impl().static_pipe_sync() : nullptr;
 
-  bool seg_has_tpc = false;
-  bool seg_has_mme = false;
-  uint16_t seg_min_mme_seq = std::numeric_limits<uint16_t>::max();
-  uint16_t seg_min_tpc_seq = std::numeric_limits<uint16_t>::max();
-  size_t sub_mme_ops = 0u;
-  size_t sub_tpc_ops = 0u;
-  detail::HwWorkMetrics sub_work{};
-
-  auto reset_open = [&]() {
-    for (auto& p : tpc_progs) p.clear();
-    for (auto& p : tpc_addr_patches) p.clear();
-    for (auto& p : tpc_srf_patches) p.clear();
-    for (auto& p : mme_progs) p.clear();
-    for (auto& p : mme_addr_patches) p.clear();
-    for (auto& p : mme_srf_patches) p.clear();
-    tpc_pred_loaded.fill(false);
-    tpc_has_op.fill(false);
-    mme_pred_loaded.fill(false);
-    seg_has_tpc = false;
-    seg_has_mme = false;
-    seg_min_mme_seq = std::numeric_limits<uint16_t>::max();
-    seg_min_tpc_seq = std::numeric_limits<uint16_t>::max();
-    sub_mme_ops = 0u;
-    sub_tpc_ops = 0u;
-    sub_work = {};
+  struct ChunkDraft {
+    bool has_tpc = false;
+    bool has_mme = false;
+    bool tpc_used_pred = false;
+    bool mme_used_pred = false;
+    std::vector<std::vector<uint8_t>> tpc_progs{detail::kStaticNumTpcCores};
+    std::vector<std::vector<AddrPatchTarget>> tpc_addr_patches{detail::kStaticNumTpcCores};
+    std::vector<std::vector<SrfPatchTarget>> tpc_srf_patches{detail::kStaticNumTpcCores};
+    std::vector<std::vector<uint8_t>> mme_progs{detail::kStaticNumMmeCores};
+    std::vector<std::vector<AddrPatchTarget>> mme_addr_patches{detail::kStaticNumMmeCores};
+    std::vector<std::vector<SrfPatchTarget>> mme_srf_patches{detail::kStaticNumMmeCores};
   };
 
-  auto flush_subseg = [&]() {
-    if (!seg_has_tpc && !seg_has_mme) return;
-    StaticPredSubSeg sub{};
-    sub.num_mme_ops = sub_mme_ops;
-    sub.num_tpc_ops = sub_tpc_ops;
-    sub.work = sub_work;
+  // Pass 2: Emit each hard-barrier epoch as pipelined <=8191B chunks sharing ONE code blob per group.
+  for (const auto& ep : dag.epochs) {
+    if (ep.op_begin >= ep.op_end) continue;
 
-    if (seg_has_tpc) {
-      bool tpc_used_pred = false;
-      for (bool v : tpc_pred_loaded) {
-        if (v) { tpc_used_pred = true; break; }
+    std::vector<ChunkDraft> drafts;
+    drafts.emplace_back();
+    std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
+    std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
+    std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
+    std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
+    std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
+
+    auto start_next_chunk = [&]() {
+      if (!drafts.back().has_tpc && !drafts.back().has_mme) return;
+      drafts.emplace_back();
+      tpc_pred_loaded.fill(false);
+      tpc_has_op.fill(false);
+      mme_pred_loaded.fill(false);
+    };
+
+    StaticPredSubSeg sub{};
+    sub.num_pipe_sobs_used = ep.num_pipe_sobs_used;
+
+    for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
+      const auto& op = ops[i];
+      const auto& sp = dag.ops[i];
+
+      if (!op.is_mme) {
+        const auto& boxes = op_boxes[i];
+        bool overflows = false;
+        for (const auto& cb : boxes) {
+          std::vector<uint8_t> tmp;
+          std::vector<AddrPatchTarget> tmp_ap;
+          std::vector<SrfPatchTarget> tmp_sp;
+          const bool need_load =
+              op.predicate.active() &&
+              (!tpc_pred_loaded[cb.core_id] ||
+               !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
+          build_static_tpc_qman(
+              tmp, tmp_ap, tmp_sp, op, cb, wa_sob_addr, need_load, tpc_has_op[cb.core_id],
+              pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
+              pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+              sp.waits, sp.signal_sob_slot, sp.emit_comp_signal);
+          const size_t after = drafts.back().tpc_progs[cb.core_id].size() + tmp.size();
+          if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
+              (drafts.back().tpc_progs[cb.core_id].size() > 0u &&
+               after > detail::kStaticChunkFlushBytes)) {
+            overflows = true;
+            break;
+          }
+        }
+        if (overflows) {
+          start_next_chunk();
+        }
+        auto& cur = drafts.back();
+        for (const auto& cb : boxes) {
+          const bool need_load =
+              op.predicate.active() &&
+              (!tpc_pred_loaded[cb.core_id] ||
+               !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
+          build_static_tpc_qman(
+              cur.tpc_progs[cb.core_id], cur.tpc_addr_patches[cb.core_id],
+              cur.tpc_srf_patches[cb.core_id], op, cb, wa_sob_addr,
+              need_load, tpc_has_op[cb.core_id],
+              pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
+              pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+              sp.waits, sp.signal_sob_slot, sp.emit_comp_signal);
+          if (need_load) {
+            tpc_pred_loaded[cb.core_id] = true;
+            tpc_loaded_pred[cb.core_id] = op.predicate.line;
+            cur.tpc_used_pred = true;
+          }
+          tpc_has_op[cb.core_id] = true;
+        }
+        cur.has_tpc = true;
+        sub.has_tpc = true;
+        sub.num_tpc_ops += 1u;
+        if (op.predicate.active()) {
+          sub.work.unknown_hbm_ops += 1u;
+        } else {
+          const detail::TpcHbmWork tw =
+              detail::compute_tpc_hbm_work(op.tpc_tensors, sram_base, sram_size);
+          if (tw.unknown) {
+            sub.work.unknown_hbm_ops += 1u;
+          } else {
+            sub.work.tpc_hbm_bytes += tw.bytes;
+            sub.work.known_hbm_ops += 1u;
+          }
+        }
+      } else {
+        for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
+          const bool is_first_act = (a == 0u);
+          const bool is_last_act = (a + 1u == op.mme_acts.size());
+          bool overflows = false;
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            const bool need_load =
+                op.predicate.active() &&
+                (!mme_pred_loaded[core] ||
+                 !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
+            constexpr size_t kMmeActBytes =
+                sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc) +
+                sizeof(gaudi2::packet_wreg32);
+            const size_t wait_bytes =
+                is_first_act ? (sp.waits.size() * (sizeof(gaudi2::packet_msg_long) +
+                                                   sizeof(gaudi2::packet_fence)))
+                             : 0u;
+            const size_t comp_bytes =
+                (is_last_act && sp.signal_sob_slot >= 0 && sp.emit_comp_signal)
+                    ? sizeof(gaudi2::packet_msg_long)
+                    : 0u;
+            const size_t need_bytes =
+                kMmeActBytes + wait_bytes + comp_bytes +
+                (need_load ? sizeof(gaudi2::packet_load_and_exe) : 0u);
+            const size_t after = drafts.back().mme_progs[core].size() + need_bytes;
+            if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
+                (drafts.back().mme_progs[core].size() > 0u &&
+                 after > detail::kStaticChunkFlushBytes)) {
+              overflows = true;
+              break;
+            }
+          }
+          if (overflows) {
+            start_next_chunk();
+          }
+          auto& cur = drafts.back();
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            const bool need_load =
+                op.predicate.active() &&
+                (!mme_pred_loaded[core] ||
+                 !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
+            build_static_mme_act_qman(
+                cur.mme_progs[core], cur.mme_addr_patches[core],
+                op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
+                pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
+                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                is_first_act ? &sp.waits : nullptr,
+                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal);
+            if (need_load) {
+              mme_pred_loaded[core] = true;
+              mme_loaded_pred[core] = op.predicate.line;
+              cur.mme_used_pred = true;
+            }
+          }
+          cur.has_mme = true;
+          sub.has_mme = true;
+          sub.num_mme_ops += 1u;
+          if (is_first_act) {
+            if (op.predicate.active()) {
+              sub.work.unknown_hbm_ops += 1u;
+            } else {
+              MmeOpRec tmp_rec{};
+              populate_mme_work_fields(tmp_rec, op.gemm_params);
+              sub.work.bf16_flops += tmp_rec.bf16_flops;
+              sub.work.fp8_flops += tmp_rec.fp8_flops;
+              if (!detail::is_sram_ref(op.gemm_params.addr_a, sram_base, sram_size)) {
+                sub.work.mme_hbm_bytes += tmp_rec.a_bytes;
+              }
+              if (!detail::is_sram_ref(op.gemm_params.addr_b, sram_base, sram_size)) {
+                sub.work.mme_hbm_bytes += tmp_rec.b_bytes;
+              }
+              if (!detail::is_sram_ref(op.gemm_params.addr_c, sram_base, sram_size)) {
+                sub.work.mme_hbm_bytes += tmp_rec.c_bytes;
+              }
+              sub.work.known_hbm_ops += 1u;
+            }
+          }
+        }
       }
-      sub.has_tpc = true;
+    }
+
+    if (!sub.has_tpc && !sub.has_mme) continue;
+
+    // Identify final active chunk for each group so done_sob is signaled ONCE per epoch.
+    int64_t last_tpc_c = -1;
+    int64_t last_mme_c = -1;
+    for (size_t c = 0u; c < drafts.size(); ++c) {
+      if (drafts[c].has_tpc) last_tpc_c = static_cast<int64_t>(c);
+      if (drafts[c].has_mme) last_mme_c = static_cast<int64_t>(c);
+    }
+    if (sub.has_tpc) {
       sub.expected_signals =
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumTpcCores);
-      build_static_group_blob_and_meta(
-          tpc_progs, tpc_addr_patches, tpc_srf_patches,
-          seg_done_sob_mmio, zero_pred_va, tpc_used_pred,
-          sub.tpc_code_cpu, sub.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
     }
-    if (seg_has_mme) {
-      bool mme_used_pred = false;
-      for (bool v : mme_pred_loaded) {
-        if (v) { mme_used_pred = true; break; }
-      }
-      sub.has_mme = true;
+    if (sub.has_mme) {
       sub.expected_signals =
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumMmeCores);
-      build_static_group_blob_and_meta(
-          mme_progs, mme_addr_patches, mme_srf_patches,
-          seg_done_sob_mmio, zero_pred_va, mme_used_pred,
-          sub.mme_code_cpu, sub.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
+    }
+
+    sub.chunks.reserve(drafts.size());
+    for (size_t c = 0u; c < drafts.size(); ++c) {
+      auto& dr = drafts[c];
+      if (!dr.has_tpc && !dr.has_mme) continue;
+      StaticPredChunk ch{};
+      ch.has_tpc = dr.has_tpc;
+      ch.has_mme = dr.has_mme;
+      if (dr.has_tpc) {
+        append_static_group_chunk_into_blob(
+            dr.tpc_progs, dr.tpc_addr_patches, dr.tpc_srf_patches,
+            seg_done_sob_mmio, zero_pred_va, dr.tpc_used_pred,
+            /*emit_done_signal=*/(static_cast<int64_t>(c) == last_tpc_c),
+            sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
+      }
+      if (dr.has_mme) {
+        append_static_group_chunk_into_blob(
+            dr.mme_progs, dr.mme_addr_patches, dr.mme_srf_patches,
+            seg_done_sob_mmio, zero_pred_va, dr.mme_used_pred,
+            /*emit_done_signal=*/(static_cast<int64_t>(c) == last_mme_c),
+            sub.mme_code_cpu, ch.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
+      }
+      sub.chunks.push_back(std::move(ch));
+    }
+
+    if (sub.has_tpc) {
+      const size_t sz = align_up(std::max<size_t>(sub.tpc_code_cpu.size(), 256u), 256u);
+      sub.tpc_code_cpu.resize(sz, 0u);
+    }
+    if (sub.has_mme) {
+      const size_t sz = align_up(std::max<size_t>(sub.mme_code_cpu.size(), 256u), 256u);
+      sub.mme_code_cpu.resize(sz, 0u);
     }
 
     if (num_patch_slots > 0u) {
@@ -1393,11 +1685,24 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
 
     if (upload_to_device) {
       size_t stage_sz = 0u;
-      size_t tpc_meta_off = 0u, tpc_code_off = 0u, mme_meta_off = 0u, mme_code_off = 0u;
+      std::vector<size_t> tpc_meta_offs(sub.chunks.size(), 0u);
+      std::vector<size_t> mme_meta_offs(sub.chunks.size(), 0u);
+      size_t tpc_code_off = 0u, mme_code_off = 0u;
+      for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+        if (sub.chunks[c].has_tpc) {
+          sub.chunks[c].tpc_meta_buf =
+              dev.impl().alloc_hbm_shared(sub.chunks[c].tpc_meta_cpu.size(), 256u);
+          tpc_meta_offs[c] = stage_sz;
+          stage_sz += sub.chunks[c].tpc_meta_cpu.size();
+        }
+        if (sub.chunks[c].has_mme) {
+          sub.chunks[c].mme_meta_buf =
+              dev.impl().alloc_hbm_shared(sub.chunks[c].mme_meta_cpu.size(), 256u);
+          mme_meta_offs[c] = stage_sz;
+          stage_sz += sub.chunks[c].mme_meta_cpu.size();
+        }
+      }
       if (sub.has_tpc) {
-        sub.tpc_meta_buf = dev.impl().alloc_hbm_shared(sub.tpc_meta_cpu.size(), 256u);
-        tpc_meta_off = stage_sz;
-        stage_sz += sub.tpc_meta_cpu.size();
         if (!tpc_patched) {
           sub.tpc_code_buf = dev.alloc_hbm(sub.tpc_code_cpu.size(), 256u);
           tpc_code_off = stage_sz;
@@ -1408,9 +1713,6 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         }
       }
       if (sub.has_mme) {
-        sub.mme_meta_buf = dev.impl().alloc_hbm_shared(sub.mme_meta_cpu.size(), 256u);
-        mme_meta_off = stage_sz;
-        stage_sz += sub.mme_meta_cpu.size();
         if (!mme_patched) {
           sub.mme_code_buf = dev.alloc_hbm(sub.mme_code_cpu.size(), 256u);
           mme_code_off = stage_sz;
@@ -1421,37 +1723,43 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         }
       }
       auto stage = dev.alloc_host_pinned(stage_sz);
-      auto* sp = static_cast<uint8_t*>(stage.host_ptr);
-      if (sub.has_tpc) {
-        std::memcpy(sp + tpc_meta_off, sub.tpc_meta_cpu.data(), sub.tpc_meta_cpu.size());
-        if (!tpc_patched) {
-          std::memcpy(sp + tpc_code_off, sub.tpc_code_cpu.data(), sub.tpc_code_cpu.size());
+      auto* sptr = static_cast<uint8_t*>(stage.host_ptr);
+      for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+        if (sub.chunks[c].has_tpc) {
+          std::memcpy(sptr + tpc_meta_offs[c], sub.chunks[c].tpc_meta_cpu.data(),
+                      sub.chunks[c].tpc_meta_cpu.size());
+        }
+        if (sub.chunks[c].has_mme) {
+          std::memcpy(sptr + mme_meta_offs[c], sub.chunks[c].mme_meta_cpu.data(),
+                      sub.chunks[c].mme_meta_cpu.size());
         }
       }
-      if (sub.has_mme) {
-        std::memcpy(sp + mme_meta_off, sub.mme_meta_cpu.data(), sub.mme_meta_cpu.size());
-        if (!mme_patched) {
-          std::memcpy(sp + mme_code_off, sub.mme_code_cpu.data(), sub.mme_code_cpu.size());
-        }
+      if (sub.has_tpc && !tpc_patched) {
+        std::memcpy(sptr + tpc_code_off, sub.tpc_code_cpu.data(), sub.tpc_code_cpu.size());
+      }
+      if (sub.has_mme && !mme_patched) {
+        std::memcpy(sptr + mme_code_off, sub.mme_code_cpu.data(), sub.mme_code_cpu.size());
       }
       {
         std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
         Stream& tx = dev.impl().get_sys_tx(dev);
-        if (sub.has_tpc) {
-          tx.copy_h2d(sub.tpc_meta_buf.dev_addr, stage.dev_addr + tpc_meta_off,
-                      sub.tpc_meta_cpu.size());
-          if (!tpc_patched) {
-            tx.copy_h2d(sub.tpc_code_buf.dev_addr, stage.dev_addr + tpc_code_off,
-                        sub.tpc_code_cpu.size());
+        for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+          if (sub.chunks[c].has_tpc) {
+            tx.copy_h2d(sub.chunks[c].tpc_meta_buf.dev_addr, stage.dev_addr + tpc_meta_offs[c],
+                        sub.chunks[c].tpc_meta_cpu.size());
+          }
+          if (sub.chunks[c].has_mme) {
+            tx.copy_h2d(sub.chunks[c].mme_meta_buf.dev_addr, stage.dev_addr + mme_meta_offs[c],
+                        sub.chunks[c].mme_meta_cpu.size());
           }
         }
-        if (sub.has_mme) {
-          tx.copy_h2d(sub.mme_meta_buf.dev_addr, stage.dev_addr + mme_meta_off,
-                      sub.mme_meta_cpu.size());
-          if (!mme_patched) {
-            tx.copy_h2d(sub.mme_code_buf.dev_addr, stage.dev_addr + mme_code_off,
-                        sub.mme_code_cpu.size());
-          }
+        if (sub.has_tpc && !tpc_patched) {
+          tx.copy_h2d(sub.tpc_code_buf.dev_addr, stage.dev_addr + tpc_code_off,
+                      sub.tpc_code_cpu.size());
+        }
+        if (sub.has_mme && !mme_patched) {
+          tx.copy_h2d(sub.mme_code_buf.dev_addr, stage.dev_addr + mme_code_off,
+                      sub.mme_code_cpu.size());
         }
         tx.sync();
       }
@@ -1463,130 +1771,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     out.num_tpc_ops += sub.num_tpc_ops;
     out.work += sub.work;
     out.sub_segs.push_back(std::move(sub));
-    reset_open();
-  };
-
-  for (const auto& op : ops) {
-    const bool depends_on_open =
-        (seg_has_mme && op.wait.mme >= seg_min_mme_seq) ||
-        (seg_has_tpc && op.wait.tpc >= seg_min_tpc_seq);
-    if (depends_on_open) {
-      flush_subseg();
-    }
-
-    if (!op.is_mme) {
-      const auto boxes = detail::compute_tpc_core_boxes(op.tpc_params, op.tpc_params.core_range);
-      bool overflows = false;
-      for (const auto& cb : boxes) {
-        std::vector<uint8_t> tmp;
-        std::vector<AddrPatchTarget> tmp_ap;
-        std::vector<SrfPatchTarget> tmp_sp;
-        const bool need_load =
-            op.predicate.active() &&
-            (!tpc_pred_loaded[cb.core_id] ||
-             !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
-        build_static_tpc_qman(tmp, tmp_ap, tmp_sp, op, cb, wa_sob_addr,
-                              need_load, tpc_has_op[cb.core_id]);
-        if (tpc_progs[cb.core_id].size() + tmp.size() + detail::kStaticProgEpilogueReserve >
-            detail::kStaticProgMaxBytes) {
-          overflows = true;
-          break;
-        }
-      }
-      if (overflows) {
-        flush_subseg();
-      }
-      for (const auto& cb : boxes) {
-        const bool need_load =
-            op.predicate.active() &&
-            (!tpc_pred_loaded[cb.core_id] ||
-             !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
-        build_static_tpc_qman(tpc_progs[cb.core_id], tpc_addr_patches[cb.core_id],
-                              tpc_srf_patches[cb.core_id], op, cb, wa_sob_addr,
-                              need_load, tpc_has_op[cb.core_id]);
-        if (need_load) {
-          tpc_pred_loaded[cb.core_id] = true;
-          tpc_loaded_pred[cb.core_id] = op.predicate.line;
-        }
-        tpc_has_op[cb.core_id] = true;
-      }
-      seg_has_tpc = true;
-      seg_min_tpc_seq = std::min(seg_min_tpc_seq, op.start_seq);
-      sub_tpc_ops += 1u;
-      if (op.predicate.active()) {
-        sub_work.unknown_hbm_ops += 1u;
-      } else {
-        const detail::TpcHbmWork tw =
-            detail::compute_tpc_hbm_work(op.tpc_tensors, sram_base, sram_size);
-        if (tw.unknown) {
-          sub_work.unknown_hbm_ops += 1u;
-        } else {
-          sub_work.tpc_hbm_bytes += tw.bytes;
-          sub_work.known_hbm_ops += 1u;
-        }
-      }
-    } else {
-      for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
-        bool overflows = false;
-        for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-          const bool need_load =
-              op.predicate.active() &&
-              (!mme_pred_loaded[core] ||
-               !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-          constexpr size_t kMmeActBytes =
-              sizeof(gaudi2::packet_wreg_bulk) + sizeof(Gaudi2MmeDesc) +
-              sizeof(gaudi2::packet_wreg32);
-          const size_t need_bytes =
-              kMmeActBytes + (need_load ? sizeof(gaudi2::packet_load_and_exe) : 0u);
-          if (mme_progs[core].size() + need_bytes + detail::kStaticProgEpilogueReserve >
-              detail::kStaticProgMaxBytes) {
-            overflows = true;
-            break;
-          }
-        }
-        if (overflows) {
-          flush_subseg();
-        }
-        for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-          const bool need_load =
-              op.predicate.active() &&
-              (!mme_pred_loaded[core] ||
-               !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-          build_static_mme_act_qman(mme_progs[core], mme_addr_patches[core],
-                                    op, op.mme_acts[a].mme[core], wa_sob_addr, need_load);
-          if (need_load) {
-            mme_pred_loaded[core] = true;
-            mme_loaded_pred[core] = op.predicate.line;
-          }
-        }
-        seg_has_mme = true;
-        seg_min_mme_seq = std::min(seg_min_mme_seq, op.start_seq);
-        sub_mme_ops += 1u;
-        if (a == 0u) {
-          if (op.predicate.active()) {
-            sub_work.unknown_hbm_ops += 1u;
-          } else {
-            MmeOpRec tmp_rec{};
-            populate_mme_work_fields(tmp_rec, op.gemm_params);
-            sub_work.bf16_flops += tmp_rec.bf16_flops;
-            sub_work.fp8_flops += tmp_rec.fp8_flops;
-            if (!detail::is_sram_ref(op.gemm_params.addr_a, sram_base, sram_size)) {
-              sub_work.mme_hbm_bytes += tmp_rec.a_bytes;
-            }
-            if (!detail::is_sram_ref(op.gemm_params.addr_b, sram_base, sram_size)) {
-              sub_work.mme_hbm_bytes += tmp_rec.b_bytes;
-            }
-            if (!detail::is_sram_ref(op.gemm_params.addr_c, sram_base, sram_size)) {
-              sub_work.mme_hbm_bytes += tmp_rec.c_bytes;
-            }
-            sub_work.known_hbm_ops += 1u;
-          }
-        }
-      }
-    }
   }
 
-  flush_subseg();
   return out;
 }
 
@@ -2505,6 +2691,8 @@ void Graph::add_gemm(const GemmParams& params) {
     rec.wait = wait;
     rec.start_seq = start_seq;
     rec.predicate = params.predicate;
+    rec.reads.assign(reads.data(), reads.data() + n_reads);
+    rec.writes.push_back(c_iv);
     rec.gemm_params = params;
     rec.mme_acts = acts;
     impl_->static_pred_ops.push_back(std::move(rec));
@@ -2604,6 +2792,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
     rec.wait = wait;
     rec.start_seq = start_seq;
     rec.predicate = params.predicate;
+    rec.reads.assign(reads.data(), reads.data() + n_reads);
+    rec.writes.assign(writes.data(), writes.data() + n_writes);
     rec.tpc_kernel_addr = kernel.code_addr();
     rec.tpc_tensors = tensors;
     rec.tpc_params = params;

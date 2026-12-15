@@ -18,6 +18,7 @@
 #endif
 
 #include "internal.hpp"
+#include "static_pred_plan.hpp"
 
 namespace gaudirt {
 
@@ -180,6 +181,8 @@ struct Stream::Impl {
 
   // Contiguous ticket list (pre-reserved to 64; moving into QuarantineSlot is noexcept & 0-alloc).
   std::vector<InflightTicket> inflight_tickets;
+  // One-time configuration guard for the 26 ComputeDcore2 inline Static-CQ fence monitors.
+  bool static_pipe_mons_configured = false;
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
   StreamProfiler* profiler = nullptr;
@@ -1063,6 +1066,33 @@ struct Stream::Impl {
     dispatch_eager_packed(packed, std::move(kernel_ref), {});
   }
 
+  void ensure_static_pipe_mons_configured(void (*flush_cb)(void*) = nullptr,
+                                          void* flush_ctx = nullptr) {
+    if (static_pipe_mons_configured) return;
+    const auto& ps = dev.impl().static_pipe_sync();
+    // 26 monitors x 4 LBW writes x 12B = 1,248 bytes in CCB (paid ONCE per Stream lifetime).
+    ensure_ccb_space(2048u, flush_cb, flush_ctx);
+    auto cfg_one = [&](const detail::MonRef& mon, uint64_t fence3_addr) {
+      const uint64_t sm = mon.sm_base;
+      const uint32_t m = mon.mon_idx;
+      push_lbw_write(detail::sm_mon_cfg(sm, m),
+                     detail::encode_mon_config(ps.pipe_sobs.so_idx, /*wr_num_m1=*/0u,
+                                               /*is_long=*/false));
+      push_lbw_write(detail::sm_mon_addrh(sm, m),
+                     static_cast<uint32_t>(fence3_addr >> 32));
+      push_lbw_write(detail::sm_mon_addrl(sm, m),
+                     static_cast<uint32_t>(fence3_addr & 0xFFFFFFFFull));
+      push_lbw_write(detail::sm_mon_data(sm, m), 1u);
+    };
+    for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
+      cfg_one(ps.tpc_mons[c], detail::tpc_static_fence3_addr(c));
+    }
+    for (uint32_t m = 0u; m < detail::kStaticNumMmeCores; ++m) {
+      cfg_one(ps.mme_mons[m], detail::mme_static_fence3_addr(m));
+    }
+    static_pipe_mons_configured = true;
+  }
+
   void dispatch_static_pred_seg(const StaticPredSegment& seg,
                                 std::shared_ptr<GraphExec::Impl> keep_graph,
                                 std::shared_ptr<Buffer> single_kernel_ref,
@@ -1089,8 +1119,7 @@ struct Stream::Impl {
     } __attribute__((packed));
     static_assert(sizeof(UpdateBase1Cmd) == 16u, "Unexpected UpdateBase1Cmd size");
 
-    auto push_static_group = [&](uint8_t engine_group, uint64_t code_dev_addr,
-                                 uint32_t meta_core_addr) {
+    auto push_update_base = [&](uint8_t engine_group, uint64_t code_dev_addr) {
       UpdateBase1Cmd upd{};
       std::memset(&upd, 0, sizeof(upd));
       upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
@@ -1100,7 +1129,9 @@ struct Stream::Impl {
       upd.hdr.engine_group_type[0] = engine_group;
       upd.addr0 = code_dev_addr;
       push_cmd(&upd, sizeof(upd));
+    };
 
+    auto push_dispatch_chunk = [&](uint8_t engine_group, uint32_t meta_core_addr) {
       sched_arc_cmd_dispatch_compute_ecb_list_t disp{};
       std::memset(&disp, 0, sizeof(disp));
       disp.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_COMPUTE_ECB_LIST_V3;
@@ -1119,22 +1150,29 @@ struct Stream::Impl {
     for (size_t si = 0u; si < n_sub; ++si) {
       const auto& sub = seg.sub_segs[si];
       const bool is_last = (si + 1u == n_sub);
+      if (sub.chunks.empty()) continue;
 
-      const bool tpc_meta_on_ring = sub.has_tpc && !sub.tpc_meta_buf;
-      const bool mme_meta_on_ring = sub.has_mme && !sub.mme_meta_buf;
+      if (sub.num_pipe_sobs_used > 0u) {
+        ensure_static_pipe_mons_configured(flush_cb, flush_ctx);
+      }
+
       const bool tpc_code_on_ring = sub.has_tpc && !sub.tpc_code_cpu.empty();
       const bool mme_code_on_ring = sub.has_mme && !sub.mme_code_cpu.empty();
 
       size_t ring_need = 0u;
-      size_t tpc_meta_off = 0u, mme_meta_off = 0u, tpc_code_off = 0u, mme_code_off = 0u;
-      if (tpc_meta_on_ring) {
-        tpc_meta_off = ring_need;
-        ring_need += sub.tpc_meta_cpu.size();
+      std::vector<size_t> tpc_meta_offs(sub.chunks.size(), 0u);
+      std::vector<size_t> mme_meta_offs(sub.chunks.size(), 0u);
+      for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+        if (sub.chunks[c].has_tpc && !sub.chunks[c].tpc_meta_buf) {
+          tpc_meta_offs[c] = ring_need;
+          ring_need += sub.chunks[c].tpc_meta_cpu.size();
+        }
+        if (sub.chunks[c].has_mme && !sub.chunks[c].mme_meta_buf) {
+          mme_meta_offs[c] = ring_need;
+          ring_need += sub.chunks[c].mme_meta_cpu.size();
+        }
       }
-      if (mme_meta_on_ring) {
-        mme_meta_off = ring_need;
-        ring_need += sub.mme_meta_cpu.size();
-      }
+      size_t tpc_code_off = 0u, mme_code_off = 0u;
       if (tpc_code_on_ring) {
         tpc_code_off = ring_need;
         ring_need += align_up(std::max<size_t>(sub.tpc_code_cpu.size(), 256u), 256u);
@@ -1148,11 +1186,15 @@ struct Stream::Impl {
       if (ring_need > 0u) {
         std::tie(host_lo, host_hi) = reserve_ring_slice(ring_need, flush_cb, flush_ctx);
         auto* dst = static_cast<uint8_t*>(ring_buf.host_ptr) + host_lo;
-        if (tpc_meta_on_ring) {
-          std::memcpy(dst + tpc_meta_off, sub.tpc_meta_cpu.data(), sub.tpc_meta_cpu.size());
-        }
-        if (mme_meta_on_ring) {
-          std::memcpy(dst + mme_meta_off, sub.mme_meta_cpu.data(), sub.mme_meta_cpu.size());
+        for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+          if (sub.chunks[c].has_tpc && !sub.chunks[c].tpc_meta_buf) {
+            std::memcpy(dst + tpc_meta_offs[c], sub.chunks[c].tpc_meta_cpu.data(),
+                        sub.chunks[c].tpc_meta_cpu.size());
+          }
+          if (sub.chunks[c].has_mme && !sub.chunks[c].mme_meta_buf) {
+            std::memcpy(dst + mme_meta_offs[c], sub.chunks[c].mme_meta_cpu.data(),
+                        sub.chunks[c].mme_meta_cpu.size());
+          }
         }
         if (tpc_code_on_ring) {
           std::memcpy(dst + tpc_code_off, sub.tpc_code_cpu.data(), sub.tpc_code_cpu.size());
@@ -1164,10 +1206,17 @@ struct Stream::Impl {
         std::atomic_thread_fence(std::memory_order_release);
       }
 
-      ensure_ccb_space(1024u, flush_cb, flush_ctx);
+      const uint32_t need_ccb = static_cast<uint32_t>(1024u + sub.chunks.size() * 64u);
+      ensure_ccb_space(need_ccb, flush_cb, flush_ctx);
       const uint32_t ccb_pi_start = pi;
 
-      // 1. Reset ComputeDcore2 seg_done_sob = 0 and arm GP Monitor BEFORE ECB dispatch.
+      // 1. Reset any inline pipe SOBs used by this epoch, plus seg_done_sob, and arm done_mon.
+      if (sub.num_pipe_sobs_used > 0u) {
+        const auto& ps = dev.impl().static_pipe_sync();
+        for (uint32_t s = 0u; s < sub.num_pipe_sobs_used; ++s) {
+          push_lbw_write(ps.pipe_sobs.mmio_addr(s), detail::encode_sob_set(0u, /*is_long=*/false));
+        }
+      }
       push_lbw_write(done_sob.mmio_addr(), detail::encode_sob_set(0u, /*is_long=*/false));
       const uint64_t sm = done_mon.sm_base;
       const uint32_t m = done_mon.mon_idx;
@@ -1182,25 +1231,37 @@ struct Stream::Impl {
       push_lbw_write(detail::sm_mon_arm(sm, m),
                      detail::encode_mon_arm_ge(done_sob.so_idx, sub.expected_signals));
 
-      // 2. Dispatch TPC and/or MME Static-CQ groups on isolated cmpt_stream_index = 3.
+      // 2. Program base[0] ONCE per group for this epoch, then queue all pipelined chunks
+      //    back-to-back into cmpt_stream_index=3 with ZERO Scheduler ARC stalls between chunks!
       if (sub.has_tpc) {
         const uint64_t code_va = tpc_code_on_ring ? (ring_buf.dev_addr + host_lo + tpc_code_off)
                                                   : sub.tpc_code_buf.dev_addr;
-        const uint32_t meta_ca = tpc_meta_on_ring
-                                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_off)
-                                     : sub.tpc_meta_buf.core_addr;
-        push_static_group(SCAL_TPC_COMPUTE_GROUP, code_va, meta_ca);
+        push_update_base(SCAL_TPC_COMPUTE_GROUP, code_va);
       }
       if (sub.has_mme) {
         const uint64_t code_va = mme_code_on_ring ? (ring_buf.dev_addr + host_lo + mme_code_off)
                                                   : sub.mme_code_buf.dev_addr;
-        const uint32_t meta_ca = mme_meta_on_ring
-                                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_off)
-                                     : sub.mme_meta_buf.core_addr;
-        push_static_group(SCAL_MME_COMPUTE_GROUP, code_va, meta_ca);
+        push_update_base(SCAL_MME_COMPUTE_GROUP, code_va);
+      }
+      for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+        const auto& ch = sub.chunks[c];
+        if (ch.has_tpc) {
+          const uint32_t meta_ca =
+              !ch.tpc_meta_buf
+                  ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_offs[c])
+                  : ch.tpc_meta_buf.core_addr;
+          push_dispatch_chunk(SCAL_TPC_COMPUTE_GROUP, meta_ca);
+        }
+        if (ch.has_mme) {
+          const uint32_t meta_ca =
+              !ch.mme_meta_buf
+                  ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_offs[c])
+                  : ch.mme_meta_buf.core_addr;
+          push_dispatch_chunk(SCAL_MME_COMPUTE_GROUP, meta_ca);
+        }
       }
 
-      // 3. Stall Compute scheduler ARC on hw_wait_fence_id until all Static-CQ engines complete.
+      // 3. ONE hardware FENCE_WAIT at the end of the entire epoch!
       push_fence_wait(hw_wait_fence_id, 1u);
 
       // 4. Advance CG counter whenever ring memory must be tracked or on the final sub-segment.
