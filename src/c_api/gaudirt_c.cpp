@@ -2717,20 +2717,6 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
 
 namespace {
 
-gaudirt::DType parse_grt_dtype(grt_dtype_t dt, const char* what) {
-  switch (dt) {
-    case GRT_DTYPE_FP32:    return gaudirt::DType::FP32;
-    case GRT_DTYPE_BF16:    return gaudirt::DType::BF16;
-    case GRT_DTYPE_FP16:    return gaudirt::DType::FP16;
-    case GRT_DTYPE_FP8_143: return gaudirt::DType::FP8_143;
-    case GRT_DTYPE_FP8_152: return gaudirt::DType::FP8_152;
-    case GRT_DTYPE_INT32:   return gaudirt::DType::INT32;
-    case GRT_DTYPE_UINT8:   return gaudirt::DType::UINT8;
-    default:
-      throw std::invalid_argument(std::string(what) + ": invalid grt_dtype_t");
-  }
-}
-
 size_t checked_mul_comm_sz(size_t a, size_t b, const char* what) {
   if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
     throw std::invalid_argument(std::string(what) + ": byte size overflow");
@@ -2809,6 +2795,61 @@ int32_t run_comm_collective(grt_comm_t* comm,
   }
 }
 
+template <typename Fn>
+int32_t run_comm_async_collective(grt_comm_t* comm,
+                                  grt_context_t* ctx,
+                                  grt_addr_t send_addr,
+                                  size_t send_bytes,
+                                  grt_addr_t recv_addr,
+                                  size_t recv_bytes,
+                                  grt_event_t** out_join_event,
+                                  const char* what,
+                                  Fn&& fn) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_join_event) {
+    set_last_error(std::string(what) + ": null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_join_event = nullptr;
+  try {
+    if (comm->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          std::string(what) + ": comm belongs to a different native GaudiContext");
+    }
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    const bool ctx_cap = c.stream.is_capturing();
+    if (!ctx_cap) {
+      c.flush_pending_dma();
+    }
+    auto to_ref = [](const grt_addr_t& a) {
+      return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
+    };
+    gaudirt::Event ev_join = fn(c.stream, to_ref(send_addr), to_ref(recv_addr));
+    const bool ran_on_comm = ev_join.valid();
+    if (send_bytes > 0u || recv_bytes > 0u) {
+      if (!ran_on_comm || ctx_cap) {
+        const grt_operand_span_t rd{send_addr, send_bytes};
+        const grt_operand_span_t wr{recv_addr, recv_bytes};
+        c.track_op_operands(send_bytes > 0u ? &rd : nullptr, send_bytes > 0u ? 1u : 0u,
+                            recv_bytes > 0u ? &wr : nullptr, recv_bytes > 0u ? 1u : 0u, 0u);
+      } else {
+        std::vector<uint64_t> reads;
+        std::vector<uint64_t> writes;
+        if (send_bytes > 0u && send_addr.addr != 0ull) reads.push_back(send_addr.addr);
+        if (recv_bytes > 0u && recv_addr.addr != 0ull) writes.push_back(recv_addr.addr);
+        c.record_submission_on_stream(comm->comm->stream(), /*is_comm_stream=*/true, reads, writes);
+      }
+    }
+    if (ran_on_comm) {
+      *out_join_event = new grt_event_t{ctx->impl, std::move(ev_join), {}, {}, 0};
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2843,24 +2884,20 @@ int32_t grt_comm_all_gather(grt_comm_t* comm,
                             grt_context_t* ctx,
                             grt_addr_t send_addr,
                             grt_addr_t recv_addr,
-                            size_t send_count,
-                            grt_dtype_t dtype,
+                            size_t send_bytes,
                             uint32_t on_comm_stream) {
   if (!comm || !comm->comm) {
     set_last_error("grt_comm_all_gather: null comm");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_all_gather");
-    const size_t eb = gaudirt::dtype_size(dt);
-    const size_t send_bytes = checked_mul_comm_sz(send_count, eb, "grt_comm_all_gather");
     const size_t recv_bytes = checked_mul_comm_sz(
         send_bytes, comm->comm->world_size(), "grt_comm_all_gather");
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         on_comm_stream != 0u, "grt_comm_all_gather",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
-          comm->comm->all_gather(st, s, r, send_count, dt);
+          comm->comm->all_gather(st, s, r, send_bytes);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2871,23 +2908,19 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
                             grt_context_t* ctx,
                             grt_addr_t send_addr,
                             grt_addr_t recv_addr,
-                            size_t chunk_count,
-                            grt_dtype_t dtype) {
+                            size_t chunk_bytes) {
   if (!comm || !comm->comm) {
     set_last_error("grt_comm_all_to_all: null comm");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_all_to_all");
-    const size_t eb = gaudirt::dtype_size(dt);
     const size_t total_bytes = checked_mul_comm_sz(
-        checked_mul_comm_sz(chunk_count, eb, "grt_comm_all_to_all"),
-        comm->comm->world_size(), "grt_comm_all_to_all");
+        chunk_bytes, comm->comm->world_size(), "grt_comm_all_to_all");
     return run_comm_collective(
         comm, ctx, send_addr, total_bytes, recv_addr, total_bytes,
         /*on_comm_stream=*/false, "grt_comm_all_to_all",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
-          comm->comm->all_to_all(st, s, r, chunk_count, dt);
+          comm->comm->all_to_all(st, s, r, chunk_bytes);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2897,8 +2930,7 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
 int32_t grt_comm_broadcast(grt_comm_t* comm,
                            grt_context_t* ctx,
                            grt_addr_t buf_addr,
-                           size_t count,
-                           grt_dtype_t dtype,
+                           size_t total_bytes,
                            uint32_t root,
                            uint32_t on_comm_stream) {
   if (!comm || !comm->comm) {
@@ -2906,14 +2938,11 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const gaudirt::DType dt = parse_grt_dtype(dtype, "grt_comm_broadcast");
-    const size_t eb = gaudirt::dtype_size(dt);
-    const size_t total_bytes = checked_mul_comm_sz(count, eb, "grt_comm_broadcast");
     return run_comm_collective(
         comm, ctx, buf_addr, total_bytes, buf_addr, total_bytes,
         on_comm_stream != 0u, "grt_comm_broadcast",
         [&](gaudirt::Stream& st, gaudirt::AddrRef b, gaudirt::AddrRef /*r*/) {
-          comm->comm->broadcast(st, b, count, dt, root);
+          comm->comm->broadcast(st, b, total_bytes, root);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3068,6 +3097,206 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
           } else {
             comm->comm->all_to_all_v(st, s, r, send_bytes_arr, recv_bytes_arr);
           }
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
+                                           grt_context_t* ctx,
+                                           grt_addr_t send_addr,
+                                           grt_addr_t recv_addr,
+                                           size_t count,
+                                           uint32_t force_comm_stream,
+                                           grt_event_t** out_join_event) {
+  if (!comm || !comm->comm) {
+    set_last_error("grt_comm_all_reduce_bf16_sum_async: null comm");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const size_t bytes = checked_mul_comm_sz(count, 2u, "grt_comm_all_reduce_bf16_sum_async");
+    return run_comm_async_collective(
+        comm, ctx, send_addr, bytes, recv_addr, bytes, out_join_event,
+        "grt_comm_all_reduce_bf16_sum_async",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          return comm->comm->all_reduce_async(
+              st, s, r, count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum,
+              force_comm_stream != 0u);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_broadcast_async(grt_comm_t* comm,
+                                 grt_context_t* ctx,
+                                 grt_addr_t buf_addr,
+                                 size_t total_bytes,
+                                 uint32_t root,
+                                 grt_event_t** out_join_event) {
+  if (!comm || !comm->comm) {
+    set_last_error("grt_comm_broadcast_async: null comm");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    return run_comm_async_collective(
+        comm, ctx, buf_addr, total_bytes, buf_addr, total_bytes, out_join_event,
+        "grt_comm_broadcast_async",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef b, gaudirt::AddrRef /*r*/) {
+          return comm->comm->broadcast_async(st, b, total_bytes, root);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_all_gather_v_async(grt_comm_t* comm,
+                                    grt_context_t* ctx,
+                                    grt_addr_t send_addr,
+                                    grt_addr_t recv_addr,
+                                    const size_t* byte_counts,
+                                    grt_patch_slot_t slice_slot,
+                                    grt_event_t** out_join_event) {
+  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+    set_last_error("grt_comm_all_gather_v_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const uint32_t ws = comm->comm->world_size();
+    const uint32_t rk = comm->comm->rank();
+    gaudirt::CommSliceArg slice_arg{};
+    const bool use_slot = (slice_slot.patch_id != 0u);
+    const size_t* eff_bytes = byte_counts;
+    if (use_slot) {
+      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
+      if (it == ctx->impl->capture.comm_slice_args.end() ||
+          it->second.graph_id != slice_slot.graph_id) {
+        throw std::invalid_argument("grt_comm_all_gather_v_async: invalid CommSlices PatchSlot");
+      }
+      slice_arg = it->second;
+      eff_bytes = slice_arg.max_send_bytes.data();
+    } else if (!byte_counts) {
+      throw std::invalid_argument("grt_comm_all_gather_v_async: byte_counts must be non-null");
+    }
+    const size_t send_bytes = eff_bytes[rk];
+    size_t recv_bytes = 0u;
+    for (uint32_t r = 0u; r < ws; ++r) {
+      recv_bytes = checked_add_sz(recv_bytes, eff_bytes[r], "grt_comm_all_gather_v_async");
+    }
+    return run_comm_async_collective(
+        comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes, out_join_event,
+        "grt_comm_all_gather_v_async",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          if (use_slot) {
+            return comm->comm->all_gather_v_async(st, s, r, slice_arg);
+          }
+          return comm->comm->all_gather_v_async(st, s, r, byte_counts);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_reduce_scatter_v_bf16_sum_async(grt_comm_t* comm,
+                                                 grt_context_t* ctx,
+                                                 grt_addr_t send_addr,
+                                                 grt_addr_t recv_addr,
+                                                 const size_t* recv_bytes_arr,
+                                                 grt_patch_slot_t slice_slot,
+                                                 grt_event_t** out_join_event) {
+  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+    set_last_error("grt_comm_reduce_scatter_v_bf16_sum_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const uint32_t ws = comm->comm->world_size();
+    const uint32_t rk = comm->comm->rank();
+    gaudirt::CommSliceArg slice_arg{};
+    const bool use_slot = (slice_slot.patch_id != 0u);
+    const size_t* eff_bytes = recv_bytes_arr;
+    if (use_slot) {
+      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
+      if (it == ctx->impl->capture.comm_slice_args.end() ||
+          it->second.graph_id != slice_slot.graph_id) {
+        throw std::invalid_argument(
+            "grt_comm_reduce_scatter_v_bf16_sum_async: invalid CommSlices PatchSlot");
+      }
+      slice_arg = it->second;
+      eff_bytes = slice_arg.max_recv_bytes.data();
+    } else if (!recv_bytes_arr) {
+      throw std::invalid_argument(
+          "grt_comm_reduce_scatter_v_bf16_sum_async: recv_bytes must be non-null");
+    }
+    const size_t recv_bytes = eff_bytes[rk];
+    size_t send_bytes = 0u;
+    for (uint32_t r = 0u; r < ws; ++r) {
+      send_bytes =
+          checked_add_sz(send_bytes, eff_bytes[r], "grt_comm_reduce_scatter_v_bf16_sum_async");
+    }
+    return run_comm_async_collective(
+        comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes, out_join_event,
+        "grt_comm_reduce_scatter_v_bf16_sum_async",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          if (use_slot) {
+            return comm->comm->reduce_scatter_v_async(
+                st, s, r, slice_arg, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+          }
+          return comm->comm->reduce_scatter_v_async(
+              st, s, r, recv_bytes_arr, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+        });
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
+                                    grt_context_t* ctx,
+                                    grt_addr_t send_addr,
+                                    grt_addr_t recv_addr,
+                                    const size_t* send_bytes_arr,
+                                    const size_t* recv_bytes_arr,
+                                    grt_patch_slot_t slice_slot,
+                                    grt_event_t** out_join_event) {
+  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+    set_last_error("grt_comm_all_to_all_v_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const uint32_t ws = comm->comm->world_size();
+    gaudirt::CommSliceArg slice_arg{};
+    const bool use_slot = (slice_slot.patch_id != 0u);
+    const size_t* eff_send = send_bytes_arr;
+    const size_t* eff_recv = recv_bytes_arr;
+    if (use_slot) {
+      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
+      if (it == ctx->impl->capture.comm_slice_args.end() ||
+          it->second.graph_id != slice_slot.graph_id) {
+        throw std::invalid_argument("grt_comm_all_to_all_v_async: invalid CommSlices PatchSlot");
+      }
+      slice_arg = it->second;
+      eff_send = slice_arg.max_send_bytes.data();
+      eff_recv = slice_arg.max_recv_bytes.data();
+    } else if (!send_bytes_arr || !recv_bytes_arr) {
+      throw std::invalid_argument(
+          "grt_comm_all_to_all_v_async: send_bytes and recv_bytes must be non-null");
+    }
+    size_t send_bytes = 0u, recv_bytes = 0u;
+    for (uint32_t r = 0u; r < ws; ++r) {
+      send_bytes = checked_add_sz(send_bytes, eff_send[r], "grt_comm_all_to_all_v_async");
+      recv_bytes = checked_add_sz(recv_bytes, eff_recv[r], "grt_comm_all_to_all_v_async");
+    }
+    return run_comm_async_collective(
+        comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes, out_join_event,
+        "grt_comm_all_to_all_v_async",
+        [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
+          if (use_slot) {
+            return comm->comm->all_to_all_v_async(st, s, r, slice_arg);
+          }
+          return comm->comm->all_to_all_v_async(st, s, r, send_bytes_arr, recv_bytes_arr);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);

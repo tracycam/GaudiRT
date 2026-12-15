@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) {
             // 1. Disjoint out-of-place Eager
             dev.memset_u32(d_rA.addr(), 0xDEADBEEFu, alloc_full);
             world_oob.barrier(rank);
-            world_comm->all_gather(compute, d_sA.addr(), d_rA.addr(), c.send_count, c.dt);
+            world_comm->all_gather(compute, d_sA.addr(), d_rA.addr(), chunk_bytes);
             compute.sync();
             std::vector<uint8_t> got_e(full_bytes);
             dev.copy_d2h(got_e.data(), d_rA.addr(), full_bytes);
@@ -1030,7 +1030,7 @@ int main(int argc, char** argv) {
             world_oob.barrier(rank);
             world_comm->all_gather(world_comm->stream(),
                                    d_rA.addr() + rank * chunk_bytes, d_rA.addr(),
-                                   c.send_count, c.dt);
+                                   chunk_bytes);
             world_comm->stream().sync();
             dev.copy_d2h(got_e.data(), d_rA.addr(), full_bytes);
             if (count_bit_diffs_u8(got_e, exp_A) != 0u) {
@@ -1041,7 +1041,7 @@ int main(int argc, char** argv) {
             compute.begin_capture();
             AddrRef p_s = compute.param_addr(d_sA.addr());
             AddrRef p_r = compute.param_addr(d_rA.addr());
-            world_comm->all_gather(compute, p_s, p_r, c.send_count, c.dt);
+            world_comm->all_gather(compute, p_s, p_r, chunk_bytes);
             GraphExec g_ag = compute.end_capture();
 
             dev.memset_u32(d_rA.addr(), 0x11111111u, alloc_full);
@@ -1127,7 +1127,7 @@ int main(int argc, char** argv) {
             // Eager
             dev.memset_u32(d_rA.addr(), 0xBAD0F00Du, alloc_full);
             world_oob.barrier(rank);
-            world_comm->all_to_all(compute, d_sA.addr(), d_rA.addr(), c.chunk_count, c.dt);
+            world_comm->all_to_all(compute, d_sA.addr(), d_rA.addr(), chunk_bytes);
             compute.sync();
             std::vector<uint8_t> got_e(full_bytes);
             dev.copy_d2h(got_e.data(), d_rA.addr(), full_bytes);
@@ -1139,7 +1139,7 @@ int main(int argc, char** argv) {
             compute.begin_capture();
             AddrRef p_s = compute.param_addr(d_sA.addr());
             AddrRef p_r = compute.param_addr(d_rA.addr());
-            world_comm->all_to_all(compute, p_s, p_r, c.chunk_count, c.dt);
+            world_comm->all_to_all(compute, p_s, p_r, chunk_bytes);
             GraphExec g_a2a = compute.end_capture();
 
             dev.memset_u32(d_rA.addr(), 0x33333333u, alloc_full);
@@ -1165,13 +1165,13 @@ int main(int argc, char** argv) {
             if (c.dt == DType::BF16) {
               bool threw_cs = false;
               try {
-                world_comm->all_to_all(world_comm->stream(), d_sA.addr(), d_rA.addr(), c.chunk_count, c.dt);
+                world_comm->all_to_all(world_comm->stream(), d_sA.addr(), d_rA.addr(), chunk_bytes);
               } catch (const std::invalid_argument&) {
                 threw_cs = true;
               }
               bool threw_ip = false;
               try {
-                world_comm->all_to_all(compute, d_sA.addr(), d_sA.addr(), c.chunk_count, c.dt);
+                world_comm->all_to_all(compute, d_sA.addr(), d_sA.addr(), chunk_bytes);
               } catch (const std::invalid_argument&) {
                 threw_ip = true;
               }
@@ -1250,7 +1250,7 @@ int main(int argc, char** argv) {
             const uint64_t my_shard = d_m1.addr() + static_cast<uint64_t>(rank) * shard_bytes;
             world_comm->reduce_scatter(s, d_m1.addr(), my_shard, shard_elems, DType::BF16, ReduceOp::Sum);
             ops::rms_norm(s, cache, my_shard, d_g1.addr(), d_n1.addr(), T_loc, H, 1e-6f);
-            world_comm->all_gather(s, d_n1.addr(), d_ag.addr(), shard_elems, DType::BF16);
+            world_comm->all_gather(s, d_n1.addr(), d_ag.addr(), shard_elems * 2u);
             GemmParams gp2{};
             gp2.addr_a = d_ag.addr();
             gp2.addr_b = d_w2.addr();
@@ -1311,7 +1311,7 @@ int main(int argc, char** argv) {
             }
             // Add a captured Broadcast(root=W-1) at the tail of the same 13-collective GraphExec!
             Buffer d_bc = dev.alloc_hbm(4096u, 256u);
-            world_comm->broadcast(compute, d_bc.addr(), 1024u, DType::INT32, W - 1u);
+            world_comm->broadcast(compute, d_bc.addr(), 1024u * 4u, W - 1u);
             GraphExec g_seq13 = compute.end_capture();
 
             std::vector<uint32_t> h_bc_init(1024u, rank == W - 1u ? 0xA5A55A5Au : 0u);
@@ -1473,12 +1473,12 @@ int main(int argc, char** argv) {
             bench(lbl_ag.c_str(), bytes, (w_d - 1.0) / w_d, false, [&]() {
               world_comm->all_gather(world_comm->stream(),
                                      d_src.addr() + rank * chunk_bytes, d_src.addr(),
-                                     chunk_elems, DType::BF16);
+                                     chunk_bytes);
             });
             const std::string lbl_a2a = "AllToAll " + std::to_string(mb) + " MiB (BF16)";
             bench(lbl_a2a.c_str(), bytes, (w_d - 1.0) / w_d, true, [&]() {
               world_comm->all_to_all(compute, d_src.addr(), d_dst.addr(),
-                                     chunk_elems, DType::BF16);
+                                     chunk_bytes);
             });
           }
 

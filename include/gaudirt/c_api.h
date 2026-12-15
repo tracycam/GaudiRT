@@ -366,17 +366,6 @@ int32_t grt_comm_is_registered(const grt_comm_t* comm,
                                uint64_t dev_addr,
                                size_t bytes);
 
-// Element data type tag for dtype-agnostic L3a collectives (matches gaudirt::DType).
-typedef enum grt_dtype_t {
-  GRT_DTYPE_FP32    = 0,
-  GRT_DTYPE_BF16    = 1,
-  GRT_DTYPE_FP16    = 2,
-  GRT_DTYPE_FP8_143 = 3,
-  GRT_DTYPE_FP8_152 = 4,
-  GRT_DTYPE_INT32   = 5,
-  GRT_DTYPE_UINT8   = 6,
-} grt_dtype_t;
-
 // BF16 Sum AllReduce on ctx's Compute Stream (works identically in Eager and outer
 // grt_capture_begin/end GraphExec capture with PatchParam hot-patching and automatic
 // managed-buffer lifetime / readback completion tracking).
@@ -425,32 +414,29 @@ int32_t grt_comm_reduce_scatter_bf16_sum(grt_comm_t* comm,
                                          size_t recv_count,
                                          uint32_t on_comm_stream);
 
-// Dtype-agnostic AllGather (`send` holds `send_count` elements; `recv` receives
-// `world_size * send_count` elements ordered by rank). Supports Compute or logical Comm stream.
+// Pure-byte AllGather (`send` holds `send_bytes` bytes; `recv` receives
+// `world_size * send_bytes` bytes ordered by rank). Supports Compute or logical Comm stream.
 int32_t grt_comm_all_gather(grt_comm_t* comm,
                             grt_context_t* ctx,
                             grt_addr_t send_addr,
                             grt_addr_t recv_addr,
-                            size_t send_count,
-                            grt_dtype_t dtype,
+                            size_t send_bytes,
                             uint32_t on_comm_stream);
 
-// Dtype-agnostic AllToAll (`send` and `recv` each hold `world_size * chunk_count` elements;
+// Pure-byte AllToAll (`send` and `recv` each hold `world_size * chunk_bytes` bytes;
 // requires disjoint out-of-place buffers on ctx's Compute Stream; Eager & Capture).
 int32_t grt_comm_all_to_all(grt_comm_t* comm,
                             grt_context_t* ctx,
                             grt_addr_t send_addr,
                             grt_addr_t recv_addr,
-                            size_t chunk_count,
-                            grt_dtype_t dtype);
+                            size_t chunk_bytes);
 
-// Dtype-agnostic Broadcast (`root` rank broadcasts `count` elements at `buf_addr` to all peers).
+// Pure-byte Broadcast (`root` rank broadcasts `total_bytes` bytes at `buf_addr` to all peers).
 // Works in Eager and outer Capture on Compute (`on_comm_stream == 0`) or logical Comm stream.
 int32_t grt_comm_broadcast(grt_comm_t* comm,
                            grt_context_t* ctx,
                            grt_addr_t buf_addr,
-                           size_t count,
-                           grt_dtype_t dtype,
+                           size_t total_bytes,
                            uint32_t root,
                            uint32_t on_comm_stream);
 
@@ -482,6 +468,50 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
                               const size_t* recv_bytes,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot);
+
+// Single-source L1 async Fork-Join collectives (Eager & Capture, including CommSlices slots):
+//   Sets `*out_join_event` to a Comm Join event when executed on `comm.stream()` (caller calls
+//   `grt_stream_wait_event(ctx, ev)` before consuming results), or NULL when L1 executed
+//   directly on `ctx`'s Compute stream (e.g. Direct-Inbox small payload or zero length).
+int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
+                                           grt_context_t* ctx,
+                                           grt_addr_t send_addr,
+                                           grt_addr_t recv_addr,
+                                           size_t count,
+                                           uint32_t force_comm_stream,
+                                           grt_event_t** out_join_event);
+
+int32_t grt_comm_broadcast_async(grt_comm_t* comm,
+                                 grt_context_t* ctx,
+                                 grt_addr_t buf_addr,
+                                 size_t total_bytes,
+                                 uint32_t root,
+                                 grt_event_t** out_join_event);
+
+int32_t grt_comm_all_gather_v_async(grt_comm_t* comm,
+                                    grt_context_t* ctx,
+                                    grt_addr_t send_addr,
+                                    grt_addr_t recv_addr,
+                                    const size_t* byte_counts,
+                                    grt_patch_slot_t slice_slot,
+                                    grt_event_t** out_join_event);
+
+int32_t grt_comm_reduce_scatter_v_bf16_sum_async(grt_comm_t* comm,
+                                                 grt_context_t* ctx,
+                                                 grt_addr_t send_addr,
+                                                 grt_addr_t recv_addr,
+                                                 const size_t* recv_bytes,
+                                                 grt_patch_slot_t slice_slot,
+                                                 grt_event_t** out_join_event);
+
+int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
+                                    grt_context_t* ctx,
+                                    grt_addr_t send_addr,
+                                    grt_addr_t recv_addr,
+                                    const size_t* send_bytes,
+                                    const size_t* recv_bytes,
+                                    grt_patch_slot_t slice_slot,
+                                    grt_event_t** out_join_event);
 
 // =============================================================================
 // Zero-Stall Hardware Completion-Group Timestamp Profiler

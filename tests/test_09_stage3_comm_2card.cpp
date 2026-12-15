@@ -580,7 +580,7 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> h_bc4(1024u, rank == 1 ? 0xCAFEBABEu : 0xDEADBEEFu);
             dev.copy_h2d(unreg.addr(), h_bc4.data(), h_bc4.size() * 4u);
             oob.barrier(rank);
-            comm->broadcast(compute, unreg.addr(), 1024u, DType::INT32, /*root=*/1u);
+            comm->broadcast(compute, unreg.addr(), 1024u * 4u, /*root=*/1u);
             compute.sync();
             dev.copy_d2h(h_bc4.data(), unreg.addr(), h_bc4.size() * 4u);
             for (uint32_t v : h_bc4) {
@@ -590,7 +590,7 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> h_bc128(32768u, rank == 0 ? 0x13572468u : 0x0u);
             dev.copy_h2d(unreg_big.addr(), h_bc128.data(), h_bc128.size() * 4u);
             oob.barrier(rank);
-            comm->broadcast(compute, unreg_big.addr(), 32768u, DType::INT32, /*root=*/0u);
+            comm->broadcast(compute, unreg_big.addr(), 32768u * 4u, /*root=*/0u);
             compute.sync();
             dev.copy_d2h(h_bc128.data(), unreg_big.addr(), h_bc128.size() * 4u);
             for (uint32_t v : h_bc128) {
@@ -1823,8 +1823,8 @@ int main(int argc, char** argv) {
             // Static WQE overflow on out-of-place AllToAll must reject BEFORE require_disjoint().
             bool threw_a2a_wqe = false;
             try {
-              constexpr size_t kHugeBf16 = 16ull * 1024ull * 1024ull * 1024ull;
-              comm->all_to_all(compute1, p_s, p_r, kHugeBf16, DType::BF16);
+              constexpr size_t kHugeBytes = 32ull * 1024ull * 1024ull * 1024ull;
+              comm->all_to_all(compute1, p_s, p_r, kHugeBytes);
             } catch (const std::invalid_argument&) {
               threw_a2a_wqe = true;
             }
@@ -1846,7 +1846,7 @@ int main(int argc, char** argv) {
             for (int e = 0; e < 1023; ++e) {
               compute1.edma_copy(d_r_reg.addr(), d_s_reg.addr(), 256u);
             }
-            comm->all_to_all(compute1, d_s_reg.addr(), d_r_reg.addr(), kSmallCnt / 2u, DType::BF16);
+            comm->all_to_all(compute1, d_s_reg.addr(), d_r_reg.addr(), (kSmallCnt / 2u) * 2u);
             const size_t edma_after_autoseg = compute1.captured_edma_ops();
             GraphExec g_autoseg = compute1.end_capture();
             if (edma_after_autoseg != 1024u || g_autoseg.num_edma_ops() != 1024u) {

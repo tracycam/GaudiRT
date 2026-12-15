@@ -2057,6 +2057,56 @@ struct Comm::Impl {
     StreamInternalAccess::record_pending_wait(stream, std::move(ev_comm));
   }
 
+  void emit_linked_comm_self_copy(Stream& compute_stream,
+                                  CommOpKind kind,
+                                  AddrRef send,
+                                  AddrRef recv,
+                                  const CommSliceArg& slice_arg,
+                                  size_t self_src_off,
+                                  size_t self_dst_off,
+                                  size_t self_copy_bytes) {
+    auto init_shifted = [](const AddrRef& base, size_t off) -> uint64_t {
+      if (!base.is_patched()) {
+        return base.addr + static_cast<uint64_t>(off);
+      }
+      const uint64_t root_base = base.addr - static_cast<uint64_t>(base.patch_offset);
+      if (root_base == 0ull) return 0ull;
+      return base.addr + static_cast<uint64_t>(off);
+    };
+    const bool vary_src =
+        (kind == CommOpKind::ReduceScatterV || kind == CommOpKind::AllToAllV) && rank > 0u;
+    const bool vary_dst =
+        (kind == CommOpKind::AllGatherV || kind == CommOpKind::AllToAllV) && rank > 0u;
+    AddrRef eff_src = send;
+    AddrRef eff_dst = recv;
+    uint32_t src_pid = 0u, dst_pid = 0u;
+    if (vary_src) {
+      eff_src = compute_stream.param_addr(init_shifted(send, self_src_off));
+      src_pid = eff_src.patch_id;
+    }
+    if (vary_dst) {
+      eff_dst = compute_stream.param_addr(init_shifted(recv, self_dst_off));
+      dst_pid = eff_dst.patch_id;
+    }
+    EdmaBytesArg bytes_arg = compute_stream.param_edma_bytes(self_copy_bytes);
+    if (vary_src || vary_dst) {
+      // Order all prior segment ops strictly before internal dynamic-offset slot
+      // so HazardEngine never emits false alias pairs between orig_send/orig_recv and sub-slice.
+      compute_stream.barrier();
+    }
+    compute_stream.edma_copy(eff_dst, eff_src, bytes_arg);
+    LinkedCommSelfCopy link{};
+    link.comm_slice_patch_id = slice_arg.patch_id;
+    link.edma_bytes_patch_id = bytes_arg.patch_id;
+    link.src_addr_patch_id = src_pid;
+    link.dst_addr_patch_id = dst_pid;
+    link.orig_send = send;
+    link.orig_recv = recv;
+    link.kind = kind;
+    link.rank = rank;
+    StreamInternalAccess::add_linked_comm_self_copy(compute_stream, std::move(link));
+  }
+
   void dispatch_public_collective_v(const std::shared_ptr<Impl>& self_sp,
                                     Stream& stream, CommOpKind kind,
                                     AddrRef send, AddrRef recv,
@@ -2237,46 +2287,8 @@ struct Comm::Impl {
           stream.require_disjoint(send, send_bytes, recv, recv_bytes);
         }
         if (is_dynamic_slice && self_copy_bytes > 0u) {
-          auto init_shifted = [](const AddrRef& base, size_t off) -> uint64_t {
-            if (!base.is_patched()) {
-              return base.addr + static_cast<uint64_t>(off);
-            }
-            const uint64_t root_base = base.addr - static_cast<uint64_t>(base.patch_offset);
-            if (root_base == 0ull) return 0ull;
-            return base.addr + static_cast<uint64_t>(off);
-          };
-          const bool vary_src =
-              (kind == CommOpKind::ReduceScatterV || kind == CommOpKind::AllToAllV) && rank > 0u;
-          const bool vary_dst =
-              (kind == CommOpKind::AllGatherV || kind == CommOpKind::AllToAllV) && rank > 0u;
-          AddrRef eff_src = send;
-          AddrRef eff_dst = recv;
-          uint32_t src_pid = 0u, dst_pid = 0u;
-          if (vary_src) {
-            eff_src = stream.param_addr(init_shifted(send, self_src_off));
-            src_pid = eff_src.patch_id;
-          }
-          if (vary_dst) {
-            eff_dst = stream.param_addr(init_shifted(recv, self_dst_off));
-            dst_pid = eff_dst.patch_id;
-          }
-          EdmaBytesArg bytes_arg = stream.param_edma_bytes(self_copy_bytes);
-          if (vary_src || vary_dst) {
-            // Order all prior segment ops strictly before internal dynamic-offset slot
-            // so HazardEngine never emits false alias pairs between orig_send/orig_recv and sub-slice.
-            stream.barrier();
-          }
-          stream.edma_copy(eff_dst, eff_src, bytes_arg);
-          LinkedCommSelfCopy link{};
-          link.comm_slice_patch_id = slice_arg->patch_id;
-          link.edma_bytes_patch_id = bytes_arg.patch_id;
-          link.src_addr_patch_id = src_pid;
-          link.dst_addr_patch_id = dst_pid;
-          link.orig_send = send;
-          link.orig_recv = recv;
-          link.kind = kind;
-          link.rank = rank;
-          StreamInternalAccess::add_linked_comm_self_copy(stream, std::move(link));
+          emit_linked_comm_self_copy(stream, kind, send, recv, *slice_arg,
+                                     self_src_off, self_dst_off, self_copy_bytes);
         } else if (sc.needed) {
           stream.edma_copy(sc.dst, sc.src, sc.bytes);
         }
@@ -2339,6 +2351,316 @@ struct Comm::Impl {
       stats.total_scal_submits += 1u;
     }
     StreamInternalAccess::record_pending_wait(stream, std::move(ev_comm));
+  }
+
+  Event dispatch_async_all_reduce(const std::shared_ptr<Impl>& self_sp,
+                                  Stream& compute_stream,
+                                  AddrRef send,
+                                  AddrRef recv,
+                                  size_t count,
+                                  DType dtype,
+                                  ReduceOp op,
+                                  bool force_comm_stream) {
+    const char* name = "Comm::all_reduce_async";
+    if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
+      throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
+    }
+    if (compute_stream.kind() != StreamKind::Compute) {
+      throw std::invalid_argument(std::string(name) + ": requires a Compute stream");
+    }
+    if (dtype != DType::BF16 || op != ReduceOp::Sum) {
+      throw std::invalid_argument(std::string(name) + ": supports DType::BF16 ReduceOp::Sum only");
+    }
+    if (count == 0u) return Event{};
+
+    const size_t send_bytes = checked_mul_bytes(count, 2u, name);
+    const bool use_compute =
+        (!force_comm_stream && send_bytes <= kSmallArMaxBytes) || (count < world_size);
+    if (use_compute) {
+      dispatch_public_collective(self_sp, compute_stream, CommOpKind::AllReduce,
+                                 send, recv, count, dtype, op);
+      return Event{};
+    }
+
+    validate_static_wqe_budget(CommOpKind::AllReduce, count, dtype);
+    const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
+    const bool inplace = same_addr_ref(send, recv);
+
+    if (compute_stream.is_capturing()) {
+      const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(compute_stream);
+      if (comm_att_gid != 0u && comm_att_gid != comp_gid) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot capture while this Comm's stream() is attached to another active capture");
+      }
+      StreamInternalAccess::validate_capture_addr_ref(compute_stream, send);
+      StreamInternalAccess::validate_capture_addr_ref(compute_stream, recv);
+      SelfCopyPlan sc{};
+      if (!inplace) {
+        const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
+        const detail::Interval iv_r = detail::Interval::make(recv, send_bytes);
+        if (iv_s.domain == iv_r.domain && iv_s.overlaps_same_domain(iv_r)) {
+          throw std::invalid_argument(
+              "Disjointness violation: overlapping intervals within the same address domain");
+        }
+        sc = prepare_self_copy(false, send, recv, 0u, 0u, send_bytes, name);
+        if (sc.needed && sc.edma_ops > kMaxGraphEdmaOps) {
+          throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
+        }
+      }
+      if (!inplace && sc.needed) {
+        if (comm_att_gid == comp_gid) {
+          StreamInternalAccess::join_comm_frontier_into_compute(compute_stream, comm_stream);
+        }
+        compute_stream.require_disjoint(send, send_bytes, recv, send_bytes);
+        compute_stream.edma_copy(sc.dst, sc.src, sc.bytes);
+      }
+    } else {
+      if (send.is_patched() || recv.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (comm_att_gid != 0u) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute while this Comm's stream() is attached to an active capture");
+      }
+      validate_collective_addrs(CommOpKind::AllReduce, send.addr, recv.addr, count, dtype, op,
+                                /*root=*/0u, /*require_registered=*/false);
+      if (!inplace) {
+        const SelfCopyPlan sc = prepare_self_copy(false, send, recv, 0u, 0u, send_bytes, name);
+        if (sc.needed && sc.edma_ops > 1023u) {
+          throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
+        }
+        if (sc.needed) {
+          compute_stream.wait(comm_stream.record());
+          compute_stream.edma_copy(sc.dst, sc.src, sc.bytes);
+        }
+      }
+    }
+
+    Event ev_fork = compute_stream.record();
+    comm_stream.wait(ev_fork);
+    dispatch_public_collective(self_sp, comm_stream, CommOpKind::AllReduce,
+                               recv, recv, count, dtype, op);
+    return comm_stream.record();
+  }
+
+  Event dispatch_async_broadcast(const std::shared_ptr<Impl>& self_sp,
+                                 Stream& compute_stream,
+                                 AddrRef buf,
+                                 size_t total_bytes,
+                                 uint32_t root) {
+    const char* name = "Comm::broadcast_async";
+    if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
+      throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
+    }
+    if (compute_stream.kind() != StreamKind::Compute) {
+      throw std::invalid_argument(std::string(name) + ": requires a Compute stream");
+    }
+    if (root >= world_size) {
+      throw std::invalid_argument("Comm::broadcast_async: root rank out of [0, world_size)");
+    }
+    if (total_bytes == 0u) return Event{};
+    if (total_bytes <= kSmallArMaxBytes) {
+      dispatch_public_collective(self_sp, compute_stream, CommOpKind::Broadcast,
+                                 buf, buf, total_bytes, DType::UINT8, ReduceOp::Sum, root);
+      return Event{};
+    }
+
+    validate_static_wqe_budget(CommOpKind::Broadcast, total_bytes, DType::UINT8, root);
+    const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
+    if (compute_stream.is_capturing()) {
+      const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(compute_stream);
+      if (comm_att_gid != 0u && comm_att_gid != comp_gid) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot capture while this Comm's stream() is attached to another active capture");
+      }
+      StreamInternalAccess::validate_capture_addr_ref(compute_stream, buf);
+    } else {
+      if (buf.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (comm_att_gid != 0u) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute while this Comm's stream() is attached to an active capture");
+      }
+      validate_collective_addrs(CommOpKind::Broadcast, buf.addr, buf.addr, total_bytes,
+                                DType::UINT8, ReduceOp::Sum, root, /*require_registered=*/false);
+    }
+
+    Event ev_fork = compute_stream.record();
+    comm_stream.wait(ev_fork);
+    dispatch_public_collective(self_sp, comm_stream, CommOpKind::Broadcast,
+                               buf, buf, total_bytes, DType::UINT8, ReduceOp::Sum, root);
+    return comm_stream.record();
+  }
+
+  Event dispatch_async_collective_v(const std::shared_ptr<Impl>& self_sp,
+                                    Stream& compute_stream,
+                                    CommOpKind kind,
+                                    AddrRef send,
+                                    AddrRef recv,
+                                    const size_t* send_bytes_in,
+                                    const size_t* recv_bytes_in,
+                                    const CommSliceArg* slice_arg,
+                                    DType dtype,
+                                    ReduceOp op) {
+    const char* name = comm_op_name(kind);
+    if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
+      throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
+    }
+    if (compute_stream.kind() != StreamKind::Compute) {
+      throw std::invalid_argument(std::string(name) + ": async variant requires a Compute stream");
+    }
+    size_t required_unit_bytes = 1u;
+    if (kind == CommOpKind::ReduceScatterV) {
+      if (dtype != DType::BF16 || op != ReduceOp::Sum) {
+        throw std::invalid_argument(
+            "Comm::reduce_scatter_v_async: hardware In-NIC reduction supports DType::BF16 SUM only");
+      }
+      required_unit_bytes = 2u;
+    }
+
+    const bool is_dynamic_slice = (slice_arg != nullptr && slice_arg->is_patched());
+    const size_t* eff_send = is_dynamic_slice ? slice_arg->max_send_bytes.data() : send_bytes_in;
+    const size_t* eff_recv = is_dynamic_slice ? slice_arg->max_recv_bytes.data() : recv_bytes_in;
+    if (!eff_send || !eff_recv) {
+      throw std::invalid_argument(std::string(name) + ": byte lengths pointer must be non-null");
+    }
+    if (is_dynamic_slice && slice_arg->world_size != world_size) {
+      throw std::invalid_argument(
+          std::string(name) + ": CommSliceArg world_size does not match Comm::world_size()");
+    }
+    if (required_unit_bytes > 1u) {
+      for (uint32_t r = 0u; r < world_size; ++r) {
+        if ((eff_send[r] % required_unit_bytes) != 0u ||
+            (eff_recv[r] % required_unit_bytes) != 0u) {
+          throw std::invalid_argument(
+              std::string(name) + ": byte lengths must be multiples of " +
+              std::to_string(required_unit_bytes));
+        }
+      }
+    }
+
+    size_t s_off[8]{}, s_len[8]{}, s_tot = 0u;
+    size_t r_off[8]{}, r_len[8]{}, r_tot = 0u;
+    detail::compute_var_byte_offsets(world_size, eff_send, 1u, s_off, s_len, s_tot, name);
+    detail::compute_var_byte_offsets(world_size, eff_recv, 1u, r_off, r_len, r_tot, name);
+
+    size_t send_bytes = 0u, recv_bytes = 0u;
+    size_t self_src_off = 0u, self_dst_off = 0u, self_copy_bytes = 0u;
+    bool is_canonical_inplace = false;
+    if (kind == CommOpKind::AllGatherV) {
+      send_bytes = s_len[rank];
+      recv_bytes = r_tot;
+      self_src_off = 0u;
+      self_dst_off = r_off[rank];
+      self_copy_bytes = s_len[rank];
+      is_canonical_inplace =
+          !is_dynamic_slice &&
+          (self_copy_bytes == 0u || same_addr_ref(send, checked_addr_add(recv, self_dst_off, name)));
+    } else if (kind == CommOpKind::ReduceScatterV) {
+      send_bytes = s_tot;
+      recv_bytes = r_len[rank];
+      self_src_off = s_off[rank];
+      self_dst_off = 0u;
+      self_copy_bytes = r_len[rank];
+      is_canonical_inplace =
+          !is_dynamic_slice &&
+          (self_copy_bytes == 0u || same_addr_ref(recv, checked_addr_add(send, self_src_off, name)));
+    } else {
+      if (eff_send[rank] != eff_recv[rank]) {
+        throw std::invalid_argument(
+            "Comm::all_to_all_v_async: send_bytes[rank] must equal recv_bytes[rank]");
+      }
+      send_bytes = s_tot;
+      recv_bytes = r_tot;
+      self_src_off = s_off[rank];
+      self_dst_off = r_off[rank];
+      self_copy_bytes = s_len[rank];
+      is_canonical_inplace = false;
+    }
+
+    validate_variable_wqe_budget(kind, eff_send, eff_recv);
+    const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
+
+    if (compute_stream.is_capturing()) {
+      const uint64_t comp_gid = StreamInternalAccess::capture_graph_id(compute_stream);
+      if (comm_att_gid != 0u && comm_att_gid != comp_gid) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot capture while this Comm's stream() is attached to another active capture");
+      }
+      StreamInternalAccess::validate_capture_addr_ref(compute_stream, send);
+      StreamInternalAccess::validate_capture_addr_ref(compute_stream, recv);
+      if (is_dynamic_slice) {
+        StreamInternalAccess::validate_capture_comm_slice_arg(
+            compute_stream, *slice_arg, world_size, required_unit_bytes);
+      }
+      if (!is_canonical_inplace && send_bytes > 0u && recv_bytes > 0u) {
+        const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
+        const detail::Interval iv_r = detail::Interval::make(recv, recv_bytes);
+        if (iv_s.domain == iv_r.domain && iv_s.overlaps_same_domain(iv_r)) {
+          throw std::invalid_argument(
+              "Disjointness violation: overlapping intervals within the same address domain");
+        }
+      }
+      SelfCopyPlan sc{};
+      if (!is_dynamic_slice && !is_canonical_inplace) {
+        sc = prepare_self_copy(false, send, recv, self_src_off, self_dst_off, self_copy_bytes, name);
+        if (sc.needed && sc.edma_ops > kMaxGraphEdmaOps) {
+          throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
+        }
+      }
+      if (is_dynamic_slice && self_copy_bytes > detail::kEdmaMaxLinearChunk) {
+        throw std::invalid_argument(
+            std::string(name) + ": dynamic self-copy exceeds single 1 GiB EDMA WD limit");
+      }
+
+      if (!is_canonical_inplace) {
+        const bool need_self = is_dynamic_slice ? (self_copy_bytes > 0u) : sc.needed;
+        if (need_self && comm_att_gid == comp_gid) {
+          StreamInternalAccess::join_comm_frontier_into_compute(compute_stream, comm_stream);
+        }
+        if (send_bytes > 0u && recv_bytes > 0u) {
+          compute_stream.require_disjoint(send, send_bytes, recv, recv_bytes);
+        }
+        if (is_dynamic_slice && self_copy_bytes > 0u) {
+          emit_linked_comm_self_copy(compute_stream, kind, send, recv, *slice_arg,
+                                     self_src_off, self_dst_off, self_copy_bytes);
+        } else if (sc.needed) {
+          compute_stream.edma_copy(sc.dst, sc.src, sc.bytes);
+        }
+      }
+    } else {
+      if (send.is_patched() || recv.is_patched() || is_dynamic_slice) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (comm_att_gid != 0u) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute while this Comm's stream() is attached to an active capture");
+      }
+      validate_collective_v_addrs(kind, send.addr, recv.addr, eff_send, eff_recv,
+                                  dtype, op, /*require_registered=*/false);
+      const SelfCopyPlan sc = prepare_self_copy(
+          is_canonical_inplace, send, recv, self_src_off, self_dst_off, self_copy_bytes, name);
+      if (sc.needed && sc.edma_ops > 1023u) {
+        throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
+      }
+      if (sc.needed) {
+        compute_stream.wait(comm_stream.record());
+        compute_stream.edma_copy(sc.dst, sc.src, sc.bytes);
+      }
+    }
+
+    Event ev_fork = compute_stream.record();
+    comm_stream.wait(ev_fork);
+    dispatch_public_collective_v(self_sp, comm_stream, kind, send, recv,
+                                 send_bytes_in, recv_bytes_in, slice_arg, dtype, op);
+    return comm_stream.record();
   }
 };
 
@@ -2745,23 +3067,23 @@ void Comm::reduce_scatter(Stream& stream, AddrRef send, AddrRef recv,
 }
 
 void Comm::all_gather(Stream& stream, AddrRef send, AddrRef recv,
-                      size_t send_count, DType dtype) {
+                      size_t send_bytes) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective(impl_, stream, CommOpKind::AllGather,
-                                    send, recv, send_count, dtype, ReduceOp::Sum);
+                                    send, recv, send_bytes, DType::UINT8, ReduceOp::Sum);
 }
 
 void Comm::all_to_all(Stream& stream, AddrRef send, AddrRef recv,
-                      size_t chunk_count, DType dtype) {
+                      size_t chunk_bytes) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective(impl_, stream, CommOpKind::AllToAll,
-                                    send, recv, chunk_count, dtype, ReduceOp::Sum);
+                                    send, recv, chunk_bytes, DType::UINT8, ReduceOp::Sum);
 }
 
-void Comm::broadcast(Stream& stream, AddrRef buf, size_t count, DType dtype, uint32_t root) {
+void Comm::broadcast(Stream& stream, AddrRef buf, size_t total_bytes, uint32_t root) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   impl_->dispatch_public_collective(impl_, stream, CommOpKind::Broadcast,
-                                    buf, buf, count, dtype, ReduceOp::Sum, root);
+                                    buf, buf, total_bytes, DType::UINT8, ReduceOp::Sum, root);
 }
 
 void Comm::all_gather_v(Stream& stream, AddrRef send, AddrRef recv,
@@ -2811,6 +3133,70 @@ void Comm::all_to_all_v(Stream& stream, AddrRef send, AddrRef recv,
                                       send, recv, slices.max_send_bytes.data(),
                                       slices.max_recv_bytes.data(), &slices,
                                       DType::UINT8, ReduceOp::Sum);
+}
+
+Event Comm::all_reduce_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                             size_t count, DType dtype, ReduceOp op,
+                             bool force_comm_stream) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_all_reduce(
+      impl_, compute_stream, send, recv, count, dtype, op, force_comm_stream);
+}
+
+Event Comm::broadcast_async(Stream& compute_stream, AddrRef buf,
+                            size_t total_bytes, uint32_t root) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_broadcast(impl_, compute_stream, buf, total_bytes, root);
+}
+
+Event Comm::all_gather_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                               const size_t* byte_counts) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::AllGatherV, send, recv,
+      byte_counts, byte_counts, nullptr, DType::UINT8, ReduceOp::Sum);
+}
+
+Event Comm::all_gather_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                               const CommSliceArg& slices) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::AllGatherV, send, recv,
+      slices.max_send_bytes.data(), slices.max_recv_bytes.data(), &slices,
+      DType::UINT8, ReduceOp::Sum);
+}
+
+Event Comm::reduce_scatter_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                                   const size_t* recv_bytes, DType dtype, ReduceOp op) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::ReduceScatterV, send, recv,
+      recv_bytes, recv_bytes, nullptr, dtype, op);
+}
+
+Event Comm::reduce_scatter_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                                   const CommSliceArg& slices, DType dtype, ReduceOp op) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::ReduceScatterV, send, recv,
+      slices.max_send_bytes.data(), slices.max_recv_bytes.data(), &slices, dtype, op);
+}
+
+Event Comm::all_to_all_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                               const size_t* send_bytes, const size_t* recv_bytes) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::AllToAllV, send, recv,
+      send_bytes, recv_bytes, nullptr, DType::UINT8, ReduceOp::Sum);
+}
+
+Event Comm::all_to_all_v_async(Stream& compute_stream, AddrRef send, AddrRef recv,
+                               const CommSliceArg& slices) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_async_collective_v(
+      impl_, compute_stream, CommOpKind::AllToAllV, send, recv,
+      slices.max_send_bytes.data(), slices.max_recv_bytes.data(), &slices,
+      DType::UINT8, ReduceOp::Sum);
 }
 
 CommStats Comm::stats() const {

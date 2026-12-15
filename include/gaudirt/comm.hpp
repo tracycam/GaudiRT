@@ -121,32 +121,29 @@ class Comm {
                       DType dtype = DType::BF16,
                       ReduceOp op = ReduceOp::Sum);
 
-  // AllGather (`send` holds `send_count` elements; `recv` receives `world_size * send_count`
-  // elements ordered by rank). Dtype-agnostic across all GaudiRT DTypes.
-  // Supports canonical in-place (send == recv + rank * send_count * elem_bytes) on Compute
-  // & comm.stream(), or disjoint out-of-place on Compute streams (Eager & Capture).
+  // AllGather (`send` holds `send_bytes` bytes; `recv` receives `world_size * send_bytes`
+  // bytes ordered by rank). Pure byte transport; supports canonical in-place
+  // (`send == recv + rank * send_bytes`) on Compute & comm.stream(), or disjoint out-of-place
+  // on Compute streams (Eager & Capture).
   void all_gather(Stream& stream,
                   AddrRef send,
                   AddrRef recv,
-                  size_t send_count,
-                  DType dtype = DType::BF16);
+                  size_t send_bytes);
 
-  // AllToAll (`send` and `recv` each hold `world_size * chunk_count` elements; rank r sends
-  // chunk p to peer p's slot r). Dtype-agnostic; requires disjoint out-of-place send != recv
-  // on a Compute stream (Eager & Capture; self-chunk copied via Compute EDMA).
+  // AllToAll (`send` and `recv` each hold `world_size * chunk_bytes` bytes; rank r sends
+  // chunk p to peer p's slot r). Pure byte transport; requires disjoint out-of-place
+  // `send != recv` on a Compute stream (Eager & Capture; self-chunk copied via Compute EDMA).
   void all_to_all(Stream& stream,
                   AddrRef send,
                   AddrRef recv,
-                  size_t chunk_count,
-                  DType dtype = DType::BF16);
+                  size_t chunk_bytes);
 
-  // Broadcast (`root` rank sends `count` elements at `buf` to all peers `p != root` into
-  // their `buf`). Dtype-agnostic across all GaudiRT DTypes; works on Compute streams and
-  // comm.stream() in both Eager and Capture (including PatchSlot hot-patching).
+  // Broadcast (`root` rank sends `total_bytes` bytes at `buf` to all peers `p != root` into
+  // their `buf`). Pure byte transport; works on Compute streams and comm.stream() in both
+  // Eager and Capture (including PatchSlot hot-patching).
   void broadcast(Stream& stream,
                  AddrRef buf,
-                 size_t count,
-                 DType dtype = DType::BF16,
+                 size_t total_bytes,
                  uint32_t root = 0);
 
   // Descriptor-driven variable-length AllGatherV (pure byte transport; zero max-size padding):
@@ -193,6 +190,58 @@ class Comm {
                     AddrRef send,
                     AddrRef recv,
                     const CommSliceArg& slices);
+
+  // Single-source L1 async Fork-Join collectives (Eager & Capture, including CommSliceArg):
+  //   Owns transport selection (e.g. Direct-Inbox vs comm.stream()), local static or
+  //   CommSlice-linked dynamic self-copy on `compute_stream`, Compute -> Comm hardware Fork,
+  //   and peer RDMA on `comm.stream()`.
+  //   Returns a valid Comm Join Event when work runs on `comm.stream()` (caller calls
+  //   `compute_stream.wait(ev)` before consuming results), or an invalid Event when L1
+  //   executed directly on `compute_stream` (no cross-stream join required).
+  Event all_reduce_async(Stream& compute_stream,
+                         AddrRef send,
+                         AddrRef recv,
+                         size_t count,
+                         DType dtype = DType::BF16,
+                         ReduceOp op = ReduceOp::Sum,
+                         bool force_comm_stream = false);
+
+  Event broadcast_async(Stream& compute_stream,
+                        AddrRef buf,
+                        size_t total_bytes,
+                        uint32_t root = 0);
+
+  Event all_gather_v_async(Stream& compute_stream,
+                           AddrRef send,
+                           AddrRef recv,
+                           const size_t* byte_counts);
+  Event all_gather_v_async(Stream& compute_stream,
+                           AddrRef send,
+                           AddrRef recv,
+                           const CommSliceArg& slices);
+
+  Event reduce_scatter_v_async(Stream& compute_stream,
+                               AddrRef send,
+                               AddrRef recv,
+                               const size_t* recv_bytes,
+                               DType dtype = DType::BF16,
+                               ReduceOp op = ReduceOp::Sum);
+  Event reduce_scatter_v_async(Stream& compute_stream,
+                               AddrRef send,
+                               AddrRef recv,
+                               const CommSliceArg& slices,
+                               DType dtype = DType::BF16,
+                               ReduceOp op = ReduceOp::Sum);
+
+  Event all_to_all_v_async(Stream& compute_stream,
+                           AddrRef send,
+                           AddrRef recv,
+                           const size_t* send_bytes,
+                           const size_t* recv_bytes);
+  Event all_to_all_v_async(Stream& compute_stream,
+                           AddrRef send,
+                           AddrRef recv,
+                           const CommSliceArg& slices);
 
   CommStats stats() const;
   void reset_stats();
