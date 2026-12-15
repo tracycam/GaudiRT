@@ -570,18 +570,19 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     if (is_mxfp4) {
       lp.srfs = {SrfArg(v_start), SrfArg(v_cnt), SrfArg(1u)};
       stream.tpc(*k_deq,
-                 {make_mxfp4_weight_desc(w_q, N, Kdim, E, true),
-                  TensorDesc::read(w_sc, DType::UINT8, {N, Kdim / 32u, E}),
+                 {make_mxfp4_weight_desc(w_q, N, Kdim, E, true).with_dynamic_unknown_bytes(),
+                  TensorDesc::read(w_sc, DType::UINT8, {N, Kdim / 32u, E}).with_dynamic_unknown_bytes(),
                   TensorDesc::read(ws_mme_tile_exp, DType::INT32, {V_max + 2u}),
-                  TensorDesc::read(tile_flags, DType::INT32, {flags_stride, E}),
+                  TensorDesc::read(tile_flags, DType::INT32, {flags_stride, E}).with_dynamic_unknown_bytes(),
                   TensorDesc::write(dst_w, DType::FP8_143, {N, Kdim, v_cnt}),
                   TensorDesc::write(dst_ce, DType::FP32, {N, v_cnt})},
                  lp);
     } else {
       lp.srfs = {SrfArg(v_start), SrfArg(v_cnt)};
       stream.tpc(*k_deq,
-                 {TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E}),
-                  TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E}),
+                 {TensorDesc::read(w_q, DType::FP8_143, {N, Kdim, E}).with_dynamic_unknown_bytes(),
+                  TensorDesc::read(w_sc, DType::FP32, {div_ceil(N, 128u), div_ceil(Kdim, 128u), E})
+                      .with_dynamic_unknown_bytes(),
                   TensorDesc::read(ws_mme_tile_exp, DType::INT32, {V_max + 2u}),
                   TensorDesc::write(dst_w, DType::FP8_143, {N, Kdim, v_cnt}),
                   TensorDesc::write(dst_ce, DType::FP32, {N, v_cnt})},

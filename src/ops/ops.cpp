@@ -1066,8 +1066,12 @@ void quantized_embedding_gather(Stream& stream, KernelCache& cache,
     stream.require_disjoint(out, p.out_bytes, scale, p.scale_bytes);
   }
 
+  // Table rows are gathered indirectly via runtime indices (including OOB skips);
+  // mark backing table/scale descriptors DynamicUnknown so profiler HBM stats
+  // never equate full-table capacity with dynamic traffic.
   const TensorDesc w_desc = TensorDesc::read(
-      weight, p.weight_dtype, {p.row_elems_w, p.slab_rows, p.num_slabs});
+      weight, p.weight_dtype, {p.row_elems_w, p.slab_rows, p.num_slabs})
+      .with_dynamic_unknown_bytes();
   const TensorDesc idx_desc = cfg.indices_are_i64
       ? TensorDesc::read(indices, DType::INT32, {2u, cfg.num_indices})
       : TensorDesc::read(indices, DType::INT32, {cfg.num_indices});
@@ -1099,7 +1103,8 @@ void quantized_embedding_gather(Stream& stream, KernelCache& cache,
     stream.tpc(kern, {w_desc, idx_desc, o_desc}, lp);
   } else {
     const TensorDesc s_desc = TensorDesc::read(
-        scale, DType::UINT8, {p.row_elems_s, p.slab_rows, p.num_slabs});
+        scale, DType::UINT8, {p.row_elems_s, p.slab_rows, p.num_slabs})
+        .with_dynamic_unknown_bytes();
     const char* aot_name = "common/quantized_embedding_gather_mxfp4";
     if (cfg.mode == TableQuantMode::FP8_E4M3_UE8M0) {
       aot_name = "common/quantized_embedding_gather_fp8";
