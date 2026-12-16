@@ -1085,23 +1085,18 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
     const uint32_t sb = (b_chunk > 1u) ? static_cast<uint32_t>(sb64) : 0u;
     const uint32_t sc = (b_chunk > 1u) ? static_cast<uint32_t>(sc64) : 0u;
 
-    // Dual-core batch-split parameters: when b_chunk >= 2 and per-batch tiles are odd,
-    // assigning even batches (0,2,...) to MME0 and odd batches (1,3,...) to MME1
-    // eliminates Core 1 idle bubbles and avoids duplicate operand reads across cores.
+    // Dual-core contiguous 50/50 batch-split: MME0 handles [0, b0_cnt) and MME1 handles
+    // [b0_cnt, b_chunk) with native 1x batch stride (preserves HBM/L2 sequential locality
+    // and never overflows 32-bit 2*stride when stride > UINT32_MAX / 2).
     const uint32_t b0_cnt = (b_chunk + 1u) / 2u;
-    const uint32_t b1_cnt = b_chunk / 2u;
-    const bool can_split_batch =
-        (b_chunk >= 2u) &&
-        (b0_cnt <= 1u ||
-         (sa64 <= UINT32_MAX / 2ull &&
-          sb64 <= UINT32_MAX / 2ull &&
-          sc64 <= UINT32_MAX / 2ull));
-    const uint32_t sa_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sa64) : 0u;
-    const uint32_t sb_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sb64) : 0u;
-    const uint32_t sc_ev = (b0_cnt > 1u) ? static_cast<uint32_t>(2ull * sc64) : 0u;
-    const uint32_t sa_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sa64) : 0u;
-    const uint32_t sb_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sb64) : 0u;
-    const uint32_t sc_od = (b1_cnt > 1u) ? static_cast<uint32_t>(2ull * sc64) : 0u;
+    const uint32_t b1_cnt = b_chunk - b0_cnt;
+    const bool can_split_batch = (b_chunk >= 2u);
+    const uint32_t sa_b0 = (b0_cnt > 1u) ? sa : 0u;
+    const uint32_t sb_b0 = (b0_cnt > 1u) ? sb : 0u;
+    const uint32_t sc_b0 = (b0_cnt > 1u) ? sc : 0u;
+    const uint32_t sa_b1 = (b1_cnt > 1u) ? sa : 0u;
+    const uint32_t sb_b1 = (b1_cnt > 1u) ? sb : 0u;
+    const uint32_t sc_b1 = (b1_cnt > 1u) ? sc : 0u;
 
     // Emit a pair of core plans, optionally K-chunked with on-chip EU FP32
     // accumulation when K exceeds single-SB capacity and SB reuse is active.
@@ -1190,19 +1185,19 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
 
     auto emit_batch_split = [&](CoreTilePlan c0) {
       c0.batch_count = b0_cnt;
-      c0.stride_a = sa_ev;
-      c0.stride_b = sb_ev;
-      c0.stride_c = sc_ev;
+      c0.stride_a = sa_b0;
+      c0.stride_b = sb_b0;
+      c0.stride_c = sc_b0;
       c0.active = true;
 
       CoreTilePlan c1 = c0;
-      c1.addr_a += sa64 * in_bytes;
-      c1.addr_b += sb64 * in_bytes;
-      c1.addr_c += sc64 * out_bytes;
+      c1.addr_a += static_cast<uint64_t>(b0_cnt) * sa64 * in_bytes;
+      c1.addr_b += static_cast<uint64_t>(b0_cnt) * sb64 * in_bytes;
+      c1.addr_c += static_cast<uint64_t>(b0_cnt) * sc64 * out_bytes;
       c1.batch_count = b1_cnt;
-      c1.stride_a = sa_od;
-      c1.stride_b = sb_od;
-      c1.stride_c = sc_od;
+      c1.stride_a = sa_b1;
+      c1.stride_b = sb_b1;
+      c1.stride_c = sc_b1;
       c1.active = (b1_cnt > 0u);
       emit_pair(c0, c1);
     };
@@ -1399,13 +1394,20 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
           }
         }
       } else {
-        // Multi N-tile: when total_n_tiles is odd and batch-splitting reduces worst-core
-        // tile count, assign even batches to MME0 and odd batches to MME1 so each core
-        // sweeps all consecutive N-tiles with A-SB reuse (100% dual-core balance on N=1536!).
+        // Multi N-tile: use contiguous 50/50 batch-split across MME0/MME1 when:
+        //   (a) total_n_tiles is odd and batch-splitting reduces worst-core tile-batches, OR
+        //   (b) total_n_tiles == 2 with a narrow partial tail (<= tile_n/2), even b_chunk,
+        //       and distinct A per batch (eliminates asymmetric tail bubble & halves A reads).
+        const uint32_t tail_n = p.N % geo.tile_n;
+        const bool narrow_two_tile_tail =
+            (total_n_tiles == 2u) && (tail_n > 0u) && (tail_n <= geo.tile_n / 2u) &&
+            ((b_chunk % 2u) == 0u) && (sa64 > 0u);
         const bool use_batch_split_n =
-            can_split_batch && (total_n_tiles % 2u == 1u) &&
-            (static_cast<uint64_t>(total_n_tiles) * b0_cnt <
-             static_cast<uint64_t>((total_n_tiles + 1u) / 2u) * b_chunk);
+            can_split_batch &&
+            (((total_n_tiles % 2u == 1u) &&
+              (static_cast<uint64_t>(total_n_tiles) * b0_cnt <
+               static_cast<uint64_t>((total_n_tiles + 1u) / 2u) * b_chunk)) ||
+             narrow_two_tile_tail);
 
         for (uint32_t m0 = 0; m0 < p.M; m0 += geo.tile_m) {
           const uint32_t tm = std::min(geo.tile_m, p.M - m0);
