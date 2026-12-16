@@ -22,10 +22,11 @@
 
 namespace gaudirt::detail {
 
-// Published Gaudi2 (HL-225) physical hardware ceilings for roofline normalization.
-inline constexpr double kGaudi2PeakBf16Tflops = 432.0;
-inline constexpr double kGaudi2PeakFp8Tflops = 865.0;
-inline constexpr double kGaudi2PeakHbmGbps = 2450.0;
+// Published Gaudi2 physical hardware ceilings derived from HardwareSpec (single truth).
+inline constexpr HardwareSpec kGaudi2HwSpec = HardwareSpec::gaudi2();
+inline constexpr double kGaudi2PeakBf16Tflops = kGaudi2HwSpec.mme_bf16_peak_flops_per_sec * 1e-12;
+inline constexpr double kGaudi2PeakFp8Tflops  = kGaudi2HwSpec.mme_fp8_peak_flops_per_sec * 1e-12;
+inline constexpr double kGaudi2PeakHbmGbps    = kGaudi2HwSpec.hbm_peak_bytes_per_sec * 1e-9;
 
 struct HwWorkMetrics {
   uint64_t bf16_flops = 0;

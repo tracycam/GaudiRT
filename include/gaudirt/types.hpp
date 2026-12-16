@@ -221,4 +221,37 @@ struct CoreRange {
   }
 };
 
+// Published physical ASIC hardware ceilings (single source of truth for both
+// roofline metrology and execution planners; strictly separated from measured
+// kernel efficiency factors and algorithm necessary work).
+struct HardwareSpec {
+  uint32_t tpc_cores = 24u;
+  uint32_t mme_cores = 2u;
+  uint32_t mme_native_m = 64u;
+  uint32_t tpc_vpu_fp32_fma_per_cycle = 64u;   // 256B VRF = 64 FP32 FMAs/cycle/core
+  uint32_t tpc_vpu_bf16_fma_per_cycle = 128u;  // 256B VRF = 128 BF16 FMAs/cycle/core
+  uint32_t tpc_vpu_fp8_fma_per_cycle  = 256u;  // 256B VRF = 256 FP8 FMAs/cycle/core
+  double tpc_clock_hz = 2.0e9;
+  double hbm_peak_bytes_per_sec = 2450.0e9;
+  double sram_peak_bytes_per_sec = 3072.0e9;   // 24 TPC aggregate on-chip SRAM BW ceiling
+  double mme_bf16_peak_flops_per_sec = 432.0e12;
+  double mme_fp8_peak_flops_per_sec  = 865.0e12;
+  size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull;
+
+  constexpr double vpu_fp32_peak_flops_per_sec() const noexcept {
+    return static_cast<double>(tpc_cores) * tpc_vpu_fp32_fma_per_cycle * 2.0 * tpc_clock_hz;
+  }
+  constexpr double vpu_bf16_peak_flops_per_sec() const noexcept {
+    return static_cast<double>(tpc_cores) * tpc_vpu_bf16_fma_per_cycle * 2.0 * tpc_clock_hz;
+  }
+  constexpr double vpu_fp8_peak_flops_per_sec() const noexcept {
+    return static_cast<double>(tpc_cores) * tpc_vpu_fp8_fma_per_cycle * 2.0 * tpc_clock_hz;
+  }
+  constexpr double tpc_core_cycles_per_sec() const noexcept {
+    return static_cast<double>(tpc_cores) * tpc_clock_hz;
+  }
+
+  static constexpr HardwareSpec gaudi2() noexcept { return HardwareSpec{}; }
+};
+
 }  // namespace gaudirt

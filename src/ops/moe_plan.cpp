@@ -28,22 +28,86 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
   return (a + b - 1u) / b;
 }
 
-// Gaudi2 (HL-225) physical roofline constants for MoE execution-mode & tile-height planning
-// (24 TPC cores @ 2.0 GHz, 2 MME systolic arrays, 2450 GB/s HBM2E).
-constexpr double kGaudi2HbmEffBytesPerSec = 1.60e12;
-constexpr double kGaudi2SramTpcBytesPerSec = 1.80e12;
-constexpr double kGaudi2MmeBf16FlopsPerSec = 432.0e12;
-constexpr double kGaudi2MmeFp8FlopsPerSec = 865.0e12;
-constexpr double kGaudi2MmeNativeM = 64.0;
-constexpr double kGaudi2VpuBf16FlopsPerSec = 1.15e12;
-constexpr double kGaudi2VpuFp8FlopsPerSec = 1.15e12;
-constexpr double kGaudi2VpuMxfp4FlopsPerSec = 1.80e12;
-constexpr double kGaudi2MmeBf16WeightElemsPerSec = 0.40e12;
-constexpr double kGaudi2MmeFp8DeqElemsPerSec = 0.18e12;
-constexpr double kGaudi2MmeMxfp4DeqElemsPerSec = 0.27e12;
-constexpr double kGaudi2VpuBaseOverheadSec = 25.0e-6;
-constexpr double kGaudi2MmeBaseOverheadSec = 35.0e-6;
-constexpr double kGaudi2MmePerChunkOverheadSec = 4.0e-6;
+// Pure algorithm necessary work for a routed MoE layer (zero hardware constants).
+struct MoeAlgorithmWork {
+  double mu = 0.0;                  // Expected routed pairs per expert: (T * top_k) / E_total
+  double p_active = 0.0;            // Probability an expert receives >= 1 token pair
+  double active_experts = 0.0;      // Expected active local experts: E_local * p_active
+  double local_pairs = 0.0;         // Expected local routed pairs: E_local * mu
+  double expert_weight_elems = 0.0; // 3 * H * I weights per expert
+  double expert_weight_bytes = 0.0; // Stored weight + scale bytes per expert
+  double per_pair_flops = 0.0;      // 6 * H * I FLOPs per routed (token, expert) pair
+  double sram_row_bytes = 0.0;      // Per-row SRAM activation/output transfer volume in HybridMme
+};
+
+MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
+                                            uint32_t local_e,
+                                            uint32_t max_pairs,
+                                            bool uses_fp8_mme) noexcept {
+  MoeAlgorithmWork w{};
+  const double h = static_cast<double>(cfg.hidden_dim);
+  const double inter = static_cast<double>(cfg.inter_dim);
+  const double e_tot = static_cast<double>(cfg.num_experts);
+  const double e_loc = static_cast<double>(local_e);
+  const double k = static_cast<double>(cfg.top_k);
+  const double t = static_cast<double>(cfg.num_tokens);
+
+  w.mu = static_cast<double>(max_pairs) / e_tot;
+  w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::pow(1.0 - k / e_tot, t));
+  w.active_experts = e_loc * w.p_active;
+  w.local_pairs = e_loc * w.mu;
+  w.expert_weight_elems = 3.0 * h * inter;
+  if (cfg.quant_mode == MoeQuantMode::BF16) {
+    w.expert_weight_bytes = w.expert_weight_elems * 2.0;
+  } else if (cfg.quant_mode == MoeQuantMode::BlockFP8_128) {
+    const double n_blocks = std::ceil(2.0 * inter / 128.0) * std::ceil(h / 128.0) +
+                            std::ceil(h / 128.0) * std::ceil(inter / 128.0);
+    w.expert_weight_bytes = w.expert_weight_elems * 1.0 + 4.0 * n_blocks;
+  } else {
+    w.expert_weight_bytes = w.expert_weight_elems * 0.5 + w.expert_weight_elems / 32.0;
+  }
+  w.per_pair_flops = 6.0 * h * inter;
+  const double act_b = uses_fp8_mme ? 1.0 : 2.0;
+  w.sram_row_bytes = h * act_b + 2.0 * inter * 4.0 + inter * act_b + h * 4.0;
+  return w;
+}
+
+// Effective kernel-level hardware throughput strictly derived from (HardwareSpec x KernelEfficiency).
+struct MoeEffectiveHardware {
+  double hbm_eff_bytes_per_sec = 0.0;
+  double sram_eff_bytes_per_sec = 0.0;
+  double vpu_eff_flops_per_sec = 0.0;
+  double mme_peak_flops_per_sec = 0.0;
+  double mme_native_m = 64.0;
+  double mme_weight_elems_per_sec = 0.0;
+};
+
+MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
+                                               bool uses_fp8_mme,
+                                               const HardwareSpec& hw,
+                                               const MoeKernelEfficiency& eff) noexcept {
+  MoeEffectiveHardware e{};
+  e.hbm_eff_bytes_per_sec = std::max(1.0, hw.hbm_peak_bytes_per_sec * eff.hbm_stream_eff);
+  e.sram_eff_bytes_per_sec = std::max(1.0, hw.sram_peak_bytes_per_sec * eff.sram_stream_eff);
+  const double vpu_eff = (cfg.quant_mode == MoeQuantMode::MXFP4)
+                             ? eff.vpu_mxfp4_acc_eff
+                             : eff.vpu_fp32_acc_eff;
+  e.vpu_eff_flops_per_sec = std::max(1.0, hw.vpu_fp32_peak_flops_per_sec() * vpu_eff);
+  e.mme_peak_flops_per_sec = std::max(
+      1.0, uses_fp8_mme ? hw.mme_fp8_peak_flops_per_sec : hw.mme_bf16_peak_flops_per_sec);
+  e.mme_native_m = std::max(1.0, static_cast<double>(hw.mme_native_m));
+  if (cfg.quant_mode == MoeQuantMode::MXFP4) {
+    e.mme_weight_elems_per_sec =
+        std::max(1.0, hw.tpc_core_cycles_per_sec() * eff.mme_mxfp4_deq_elems_per_core_cycle);
+  } else if (cfg.quant_mode == MoeQuantMode::BlockFP8_128) {
+    e.mme_weight_elems_per_sec =
+        std::max(1.0, hw.tpc_core_cycles_per_sec() * eff.mme_fp8_deq_elems_per_core_cycle);
+  } else {
+    e.mme_weight_elems_per_sec =
+        std::max(1.0, (hw.hbm_peak_bytes_per_sec * eff.mme_bf16_weight_hbm_eff) / 2.0);
+  }
+  return e;
+}
 
 struct PoissonTileStats {
   double expected_vtiles = 0.0;   // E[ceil(X / m)] for X ~ Poisson(mu), X >= 1
@@ -89,61 +153,33 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
                                         uint32_t local_e,
                                         uint32_t max_pairs,
                                         bool uses_fp8_mme,
-                                        bool mme_dims_aligned) noexcept {
+                                        bool mme_dims_aligned,
+                                        const HardwareSpec& hw,
+                                        const MoeKernelEfficiency& eff) noexcept {
   MoeRooflineChoice res{};
-  const double h = static_cast<double>(cfg.hidden_dim);
-  const double inter = static_cast<double>(cfg.inter_dim);
-  const double e_tot = static_cast<double>(cfg.num_experts);
+  const MoeAlgorithmWork work = compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
+  const MoeEffectiveHardware eh = derive_effective_hardware(cfg, uses_fp8_mme, hw, eff);
   const double e_loc = static_cast<double>(local_e);
-  const double k = static_cast<double>(cfg.top_k);
-  const double t = static_cast<double>(cfg.num_tokens);
-  const double mu = static_cast<double>(max_pairs) / e_tot;
-  const double p_act =
-      (k >= e_tot) ? 1.0 : (1.0 - std::pow(1.0 - k / e_tot, t));
-  const double w_elems = 3.0 * h * inter;
-  const double w_bytes = (cfg.quant_mode == MoeQuantMode::BF16)
-                             ? (w_elems * 2.0)
-                             : ((cfg.quant_mode == MoeQuantMode::BlockFP8_128)
-                                    ? (w_elems * 1.0 +
-                                       4.0 * (std::ceil(2.0 * inter / 128.0) * std::ceil(h / 128.0) +
-                                              std::ceil(h / 128.0) * std::ceil(inter / 128.0)))
-                                    : (w_elems * 0.5 + w_elems / 32.0));
-  const double vpu_flops = (cfg.quant_mode == MoeQuantMode::MXFP4)
-                               ? kGaudi2VpuMxfp4FlopsPerSec
-                               : ((cfg.quant_mode == MoeQuantMode::BlockFP8_128)
-                                      ? kGaudi2VpuFp8FlopsPerSec
-                                      : kGaudi2VpuBf16FlopsPerSec);
-  const double mme_peak = uses_fp8_mme ? kGaudi2MmeFp8FlopsPerSec : kGaudi2MmeBf16FlopsPerSec;
-  const double mme_w_rate = (cfg.quant_mode == MoeQuantMode::MXFP4)
-                                ? kGaudi2MmeMxfp4DeqElemsPerSec
-                                : ((cfg.quant_mode == MoeQuantMode::BlockFP8_128)
-                                       ? kGaudi2MmeFp8DeqElemsPerSec
-                                       : kGaudi2MmeBf16WeightElemsPerSec);
 
   // 1. VPU streaming physical cost: active experts stream weights once + exact-pair VPU MACs.
-  const double e_act = e_loc * p_act;
-  const double p_loc = e_loc * mu;
-  const double vpu_w_s = (e_act * w_bytes) / kGaudi2HbmEffBytesPerSec;
-  const double vpu_cmp_s = (p_loc * 6.0 * h * inter) / vpu_flops;
+  const double vpu_w_s = (work.active_experts * work.expert_weight_bytes) / eh.hbm_eff_bytes_per_sec;
+  const double vpu_cmp_s = (work.local_pairs * work.per_pair_flops) / eh.vpu_eff_flops_per_sec;
   res.est_vpu_sec = std::max(vpu_w_s, vpu_cmp_s) +
-                    0.35 * std::min(vpu_w_s, vpu_cmp_s) +
-                    kGaudi2VpuBaseOverheadSec;
+                    eff.vpu_overlap_penalty * std::min(vpu_w_s, vpu_cmp_s) +
+                    eff.vpu_launch_overhead_sec;
 
-  // 2. HybridMme physical cost across legal Gaudi2 M-height candidates.
+  // 2. HybridMme physical cost across legal M-height candidates.
   uint32_t cands[16] = {16u, 32u, 64u, 96u, 128u, 192u, 256u, 320u, 384u, 512u};
   size_t n_cands = uses_fp8_mme ? 10u : 5u;
-  if (uses_fp8_mme && mu > 384.0) {
+  if (uses_fp8_mme && work.mu > 384.0) {
     const uint32_t ext_m = align_up_u32(
-        static_cast<uint32_t>(mu + 3.0 * std::sqrt(mu)), 64u);
+        static_cast<uint32_t>(work.mu + 3.0 * std::sqrt(work.mu)), hw.mme_native_m);
     if (ext_m > 512u) cands[n_cands++] = ext_m;
   }
 
   const double chunk_overhead =
-      kGaudi2MmeBaseOverheadSec +
-      kGaudi2MmePerChunkOverheadSec * static_cast<double>(div_ceil_u32(local_e, 16u));
-  const double sram_row_b =
-      h * (uses_fp8_mme ? 1.0 : 2.0) + 2.0 * inter * 4.0 +
-      inter * (uses_fp8_mme ? 1.0 : 2.0) + h * 4.0;
+      eff.mme_base_overhead_sec +
+      eff.mme_per_chunk_overhead_sec * static_cast<double>(div_ceil_u32(local_e, 16u));
 
   double best_t = std::numeric_limits<double>::infinity();
   uint32_t best_m = std::min(16u, max_pairs);
@@ -151,7 +187,7 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
     const uint32_t raw_m = cands[ci];
     if (raw_m > max_pairs && ci > 0u) continue;
     const uint32_t m_eff = std::min(raw_m, max_pairs);
-    const PoissonTileStats ps = poisson_tile_stats(mu, m_eff);
+    const PoissonTileStats ps = poisson_tile_stats(work.mu, m_eff);
     double vtiles = 0.0;
     double ovf_s = 0.0;
     if (uses_fp8_mme) {
@@ -159,16 +195,17 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
     } else {
       // BF16 executes chunked expert batches; a chunk skips only if all experts in the chunk are empty.
       const uint32_t b_chk = std::min(16u, local_e);
-      const double p_chk = 1.0 - std::pow(1.0 - p_act, static_cast<double>(b_chk));
+      const double p_chk = 1.0 - std::pow(1.0 - work.p_active, static_cast<double>(b_chk));
       vtiles = e_loc * p_chk;
-      ovf_s = (e_loc * ps.expected_overflow * 6.0 * h * inter) / vpu_flops;
+      ovf_s = (e_loc * ps.expected_overflow * work.per_pair_flops) / eh.vpu_eff_flops_per_sec;
     }
-    const double w_stage_s = (vtiles * w_elems) / mme_w_rate;
-    const double geom_eff = std::min(1.0, static_cast<double>(m_eff) / kGaudi2MmeNativeM);
+    const double w_stage_s = (vtiles * work.expert_weight_elems) / eh.mme_weight_elems_per_sec;
+    const double geom_eff = std::min(1.0, static_cast<double>(m_eff) / eh.mme_native_m);
     const double mme_cmp_s =
-        (vtiles * 6.0 * static_cast<double>(m_eff) * h * inter) / (mme_peak * geom_eff);
+        (vtiles * static_cast<double>(m_eff) * work.per_pair_flops) /
+        (eh.mme_peak_flops_per_sec * geom_eff);
     const double tpc_act_s =
-        (vtiles * static_cast<double>(m_eff) * sram_row_b) / kGaudi2SramTpcBytesPerSec;
+        (vtiles * static_cast<double>(m_eff) * work.sram_row_bytes) / eh.sram_eff_bytes_per_sec;
     const double t_mme = std::max(w_stage_s, mme_cmp_s) + tpc_act_s + ovf_s + chunk_overhead;
     if (t_mme < best_t) {
       best_t = t_mme;
@@ -494,6 +531,21 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 }  // namespace
 
 MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
+  HardwareSpec hw = HardwareSpec::gaudi2();
+  hw.sram_capacity_bytes = sram_capacity_bytes;
+  return plan(cfg, hw, MoeKernelEfficiency{});
+}
+
+MoePlan MoePlan::plan(const MoeConfig& cfg,
+                      const HardwareSpec& hw,
+                      const MoeKernelEfficiency& eff) {
+  const size_t sram_capacity_bytes = hw.sram_capacity_bytes;
+  if (hw.tpc_cores == 0u || hw.mme_cores == 0u || hw.mme_native_m == 0u ||
+      !(hw.tpc_clock_hz > 0.0) || !(hw.hbm_peak_bytes_per_sec > 0.0) ||
+      !(hw.sram_peak_bytes_per_sec > 0.0) || !(hw.mme_bf16_peak_flops_per_sec > 0.0) ||
+      !(hw.mme_fp8_peak_flops_per_sec > 0.0)) {
+    throw std::invalid_argument("MoePlan: HardwareSpec fields must be positive");
+  }
   if (cfg.num_tokens == 0u || cfg.num_tokens > kMaxI32) {
     throw std::invalid_argument("MoePlan: num_tokens must be in [1, INT32_MAX]");
   }
@@ -568,7 +620,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
             : "MoePlan: BF16 HybridMme requires hidden_dim and inter_dim to be multiples of 8");
   }
   const MoeRooflineChoice roofline =
-      evaluate_moe_roofline(cfg, local_e, max_pairs, uses_fp8_mme, mme_dims_aligned);
+      evaluate_moe_roofline(cfg, local_e, max_pairs, uses_fp8_mme, mme_dims_aligned, hw, eff);
   if (resolved == MoeExecMode::Auto) {
     resolved = roofline.mode;
   }

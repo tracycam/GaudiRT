@@ -2262,6 +2262,46 @@ void test_streaming_plans() {
           "huge batch micro-slices cleanly on unified MME trunk");
   }
 
+  // HardwareSpec x KernelEfficiency x AlgorithmWork separation for MoE planning
+  // across uncalibrated shapes and scaled hardware profiles (e.g., Gaudi2 vs reduced-BW/compute variant).
+  {
+    MoeConfig uncal{};
+    uncal.num_tokens = 96u;
+    uncal.hidden_dim = 1536u;
+    uncal.inter_dim = 768u;
+    uncal.num_experts = 48u;
+    uncal.top_k = 6u;
+    uncal.quant_mode = MoeQuantMode::MXFP4;
+    uncal.exec_mode = MoeExecMode::Auto;
+
+    const HardwareSpec hw_base = HardwareSpec::gaudi2();
+    const auto p_base = MoePlan::plan(uncal, hw_base);
+    CHECK(p_base.resolved_mode == MoeExecMode::HybridMme && p_base.fits_in_sram,
+          "uncalibrated H=1536 I=768 E=48 K=6 T=96 MXFP4 selects HybridMme on Gaudi2");
+
+    // Hardware profile with 100x slower MME (or 10x faster VPU) cleanly flips Auto -> VpuStreaming!
+    HardwareSpec hw_slow_mme = hw_base;
+    hw_slow_mme.mme_fp8_peak_flops_per_sec = hw_base.mme_fp8_peak_flops_per_sec * 0.005;
+    const auto p_slow_mme = MoePlan::plan(uncal, hw_slow_mme);
+    CHECK(p_slow_mme.resolved_mode == MoeExecMode::VpuStreaming,
+          "severely MME-limited HardwareSpec shifts uncalibrated Auto plan to VpuStreaming");
+
+    // Hardware profile with smaller SRAM (8 MiB) transitions to split-SRAM cleanly.
+    HardwareSpec hw_small_sram = hw_base;
+    hw_small_sram.sram_capacity_bytes = 8ull * 1024ull * 1024ull;
+    uncal.num_tokens = 1024u;
+    const auto p_small_sram = MoePlan::plan(uncal, hw_small_sram);
+    CHECK(p_small_sram.resolved_mode == MoeExecMode::HybridMme &&
+              !p_small_sram.fits_in_sram &&
+              p_small_sram.sram_workspace_bytes <= hw_small_sram.sram_capacity_bytes,
+          "reduced HardwareSpec::sram_capacity_bytes adapts HybridMme workspace cleanly");
+
+    // Non-positive HardwareSpec fields fail fast.
+    HardwareSpec hw_bad = hw_base;
+    hw_bad.hbm_peak_bytes_per_sec = 0.0;
+    CHECK(expect_throws([&] { (void)MoePlan::plan(uncal, hw_bad); }),
+          "zero HBM peak HardwareSpec rejected fail-fast");
+  }
 }
 
 void test_kv_format_helpers() {

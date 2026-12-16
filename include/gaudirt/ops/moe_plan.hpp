@@ -122,6 +122,23 @@ struct MoeWorkspaceLayout {
   size_t total_bytes = 0;  // Cold HBM bytes when uses_split_sram (else unified single-domain total bytes)
 };
 
+// Measured kernel efficiency ratios (fraction of HardwareSpec theoretical ceilings)
+// and fixed dispatch overheads, cleanly decoupled from HardwareSpec ASIC ceilings
+// and algorithm necessary work so new silicon variants scale automatically.
+struct MoeKernelEfficiency {
+  double hbm_stream_eff = 0.65;                 // Achieved VPU streaming HBM BW / hbm_peak
+  double sram_stream_eff = 0.60;                // Achieved TPC SRAM gather/scatter BW / sram_peak
+  double vpu_fp32_acc_eff = 0.19;               // Achieved BF16/FP8->FP32 VPU FLOP/s / vpu_fp32_peak
+  double vpu_mxfp4_acc_eff = 0.29;              // Achieved MXFP4->FP8 VPU FLOP/s / vpu_fp32_peak
+  double mme_bf16_weight_hbm_eff = 0.33;        // Achieved BF16 MME weight staging BW / hbm_peak
+  double mme_fp8_deq_elems_per_core_cycle = 3.75;   // FP8 weight dequant throughput / TPC core-cycle
+  double mme_mxfp4_deq_elems_per_core_cycle = 5.625;// MXFP4 weight dequant throughput / TPC core-cycle
+  double vpu_overlap_penalty = 0.35;            // Non-overlapped fraction of min(mem, compute)
+  double vpu_launch_overhead_sec = 25.0e-6;
+  double mme_base_overhead_sec = 35.0e-6;
+  double mme_per_chunk_overhead_sec = 4.0e-6;
+};
+
 // Pure-host MoE execution plan (zero Device / SCAL dependencies).
 struct MoePlan {
   MoeConfig cfg{};
@@ -154,6 +171,10 @@ struct MoePlan {
 
   static MoePlan plan(const MoeConfig& cfg,
                       size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+
+  static MoePlan plan(const MoeConfig& cfg,
+                      const HardwareSpec& hw,
+                      const MoeKernelEfficiency& eff = MoeKernelEfficiency{});
 };
 
 }  // namespace gaudirt::ops
