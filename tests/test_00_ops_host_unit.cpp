@@ -2260,6 +2260,14 @@ void test_streaming_plans() {
         4096u, 64u, 256u, 131072u, 512u, 0u, 0u, false, true, 0u, 48u * mib);
     CHECK(mbig.supported && mbig.batch_chunk < 4096u && mbig.sram_bytes <= 48u * mib,
           "huge batch micro-slices cleanly on unified MME trunk");
+
+    // Non-monotonic SRAM feasibility regression: tiny SRAM budget where small `units`
+    // overflows SRAM due to huge `num_tiles` pred/meta overhead, while larger `units` fits!
+    // Exact reverse scan MUST find the feasible larger `units` instead of failing binary search.
+    const auto m_nonmono = plan_paged_score_topk(
+        1u, 1u, 64u, 524288u, 16u, 64u, 8192u, false, true, 0u, 6u * mib);
+    CHECK(m_nonmono.supported && m_nonmono.sram_bytes <= 6u * mib,
+          "non-monotonic SRAM budget finds feasible larger tile_k instead of binary-search failure");
   }
 
   // HardwareSpec x KernelEfficiency x AlgorithmWork separation for MoE planning

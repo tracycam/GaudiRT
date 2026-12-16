@@ -503,22 +503,18 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
   };
 
   auto best_units_for = [&](uint32_t bc, uint32_t req_slots, PagedScorePlan& best) -> bool {
-    // Binary search for the largest unit count in [1, cap_units] that fits in `avail`.
-    uint32_t lo = 1u, hi = cap_units;
-    bool ok = false;
-    while (lo <= hi) {
-      const uint32_t mid = lo + ((hi - lo) >> 1u);
+    // Exact reverse scan for the largest unit count in [1, cap_units] that fits in `avail`.
+    // SRAM cost is non-monotonic in `units` (larger `units` reduces `num_tiles` and therefore
+    // shrinks `pred_bytes` + `tile_meta_bytes`, while growing `k_slot_bytes` + `dots_slot_bytes`),
+    // so binary search is mathematically unsound.
+    for (uint32_t u = cap_units; u >= 1u; --u) {
       PagedScorePlan cand{};
-      if (try_config(bc, req_slots, mid, cand)) {
+      if (try_config(bc, req_slots, u, cand)) {
         best = cand;
-        ok = true;
-        lo = mid + 1u;
-      } else {
-        if (mid == 1u) break;
-        hi = mid - 1u;
+        return true;
       }
     }
-    return ok;
+    return false;
   };
 
   // Start with full batch; halve `batch_chunk` only if 1-slot minimal tile exceeds SRAM.
