@@ -538,6 +538,22 @@ int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
                                     grt_patch_slot_t slice_slot,
                                     grt_event_t** out_join_event);
 
+typedef struct grt_p2p_op_t {
+  uint32_t is_recv;  // 0 = Send, 1 = Recv
+  uint32_t peer;
+  grt_addr_t addr;
+  size_t bytes;
+} grt_p2p_op_t;
+
+// Asynchronous batched point-to-point RDMA (pure byte transport; zero global barrier).
+// Only participating ranks need to call this function. Sets `*out_join_event` to a Comm
+// Join event when remote transfers executed on `comm.stream()`, or NULL for empty/self-only.
+int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
+                                 grt_context_t* ctx,
+                                 const grt_p2p_op_t* ops,
+                                 size_t count,
+                                 grt_event_t** out_join_event);
+
 // =============================================================================
 // Zero-Stall Hardware Completion-Group Timestamp Profiler
 // =============================================================================

@@ -38,11 +38,16 @@ namespace gaudirt {
 namespace {
 
 constexpr uint32_t kMaxWorldSize = 8u;
-// 8 sync slots x 3 GP SOBs = 24 GP SOBs per Comm -> fits all 8 concurrent Comm streams
-// inside SM dcore 1's 256-entry network_gp_sos pool (192 <= 256) with 64 SOBs to spare.
-// Slots are recycled autonomously in hardware via auto_dec=true + causal FIFO barrier order,
-// so kNumSyncSlots bounds concurrent unjoined Fork-Join collectives, NOT queued depth.
+// 8 collective sync slots x 3 GP SOBs + 4 P2P sync slots x 2 GP SOBs = 32 GP SOBs per Comm
+// -> fits all 8 concurrent Comm streams inside SM dcore 1's 256-entry network_gp_sos pool
+// (8 * 32 = 256). Collective & P2P slots are strictly disjoint so sparse-subset P2P never
+// perturbs collective slot sequencing.
 constexpr size_t kNumSyncSlots = 8u;
+constexpr size_t kNumP2pSlots = 4u;
+constexpr uint32_t kTotalSobCount = static_cast<uint32_t>(3u * kNumSyncSlots + 2u * kNumP2pSlots);
+static_assert(kTotalSobCount == 32u, "32 GP SOBs per Comm preserves 8-Comm coexistence");
+constexpr size_t kP2pRingCap = 512u;
+static_assert((kP2pRingCap & (kP2pRingCap - 1u)) == 0u, "kP2pRingCap must be power of two");
 constexpr uint32_t kQpWqSize = 2048u;
 constexpr uint32_t kMaxRoundCcbBytes = 8192u;
 constexpr uint32_t kRtrMsgBytes = 16u;
@@ -160,13 +165,31 @@ struct ShmA2aVSlot {
   std::atomic<uint64_t> epoch[kMaxWorldSize];
 };
 
+struct ShmP2pSendDesc {
+  uint64_t bytes;
+  uint64_t rtr_sob_addr;
+  std::atomic<uint64_t> seq;
+};
+
+struct ShmP2pRecvDesc {
+  uint64_t recv_va;
+  uint64_t bytes;
+  uint64_t done_sob_addr;
+  std::atomic<uint64_t> seq;
+};
+
 struct ShmVaPage {
   static constexpr size_t kSlots = 4u;
   static constexpr size_t kA2aVSlots = 2u;
   ShmVaSlot slots[kSlots];
   ShmA2aVSlot a2av_slots[kA2aVSlots];
+  // Per-directed-pair [src][dst] lock-free SPSC rings for zero-global-barrier P2P rendezvous.
+  ShmP2pSendDesc p2p_send[kMaxWorldSize][kMaxWorldSize][kP2pRingCap];
+  ShmP2pRecvDesc p2p_recv[kMaxWorldSize][kMaxWorldSize][kP2pRingCap];
+  std::atomic<uint64_t> p2p_send_consumed[kMaxWorldSize][kMaxWorldSize];
+  std::atomic<uint64_t> p2p_recv_consumed[kMaxWorldSize][kMaxWorldSize];
 };
-static_assert(sizeof(ShmVaPage) <= 4096u, "ShmVaPage must fit in one 4 KiB page");
+constexpr size_t kShmVaBytes = (sizeof(ShmVaPage) + 4095u) & ~size_t(4095u);
 
 struct HandshakePacket {
   uint32_t rank = 0;
@@ -254,7 +277,7 @@ struct Comm::Impl {
   // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
   detail::QuarantineSlot<QuarantinedStream> rtr_quarantine_slot;
 
-  // 3 * kNumSyncSlots contiguous GP SOBs + 1 GP monitor in SM dcore 1 (NetworkDcore1).
+  // 3 * kNumSyncSlots + 2 * kNumP2pSlots contiguous GP SOBs + 1 GP monitor in SM dcore 1.
   detail::SobRef sob_base{};
   detail::MonRef gp_mon{};
 
@@ -263,6 +286,13 @@ struct Comm::Impl {
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> posted_wqes{};
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> retired_wqes{};
   uint64_t seq = 0;
+  // Independent P2P slot retirement & per-peer monotonic SHM ring cursors.
+  std::array<uint64_t, kNumP2pSlots> inflight_p2p_slot_target{};
+  uint64_t p2p_seq = 0;
+  std::array<uint64_t, kMaxWorldSize> p2p_send_seq{};
+  std::array<uint64_t, kMaxWorldSize> p2p_recv_seq{};
+  std::array<uint64_t, kMaxWorldSize> p2p_send_read_seq{};
+  std::array<uint64_t, kMaxWorldSize> p2p_recv_read_seq{};
   // Last sync slot [0..kNumSyncSlots-1] used by any collective on this Comm (-1 = none).
   // Any small-inbox collective with `slot != last_used_slot` is mathematically race-free
   // without Phase 0 RTR because every peer's arrival in the intervening round proves its
@@ -321,7 +351,7 @@ struct Comm::Impl {
               gp_mon = {};
             }
             if (sob_base.valid()) {
-              sp.free_sob(sob_base, static_cast<uint32_t>(3u * kNumSyncSlots));
+              sp.free_sob(sob_base, kTotalSobCount);
               sob_base = {};
             }
           } catch (...) {
@@ -345,7 +375,7 @@ struct Comm::Impl {
           StreamInternalAccess::fault_and_quarantine(comm_stream);
         });
     if (shm_page) {
-      ::munmap(shm_page, 4096u);
+      ::munmap(shm_page, kShmVaBytes);
       shm_page = nullptr;
     }
   }
@@ -363,6 +393,16 @@ struct Comm::Impl {
   detail::SobRef slot_p2_sob(size_t s) const noexcept {
     return detail::SobRef{sob_base.sm_base, sob_base.sm_idx,
                           sob_base.so_idx + static_cast<uint32_t>(s * 3u + 2u),
+                          sob_base.domain};
+  }
+  detail::SobRef p2p_rtr_sob(size_t s) const noexcept {
+    return detail::SobRef{sob_base.sm_base, sob_base.sm_idx,
+                          sob_base.so_idx + static_cast<uint32_t>(3u * kNumSyncSlots + s * 2u + 0u),
+                          sob_base.domain};
+  }
+  detail::SobRef p2p_done_sob(size_t s) const noexcept {
+    return detail::SobRef{sob_base.sm_base, sob_base.sm_idx,
+                          sob_base.so_idx + static_cast<uint32_t>(3u * kNumSyncSlots + s * 2u + 1u),
                           sob_base.domain};
   }
 
@@ -394,8 +434,12 @@ struct Comm::Impl {
   void ensure_wqe_and_ccb_capacity(
       const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes,
       void (*flush_cb)(void*) = nullptr,
-      void* flush_ctx = nullptr) {
+      void* flush_ctx = nullptr,
+      uint32_t need_ccb_bytes = kMaxRoundCcbBytes) {
     const uint32_t ccb_sz = StreamInternalAccess::ccb_size(comm_stream);
+    if (need_ccb_bytes >= ccb_sz) {
+      throw std::invalid_argument("Comm: single operation exceeds Comm stream CCB capacity");
+    }
     // Avoid 5x PCIe MMIO reads per collective on the fast path: check the conservative
     // CPU-side WQE & CCB bounds first and only poll hardware when actually tight.
     bool reaped_once = false;
@@ -419,7 +463,7 @@ struct Comm::Impl {
       const uint32_t cur_pi = StreamInternalAccess::ccb_pi(comm_stream);
       const bool ccb_full = !inflight_rounds.empty() &&
           (static_cast<uint32_t>(cur_pi - inflight_rounds.front().ccb_pi_start) +
-               kMaxRoundCcbBytes >= ccb_sz);
+               need_ccb_bytes >= ccb_sz);
       if (!wqe_full && !ccb_full) break;
       if (!reaped_once) {
         reap_completed_rounds();
@@ -2877,6 +2921,363 @@ struct Comm::Impl {
                                  send_bytes_in, recv_bytes_in, slice_arg, dtype, op);
     return comm_stream.record();
   }
+
+  Event dispatch_p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count) {
+    const char* name = "Comm::p2p_batch_async";
+    if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
+      throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
+    }
+    if (compute_stream.kind() != StreamKind::Compute) {
+      throw std::invalid_argument(std::string(name) + ": requires a Compute stream");
+    }
+    if (count == 0u) {
+      return Event{};
+    }
+    if (!ops) {
+      throw std::invalid_argument(std::string(name) + ": null ops pointer");
+    }
+    if (compute_stream.is_capturing() || StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
+      throw std::logic_error(
+          std::string(name) + ": P2P batch transfer is not supported during Graph capture");
+    }
+
+    struct SelfOp {
+      uint64_t addr = 0;
+      size_t bytes = 0;
+    };
+    struct RemSend {
+      uint32_t peer = 0;
+      uint64_t lva = 0;
+      size_t bytes = 0;
+      uint64_t peer_rva = 0;
+      uint64_t peer_done_sob = 0;
+    };
+    struct RemRecv {
+      uint32_t peer = 0;
+      uint64_t rva = 0;
+      size_t bytes = 0;
+      uint64_t peer_rtr_sob = 0;
+    };
+
+    std::vector<SelfOp> self_sends;
+    std::vector<SelfOp> self_recvs;
+    std::vector<RemSend> rem_sends;
+    std::vector<RemRecv> rem_recvs;
+    std::array<size_t, kMaxWorldSize> per_peer_sends{};
+    std::array<size_t, kMaxWorldSize> per_peer_recvs{};
+
+    for (size_t i = 0u; i < count; ++i) {
+      const P2pOp& op = ops[i];
+      if (op.peer >= world_size) {
+        throw std::invalid_argument(
+            std::string(name) + ": peer rank " + std::to_string(op.peer) +
+            " out of [0, " + std::to_string(world_size) + ")");
+      }
+      if (op.bytes > 0u) {
+        if (op.addr == 0u) {
+          throw std::invalid_argument(std::string(name) + ": null device address for non-empty op");
+        }
+        if (op.bytes > std::numeric_limits<uint64_t>::max() - op.addr) {
+          throw std::invalid_argument(std::string(name) + ": address range overflows uint64");
+        }
+      }
+      if (op.peer == rank) {
+        if (op.kind == P2pOpKind::Send) {
+          self_sends.push_back(SelfOp{op.addr, op.bytes});
+        } else {
+          self_recvs.push_back(SelfOp{op.addr, op.bytes});
+        }
+      } else {
+        if (op.kind == P2pOpKind::Send) {
+          per_peer_sends[op.peer] += 1u;
+          rem_sends.push_back(RemSend{op.peer, op.addr, op.bytes, 0u, 0u});
+        } else {
+          per_peer_recvs[op.peer] += 1u;
+          rem_recvs.push_back(RemRecv{op.peer, op.addr, op.bytes, 0u});
+        }
+      }
+    }
+
+    if (self_sends.size() != self_recvs.size()) {
+      throw std::invalid_argument(
+          std::string(name) + ": self-send count (" + std::to_string(self_sends.size()) +
+          ") does not match self-recv count (" + std::to_string(self_recvs.size()) + ")");
+    }
+    for (size_t i = 0u; i < self_sends.size(); ++i) {
+      if (self_sends[i].bytes != self_recvs[i].bytes) {
+        throw std::invalid_argument(
+            std::string(name) + ": self-copy byte count mismatch (" +
+            std::to_string(self_sends[i].bytes) + " vs " + std::to_string(self_recvs[i].bytes) + ")");
+      }
+    }
+
+    // Remote pre-flight checks BEFORE publishing anything to shared memory.
+    if (!rem_sends.empty() || !rem_recvs.empty()) {
+      if (!shm_page) {
+        throw std::runtime_error(
+            std::string(name) + ": requires same-node POSIX shared-memory rendezvous");
+      }
+      for (uint32_t p = 0u; p < world_size; ++p) {
+        if (per_peer_sends[p] > kP2pRingCap || per_peer_recvs[p] > kP2pRingCap) {
+          throw std::invalid_argument(
+              std::string(name) + ": single batch exceeds per-peer P2P ring capacity (" +
+              std::to_string(kP2pRingCap) + ")");
+        }
+      }
+    }
+
+    std::array<std::array<uint32_t, 3>, kMaxWorldSize> need_wqes{};
+    uint32_t tx_wqes = 0u;
+    uint32_t rx_wqes = 0u;
+    uint64_t total_tx_bytes = 0ull;
+    for (const auto& r : rem_recvs) {
+      need_wqes[r.peer][0] += 1u;  // 16B RTR WQE
+      if (r.bytes > 0u) {
+        rx_wqes += detail::count_striped_wqes(r.bytes, peers[r.peer].num_links);
+      }
+    }
+    for (const auto& s : rem_sends) {
+      total_tx_bytes += s.bytes;
+      if (s.bytes > 0u) {
+        size_t off[3]{}, len[3]{};
+        const int nl = detail::stripe_bytes(s.bytes, peers[s.peer].num_links, off, len);
+        for (int l = 0; l < nl; ++l) {
+          const uint32_t nw = static_cast<uint32_t>(
+              (len[l] + detail::kSuMaxWqeBytes - 1u) / detail::kSuMaxWqeBytes);
+          need_wqes[s.peer][static_cast<size_t>(l)] += nw;
+          tx_wqes += nw;
+        }
+      }
+    }
+    const uint32_t exp_rtr = static_cast<uint32_t>(rem_sends.size());
+    const uint32_t exp_done = rx_wqes + tx_wqes;
+    if (exp_rtr > 0x7FFFu || exp_done > 0x7FFFu) {
+      throw std::invalid_argument(
+          std::string(name) + ": batch exceeds 15-bit GP SOB WQE count limit");
+    }
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      for (int l = 0; l < peers[p].num_links; ++l) {
+        const size_t li = static_cast<size_t>(l);
+        if (need_wqes[p][li] >= peers[p].links[li].wq_size - 4u) {
+          throw std::invalid_argument(
+              std::string(name) + ": single batch exceeds QP WQE depth (" +
+              std::to_string(peers[p].links[li].wq_size) + ")");
+        }
+      }
+    }
+
+    // Execute self-copies via Compute EDMA (after draining prior async comm on Compute).
+    if (!self_sends.empty()) {
+      compute_stream.wait(comm_stream.record());
+      for (size_t i = 0u; i < self_sends.size(); ++i) {
+        if (self_sends[i].bytes > 0u && self_sends[i].addr != self_recvs[i].addr) {
+          compute_stream.edma_copy(AddrRef(self_recvs[i].addr),
+                                   AddrRef(self_sends[i].addr),
+                                   self_sends[i].bytes);
+        }
+      }
+    }
+    if (rem_sends.empty() && rem_recvs.empty()) {
+      return Event{};
+    }
+
+    // Acquire a dedicated P2P SOB slot (wait only if this slot is still in flight on hardware).
+    const size_t slot = static_cast<size_t>(p2p_seq % kNumP2pSlots);
+    ++p2p_seq;
+    if (inflight_p2p_slot_target[slot] != 0u &&
+        !StreamInternalAccess::poll_target(comm_stream, inflight_p2p_slot_target[slot])) {
+      (void)flush_comm_stream_with_profiler();
+      StreamInternalAccess::wait_target(comm_stream, inflight_p2p_slot_target[slot]);
+      reap_completed_rounds();
+    }
+    const detail::SobRef loc_rtr = p2p_rtr_sob(slot);
+    const detail::SobRef loc_done = p2p_done_sob(slot);
+
+    const uint32_t need_ccb_bytes =
+        kMaxRoundCcbBytes + static_cast<uint32_t>(rem_recvs.size() + tx_wqes) * 64u;
+    ensure_wqe_and_ccb_capacity(need_wqes, nullptr, nullptr, need_ccb_bytes);
+
+    auto spin_until = [&](auto&& pred, const char* err_msg) {
+      const auto t0 = std::chrono::steady_clock::now();
+      uint32_t spins = 0u;
+      while (!pred()) {
+        if (++spins < 4096u) {
+#if defined(__x86_64__) || defined(__i386__)
+          _mm_pause();
+#endif
+        } else {
+          const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          if (us >= 30'000'000LL) {
+            throw std::runtime_error(err_msg);
+          }
+          std::this_thread::yield();
+        }
+      }
+    };
+
+    // Phase A (Host SHM publish, strictly non-blocking for all ops in this batch -> zero deadlock).
+    for (const auto& s : rem_sends) {
+      const uint64_t my_seq = ++p2p_send_seq[s.peer];
+      spin_until(
+          [&]() {
+            return my_seq - shm_page->p2p_send_consumed[rank][s.peer].load(
+                                std::memory_order_acquire) <= kP2pRingCap;
+          },
+          "Comm::p2p_batch_async: timed out waiting for peer to drain P2P send ring");
+      auto& desc = shm_page->p2p_send[rank][s.peer][(my_seq - 1u) & (kP2pRingCap - 1u)];
+      desc.bytes = static_cast<uint64_t>(s.bytes);
+      desc.rtr_sob_addr = loc_rtr.mmio_addr();
+      desc.seq.store(my_seq, std::memory_order_release);
+    }
+    for (const auto& r : rem_recvs) {
+      const uint64_t my_seq = ++p2p_recv_seq[r.peer];
+      spin_until(
+          [&]() {
+            return my_seq - shm_page->p2p_recv_consumed[r.peer][rank].load(
+                                std::memory_order_acquire) <= kP2pRingCap;
+          },
+          "Comm::p2p_batch_async: timed out waiting for peer to drain P2P recv ring");
+      auto& desc = shm_page->p2p_recv[r.peer][rank][(my_seq - 1u) & (kP2pRingCap - 1u)];
+      desc.recv_va = r.rva;
+      desc.bytes = static_cast<uint64_t>(r.bytes);
+      desc.done_sob_addr = loc_done.mmio_addr();
+      desc.seq.store(my_seq, std::memory_order_release);
+    }
+
+    // Phase B (Pairwise SHM match — touches ONLY participating peers, zero global barrier).
+    for (auto& s : rem_sends) {
+      const uint64_t expect_seq = ++p2p_recv_read_seq[s.peer];
+      auto& desc = shm_page->p2p_recv[rank][s.peer][(expect_seq - 1u) & (kP2pRingCap - 1u)];
+      spin_until(
+          [&]() { return desc.seq.load(std::memory_order_acquire) >= expect_seq; },
+          "Comm::p2p_batch_async: timed out waiting for matching peer recv");
+      const uint64_t peer_bytes = desc.bytes;
+      s.peer_rva = desc.recv_va;
+      s.peer_done_sob = desc.done_sob_addr;
+      shm_page->p2p_recv_consumed[rank][s.peer].store(expect_seq, std::memory_order_release);
+      if (peer_bytes != static_cast<uint64_t>(s.bytes)) {
+        throw std::invalid_argument(
+            std::string(name) + ": send bytes (" + std::to_string(s.bytes) +
+            ") != peer " + std::to_string(s.peer) + " recv bytes (" +
+            std::to_string(peer_bytes) + ")");
+      }
+      if (s.bytes > 0u && s.peer_rva == 0u) {
+        throw std::invalid_argument(
+            std::string(name) + ": peer " + std::to_string(s.peer) + " published null recv VA");
+      }
+    }
+    for (auto& r : rem_recvs) {
+      const uint64_t expect_seq = ++p2p_send_read_seq[r.peer];
+      auto& desc = shm_page->p2p_send[r.peer][rank][(expect_seq - 1u) & (kP2pRingCap - 1u)];
+      spin_until(
+          [&]() { return desc.seq.load(std::memory_order_acquire) >= expect_seq; },
+          "Comm::p2p_batch_async: timed out waiting for matching peer send");
+      const uint64_t peer_bytes = desc.bytes;
+      r.peer_rtr_sob = desc.rtr_sob_addr;
+      shm_page->p2p_send_consumed[r.peer][rank].store(expect_seq, std::memory_order_release);
+      if (peer_bytes != static_cast<uint64_t>(r.bytes)) {
+        throw std::invalid_argument(
+            std::string(name) + ": recv bytes (" + std::to_string(r.bytes) +
+            ") != peer " + std::to_string(r.peer) + " send bytes (" +
+            std::to_string(peer_bytes) + ")");
+      }
+    }
+
+    // Hardware Fork: compute_stream -> comm_stream.
+    Event ev_fork = compute_stream.record();
+    comm_stream.wait(ev_fork);
+    emit_comm_wait_frontier(/*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
+
+    const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
+    const auto wqe_t0 = std::chrono::steady_clock::now();
+    std::vector<PendingDb> dbs_rtr;
+    std::vector<PendingDb> dbs_data;
+    dbs_rtr.reserve(rem_recvs.size());
+    dbs_data.reserve(tx_wqes);
+
+    // Phase 0: 16B RTR WQEs for every remote recv (all RTRs ring BEFORE any wait -> deadlock-free).
+    for (const auto& r : rem_recvs) {
+      write_wqe(peers[r.peer].links[0], rtr_dummy_buf.dev_addr, peers[r.peer].rtr_dummy_va,
+                kRtrMsgBytes, r.peer_rtr_sob, /*red_cfg=*/0u,
+                /*local_ack_sob_addr=*/0u, dbs_rtr);
+    }
+
+    // Phase 1: Striped zero-copy RDMA-WRITEs for every remote send.
+    for (const auto& s : rem_sends) {
+      if (s.bytes == 0u) continue;
+      size_t off[3]{}, len[3]{};
+      const int nl = detail::stripe_bytes(s.bytes, peers[s.peer].num_links, off, len);
+      for (int l = 0; l < nl; ++l) {
+        size_t cur = off[l];
+        size_t left = len[l];
+        while (left > 0u) {
+          const uint32_t chunk =
+              static_cast<uint32_t>(std::min<size_t>(left, detail::kSuMaxWqeBytes));
+          write_wqe(peers[s.peer].links[static_cast<size_t>(l)],
+                    s.lva + cur, s.peer_rva + cur, chunk,
+                    s.peer_done_sob, /*red_cfg=*/0u,
+                    loc_done.mmio_addr(), dbs_data);
+          cur += chunk;
+          left -= chunk;
+        }
+      }
+    }
+
+    host_wqe_sfence();
+    const auto wqe_t1 = std::chrono::steady_clock::now();
+    stats.total_wqe_fill_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
+
+    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    detail::LongSoRef prof_start_ref{};
+    if (prof != nullptr) {
+      (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+      prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
+    }
+
+    if (!dbs_rtr.empty()) {
+      ring_dbs_on_comm_arc(dbs_rtr);
+    }
+    if (exp_rtr > 0u) {
+      StreamInternalAccess::emit_wait_gp_sob(
+          comm_stream, loc_rtr, gp_mon, static_cast<uint16_t>(exp_rtr), fence_rtr,
+          /*auto_dec=*/true, /*submit_now=*/false);
+    }
+    if (!dbs_data.empty()) {
+      ring_dbs_on_comm_arc(dbs_data);
+    }
+    if (exp_done > 0u) {
+      StreamInternalAccess::emit_wait_gp_sob(
+          comm_stream, loc_done, gp_mon, static_cast<uint16_t>(exp_done), fence_p1,
+          /*auto_dec=*/true, /*submit_now=*/false);
+    }
+
+    const uint64_t target =
+        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+    if (prof != nullptr && prof_start_ref.valid()) {
+      const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
+      StreamInternalAccess::profiler_stage_comm_hw_interval(
+          prof, prof_start_ref, prof_end_ref, total_tx_bytes);
+    }
+    (void)flush_comm_stream_with_profiler();
+
+    for (uint32_t p = 0u; p < world_size; ++p) {
+      if (p == rank) continue;
+      for (int l = 0; l < peers[p].num_links; ++l) {
+        const size_t li = static_cast<size_t>(l);
+        posted_wqes[p][li] += need_wqes[p][li];
+      }
+    }
+    inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
+    inflight_p2p_slot_target[slot] = target;
+    stats.num_collectives += 1u;
+    StreamInternalAccess::note_comm_stream_bytes(comm_stream, total_tx_bytes);
+
+    return comm_stream.record();
+  }
 };
 
 // -----------------------------------------------------------------------------
@@ -3088,8 +3489,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
 
   // 3. Allocate private Sync Manager GP SOBs (SM dcore 1) + GP monitor + 64B RTR dummy HBM.
   auto& sp = dev.impl().sync_pool();
-  impl->sob_base = sp.alloc_sob(detail::SyncDomain::NetworkDcore1,
-                                static_cast<uint32_t>(3u * kNumSyncSlots));
+  impl->sob_base = sp.alloc_sob(detail::SyncDomain::NetworkDcore1, kTotalSobCount);
   impl->gp_mon = sp.alloc_mon(detail::SyncDomain::NetworkDcore1, 1u);
   impl->rtr_dummy_buf = dev.alloc_hbm(64u, 256u);
   dev.memset_u32(impl->rtr_dummy_buf.dev_addr, 0u, 64u);
@@ -3111,11 +3511,15 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
         TpcKernel::load_raw_text(dev, code_r2d_fp32.data(), code_r2d_fp32.size(), /*small_vlm=*/true);
   }
 
-  // Zero all 3 * kNumSyncSlots GP SOBs via this Comm's scaleout_send ARC and sync once.
+  // Zero all 3 * kNumSyncSlots + 2 * kNumP2pSlots GP SOBs via scaleout_send ARC and sync once.
   for (size_t s = 0; s < kNumSyncSlots; ++s) {
     StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->slot_rtr_sob(s), 0u, false);
     StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->slot_p1_sob(s), 0u, false);
     StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->slot_p2_sob(s), 0u, false);
+  }
+  for (size_t s = 0; s < kNumP2pSlots; ++s) {
+    StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->p2p_rtr_sob(s), 0u, false);
+    StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->p2p_done_sob(s), 0u, false);
   }
   const uint64_t init_t = StreamInternalAccess::bump_comm_target_and_signal(impl->comm_stream);
   StreamInternalAccess::wait_target(impl->comm_stream, init_t);
@@ -3151,11 +3555,11 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
                   static_cast<unsigned long long>(ts & 0xFFFFFu));
     const int sfd = ::open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (sfd >= 0) {
-      if (::ftruncate(sfd, 4096) == 0) {
-        void* p = ::mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+      if (::ftruncate(sfd, static_cast<off_t>(kShmVaBytes)) == 0) {
+        void* p = ::mmap(nullptr, kShmVaBytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
         if (p != MAP_FAILED) {
-          std::memset(p, 0, 4096u);
-          impl->shm_page = static_cast<ShmVaPage*>(p);
+          std::memset(p, 0, kShmVaBytes);
+          impl->shm_page = new (p) ShmVaPage();
           std::strncpy(my_hs.shm_path, path, sizeof(my_hs.shm_path) - 1u);
           created_shm_path = path;
         }
@@ -3177,7 +3581,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     peer_path[64] = '\0';
     const int sfd = ::open(peer_path, O_RDWR);
     if (sfd >= 0) {
-      void* p = ::mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+      void* p = ::mmap(nullptr, kShmVaBytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
       if (p != MAP_FAILED) {
         impl->shm_page = static_cast<ShmVaPage*>(p);
       }
@@ -3214,7 +3618,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     }
   }
   if (!all_shm_ok && impl->shm_page) {
-    ::munmap(impl->shm_page, 4096u);
+    ::munmap(impl->shm_page, kShmVaBytes);
     impl->shm_page = nullptr;
   }
 
@@ -3428,6 +3832,11 @@ Event Comm::all_to_all_v_async(Stream& compute_stream, AddrRef send, AddrRef rec
       impl_, compute_stream, CommOpKind::AllToAllV, send, recv,
       slices.max_send_bytes.data(), slices.max_recv_bytes.data(), &slices,
       DType::UINT8, ReduceOp::Sum);
+}
+
+Event Comm::p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  return impl_->dispatch_p2p_batch_async(compute_stream, ops, count);
 }
 
 CommStats Comm::stats() const {

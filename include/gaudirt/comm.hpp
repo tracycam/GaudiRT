@@ -21,6 +21,18 @@ enum class ReduceMode : uint8_t {
   DeterministicFp32 = 1, // Pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 sum
 };
 
+enum class P2pOpKind : uint8_t {
+  Send = 0,
+  Recv = 1,
+};
+
+struct P2pOp {
+  P2pOpKind kind = P2pOpKind::Send;
+  uint32_t peer = 0;   // peer rank in [0, world_size) (peer == rank permitted for self-copy)
+  uint64_t addr = 0;   // device HBM VA (0 allowed only when bytes == 0)
+  size_t bytes = 0;    // exact transfer byte count
+};
+
 struct CommConfig {
   uint32_t rank = 0;
   uint32_t world_size = 0;
@@ -246,6 +258,13 @@ class Comm {
                            AddrRef send,
                            AddrRef recv,
                            const CommSliceArg& slices);
+
+  // Asynchronous batched point-to-point RDMA (pure byte transport; zero global barrier).
+  // Only ranks participating in the transfers call this method; pairs match in FIFO order
+  // per directed (src, dst) pair. Remote ops execute asynchronously on `comm.stream()` after
+  // hardware Fork from `compute_stream`; self-copies (peer == rank) execute via Compute EDMA.
+  // Returns a valid Comm Join Event when remote ops ran on `comm.stream()`, else invalid Event.
+  Event p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count);
 
   CommStats stats() const;
   void reset_stats();

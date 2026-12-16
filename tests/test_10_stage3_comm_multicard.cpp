@@ -1920,6 +1920,145 @@ int main(int argc, char** argv) {
             world_comm->unregister_buffer(d_x_ovl.addr());
           }
         }
+
+        // =====================================================================
+        // Test 6: Asynchronous Batched P2P RDMA (sparse subset, bidirectional
+        //         multi-tensor bursts, self-copy, zero-byte, slot recycling,
+        //         and post-P2P collective isolation)
+        // =====================================================================
+        world_oob.barrier(rank);
+        if (rank == 0) {
+          std::printf("\n[Test 6] %u-Card Batched P2P RDMA (sparse subset, multi-tensor, self-copy, slot recycling)\n", W);
+        }
+        {
+          // 6a. Sparse subset: ONLY rank 0 and rank W-1 exchange bidirectional multi-tensor
+          //     payloads (333 B unaligned + 0 B + 4.5 MiB multi-WQE 3-link striped); middle
+          //     ranks do NOT participate at all -> verifies zero global barrier!
+          const uint32_t partner = (rank == 0u) ? (W - 1u) : 0u;
+          if (rank == 0u || rank == W - 1u) {
+            const size_t sz_small = 333u;
+            const size_t sz_big = 4u * 1024u * 1024u + 512u * 1024u;  // 4.5 MiB (> 2 MiB WQE)
+            Buffer s_small = dev.alloc_hbm(512u, 256u);
+            Buffer r_small = dev.alloc_hbm(512u, 256u);
+            Buffer s_big = dev.alloc_hbm(sz_big, 256u);
+            Buffer r_big = dev.alloc_hbm(sz_big, 256u);
+            std::vector<uint8_t> h_ss = make_pattern_bytes(sz_small, 7100u + rank);
+            std::vector<uint8_t> h_sb = make_pattern_bytes(sz_big, 7200u + rank);
+            std::vector<uint8_t> exp_ss = make_pattern_bytes(sz_small, 7100u + partner);
+            std::vector<uint8_t> exp_sb = make_pattern_bytes(sz_big, 7200u + partner);
+            dev.copy_h2d(s_small.addr(), h_ss.data(), sz_small);
+            dev.copy_h2d(s_big.addr(), h_sb.data(), sz_big);
+
+            for (int iter = 0; iter < 6; ++iter) {  // > kNumP2pSlots(4) to test slot recycling
+              dev.memset_u32(r_small.addr(), 0xDEADBEEFu, 512u);
+              dev.memset_u32(r_big.addr(), 0xCAFEBABEu, sz_big);
+              P2pOp ops[6] = {
+                  {P2pOpKind::Send, partner, s_small.addr(), sz_small},
+                  {P2pOpKind::Send, partner, 0u, 0u},
+                  {P2pOpKind::Send, partner, s_big.addr(), sz_big},
+                  {P2pOpKind::Recv, partner, r_small.addr(), sz_small},
+                  {P2pOpKind::Recv, partner, 0u, 0u},
+                  {P2pOpKind::Recv, partner, r_big.addr(), sz_big},
+              };
+              Event ev = world_comm->p2p_batch_async(compute, ops, 6u);
+              if (!ev.valid()) throw std::runtime_error("Test 6a: expected valid P2P Event");
+              compute.wait(ev);
+              compute.sync();
+              std::vector<uint8_t> got_s(sz_small), got_b(sz_big);
+              dev.copy_d2h(got_s.data(), r_small.addr(), sz_small);
+              dev.copy_d2h(got_b.data(), r_big.addr(), sz_big);
+              if (count_bit_diffs_u8(got_s, exp_ss) != 0u ||
+                  count_bit_diffs_u8(got_b, exp_sb) != 0u) {
+                throw std::runtime_error("Test 6a: sparse P2P bit mismatch on iter " +
+                                         std::to_string(iter));
+              }
+            }
+          }
+          world_oob.barrier(rank);
+
+          // 6b. All-rank simultaneous ring + self-copy + multi-tensor EPLB-like burst (24 tensors/peer)
+          {
+            const uint32_t dst_peer = (rank + 1u) % W;
+            const uint32_t src_peer = (rank + W - 1u) % W;
+            const size_t n_tensors = 12u;
+            const size_t t_bytes = 65536u;
+            Buffer s_buf = dev.alloc_hbm(n_tensors * t_bytes, 256u);
+            Buffer r_buf = dev.alloc_hbm(n_tensors * t_bytes, 256u);
+            Buffer self_s = dev.alloc_hbm(4096u, 256u);
+            Buffer self_r = dev.alloc_hbm(4096u, 256u);
+            std::vector<uint8_t> h_s = make_pattern_bytes(n_tensors * t_bytes, 8100u + rank);
+            std::vector<uint8_t> exp_r = make_pattern_bytes(n_tensors * t_bytes, 8100u + src_peer);
+            std::vector<uint8_t> h_self = make_pattern_bytes(4096u, 8200u + rank);
+            dev.copy_h2d(s_buf.addr(), h_s.data(), h_s.size());
+            dev.copy_h2d(self_s.addr(), h_self.data(), h_self.size());
+            dev.memset_u32(r_buf.addr(), 0x55555555u, r_buf.size);
+            dev.memset_u32(self_r.addr(), 0xAAAAAAAAu, self_r.size);
+
+            std::vector<P2pOp> ops;
+            ops.reserve(2u * n_tensors + 2u);
+            for (size_t i = 0; i < n_tensors; ++i) {
+              ops.push_back(P2pOp{P2pOpKind::Send, dst_peer, s_buf.addr() + i * t_bytes, t_bytes});
+              ops.push_back(P2pOp{P2pOpKind::Recv, src_peer, r_buf.addr() + i * t_bytes, t_bytes});
+            }
+            ops.push_back(P2pOp{P2pOpKind::Send, rank, self_s.addr(), 4096u});
+            ops.push_back(P2pOp{P2pOpKind::Recv, rank, self_r.addr(), 4096u});
+
+            Event ev = world_comm->p2p_batch_async(compute, ops.data(), ops.size());
+            compute.wait(ev);
+            compute.sync();
+            std::vector<uint8_t> got_r(n_tensors * t_bytes), got_self(4096u);
+            dev.copy_d2h(got_r.data(), r_buf.addr(), got_r.size());
+            dev.copy_d2h(got_self.data(), self_r.addr(), got_self.size());
+            if (count_bit_diffs_u8(got_r, exp_r) != 0u ||
+                count_bit_diffs_u8(got_self, h_self) != 0u) {
+              throw std::runtime_error("Test 6b: all-rank ring + self-copy P2P bit mismatch");
+            }
+          }
+
+          // 6c. Fail-fast negative contracts + post-P2P collective isolation check
+          {
+            bool threw_oob = false;
+            try {
+              P2pOp bad{P2pOpKind::Send, W, 0u, 0u};
+              (void)world_comm->p2p_batch_async(compute, &bad, 1u);
+            } catch (const std::invalid_argument&) {
+              threw_oob = true;
+            }
+            if (!threw_oob) throw std::runtime_error("Test 6c: OOB peer did not throw");
+
+            bool threw_self = false;
+            try {
+              P2pOp bad{P2pOpKind::Send, rank, 0u, 0u};
+              (void)world_comm->p2p_batch_async(compute, &bad, 1u);
+            } catch (const std::invalid_argument&) {
+              threw_self = true;
+            }
+            if (!threw_self) throw std::runtime_error("Test 6c: unmatched self-send did not throw");
+
+            // Interleaved AllGather right after sparse P2P -> verifies collective SOB slots untouched
+            const size_t cb = 4096u;
+            Buffer ds = dev.alloc_hbm(cb, 256u);
+            Buffer dr = dev.alloc_hbm(cb * W, 256u);
+            std::vector<uint8_t> hs = make_pattern_bytes(cb, 9300u + rank);
+            dev.copy_h2d(ds.addr(), hs.data(), cb);
+            world_oob.barrier(rank);
+            world_comm->all_gather(compute, ds.addr(), dr.addr(), cb);
+            compute.sync();
+            std::vector<uint8_t> got_ag(cb * W);
+            dev.copy_d2h(got_ag.data(), dr.addr(), cb * W);
+            for (uint32_t r = 0; r < W; ++r) {
+              auto exp = make_pattern_bytes(cb, 9300u + r);
+              if (std::memcmp(got_ag.data() + r * cb, exp.data(), cb) != 0) {
+                throw std::runtime_error("Test 6c: post-P2P AllGather mismatch");
+              }
+            }
+          }
+          world_oob.barrier(rank);
+          if (rank == 0) {
+            std::printf("  [PASS] 6. Sparse-subset P2P, multi-tensor 3-link striped ring, self-copy, "
+                        "slot recycling, negative guards & post-P2P collective isolation verified!\n");
+          }
+        }
       } catch (...) {
         thread_err[rank] = std::current_exception();
         world_oob.abort();

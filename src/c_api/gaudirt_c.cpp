@@ -3422,6 +3422,91 @@ int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
   }
 }
 
+int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
+                                 grt_context_t* ctx,
+                                 const grt_p2p_op_t* ops,
+                                 size_t count,
+                                 grt_event_t** out_join_event) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_join_event) {
+    set_last_error("grt_comm_p2p_batch_async: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_join_event = nullptr;
+  try {
+    if (comm->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_comm_p2p_batch_async: comm belongs to a different native GaudiContext");
+    }
+    if (count == 0u) {
+      return GRT_OK;
+    }
+    if (!ops) {
+      throw std::invalid_argument("grt_comm_p2p_batch_async: null ops pointer");
+    }
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_dma();
+    }
+    const uint32_t my_rank = comm->comm->rank();
+    std::vector<gaudirt::P2pOp> cpp_ops;
+    cpp_ops.reserve(count);
+    std::vector<uint64_t> comm_reads;
+    std::vector<uint64_t> comm_writes;
+    std::vector<grt_operand_span_t> self_reads;
+    std::vector<grt_operand_span_t> self_writes;
+    for (size_t i = 0u; i < count; ++i) {
+      if (ops[i].addr.patch_id != 0u) {
+        throw std::invalid_argument(
+            "grt_comm_p2p_batch_async: PatchSlot addresses are not supported for P2P");
+      }
+      const bool is_recv = (ops[i].is_recv != 0u);
+      cpp_ops.push_back(gaudirt::P2pOp{
+          is_recv ? gaudirt::P2pOpKind::Recv : gaudirt::P2pOpKind::Send,
+          ops[i].peer,
+          ops[i].addr.addr,
+          ops[i].bytes,
+      });
+      if (ops[i].bytes > 0u && ops[i].addr.addr != 0ull) {
+        if (ops[i].peer == my_rank) {
+          const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
+          if (is_recv) {
+            self_writes.push_back(sp);
+          } else {
+            self_reads.push_back(sp);
+          }
+        } else {
+          if (is_recv) {
+            comm_writes.push_back(ops[i].addr.addr);
+          } else {
+            comm_reads.push_back(ops[i].addr.addr);
+          }
+        }
+      }
+    }
+    gaudirt::Event ev_join = comm->comm->p2p_batch_async(c.stream, cpp_ops.data(), cpp_ops.size());
+    if (!self_reads.empty() || !self_writes.empty()) {
+      c.track_op_operands(self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
+                          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(),
+                          0u);
+    }
+    if (ev_join.valid()) {
+      if (!comm_reads.empty() || !comm_writes.empty()) {
+        c.record_submission_on_stream(comm->comm->stream(), /*is_comm_stream=*/true,
+                                      comm_reads, comm_writes);
+      }
+      auto ev_handle = std::make_unique<grt_event_t>();
+      ev_handle->owner = ctx->impl;
+      ev_handle->ev = std::move(ev_join);
+      *out_join_event = ev_handle.release();
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
   if (!ctx || !ctx->impl) {
     set_last_error("grt_profiler_set_enabled: null context");
