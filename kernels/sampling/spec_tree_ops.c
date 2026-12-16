@@ -204,6 +204,19 @@ void main(tensor candidates, tensor retrieve_index,
 #else
 // =============================================================================
 // Op 2: verify_tree_sample_f32
+//   Exact device implementation of both:
+//     (a) Target-only tree speculative sampling (`use_rejection == 0`):
+//         Per-level cumulative sibling target probability `prob_acc`, parent-indexed
+//         shared `coin = uniform_samples[b, cur_row]`, accept iff
+//         `p_tok > 0 && (coin * eff_thresh_acc < prob_acc || p_tok >= threshold_single)`.
+//         Final bonus/residual distribution at `(b, cur_row)` subtracts optional
+//         `draft_probs[b, cur_row]` (when `num_acc < max_accept - 1`) and zeroes all
+//         rejected child tokens, then samples via strict `cum > u` CDF inversion.
+//     (b) Classic chain rejection sampling (`use_rejection != 0`):
+//         Step `s = 1 .. max_accept - 1` uses `coin = uniform_samples[b, s - 1]`,
+//         accepts iff `0 < q <= 1 && coin * q < p`, then samples final residual
+//         `max(p - q_safe, 0)` (or pure `p` on all-accepted bonus) via strict `cum > u`.
+//
 //   candidates          : {k, bs} INT32
 //   retrieve_index      : {k, bs} INT32
 //   retrieve_next_token : {k, bs} INT32
@@ -211,7 +224,7 @@ void main(tensor candidates, tensor retrieve_index,
 //   uniform_samples     : {k, bs} FP32
 //   final_uniform       : {bs} FP32
 //   target_probs        : {vocab, k, bs} FP32
-//   draft_probs         : {vocab, dp_cols, bs} FP32 (ignored if use_rejection == 0)
+//   draft_probs         : {vocab, dp_cols, bs} FP32 (ignored if has_draft_probs == 0)
 //   out_predicts        : {bs * k} INT32
 //   out_accept_index    : {max_accept, bs} INT32
 //   out_accept_num      : {bs} INT32
@@ -222,7 +235,8 @@ void main(tensor candidates, tensor retrieve_index,
           tensor target_probs, tensor draft_probs,
           tensor out_predicts, tensor out_accept_index, tensor out_accept_num,
           int k, int max_accept, int vocab_size,
-          float threshold_single, int use_rejection) {
+          float threshold_single, float threshold_acc,
+          int use_rejection, int has_draft_probs) {
   const int bs = get_dim_size(candidates, 1);
   const int dp_cols = get_dim_size(draft_probs, 1);
   const int5 beg = get_index_space_offset();
@@ -230,75 +244,103 @@ void main(tensor candidates, tensor retrieve_index,
   const uint64 lanes = read_lane_id_4b_b();
   const int full_end = vocab_size & ~127;
   const int has_tail = (full_end < vocab_size);
+  const float eff_thresh_acc = (threshold_acc > 1.0e-9f) ? threshold_acc : 1.0e-9f;
 
-  int rej_toks[64];
+  int rej_toks[128];
   float64 cur_w_blk[16];
   float64 win_w_blk[16];
 
-  #define LOAD_DIST_PAIR_FULL(BASE, COL, B_ROW, B_IDX, USE_REJ, REJ_D, N_REJ, T0, T1, W0, W1) \
+  #define SANITIZE_Q_VEC(Q) \
+    v_f32_sel_leq_f32_b((Q), 1.0f, v_f32_sel_geq_f32_b((Q), 0.0f, (Q), 0.0f), 0.0f)
+
+  #define LOAD_DIST_PAIR_FULL(BASE, COL, B_IDX, SUB_DP, USE_REJ, N_REJ, FIRST_REJ, W0, W1) \
     do { \
-      float64 _p0 = v_f32_ld_tnsr_b((int5){(BASE), (COL), (B_ROW), 0, 0}, target_probs); \
-      float64 _p1 = v_f32_ld_tnsr_b((int5){(BASE) + 64, (COL), (B_ROW), 0, 0}, target_probs); \
-      (T0) = _p0; \
-      (T1) = _p1; \
+      float64 _p0 = v_f32_ld_tnsr_b((int5){(BASE), (COL), (B_IDX), 0, 0}, target_probs); \
+      float64 _p1 = v_f32_ld_tnsr_b((int5){(BASE) + 64, (COL), (B_IDX), 0, 0}, target_probs); \
       float64 _w0 = _p0; \
       float64 _w1 = _p1; \
-      if ((USE_REJ)) { \
-        float64 _q0 = v_f32_ld_tnsr_b((int5){(BASE), (REJ_D), (B_IDX), 0, 0}, draft_probs); \
-        float64 _q1 = v_f32_ld_tnsr_b((int5){(BASE) + 64, (REJ_D), (B_IDX), 0, 0}, draft_probs); \
+      if ((SUB_DP)) { \
+        float64 _q0 = v_f32_ld_tnsr_b((int5){(BASE), (COL), (B_IDX), 0, 0}, draft_probs); \
+        float64 _q1 = v_f32_ld_tnsr_b((int5){(BASE) + 64, (COL), (B_IDX), 0, 0}, draft_probs); \
+        if ((USE_REJ)) { \
+          _q0 = SANITIZE_Q_VEC(_q0); \
+          _q1 = SANITIZE_Q_VEC(_q1); \
+        } \
         _w0 = v_f32_max_b(_p0 - _q0, 0.0f); \
         _w1 = v_f32_max_b(_p1 - _q1, 0.0f); \
-      } else if ((N_REJ) > 0) { \
+      } \
+      if ((N_REJ) > 0) { \
         int64 _i0 = (int64)lanes + (BASE); \
         int64 _i1 = (int64)lanes + ((BASE) + 64); \
-        for (int _r = 0; _r < (N_REJ); ++_r) { \
-          int _rt = rej_toks[_r]; \
-          _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
-          _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+        if ((N_REJ) <= 128) { \
+          for (int _r = 0; _r < (N_REJ); ++_r) { \
+            int _rt = rej_toks[_r]; \
+            _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
+            _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+          } \
+        } else { \
+          int _ch = (FIRST_REJ); \
+          while (_ch != -1) { \
+            int _rt = s_i32_ld_g(gen_addr((int5){_ch, (B_IDX), 0, 0, 0}, candidates)); \
+            _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
+            _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+            _ch = s_i32_ld_g(gen_addr((int5){_ch, (B_IDX), 0, 0, 0}, retrieve_next_sib)); \
+          } \
         } \
       } \
-      (W0) = _w0; \
-      (W1) = _w1; \
+      (W0) = v_f32_max_b(_w0, 0.0f); \
+      (W1) = v_f32_max_b(_w1, 0.0f); \
     } while (0)
 
-  #define LOAD_DIST_PAIR_TAIL(BASE, COL, B_ROW, B_IDX, USE_REJ, REJ_D, N_REJ, T0, T1, W0, W1) \
+  #define LOAD_DIST_PAIR_TAIL(BASE, COL, B_IDX, SUB_DP, USE_REJ, N_REJ, FIRST_REJ, W0, W1) \
     do { \
       const int _rem0 = s_i32_min(64, vocab_size - (BASE)); \
-      float64 _p0 = v_f32_ld_tnsr_partial_b((int5){(BASE), (COL), (B_ROW), 0, 0}, \
+      float64 _p0 = v_f32_ld_tnsr_partial_b((int5){(BASE), (COL), (B_IDX), 0, 0}, \
                                             target_probs, (char)(_rem0 - 1), 0); \
       float64 _p1 = 0.0f; \
       int _rem1 = 0; \
       if (vocab_size - (BASE) > 64) { \
         _rem1 = s_i32_min(64, vocab_size - (BASE) - 64); \
-        _p1 = v_f32_ld_tnsr_partial_b((int5){(BASE) + 64, (COL), (B_ROW), 0, 0}, \
+        _p1 = v_f32_ld_tnsr_partial_b((int5){(BASE) + 64, (COL), (B_IDX), 0, 0}, \
                                       target_probs, (char)(_rem1 - 1), 0); \
       } \
       _p0 = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem0, _p0, 0.0f); \
       _p1 = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem1, _p1, 0.0f); \
-      (T0) = _p0; \
-      (T1) = _p1; \
       float64 _w0 = _p0; \
       float64 _w1 = _p1; \
-      if ((USE_REJ)) { \
-        float64 _q0 = v_f32_ld_tnsr_partial_b((int5){(BASE), (REJ_D), (B_IDX), 0, 0}, \
+      if ((SUB_DP)) { \
+        float64 _q0 = v_f32_ld_tnsr_partial_b((int5){(BASE), (COL), (B_IDX), 0, 0}, \
                                               draft_probs, (char)(_rem0 - 1), 0); \
+        if ((USE_REJ)) _q0 = SANITIZE_Q_VEC(_q0); \
         _w0 = v_f32_max_b(_p0 - _q0, 0.0f); \
         if (_rem1 > 0) { \
-          float64 _q1 = v_f32_ld_tnsr_partial_b((int5){(BASE) + 64, (REJ_D), (B_IDX), 0, 0}, \
+          float64 _q1 = v_f32_ld_tnsr_partial_b((int5){(BASE) + 64, (COL), (B_IDX), 0, 0}, \
                                                 draft_probs, (char)(_rem1 - 1), 0); \
+          if ((USE_REJ)) _q1 = SANITIZE_Q_VEC(_q1); \
           _w1 = v_f32_max_b(_p1 - _q1, 0.0f); \
         } \
-      } else if ((N_REJ) > 0) { \
+      } \
+      if ((N_REJ) > 0) { \
         int64 _i0 = (int64)lanes + (BASE); \
         int64 _i1 = (int64)lanes + ((BASE) + 64); \
-        for (int _r = 0; _r < (N_REJ); ++_r) { \
-          int _rt = rej_toks[_r]; \
-          _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
-          _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+        if ((N_REJ) <= 128) { \
+          for (int _r = 0; _r < (N_REJ); ++_r) { \
+            int _rt = rej_toks[_r]; \
+            _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
+            _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+          } \
+        } else { \
+          int _ch = (FIRST_REJ); \
+          while (_ch != -1) { \
+            int _rt = s_i32_ld_g(gen_addr((int5){_ch, (B_IDX), 0, 0, 0}, candidates)); \
+            _w0 = v_f32_sel_eq_i32_b(_i0, (int64)_rt, 0.0f, _w0); \
+            _w1 = v_f32_sel_eq_i32_b(_i1, (int64)_rt, 0.0f, _w1); \
+            _ch = s_i32_ld_g(gen_addr((int5){_ch, (B_IDX), 0, 0, 0}, retrieve_next_sib)); \
+          } \
         } \
       } \
-      (W0) = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem0, _w0, 0.0f); \
-      (W1) = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem1, _w1, 0.0f); \
+      (W0) = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem0, v_f32_max_b(_w0, 0.0f), 0.0f); \
+      (W1) = v_f32_sel_less_u32_b(lanes, (unsigned int)_rem1, v_f32_max_b(_w1, 0.0f), 0.0f); \
     } while (0)
 
   for (int b = beg[0]; b < end[0]; ++b) {
@@ -314,126 +356,110 @@ void main(tensor candidates, tensor retrieve_index,
     int last_accept = s_i32_ld_g(gen_addr((int5){0, b, 0, 0, 0}, retrieve_index));
     st_i32_1(out_accept_index, 0, b, last_accept);
     int num_acc = 0;
-    int cur = 0;
-    int has_rej = 0;
-    int rej_col = 0;
-    int rej_depth = 0;
+    int cur_row = 0;
     int n_rej = 0;
+    int first_rejected = -1;
 
-    for (int depth = 1; depth < max_accept; ++depth) {
-      cur = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_next_token));
-      const int t_row = udiv_small_pos(last_accept, k);
-      const int t_col = last_accept - t_row * k;
-      int matched = 0;
-      int local_n_rej = 0;
-      while (cur != -1) {
-        const int tok = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, candidates));
-        const float coin = s_f32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, uniform_samples));
+    if (use_rejection != 0) {
+      // Classic chain rejection sampling: step 1..max_accept-1, coin indexed by (step - 1).
+      const int max_step = (max_accept < k) ? max_accept : k;
+      for (int step = 1; step < max_step; ++step) {
+        const int tok = s_i32_ld_g(gen_addr((int5){step, b, 0, 0, 0}, candidates));
+        const float coin = s_f32_ld_g(gen_addr((int5){step - 1, b, 0, 0, 0}, uniform_samples));
         const float p_tok = (tok >= 0 && tok < vocab_size)
-            ? s_f32_ld_g(gen_addr((int5){tok, t_col, t_row, 0, 0}, target_probs))
+            ? s_f32_ld_g(gen_addr((int5){tok, cur_row, b, 0, 0}, target_probs))
             : 0.0f;
-        int accepted = 0;
-        if (use_rejection != 0) {
-          const float q_tok = (tok >= 0 && tok < vocab_size && (depth - 1) < dp_cols)
-              ? s_f32_ld_g(gen_addr((int5){tok, depth - 1, b, 0, 0}, draft_probs))
-              : 0.0f;
-          accepted = (coin * q_tok < p_tok) ? 1 : 0;
-        } else {
-          accepted = (coin < p_tok * threshold_single) ? 1 : 0;
-        }
-        if (accepted) {
+        const float q_tok = (has_draft_probs != 0 && tok >= 0 && tok < vocab_size && cur_row < dp_cols)
+            ? s_f32_ld_g(gen_addr((int5){tok, cur_row, b, 0, 0}, draft_probs))
+            : 0.0f;
+        const int q_is_prob = (q_tok > 0.0f && q_tok <= 1.0f) ? 1 : 0;
+        if (q_is_prob && (coin * q_tok < p_tok)) {
           st_i32_1(out_predicts, last_accept, 0, tok);
           num_acc += 1;
-          last_accept = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_index));
+          cur_row = step;
+          last_accept = s_i32_ld_g(gen_addr((int5){step, b, 0, 0, 0}, retrieve_index));
           st_i32_1(out_accept_index, num_acc, b, last_accept);
-          has_rej = 0;
-          n_rej = 0;
-          matched = 1;
+        } else {
           break;
         }
-        has_rej = 1;
-        rej_col = t_col;
-        rej_depth = depth - 1;
-        if (use_rejection == 0 && local_n_rej < 64) {
-          rej_toks[local_n_rej++] = tok;
-          n_rej = local_n_rej;
-        }
-        cur = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_next_sib));
       }
-      if (!matched) break;
+    } else {
+      // Target-only tree speculative sampling: parent-shared `coin`, cumulative `prob_acc`.
+      float prob_acc = 0.0f;
+      float coin = s_f32_ld_g(gen_addr((int5){0, b, 0, 0, 0}, uniform_samples));
+      int cur = 0;
+      for (int depth = 1; depth < max_accept; ++depth) {
+        cur = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_next_token));
+        const int level_first = cur;
+        int local_n_rej = 0;
+        while (cur != -1) {
+          const int draft_idx = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_index));
+          const int tok = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, candidates));
+          const float p_tok = (tok >= 0 && tok < vocab_size)
+              ? s_f32_ld_g(gen_addr((int5){tok, cur_row, b, 0, 0}, target_probs))
+              : 0.0f;
+          prob_acc += p_tok;
+          const int has_mass = (p_tok > 0.0f) ? 1 : 0;
+          if (has_mass && ((coin * eff_thresh_acc < prob_acc) || (p_tok >= threshold_single))) {
+            prob_acc = 0.0f;
+            cur_row = cur;
+            coin = s_f32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, uniform_samples));
+            st_i32_1(out_predicts, last_accept, 0, tok);
+            num_acc += 1;
+            st_i32_1(out_accept_index, num_acc, b, draft_idx);
+            last_accept = draft_idx;
+            n_rej = 0;
+            first_rejected = -1;
+            break;
+          } else {
+            if (local_n_rej < 128) {
+              rej_toks[local_n_rej] = tok;
+            }
+            local_n_rej += 1;
+            n_rej = local_n_rej;
+            first_rejected = level_first;
+            cur = s_i32_ld_g(gen_addr((int5){cur, b, 0, 0, 0}, retrieve_next_sib));
+          }
+        }
+        if (cur == -1) break;
+      }
     }
 
     st_i32_1(out_accept_num, b, 0, num_acc);
 
-    const int f_row = udiv_small_pos(last_accept, k);
-    const int sample_col = last_accept - f_row * k;
-    const int eff_use_rej = (has_rej && use_rejection != 0 && rej_depth < dp_cols) ? 1 : 0;
-    const int eff_n_rej = (has_rej && use_rejection == 0) ? n_rej : 0;
+    const int use_draft = (num_acc != max_accept - 1) ? 1 : 0;
+    const int eff_sub_dp = (use_draft && has_draft_probs != 0 && cur_row < dp_cols) ? 1 : 0;
+    const int eff_n_rej = (use_draft && use_rejection == 0) ? n_rej : 0;
+    const int eff_first_rej = (eff_n_rej > 0) ? first_rejected : -1;
 
-    // Pass A: compute both rejected and fallback target mass + argmax in ONE pass (0 VRF->SRF).
-    float64 sum_rej_acc = 0.0f;
-    float64 sum_tgt_acc = 0.0f;
-    float64 best_rej_val = -1.0f;
-    int64 best_rej_idx = 0;
-    float64 best_tgt_val = -1.0f;
-    int64 best_tgt_idx = 0;
+    // Pass A: compute residual normalization mass and last positive-weight vocab index.
+    float64 sum_acc = 0.0f;
+    int64 last_nz_vec = -1;
     for (int base = 0; base < full_end; base += 128) {
-      float64 t0, t1, w0, w1;
-      LOAD_DIST_PAIR_FULL(base, sample_col, f_row, b, eff_use_rej, rej_depth, eff_n_rej,
-                          t0, t1, w0, w1);
-      sum_rej_acc += w0 + w1;
-      sum_tgt_acc += t0 + t1;
-      int64 i0 = (int64)lanes + base;
-      int64 i1 = (int64)lanes + (base + 64);
-      int64 bri = v_i32_sel_grt_f32_b(w0, best_rej_val, i0, best_rej_idx);
-      float64 brv = v_f32_max_b(best_rej_val, w0);
-      best_rej_idx = v_i32_sel_grt_f32_b(w1, brv, i1, bri);
-      best_rej_val = v_f32_max_b(brv, w1);
-      int64 bti = v_i32_sel_grt_f32_b(t0, best_tgt_val, i0, best_tgt_idx);
-      float64 btv = v_f32_max_b(best_tgt_val, t0);
-      best_tgt_idx = v_i32_sel_grt_f32_b(t1, btv, i1, bti);
-      best_tgt_val = v_f32_max_b(btv, t1);
+      float64 w0, w1;
+      LOAD_DIST_PAIR_FULL(base, cur_row, b, eff_sub_dp, use_rejection,
+                          eff_n_rej, eff_first_rej, w0, w1);
+      sum_acc += w0 + w1;
+      last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w0, 0.0f, (int64)lanes + base, -1));
+      last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w1, 0.0f, (int64)lanes + (base + 64), -1));
     }
     if (has_tail) {
-      float64 t0, t1, w0, w1;
-      LOAD_DIST_PAIR_TAIL(full_end, sample_col, f_row, b, eff_use_rej, rej_depth, eff_n_rej,
-                          t0, t1, w0, w1);
-      sum_rej_acc += w0 + w1;
-      sum_tgt_acc += t0 + t1;
-      int64 i0 = (int64)lanes + full_end;
-      int64 i1 = (int64)lanes + (full_end + 64);
-      int64 bri = v_i32_sel_grt_f32_b(w0, best_rej_val, i0, best_rej_idx);
-      float64 brv = v_f32_max_b(best_rej_val, w0);
-      best_rej_idx = v_i32_sel_grt_f32_b(w1, brv, i1, bri);
-      best_rej_val = v_f32_max_b(brv, w1);
-      int64 bti = v_i32_sel_grt_f32_b(t0, best_tgt_val, i0, best_tgt_idx);
-      float64 btv = v_f32_max_b(best_tgt_val, t0);
-      best_tgt_idx = v_i32_sel_grt_f32_b(t1, btv, i1, bti);
-      best_tgt_val = v_f32_max_b(btv, t1);
+      float64 w0, w1;
+      LOAD_DIST_PAIR_TAIL(full_end, cur_row, b, eff_sub_dp, use_rejection,
+                          eff_n_rej, eff_first_rej, w0, w1);
+      sum_acc += w0 + w1;
+      last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w0, 0.0f, (int64)lanes + full_end, -1));
+      last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w1, 0.0f, (int64)lanes + (full_end + 64), -1));
     }
-    float64 total_rej_vec = v_f32_reduce_nolut_add(sum_rej_acc);
-    float64 total_tgt_vec = v_f32_reduce_nolut_add(sum_tgt_acc);
-    int64 use_fallback = (has_rej != 0)
-        ? v_i32_sel_leq_f32_b(total_rej_vec, 1.0e-12f, 1, 0)
-        : (int64)0;
-    float64 total_vec = v_f32_sel_eq_i32_b(use_fallback, 1, total_tgt_vec, total_rej_vec);
-    float64 best_val = v_f32_sel_eq_i32_b(use_fallback, 1, best_tgt_val, best_rej_val);
-    int64 best_idx = v_i32_sel_eq_i32_b(use_fallback, 1, best_tgt_idx, best_rej_idx);
+    float64 total_vec = v_f32_reduce_nolut_add(sum_acc);
 
-    float64 max_bv = v_f32_reduce_nolut_max(best_val);
-    int64 argmax_vec = v_i32_reduce_nolut_min(
-        v_i32_sel_eq_f32_b(best_val, max_bv, best_idx, 2147483647));
-
-    // Pass B: 1024-token block-buffered CDF inverse sampling (0 LUTs, deterministic).
-    float u = s_f32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, final_uniform));
-    if (u < 0.0f) u = 0.0f;
-    if (u > 1.0f - 1.0e-7f) u = 1.0f - 1.0e-7f;
+    // Pass B: 1024-token block-buffered strict `cum > u` CDF inversion (0 LUTs, deterministic).
+    const float u = s_f32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, final_uniform));
     float64 target_u = total_vec * u;
     float64 running_sum = 0.0f;
     int64 blk_found = 0;
     int64 win_blk_base = 0;
     float64 win_blk_prev = 0.0f;
-    int64 last_nz_vec = -1;
     for (int j = 0; j < 16; ++j) win_w_blk[j] = 0.0f;
 
     for (int blk = 0; blk < vocab_size; blk += 1024) {
@@ -441,18 +467,14 @@ void main(tensor candidates, tensor retrieve_index,
       const int blk_end = s_i32_min(vocab_size, blk + 1024);
       int j = 0;
       for (int base = blk; base < blk_end; base += 128, j += 2) {
-        float64 t0, t1, rw0, rw1;
+        float64 w0, w1;
         if (base + 128 <= blk_end) {
-          LOAD_DIST_PAIR_FULL(base, sample_col, f_row, b, eff_use_rej, rej_depth, eff_n_rej,
-                              t0, t1, rw0, rw1);
+          LOAD_DIST_PAIR_FULL(base, cur_row, b, eff_sub_dp, use_rejection,
+                              eff_n_rej, eff_first_rej, w0, w1);
         } else {
-          LOAD_DIST_PAIR_TAIL(base, sample_col, f_row, b, eff_use_rej, rej_depth, eff_n_rej,
-                              t0, t1, rw0, rw1);
+          LOAD_DIST_PAIR_TAIL(base, cur_row, b, eff_sub_dp, use_rejection,
+                              eff_n_rej, eff_first_rej, w0, w1);
         }
-        float64 w0 = v_f32_sel_eq_i32_b(use_fallback, 1, t0, rw0);
-        float64 w1 = v_f32_sel_eq_i32_b(use_fallback, 1, t1, rw1);
-        last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w0, 0.0f, (int64)lanes + base, -1));
-        last_nz_vec = v_i32_max_b(last_nz_vec, v_i32_sel_grt_f32_b(w1, 0.0f, (int64)lanes + (base + 64), -1));
         cur_w_blk[j] = w0;
         cur_w_blk[j + 1] = w1;
         blk_sum += w0 + w1;
@@ -461,7 +483,7 @@ void main(tensor candidates, tensor retrieve_index,
 
       float64 next_sum = running_sum + v_f32_reduce_nolut_add(blk_sum);
       int64 hit = v_i32_sel_eq_i32_b(blk_found, 0,
-                                     v_i32_sel_geq_f32_b(next_sum, target_u, 1, 0), 0);
+                                     v_i32_sel_grt_f32_b(next_sum, target_u, 1, 0), 0);
       win_blk_base = v_i32_sel_eq_i32_b(hit, 1, blk, win_blk_base);
       win_blk_prev = v_f32_sel_eq_i32_b(hit, 1, running_sum, win_blk_prev);
       blk_found = v_i32_sel_eq_i32_b(hit, 1, 1, blk_found);
@@ -480,7 +502,7 @@ void main(tensor candidates, tensor retrieve_index,
       float64 wk = win_w_blk[j];
       float64 nextk = sub_sum + v_f32_reduce_nolut_add(wk);
       int64 hk = v_i32_sel_eq_i32_b(found, 0,
-                                    v_i32_sel_geq_f32_b(nextk, target_u, 1, 0), 0);
+                                    v_i32_sel_grt_f32_b(nextk, target_u, 1, 0), 0);
       win_base = v_i32_sel_eq_i32_b(hk, 1, win_blk_base + (j * 64), win_base);
       win_prev = v_f32_sel_eq_i32_b(hk, 1, sub_sum, win_prev);
       win_w = v_f32_sel_eq_i32_b(hk, 1, wk, win_w);
@@ -488,22 +510,23 @@ void main(tensor candidates, tensor retrieve_index,
       sub_sum = nextk;
     }
 
+    // Strict `cum > target_u` binary search guarantees the selected lane has `win_w[lane] > 0`.
     int64 l0 = 0, l1 = 63;
     for (int bit = 0; bit < 6; ++bit) {
       int64 mid = (l0 + l1) >> 1;
       float64 pref = v_f32_reduce_nolut_add(v_f32_sel_leq_i32_b((int64)lanes, mid, win_w, 0.0f));
       float64 cum = win_prev + pref;
-      l1 = v_i32_sel_geq_f32_b(cum, target_u, mid, l1);
-      l0 = v_i32_sel_less_f32_b(cum, target_u, mid + 1, l0);
+      l1 = v_i32_sel_grt_f32_b(cum, target_u, mid, l1);
+      l0 = v_i32_sel_leq_f32_b(cum, target_u, mid + 1, l0);
     }
 
     int64 last_nz = v_i32_reduce_nolut_max(last_nz_vec);
-    int64 fallback_id = v_i32_sel_geq_i32_b(last_nz, 0, last_nz, argmax_vec);
+    int64 fallback_id = v_i32_sel_geq_i32_b(last_nz, 0, last_nz, vocab_size - 1);
     int64 sampled_id = v_i32_sel_eq_i32_b(found, 1, win_base + l0, fallback_id);
-    int64 final_id = v_i32_sel_leq_f32_b(
-        total_vec, 0.0f, argmax_vec, v_i32_min_b(sampled_id, vocab_size - 1));
+    int64 final_id = v_i32_min_b(sampled_id, vocab_size - 1);
     v_i32_st_tnsr_partial((int5){last_accept, 0, 0, 0, 0}, out_predicts, final_id, 0, 0);
   }
+  #undef SANITIZE_Q_VEC
   #undef LOAD_DIST_PAIR_FULL
   #undef LOAD_DIST_PAIR_TAIL
 }

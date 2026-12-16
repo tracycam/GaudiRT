@@ -1042,7 +1042,7 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         uint32_t batch_size, uint32_t num_verify_tokens,
                         uint32_t max_accept, uint32_t vocab_size,
                         uint32_t draft_cols, float threshold_single,
-                        bool use_rejection);
+                        float threshold_acc, bool use_rejection);
 
 // =============================================================================
 // 48 MiB On-Chip SRAM FlashAttention & FlashInfer-Aligned Paged Attention

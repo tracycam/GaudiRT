@@ -31,6 +31,29 @@ struct P2pOp {
   uint32_t peer = 0;   // peer rank in [0, world_size) (peer == rank permitted for self-copy)
   uint64_t addr = 0;   // device HBM VA (0 allowed only when bytes == 0)
   size_t bytes = 0;    // exact transfer byte count
+  int32_t tag = 0;     // message tag matched per (peer, tag) in FIFO order
+};
+
+// Asynchronous handle returned by Comm::p2p_batch_submit().
+// Guarantees independent forward progress after submission (including out-of-order tags across
+// separate non-coalesced send/recv calls) without deferring matching or WQE launch to wait().
+class P2pWork {
+ public:
+  struct Impl;
+  P2pWork() = default;
+  explicit P2pWork(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+  bool valid() const noexcept { return impl_ != nullptr; }
+  // Non-blocking query: true iff rendezvous completed and hardware RDMA finished (or errored).
+  bool is_completed() const;
+  // Wait for tag rendezvous (rethrowing any mismatch/timeout error), then issue a hardware
+  // Comm -> Compute Stream wait (zero host sync on RDMA completion).
+  void wait_on(Stream& compute_stream) const;
+  // Host-blocking wait for both rendezvous and hardware completion (rethrowing any error).
+  void sync() const;
+
+ private:
+  std::shared_ptr<Impl> impl_;
 };
 
 struct CommConfig {
@@ -260,10 +283,13 @@ class Comm {
                            const CommSliceArg& slices);
 
   // Asynchronous batched point-to-point RDMA (pure byte transport; zero global barrier).
-  // Only ranks participating in the transfers call this method; pairs match in FIFO order
-  // per directed (src, dst) pair. Remote ops execute asynchronously on `comm.stream()` after
-  // hardware Fork from `compute_stream`; self-copies (peer == rank) execute via Compute EDMA.
-  // Returns a valid Comm Join Event when remote ops ran on `comm.stream()`, else invalid Event.
+  // Only ranks participating in the transfers call this method; pairs match by (src, dst, tag)
+  // in FIFO order. Remote ops execute asynchronously on `comm.stream()` after hardware Fork from
+  // `compute_stream`; self-copies (peer == rank) execute via Compute EDMA matched by tag.
+  // `p2p_batch_submit` returns immediately with an independent-progress `P2pWork` handle even when
+  // out-of-order tags arrive across separate non-coalesced calls; `p2p_batch_async` waits for tag
+  // rendezvous and returns the Comm Join Event.
+  P2pWork p2p_batch_submit(Stream& compute_stream, const P2pOp* ops, size_t count);
   Event p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count);
 
   CommStats stats() const;

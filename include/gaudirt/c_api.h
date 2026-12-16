@@ -543,7 +543,11 @@ typedef struct grt_p2p_op_t {
   uint32_t peer;
   grt_addr_t addr;
   size_t bytes;
+  int32_t tag;       // matched strictly per (peer, tag) in FIFO order
+  uint32_t reserved; // must be 0
 } grt_p2p_op_t;
+
+typedef struct grt_p2p_work_t grt_p2p_work_t;
 
 // Asynchronous batched point-to-point RDMA (pure byte transport; zero global barrier).
 // Only participating ranks need to call this function. Sets `*out_join_event` to a Comm
@@ -553,6 +557,18 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
                                  const grt_p2p_op_t* ops,
                                  size_t count,
                                  grt_event_t** out_join_event);
+
+// Non-blocking P2P batch submission returning an independent-progress `grt_p2p_work_t` handle.
+// Safe for reverse-order tags across separate non-coalesced send/recv calls as well as batches.
+int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
+                                  grt_context_t* ctx,
+                                  const grt_p2p_op_t* ops,
+                                  size_t count,
+                                  grt_p2p_work_t** out_work);
+int32_t grt_p2p_work_is_completed(grt_p2p_work_t* work, int32_t* out_completed);
+int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx);
+int32_t grt_p2p_work_wait_host(grt_p2p_work_t* work);
+void grt_p2p_work_destroy(grt_p2p_work_t* work);
 
 // =============================================================================
 // Zero-Stall Hardware Completion-Group Timestamp Profiler

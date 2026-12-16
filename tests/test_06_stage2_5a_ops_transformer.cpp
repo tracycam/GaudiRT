@@ -2174,69 +2174,149 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       fail_msg("AOT VerifyTreeGreedy", "greedy tree verify mismatch");
     }
 
-    // VerifyTreeSample: target-only AND Leviathan rejection sampling
-    const uint32_t draft_cols = max_accept - 1;
-    std::vector<float> tp(static_cast<size_t>(bs) * k * vocab, 0.0f);
-    std::vector<float> dp(static_cast<size_t>(bs) * draft_cols * vocab, 0.0f);
-    // b=0 col 0: p[15]=0.1, p[20]=0.8, p[200]=0.1; col 2: p[50]=0.2, p[250]=0.8
-    tp[(0 * k + 0) * vocab + 15] = 0.1f;
-    tp[(0 * k + 0) * vocab + 20] = 0.8f;
-    tp[(0 * k + 0) * vocab + 200] = 0.1f;
-    tp[(0 * k + 2) * vocab + 50] = 0.2f;
-    tp[(0 * k + 2) * vocab + 250] = 0.8f;
-    // b=1 col 0: p[11]=0.1, p[22]=0.1, p[258]=0.8 (both children rejected -> sample residual!)
-    tp[(1 * k + 0) * vocab + 11] = 0.1f;
-    tp[(1 * k + 0) * vocab + 22] = 0.1f;
-    tp[(1 * k + 0) * vocab + 258] = 0.8f;
-    // draft_probs for rejection sampling: b=0 depth 0 q[15]=0.5, q[20]=0.5; depth 1 q[50]=0.8, q[250]=0.2
-    dp[(0 * draft_cols + 0) * vocab + 15] = 0.5f;
-    dp[(0 * draft_cols + 0) * vocab + 20] = 0.5f;
-    dp[(0 * draft_cols + 1) * vocab + 50] = 0.8f;
-    dp[(0 * draft_cols + 1) * vocab + 250] = 0.2f;
-    dp[(1 * draft_cols + 0) * vocab + 11] = 0.5f;
-    dp[(1 * draft_cols + 0) * vocab + 22] = 0.4f;
-    dp[(1 * draft_cols + 0) * vocab + 258] = 0.1f;
+    // VerifyTreeSample: target-only (parent-shared coin + sibling prob_acc + threshold_acc/single)
+    // AND classic chain rejection sampling (uniform_samples[b, step-1], max(p - q, 0)).
+    {
+      std::vector<float> tp(static_cast<size_t>(bs) * k * vocab, 0.0f);
+      // b=0 col 0: p[15]=0.1, p[20]=0.8, p[200]=0.1; col 2: p[50]=0.2, p[250]=0.8
+      tp[(0 * k + 0) * vocab + 15] = 0.1f;
+      tp[(0 * k + 0) * vocab + 20] = 0.8f;
+      tp[(0 * k + 0) * vocab + 200] = 0.1f;
+      tp[(0 * k + 2) * vocab + 50] = 0.2f;
+      tp[(0 * k + 2) * vocab + 250] = 0.8f;
+      // b=1 col 0: p[11]=0.1, p[22]=0.1, p[258]=0.8; col 2: p[240]=1.0
+      tp[(1 * k + 0) * vocab + 11] = 0.1f;
+      tp[(1 * k + 0) * vocab + 22] = 0.1f;
+      tp[(1 * k + 0) * vocab + 258] = 0.8f;
+      tp[(1 * k + 2) * vocab + 240] = 1.0f;
 
-    // uniform_samples: b=0 child1(0.5 -> reject), child2(0.5 -> accept!), child5(0.9 -> reject -> sample 250)
-    //                  b=1 child1(0.9 -> reject), child2(0.9 -> reject -> sample 258!)
-    const std::vector<float> u_samp = {
-        0.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.9f,
-        0.0f, 0.9f, 0.9f, 0.5f, 0.5f, 0.5f,
-    };
-    const std::vector<float> u_fin = {0.5f, 0.5f};
+      // Parent-indexed uniform_samples:
+      //   b=0: parent 0 coin=0.5 (child1 prob_acc=0.1 rej, child2 prob_acc=0.9 acc -> cur_row=2,
+      //        coin=u[0,2]=0.9 -> child5 prob_acc=0.2 rej -> sample residual 250)
+      //   b=1: parent 0 coin=0.25 (with thresh_acc=1.0: child1 0.1 rej, child2 0.2 rej -> sample 258;
+      //        with thresh_acc=0.5: child1 0.1<0.125 rej, child2 0.2>0.125 acc -> sample 240!)
+      const std::vector<float> u_samp = {
+          0.5f, 0.99f, 0.9f, 0.5f, 0.5f, 0.01f,
+          0.25f, 0.99f, 0.5f, 0.5f, 0.5f, 0.5f,
+      };
+      // u_fin[0] = 0.0f tests strict `cum > u` skipping zero-prob tokens 0..249 -> picks 250!
+      const std::vector<float> u_fin = {0.0f, 0.5f};
 
-    auto d_us = dev.alloc_hbm(u_samp.size() * 4u);
-    auto d_uf = dev.alloc_hbm(u_fin.size() * 4u);
-    auto d_tp = dev.alloc_hbm(tp.size() * 4u);
-    auto d_dp = dev.alloc_hbm(dp.size() * 4u);
-    dev.copy_h2d(d_us.addr(), u_samp.data(), u_samp.size() * 4u);
-    dev.copy_h2d(d_uf.addr(), u_fin.data(), u_fin.size() * 4u);
-    dev.copy_h2d(d_tp.addr(), tp.data(), tp.size() * 4u);
-    dev.copy_h2d(d_dp.addr(), dp.data(), dp.size() * 4u);
+      auto d_us = dev.alloc_hbm(u_samp.size() * 4u);
+      auto d_uf = dev.alloc_hbm(u_fin.size() * 4u);
+      auto d_tp = dev.alloc_hbm(tp.size() * 4u);
+      dev.copy_h2d(d_us.addr(), u_samp.data(), u_samp.size() * 4u);
+      dev.copy_h2d(d_uf.addr(), u_fin.data(), u_fin.size() * 4u);
+      dev.copy_h2d(d_tp.addr(), tp.data(), tp.size() * 4u);
 
-    for (bool rej : {false, true}) {
+      // Case A: threshold_single=1.0, threshold_acc=1.0
       verify_tree_sample(stream, cache, d_cands.addr(), d_ridx.addr(), d_rnxt.addr(),
                          d_rsib.addr(), d_us.addr(), d_uf.addr(), d_tp.addr(),
-                         rej ? d_dp.addr() : AddrRef{}, d_opred.addr(), d_aidx.addr(),
+                         AddrRef{}, d_opred.addr(), d_aidx.addr(),
                          d_anum.addr(), bs, k, max_accept, vocab,
-                         rej ? draft_cols : 0u, 1.0f, rej);
+                         0u, 1.0f, 1.0f, /*use_rejection=*/false);
       stream.sync();
       dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
       dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
       dev.copy_d2h(h_anum.data(), d_anum.addr(), h_anum.size() * 4u);
-      const bool sok = (h_anum[0] == 1) && (h_aidx[0] == 0) && (h_aidx[1] == 2) &&
-                       (h_aidx[2] == -1) && (h_opred[0] == 20) && (h_opred[2] == 250) &&
-                       (h_anum[1] == 0) && (h_aidx[4] == 6) && (h_aidx[5] == -1) &&
-                       (h_opred[6] == 258);
-      if (sok) {
-        std::printf("  [PASS] %-44s (V=%u, residual tail idx=258 exact)\n",
-                    rej ? "AOT VerifyTreeSample Rejection" : "AOT VerifyTreeSample TargetOnly",
-                    vocab);
+      const bool sok_a = (h_anum[0] == 1) && (h_aidx[0] == 0) && (h_aidx[1] == 2) &&
+                         (h_aidx[2] == -1) && (h_opred[0] == 20) && (h_opred[2] == 250) &&
+                         (h_anum[1] == 0) && (h_aidx[4] == 6) && (h_aidx[5] == -1) &&
+                         (h_opred[6] == 258);
+      if (sok_a) {
+        std::printf("  [PASS] %-44s (V=%u, parent-coin + prob_acc + u=0 exact)\n",
+                    "AOT VerifyTreeSample TargetOnly", vocab);
       } else {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "anum=[%d,%d] pred[0,2,6]=[%d,%d,%d]",
                       h_anum[0], h_anum[1], h_opred[0], h_opred[2], h_opred[6]);
-        fail_msg(rej ? "AOT VerifyTreeSample Rejection" : "AOT VerifyTreeSample TargetOnly", buf);
+        fail_msg("AOT VerifyTreeSample TargetOnly", buf);
+      }
+
+      // Case B: threshold_acc=0.5 boosts b=1 child2 (prob_acc=0.2 > 0.25*0.5=0.125 -> accept 22!)
+      verify_tree_sample(stream, cache, d_cands.addr(), d_ridx.addr(), d_rnxt.addr(),
+                         d_rsib.addr(), d_us.addr(), d_uf.addr(), d_tp.addr(),
+                         AddrRef{}, d_opred.addr(), d_aidx.addr(),
+                         d_anum.addr(), bs, k, max_accept, vocab,
+                         0u, 1.0f, 0.5f, /*use_rejection=*/false);
+      stream.sync();
+      dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
+      dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
+      dev.copy_d2h(h_anum.data(), d_anum.addr(), h_anum.size() * 4u);
+      const bool sok_b = (h_anum[1] == 1) && (h_aidx[4] == 6) && (h_aidx[5] == 8) &&
+                         (h_opred[6] == 22) && (h_opred[8] == 240);
+      if (sok_b) {
+        std::printf("  [PASS] %-44s (threshold_acc=0.5 sibling cum accept exact)\n",
+                    "AOT VerifyTreeSample ThreshAcc");
+      } else {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "b=1 anum=%d aidx=[%d,%d] pred[6,8]=[%d,%d]",
+                      h_anum[1], h_aidx[4], h_aidx[5], h_opred[6], h_opred[8]);
+        fail_msg("AOT VerifyTreeSample ThreshAcc", buf);
+      }
+
+      // Case C: Classic chain rejection sampling (bs=2, k=4, draft_cols=3, coin at step-1)
+      const uint32_t ck = 4u, cma = 4u, cdc = 3u;
+      const std::vector<int32_t> c_cands = {0, 10, 20, 30,  0, 40, 50, 60};
+      const std::vector<int32_t> c_ridx  = {0, 1, 2, 3,     4, 5, 6, 7};
+      const std::vector<int32_t> c_rnxt  = {1, 2, 3, -1,    1, 2, 3, -1};
+      const std::vector<int32_t> c_rsib  = {-1, -1, -1, -1, -1, -1, -1, -1};
+      // b=0: step 1 coin=0.5, p[10]=0.8 q[10]=0.5 -> 0.25<0.8 acc;
+      //      step 2 coin=0.6, p[20]=0.2 q[20]=0.5 -> 0.30>=0.2 rej -> sample max(p-q,0) at row 1 -> 250
+      // b=1: step 1..3 all acc (p=0.9,q=0.5,coin=0.1) -> all_accepted bonus samples pure p at row 3 -> 258
+      const std::vector<float> c_us = {0.5f, 0.6f, 0.1f, 0.99f,  0.1f, 0.1f, 0.1f, 0.99f};
+      const std::vector<float> c_uf = {0.0f, 0.5f};
+      std::vector<float> c_tp(static_cast<size_t>(bs) * ck * vocab, 0.0f);
+      std::vector<float> c_dp(static_cast<size_t>(bs) * cdc * vocab, 0.0f);
+      c_tp[(0 * ck + 0) * vocab + 10] = 0.8f; c_dp[(0 * cdc + 0) * vocab + 10] = 0.5f;
+      c_tp[(0 * ck + 1) * vocab + 20] = 0.2f; c_dp[(0 * cdc + 1) * vocab + 20] = 0.5f;
+      c_tp[(0 * ck + 1) * vocab + 250] = 0.8f; c_dp[(0 * cdc + 1) * vocab + 250] = 0.1f;
+      c_tp[(1 * ck + 0) * vocab + 40] = 0.9f; c_dp[(1 * cdc + 0) * vocab + 40] = 0.5f;
+      c_tp[(1 * ck + 1) * vocab + 50] = 0.9f; c_dp[(1 * cdc + 1) * vocab + 50] = 0.5f;
+      c_tp[(1 * ck + 2) * vocab + 60] = 0.9f; c_dp[(1 * cdc + 2) * vocab + 60] = 0.5f;
+      c_tp[(1 * ck + 3) * vocab + 258] = 1.0f;
+
+      auto dc_c = dev.alloc_hbm(c_cands.size() * 4u);
+      auto dc_ri = dev.alloc_hbm(c_ridx.size() * 4u);
+      auto dc_rn = dev.alloc_hbm(c_rnxt.size() * 4u);
+      auto dc_rs = dev.alloc_hbm(c_rsib.size() * 4u);
+      auto dc_us = dev.alloc_hbm(c_us.size() * 4u);
+      auto dc_uf = dev.alloc_hbm(c_uf.size() * 4u);
+      auto dc_tp = dev.alloc_hbm(c_tp.size() * 4u);
+      auto dc_dp = dev.alloc_hbm(c_dp.size() * 4u);
+      auto dc_op = dev.alloc_hbm(bs * ck * 4u);
+      auto dc_ai = dev.alloc_hbm(bs * cma * 4u);
+      auto dc_an = dev.alloc_hbm(bs * 4u);
+      dev.copy_h2d(dc_c.addr(), c_cands.data(), c_cands.size() * 4u);
+      dev.copy_h2d(dc_ri.addr(), c_ridx.data(), c_ridx.size() * 4u);
+      dev.copy_h2d(dc_rn.addr(), c_rnxt.data(), c_rnxt.size() * 4u);
+      dev.copy_h2d(dc_rs.addr(), c_rsib.data(), c_rsib.size() * 4u);
+      dev.copy_h2d(dc_us.addr(), c_us.data(), c_us.size() * 4u);
+      dev.copy_h2d(dc_uf.addr(), c_uf.data(), c_uf.size() * 4u);
+      dev.copy_h2d(dc_tp.addr(), c_tp.data(), c_tp.size() * 4u);
+      dev.copy_h2d(dc_dp.addr(), c_dp.data(), c_dp.size() * 4u);
+
+      verify_tree_sample(stream, cache, dc_c.addr(), dc_ri.addr(), dc_rn.addr(), dc_rs.addr(),
+                         dc_us.addr(), dc_uf.addr(), dc_tp.addr(), dc_dp.addr(),
+                         dc_op.addr(), dc_ai.addr(), dc_an.addr(),
+                         bs, ck, cma, vocab, cdc, 1.0f, 1.0f, /*use_rejection=*/true);
+      stream.sync();
+      std::vector<int32_t> hc_op(bs * ck), hc_ai(bs * cma), hc_an(bs);
+      dev.copy_d2h(hc_op.data(), dc_op.addr(), hc_op.size() * 4u);
+      dev.copy_d2h(hc_ai.data(), dc_ai.addr(), hc_ai.size() * 4u);
+      dev.copy_d2h(hc_an.data(), dc_an.addr(), hc_an.size() * 4u);
+      const bool sok_c = (hc_an[0] == 1) && (hc_op[0] == 10) && (hc_op[1] == 250) &&
+                         (hc_an[1] == 3) && (hc_op[4] == 40) && (hc_op[5] == 50) &&
+                         (hc_op[6] == 60) && (hc_op[7] == 258);
+      if (sok_c) {
+        std::printf("  [PASS] %-44s (chain coin[step-1] + bonus exact)\n",
+                    "AOT VerifyTreeSample Rejection");
+      } else {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "anum=[%d,%d] op0=[%d,%d] op1=[%d,%d,%d,%d]",
+                      hc_an[0], hc_an[1], hc_op[0], hc_op[1],
+                      hc_op[4], hc_op[5], hc_op[6], hc_op[7]);
+        fail_msg("AOT VerifyTreeSample Rejection", buf);
       }
     }
   }

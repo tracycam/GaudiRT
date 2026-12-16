@@ -969,6 +969,11 @@ struct grt_event_t {
   uint64_t d2h_seq = 0;
 };
 
+struct grt_p2p_work_t {
+  std::shared_ptr<GrtContextImpl> owner;
+  gaudirt::P2pWork work;
+};
+
 struct grt_comm_t {
   std::shared_ptr<GrtContextImpl> owner;
   std::unique_ptr<gaudirt::Comm> comm;
@@ -3467,6 +3472,7 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
           ops[i].peer,
           ops[i].addr.addr,
           ops[i].bytes,
+          ops[i].tag,
       });
       if (ops[i].bytes > 0u && ops[i].addr.addr != 0ull) {
         if (ops[i].peer == my_rank) {
@@ -3505,6 +3511,153 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
+}
+
+int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
+                                  grt_context_t* ctx,
+                                  const grt_p2p_op_t* ops,
+                                  size_t count,
+                                  grt_p2p_work_t** out_work) {
+  clear_last_error();
+  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_work) {
+    set_last_error("grt_comm_p2p_batch_submit: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_work = nullptr;
+  try {
+    if (comm->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_comm_p2p_batch_submit: comm belongs to a different native GaudiContext");
+    }
+    if (count == 0u) {
+      return GRT_OK;
+    }
+    if (!ops) {
+      throw std::invalid_argument("grt_comm_p2p_batch_submit: null ops pointer");
+    }
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    if (!c.stream.is_capturing()) {
+      c.flush_pending_dma();
+    }
+    const uint32_t my_rank = comm->comm->rank();
+    std::vector<gaudirt::P2pOp> cpp_ops;
+    cpp_ops.reserve(count);
+    std::vector<uint64_t> comm_reads;
+    std::vector<uint64_t> comm_writes;
+    std::vector<grt_operand_span_t> self_reads;
+    std::vector<grt_operand_span_t> self_writes;
+    for (size_t i = 0u; i < count; ++i) {
+      if (ops[i].addr.patch_id != 0u) {
+        throw std::invalid_argument(
+            "grt_comm_p2p_batch_submit: PatchSlot addresses are not supported for P2P");
+      }
+      const bool is_recv = (ops[i].is_recv != 0u);
+      cpp_ops.push_back(gaudirt::P2pOp{
+          is_recv ? gaudirt::P2pOpKind::Recv : gaudirt::P2pOpKind::Send,
+          ops[i].peer,
+          ops[i].addr.addr,
+          ops[i].bytes,
+          ops[i].tag,
+      });
+      if (ops[i].bytes > 0u && ops[i].addr.addr != 0ull) {
+        if (ops[i].peer == my_rank) {
+          const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
+          if (is_recv) {
+            self_writes.push_back(sp);
+          } else {
+            self_reads.push_back(sp);
+          }
+        } else {
+          if (is_recv) {
+            comm_writes.push_back(ops[i].addr.addr);
+          } else {
+            comm_reads.push_back(ops[i].addr.addr);
+          }
+        }
+      }
+    }
+    gaudirt::P2pWork pw = comm->comm->p2p_batch_submit(c.stream, cpp_ops.data(), cpp_ops.size());
+    if (!self_reads.empty() || !self_writes.empty()) {
+      c.track_op_operands(self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
+                          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(),
+                          0u);
+    }
+    if (pw.valid()) {
+      if (!comm_reads.empty() || !comm_writes.empty()) {
+        c.record_submission_on_stream(comm->comm->stream(), /*is_comm_stream=*/true,
+                                      comm_reads, comm_writes);
+      }
+      auto handle = std::make_unique<grt_p2p_work_t>();
+      handle->owner = ctx->impl;
+      handle->work = std::move(pw);
+      *out_work = handle.release();
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_p2p_work_is_completed(grt_p2p_work_t* work, int32_t* out_completed) {
+  clear_last_error();
+  if (!out_completed) {
+    set_last_error("grt_p2p_work_is_completed: null out_completed");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if (!work || !work->work.valid()) {
+    *out_completed = 1;
+    return GRT_OK;
+  }
+  try {
+    *out_completed = work->work.is_completed() ? 1 : 0;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_p2p_work_wait_compute: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if (!work || !work->work.valid()) {
+    return GRT_OK;
+  }
+  try {
+    if (work->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_p2p_work_wait_compute: work belongs to a different native GaudiContext");
+    }
+    // Wait for rendezvous WITHOUT holding ctx_mu if still pending? Note: wait_on emits
+    // compute_stream.wait(ev_join), so lock ctx_mu only around the stream join if needed,
+    // or wait on cv first, then acquire ctx_mu. Since P2pWork::wait_on waits then joins,
+    // calling wait_on while holding ctx_mu is safe because p2p_progress_thread never locks ctx_mu.
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    work->work.wait_on(ctx->impl->stream);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_p2p_work_wait_host(grt_p2p_work_t* work) {
+  clear_last_error();
+  if (!work || !work->work.valid()) {
+    return GRT_OK;
+  }
+  try {
+    work->work.sync();
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_p2p_work_destroy(grt_p2p_work_t* work) {
+  delete work;
 }
 
 int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {

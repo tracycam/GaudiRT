@@ -2121,6 +2121,116 @@ int main(int argc, char** argv) {
           // 8b: 80 KiB 2-phase RS+AG path (8 x 128 x 3 = 3072 WQEs > 2048 WQEs!)
           run_deep_case("2-Phase RS+AG 80 KiB", 40960u, 8u);
         }
+
+        // ---------------------------------------------------------------------
+        // Test 9: P2P tag matching (coalesced reverse-tag, non-coalesced reverse-tag
+        //         with independent is_completed() progress, and 20x multi-size same-tag FIFO)
+        // ---------------------------------------------------------------------
+        {
+          if (rank == 0u) {
+            std::printf("\n[Test 9] P2P tag matching & lock-free FIFO rendezvous\n");
+          }
+          const uint32_t peer = 1u - rank;
+          constexpr size_t kN = 512u;
+          const size_t kBytes = kN * sizeof(uint32_t);
+          auto d_s11 = dev.alloc_hbm(kBytes, 256u);
+          auto d_s22 = dev.alloc_hbm(kBytes, 256u);
+          auto d_r11 = dev.alloc_hbm(kBytes, 256u);
+          auto d_r22 = dev.alloc_hbm(kBytes, 256u);
+          std::vector<uint32_t> h11(kN), h22(kN), hgot11(kN), hgot22(kN);
+          for (size_t i = 0; i < kN; ++i) {
+            h11[i] = 0x11000000u + static_cast<uint32_t>(i);
+            h22[i] = 0x22000000u + static_cast<uint32_t>(i);
+          }
+          dev.copy_h2d(d_s11.addr(), h11.data(), kBytes);
+          dev.copy_h2d(d_s22.addr(), h22.data(), kBytes);
+
+          // 9a. Coalesced reverse-tag batch
+          oob.barrier(rank);
+          if (rank == 0u) {
+            const P2pOp ops[2] = {
+                {P2pOpKind::Send, peer, d_s11.addr(), kBytes, 11},
+                {P2pOpKind::Send, peer, d_s22.addr(), kBytes, 22},
+            };
+            comm->p2p_batch_submit(compute, ops, 2u).wait_on(compute);
+          } else {
+            dev.memset_u32(d_r11.addr(), 0u, kBytes);
+            dev.memset_u32(d_r22.addr(), 0u, kBytes);
+            const P2pOp ops[2] = {
+                {P2pOpKind::Recv, peer, d_r22.addr(), kBytes, 22},
+                {P2pOpKind::Recv, peer, d_r11.addr(), kBytes, 11},
+            };
+            comm->p2p_batch_submit(compute, ops, 2u).wait_on(compute);
+          }
+          compute.sync();
+          if (rank == 1u) {
+            dev.copy_d2h(hgot11.data(), d_r11.addr(), kBytes);
+            dev.copy_d2h(hgot22.data(), d_r22.addr(), kBytes);
+            if (hgot11 != h11 || hgot22 != h22) {
+              throw std::runtime_error("Test 9a: coalesced reverse-tag P2P mismatch");
+            }
+          }
+
+          // 9b. Non-coalesced reverse-tag standalone submit + independent is_completed()
+          oob.barrier(rank);
+          if (rank == 0u) {
+            const P2pOp op1{P2pOpKind::Send, peer, d_s11.addr(), kBytes, 11};
+            const P2pOp op2{P2pOpKind::Send, peer, d_s22.addr(), kBytes, 22};
+            P2pWork w1 = comm->p2p_batch_submit(compute, &op1, 1u);
+            P2pWork w2 = comm->p2p_batch_submit(compute, &op2, 1u);
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!w1.is_completed() || !w2.is_completed()) {
+              if (std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count() >= 5) {
+                throw std::runtime_error("Test 9b: non-coalesced send failed independent progress");
+              }
+              std::this_thread::yield();
+            }
+            w1.sync();
+            w2.sync();
+          } else {
+            dev.memset_u32(d_r11.addr(), 0u, kBytes);
+            dev.memset_u32(d_r22.addr(), 0u, kBytes);
+            const P2pOp op2{P2pOpKind::Recv, peer, d_r22.addr(), kBytes, 22};
+            const P2pOp op1{P2pOpKind::Recv, peer, d_r11.addr(), kBytes, 11};
+            P2pWork w2 = comm->p2p_batch_submit(compute, &op2, 1u);
+            P2pWork w1 = comm->p2p_batch_submit(compute, &op1, 1u);
+            w1.wait_on(compute);
+            w2.wait_on(compute);
+            compute.sync();
+            dev.copy_d2h(hgot11.data(), d_r11.addr(), kBytes);
+            dev.copy_d2h(hgot22.data(), d_r22.addr(), kBytes);
+            if (hgot11 != h11 || hgot22 != h22) {
+              throw std::runtime_error("Test 9b: non-coalesced reverse-tag P2P mismatch");
+            }
+          }
+
+          // 9c. 20x back-to-back multi-size same-tag [100, 200, 0] bidirectional FIFO stress
+          auto d_a = dev.alloc_hbm(256u, 256u);
+          auto d_b = dev.alloc_hbm(256u, 256u);
+          auto d_ra = dev.alloc_hbm(256u, 256u);
+          auto d_rb = dev.alloc_hbm(256u, 256u);
+          dev.memset_u32(d_a.addr(), 0xA0A0A0A0u + rank, 256u);
+          dev.memset_u32(d_b.addr(), 0xB0B0B0B0u + rank, 256u);
+          oob.barrier(rank);
+          for (int it = 0; it < 20; ++it) {
+            const P2pOp ops[6] = {
+                {P2pOpKind::Send, peer, d_a.addr(), 100u, 0},
+                {P2pOpKind::Recv, peer, d_ra.addr(), 100u, 0},
+                {P2pOpKind::Send, peer, d_b.addr(), 200u, 0},
+                {P2pOpKind::Recv, peer, d_rb.addr(), 200u, 0},
+                {P2pOpKind::Send, peer, 0ull, 0u, 0},
+                {P2pOpKind::Recv, peer, 0ull, 0u, 0},
+            };
+            P2pWork w = comm->p2p_batch_submit(compute, ops, 6u);
+            w.wait_on(compute);
+            compute.sync();
+          }
+          if (rank == 0u) {
+            std::printf("  [PASS] Coalesced + non-coalesced reverse-tag & 20x same-tag FIFO stress\n");
+          }
+        }
         oob.barrier(rank);
       } catch (...) {
         thread_err[rank] = std::current_exception();

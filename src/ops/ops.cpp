@@ -3673,12 +3673,16 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         uint32_t batch_size, uint32_t num_verify_tokens,
                         uint32_t max_accept, uint32_t vocab_size,
                         uint32_t draft_cols, float threshold_single,
-                        bool use_rejection) {
+                        float threshold_acc, bool use_rejection) {
   check_tpc_dim_i32(batch_size, "verify_tree_sample", "batch_size");
   check_tpc_dim_i32(vocab_size, "verify_tree_sample", "vocab_size");
   if (num_verify_tokens == 0u || max_accept == 0u || vocab_size == 0u) {
     throw std::invalid_argument(
         "verify_tree_sample: num_verify_tokens, max_accept, and vocab_size must be >= 1");
+  }
+  if (!std::isfinite(threshold_single) || !std::isfinite(threshold_acc) || threshold_acc < 0.0f) {
+    throw std::invalid_argument(
+        "verify_tree_sample: threshold_single and threshold_acc must be finite (threshold_acc >= 0)");
   }
   if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
       !has_addr(retrieve_next_sib) || !has_addr(uniform_samples) || !has_addr(final_uniform) ||
@@ -3686,7 +3690,8 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
       !has_addr(out_accept_num)) {
     throw std::invalid_argument("verify_tree_sample: null required device address");
   }
-  if (use_rejection && (!has_addr(draft_probs) || draft_cols == 0u)) {
+  const bool has_draft = has_addr(draft_probs) && draft_cols > 0u;
+  if (use_rejection && !has_draft) {
     throw std::invalid_argument(
         "verify_tree_sample: draft_probs with draft_cols >= 1 required when use_rejection=true");
   }
@@ -3703,11 +3708,13 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
       SrfArg(max_accept),
       SrfArg(vocab_size),
       SrfArg::f32(threshold_single),
+      SrfArg::f32(threshold_acc),
       SrfArg(use_rejection ? 1u : 0u),
+      SrfArg(has_draft ? 1u : 0u),
   };
-  const TensorDesc draft_td = use_rejection
+  const TensorDesc draft_td = has_draft
       ? TensorDesc::read(draft_probs, DType::FP32, {vocab_size, draft_cols, batch_size})
-      : TensorDesc::read(target_probs, DType::FP32, {1u, 1u, batch_size});
+      : TensorDesc::read(target_probs, DType::FP32, {1u, 1u, batch_size}).with_accessed_bytes(0ull);
   stream.tpc(kern,
              {TensorDesc::read(candidates, DType::INT32, {num_verify_tokens, batch_size}),
               TensorDesc::read(retrieve_index, DType::INT32, {num_verify_tokens, batch_size}),

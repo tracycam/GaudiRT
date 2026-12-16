@@ -9,14 +9,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -168,17 +172,23 @@ struct ShmA2aVSlot {
   std::atomic<uint64_t> epoch[kMaxWorldSize];
 };
 
+// Per-directed-pair [src][dst] tag-matched P2P rendezvous table entries.
+// State: 0 = FREE (reusable by writer), 1 = PUBLISHED (ready for reader tag matching).
 struct ShmP2pSendDesc {
   uint64_t bytes;
-  uint64_t rtr_sob_addr;
-  std::atomic<uint64_t> seq;
+  std::atomic<uint64_t> rtr_sob_addr;  // 0 until sender binds its hardware P2P SOB slot
+  uint64_t seq;                        // monotonic publish order per (src, dst) for FIFO-within-tag
+  int32_t tag;
+  std::atomic<uint32_t> state;         // 0 = FREE, 1 = PUBLISHED
 };
 
 struct ShmP2pRecvDesc {
   uint64_t recv_va;
   uint64_t bytes;
-  uint64_t done_sob_addr;
-  std::atomic<uint64_t> seq;
+  std::atomic<uint64_t> done_sob_addr; // 0 until receiver binds its hardware P2P SOB slot
+  uint64_t seq;                        // monotonic publish order per (src, dst) for FIFO-within-tag
+  int32_t tag;
+  std::atomic<uint32_t> state;         // 0 = FREE, 1 = PUBLISHED
 };
 
 struct ShmVaPage {
@@ -186,11 +196,13 @@ struct ShmVaPage {
   static constexpr size_t kA2aVSlots = 2u;
   ShmVaSlot slots[kSlots];
   ShmA2aVSlot a2av_slots[kA2aVSlots];
-  // Per-directed-pair [src][dst] lock-free SPSC rings for zero-global-barrier P2P rendezvous.
+  // Per-directed-pair [src][dst] tag-indexed rendezvous tables for zero-global-barrier P2P.
+  // Monotonic published sequence fences ensure a scanning peer never observes a later-seq
+  // slot while missing an earlier-seq slot that was published at a lower table index.
+  std::atomic<uint64_t> p2p_send_pub_seq[kMaxWorldSize][kMaxWorldSize];
+  std::atomic<uint64_t> p2p_recv_pub_seq[kMaxWorldSize][kMaxWorldSize];
   ShmP2pSendDesc p2p_send[kMaxWorldSize][kMaxWorldSize][kP2pRingCap];
   ShmP2pRecvDesc p2p_recv[kMaxWorldSize][kMaxWorldSize][kP2pRingCap];
-  std::atomic<uint64_t> p2p_send_consumed[kMaxWorldSize][kMaxWorldSize];
-  std::atomic<uint64_t> p2p_recv_consumed[kMaxWorldSize][kMaxWorldSize];
 };
 constexpr size_t kShmVaBytes = (sizeof(ShmVaPage) + 4095u) & ~size_t(4095u);
 
@@ -289,13 +301,73 @@ struct Comm::Impl {
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> posted_wqes{};
   std::array<std::array<uint64_t, 3>, kMaxWorldSize> retired_wqes{};
   uint64_t seq = 0;
-  // Independent P2P slot retirement & per-peer monotonic SHM ring cursors.
+  // Serializes comm_stream & WQE/SOB submission between calling thread and lazy P2P worker.
+  // Lock discipline: NEVER acquire `comm_mu` while holding `p2p_mu` or vice versa.
+  std::recursive_mutex comm_mu;
+  std::mutex p2p_mu;
+  std::condition_variable p2p_cv;
+  std::thread p2p_thread;
+  bool p2p_stop = false;
+
+  // Independent P2P slot retirement & per-peer monotonic publish sequence + claim bitmaps.
   std::array<uint64_t, kNumP2pSlots> inflight_p2p_slot_target{};
+  std::array<bool, kNumP2pSlots> p2p_slot_busy{};
   uint64_t p2p_seq = 0;
   std::array<uint64_t, kMaxWorldSize> p2p_send_seq{};
   std::array<uint64_t, kMaxWorldSize> p2p_recv_seq{};
-  std::array<uint64_t, kMaxWorldSize> p2p_send_read_seq{};
-  std::array<uint64_t, kMaxWorldSize> p2p_recv_read_seq{};
+  std::array<std::array<uint8_t, kP2pRingCap>, kMaxWorldSize> p2p_peer_send_claimed{};
+  std::array<std::array<uint8_t, kP2pRingCap>, kMaxWorldSize> p2p_peer_recv_claimed{};
+
+  struct PendingP2pRemSend {
+    uint32_t peer = 0;
+    uint64_t lva = 0;
+    size_t bytes = 0;
+    int32_t tag = 0;
+    size_t my_slot_idx = 0;
+    uint64_t my_seq = 0;
+    bool matched = false;
+    size_t peer_slot_idx = 0;
+    uint64_t peer_rva = 0;
+    uint64_t peer_bytes = 0;
+    uint64_t peer_done_sob = 0;
+  };
+  struct PendingP2pRemRecv {
+    uint32_t peer = 0;
+    uint64_t rva = 0;
+    size_t bytes = 0;
+    int32_t tag = 0;
+    size_t my_slot_idx = 0;
+    uint64_t my_seq = 0;
+    bool matched = false;
+    size_t peer_slot_idx = 0;
+    uint64_t peer_bytes = 0;
+    uint64_t peer_rtr_sob = 0;
+  };
+  struct PendingP2pState {
+    enum Stage : uint8_t {
+      Matching = 0,
+      WaitingPeerSob = 1,
+      Submitted = 2,
+      Failed = 3,
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<uint8_t> stage{Matching};
+    Event ev_fork;
+    Event ev_join;
+    std::exception_ptr err;
+    std::chrono::steady_clock::time_point start_time;
+    size_t slot = 0;
+    bool has_slot = false;
+    std::vector<PendingP2pRemSend> rem_sends;
+    std::vector<PendingP2pRemRecv> rem_recvs;
+    std::array<std::array<uint32_t, 3>, kMaxWorldSize> need_wqes{};
+    uint32_t tx_wqes = 0;
+    uint32_t exp_rtr = 0;
+    uint32_t exp_done = 0;
+    uint64_t total_tx_bytes = 0;
+  };
+  std::deque<std::shared_ptr<PendingP2pState>> pending_p2p_batches;
   // Last sync slot [0..kNumSyncSlots-1] used by any collective on this Comm (-1 = none).
   // Any small-inbox collective with `slot != last_used_slot` is mathematically race-free
   // without Phase 0 RTR because every peer's arrival in the intervening round proves its
@@ -326,6 +398,29 @@ struct Comm::Impl {
   }
 
   ~Impl() noexcept {
+    // Stop and join lazy P2P progress worker BEFORE draining/destroying hardware resources.
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      p2p_stop = true;
+    }
+    p2p_cv.notify_all();
+    if (p2p_thread.joinable()) {
+      p2p_thread.join();
+    }
+    // Fail any unsubmitted P2P batches cleanly so waiting handles never hang.
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      for (auto& b : pending_p2p_batches) {
+        std::lock_guard<std::mutex> blk(b->mu);
+        if (b->stage.load(std::memory_order_acquire) < PendingP2pState::Submitted) {
+          b->err = std::make_exception_ptr(
+              std::runtime_error("Comm destroyed while P2P tag rendezvous was still pending"));
+          b->stage.store(PendingP2pState::Failed, std::memory_order_release);
+          b->cv.notify_all();
+        }
+      }
+      pending_p2p_batches.clear();
+    }
     // Only return GP SOBs/Monitor to the shared SyncPool, destroy QPs, and release
     // rtr_dummy_buf after a verified clean drain. If draining fails (e.g. peer timeout),
     // permanently isolate SOBs/Monitor/QPs/rtr_dummy_buf and fault the comm_stream slot
@@ -1599,6 +1694,7 @@ struct Comm::Impl {
                            bool submit_now = true,
                            void (*flush_cb)(void*) = nullptr,
                            void* flush_ctx = nullptr) {
+    std::lock_guard<std::recursive_mutex> clk(comm_mu);
     if (count == 0u) {
       return comm_stream.record();
     }
@@ -1850,6 +1946,7 @@ struct Comm::Impl {
                              bool submit_now = true,
                              void (*flush_cb)(void*) = nullptr,
                              void* flush_ctx = nullptr) {
+    std::lock_guard<std::recursive_mutex> clk(comm_mu);
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
           std::string(comm_op_name(kind)) +
@@ -2925,7 +3022,437 @@ struct Comm::Impl {
     return comm_stream.record();
   }
 
-  Event dispatch_p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count) {
+  bool try_acquire_free_p2p_slot(size_t& out_slot) {
+    // First pick any slot not currently assigned to a queued/matching batch.
+    size_t cand = kNumP2pSlots;
+    uint64_t cand_target = 0u;
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      for (size_t i = 0u; i < kNumP2pSlots; ++i) {
+        const size_t s = static_cast<size_t>((p2p_seq + i) % kNumP2pSlots);
+        if (!p2p_slot_busy[s]) {
+          cand = s;
+          p2p_slot_busy[s] = true;
+          ++p2p_seq;
+          break;
+        }
+      }
+    }
+    if (cand == kNumP2pSlots) return false;
+    {
+      std::lock_guard<std::recursive_mutex> clk(comm_mu);
+      cand_target = inflight_p2p_slot_target[cand];
+      if (cand_target != 0u && !StreamInternalAccess::poll_target(comm_stream, cand_target)) {
+        (void)flush_comm_stream_with_profiler();
+        StreamInternalAccess::wait_target(comm_stream, cand_target);
+        reap_completed_rounds();
+      }
+    }
+    out_slot = cand;
+    return true;
+  }
+
+  void fail_p2p_batch(const std::shared_ptr<PendingP2pState>& b, const std::exception_ptr& ep) {
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      for (auto& s : b->rem_sends) {
+        if (s.matched) {
+          p2p_peer_recv_claimed[s.peer][s.peer_slot_idx] = 0u;
+          shm_page->p2p_recv[rank][s.peer][s.peer_slot_idx].state.store(
+              0u, std::memory_order_release);
+          s.matched = false;
+        }
+        shm_page->p2p_send[rank][s.peer][s.my_slot_idx].state.store(
+            0u, std::memory_order_release);
+      }
+      for (auto& r : b->rem_recvs) {
+        if (r.matched) {
+          p2p_peer_send_claimed[r.peer][r.peer_slot_idx] = 0u;
+          shm_page->p2p_send[r.peer][rank][r.peer_slot_idx].state.store(
+              0u, std::memory_order_release);
+          r.matched = false;
+        }
+        shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].state.store(
+            0u, std::memory_order_release);
+      }
+      if (b->has_slot) {
+        p2p_slot_busy[b->slot] = false;
+        b->has_slot = false;
+      }
+    }
+    std::lock_guard<std::mutex> blk(b->mu);
+    b->err = ep;
+    b->stage.store(PendingP2pState::Failed, std::memory_order_release);
+    b->cv.notify_all();
+  }
+
+  // Advance a pending P2P batch through Matching -> WaitingPeerSob -> Submitted.
+  // Returns true iff the batch reached a terminal state (Submitted or Failed).
+  bool advance_p2p_batch(const std::shared_ptr<PendingP2pState>& b) {
+    const char* name = "Comm::p2p_batch_async";
+    const uint8_t st = b->stage.load(std::memory_order_acquire);
+    if (st >= PendingP2pState::Submitted) return true;
+
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - b->start_time)
+                                .count();
+    if (elapsed_us >= 30'000'000LL) {
+      std::string msg = std::string(name) + ": timed out waiting for matching peer P2P op";
+      for (const auto& s : b->rem_sends) {
+        if (!s.matched) {
+          msg += " (unmatched send to peer " + std::to_string(s.peer) +
+                 " tag=" + std::to_string(s.tag) + ")";
+          break;
+        }
+      }
+      for (const auto& r : b->rem_recvs) {
+        if (!r.matched) {
+          msg += " (unmatched recv from peer " + std::to_string(r.peer) +
+                 " tag=" + std::to_string(r.tag) + ")";
+          break;
+        }
+      }
+      fail_p2p_batch(b, std::make_exception_ptr(std::runtime_error(msg)));
+      return true;
+    }
+
+    if (st == PendingP2pState::Matching) {
+      bool all_matched = true;
+      {
+        std::lock_guard<std::mutex> lk(p2p_mu);
+        auto has_earlier_unmatched_send = [&](uint32_t peer, int32_t tag, uint64_t my_seq) -> bool {
+          for (const auto& pb : pending_p2p_batches) {
+            if (pb.get() == b.get()) continue;
+            for (const auto& ps : pb->rem_sends) {
+              if (!ps.matched && ps.peer == peer && ps.tag == tag && ps.my_seq < my_seq) {
+                return true;
+              }
+            }
+          }
+          for (const auto& ps : b->rem_sends) {
+            if (!ps.matched && ps.peer == peer && ps.tag == tag && ps.my_seq < my_seq) {
+              return true;
+            }
+          }
+          return false;
+        };
+        auto has_earlier_unmatched_recv = [&](uint32_t peer, int32_t tag, uint64_t my_seq) -> bool {
+          for (const auto& pb : pending_p2p_batches) {
+            if (pb.get() == b.get()) continue;
+            for (const auto& pr : pb->rem_recvs) {
+              if (!pr.matched && pr.peer == peer && pr.tag == tag && pr.my_seq < my_seq) {
+                return true;
+              }
+            }
+          }
+          for (const auto& pr : b->rem_recvs) {
+            if (!pr.matched && pr.peer == peer && pr.tag == tag && pr.my_seq < my_seq) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (auto& s : b->rem_sends) {
+          if (s.matched) continue;
+          if (has_earlier_unmatched_send(s.peer, s.tag, s.my_seq)) {
+            all_matched = false;
+            continue;
+          }
+          // Snapshot peer's monotonic publish fence BEFORE scanning [0..kP2pRingCap) so every
+          // earlier-seq slot from this peer is guaranteed visible in the scan.
+          const uint64_t snap_seq =
+              shm_page->p2p_recv_pub_seq[rank][s.peer].load(std::memory_order_acquire);
+          size_t best_idx = kP2pRingCap;
+          uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+          for (size_t idx = 0u; idx < kP2pRingCap; ++idx) {
+            if (p2p_peer_recv_claimed[s.peer][idx] != 0u) continue;
+            auto& desc = shm_page->p2p_recv[rank][s.peer][idx];
+            if (desc.state.load(std::memory_order_acquire) == 1u &&
+                desc.seq <= snap_seq && desc.tag == s.tag) {
+              if (desc.seq < best_seq) {
+                best_seq = desc.seq;
+                best_idx = idx;
+              }
+            }
+          }
+          if (best_idx < kP2pRingCap) {
+            auto& desc = shm_page->p2p_recv[rank][s.peer][best_idx];
+            p2p_peer_recv_claimed[s.peer][best_idx] = 1u;
+            s.matched = true;
+            s.peer_slot_idx = best_idx;
+            s.peer_rva = desc.recv_va;
+            s.peer_bytes = desc.bytes;
+          } else {
+            all_matched = false;
+          }
+        }
+        for (auto& r : b->rem_recvs) {
+          if (r.matched) continue;
+          if (has_earlier_unmatched_recv(r.peer, r.tag, r.my_seq)) {
+            all_matched = false;
+            continue;
+          }
+          const uint64_t snap_seq =
+              shm_page->p2p_send_pub_seq[r.peer][rank].load(std::memory_order_acquire);
+          size_t best_idx = kP2pRingCap;
+          uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+          for (size_t idx = 0u; idx < kP2pRingCap; ++idx) {
+            if (p2p_peer_send_claimed[r.peer][idx] != 0u) continue;
+            auto& desc = shm_page->p2p_send[r.peer][rank][idx];
+            if (desc.state.load(std::memory_order_acquire) == 1u &&
+                desc.seq <= snap_seq && desc.tag == r.tag) {
+              if (desc.seq < best_seq) {
+                best_seq = desc.seq;
+                best_idx = idx;
+              }
+            }
+          }
+          if (best_idx < kP2pRingCap) {
+            auto& desc = shm_page->p2p_send[r.peer][rank][best_idx];
+            p2p_peer_send_claimed[r.peer][best_idx] = 1u;
+            r.matched = true;
+            r.peer_slot_idx = best_idx;
+            r.peer_bytes = desc.bytes;
+          } else {
+            all_matched = false;
+          }
+        }
+      }
+      if (!all_matched) return false;
+
+      // Validate matched byte counts and VAs BEFORE binding hardware SOBs.
+      for (const auto& s : b->rem_sends) {
+        if (s.peer_bytes != static_cast<uint64_t>(s.bytes)) {
+          fail_p2p_batch(
+              b, std::make_exception_ptr(std::invalid_argument(
+                     std::string(name) + ": send bytes (" + std::to_string(s.bytes) +
+                     ") != peer " + std::to_string(s.peer) + " recv bytes (" +
+                     std::to_string(s.peer_bytes) + ") for tag=" + std::to_string(s.tag))));
+          return true;
+        }
+        if (s.bytes > 0u && s.peer_rva == 0u) {
+          fail_p2p_batch(
+              b, std::make_exception_ptr(std::invalid_argument(
+                     std::string(name) + ": peer " + std::to_string(s.peer) +
+                     " published null recv VA for tag=" + std::to_string(s.tag))));
+          return true;
+        }
+      }
+      for (const auto& r : b->rem_recvs) {
+        if (r.peer_bytes != static_cast<uint64_t>(r.bytes)) {
+          fail_p2p_batch(
+              b, std::make_exception_ptr(std::invalid_argument(
+                     std::string(name) + ": recv bytes (" + std::to_string(r.bytes) +
+                     ") != peer " + std::to_string(r.peer) + " send bytes (" +
+                     std::to_string(r.peer_bytes) + ") for tag=" + std::to_string(r.tag))));
+          return true;
+        }
+      }
+
+      size_t slot = 0u;
+      if (!try_acquire_free_p2p_slot(slot)) return false;
+      b->slot = slot;
+      b->has_slot = true;
+      const detail::SobRef loc_rtr = p2p_rtr_sob(slot);
+      const detail::SobRef loc_done = p2p_done_sob(slot);
+      for (const auto& s : b->rem_sends) {
+        shm_page->p2p_send[rank][s.peer][s.my_slot_idx].rtr_sob_addr.store(
+            loc_rtr.mmio_addr(), std::memory_order_release);
+      }
+      for (const auto& r : b->rem_recvs) {
+        shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].done_sob_addr.store(
+            loc_done.mmio_addr(), std::memory_order_release);
+      }
+      b->stage.store(PendingP2pState::WaitingPeerSob, std::memory_order_release);
+    }
+
+    // Stage 2: WaitingPeerSob — collect peer SOB addresses once peer bound its slot.
+    for (auto& s : b->rem_sends) {
+      if (s.peer_done_sob != 0u) continue;
+      const uint64_t sob =
+          shm_page->p2p_recv[rank][s.peer][s.peer_slot_idx].done_sob_addr.load(
+              std::memory_order_acquire);
+      if (sob == 0u) return false;
+      s.peer_done_sob = sob;
+    }
+    for (auto& r : b->rem_recvs) {
+      if (r.peer_rtr_sob != 0u) continue;
+      const uint64_t sob =
+          shm_page->p2p_send[r.peer][rank][r.peer_slot_idx].rtr_sob_addr.load(
+              std::memory_order_acquire);
+      if (sob == 0u) return false;
+      r.peer_rtr_sob = sob;
+    }
+
+    // Release claimed peer SHM slots cleanly BEFORE emitting RDMA WQEs.
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      for (auto& s : b->rem_sends) {
+        p2p_peer_recv_claimed[s.peer][s.peer_slot_idx] = 0u;
+        shm_page->p2p_recv[rank][s.peer][s.peer_slot_idx].state.store(
+            0u, std::memory_order_release);
+        s.matched = false;
+      }
+      for (auto& r : b->rem_recvs) {
+        p2p_peer_send_claimed[r.peer][r.peer_slot_idx] = 0u;
+        shm_page->p2p_send[r.peer][rank][r.peer_slot_idx].state.store(
+            0u, std::memory_order_release);
+        r.matched = false;
+      }
+    }
+
+    // Emit RDMA WQEs and GP SOB waits on comm_stream under `comm_mu`.
+    Event ev_join{};
+    try {
+      std::lock_guard<std::recursive_mutex> clk(comm_mu);
+      const detail::SobRef loc_rtr = p2p_rtr_sob(b->slot);
+      const detail::SobRef loc_done = p2p_done_sob(b->slot);
+      const uint32_t need_ccb_bytes =
+          kMaxRoundCcbBytes +
+          static_cast<uint32_t>(b->rem_recvs.size() + b->tx_wqes) * 64u;
+      ensure_wqe_and_ccb_capacity(b->need_wqes, nullptr, nullptr, need_ccb_bytes);
+
+      comm_stream.wait(b->ev_fork);
+      emit_comm_wait_frontier(/*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
+
+      const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
+      const auto wqe_t0 = std::chrono::steady_clock::now();
+      std::vector<PendingDb> dbs_rtr;
+      std::vector<PendingDb> dbs_data;
+      dbs_rtr.reserve(b->rem_recvs.size());
+      dbs_data.reserve(b->tx_wqes);
+
+      // Phase 0: 16B RTR WQEs for every remote recv (deadlock-free).
+      for (const auto& r : b->rem_recvs) {
+        write_wqe(peers[r.peer].links[0], rtr_dummy_buf.dev_addr, peers[r.peer].rtr_dummy_va,
+                  kRtrMsgBytes, r.peer_rtr_sob, /*red_cfg=*/0u,
+                  /*local_ack_sob_addr=*/0u, dbs_rtr);
+      }
+
+      // Phase 1: Striped zero-copy RDMA-WRITEs for every remote send.
+      for (const auto& s : b->rem_sends) {
+        if (s.bytes == 0u) continue;
+        size_t off[3]{}, len[3]{};
+        const int nl = detail::stripe_bytes(s.bytes, peers[s.peer].num_links, off, len);
+        for (int l = 0; l < nl; ++l) {
+          size_t cur = off[l];
+          size_t left = len[l];
+          while (left > 0u) {
+            const uint32_t chunk =
+                static_cast<uint32_t>(std::min<size_t>(left, detail::kSuMaxWqeBytes));
+            write_wqe(peers[s.peer].links[static_cast<size_t>(l)],
+                      s.lva + cur, s.peer_rva + cur, chunk,
+                      s.peer_done_sob, /*red_cfg=*/0u,
+                      loc_done.mmio_addr(), dbs_data);
+            cur += chunk;
+            left -= chunk;
+          }
+        }
+      }
+
+      host_wqe_sfence();
+      const auto wqe_t1 = std::chrono::steady_clock::now();
+      stats.total_wqe_fill_ns += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
+
+      StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+      detail::LongSoRef prof_start_ref{};
+      if (prof != nullptr) {
+        (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+        prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
+      }
+
+      if (!dbs_rtr.empty()) {
+        ring_dbs_on_comm_arc(dbs_rtr);
+      }
+      if (b->exp_rtr > 0u) {
+        StreamInternalAccess::emit_wait_gp_sob(
+            comm_stream, loc_rtr, gp_mon, static_cast<uint16_t>(b->exp_rtr), fence_rtr,
+            /*auto_dec=*/true, /*submit_now=*/false);
+      }
+      if (!dbs_data.empty()) {
+        ring_dbs_on_comm_arc(dbs_data);
+      }
+      if (b->exp_done > 0u) {
+        StreamInternalAccess::emit_wait_gp_sob(
+            comm_stream, loc_done, gp_mon, static_cast<uint16_t>(b->exp_done), fence_p1,
+            /*auto_dec=*/true, /*submit_now=*/false);
+      }
+
+      const uint64_t target =
+          StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
+      if (prof != nullptr && prof_start_ref.valid()) {
+        const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
+        StreamInternalAccess::profiler_stage_comm_hw_interval(
+            prof, prof_start_ref, prof_end_ref, b->total_tx_bytes);
+      }
+      (void)flush_comm_stream_with_profiler();
+
+      for (uint32_t p = 0u; p < world_size; ++p) {
+        if (p == rank) continue;
+        for (int l = 0; l < peers[p].num_links; ++l) {
+          const size_t li = static_cast<size_t>(l);
+          posted_wqes[p][li] += b->need_wqes[p][li];
+        }
+      }
+      inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
+      inflight_p2p_slot_target[b->slot] = target;
+      stats.num_collectives += 1u;
+      StreamInternalAccess::note_comm_stream_bytes(comm_stream, b->total_tx_bytes);
+      ev_join = comm_stream.record();
+    } catch (...) {
+      fail_p2p_batch(b, std::current_exception());
+      return true;
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      p2p_slot_busy[b->slot] = false;
+      b->has_slot = false;
+    }
+    {
+      std::lock_guard<std::mutex> blk(b->mu);
+      b->ev_join = std::move(ev_join);
+      b->stage.store(PendingP2pState::Submitted, std::memory_order_release);
+      b->cv.notify_all();
+    }
+    return true;
+  }
+
+  void run_p2p_progress_loop() {
+    while (true) {
+      std::vector<std::shared_ptr<PendingP2pState>> snap;
+      {
+        std::unique_lock<std::mutex> lk(p2p_mu);
+        p2p_cv.wait(lk, [&]() { return p2p_stop || !pending_p2p_batches.empty(); });
+        if (p2p_stop && pending_p2p_batches.empty()) return;
+        snap.assign(pending_p2p_batches.begin(), pending_p2p_batches.end());
+      }
+      bool any_progressed = false;
+      for (auto& b : snap) {
+        if (advance_p2p_batch(b)) {
+          any_progressed = true;
+          std::lock_guard<std::mutex> lk(p2p_mu);
+          for (auto it = pending_p2p_batches.begin(); it != pending_p2p_batches.end(); ++it) {
+            if (*it == b) {
+              pending_p2p_batches.erase(it);
+              break;
+            }
+          }
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(p2p_mu);
+        if (p2p_stop) return;
+      }
+      if (!any_progressed) {
+        std::this_thread::yield();
+      }
+    }
+  }
+
+  std::shared_ptr<PendingP2pState> dispatch_p2p_batch_submit(
+      Stream& compute_stream, const P2pOp* ops, size_t count) {
     const char* name = "Comm::p2p_batch_async";
     if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
       throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
@@ -2934,7 +3461,7 @@ struct Comm::Impl {
       throw std::invalid_argument(std::string(name) + ": requires a Compute stream");
     }
     if (count == 0u) {
-      return Event{};
+      return nullptr;
     }
     if (!ops) {
       throw std::invalid_argument(std::string(name) + ": null ops pointer");
@@ -2947,25 +3474,14 @@ struct Comm::Impl {
     struct SelfOp {
       uint64_t addr = 0;
       size_t bytes = 0;
-    };
-    struct RemSend {
-      uint32_t peer = 0;
-      uint64_t lva = 0;
-      size_t bytes = 0;
-      uint64_t peer_rva = 0;
-      uint64_t peer_done_sob = 0;
-    };
-    struct RemRecv {
-      uint32_t peer = 0;
-      uint64_t rva = 0;
-      size_t bytes = 0;
-      uint64_t peer_rtr_sob = 0;
+      int32_t tag = 0;
     };
 
-    std::vector<SelfOp> self_sends;
+    std::unordered_map<int32_t, std::deque<SelfOp>> self_sends_by_tag;
     std::vector<SelfOp> self_recvs;
-    std::vector<RemSend> rem_sends;
-    std::vector<RemRecv> rem_recvs;
+    size_t self_send_count = 0u;
+    std::vector<PendingP2pRemSend> rem_sends;
+    std::vector<PendingP2pRemRecv> rem_recvs;
     std::array<size_t, kMaxWorldSize> per_peer_sends{};
     std::array<size_t, kMaxWorldSize> per_peer_recvs{};
 
@@ -2986,32 +3502,55 @@ struct Comm::Impl {
       }
       if (op.peer == rank) {
         if (op.kind == P2pOpKind::Send) {
-          self_sends.push_back(SelfOp{op.addr, op.bytes});
+          self_sends_by_tag[op.tag].push_back(SelfOp{op.addr, op.bytes, op.tag});
+          ++self_send_count;
         } else {
-          self_recvs.push_back(SelfOp{op.addr, op.bytes});
+          self_recvs.push_back(SelfOp{op.addr, op.bytes, op.tag});
         }
       } else {
         if (op.kind == P2pOpKind::Send) {
           per_peer_sends[op.peer] += 1u;
-          rem_sends.push_back(RemSend{op.peer, op.addr, op.bytes, 0u, 0u});
+          PendingP2pRemSend s{};
+          s.peer = op.peer;
+          s.lva = op.addr;
+          s.bytes = op.bytes;
+          s.tag = op.tag;
+          rem_sends.push_back(s);
         } else {
           per_peer_recvs[op.peer] += 1u;
-          rem_recvs.push_back(RemRecv{op.peer, op.addr, op.bytes, 0u});
+          PendingP2pRemRecv r{};
+          r.peer = op.peer;
+          r.rva = op.addr;
+          r.bytes = op.bytes;
+          r.tag = op.tag;
+          rem_recvs.push_back(r);
         }
       }
     }
 
-    if (self_sends.size() != self_recvs.size()) {
+    // Match self-copies strictly by tag (FIFO per tag).
+    if (self_send_count != self_recvs.size()) {
       throw std::invalid_argument(
-          std::string(name) + ": self-send count (" + std::to_string(self_sends.size()) +
+          std::string(name) + ": self-send count (" + std::to_string(self_send_count) +
           ") does not match self-recv count (" + std::to_string(self_recvs.size()) + ")");
     }
-    for (size_t i = 0u; i < self_sends.size(); ++i) {
-      if (self_sends[i].bytes != self_recvs[i].bytes) {
+    std::vector<std::pair<SelfOp, SelfOp>> matched_self_pairs;
+    matched_self_pairs.reserve(self_recvs.size());
+    for (const auto& r : self_recvs) {
+      auto it = self_sends_by_tag.find(r.tag);
+      if (it == self_sends_by_tag.end() || it->second.empty()) {
+        throw std::invalid_argument(
+            std::string(name) + ": unmatched self-recv tag=" + std::to_string(r.tag));
+      }
+      SelfOp s = it->second.front();
+      it->second.pop_front();
+      if (s.bytes != r.bytes) {
         throw std::invalid_argument(
             std::string(name) + ": self-copy byte count mismatch (" +
-            std::to_string(self_sends[i].bytes) + " vs " + std::to_string(self_recvs[i].bytes) + ")");
+            std::to_string(s.bytes) + " vs " + std::to_string(r.bytes) +
+            ") for tag=" + std::to_string(r.tag));
       }
+      matched_self_pairs.emplace_back(s, r);
     }
 
     // Remote pre-flight checks BEFORE publishing anything to shared memory.
@@ -3023,7 +3562,7 @@ struct Comm::Impl {
       for (uint32_t p = 0u; p < world_size; ++p) {
         if (per_peer_sends[p] > kP2pRingCap || per_peer_recvs[p] > kP2pRingCap) {
           throw std::invalid_argument(
-              std::string(name) + ": single batch exceeds per-peer P2P ring capacity (" +
+              std::string(name) + ": single batch exceeds per-peer P2P table capacity (" +
               std::to_string(kP2pRingCap) + ")");
         }
       }
@@ -3070,216 +3609,149 @@ struct Comm::Impl {
       }
     }
 
-    // Execute self-copies via Compute EDMA (after draining prior async comm on Compute).
-    if (!self_sends.empty()) {
-      compute_stream.wait(comm_stream.record());
-      for (size_t i = 0u; i < self_sends.size(); ++i) {
-        if (self_sends[i].bytes > 0u && self_sends[i].addr != self_recvs[i].addr) {
-          compute_stream.edma_copy(AddrRef(self_recvs[i].addr),
-                                   AddrRef(self_sends[i].addr),
-                                   self_sends[i].bytes);
+    // Execute tag-matched self-copies via Compute EDMA (after draining prior async comm).
+    if (!matched_self_pairs.empty()) {
+      Event comm_ev{};
+      {
+        std::lock_guard<std::recursive_mutex> clk(comm_mu);
+        comm_ev = comm_stream.record();
+      }
+      compute_stream.wait(comm_ev);
+      for (const auto& kv : matched_self_pairs) {
+        if (kv.first.bytes > 0u && kv.first.addr != kv.second.addr) {
+          compute_stream.edma_copy(AddrRef(kv.second.addr),
+                                   AddrRef(kv.first.addr),
+                                   kv.first.bytes);
         }
       }
     }
     if (rem_sends.empty() && rem_recvs.empty()) {
-      return Event{};
+      return nullptr;
     }
 
-    // Acquire a dedicated P2P SOB slot (wait only if this slot is still in flight on hardware).
-    const size_t slot = static_cast<size_t>(p2p_seq % kNumP2pSlots);
-    ++p2p_seq;
-    if (inflight_p2p_slot_target[slot] != 0u &&
-        !StreamInternalAccess::poll_target(comm_stream, inflight_p2p_slot_target[slot])) {
-      (void)flush_comm_stream_with_profiler();
-      StreamInternalAccess::wait_target(comm_stream, inflight_p2p_slot_target[slot]);
-      reap_completed_rounds();
-    }
-    const detail::SobRef loc_rtr = p2p_rtr_sob(slot);
-    const detail::SobRef loc_done = p2p_done_sob(slot);
+    // Record Compute -> Comm fork event immediately on the calling thread BEFORE publishing.
+    auto b = std::make_shared<PendingP2pState>();
+    b->ev_fork = compute_stream.record();
+    b->start_time = std::chrono::steady_clock::now();
+    b->rem_sends = std::move(rem_sends);
+    b->rem_recvs = std::move(rem_recvs);
+    b->need_wqes = need_wqes;
+    b->tx_wqes = tx_wqes;
+    b->exp_rtr = exp_rtr;
+    b->exp_done = exp_done;
+    b->total_tx_bytes = total_tx_bytes;
 
-    const uint32_t need_ccb_bytes =
-        kMaxRoundCcbBytes + static_cast<uint32_t>(rem_recvs.size() + tx_wqes) * 64u;
-    ensure_wqe_and_ccb_capacity(need_wqes, nullptr, nullptr, need_ccb_bytes);
-
-    auto spin_until = [&](auto&& pred, const char* err_msg) {
-      const auto t0 = std::chrono::steady_clock::now();
-      uint32_t spins = 0u;
-      while (!pred()) {
-        if (++spins < 4096u) {
-#if defined(__x86_64__) || defined(__i386__)
-          _mm_pause();
-#endif
-        } else {
+    // Phase A (Non-blocking SHM publish with tag + monotonic FIFO seq; holds 0 hardware SOBs).
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      const auto pub_t0 = std::chrono::steady_clock::now();
+      auto find_free_send_slot = [&](uint32_t peer) -> size_t {
+        while (true) {
+          for (size_t idx = 0u; idx < kP2pRingCap; ++idx) {
+            if (shm_page->p2p_send[rank][peer][idx].state.load(std::memory_order_acquire) == 0u) {
+              return idx;
+            }
+          }
           const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                              std::chrono::steady_clock::now() - t0)
+                              std::chrono::steady_clock::now() - pub_t0)
                               .count();
           if (us >= 30'000'000LL) {
-            throw std::runtime_error(err_msg);
+            throw std::runtime_error(
+                "Comm::p2p_batch_async: timed out waiting for free P2P send SHM slot");
           }
           std::this_thread::yield();
         }
-      }
-    };
-
-    // Phase A (Host SHM publish, strictly non-blocking for all ops in this batch -> zero deadlock).
-    for (const auto& s : rem_sends) {
-      const uint64_t my_seq = ++p2p_send_seq[s.peer];
-      spin_until(
-          [&]() {
-            return my_seq - shm_page->p2p_send_consumed[rank][s.peer].load(
-                                std::memory_order_acquire) <= kP2pRingCap;
-          },
-          "Comm::p2p_batch_async: timed out waiting for peer to drain P2P send ring");
-      auto& desc = shm_page->p2p_send[rank][s.peer][(my_seq - 1u) & (kP2pRingCap - 1u)];
-      desc.bytes = static_cast<uint64_t>(s.bytes);
-      desc.rtr_sob_addr = loc_rtr.mmio_addr();
-      desc.seq.store(my_seq, std::memory_order_release);
-    }
-    for (const auto& r : rem_recvs) {
-      const uint64_t my_seq = ++p2p_recv_seq[r.peer];
-      spin_until(
-          [&]() {
-            return my_seq - shm_page->p2p_recv_consumed[r.peer][rank].load(
-                                std::memory_order_acquire) <= kP2pRingCap;
-          },
-          "Comm::p2p_batch_async: timed out waiting for peer to drain P2P recv ring");
-      auto& desc = shm_page->p2p_recv[r.peer][rank][(my_seq - 1u) & (kP2pRingCap - 1u)];
-      desc.recv_va = r.rva;
-      desc.bytes = static_cast<uint64_t>(r.bytes);
-      desc.done_sob_addr = loc_done.mmio_addr();
-      desc.seq.store(my_seq, std::memory_order_release);
-    }
-
-    // Phase B (Pairwise SHM match — touches ONLY participating peers, zero global barrier).
-    for (auto& s : rem_sends) {
-      const uint64_t expect_seq = ++p2p_recv_read_seq[s.peer];
-      auto& desc = shm_page->p2p_recv[rank][s.peer][(expect_seq - 1u) & (kP2pRingCap - 1u)];
-      spin_until(
-          [&]() { return desc.seq.load(std::memory_order_acquire) >= expect_seq; },
-          "Comm::p2p_batch_async: timed out waiting for matching peer recv");
-      const uint64_t peer_bytes = desc.bytes;
-      s.peer_rva = desc.recv_va;
-      s.peer_done_sob = desc.done_sob_addr;
-      shm_page->p2p_recv_consumed[rank][s.peer].store(expect_seq, std::memory_order_release);
-      if (peer_bytes != static_cast<uint64_t>(s.bytes)) {
-        throw std::invalid_argument(
-            std::string(name) + ": send bytes (" + std::to_string(s.bytes) +
-            ") != peer " + std::to_string(s.peer) + " recv bytes (" +
-            std::to_string(peer_bytes) + ")");
-      }
-      if (s.bytes > 0u && s.peer_rva == 0u) {
-        throw std::invalid_argument(
-            std::string(name) + ": peer " + std::to_string(s.peer) + " published null recv VA");
-      }
-    }
-    for (auto& r : rem_recvs) {
-      const uint64_t expect_seq = ++p2p_send_read_seq[r.peer];
-      auto& desc = shm_page->p2p_send[r.peer][rank][(expect_seq - 1u) & (kP2pRingCap - 1u)];
-      spin_until(
-          [&]() { return desc.seq.load(std::memory_order_acquire) >= expect_seq; },
-          "Comm::p2p_batch_async: timed out waiting for matching peer send");
-      const uint64_t peer_bytes = desc.bytes;
-      r.peer_rtr_sob = desc.rtr_sob_addr;
-      shm_page->p2p_send_consumed[r.peer][rank].store(expect_seq, std::memory_order_release);
-      if (peer_bytes != static_cast<uint64_t>(r.bytes)) {
-        throw std::invalid_argument(
-            std::string(name) + ": recv bytes (" + std::to_string(r.bytes) +
-            ") != peer " + std::to_string(r.peer) + " send bytes (" +
-            std::to_string(peer_bytes) + ")");
-      }
-    }
-
-    // Hardware Fork: compute_stream -> comm_stream.
-    Event ev_fork = compute_stream.record();
-    comm_stream.wait(ev_fork);
-    emit_comm_wait_frontier(/*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
-
-    const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
-    const auto wqe_t0 = std::chrono::steady_clock::now();
-    std::vector<PendingDb> dbs_rtr;
-    std::vector<PendingDb> dbs_data;
-    dbs_rtr.reserve(rem_recvs.size());
-    dbs_data.reserve(tx_wqes);
-
-    // Phase 0: 16B RTR WQEs for every remote recv (all RTRs ring BEFORE any wait -> deadlock-free).
-    for (const auto& r : rem_recvs) {
-      write_wqe(peers[r.peer].links[0], rtr_dummy_buf.dev_addr, peers[r.peer].rtr_dummy_va,
-                kRtrMsgBytes, r.peer_rtr_sob, /*red_cfg=*/0u,
-                /*local_ack_sob_addr=*/0u, dbs_rtr);
-    }
-
-    // Phase 1: Striped zero-copy RDMA-WRITEs for every remote send.
-    for (const auto& s : rem_sends) {
-      if (s.bytes == 0u) continue;
-      size_t off[3]{}, len[3]{};
-      const int nl = detail::stripe_bytes(s.bytes, peers[s.peer].num_links, off, len);
-      for (int l = 0; l < nl; ++l) {
-        size_t cur = off[l];
-        size_t left = len[l];
-        while (left > 0u) {
-          const uint32_t chunk =
-              static_cast<uint32_t>(std::min<size_t>(left, detail::kSuMaxWqeBytes));
-          write_wqe(peers[s.peer].links[static_cast<size_t>(l)],
-                    s.lva + cur, s.peer_rva + cur, chunk,
-                    s.peer_done_sob, /*red_cfg=*/0u,
-                    loc_done.mmio_addr(), dbs_data);
-          cur += chunk;
-          left -= chunk;
+      };
+      auto find_free_recv_slot = [&](uint32_t peer) -> size_t {
+        while (true) {
+          for (size_t idx = 0u; idx < kP2pRingCap; ++idx) {
+            if (shm_page->p2p_recv[peer][rank][idx].state.load(std::memory_order_acquire) == 0u) {
+              return idx;
+            }
+          }
+          const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - pub_t0)
+                              .count();
+          if (us >= 30'000'000LL) {
+            throw std::runtime_error(
+                "Comm::p2p_batch_async: timed out waiting for free P2P recv SHM slot");
+          }
+          std::this_thread::yield();
         }
+      };
+
+      for (auto& s : b->rem_sends) {
+        const size_t idx = find_free_send_slot(s.peer);
+        auto& desc = shm_page->p2p_send[rank][s.peer][idx];
+        desc.bytes = static_cast<uint64_t>(s.bytes);
+        desc.rtr_sob_addr.store(0u, std::memory_order_relaxed);
+        const uint64_t seq_val = ++p2p_send_seq[s.peer];
+        desc.seq = seq_val;
+        desc.tag = s.tag;
+        desc.state.store(1u, std::memory_order_release);
+        shm_page->p2p_send_pub_seq[rank][s.peer].store(seq_val, std::memory_order_release);
+        s.my_slot_idx = idx;
+        s.my_seq = seq_val;
+      }
+      for (auto& r : b->rem_recvs) {
+        const size_t idx = find_free_recv_slot(r.peer);
+        auto& desc = shm_page->p2p_recv[r.peer][rank][idx];
+        desc.recv_va = r.rva;
+        desc.bytes = static_cast<uint64_t>(r.bytes);
+        desc.done_sob_addr.store(0u, std::memory_order_relaxed);
+        const uint64_t seq_val = ++p2p_recv_seq[r.peer];
+        desc.seq = seq_val;
+        desc.tag = r.tag;
+        desc.state.store(1u, std::memory_order_release);
+        shm_page->p2p_recv_pub_seq[r.peer][rank].store(seq_val, std::memory_order_release);
+        r.my_slot_idx = idx;
+        r.my_seq = seq_val;
       }
     }
 
-    host_wqe_sfence();
-    const auto wqe_t1 = std::chrono::steady_clock::now();
-    stats.total_wqe_fill_ns += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
-
-    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
-    detail::LongSoRef prof_start_ref{};
-    if (prof != nullptr) {
-      (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
-      prof_start_ref = StreamInternalAccess::current_long_so(comm_stream);
-    }
-
-    if (!dbs_rtr.empty()) {
-      ring_dbs_on_comm_arc(dbs_rtr);
-    }
-    if (exp_rtr > 0u) {
-      StreamInternalAccess::emit_wait_gp_sob(
-          comm_stream, loc_rtr, gp_mon, static_cast<uint16_t>(exp_rtr), fence_rtr,
-          /*auto_dec=*/true, /*submit_now=*/false);
-    }
-    if (!dbs_data.empty()) {
-      ring_dbs_on_comm_arc(dbs_data);
-    }
-    if (exp_done > 0u) {
-      StreamInternalAccess::emit_wait_gp_sob(
-          comm_stream, loc_done, gp_mon, static_cast<uint16_t>(exp_done), fence_p1,
-          /*auto_dec=*/true, /*submit_now=*/false);
-    }
-
-    const uint64_t target =
-        StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
-    if (prof != nullptr && prof_start_ref.valid()) {
-      const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
-      StreamInternalAccess::profiler_stage_comm_hw_interval(
-          prof, prof_start_ref, prof_end_ref, total_tx_bytes);
-    }
-    (void)flush_comm_stream_with_profiler();
-
-    for (uint32_t p = 0u; p < world_size; ++p) {
-      if (p == rank) continue;
-      for (int l = 0; l < peers[p].num_links; ++l) {
-        const size_t li = static_cast<size_t>(l);
-        posted_wqes[p][li] += need_wqes[p][li];
+    // Fast path: spin briefly (~200 us) on calling thread so synchronized `batch_isend_irecv`
+    // and in-order `send`/`recv` complete with zero background thread creation.
+    const auto fast_t0 = std::chrono::steady_clock::now();
+    for (uint32_t spins = 0u; ; ++spins) {
+      if (advance_p2p_batch(b)) {
+        return b;
+      }
+      if (spins < 1024u) {
+#if defined(__x86_64__) || defined(__i386__)
+        _mm_pause();
+#endif
+      } else {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - fast_t0)
+                            .count();
+        if (us >= 200LL) break;
+        std::this_thread::yield();
       }
     }
-    inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
-    inflight_p2p_slot_target[slot] = target;
-    stats.num_collectives += 1u;
-    StreamInternalAccess::note_comm_stream_bytes(comm_stream, total_tx_bytes);
 
-    return comm_stream.record();
+    // Out-of-order async path: enqueue on lazy background P2P progress worker so calling
+    // thread returns immediately (deadlock-free for non-coalesced reverse-tag isend/irecv
+    // and independent forward progress without wait()).
+    {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      pending_p2p_batches.push_back(b);
+      if (!p2p_thread.joinable() && !p2p_stop) {
+        p2p_thread = std::thread([this]() { run_p2p_progress_loop(); });
+      }
+    }
+    p2p_cv.notify_one();
+    return b;
+  }
+
+  Event dispatch_p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count) {
+    auto b = dispatch_p2p_batch_submit(compute_stream, ops, count);
+    if (!b) return Event{};
+    std::unique_lock<std::mutex> blk(b->mu);
+    b->cv.wait(blk, [&]() {
+      return b->stage.load(std::memory_order_acquire) >= PendingP2pState::Submitted;
+    });
+    if (b->err) std::rethrow_exception(b->err);
+    return b->ev_join;
   }
 };
 
@@ -3835,6 +4307,55 @@ Event Comm::all_to_all_v_async(Stream& compute_stream, AddrRef send, AddrRef rec
       impl_, compute_stream, CommOpKind::AllToAllV, send, recv,
       slices.max_send_bytes.data(), slices.max_recv_bytes.data(), &slices,
       DType::UINT8, ReduceOp::Sum);
+}
+
+struct P2pWork::Impl {
+  std::shared_ptr<Comm::Impl::PendingP2pState> state;
+};
+
+bool P2pWork::is_completed() const {
+  if (!impl_ || !impl_->state) return true;
+  auto& b = *impl_->state;
+  const uint8_t st = b.stage.load(std::memory_order_acquire);
+  if (st == Comm::Impl::PendingP2pState::Failed) return true;
+  if (st != Comm::Impl::PendingP2pState::Submitted) return false;
+  std::lock_guard<std::mutex> blk(b.mu);
+  return !b.ev_join.valid() || b.ev_join.is_complete();
+}
+
+void P2pWork::wait_on(Stream& compute_stream) const {
+  if (!impl_ || !impl_->state) return;
+  auto& b = *impl_->state;
+  std::unique_lock<std::mutex> blk(b.mu);
+  b.cv.wait(blk, [&]() {
+    return b.stage.load(std::memory_order_acquire) >= Comm::Impl::PendingP2pState::Submitted;
+  });
+  if (b.err) std::rethrow_exception(b.err);
+  if (b.ev_join.valid()) {
+    compute_stream.wait(b.ev_join);
+  }
+}
+
+void P2pWork::sync() const {
+  if (!impl_ || !impl_->state) return;
+  auto& b = *impl_->state;
+  std::unique_lock<std::mutex> blk(b.mu);
+  b.cv.wait(blk, [&]() {
+    return b.stage.load(std::memory_order_acquire) >= Comm::Impl::PendingP2pState::Submitted;
+  });
+  if (b.err) std::rethrow_exception(b.err);
+  if (b.ev_join.valid()) {
+    b.ev_join.sync();
+  }
+}
+
+P2pWork Comm::p2p_batch_submit(Stream& compute_stream, const P2pOp* ops, size_t count) {
+  if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  auto st = impl_->dispatch_p2p_batch_submit(compute_stream, ops, count);
+  if (!st) return P2pWork{};
+  auto w = std::make_shared<P2pWork::Impl>();
+  w->state = std::move(st);
+  return P2pWork(std::move(w));
 }
 
 Event Comm::p2p_batch_async(Stream& compute_stream, const P2pOp* ops, size_t count) {
