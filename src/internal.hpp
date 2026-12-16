@@ -436,6 +436,7 @@ struct Device::Impl {
   //   - static_pipe_sync: 128 exclusive ComputeDcore0 GP SOBs + 26 GP Monitors (24 TPC + 2 MME)
   //     for zero-ARC-stall inline engine-to-engine hardware fences (PACKET_FENCE id=3)
   struct StaticPipeSync {
+    static constexpr uint32_t kNumPipeSobs = 128u;
     bool valid = false;
     detail::SobRef pipe_sobs{};  // 128 contiguous ComputeDcore0 GP SOBs (1 per producer)
     std::array<detail::MonRef, 24u> tpc_mons{};
@@ -459,6 +460,9 @@ struct Device::Impl {
   const StaticPipeSync& static_pipe_sync() const;
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment) const;
+  Buffer alloc_from_pool_within_4g(scal_pool_handle_t pool, size_t bytes,
+                                   size_t alignment) const;
+  Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256) const;
   Stream& get_sys_tx(const Device& dev) const;
@@ -527,8 +531,11 @@ struct PackedEagerBatch {
 struct DispatchMeta {
   // Indexed by detail::PatchBlobKind: 0 = MME, 1 = TPC, 2 = EDMA
   std::array<uint64_t, detail::kNumEngineBlobDomains> imm_dev_addr{};
+  std::array<size_t, detail::kNumEngineBlobDomains> imm_bytes{};
   std::array<uint64_t, detail::kNumEngineBlobDomains> pat_dev_addr{};
+  std::array<size_t, detail::kNumEngineBlobDomains> pat_bytes{};
   uint64_t dynamic_wd_dev_addr = 0;  // Shared base[2]: hbm_shared or eager ring
+  size_t dynamic_wd_bytes = 0;
   uint32_t barrier_target_all = 0;
 
   bool has_mme = false;

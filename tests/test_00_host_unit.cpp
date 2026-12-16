@@ -3259,6 +3259,29 @@ int main() {
     CHECK(throws_inv([] { (void)detail::emit_comm_reduce_2d_vliw(DType::FP32, 9u); }));
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce) ===\n");
+  // ---------------------------------------------------------------------------
+  // 16. Pitfall #35: 4 GiB static-CQ recipe window guard (`same_4g_window`)
+  // ---------------------------------------------------------------------------
+  {
+    std::printf("[16] Pitfall #35: same_4g_window & require_same_4g_window...\n");
+    CHECK(detail::same_4g_window(0x1001600700000000ull, 0u));
+    CHECK(detail::same_4g_window(0x10016007ffff0000ull, 0x10000u));       // exact end 0x...ffffffff
+    CHECK(!detail::same_4g_window(0x10016007ffff0000ull, 0x10001u));      // crosses +1 B into 0x10016008
+    CHECK(!detail::same_4g_window(0x10016007fffdbd80ull, 24u * 7040u));   // Run 4a exact straddle
+    CHECK(detail::same_4g_window(0x1001600800000000ull, 24u * 7040u));    // post-boundary retry
+    CHECK(detail::same_4g_window(0x1001600200000000ull, 1ull << 32));     // exact full 4 GiB window
+    CHECK(!detail::same_4g_window(0x1001600200000000ull, (1ull << 32) + 1u));
+    CHECK(!detail::same_4g_window(UINT64_MAX - 15u, 32u));                // 64-bit wraparound
+    detail::require_same_4g_window(0x1001600800000000ull, 65536u, "ok");
+    bool threw = false;
+    try {
+      detail::require_same_4g_window(0x10016007fffea700ull, 168960u, "straddle");
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow) ===\n");
   return 0;
 }

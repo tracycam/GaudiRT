@@ -1938,7 +1938,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
       if (sub.has_tpc) {
         if (!tpc_patched) {
-          sub.tpc_code_buf = dev.alloc_hbm(sub.tpc_code_cpu.size(), 256u);
+          sub.tpc_code_buf = dev.impl().alloc_hbm_within_4g(sub.tpc_code_cpu.size(), 256u);
           tpc_code_off = stage_sz;
           stage_sz += sub.tpc_code_cpu.size();
           out.immutable_blob_bytes += sub.tpc_code_cpu.size();
@@ -1948,7 +1948,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
       if (sub.has_mme) {
         if (!mme_patched) {
-          sub.mme_code_buf = dev.alloc_hbm(sub.mme_code_cpu.size(), 256u);
+          sub.mme_code_buf = dev.impl().alloc_hbm_within_4g(sub.mme_code_cpu.size(), 256u);
           mme_code_off = stage_sz;
           stage_sz += sub.mme_code_cpu.size();
           out.immutable_blob_bytes += sub.mme_code_cpu.size();
@@ -3255,7 +3255,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
     std::atomic_thread_fence(std::memory_order_release);
   }
   if (hbm_imm_total > 0u) {
-    ex->hbm_immutable_buf = dev.alloc_hbm(hbm_imm_total, 256);
+    ex->hbm_immutable_buf = dev.impl().alloc_hbm_within_4g(hbm_imm_total, 256u);
   }
   if (edma_shared_sz > 0u) {
     ex->edma_hbm_shared_imm_buf = dev.impl().alloc_hbm_shared(edma_shared_sz, 256);
@@ -3299,16 +3299,22 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   for (size_t e = 0; e < detail::kNumEngineBlobDomains; ++e) {
     if (imm_place[e] == ImmPlacement::Hbm) {
       ex->dispatch.imm_dev_addr[e] = ex->hbm_immutable_buf.dev_addr + imm_off[e];
+      ex->dispatch.imm_bytes[e] = imm_sz[e];
     } else if (imm_place[e] == ImmPlacement::HostShared) {
       ex->dispatch.imm_dev_addr[e] = ex->host_immutable_buf.dev_addr + imm_off[e];
+      ex->dispatch.imm_bytes[e] = imm_sz[e];
     } else if (imm_place[e] == ImmPlacement::EdmaHbmShared) {
       ex->dispatch.imm_dev_addr[e] = ex->edma_hbm_shared_imm_buf.dev_addr;
+      ex->dispatch.imm_bytes[e] = imm_sz[e];
     } else {
       ex->dispatch.imm_dev_addr[e] = 0ull;
+      ex->dispatch.imm_bytes[e] = 0u;
     }
     ex->dispatch.pat_dev_addr[e] = 0ull;
+    ex->dispatch.pat_bytes[e] = 0u;
   }
   ex->dispatch.dynamic_wd_dev_addr = ex->dynamic_wd_buf.dev_addr;
+  ex->dispatch.dynamic_wd_bytes = wd_sz;
   ex->dispatch.barrier_target_all = dev.props().barrier_target_all;
 
   ex->dispatch.has_mme = packed.has_mme;

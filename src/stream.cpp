@@ -819,11 +819,20 @@ struct Stream::Impl {
     static_assert(sizeof(UpdateBase2Cmd) == 24, "Unexpected UpdateBase2Cmd size");
     static_assert(sizeof(UpdateBase3Cmd) == 32, "Unexpected UpdateBase3Cmd size");
 
-    auto emit_update_base = [&](uint64_t imm_addr, uint64_t pat_addr,
+    auto emit_update_base = [&](uint64_t imm_addr, size_t imm_sz,
+                                uint64_t pat_addr, size_t pat_sz,
                                 const uint8_t* groups, uint32_t ng) {
       if (imm_addr == 0 && pat_addr == 0) {
         throw std::invalid_argument("DispatchMeta missing static recipe base address");
       }
+      if (imm_addr != 0) {
+        detail::require_same_4g_window(imm_addr, imm_sz, "Stream::dispatch(imm_base)");
+      }
+      if (pat_addr != 0) {
+        detail::require_same_4g_window(pat_addr, pat_sz, "Stream::dispatch(pat_base)");
+      }
+      detail::require_same_4g_window(meta.dynamic_wd_dev_addr, meta.dynamic_wd_bytes,
+                                     "Stream::dispatch(dynamic_wd)");
       if (imm_addr != 0 && pat_addr != 0) {
         if ((imm_addr >> 32) != (pat_addr >> 32)) {
           throw std::logic_error(
@@ -871,7 +880,8 @@ struct Stream::Impl {
     };
     for (const auto& eg : engine_groups) {
       if (!eg.active) continue;
-      emit_update_base(meta.imm_dev_addr[eg.dom], meta.pat_dev_addr[eg.dom],
+      emit_update_base(meta.imm_dev_addr[eg.dom], meta.imm_bytes[eg.dom],
+                       meta.pat_dev_addr[eg.dom], meta.pat_bytes[eg.dom],
                        &eg.group, 1u);
     }
 
@@ -1005,9 +1015,12 @@ struct Stream::Impl {
     for (size_t e = 0u; e < detail::kNumEngineBlobDomains; ++e) {
       if (active[e]) {
         meta.imm_dev_addr[e] = active_ring.dev_addr + lo + imm_off[e];
+        meta.imm_bytes[e] =
+            align_up(std::max<size_t>(packed.blobs[e].immutable.size(), 256u), 256u);
       }
     }
     meta.dynamic_wd_dev_addr = active_ring.dev_addr + lo + wd_off;
+    meta.dynamic_wd_bytes = wd_sz;
     meta.barrier_target_all = dev.props().barrier_target_all;
 
     const uint32_t ecb_core_256 =
@@ -1237,11 +1250,17 @@ struct Stream::Impl {
       if (sub.has_tpc) {
         const uint64_t code_va = tpc_code_on_ring ? (ring_buf.dev_addr + host_lo + tpc_code_off)
                                                   : sub.tpc_code_buf.dev_addr;
+        const size_t code_sz = tpc_code_on_ring ? sub.tpc_code_cpu.size() : sub.tpc_code_buf.size;
+        detail::require_same_4g_window(code_va, code_sz,
+                                       "Stream::dispatch_static_pred_seg(tpc_code)");
         push_update_base(SCAL_TPC_COMPUTE_GROUP, code_va);
       }
       if (sub.has_mme) {
         const uint64_t code_va = mme_code_on_ring ? (ring_buf.dev_addr + host_lo + mme_code_off)
                                                   : sub.mme_code_buf.dev_addr;
+        const size_t code_sz = mme_code_on_ring ? sub.mme_code_cpu.size() : sub.mme_code_buf.size;
+        detail::require_same_4g_window(code_va, code_sz,
+                                       "Stream::dispatch_static_pred_seg(mme_code)");
         push_update_base(SCAL_MME_COMPUTE_GROUP, code_va);
       }
       for (size_t c = 0u; c < sub.chunks.size(); ++c) {
@@ -2439,10 +2458,12 @@ void Stream::launch(const GraphExec& exec) {
       if (!mme_pat.empty()) {
         std::memcpy(dst, mme_pat.data(), mme_pat.size());
         meta.pat_dev_addr[kMme] = s.ring_buf.dev_addr + host_lo;
+        meta.pat_bytes[kMme] = mme_snap;
       }
       if (!tpc_pat.empty()) {
         std::memcpy(dst + mme_snap, tpc_pat.data(), tpc_pat.size());
         meta.pat_dev_addr[kTpc] = s.ring_buf.dev_addr + host_lo + mme_snap;
+        meta.pat_bytes[kTpc] = tpc_snap;
       }
       detail::flush_host_dma_if_remote_numa(dst, host_snap, s.dev.props().numa_node);
       std::atomic_thread_fence(std::memory_order_release);
@@ -2457,10 +2478,12 @@ void Stream::launch(const GraphExec& exec) {
       if (!edma_pat.empty()) {
         std::memcpy(dst, edma_pat.data(), edma_pat.size());
         meta.pat_dev_addr[kEdma] = s.hbm_ring_buf.dev_addr + hbm_lo;
+        meta.pat_bytes[kEdma] = edma_pat_snap;
       }
       if (!seg.dynamic_wds_cpu.empty()) {
         std::memcpy(dst + edma_pat_snap, seg.dynamic_wds_cpu.data(), seg.dynamic_wds_cpu.size());
         meta.dynamic_wd_dev_addr = s.hbm_ring_buf.dev_addr + hbm_lo + edma_pat_snap;
+        meta.dynamic_wd_bytes = dyn_wd_snap;
       }
       s.upload_hbm_ring_slice(hbm_lo, total_hbm_snap);
     }

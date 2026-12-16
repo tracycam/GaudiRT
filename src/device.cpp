@@ -204,7 +204,7 @@ const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
   if (!static_pipe_sync_res.valid) {
     auto& sp = sync_pool();
     StaticPipeSync res{};
-    constexpr uint32_t kNumPipeSobs = 128u;
+    constexpr uint32_t kNumPipeSobs = StaticPipeSync::kNumPipeSobs;
     res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore0, kNumPipeSobs);
     if ((res.pipe_sobs.so_idx >> 11) != ((res.pipe_sobs.so_idx + kNumPipeSobs - 1u) >> 11)) {
       sp.free_sob(res.pipe_sobs, kNumPipeSobs);
@@ -246,12 +246,40 @@ Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
   return buf;
 }
 
+Buffer Device::Impl::alloc_from_pool_within_4g(scal_pool_handle_t pool, size_t bytes,
+                                               size_t alignment) const {
+  if (bytes == 0u) return {};
+  if (bytes > (1ull << 32)) {
+    throw std::invalid_argument(
+        "alloc_from_pool_within_4g: requested size (" + std::to_string(bytes) +
+        " B) exceeds 4 GiB Gaudi2 static CQ window");
+  }
+  // If SCAL returns a slice straddling a 4 GiB boundary, hold it temporarily
+  // so SCAL advances past the boundary on the retry, then release via RAII.
+  std::vector<Buffer> held;
+  constexpr size_t kMaxRetries = 64u;
+  for (size_t attempt = 0u; attempt < kMaxRetries; ++attempt) {
+    Buffer buf = alloc_from_pool(pool, bytes, alignment);
+    if (detail::same_4g_window(buf.dev_addr, buf.size)) {
+      return buf;
+    }
+    held.push_back(std::move(buf));
+  }
+  throw std::runtime_error(
+      "alloc_from_pool_within_4g: failed to allocate " + std::to_string(bytes) +
+      " B within a single 4 GiB VA window after " + std::to_string(kMaxRetries) + " retries");
+}
+
+Buffer Device::Impl::alloc_hbm_within_4g(size_t bytes, size_t alignment) const {
+  return alloc_from_pool_within_4g(pool_hbm, bytes, alignment);
+}
+
 Buffer Device::Impl::alloc_hbm_shared(size_t bytes, size_t alignment) const {
-  return alloc_from_pool(pool_hbm_shared, bytes, alignment);
+  return alloc_from_pool_within_4g(pool_hbm_shared, bytes, alignment);
 }
 
 Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment) const {
-  return alloc_from_pool(pool_host_shared, bytes, alignment);
+  return alloc_from_pool_within_4g(pool_host_shared, bytes, alignment);
 }
 
 void Device::Impl::acquire_stream_slot(int slot, const char* name) const {
@@ -435,7 +463,8 @@ Device::~Device() {
     impl_->static_seg_done_sob_ref = {};
   }
   if (impl_->sync_pool_ptr && impl_->static_pipe_sync_res.valid) {
-    impl_->sync_pool_ptr->free_sob(impl_->static_pipe_sync_res.pipe_sobs, 8u);
+    impl_->sync_pool_ptr->free_sob(impl_->static_pipe_sync_res.pipe_sobs,
+                                   Device::Impl::StaticPipeSync::kNumPipeSobs);
     for (auto& m : impl_->static_pipe_sync_res.tpc_mons) {
       if (m.valid()) impl_->sync_pool_ptr->free_mon(m);
       m = {};

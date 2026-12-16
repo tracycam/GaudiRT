@@ -47,7 +47,7 @@ TpcKernel TpcKernel::load_raw_text(const Device& dev, const uint8_t* text_bytes,
   kern.device_uid_ = dev.impl().device_uid;
   kern.code_size_ = text_size;
   kern.small_vlm_ = small_vlm;
-  kern.code_buf_ = std::make_shared<Buffer>(dev.alloc_hbm(padded_size, 256));
+  kern.code_buf_ = std::make_shared<Buffer>(dev.impl().alloc_hbm_within_4g(padded_size, 256u));
   dev.copy_h2d(kern.code_buf_->dev_addr, padded.data(), padded_size);
   return kern;
 }

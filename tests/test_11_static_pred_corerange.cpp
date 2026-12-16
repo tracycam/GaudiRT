@@ -515,6 +515,82 @@ int main(int argc, char** argv) {
     std::printf("[Test 4] 32-stage multi-chunk inline-fenced pipeline + Dynamic-WD recovery PASS\n");
   }
 
+  // =========================================================================
+  // Test 5: Pitfall #35 — 4 GiB global_hbm boundary straddle gate
+  //         Stamp 0x5A at an earlier 4 GiB boundary, advance HBM frontier to
+  //         ~48 KiB before the next 4 GiB boundary, and compile/replay BOTH:
+  //           (a) a multi-chunk Static-CQ GraphExec (tpc_code_buf > 200 KiB),
+  //           (b) a normal immutable Dynamic-WD GraphExec (hbm_immutable_buf > 200 KiB).
+  // =========================================================================
+  {
+    const uint32_t elems = 64u * 24u;
+    Buffer in_b = dev->alloc_hbm(elems * 4u, 256u);
+    Buffer out_b = dev->alloc_hbm(elems * 4u, 256u);
+    std::vector<float> hin(elems, 2.5f);
+    dev->copy_h2d(in_b.dev_addr, hin.data(), elems * 4u);
+
+    // Find next 4 GiB boundary strictly above (cur + 4 GiB) so (boundary - 4 GiB) is mapped HBM.
+    Buffer probe = dev->alloc_hbm(256u, 256u);
+    const uint64_t next_4g = ((probe.dev_addr >> 32) + 1ull) << 32;
+    const uint64_t target_4g = next_4g + (1ull << 32);  // next_4g is 4 GiB below target_4g
+    const uint64_t stop_before = target_4g - 48u * 1024u;
+
+    std::vector<Buffer> fillers;
+    uint64_t cur_end = probe.dev_addr + probe.size;
+    while (cur_end + 64u * 1024u < stop_before) {
+      const uint64_t rem = stop_before - cur_end;
+      const size_t chunk = static_cast<size_t>(
+          std::min<uint64_t>(rem > 1024u * 1024u ? rem - 512u * 1024u : rem, 512ull * 1024ull * 1024ull));
+      Buffer f = dev->alloc_hbm(chunk, 256u);
+      // Stamp 0x5A at next_4g (exactly 4 GiB below target_4g) so any 32-bit wrap would fault.
+      if (f.dev_addr <= next_4g && next_4g + 2u * 1024u * 1024u <= f.dev_addr + f.size) {
+        std::vector<uint8_t> poison(2u * 1024u * 1024u, 0x5Au);
+        dev->copy_h2d(next_4g, poison.data(), poison.size());
+      }
+      cur_end = std::max(cur_end, f.dev_addr + f.size);
+      fillers.push_back(std::move(f));
+    }
+
+    // (a) Multi-chunk Static-CQ GraphExec straddling target_4g if unguarded
+    write_pred_line(pred_line_a, {{0u, 1}});
+    s.begin_capture();
+    for (uint32_t rep = 0u; rep < 36u; ++rep) {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 24u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg::f32(static_cast<float>(rep + 1u))};
+      lp.predicate = PredicateRef(pred_line_a.dev_addr, 0u);
+      s.tpc(k_scale, {TensorDesc::read(in_b.dev_addr, DType::FP32, {64u, 24u}),
+                      TensorDesc::write(out_b.dev_addr, DType::FP32, {64u, 24u})}, lp);
+    }
+    GraphExec ex_static_4g = s.end_capture();
+    ex_static_4g.launch(s);
+    s.sync();
+    std::vector<float> hout(elems, 0.0f);
+    dev->copy_d2h(hout.data(), out_b.dev_addr, elems * 4u);
+    for (float v : hout) REQUIRE(std::fabs(v - 2.5f * 36.0f) < 1e-3f);
+
+    // (b) Normal immutable Dynamic-WD GraphExec right at the same 4 GiB frontier
+    // Release nothing so we test another boundary too, OR step to next 4 GiB if needed:
+    // Notice alloc_hbm_within_4g freed the straddling hole, so the hole just before target_4g
+    // is STILL free and will be hit again by hbm_immutable_buf!
+    s.begin_capture();
+    for (uint32_t rep = 0u; rep < 96u; ++rep) {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 24u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg::f32(static_cast<float>(rep + 2u))};
+      s.tpc(k_scale, {TensorDesc::read(in_b.dev_addr, DType::FP32, {64u, 24u}),
+                      TensorDesc::write(out_b.dev_addr, DType::FP32, {64u, 24u})}, lp);
+    }
+    GraphExec ex_dyn_4g = s.end_capture();
+    ex_dyn_4g.launch(s);
+    s.sync();
+    dev->copy_d2h(hout.data(), out_b.dev_addr, elems * 4u);
+    for (float v : hout) REQUIRE(std::fabs(v - 2.5f * 97.0f) < 1e-3f);
+    std::printf("[Test 5] Pitfall #35 4 GiB boundary straddle (Static-CQ + Dynamic-WD) PASS\n");
+  }
+
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");
   return 0;
 }

@@ -145,6 +145,28 @@ inline void require_edma_non_host_pmmu(uint64_t lo_addr, uint64_t hi_addr,
   }
 }
 
+// Gaudi2 Engine ARC static CQ (ECB_CMD_STATIC_DESC_V2) programs CQ_PTR_HI once
+// from recipe_base[0] >> 32 and computes CQ_PTR_LO as a 32-bit addition
+// `(uint32_t)base[idx] + addr_offset` with NO carry into CQ_PTR_HI (Pitfall #35).
+// Every static-CQ recipe descriptor buffer must therefore reside strictly inside
+// a single 4 GiB VA window: `(addr >> 32) == ((addr + bytes - 1) >> 32)`.
+inline constexpr bool same_4g_window(uint64_t addr, size_t bytes) noexcept {
+  if (bytes == 0u) return true;
+  if (bytes > (1ull << 32)) return false;
+  const uint64_t last_off = static_cast<uint64_t>(bytes - 1u);
+  if (addr > UINT64_MAX - last_off) return false;
+  return (addr >> 32) == ((addr + last_off) >> 32);
+}
+
+inline void require_same_4g_window(uint64_t addr, size_t bytes, const char* context) {
+  if (!same_4g_window(addr, bytes)) {
+    throw std::logic_error(
+        std::string(context) + ": recipe buffer [0x" +
+        std::to_string(addr) + ", +" + std::to_string(bytes) +
+        " B) straddles a 4 GiB boundary (violates Gaudi2 32-bit static CQ_PTR_LO)");
+  }
+}
+
 inline uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
   if (offset < 0) {
     // Unsigned negation avoids signed overflow UB even for INT64_MIN.
