@@ -465,15 +465,21 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       }
 
       uint64_t* dst_row = reach_pred.data() + vi * reach_words;
-      for (size_t j : eff_hazard_preds[vi]) {
-        const size_t uj = j - eb;
-        if (!ops[i].predicate.active() ||
-            same_eff_pred_ops(j, i) ||
-            (can_bridge[vi] != 0u && can_bridge[uj] != 0u)) {
-          dst_row[uj >> 6] |= (1ull << (uj & 63u));
-          const uint64_t* src_row = reach_pred.data() + uj * reach_words;
-          for (size_t w = 0u; w < reach_words; ++w) {
-            dst_row[w] |= src_row[w];
+      // An active mutex-group member shares ONE group SOB with all sibling members and
+      // `group_comp_pred_id`. Signaling that shared SOB via sibling m' != i (or `group_comp`)
+      // does NOT execute member i's waits, so member i MUST NEVER transitively dominate/prune
+      // a downstream consumer's direct dependency on any predecessor X of i.
+      if (!op_is_active_grouped(i)) {
+        for (size_t j : eff_hazard_preds[vi]) {
+          const size_t uj = j - eb;
+          if (!ops[i].predicate.active() ||
+              same_eff_pred_ops(j, i) ||
+              (can_bridge[vi] != 0u && can_bridge[uj] != 0u)) {
+            dst_row[uj >> 6] |= (1ull << (uj & 63u));
+            const uint64_t* src_row = reach_pred.data() + uj * reach_words;
+            for (size_t w = 0u; w < reach_words; ++w) {
+              dst_row[w] |= src_row[w];
+            }
           }
         }
       }

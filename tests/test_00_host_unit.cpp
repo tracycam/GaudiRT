@@ -3678,6 +3678,81 @@ int main() {
       CHECK(j_res.find("\"flops_accounting_complete\": true") != std::string::npos);
       CHECK(j_res.find("\"achieved_tflops\": null") == std::string::npos);
       CHECK(j_res.find("\"peak_util_pct\": null") == std::string::npos);
+
+      // (c) Missing hardware timestamp -> timing_complete=false, MUST NOT inflate utilization!
+      detail::ProfSubmitInput s_ok{};
+      s_ok.host_submit_ns = 1'000'000ull;
+      s_ok.hw_end_ns = 2'000'000ull;  // 1.0 ms active
+      s_ok.hw_ts_resolved = true;
+      s_ok.mme_ops = 1u;
+      s_ok.work.known_mme_ops = 1u;
+      s_ok.work.bf16_flops = 300'000'000'000ull;  // 300 TF / 432 TF = 69.44%
+      detail::ProfSubmitInput s_miss = s_ok;
+      s_miss.host_submit_ns = 2'000'000ull;
+      s_miss.hw_end_ns = 0ull;
+      s_miss.hw_ts_resolved = false;
+      const auto rep_miss = detail::analyze_prof_timeline({}, {s_ok, s_miss}, 0u, 0u);
+      CHECK(!rep_miss.timing_complete);
+      CHECK(rep_miss.unresolved_hw_ts == 1u);
+      CHECK(!rep_miss.roofline.mme_flops_accounting_complete);
+      CHECK(!rep_miss.roofline.mme_kernel_accounting_complete);
+      CHECK(!rep_miss.roofline.hbm_accounting_complete);
+      const std::string j_miss = detail::format_prof_report_json(rep_miss);
+      CHECK(j_miss.find("\"timing_complete\": false") != std::string::npos);
+      CHECK(j_miss.find("\"achieved_tflops\": null") != std::string::npos);
+      CHECK(j_miss.find("\"peak_util_pct\": null") != std::string::npos);
+      CHECK(j_miss.find("\"known_lower_bound_peak_util_pct\": null") != std::string::npos);
+      CHECK(j_miss.find("\"upper_bound_peak_util_pct\": null") != std::string::npos);
+      CHECK(j_miss.find("\"known_lower_bound_util_pct\": null") != std::string::npos);
+
+      // (d) Zero-compute-op non-comm submit overlapping a NIC interval -> 0% physical overlap!
+      detail::ProfSubmitInput s_empty{};
+      s_empty.host_submit_ns = 1'000'000ull;
+      s_empty.hw_end_ns = 3'000'000ull;
+      s_empty.hw_ts_resolved = true;
+      s_empty.mme_ops = 0u;
+      s_empty.tpc_ops = 0u;
+      s_empty.edma_ops = 0u;
+      detail::ProfCommHwIntervalInput nic_iv{};
+      nic_iv.hw_start_ns = 1'500'000ull;
+      nic_iv.hw_end_ns = 2'500'000ull;
+      nic_iv.tx_bytes = 1024u * 1024u;
+      nic_iv.resolved = true;
+      const auto rep_no_comp = detail::analyze_prof_timeline({}, {s_empty}, 0u, 0u, {nic_iv});
+      CHECK(rep_no_comp.roofline.physical_overlap_ms == 0.0);
+      CHECK(rep_no_comp.roofline.physical_overlap_pct == 0.0);
+    }
+
+    // 18. L0 mutex-group transitive data-dependency soundness counterexample:
+    //     X (unconditional) -> B (member 1 of mutex group {A, B}), while A (member 0) does NOT
+    //     depend on X. Consumer C depends on {X, A, B}. When A executes (B skipped), A signals the
+    //     shared group SOB without waiting on X, so C MUST retain a direct wait on X's SOB!
+    {
+      std::printf("[18] L0 mutex-group transitive data-dependency soundness...\n");
+      const uint64_t kLine = 0x1000000ull;
+      std::vector<detail::StaticPredOpSummary> ops(4);
+      // op 0: X (unconditional producer)
+      ops[0].is_tpc = true; ops[0].core_mask = 0x1u; ops[0].signal_delta = 1u;
+      // op 1: A (mutex group {A, B}, pred 3, does NOT depend on X)
+      ops[1].is_tpc = true; ops[1].core_mask = 0x2u; ops[1].signal_delta = 1u;
+      ops[1].predicate = PredicateRef(AddrRef(kLine), 3u, 0u, 5u, 6u);
+      // op 2: B (mutex group {A, B}, pred 4, depends on X)
+      ops[2].is_tpc = true; ops[2].core_mask = 0x4u; ops[2].signal_delta = 1u;
+      ops[2].predicate = PredicateRef(AddrRef(kLine), 4u, 0u, 5u, 6u);
+      ops[2].hazard_preds = {0u};
+      // op 3: C (unconditional consumer depending on {X, A, B})
+      ops[3].is_tpc = true; ops[3].core_mask = 0x8u; ops[3].signal_delta = 1u;
+      ops[3].hazard_preds = {0u, 1u, 2u};
+
+      const auto plan = detail::plan_static_pred_inline_dag(ops);
+      CHECK(plan.epochs.size() == 1u);
+      const int16_t x_sob = plan.ops[0].signal_sob_slot;
+      CHECK(x_sob >= 0);
+      bool c_waits_on_x = false;
+      for (const auto& w : plan.ops[3].waits) {
+        if (w.sob_slot == x_sob) c_waits_on_x = true;
+      }
+      CHECK(c_waits_on_x);
     }
   }
 

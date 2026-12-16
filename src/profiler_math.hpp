@@ -385,7 +385,9 @@ struct ProfReport {
   uint64_t total_bubble_ns = 0;
   uint64_t total_dispatches = 0;
   uint64_t resolved_hw_ts = 0;
+  uint64_t unresolved_hw_ts = 0;
   uint64_t ts_overflow = 0;
+  bool timing_complete = true;
   uint64_t total_mme_ops = 0;
   uint64_t total_tpc_ops = 0;
   uint64_t total_edma_ops = 0;
@@ -424,13 +426,17 @@ inline ProfReport analyze_prof_timeline(
   std::vector<uint64_t> hw_dur(n_sub, 0ull);
   std::vector<uint64_t> bubble_before(n_sub, 0ull);
 
+  std::vector<uint8_t> ts_ok(n_sub, 0u);
   uint64_t prev_end = 0ull;
   for (size_t i = 0; i < n_sub; ++i) {
     const auto& s = submits[i];
     uint64_t t_end = s.host_submit_ns;
     if (s.hw_ts_resolved && s.hw_end_ns != 0ull && s.hw_end_ns != UINT64_MAX) {
       t_end = s.hw_end_ns;
+      ts_ok[i] = 1u;
       ++r.resolved_hw_ts;
+    } else {
+      ++r.unresolved_hw_ts;
     }
     if (i > 0 && t_end < prev_end) {
       t_end = prev_end;
@@ -533,7 +539,8 @@ inline ProfReport analyze_prof_timeline(
     hbm_unknown_ops += s.work.unknown_hbm_ops;
 
     if (!s.is_comm) {
-      if (hw_end[i] > hw_start[i]) {
+      const bool has_compute_work = (s.mme_ops > 0u || s.tpc_ops > 0u || s.edma_ops > 0u);
+      if (ts_ok[i] != 0u && has_compute_work && hw_end[i] > hw_start[i]) {
         compute_intervals.emplace_back(hw_start[i], hw_end[i]);
       }
       if (s.work.unknown_hbm_ops > 0ull) {
@@ -746,8 +753,9 @@ inline ProfReport analyze_prof_timeline(
   rf.mme_predicated_unknown_ops = total_pred_unknown_mme_ops;
   rf.mme_predicated_max_bf16_flops = total_pred_max_bf16_flops;
   rf.mme_predicated_max_fp8_flops = total_pred_max_fp8_flops;
-  rf.mme_flops_accounting_complete = (total_pred_unknown_mme_ops == 0ull);
-  rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull);
+  r.timing_complete = (r.ts_overflow == 0ull && r.unresolved_hw_ts == 0ull);
+  rf.mme_flops_accounting_complete = (total_pred_unknown_mme_ops == 0ull && r.timing_complete);
+  rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull && r.timing_complete);
   if (total_known_mme_ops + total_pred_unknown_mme_ops > 0ull) {
     rf.mme_coverage_pct =
         100.0 * static_cast<double>(total_known_mme_ops) /
@@ -756,7 +764,7 @@ inline ProfReport analyze_prof_timeline(
     rf.mme_coverage_pct = 100.0;
   }
   rf.mme_time_ms = static_cast<double>(pure_mme_hw_ns) * 1e-6;
-  if (active_s > 0.0) {
+  if (active_s > 0.0 && r.timing_complete) {
     rf.mme_known_lower_bound_tflops = static_cast<double>(rf.mme_total_flops) / (active_s * 1e12);
     rf.mme_known_lower_bound_peak_util_pct = 100.0 * (min_mme_s / active_s);
     rf.mme_upper_bound_tflops =
@@ -786,7 +794,8 @@ inline ProfReport analyze_prof_timeline(
   rf.hbm_unknown_dispatches = hbm_unknown_dispatches;
   rf.hbm_known_ops = hbm_known_ops;
   rf.hbm_unknown_ops = hbm_unknown_ops;
-  rf.hbm_accounting_complete = (hbm_unknown_ops == 0ull && hbm_unknown_dispatches == 0ull);
+  rf.hbm_accounting_complete =
+      (hbm_unknown_ops == 0ull && hbm_unknown_dispatches == 0ull && r.timing_complete);
   if (hbm_known_ops + hbm_unknown_ops > 0ull) {
     rf.hbm_coverage_pct =
         100.0 * static_cast<double>(hbm_known_ops) /
@@ -798,7 +807,7 @@ inline ProfReport analyze_prof_timeline(
   } else {
     rf.hbm_coverage_pct = 100.0;
   }
-  if (active_s > 0.0) {
+  if (active_s > 0.0 && r.timing_complete) {
     rf.hbm_known_lower_bound_gbps =
         static_cast<double>(rf.hbm_necessary_bytes) / (active_s * 1e9);
     rf.hbm_known_lower_bound_util_pct =
@@ -898,7 +907,9 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "    \"bubble_pct\": " << bubble_pct << ",\n";
   os << "    \"total_dispatches\": " << r.total_dispatches << ",\n";
   os << "    \"hw_timestamps_resolved\": " << r.resolved_hw_ts << ",\n";
+  os << "    \"hw_timestamps_unresolved\": " << r.unresolved_hw_ts << ",\n";
   os << "    \"hw_timestamps_overflow\": " << r.ts_overflow << ",\n";
+  os << "    \"timing_complete\": " << (r.timing_complete ? "true" : "false") << ",\n";
   os << "    \"total_mme_ops\": " << r.total_mme_ops << ",\n";
   os << "    \"total_tpc_ops\": " << r.total_tpc_ops << ",\n";
   os << "    \"total_edma_ops\": " << r.total_edma_ops << ",\n";
@@ -923,10 +934,17 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"total_flops\": " << rf.mme_total_flops << ",\n";
   os << "      \"predicated_max_bf16_flops\": " << rf.mme_predicated_max_bf16_flops << ",\n";
   os << "      \"predicated_max_fp8_flops\": " << rf.mme_predicated_max_fp8_flops << ",\n";
-  os << "      \"known_lower_bound_tflops\": " << rf.mme_known_lower_bound_tflops << ",\n";
-  os << "      \"known_lower_bound_peak_util_pct\": " << rf.mme_known_lower_bound_peak_util_pct << ",\n";
-  os << "      \"upper_bound_tflops\": " << rf.mme_upper_bound_tflops << ",\n";
-  os << "      \"upper_bound_peak_util_pct\": " << rf.mme_upper_bound_peak_util_pct << ",\n";
+  if (r.timing_complete) {
+    os << "      \"known_lower_bound_tflops\": " << rf.mme_known_lower_bound_tflops << ",\n";
+    os << "      \"known_lower_bound_peak_util_pct\": " << rf.mme_known_lower_bound_peak_util_pct << ",\n";
+    os << "      \"upper_bound_tflops\": " << rf.mme_upper_bound_tflops << ",\n";
+    os << "      \"upper_bound_peak_util_pct\": " << rf.mme_upper_bound_peak_util_pct << ",\n";
+  } else {
+    os << "      \"known_lower_bound_tflops\": null,\n";
+    os << "      \"known_lower_bound_peak_util_pct\": null,\n";
+    os << "      \"upper_bound_tflops\": null,\n";
+    os << "      \"upper_bound_peak_util_pct\": null,\n";
+  }
   if (rf.mme_flops_accounting_complete) {
     os << "      \"achieved_tflops\": " << rf.mme_achieved_tflops << ",\n";
     os << "      \"peak_util_pct\": " << rf.mme_peak_util_pct << ",\n";
@@ -955,8 +973,13 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"unknown_ops\": " << rf.hbm_unknown_ops << ",\n";
   os << "      \"coverage_pct\": " << rf.hbm_coverage_pct << ",\n";
   os << "      \"necessary_bytes\": " << rf.hbm_necessary_bytes << ",\n";
-  os << "      \"known_lower_bound_gbps\": " << rf.hbm_known_lower_bound_gbps << ",\n";
-  os << "      \"known_lower_bound_util_pct\": " << rf.hbm_known_lower_bound_util_pct << ",\n";
+  if (r.timing_complete) {
+    os << "      \"known_lower_bound_gbps\": " << rf.hbm_known_lower_bound_gbps << ",\n";
+    os << "      \"known_lower_bound_util_pct\": " << rf.hbm_known_lower_bound_util_pct << ",\n";
+  } else {
+    os << "      \"known_lower_bound_gbps\": null,\n";
+    os << "      \"known_lower_bound_util_pct\": null,\n";
+  }
   if (rf.hbm_accounting_complete) {
     os << "      \"achieved_gbps\": " << rf.hbm_achieved_gbps << ",\n";
     os << "      \"peak_util_pct\": " << rf.hbm_peak_util_pct << "\n";
