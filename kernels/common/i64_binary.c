@@ -10,6 +10,10 @@
 //     a, b : 1D {2 * num_elems} INT32, out : 1D {num_elems} UINT8 (0/1 bool)
 //     cmp_op : 0=Eq, 1=Ne, 2=Lt, 3=Le, 4=Gt, 5=Ge
 //     Index space: {ceil(num_elems / 256), 1, 1, 1, 1} (256 u8 = 256B = 1 cacheline).
+//   I64_OP_MODE == 2 : common/i64_to_f32.o
+//     a : 1D {2 * num_elems} INT32 (little-endian signed int64), out : 1D {num_elems} FP32
+//     Exact IEEE-754 round-to-nearest-even across full [-2^63, 2^63 - 1].
+//     Index space: {ceil(num_elems / 64), 1, 1, 1, 1} (64 f32 = 256B = 1 cacheline).
 // 100% 64-lane SIMD vector loads/stores, zero scalar HBM traffic, zero SFU LUTs.
 
 #ifndef I64_OP_MODE
@@ -358,6 +362,69 @@ void main(tensor a, tensor b, tensor out,
     ushort256 s0123 = {s01, s23};
     const uchar256 packed = convert_ushort256_to_uchar256(s0123, SW_LINEAR);
     v_u8_st_tnsr((int5){e0, 0, 0, 0, 0}, out, packed);
+  }
+}
+
+#elif I64_OP_MODE == 2
+
+void main(tensor a, tensor out, int num_elems) {
+  const int num_chunks = (num_elems + 63) >> 6;
+  const int5 beg = get_index_space_offset();
+  const int5 end = beg + get_index_space_size();
+  const int c_end = s_i32_min(end[0], num_chunks);
+
+  const uint64 lanes = read_lane_id_4b_b();
+  const uchar256 even_m = (uchar256)((128u + ((lanes & 3u) << 1u)) * 0x01010101u);
+  const uchar256 odd_m  = (uchar256)((128u + (((lanes & 3u) << 1u) | 1u)) * 0x01010101u);
+
+  for (int ch = beg[0]; ch < c_end; ++ch) {
+    const int e0 = ch << 6;
+    const int w0 = e0 << 1;
+    const float64 ra0 = (float64)v_u32_ld_tnsr_b((int5){w0, 0, 0, 0, 0}, a);
+    const float64 ra1 = (float64)v_u32_ld_tnsr_b((int5){w0 + 64, 0, 0, 0, 0}, a);
+    const uint64 lo = i64_deinterleave_64(ra0, ra1, even_m, lanes);
+    const uint64 hi = i64_deinterleave_64(ra0, ra1, odd_m, lanes);
+
+    // Unsigned 64-bit magnitude (alo, ahi) = |x| (exact for INT64_MIN = -2^63).
+    const uint64 sign_bit = hi & 0x80000000u;
+    const uint64 nz_lo = v_u32_sel_eq_u32_b(lo, 0u, (uint64)0u, (uint64)1u);
+    const uint64 neg_lo = (uint64)0u - lo;
+    const uint64 neg_hi = ((uint64)0u - hi) - nz_lo;
+    const uint64 alo = v_u32_sel_eq_u32_b(sign_bit, 0u, lo, neg_lo);
+    const uint64 ahi = v_u32_sel_eq_u32_b(sign_bit, 0u, hi, neg_hi);
+
+    // Fast exact path when ahi == 0 (|x| < 2^32, including all uint32 values).
+    const uint64 f_lo_bits = (uint64)v_convert_u32_to_f32_b(alo, SW_RHNE);
+
+    // Exact IEEE-754 RNE for ahi != 0 (|x| in [2^32, 2^63]):
+    // Find msb_pos = floor(log2(ahi)) in [0..31], normalize to uint32 top32 (bit 31 = 1)
+    // with dropped bits collapsed into sticky bit 0 (strictly below round bit 7).
+    uint64 x = ahi;
+    uint64 pos = (uint64)0u;
+    const uint64 g16 = v_u32_sel_geq_u32_b(x, 0x00010000u, (uint64)16u, (uint64)0u);
+    pos += g16; x >>= g16;
+    const uint64 g8  = v_u32_sel_geq_u32_b(x, 0x00000100u, (uint64)8u,  (uint64)0u);
+    pos += g8;  x >>= g8;
+    const uint64 g4  = v_u32_sel_geq_u32_b(x, 0x00000010u, (uint64)4u,  (uint64)0u);
+    pos += g4;  x >>= g4;
+    const uint64 g2  = v_u32_sel_geq_u32_b(x, 0x00000004u, (uint64)2u,  (uint64)0u);
+    pos += g2;  x >>= g2;
+    const uint64 g1  = v_u32_sel_geq_u32_b(x, 0x00000002u, (uint64)1u,  (uint64)0u);
+    pos += g1;
+
+    const uint64 lsh = (uint64)31u - pos;  // strictly in [0..31]
+    const uint64 rsh_safe = v_u32_sel_eq_u32_b(pos, 31u, (uint64)0u, pos + (uint64)1u);
+    const uint64 lo_hi_part = v_u32_sel_eq_u32_b(pos, 31u, (uint64)0u, alo >> rsh_safe);
+    const uint64 top32 = (ahi << lsh) | lo_hi_part;
+    const uint64 dropped = alo << lsh;
+    const uint64 sticky = v_u32_sel_eq_u32_b(dropped, 0u, (uint64)0u, (uint64)1u);
+    const uint64 m32 = top32 | sticky;
+    const uint64 f_hi_bits =
+        ((uint64)v_convert_u32_to_f32_b(m32, SW_RHNE)) + ((pos + (uint64)1u) << 23u);
+
+    const uint64 mag_bits = v_u32_sel_eq_u32_b(ahi, 0u, f_lo_bits, f_hi_bits);
+    const float64 res = (float64)(mag_bits | sign_bit);
+    v_f32_st_tnsr((int5){e0, 0, 0, 0, 0}, out, res);
   }
 }
 

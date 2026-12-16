@@ -401,6 +401,9 @@ int32_t grt_op_i64_cmp(grt_context_t* ctx,
                        uint32_t num_elems, uint32_t op,
                        uint32_t b_is_scalar, int64_t b_scalar);
 
+int32_t grt_op_i64_to_f32(grt_context_t* ctx,
+                          grt_addr_t src, grt_addr_t dst, uint32_t num_elems);
+
 int32_t grt_op_index_cast(grt_context_t* ctx,
                           grt_addr_t src, grt_addr_t dst,
                           uint32_t count, uint32_t widen);

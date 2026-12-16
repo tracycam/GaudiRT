@@ -5040,6 +5040,36 @@ void i64_cmp(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {a_desc, b_desc, out_desc}, lp);
 }
 
+void i64_to_f32(Stream& stream, KernelCache& cache,
+                AddrRef src, AddrRef dst, uint32_t num_elems) {
+  const char* where = "i64_to_f32";
+  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
+  if (!has_addr(src) || !has_addr(dst)) {
+    throw std::invalid_argument("i64_to_f32: null device address");
+  }
+  if (num_elems == 0u) return;
+
+  const size_t in_bytes  = static_cast<size_t>(num_elems) * 8u;
+  const size_t out_bytes = static_cast<size_t>(num_elems) * 4u;
+  stream.require_disjoint(dst, out_bytes, src, in_bytes);
+
+  const TpcKernel& kern = cache.load_aot("common/i64_to_f32");
+  const uint32_t num_chunks = div_ceil(num_elems, 64u);
+  const bool dst_aligned_256 = stream.try_require_aligned(dst, 256u);
+  TpcLaunchParams lp{};
+  if (dst_aligned_256) {
+    lp = make_row_launch(num_chunks);
+  } else {
+    lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
+    lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(num_elems)};
+  const uint32_t words = num_elems * 2u;
+  const TensorDesc a_desc = TensorDesc::read(src, DType::INT32, {words});
+  const TensorDesc out_desc = TensorDesc::write(dst, DType::FP32, {num_elems});
+  stream.tpc(kern, {a_desc, out_desc}, lp);
+}
+
 void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
                      AddrRef src, AddrRef dst,
                      uint32_t num_elems, bool to_fp8) {

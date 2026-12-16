@@ -574,6 +574,15 @@ int32_t grt_op_i64_cmp(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_i64_to_f32(grt_context_t* ctx,
+                          grt_addr_t src, grt_addr_t dst, uint32_t num_elems) {
+  GRT_OP_TRY(ctx, "grt_op_i64_to_f32")
+  gaudirt::ops::i64_to_f32(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(src), to_addr_ref(dst), num_elems);
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_index_cast(grt_context_t* ctx,
                           grt_addr_t src, grt_addr_t dst,
                           uint32_t count, uint32_t widen) {
