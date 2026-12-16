@@ -65,6 +65,133 @@ int main(int argc, char** argv) {
   };
 
   // =========================================================================
+  // Test 0 (Pitfall #36): Cold-Device Parameterized PatchSlot GraphExec FIRST
+  //         MUST run BEFORE any prior MME operation so hardware MME descriptor
+  //         registers start in fresh scal_init reset state!
+  //         Covers BOTH 2-bucket ({1, 2}) and 4-bucket ({1, 2, 4, 8}) grouped
+  //         MME with unbound capture-time PatchSlots (addr=0) -> all-skipped
+  //         cold launch -> single-bucket active -> back to all-skipped -> eager.
+  // =========================================================================
+  {
+    const uint32_t M = 32, N = 256, K = 128;
+    Buffer ba = dev->alloc_hbm(8u * M * K * 2u, 256u);
+    Buffer bb = dev->alloc_hbm(8u * N * K * 2u, 256u);
+    Buffer bc = dev->alloc_hbm(8u * M * N * 4u, 256u);
+    std::vector<uint16_t> ha(8u * M * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hb(8u * N * K, f32_to_bf16(0.25f));
+    std::vector<float> h_sent(8u * M * N, -333.0f);
+    dev->copy_h2d(ba.dev_addr, ha.data(), ha.size() * 2u);
+    dev->copy_h2d(bb.dev_addr, hb.data(), hb.size() * 2u);
+    dev->copy_h2d(bc.dev_addr, h_sent.data(), h_sent.size() * 4u);
+
+    // 0a. COLD-DEVICE FIRST MME: 2-bucket ({1, 2}) parameterized PatchSlot GraphExec
+    //     with capture-time addr=0 unbound PatchSlots, all predicates OFF!
+    write_pred_line(pred_line_a, {{8u, 1}});
+    const uint32_t bs[4] = {1u, 2u, 4u, 8u};
+    {
+      s.begin_capture();
+      AddrRef pa = s.param_addr(0ull);
+      AddrRef pb = s.param_addr(0ull);
+      AddrRef pc = s.param_addr(0ull);
+      for (uint32_t i = 0u; i < 2u; ++i) {
+        GemmParams gp{};
+        gp.addr_a = pa; gp.addr_b = pb; gp.addr_c = pc;
+        gp.M = M; gp.N = N; gp.K = K; gp.batch = bs[i];
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.trans_b = true;
+        gp.relu = true;
+        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        s.gemm(gp);
+      }
+      GraphExec gx2 = s.end_capture();
+      gx2.set_addr(pa, ba.dev_addr);
+      gx2.set_addr(pb, bb.dev_addr);
+      gx2.set_addr(pc, bc.dev_addr);
+      s.launch(gx2);
+      s.sync();
+      std::vector<float> hc(8u * M * N, 0.0f);
+      dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+      for (float v : hc) REQUIRE(v == -333.0f);
+
+      // Activate bucket 1 (batch=2) -> first 2*M*N == 32.0f, tail untouched.
+      write_pred_line(pred_line_a, {{7u, 1}, {10u, 1}});
+      s.launch(gx2);
+      s.sync();
+      dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+      for (size_t i = 0u; i < 2u * M * N; ++i) REQUIRE(std::fabs(hc[i] - 32.0f) < 1e-3f);
+      for (size_t i = 2u * M * N; i < 8u * M * N; ++i) REQUIRE(hc[i] == -333.0f);
+    }
+
+    // 0b. 4-bucket ({1, 2, 4, 8}) parameterized PatchSlot GraphExec (all-skipped -> bucket 2 -> all-skipped).
+    dev->copy_h2d(bc.dev_addr, h_sent.data(), h_sent.size() * 4u);
+    write_pred_line(pred_line_a, {{8u, 1}});
+    {
+      s.begin_capture();
+      AddrRef pa = s.param_addr(0ull);
+      AddrRef pb = s.param_addr(0ull);
+      AddrRef pc = s.param_addr(0ull);
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        GemmParams gp{};
+        gp.addr_a = pa; gp.addr_b = pb; gp.addr_c = pc;
+        gp.M = M; gp.N = N; gp.K = K; gp.batch = bs[i];
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.trans_b = true;
+        gp.relu = true;
+        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        s.gemm(gp);
+      }
+      GraphExec gx4 = s.end_capture();
+      gx4.set_addr(pa, ba.dev_addr);
+      gx4.set_addr(pb, bb.dev_addr);
+      gx4.set_addr(pc, bc.dev_addr);
+      s.launch(gx4);
+      s.sync();
+      std::vector<float> hc(8u * M * N, 0.0f);
+      dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+      for (float v : hc) REQUIRE(v == -333.0f);
+
+      write_pred_line(pred_line_a, {{7u, 1}, {11u, 1}});
+      s.launch(gx4);
+      s.sync();
+      dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+      for (size_t i = 0u; i < 4u * M * N; ++i) REQUIRE(std::fabs(hc[i] - 32.0f) < 1e-3f);
+      for (size_t i = 4u * M * N; i < 8u * M * N; ++i) REQUIRE(hc[i] == -333.0f);
+
+      // Return to all-skipped after active bucket -> buffer stays unchanged.
+      dev->copy_h2d(bc.dev_addr, h_sent.data(), h_sent.size() * 4u);
+      write_pred_line(pred_line_a, {{8u, 1}});
+      s.launch(gx4);
+      s.sync();
+      dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+      for (float v : hc) REQUIRE(v == -333.0f);
+    }
+
+    // 0c. Fixed-address eager all-skipped 4-bucket grouped MME + DISPATCH_BARRIER.
+    s.run_batched([&] {
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        GemmParams gp{};
+        gp.addr_a = ba.dev_addr;
+        gp.addr_b = bb.dev_addr;
+        gp.addr_c = bc.dev_addr;
+        gp.M = M; gp.N = N; gp.K = K; gp.batch = bs[i];
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.trans_b = true;
+        gp.relu = true;
+        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        s.gemm(gp);
+      }
+    });
+    s.sync();
+    std::vector<float> hc(8u * M * N, 0.0f);
+    dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
+    for (float v : hc) REQUIRE(v == -333.0f);
+    std::cout << "[PASS] Test 0: Cold-device Pitfall #36 PatchSlot GraphExec first (2/4-bucket + eager)\n";
+  }
+
+  // =========================================================================
   // Test 1: Predicated MME GEMM (pred=0 skip vs pred=1 execute) + Skip Latency
   //         + Pitfall #24 subsequent Dynamic-WD MME/TPC integrity
   // =========================================================================

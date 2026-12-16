@@ -1060,9 +1060,37 @@ struct TpcRegShadow {
 struct MmeRegShadow {
   std::array<uint32_t, Gaudi2MmeDesc::kNumDwords> val{};
   std::array<bool, Gaudi2MmeDesc::kNumDwords> valid{};
+  bool hw_initialized = false;  // True once a complete 182-DWORD descriptor has been written unconditionally
 
-  void reset() noexcept { valid.fill(false); }
+  void reset() noexcept {
+    valid.fill(false);
+    hw_initialized = false;
+  }
 };
+
+// Single source of truth for static-CQ MME sync_object wiring (Pitfall #2 & #36):
+//   - Ungrouped signaled MME op: direct hardware so0 ADD +1 on master after master_wait_for_slv.
+//   - Grouped / unsignaled MME op or epoch seed: redirect so0 to DCORE0 WA SOB 8184 (SET 0) so
+//     master waits for slave COUT without touching SCAL Virtual SOBs.
+Gaudi2MmeDesc prepare_static_mme_desc(const Gaudi2MmeDesc& raw_desc,
+                                      uint64_t wa_sob_addr,
+                                      const detail::SobRef* pipe_sobs,
+                                      int16_t signal_sob_slot,
+                                      bool is_grouped) noexcept {
+  Gaudi2MmeDesc desc = raw_desc;
+  if (pipe_sobs != nullptr && signal_sob_slot >= 0 && !is_grouped) {
+    const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
+    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
+    desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
+  } else {
+    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
+    desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
+  }
+  desc.words[kMmeSyncObjWordIdx + 3u] = 0u;
+  desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
+  desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
+  return desc;
+}
 
 void emit_delta_wregs(std::vector<uint8_t>& prog,
                       uint16_t base_off,
@@ -1444,63 +1472,10 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
     }
   }
 
-  Gaudi2MmeDesc desc = raw_desc;
-  if (signal_sob_slot >= 0 && !op.predicate.is_grouped()) {
-    // Hardware MME so0 ADD +1 on master after master_wait_for_slv guarantees both master & slave COUT.
-    const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
-    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
-    desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
-  } else {
-    // Redirect MME so0 to DCORE0 WA SOB 8184 (SET 0) so master waits for slave COUT writeback
-    // without touching SCAL Virtual SOB sets (grouped MME ops emit fixed +1/master via eb=true
-    // MSG_LONG on is_last_act so all buckets share one fixed signal_delta=2 regardless of acts).
-    desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
-    desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
-  }
-  desc.words[kMmeSyncObjWordIdx + 3u] = 0u;
-  desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
-  desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
-
-  auto emit_mme_slice = [&](size_t w0, size_t count) {
-    const uint16_t off = static_cast<uint16_t>(Gaudi2MmeDesc::kBaseRegOffset + w0 * 4u);
-    if (shadow != nullptr) {
-      emit_delta_wregs(prog, off, desc.words.data() + w0, count,
-                       shadow->val.data() + w0, shadow->valid.data() + w0, wreg_pred);
-    } else {
-      emit_wregs_pred(prog, off, desc.words.data() + w0, count, wreg_pred, /*first_eb=*/false);
-    }
-  };
-  auto emit_mme_addr_pair = [&](const AddrRef& ref, size_t w0) {
-    if (!ref.is_patched()) {
-      emit_mme_slice(w0, 2u);
-      return;
-    }
-    const uint16_t off = static_cast<uint16_t>(Gaudi2MmeDesc::kBaseRegOffset + w0 * 4u);
-    const size_t lo_off = emit_wreg32(prog, off, desc.words[w0], false, true, false, wreg_pred);
-    const size_t hi_off = emit_wreg32(prog, static_cast<uint16_t>(off + 4u),
-                                      desc.words[w0 + 1u], false, true, false, wreg_pred);
-    if (shadow != nullptr) {
-      shadow->valid[w0] = false;
-      shadow->valid[w0 + 1u] = false;
-    }
-    const uint64_t core_addr = read_desc_u64(raw_desc, w0);
-    const int64_t strip_delta = static_cast<int64_t>(core_addr - ref.addr);
-    addr_patches.push_back(AddrPatchTarget{
-        ref.patch_id,
-        ref.patch_offset + strip_delta,
-        lo_off,
-        hi_off,
-        detail::PatchBlobKind::Mme,
-    });
-  };
-
-  // MME_COMMIT copy_and_inc latches 0xB008..0xB2DC atomically; repeated tile/expert GEMMs
-  // shrink from 736 B down to 0-32 B even when A/B/C base addresses are patched!
-  emit_mme_slice(0u, 2u);
-  emit_mme_addr_pair(op.gemm_params.addr_c, 2u);
-  emit_mme_addr_pair(op.gemm_params.addr_a, 4u);
-  emit_mme_addr_pair(op.gemm_params.addr_b, 6u);
-  emit_mme_slice(8u, Gaudi2MmeDesc::kNumDwords - 8u);
+  const Gaudi2MmeDesc desc = prepare_static_mme_desc(
+      raw_desc, wa_sob_addr, pipe_sobs, signal_sob_slot, op.predicate.is_grouped());
+  emit_static_mme_desc(prog, &addr_patches, op, raw_desc, desc, wreg_pred,
+                       /*emit_patches=*/true, shadow);
 
   // MME_COMMIT copy_and_inc (0x3FF) atomically latches 0xB008..0xB2DC into MME's internal
   // activation FIFO so multi-activation batched GEMMs pipeline with eb=false (data hazards
@@ -1909,54 +1884,47 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                    tpc_shadows[cid].desc_valid.data());
       }
 
-      // Epoch-invariant MME descriptor hoisting (hoists constant config/strides/addresses ONCE
-      // per MME core so mutually-exclusive grouped MME buckets emit only varying batch/ROI dwords
-      // under their own hardware predicate -> zero register writes when skipped!).
-      uint32_t mme_act_cnt = 0u;
-      std::array<std::array<uint8_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_st{};
-      std::array<std::array<uint32_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_val{};
+      // State-machine MME descriptor initialization (Gaudi2 Pitfall #36):
+      // Every MME core enters an epoch with hw_initialized == false.
+      //   - If the first MME activation writes unconditionally (wreg_pred == 0), it writes all
+      //     182 DWORDs directly into the unknown shadow, transitioning UNKNOWN -> INITIALIZED.
+      //   - If only 1 predicated-WREG activation exists, it writes all 182 DWORDs under pred
+      //     (0 writes when skipped, complete descriptor when taken; never partial registers).
+      //   - If the first activation is predicated-WREG and >= 2 predicated-WREG activations
+      //     exist in the epoch, seeding ONE complete 182-DWORD descriptor unconditionally via
+      //     the unified emit_static_mme_desc() path both beats N full descriptors (1 + N*delta
+      //     < N) and enforces Pitfall #36 hardware consistency for every predicate mask.
+      uint32_t pred_wreg_mme_acts = 0u;
+      size_t first_mme_op = ep.op_end;
+      bool first_mme_is_pred_wreg = false;
       for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
-        if (!ops[idx].is_mme) continue;
-        const auto& mop = ops[idx];
-        const auto& msp = dag.ops[idx];
-        const bool c_patched = mop.gemm_params.addr_c.is_patched();
-        const bool a_patched = mop.gemm_params.addr_a.is_patched();
-        const bool b_patched = mop.gemm_params.addr_b.is_patched();
-        for (const auto& act_pair : mop.mme_acts) {
-          mme_act_cnt += 1u;
-          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-            Gaudi2MmeDesc desc = act_pair.mme[core];
-            if (msp.signal_sob_slot >= 0 && !mop.predicate.is_grouped()) {
-              const uint64_t sob_mmio =
-                  pipe_sync->pipe_sobs.mmio_addr(static_cast<uint32_t>(msp.signal_sob_slot));
-              desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
-              desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
-            } else {
-              desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
-              desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
-            }
-            desc.words[kMmeSyncObjWordIdx + 3u] = 0u;
-            desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
-            desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
-            for (size_t w = 0u; w < Gaudi2MmeDesc::kNumDwords; ++w) {
-              if ((c_patched && (w == 2u || w == 3u)) ||
-                  (a_patched && (w == 4u || w == 5u)) ||
-                  (b_patched && (w == 6u || w == 7u))) {
-                m_st[core][w] = 2u;
-              } else {
-                merge_word(m_st[core][w], m_val[core][w], desc.words[w]);
-              }
-            }
+        if (!ops[idx].is_mme || ops[idx].mme_acts.empty()) continue;
+        const size_t rel_i = idx - ep.op_begin;
+        const auto& mop_i = ops[idx];
+        const size_t n_a = mop_i.mme_acts.size();
+        for (size_t a = 0u; a < n_a; ++a) {
+          const bool is_last = (a + 1u == n_a);
+          const bool wreg_uncond =
+              !mop_i.predicate.active() ||
+              (!mop_i.predicate.is_grouped() && (!is_last || mme_has_next[rel_i]));
+          if (first_mme_op == ep.op_end) {
+            first_mme_op = idx;
+            first_mme_is_pred_wreg = !wreg_uncond;
           }
+          if (!wreg_uncond) ++pred_wreg_mme_acts;
         }
       }
-      if (mme_act_cnt >= 4u) {
+      if (first_mme_op < ep.op_end && first_mme_is_pred_wreg && pred_wreg_mme_acts >= 2u) {
+        const auto& mop = ops[first_mme_op];
         auto& mme_cur = mme_drafts.back();
         for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+          if (mme_shadows[core].hw_initialized) continue;
+          const Gaudi2MmeDesc& raw = mop.mme_acts[0].mme[core];
+          const Gaudi2MmeDesc seed = prepare_static_mme_desc(
+              raw, wa_sob_addr, /*pipe_sobs=*/nullptr, /*signal_sob_slot=*/-1, /*is_grouped=*/true);
           mme_cur.progs[core].reserve(4096u);
-          hoist_runs(mme_cur.progs[core], Gaudi2MmeDesc::kBaseRegOffset,
-                     m_st[core].data(), m_val[core].data(), Gaudi2MmeDesc::kNumDwords,
-                     mme_shadows[core].val.data(), mme_shadows[core].valid.data());
+          emit_static_mme_desc(mme_cur.progs[core], /*addr_patches=*/nullptr, mop, raw, seed,
+                               /*wreg_pred=*/0u, /*emit_patches=*/false, &mme_shadows[core]);
         }
       }
     }
