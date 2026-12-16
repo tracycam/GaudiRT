@@ -7,6 +7,7 @@
 #include "gaudirt/c_interop.hpp"
 #include "gaudirt/comm.hpp"
 #include "gaudirt/profiler.hpp"
+#include "c_api/gaudirt_c_internal.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -212,6 +213,7 @@ struct TrackedPatchSlot {
 struct ActiveCaptureState {
   uint64_t capture_id = 0;
   size_t peak_sram_bytes = 0;
+  bool uses_oob_flag = false;
   std::vector<std::shared_ptr<GrtBufferImpl>> fixed_read_bufs;
   std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
   std::unordered_set<const GrtBufferImpl*> fixed_read_set;
@@ -256,6 +258,7 @@ struct ActiveCaptureState {
   void reset() noexcept {
     capture_id = 0;
     peak_sram_bytes = 0;
+    uses_oob_flag = false;
     fixed_read_bufs.clear();
     fixed_write_bufs.clear();
     fixed_read_set.clear();
@@ -323,6 +326,11 @@ struct GrtContextImpl {
   std::atomic<bool> profiler_enabled{false};
   gaudirt::ops::KernelCache cache;
   gaudirt::SramArena sram;
+  // Per-context 8 KiB (32 x 256B cache lines) sticky OOB error buffer for public indexing ops.
+  static constexpr size_t kOobFlagLines = 32u;
+  static constexpr size_t kOobFlagBytes = kOobFlagLines * 256u;
+  gaudirt::Buffer oob_flag_buf;
+  std::atomic<bool> oob_armed{false};
   // Lazy dedicated hardware PDMA streams & pinned rings (destroyed before `dev`).
   std::unique_ptr<gaudirt::Stream> h2d_stream;
   std::unique_ptr<gaudirt::Stream> d2h_stream;
@@ -361,7 +369,10 @@ struct GrtContextImpl {
         dev(gaudirt::Device::open(mod_id)),
         stream(*dev, gaudirt::StreamKind::Compute, 0u),
         cache(*dev, std::move(opts)),
-        sram(dev->sram_arena()) {}
+        sram(dev->sram_arena()),
+        oob_flag_buf(dev->alloc_hbm(kOobFlagBytes, 256u)) {
+    dev->memset_u32(oob_flag_buf.addr(), 0u, kOobFlagBytes);
+  }
 
   ~GrtContextImpl() {
     try {
@@ -392,6 +403,8 @@ struct GrtContextImpl {
     last_compute_ev = {};
     profiler_enabled.store(false, std::memory_order_release);
     profiler.reset();
+    oob_flag_buf.reset();
+    oob_armed.store(false, std::memory_order_release);
     tx_ring.reset();
     rx_ring.reset();
     h2d_stream.reset();
@@ -959,6 +972,7 @@ struct grt_graph_t {
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
   std::unordered_map<uint32_t, gaudirt::CommSliceArg> comm_slice_args;
+  bool uses_oob_flag = false;
 };
 
 struct grt_event_t {
@@ -1093,11 +1107,70 @@ void wait_for_readback(grt_context_t* ctx, uint64_t addr, size_t bytes) {
 
 }  // namespace gaudirt::capi
 
+namespace gaudirt::capi_internal {
+
+void clear_error() noexcept { clear_last_error(); }
+void set_error(const char* msg) noexcept { set_last_error(msg ? msg : ""); }
+int32_t translate_exc(const std::exception& e) noexcept { return translate_exception(e); }
+
+gaudirt::Stream& stream_locked(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) throw std::invalid_argument("GaudiRT C-ABI: null grt_context_t");
+  auto& c = *ctx->impl;
+  if (!c.stream.is_capturing()) {
+    c.flush_pending_dma();
+  }
+  return c.stream;
+}
+
+gaudirt::ops::KernelCache& cache_locked(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) throw std::invalid_argument("GaudiRT C-ABI: null grt_context_t");
+  return ctx->impl->cache;
+}
+
+gaudirt::SramArena& sram_locked(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) throw std::invalid_argument("GaudiRT C-ABI: null grt_context_t");
+  return ctx->impl->sram;
+}
+
+gaudirt::AddrRef arm_oob_flag_locked(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) throw std::invalid_argument("GaudiRT C-ABI: null grt_context_t");
+  auto& c = *ctx->impl;
+  if (c.stream.is_capturing()) {
+    c.capture.uses_oob_flag = true;
+  } else {
+    c.oob_armed.store(true, std::memory_order_release);
+  }
+  return gaudirt::AddrRef(c.oob_flag_buf.addr());
+}
+
+}  // namespace gaudirt::capi_internal
+
 // =============================================================================
 // Pure C11 Shared Native Runtime ABI (`gaudirt/c_api.h`)
 // =============================================================================
 
 extern "C" {
+
+uint32_t grt_c_api_version(void) {
+  return GRT_C_API_VERSION;
+}
+
+size_t grt_dtype_size(uint32_t dtype) {
+  switch (dtype) {
+    case GRT_DTYPE_FP32:
+    case GRT_DTYPE_INT32:
+      return 4u;
+    case GRT_DTYPE_BF16:
+    case GRT_DTYPE_FP16:
+      return 2u;
+    case GRT_DTYPE_FP8_143:
+    case GRT_DTYPE_FP8_152:
+    case GRT_DTYPE_UINT8:
+      return 1u;
+    default:
+      return 0u;
+  }
+}
 
 const char* grt_last_error(void) {
   return g_last_error.c_str();
@@ -1178,6 +1251,18 @@ uint32_t grt_context_handle_count(const grt_context_t* ctx) {
              : 0u;
 }
 
+void grt_context_lock(grt_context_t* ctx) {
+  if (ctx && ctx->impl) {
+    ctx->impl->ctx_mu.lock();
+  }
+}
+
+void grt_context_unlock(grt_context_t* ctx) {
+  if (ctx && ctx->impl) {
+    ctx->impl->ctx_mu.unlock();
+  }
+}
+
 int32_t grt_context_sync(grt_context_t* ctx) {
   clear_last_error();
   if (!ctx || !ctx->impl) {
@@ -1191,6 +1276,54 @@ int32_t grt_context_sync(grt_context_t* ctx) {
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
+}
+
+int32_t grt_context_check_and_clear_oob(grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_context_check_and_clear_oob: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  auto& c = *ctx->impl;
+  // Lock-free, zero-PDMA fast path when no OOB-checked indexing op ran since last check.
+  if (!c.oob_armed.load(std::memory_order_acquire)) {
+    return GRT_OK;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    if (c.stream.is_capturing()) {
+      return GRT_OK;
+    }
+    if (!c.oob_armed.load(std::memory_order_acquire)) {
+      return GRT_OK;
+    }
+    c.flush_pending_dma();
+    c.stream.sync();
+    uint32_t words[GrtContextImpl::kOobFlagLines * 64u];
+    c.dev->copy_d2h(words, c.oob_flag_buf.addr(), sizeof(words));
+    bool tripped = false;
+    for (size_t line = 0u; line < GrtContextImpl::kOobFlagLines; ++line) {
+      if (words[line * 64u] != 0u) {
+        tripped = true;
+        break;
+      }
+    }
+    c.oob_armed.store(false, std::memory_order_release);
+    if (tripped) {
+      c.dev->memset_u32(c.oob_flag_buf.addr(), 0u, sizeof(words));
+      set_last_error("device indexing operation encountered an out-of-bounds index");
+      return GRT_ERR_OUT_OF_RANGE;
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+uint64_t grt_context_sram_base_addr(const grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return 0ull;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  return ctx->impl->sram.base();
 }
 
 uint64_t grt_context_last_submit_seq(const grt_context_t* ctx) {
@@ -1318,6 +1451,12 @@ int32_t grt_context_is_capturing(const grt_context_t* ctx) {
           ctx->impl->active_capture_id.load(std::memory_order_acquire) != 0ull)
              ? 1
              : 0;
+}
+
+int32_t grt_context_is_eager_batching(const grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return 0;
+  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  return ctx->impl->stream.is_eager_batching() ? 1 : 0;
 }
 
 uint64_t grt_context_capture_id(const grt_context_t* ctx) {
@@ -2245,6 +2384,7 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
     g->fixed_refs = cap.finalize_fixed_refs();
     g->recorded_leases = std::move(cap.recorded_leases);
     g->patches = std::move(cap.patches);
+    g->uses_oob_flag = cap.uses_oob_flag;
     *out_graph = g.release();
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -2258,6 +2398,41 @@ void grt_capture_abort(grt_context_t* ctx) {
   ctx->impl->stream.abort_capture();
   ctx->impl->capture.reset();
   ctx->impl->active_capture_id.store(0ull, std::memory_order_release);
+}
+
+int32_t grt_graph_get_module_id(const grt_graph_t* graph, uint32_t* out_module_id) {
+  clear_last_error();
+  if (!graph || !graph->owner || !out_module_id) {
+    set_last_error("grt_graph_get_module_id: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_module_id = graph->owner->module_id;
+  return GRT_OK;
+}
+
+int32_t grt_graph_set_addr_checked_ctx(grt_graph_t* graph,
+                                       const grt_context_t* tensor_ctx,
+                                       grt_addr_t param,
+                                       uint64_t new_addr,
+                                       size_t buffer_bytes,
+                                       void* external_opaque,
+                                       grt_release_fn_t external_release_fn) {
+  clear_last_error();
+  if (!graph || !graph->owner || !tensor_ctx || !tensor_ctx->impl) {
+    set_last_error("grt_graph_set_addr_checked_ctx: null graph or tensor context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if (graph->owner.get() != tensor_ctx->impl.get()) {
+    std::ostringstream oss;
+    oss << "grt_graph_set_addr_checked_ctx: tensor belongs to device module "
+        << tensor_ctx->impl->module_id << " (context " << tensor_ctx->impl->context_id
+        << "), but graph belongs to device module " << graph->owner->module_id
+        << " (context " << graph->owner->context_id << ")";
+    set_last_error(oss.str());
+    return GRT_ERR_INVALID_ARG;
+  }
+  return grt_graph_set_addr_checked(
+      graph, param, new_addr, buffer_bytes, external_opaque, external_release_fn);
 }
 
 int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
@@ -2449,7 +2624,143 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
 
     c.flush_pending_dma();
     c.stream.launch(graph->exec);
+    if (graph->uses_oob_flag) {
+      c.oob_armed.store(true, std::memory_order_release);
+    }
     c.record_graph_submission(graph->fixed_refs, graph->patches);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_stream_require_aligned(grt_context_t* ctx, grt_addr_t addr, size_t alignment) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_stream_require_aligned: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    ctx->impl->stream.require_aligned(gaudirt::capi_internal::to_addr_ref(addr), alignment);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_graph_set_addr_raw(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr) {
+  clear_last_error();
+  if (!graph || !graph->owner) {
+    set_last_error("grt_graph_set_addr_raw: null graph");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    graph->exec.set_addr(gaudirt::PatchSlot{param.graph_id, param.patch_id}, new_addr);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_graph_launch_raw(grt_context_t* ctx, grt_graph_t* graph) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !graph || !graph->owner) {
+    set_last_error("grt_graph_launch_raw: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    if (graph->owner.get() != ctx->impl.get()) {
+      throw std::invalid_argument(
+          "grt_graph_launch_raw: graph belongs to a different native GaudiContext");
+    }
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    c.flush_pending_dma();
+    c.stream.launch(graph->exec);
+    if (graph->uses_oob_flag) {
+      c.oob_armed.store(true, std::memory_order_release);
+    }
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_stream_gemm(grt_context_t* ctx, const grt_gemm_params_t* params) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !params) {
+    set_last_error("grt_stream_gemm: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    auto& st = gaudirt::capi_internal::stream_locked(ctx);
+    gaudirt::GemmParams p{};
+    p.addr_a = gaudirt::capi_internal::to_addr_ref(params->addr_a);
+    p.addr_b = gaudirt::capi_internal::to_addr_ref(params->addr_b);
+    p.addr_c = gaudirt::capi_internal::to_addr_ref(params->addr_c);
+    p.M = params->M;
+    p.N = params->N;
+    p.K = params->K;
+    p.dtype_in = gaudirt::capi_internal::to_dtype(params->dtype_in);
+    p.dtype_out = gaudirt::capi_internal::to_dtype(params->dtype_out);
+    p.trans_b = (params->trans_b != 0u);
+    p.relu = (params->relu != 0u);
+    p.accumulate = (params->accumulate != 0u);
+    p.batch = (params->batch == 0u) ? 1u : params->batch;
+    p.stride_a = params->stride_a;
+    p.stride_b = params->stride_b;
+    p.stride_c = params->stride_c;
+    p.lda = params->lda;
+    p.ldb = params->ldb;
+    p.ldc = params->ldc;
+    p.geometry = static_cast<gaudirt::MmeGeometry>(params->geometry);
+    p.fp8_bias_a = params->fp8_bias_a ? params->fp8_bias_a : 7u;
+    p.fp8_bias_b = params->fp8_bias_b ? params->fp8_bias_b : 7u;
+    p.fp8_bias_out = params->fp8_bias_out ? params->fp8_bias_out : 7u;
+    st.gemm(p);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_stream_edma_copy(grt_context_t* ctx, grt_addr_t dst, grt_addr_t src, size_t bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_stream_edma_copy: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    c.flush_pending_dma();
+    c.stream.edma_copy(gaudirt::capi::to_addr_ref(dst), gaudirt::capi::to_addr_ref(src), bytes);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_stream_edma_copy_2d(grt_context_t* ctx, const grt_edma_copy_2d_params_t* params) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !params) {
+    set_last_error("grt_stream_edma_copy_2d: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    auto& st = gaudirt::capi_internal::stream_locked(ctx);
+    gaudirt::EdmaCopy2DParams p{};
+    p.dst = gaudirt::capi_internal::to_addr_ref(params->dst);
+    p.src = gaudirt::capi_internal::to_addr_ref(params->src);
+    p.row_bytes = params->row_bytes;
+    p.rows = params->rows;
+    p.dst_stride = params->dst_stride;
+    p.src_stride = params->src_stride;
+    st.edma_copy_2d(p);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);

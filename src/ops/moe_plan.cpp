@@ -416,7 +416,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg, size_t sram_capacity_bytes) {
     // Silicon-calibrated crossover on Gaudi2 using global expected tokens/expert
     // (T * top_k / num_experts, invariant to EP sharding under uniform routing):
     //   All 3 formats (BF16, BlockFP8_128, and fast/exact pre-scanned MXFP4) beat VpuStreaming
-    //   once avg tokens/expert >= 2 (e.g. Qwen3-30B-A3B T=16 -> VPU, T=32 -> HybridMme).
+    //   once avg tokens/expert >= 2 (e.g. E=128, top_k=8: T=16 -> VPU, T=32 -> HybridMme).
     const uint64_t thresh = 2ull * cfg.num_experts;
     resolved = (mme_dims_aligned && cfg.num_tokens >= 16u && max_pairs64 >= thresh)
                    ? MoeExecMode::HybridMme

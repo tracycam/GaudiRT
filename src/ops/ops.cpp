@@ -1077,7 +1077,7 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 void embedding(Stream& stream, KernelCache& cache,
                AddrRef weight, AddrRef indices, AddrRef out,
                uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
-               bool indices_are_i64) {
+               bool indices_are_i64, AddrRef oob_flag) {
   check_tpc_dim_i32(num_tokens, "embedding", "num_tokens");
   check_tpc_dim_i32(vocab_size, "embedding", "vocab_size");
   check_tpc_dim_i32(hidden_dim, "embedding", "hidden_dim");
@@ -1092,6 +1092,7 @@ void embedding(Stream& stream, KernelCache& cache,
   stream.require_disjoint(out, static_cast<size_t>(out_bytes),
                           indices, static_cast<size_t>(idx_bytes));
 
+  const bool check_oob = has_addr(oob_flag);
   const TpcKernel& kern = cache.load_aot("common/embedding_bf16");
   const TensorDesc w_desc =
       TensorDesc::read(weight, DType::BF16, {hidden_dim, vocab_size})
@@ -1100,6 +1101,9 @@ void embedding(Stream& stream, KernelCache& cache,
       ? TensorDesc::read(indices, DType::INT32, {2u, num_tokens})
       : TensorDesc::read(indices, DType::INT32, {num_tokens});
   const TensorDesc o_desc = TensorDesc::write(out, DType::BF16, {hidden_dim, num_tokens});
+  const TensorDesc oob_desc = check_oob
+      ? TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull)
+      : TensorDesc::read(out, DType::INT32, {64u, 1u}).with_accessed_bytes(0ull);
 
   const uint32_t col_blocks = div_ceil(hidden_dim, 128u);
   const uint32_t row_mult = output_cacheline_row_mult({o_desc});
@@ -1113,8 +1117,8 @@ void embedding(Stream& stream, KernelCache& cache,
     lp.grid = {col_blocks, num_tokens, 1u, 1u, 1u};
     lp.box = {col_blocks, box_r, 1u, 1u, 1u};
   }
-  lp.srfs = {SrfArg(vocab_size), SrfArg(indices_are_i64 ? 1u : 0u)};
-  stream.tpc(kern, {w_desc, idx_desc, o_desc}, lp);
+  lp.srfs = {SrfArg(vocab_size), SrfArg(indices_are_i64 ? 1u : 0u), SrfArg(check_oob ? 1u : 0u)};
+  stream.tpc(kern, {w_desc, idx_desc, o_desc, oob_desc}, lp);
 }
 
 void quantized_embedding_gather(Stream& stream, KernelCache& cache,
@@ -3731,7 +3735,7 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
 }
 
 // =============================================================================
-// 48 MiB On-Chip SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+// 48 MiB On-Chip SRAM FlashAttention & Paged Attention
 // =============================================================================
 void flash_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                           const AttentionPlan& plan,
@@ -4918,7 +4922,7 @@ void i64_binary(Stream& stream, KernelCache& cache,
   const char* where = "i64_binary";
   check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
-  if (op_u > static_cast<uint32_t>(Int64BinaryOp::Ashr)) {
+  if (op_u > static_cast<uint32_t>(Int64BinaryOp::WrapNeg)) {
     throw std::invalid_argument("i64_binary: unsupported Int64BinaryOp");
   }
   const bool is_fill = (op == Int64BinaryOp::Fill);
@@ -5156,7 +5160,7 @@ void searchsorted(Stream& stream, KernelCache& cache,
 void scatter_axis(Stream& stream, KernelCache& cache,
                   AddrRef src, AddrRef indices, AddrRef dst,
                   uint32_t outer, uint32_t idx_len, uint32_t dim_size,
-                  uint32_t inner_bytes, bool idx_is_i64) {
+                  uint32_t inner_bytes, bool idx_is_i64, AddrRef oob_flag) {
   const char* where = "scatter_axis";
   if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
     throw std::invalid_argument("scatter_axis: null device address");
@@ -5184,6 +5188,7 @@ void scatter_axis(Stream& stream, KernelCache& cache,
       256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(dst_slice_bytes, 256ull)));
   const bool can_split = (outer > o_group);
   const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
+  const bool check_oob = has_addr(oob_flag);
 
   TpcLaunchParams lp{};
   lp.grid = {outer, 1u, 1u, 1u, 1u};
@@ -5200,6 +5205,7 @@ void scatter_axis(Stream& stream, KernelCache& cache,
       SrfArg(dim_size),
       SrfArg(inner_bytes),
       SrfArg(idx_is_i64 ? 1u : 0u),
+      SrfArg(check_oob ? 1u : 0u),
   };
 
   const TensorDesc src_desc = TensorDesc::read(src, DType::UINT8, {inner_bytes, idx_len, outer});
@@ -5209,14 +5215,18 @@ void scatter_axis(Stream& stream, KernelCache& cache,
   const TensorDesc dst_desc =
       TensorDesc::read_write(dst, DType::UINT8, {inner_bytes, dim_size, outer})
           .with_accessed_bytes(static_cast<uint64_t>(outer) * idx_len * inner_bytes);
+  const TensorDesc oob_desc = check_oob
+      ? TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull)
+      : TensorDesc::read(dst, DType::INT32, {64u, 1u}).with_accessed_bytes(0ull);
   const TpcKernel& kern = cache.load_aot("common/scatter_axis");
-  stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+  stream.tpc(kern, {src_desc, idx_desc, dst_desc, oob_desc}, lp);
 }
 
 void scatter_add_axis(Stream& stream, KernelCache& cache,
                       AddrRef dst, AddrRef indices, AddrRef src,
                       uint32_t outer, uint32_t dst_dim, uint32_t src_dim, uint32_t inner,
-                      DType data_dtype, bool data_is_i64, bool idx_is_i64) {
+                      DType data_dtype, bool data_is_i64, bool idx_is_i64,
+                      AddrRef oob_flag) {
   const char* where = "scatter_add_axis";
   if (!has_addr(dst) || !has_addr(indices) || !has_addr(src)) {
     throw std::invalid_argument("scatter_add_axis: null device address");
@@ -5304,6 +5314,7 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
     lp.box = {1u, 1u, 1u, 1u, 1u};
   }
 
+  const bool check_oob = has_addr(oob_flag);
   lp.srfs = {
       SrfArg(outer),
       SrfArg(dst_dim),
@@ -5313,6 +5324,7 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
       SrfArg(split_outer ? 1u : 0u),
       SrfArg(cl_mask),
       SrfArg(dst_cl_elem_off),
+      SrfArg(check_oob ? 1u : 0u),
   };
 
   const uint64_t dst_accessed = std::min<uint64_t>(dst_bytes, 2ull * src_bytes);
@@ -5327,14 +5339,17 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
   const TensorDesc src_desc = data_is_i64
       ? TensorDesc::read(src, DType::INT32, {2u, inner, src_dim, outer})
       : TensorDesc::read(src, data_dtype, {inner, src_dim, outer});
+  const TensorDesc oob_desc = check_oob
+      ? TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull)
+      : TensorDesc::read(dst, DType::INT32, {64u, 1u}).with_accessed_bytes(0ull);
   const TpcKernel& kern = cache.load_aot(kname);
-  stream.tpc(kern, {dst_desc, idx_desc, src_desc}, lp);
+  stream.tpc(kern, {dst_desc, idx_desc, src_desc, oob_desc}, lp);
 }
 
 void gather_axis_block(Stream& stream, KernelCache& cache,
                        AddrRef src, AddrRef indices, AddrRef dst,
                        uint32_t outer, uint32_t src_dim, uint32_t out_dim,
-                       uint32_t inner_bytes, bool idx_is_i64) {
+                       uint32_t inner_bytes, bool idx_is_i64, AddrRef oob_flag) {
   const char* where = "gather_axis_block";
   if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
     throw std::invalid_argument("gather_axis_block: null device address");
@@ -5362,6 +5377,7 @@ void gather_axis_block(Stream& stream, KernelCache& cache,
       256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(dst_slice_bytes, 256ull)));
   const bool can_split = (outer > o_group);
   const bool dst_aligned_256 = can_split && stream.try_require_aligned(dst, 256u);
+  const bool check_oob = has_addr(oob_flag);
 
   TpcLaunchParams lp{};
   lp.grid = {outer, 1u, 1u, 1u, 1u};
@@ -5378,6 +5394,7 @@ void gather_axis_block(Stream& stream, KernelCache& cache,
       SrfArg(out_dim),
       SrfArg(inner_bytes),
       SrfArg(idx_is_i64 ? 1u : 0u),
+      SrfArg(check_oob ? 1u : 0u),
   };
 
   const TensorDesc src_desc =
@@ -5387,8 +5404,11 @@ void gather_axis_block(Stream& stream, KernelCache& cache,
       ? TensorDesc::read(indices, DType::INT32, {2u, out_dim, outer})
       : TensorDesc::read(indices, DType::INT32, {out_dim, outer});
   const TensorDesc dst_desc = TensorDesc::write(dst, DType::UINT8, {inner_bytes, out_dim, outer});
+  const TensorDesc oob_desc = check_oob
+      ? TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull)
+      : TensorDesc::read(dst, DType::INT32, {64u, 1u}).with_accessed_bytes(0ull);
   const TpcKernel& kern = cache.load_aot("common/gather_axis_block");
-  stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+  stream.tpc(kern, {src_desc, idx_desc, dst_desc, oob_desc}, lp);
 }
 
 void bcast_row_u64(Stream& stream, KernelCache& cache,

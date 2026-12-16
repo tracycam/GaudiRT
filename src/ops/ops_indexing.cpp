@@ -78,7 +78,7 @@ void row_gather(Stream& stream, KernelCache& cache,
                 uint32_t num_out_rows, uint32_t num_src_rows, uint32_t row_elems,
                 DType dtype, bool indices_are_i64, bool skip_negative,
                 uint32_t src_col_stride, uint32_t src_row_stride,
-                uint32_t rshift_i32) {
+                uint32_t rshift_i32, AddrRef oob_flag) {
   check_tpc_dim_i32(num_out_rows, "row_gather", "num_out_rows");
   check_tpc_dim_i32(num_src_rows, "row_gather", "num_src_rows");
   check_tpc_dim_i32(row_elems, "row_gather", "row_elems");
@@ -117,12 +117,18 @@ void row_gather(Stream& stream, KernelCache& cache,
       out, dtype, skip_negative ? Access::ReadWrite : Access::Write,
       {row_elems, num_out_rows});
 
+  const bool check_oob = has_addr(oob_flag);
+  const TensorDesc oob_desc =
+      TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull);
+
   if (src_col_stride == 1u && rshift_i32 == 0u) {
     const std::string key = "idx_row_gather_vec_e" + std::to_string(elems_per_vec) +
                             "_i64_" + (indices_are_i64 ? "1" : "0") +
-                            "_skip_" + (skip_negative ? "1" : "0");
+                            "_skip_" + (skip_negative ? "1" : "0") +
+                            "_oob_" + (check_oob ? "1" : "0");
     const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-      return vliw::emit_row_gather_vec_vliw(elems_per_vec, indices_are_i64, skip_negative);
+      return vliw::emit_row_gather_vec_vliw(elems_per_vec, indices_are_i64, skip_negative,
+                                            check_oob);
     });
     const uint32_t col_blocks = div_ceil(row_elems, elems_per_vec);
     const uint32_t row_mult = output_cacheline_row_mult({out_desc});
@@ -135,7 +141,11 @@ void row_gather(Stream& stream, KernelCache& cache,
       lp.grid = {col_blocks, num_out_rows, 1u, 1u, 1u};
       lp.box = {col_blocks, box_r, 1u, 1u, 1u};
     }
-    stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+    if (check_oob) {
+      stream.tpc(kern, {src_desc, idx_desc, out_desc, oob_desc}, lp);
+    } else {
+      stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+    }
     return;
   }
 
@@ -149,13 +159,19 @@ void row_gather(Stream& stream, KernelCache& cache,
   const std::string key = "idx_row_gather_strided_i32_i64_" +
                           std::string(indices_are_i64 ? "1" : "0") +
                           "_skip_" + (skip_negative ? "1" : "0") +
-                          "_sh_" + std::to_string(rshift_i32);
+                          "_sh_" + std::to_string(rshift_i32) +
+                          "_oob_" + (check_oob ? "1" : "0");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-    return vliw::emit_row_gather_strided_i32_vliw(indices_are_i64, skip_negative, rshift_i32);
+    return vliw::emit_row_gather_strided_i32_vliw(indices_are_i64, skip_negative, rshift_i32,
+                                                  check_oob);
   });
   auto lp = gather_launch(stream, out, out_desc, num_out_rows, row_elems, elems_per_vec);
   lp.srfs = {SrfArg(src_col_stride)};
-  stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+  if (check_oob) {
+    stream.tpc(kern, {src_desc, idx_desc, out_desc, oob_desc}, lp);
+  } else {
+    stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+  }
 }
 
 size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -210,7 +226,7 @@ void row_scatter(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef dst,
                  uint32_t num_in_rows, uint32_t num_dst_rows, uint32_t row_elems,
                  DType dtype, bool indices_are_i64, bool fill_zero,
-                 uint32_t dst_row_stride) {
+                 uint32_t dst_row_stride, AddrRef oob_flag) {
   check_tpc_dim_i32(num_in_rows, "row_scatter", "num_in_rows");
   check_tpc_dim_i32(num_dst_rows, "row_scatter", "num_dst_rows");
   check_tpc_dim_i32(row_elems, "row_scatter", "row_elems");
@@ -236,11 +252,13 @@ void row_scatter(Stream& stream, KernelCache& cache,
                             src, static_cast<size_t>(src_bytes));
   }
 
+  const bool check_oob = has_addr(oob_flag);
   const std::string key = "idx_row_scatter_vec_e" + std::to_string(elems_per_vec) +
                           "_i64_" + (indices_are_i64 ? "1" : "0") +
-                          "_zero_" + (fill_zero ? "1" : "0");
+                          "_zero_" + (fill_zero ? "1" : "0") +
+                          "_oob_" + (check_oob ? "1" : "0");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-    return vliw::emit_row_scatter_vec_vliw(elems_per_vec, indices_are_i64, fill_zero);
+    return vliw::emit_row_scatter_vec_vliw(elems_per_vec, indices_are_i64, fill_zero, check_oob);
   });
 
   const TensorDesc idx_desc = make_indices_1d_desc(indices, num_in_rows, indices_are_i64);
@@ -251,6 +269,8 @@ void row_scatter(Stream& stream, KernelCache& cache,
       : TensorDesc::strided(dst, dtype, Access::ReadWrite,
                             {row_elems, num_dst_rows}, {1u, eff_dst_stride}))
       .with_accessed_bytes(scatter_write_bytes);
+  const TensorDesc oob_desc =
+      TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull);
 
   const uint32_t col_blocks = div_ceil(row_elems, elems_per_vec);
   const uint64_t stride_bytes = static_cast<uint64_t>(eff_dst_stride) * esz;
@@ -267,17 +287,25 @@ void row_scatter(Stream& stream, KernelCache& cache,
   }
 
   if (fill_zero) {
-    stream.tpc(kern, {idx_desc, dst_desc}, lp);
+    if (check_oob) {
+      stream.tpc(kern, {idx_desc, dst_desc, oob_desc}, lp);
+    } else {
+      stream.tpc(kern, {idx_desc, dst_desc}, lp);
+    }
   } else {
     const TensorDesc src_desc = TensorDesc::read(src, dtype, {row_elems, num_in_rows});
-    stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+    if (check_oob) {
+      stream.tpc(kern, {src_desc, idx_desc, dst_desc, oob_desc}, lp);
+    } else {
+      stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+    }
   }
 }
 
 void gather_dim1(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef out,
                  uint32_t rows, uint32_t src_cols, uint32_t out_cols,
-                 DType dtype, bool indices_are_i64) {
+                 DType dtype, bool indices_are_i64, AddrRef oob_flag) {
   check_tpc_dim_i32(rows, "gather_dim1", "rows");
   check_tpc_dim_i32(src_cols, "gather_dim1", "src_cols");
   check_tpc_dim_i32(out_cols, "gather_dim1", "out_cols");
@@ -295,9 +323,11 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   stream.require_disjoint(out, static_cast<size_t>(out_bytes),
                           indices, static_cast<size_t>(idx_bytes));
 
-  const std::string key = "idx_gather_dim1_i64_" + std::string(indices_are_i64 ? "1" : "0");
+  const bool check_oob = has_addr(oob_flag);
+  const std::string key = "idx_gather_dim1_i64_" + std::string(indices_are_i64 ? "1" : "0") +
+                          "_oob_" + (check_oob ? "1" : "0");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-    return vliw::emit_gather_dim1_vliw(indices_are_i64);
+    return vliw::emit_gather_dim1_vliw(indices_are_i64, check_oob);
   });
 
   const TensorDesc src_desc =
@@ -305,14 +335,20 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   const TensorDesc idx_desc = make_indices_2d_desc(indices, out_cols, rows, indices_are_i64);
   const TensorDesc out_desc = TensorDesc::write(out, dtype, {out_cols, rows});
   const auto lp = gather_launch(stream, out, out_desc, rows, out_cols, elems_per_vec);
-  stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+  if (check_oob) {
+    const TensorDesc oob_desc =
+        TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull);
+    stream.tpc(kern, {src_desc, idx_desc, out_desc, oob_desc}, lp);
+  } else {
+    stream.tpc(kern, {src_desc, idx_desc, out_desc}, lp);
+  }
 }
 
 void scatter_dim1(Stream& stream, KernelCache& cache,
                   AddrRef src, AddrRef indices, AddrRef dst,
                   uint32_t rows, uint32_t src_cols, uint32_t dst_cols,
                   DType dtype, bool indices_are_i64,
-                  bool fill_scalar, uint32_t scalar_bits) {
+                  bool fill_scalar, uint32_t scalar_bits, AddrRef oob_flag) {
   check_tpc_dim_i32(rows, "scatter_dim1", "rows");
   check_tpc_dim_i32(src_cols, "scatter_dim1", "src_cols");
   check_tpc_dim_i32(dst_cols, "scatter_dim1", "dst_cols");
@@ -332,23 +368,35 @@ void scatter_dim1(Stream& stream, KernelCache& cache,
                             src, static_cast<size_t>(src_bytes));
   }
 
+  const bool check_oob = has_addr(oob_flag);
   const std::string key = "idx_scatter_dim1_i64_" + std::string(indices_are_i64 ? "1" : "0") +
-                          "_fill_" + (fill_scalar ? "1" : "0");
+                          "_fill_" + (fill_scalar ? "1" : "0") +
+                          "_oob_" + (check_oob ? "1" : "0");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-    return vliw::emit_scatter_dim1_vliw(indices_are_i64, fill_scalar);
+    return vliw::emit_scatter_dim1_vliw(indices_are_i64, fill_scalar, check_oob);
   });
 
   const TensorDesc idx_desc = make_indices_2d_desc(indices, src_cols, rows, indices_are_i64);
   const TensorDesc dst_desc =
       TensorDesc::read_write(dst, dtype, {dst_cols, rows})
           .with_accessed_bytes(static_cast<uint64_t>(rows) * src_cols * esz);
+  const TensorDesc oob_desc =
+      TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull);
   TpcLaunchParams lp = make_cacheline_row_launch(rows, {dst_desc});
   if (fill_scalar) {
     lp.srfs = {SrfArg(scalar_bits)};
-    stream.tpc(kern, {idx_desc, dst_desc}, lp);
+    if (check_oob) {
+      stream.tpc(kern, {idx_desc, dst_desc, oob_desc}, lp);
+    } else {
+      stream.tpc(kern, {idx_desc, dst_desc}, lp);
+    }
   } else {
     const TensorDesc src_desc = TensorDesc::read(src, dtype, {src_cols, rows});
-    stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+    if (check_oob) {
+      stream.tpc(kern, {src_desc, idx_desc, dst_desc, oob_desc}, lp);
+    } else {
+      stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
+    }
   }
 }
 

@@ -12,8 +12,8 @@
 //     per core when hidden_dim % 128 != 0.
 //   - Out-of-range indices (< 0, >= vocab_size, or non-zero high 32-bit word for INT64)
 //     never issue HBM reads from `weight` and write 0 cleanly.
-void main(tensor weight, tensor indices, tensor out,
-          int vocab_size, int indices_are_i64) {
+void main(tensor weight, tensor indices, tensor out, tensor oob_flag,
+          int vocab_size, int indices_are_i64, int check_oob) {
   const int hidden_dim = get_dim_size(out, 0);
   const int num_tokens = get_dim_size(out, 1);
   const int5 begin = get_index_space_offset();
@@ -23,6 +23,7 @@ void main(tensor weight, tensor indices, tensor out,
   const int cb_end = end[0];
   const int full_cols = (hidden_dim & ~127);
   const bfloat128 z128 = (bfloat128)0;
+  int any_oob = 0;
 
   for (int t = begin[1]; t < t_end; ++t) {
     int id;
@@ -38,6 +39,7 @@ void main(tensor weight, tensor indices, tensor out,
     }
 
     if (!valid) {
+      any_oob = 1;
       for (int cb = cb_begin; cb < cb_end; ++cb) {
         const int c = cb * 128;
         if (c >= hidden_dim) break;
@@ -83,5 +85,9 @@ void main(tensor weight, tensor indices, tensor out,
         v_bf16_st_tnsr_partial((int5){c, t, 0, 0, 0}, out, v, cnt, 0);
       }
     }
+  }
+  if (check_oob != 0 && any_oob != 0) {
+    const int slot = (int)(((unsigned int)begin[0] * 17u + (unsigned int)begin[1] * 31u) & 31u);
+    s_i32_st_g(gen_addr((int5){0, slot, 0, 0, 0}, oob_flag), 1);
   }
 }

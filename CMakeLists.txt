@@ -18,10 +18,16 @@ add_test(
   COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch|Python\\.h|pybind11' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
 )
 
-# Guard 1a (host-only): L3a C11 ABI header must parse cleanly under a strict C11 compiler.
+# Guard 1a (host-only): L3a C11 ABI headers must parse cleanly under a strict C11 compiler.
 add_test(
   NAME test_00_clean_c_api_header
-  COMMAND sh -c "! grep -rnE 'namespace ' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h && cc -std=c11 -Wall -Wextra -Werror -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h"
+  COMMAND sh -c "! grep -rnE 'namespace ' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_ops.h && cc -std=c11 -Wall -Wextra -Werror -I${CMAKE_CURRENT_SOURCE_DIR}/include -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h && cc -std=c11 -Wall -Wextra -Werror -I${CMAKE_CURRENT_SOURCE_DIR}/include -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_ops.h"
+)
+
+# Guard 1c (host-only): Zero upper-layer framework or model-family names in GaudiRT headers, sources, or kernels.
+add_test(
+  NAME test_00_no_upper_layer_pollution
+  COMMAND sh -c "! grep -rniE 'sglang|vllm|flashinfer|deepseek|qwen|mixtral|llama|dspark|engram|mamba|kimi|gemma|eagle|ngram' ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/kernels"
 )
 
 # Guard 1b (host-only): Negative/positive self-test of ELF dependency guard script.
@@ -168,11 +174,14 @@ if(GAUDIRT_BUILD_DEVICE)
   )
   target_compile_options(gaudirt_ops PRIVATE -Wall -Wextra)
 
-  # L3a Shared Native Execution Runtime C11 ABI (Context/Buffer/Graph/Lease/ExternalPin).
+  # L3a Shared Native Execution Runtime C11 ABI (Context/Buffer/Graph/Lease/ExternalPin/Ops/Codegen).
   # Strict architectural boundary: links ONLY public `gaudirt_ops` + `gaudirt` (zero Torch, zero Python, zero SCAL/hl-thunk).
   add_library(gaudirt_c SHARED
     src/c_api/gaudirt_c.cpp
+    src/c_api/gaudirt_ops_c.cpp
+    src/c_api/gaudirt_moe_plan_c.cpp
   )
+  target_include_directories(gaudirt_c PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gaudirt_c PUBLIC gaudirt_ops gaudirt)
   target_compile_options(gaudirt_c PRIVATE -Wall -Wextra)
 

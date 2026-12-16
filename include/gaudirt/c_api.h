@@ -3,7 +3,7 @@
 // Single source of truth for single-card shared Context, ref-counted Device/Stream/
 // KernelCache/SramArena ownership, async-deferred HBM Buffer lifecycle, external
 // host owner pinning, exclusive workspace leases, and composable outer GraphExec
-// capture & hot-patched replay across peer frontends (e.g., FlashInferGaudi, PrivateUse1).
+// capture & hot-patched replay across peer frontends.
 //
 // Strictly self-contained C11 header: depends ONLY on <stddef.h> and <stdint.h>.
 // Zero C++, Python, framework, or vendor headers.
@@ -17,12 +17,29 @@
 extern "C" {
 #endif
 
+#define GRT_C_API_VERSION 20001u
+
 typedef enum grt_status_t {
   GRT_OK = 0,
   GRT_ERR_INVALID_ARG = -1,
   GRT_ERR_RUNTIME = -2,
   GRT_ERR_UNSUPPORTED = -3,
+  GRT_ERR_OUT_OF_RANGE = -4,
 } grt_status_t;
+
+typedef enum grt_dtype_t {
+  GRT_DTYPE_FP32    = 0,
+  GRT_DTYPE_BF16    = 1,
+  GRT_DTYPE_FP16    = 2,
+  GRT_DTYPE_FP8_143 = 3,
+  GRT_DTYPE_FP8_152 = 4,
+  GRT_DTYPE_INT32   = 5,
+  GRT_DTYPE_UINT8   = 6,
+} grt_dtype_t;
+
+// Returns runtime GRT_C_API_VERSION for ABI compatibility verification.
+uint32_t grt_c_api_version(void);
+size_t grt_dtype_size(uint32_t dtype);
 
 // Optional release callback for pinning unmanaged/foreign host tensor owners across
 // async Compute submissions and captured graphs without leaking Python/Torch into C11 ABI.
@@ -94,7 +111,18 @@ uint64_t grt_context_id(const grt_context_t* ctx);
 uint32_t grt_context_module_id(const grt_context_t* ctx);
 uint32_t grt_context_handle_count(const grt_context_t* ctx);
 
+// Reentrant per-context lock/unlock for grouping multi-op submissions + track_op atomically.
+void grt_context_lock(grt_context_t* ctx);
+void grt_context_unlock(grt_context_t* ctx);
+
 int32_t grt_context_sync(grt_context_t* ctx);
+
+// Checks and resets the per-context device-side sticky indexing out-of-bounds flag.
+// Zero-cost no-op (0 locks, 0 syncs, 0 PDMA) when no OOB-checked indexing op ran since last check.
+// Returns GRT_ERR_OUT_OF_RANGE (leaving the context clean for subsequent ops) if any OOB occurred.
+int32_t grt_context_check_and_clear_oob(grt_context_t* ctx);
+
+uint64_t grt_context_sram_base_addr(const grt_context_t* ctx);
 
 // Monotonic submission sequence counter and non-blocking completion poll (also reaps retired buffers).
 uint64_t grt_context_last_submit_seq(const grt_context_t* ctx);
@@ -118,6 +146,7 @@ int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
                                  uint64_t* out_total_bytes);
 
 int32_t grt_context_is_capturing(const grt_context_t* ctx);
+int32_t grt_context_is_eager_batching(const grt_context_t* ctx);
 // Monotonic non-zero ID of the currently active capture (0 when not capturing).
 uint64_t grt_context_capture_id(const grt_context_t* ctx);
 uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx);
@@ -318,6 +347,19 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph);
 
 void grt_capture_abort(grt_context_t* ctx);
 
+// Queries the owning module_id of a compiled graph.
+int32_t grt_graph_get_module_id(const grt_graph_t* graph, uint32_t* out_module_id);
+
+// Updates a root PatchParam slot address after verifying that `tensor_ctx` matches `graph`'s
+// owning device context AND validating against the slot's recorded minimum required byte span.
+int32_t grt_graph_set_addr_checked_ctx(grt_graph_t* graph,
+                                       const grt_context_t* tensor_ctx,
+                                       grt_addr_t param,
+                                       uint64_t new_addr,
+                                       size_t buffer_bytes,
+                                       void* external_opaque,
+                                       grt_release_fn_t external_release_fn);
+
 // Updates a root PatchParam slot address after validating against the slot's recorded minimum
 // required byte span. On error, prior binding stays intact so the graph remains launchable.
 // If external_release_fn != NULL, pins external_opaque across every launch using this binding.
@@ -327,6 +369,52 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
                                    size_t buffer_bytes,
                                    void* external_opaque,
                                    grt_release_fn_t external_release_fn);
+
+// Low-overhead PatchSlot hot-patch & launch for caller-managed Eager op templates
+// (validates graph ownership + GraphExec alignment contract; caller handles buffer tracking).
+int32_t grt_stream_require_aligned(grt_context_t* ctx, grt_addr_t addr, size_t alignment);
+int32_t grt_graph_set_addr_raw(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr);
+int32_t grt_graph_launch_raw(grt_context_t* ctx, grt_graph_t* graph);
+
+// Core L1 Compute Stream primitives (GEMM / 2D EDMA; Eager & Capture).
+typedef struct grt_gemm_params_t {
+  grt_addr_t addr_a;
+  grt_addr_t addr_b;
+  grt_addr_t addr_c;
+  uint32_t M;
+  uint32_t N;
+  uint32_t K;
+  uint32_t dtype_in;     // grt_dtype_t
+  uint32_t dtype_out;    // grt_dtype_t
+  uint32_t trans_b;      // 0 or 1
+  uint32_t relu;         // 0 or 1
+  uint32_t accumulate;   // 0 or 1
+  uint32_t batch;        // >= 1
+  int64_t stride_a;      // < 0 => contiguous default
+  int64_t stride_b;      // < 0 => contiguous default
+  int64_t stride_c;      // < 0 => contiguous default
+  uint32_t lda;          // 0 => contiguous default
+  uint32_t ldb;          // 0 => contiguous default
+  uint32_t ldc;          // 0 => contiguous default
+  uint32_t geometry;     // 0=Auto, 1=4xh, 2=2xh, 3=2xw, 4=4xw
+  uint8_t fp8_bias_a;
+  uint8_t fp8_bias_b;
+  uint8_t fp8_bias_out;
+  uint8_t reserved;
+} grt_gemm_params_t;
+
+typedef struct grt_edma_copy_2d_params_t {
+  grt_addr_t dst;
+  grt_addr_t src;
+  uint32_t row_bytes;
+  uint32_t rows;
+  uint32_t dst_stride;   // 0 => row_bytes
+  uint32_t src_stride;   // 0 => row_bytes
+} grt_edma_copy_2d_params_t;
+
+int32_t grt_stream_gemm(grt_context_t* ctx, const grt_gemm_params_t* params);
+int32_t grt_stream_edma_copy(grt_context_t* ctx, grt_addr_t dst, grt_addr_t src, size_t bytes);
+int32_t grt_stream_edma_copy_2d(grt_context_t* ctx, const grt_edma_copy_2d_params_t* params);
 
 int32_t grt_graph_set_addr(grt_graph_t* graph, grt_addr_t param, uint64_t new_addr);
 

@@ -30,9 +30,24 @@ constexpr SReg kSHi{19};
 constexpr SReg kSSrcC{18};
 constexpr SReg kSAcc{17};
 constexpr SReg kSK{16};
+constexpr SReg kSOob{15};
 
 constexpr SpReg kSpA{1};
 constexpr SpReg kSpB{3};
+
+// Emit epilogue write of sticky OOB flag (1 to oob_flag[0, slot]) ONLY when kSOob != 0.
+// Valid paths perform zero HBM traffic; each slot occupies a dedicated 256B cache line.
+void emit_flush_oob_flag(VliwProgram& p, uint32_t oob_tid, IReg i_tmp, SReg seed_reg) {
+  const Label lbl_no_oob = p.create_label();
+  p.s_cmp_eq_i32(kSpA, kSOob, kSZero);
+  p.jmpr(lbl_no_oob, Pred::sp(kSpA));
+  p.s_and_i32_imm(kSTmp0, seed_reg, 31u);
+  p.set_indx_imm(i_tmp, 0x1fu, 0u);
+  p.set_indx(i_tmp, 0x02u, kSTmp0);
+  p.gen_addr(AdReg{0}, oob_tid, i_tmp);
+  p.st_g(AdReg{0}, kSOob);
+  p.bind(lbl_no_oob);
+}
 
 // Emit 1D index load from tensor `idx_tid` at row `r_reg`, branching to `lbl_neg`
 // (when `skip_negative` is true and idx < 0) or `lbl_oob` (when idx is out of [0, bound_reg)).
@@ -133,7 +148,8 @@ ValIdx merge_topk_pair(VliwBlock& b, ValIdx acc, ValIdx cand, bool largest) {
 
 std::vector<uint8_t> emit_row_gather_vec_vliw(uint32_t elems_per_vec,
                                               bool indices_are_i64,
-                                              bool skip_negative) {
+                                              bool skip_negative,
+                                              bool check_oob) {
   const uint32_t shift = elems_per_vec_shift(elems_per_vec);
   VliwProgram p;
   p.emit_prologue(kSTmp0);
@@ -143,6 +159,7 @@ std::vector<uint8_t> emit_row_gather_vec_vliw(uint32_t elems_per_vec,
   p.ld_mmio(kSRows, tensor_dim_mmio_addr(2u, 1u));
   p.ld_mmio(kSBound, tensor_dim_mmio_addr(0u, 1u));
   p.s_mov_i32_imm(kSZero, 0u);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
   constexpr IReg kIEnd{2};
   constexpr IReg kIIdx{3};
@@ -190,6 +207,7 @@ std::vector<uint8_t> emit_row_gather_vec_vliw(uint32_t elems_per_vec,
 
   // OOB row zero-fill loop: 0 -> out[r, c]
   p.bind(lbl_oob);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 1u);
   {
     const LoopHandle col_loop =
         p.loop_begin_rri(kSCBegin, kSCEnd, static_cast<int32_t>(elems_per_vec), LoopCmp::Lt);
@@ -201,13 +219,15 @@ std::vector<uint8_t> emit_row_gather_vec_vliw(uint32_t elems_per_vec,
   p.bind(lbl_next);
   p.loop_end(row_loop);
 
+  if (check_oob) emit_flush_oob_flag(p, 3u, kIIdx, kSRStart);
   p.emit_epilogue();
   return p.finalize(/*enable_compress=*/true);
 }
 
 std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
                                                       bool skip_negative,
-                                                      uint32_t rshift_i32) {
+                                                      uint32_t rshift_i32,
+                                                      bool check_oob) {
   if (rshift_i32 >= 32u) {
     throw std::invalid_argument("Gaudi2VliwAsm: rshift_i32 must be in [0, 31]");
   }
@@ -220,6 +240,7 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
   p.ld_mmio(kSRows, tensor_dim_mmio_addr(2u, 1u));
   p.ld_mmio(kSBound, tensor_dim_mmio_addr(0u, 1u));
   p.s_mov_i32_imm(kSZero, 0u);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
   constexpr IReg kIEnd{2};
   constexpr IReg kIIdx{3};
@@ -264,6 +285,7 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
   p.jmpr(lbl_next);
 
   p.bind(lbl_oob);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 1u);
   {
     const LoopHandle col_loop = p.loop_begin_rri(kSCBegin, kSCEnd, 1, LoopCmp::Lt);
     p.set_indx(kIOut, 0x01u, kLoopS1);
@@ -275,16 +297,19 @@ std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
   p.bind(lbl_next);
   p.loop_end(row_loop);
 
+  if (check_oob) emit_flush_oob_flag(p, 3u, kIIdx, kSRStart);
   p.emit_epilogue();
   return p.finalize(/*enable_compress=*/true);
 }
 
 std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
                                                bool indices_are_i64,
-                                               bool fill_zero) {
+                                               bool fill_zero,
+                                               bool check_oob) {
   const uint32_t shift = elems_per_vec_shift(elems_per_vec);
   const uint32_t idx_tid = fill_zero ? 0u : 1u;
   const uint32_t dst_tid = fill_zero ? 1u : 2u;
+  const uint32_t oob_tid = fill_zero ? 2u : 3u;
 
   VliwProgram p;
   p.emit_prologue(kSTmp0);
@@ -297,6 +322,7 @@ std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
     p.ld_mmio(kSRows, tensor_dim_mmio_addr(0u, 1u));
   }
   p.s_mov_i32_imm(kSZero, 0u);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
   constexpr IReg kIEnd{2};
   constexpr IReg kIIdx{3};
@@ -323,10 +349,11 @@ std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
   }
 
   const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
-  const Label lbl_skip = p.create_label();
+  const Label lbl_oob = p.create_label();
+  const Label lbl_next = p.create_label();
 
   emit_load_index_1d(p, idx_tid, kLoopS0, kIIdx, AdReg{0}, AdReg{1}, kSBound,
-                     indices_are_i64, /*skip_negative=*/false, lbl_skip, lbl_skip);
+                     indices_are_i64, /*skip_negative=*/false, lbl_oob, lbl_oob);
 
   if (!fill_zero) {
     p.set_indx(kISrc, 0x02u, kLoopS0);
@@ -344,14 +371,22 @@ std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
     p.loop_end(col_loop);
   }
 
-  p.bind(lbl_skip);
+  if (check_oob) {
+    p.jmpr(lbl_next);
+    p.bind(lbl_oob);
+    p.s_mov_i32_imm(kSOob, 1u);
+    p.bind(lbl_next);
+  } else {
+    p.bind(lbl_oob);
+  }
   p.loop_end(row_loop);
 
+  if (check_oob) emit_flush_oob_flag(p, oob_tid, kIIdx, kSRStart);
   p.emit_epilogue();
   return p.finalize(/*enable_compress=*/true);
 }
 
-std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
+std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64, bool check_oob) {
   VliwProgram p;
   p.emit_prologue(kSTmp0);
 
@@ -360,6 +395,7 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
   p.ld_mmio(kSCols, tensor_dim_mmio_addr(2u, 0u));
   p.ld_mmio(kSRows, tensor_dim_mmio_addr(2u, 1u));
   p.s_mov_i32_imm(kSZero, 0u);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
   constexpr IReg kIEnd{2};
   constexpr IReg kIIdx{3};
@@ -399,6 +435,7 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
     p.jmpr(lbl_done);
 
     p.bind(lbl_oob);
+    if (check_oob) p.s_mov_i32_imm(kSOob, 1u);
     p.st_g(AdReg{2}, kSZero);
 
     p.bind(lbl_done);
@@ -406,13 +443,16 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64) {
   }
 
   p.loop_end(row_loop);
+  if (check_oob) emit_flush_oob_flag(p, 3u, kIIdx, kSRStart);
   p.emit_epilogue();
   return p.finalize(/*enable_compress=*/true);
 }
 
-std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar) {
+std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar,
+                                            bool check_oob) {
   const uint32_t idx_tid = fill_scalar ? 0u : 1u;
   const uint32_t dst_tid = fill_scalar ? 1u : 2u;
+  const uint32_t oob_tid = fill_scalar ? 2u : 3u;
 
   VliwProgram p;
   p.emit_prologue(kSTmp0);
@@ -426,6 +466,7 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
     p.ld_mmio(kSCols, tensor_dim_mmio_addr(0u, 0u));
   }
   p.s_mov_i32_imm(kSZero, 0u);
+  if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
   constexpr IReg kIEnd{2};
   constexpr IReg kIIdx{3};
@@ -449,10 +490,11 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
 
   {
     const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 1, LoopCmp::Lt);
-    const Label lbl_skip = p.create_label();
+    const Label lbl_oob = p.create_label();
+    const Label lbl_next = p.create_label();
 
     emit_load_index_2d(p, idx_tid, kLoopS1, kIIdx, AdReg{0}, AdReg{1}, kSBound,
-                       indices_are_i64, lbl_skip);
+                       indices_are_i64, lbl_oob);
 
     p.set_indx(kIDst, 0x01u, kSIdx);
     p.gen_addr(AdReg{2}, dst_tid, kIDst);
@@ -465,11 +507,19 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
       p.st_g(AdReg{2}, kSTmp0);
     }
 
-    p.bind(lbl_skip);
+    if (check_oob) {
+      p.jmpr(lbl_next);
+      p.bind(lbl_oob);
+      p.s_mov_i32_imm(kSOob, 1u);
+      p.bind(lbl_next);
+    } else {
+      p.bind(lbl_oob);
+    }
     p.loop_end(col_loop);
   }
 
   p.loop_end(row_loop);
+  if (check_oob) emit_flush_oob_flag(p, oob_tid, kIIdx, kSRStart);
   p.emit_epilogue();
   return p.finalize(/*enable_compress=*/true);
 }

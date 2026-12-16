@@ -9,7 +9,7 @@ namespace gaudirt::ops {
 
 // Tensor layout for Attention Q / K / V / Out:
 //   HND : [num_heads, seq_len, head_dim]  (TPC FCD-first {D, S, H})
-//   NHD : [seq_len, num_heads, head_dim]  (TPC FCD-first {D, H, S}, FlashInfer/vLLM native)
+//   NHD : [seq_len, num_heads, head_dim]  (TPC FCD-first {D, H, S})
 enum class KvLayout : uint8_t {
   HND = 0,
   NHD = 1,
@@ -77,7 +77,7 @@ struct AttentionSramLayout {
   size_t total_bytes = 0;
 };
 
-// Pure-host FlashInfer-aligned SRAM Attention execution plan.
+// Pure-host SRAM Attention execution plan.
 // Computes exact Q/KV tiles, causal + sliding-window skip bounds, KV head-group batching,
 // exact 48 MiB SRAM offset layout, op counts, and flat paged KV gather index buffers.
 struct AttentionPlan {
@@ -134,7 +134,7 @@ struct AttentionPlan {
       uint32_t max_slots) const;
 };
 
-// FlashInfer-aligned heterogeneous ragged-batch request descriptor (NHD packed Q/Out).
+// Heterogeneous ragged-batch request descriptor (NHD packed Q/Out).
 // Token offsets in the packed Q/Out buffer are computed automatically as exact prefix sums
 // of `q_len` in request order (making overlapping output slices unrepresentable).
 // `q_start_offset` is the request's logical sequence position (independent of packed offset).

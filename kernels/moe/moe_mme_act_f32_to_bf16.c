@@ -3,7 +3,7 @@
 //   chunk_gu  : {2*I, rows} FP32 (cols [0..I) = gate, cols [I..2*I) = up)
 //   chunk_act : {I, rows}   BF16
 // Uses a 4-way VPU-interleaved SiLU fast path (hiding 4-cycle VPU FMA latency for
-// 4x speedup on Qwen/DeepSeek/Mixtral) and full general fallback for SiLU_OAI / GeLU_Tanh.
+// 4x speedup on SiLU-gated MoE blocks) and full general fallback for SiLU_OAI / GeLU_Tanh.
 #include "tpc_moe_n128_mac.h"
 
 typedef struct {

@@ -173,6 +173,14 @@ void main(tensor a, tensor b, tensor out,
         const uint64 lt = i64_vec_is_lt(alo, ahi, blo, bhi);
         olo = v_u32_sel_eq_u32_b(lt, 1u, blo, alo);
         ohi = v_u32_sel_eq_u32_b(lt, 1u, bhi, ahi);
+      } else if (op == 15) {
+        // Exact 64-bit WrapNeg: (a < 0) ? (a + b) : a
+        const uint64 is_neg = ahi >> 31u;
+        const uint64 sum_lo = alo + blo;
+        const uint64 carry = v_u32_sel_less_u32_b(sum_lo, alo, (uint64)1u, (uint64)0u);
+        const uint64 sum_hi = ahi + bhi + carry;
+        olo = v_u32_sel_eq_u32_b(is_neg, 1u, sum_lo, alo);
+        ohi = v_u32_sel_eq_u32_b(is_neg, 1u, sum_hi, ahi);
       } else if (op == 13) {
         // Exact 64-bit Shl
         const uint64 big = v_u32_sel_geq_u32_b(blo, 64u, (uint64)1u,

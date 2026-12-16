@@ -38,7 +38,7 @@ enum class MoeScoringMode : uint8_t {
 };
 
 enum class MoeActMode : uint8_t {
-  SiLU = 0,       // silu(gate) * up (Qwen / DeepSeek / Mixtral)
+  SiLU = 0,       // silu(gate) * up
   SiLU_OAI = 1,   // (gate * sigmoid(1.702 * gate)) * (up + 1.0) with optional clamp_limit
   GeLU_Tanh = 2,  // gelu_tanh(gate) * up
 };
@@ -73,8 +73,8 @@ struct MoeConfig {
 };
 
 // Single source of truth for MoE intermediate workspace byte offsets (256B aligned).
-// Reuses non-overlapping phase lifetimes so both VpuStreaming and HybridMme fit up to
-// T=512 (Qwen3-30B-A3B) 100% inside 48 MiB on-chip SRAM with zero HBM scratch.
+// Reuses non-overlapping phase lifetimes so both VpuStreaming and HybridMme fit
+// large active token batches 100% inside 48 MiB on-chip SRAM with zero HBM scratch.
 struct MoeWorkspaceLayout {
   // Region A: persistent routing & grouping metadata
   // (group_meta_off & pair_map_off are 0 / unallocated when HybridMme proves mme_zero_overflow;

@@ -9,12 +9,14 @@
 //   dst     : 3D {inner_bytes, out_dim, outer} UINT8
 // Index space: {outer, 1, 1, 1, 1} (partitioned by gcd-aligned 256B outer slabs).
 
-void main(tensor src, tensor indices, tensor dst,
-          int outer, int src_dim, int out_dim, int inner_bytes, int idx_is_i64) {
+void main(tensor src, tensor indices, tensor dst, tensor oob_flag,
+          int outer, int src_dim, int out_dim, int inner_bytes,
+          int idx_is_i64, int check_oob) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int o_end = s_i32_min(end[0], outer);
   const uchar256 z256 = (uchar256)0;
+  int any_oob = 0;
 
   for (int o = beg[0]; o < o_end; ++o) {
     #pragma clang loop unroll(disable)
@@ -29,6 +31,7 @@ void main(tensor src, tensor indices, tensor dst,
         s_idx = s_i32_ld_g(gen_addr((int5){k, o, 0, 0, 0}, indices));
       }
       if (s_idx < 0 || s_idx >= src_dim) valid = 0;
+      if (valid == 0) any_oob = 1;
 
       if (inner_bytes <= 256) {
         const uchar256 v = (valid != 0)
@@ -45,5 +48,9 @@ void main(tensor src, tensor indices, tensor dst,
         }
       }
     }
+  }
+  if (check_oob != 0 && any_oob != 0) {
+    const int slot = (int)((unsigned int)beg[0] & 31u);
+    s_i32_st_g(gen_addr((int5){0, slot, 0, 0, 0}, oob_flag), 1);
   }
 }

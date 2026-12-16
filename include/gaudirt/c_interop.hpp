@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Thin C++20 peer-frontend bridge over libgaudirt_c.so (`grt_context_t*`).
-// Allows sibling C++ frontends (e.g., FlashInferGaudi, PrivateUse1 backends) to share the exact
+// Allows sibling C++ frontends to share the exact
 // same Device, Compute Stream, KernelCache, SramArena, buffer registry, and capture state
 // while depending ONLY on public GaudiRT headers (zero src/ internals, zero vendor headers).
 #pragma once

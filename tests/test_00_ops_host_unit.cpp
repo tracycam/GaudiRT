@@ -1913,36 +1913,40 @@ void test_vliw_extended_codegen_and_indexing() {
           "Extended RowReduce (reduce_min/log_softmax/UINT8+INT32 row scalars) emits valid VLIW");
   }
 
-  // 8c. All 6 pure-VLIW indexing & sequence primitives across parameter matrix
+  // 8c. All 6 pure-VLIW indexing & sequence primitives across parameter matrix (including check_oob)
   for (uint32_t epv : {64u, 128u, 256u}) {
     for (bool i64 : {false, true}) {
-      for (bool skip : {false, true}) {
-        const auto bin = vliw::emit_row_gather_vec_vliw(epv, i64, skip);
-        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
-              "emit_row_gather_vec_vliw emits valid 32B-aligned VLIW");
-      }
-      for (bool fz : {false, true}) {
-        const auto bin = vliw::emit_row_scatter_vec_vliw(epv, i64, fz);
-        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
-              "emit_row_scatter_vec_vliw emits valid 32B-aligned VLIW");
+      for (bool oob : {false, true}) {
+        for (bool skip : {false, true}) {
+          const auto bin = vliw::emit_row_gather_vec_vliw(epv, i64, skip, oob);
+          CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+                "emit_row_gather_vec_vliw emits valid 32B-aligned VLIW");
+        }
+        for (bool fz : {false, true}) {
+          const auto bin = vliw::emit_row_scatter_vec_vliw(epv, i64, fz, oob);
+          CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+                "emit_row_scatter_vec_vliw emits valid 32B-aligned VLIW");
+        }
       }
     }
   }
   for (bool i64 : {false, true}) {
-    for (bool skip : {false, true}) {
-      for (uint32_t sh : {0u, 4u}) {
-        const auto bin = vliw::emit_row_gather_strided_i32_vliw(i64, skip, sh);
-        CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
-              "emit_row_gather_strided_i32_vliw emits valid 32B-aligned VLIW");
+    for (bool oob : {false, true}) {
+      for (bool skip : {false, true}) {
+        for (uint32_t sh : {0u, 4u}) {
+          const auto bin = vliw::emit_row_gather_strided_i32_vliw(i64, skip, sh, oob);
+          CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+                "emit_row_gather_strided_i32_vliw emits valid 32B-aligned VLIW");
+        }
       }
-    }
-    const auto g1 = vliw::emit_gather_dim1_vliw(i64);
-    CHECK(!g1.empty() && (g1.size() % 32u) == 0u,
-          "emit_gather_dim1_vliw emits valid 32B-aligned VLIW");
-    for (bool fs : {false, true}) {
-      const auto s1 = vliw::emit_scatter_dim1_vliw(i64, fs);
-      CHECK(!s1.empty() && (s1.size() % 32u) == 0u,
-            "emit_scatter_dim1_vliw emits valid 32B-aligned VLIW");
+      const auto g1 = vliw::emit_gather_dim1_vliw(i64, oob);
+      CHECK(!g1.empty() && (g1.size() % 32u) == 0u,
+            "emit_gather_dim1_vliw emits valid 32B-aligned VLIW");
+      for (bool fs : {false, true}) {
+        const auto s1 = vliw::emit_scatter_dim1_vliw(i64, fs, oob);
+        CHECK(!s1.empty() && (s1.size() % 32u) == 0u,
+              "emit_scatter_dim1_vliw emits valid 32B-aligned VLIW");
+      }
     }
   }
   for (DType dt : {DType::INT32, DType::FP32, DType::BF16}) {

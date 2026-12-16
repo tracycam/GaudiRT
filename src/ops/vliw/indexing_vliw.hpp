@@ -14,36 +14,40 @@ namespace gaudirt::ops::vliw {
 // Vectorized 256-byte row gather (`src_col_stride == 1 && rshift_i32 == 0`).
 // `elems_per_vec` must be 256 / dtype_size(dtype) in {64, 128, 256}.
 // Tensors: T0=src {src_row_stride, num_src_rows}, T1=indices ({N} or {2, N} INT32),
-//          T2=out {row_elems, num_out_rows}.
+//          T2=out {row_elems, num_out_rows}, optional T3=oob_flag {64, 32} INT32 when check_oob=true.
 std::vector<uint8_t> emit_row_gather_vec_vliw(uint32_t elems_per_vec,
                                               bool indices_are_i64,
-                                              bool skip_negative);
+                                              bool skip_negative,
+                                              bool check_oob = false);
 
 // Strided INT32 row gather with optional arithmetic right-shift `rshift_i32` in [0, 31].
 // Tensors: T0=src {src_row_stride, num_src_rows} INT32, T1=indices ({N} or {2, N} INT32),
-//          T2=out {row_elems, num_out_rows} INT32.
+//          T2=out {row_elems, num_out_rows} INT32, optional T3=oob_flag {64, 32} INT32.
 // SRFs: S0 = src_col_stride.
 std::vector<uint8_t> emit_row_gather_strided_i32_vliw(bool indices_are_i64,
                                                       bool skip_negative,
-                                                      uint32_t rshift_i32);
+                                                      uint32_t rshift_i32,
+                                                      bool check_oob = false);
 
 // Vectorized 256-byte row scatter (copy `src[r]` -> `dst[indices[r]]`, or zero `dst[indices[r]]`).
 // `elems_per_vec` in {64, 128, 256}.
-// When fill_zero=false: T0=src, T1=indices, T2=dst.
-// When fill_zero=true : T0=indices, T1=dst.
+// When fill_zero=false: T0=src, T1=indices, T2=dst, optional T3=oob_flag.
+// When fill_zero=true : T0=indices, T1=dst, optional T2=oob_flag.
 std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
                                                bool indices_are_i64,
-                                               bool fill_zero);
+                                               bool fill_zero,
+                                               bool check_oob = false);
 
 // 2D dim=1 gather: out[r, c] = (0 <= idx < src_cols) ? src[r, idx] : 0.
 // Tensors: T0=src {src_cols, rows}, T1=indices ({out_cols, rows} or {2, out_cols, rows} INT32),
-//          T2=out {out_cols, rows}.
-std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64);
+//          T2=out {out_cols, rows}, optional T3=oob_flag {64, 32} INT32.
+std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64, bool check_oob = false);
 
 // 2D dim=1 scatter: dst[r, idx] = fill_scalar ? S0 : src[r, c] (OOB skipped).
-// When fill_scalar=false: T0=src, T1=indices, T2=dst.
-// When fill_scalar=true : T0=indices, T1=dst, S0=scalar_bits.
-std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar);
+// When fill_scalar=false: T0=src, T1=indices, T2=dst, optional T3=oob_flag.
+// When fill_scalar=true : T0=indices, T1=dst, optional T2=oob_flag, S0=scalar_bits.
+std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar,
+                                            bool check_oob = false);
 
 // Inclusive or exclusive prefix sum along the last dimension of [rows, cols].
 // Supports DType::INT32, DType::FP32, DType::BF16. Tensors: T0=in, T1=out (may alias T0).

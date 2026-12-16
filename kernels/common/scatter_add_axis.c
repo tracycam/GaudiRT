@@ -81,11 +81,13 @@ static inline unsigned int sa_cl_shift(void) {
 #endif
 }
 
-void main(tensor dst, tensor indices, tensor src,
+void main(tensor dst, tensor indices, tensor src, tensor oob_flag,
           int outer, int dst_dim, int src_dim, int inner,
-          int idx_is_i64, int split_outer, int cl_mask, int dst_cl_elem_off) {
+          int idx_is_i64, int split_outer, int cl_mask, int dst_cl_elem_off,
+          int check_oob) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
+  int any_oob = 0;
 
   if (split_outer != 0) {
     const int o_end = s_i32_min(end[0], outer);
@@ -95,10 +97,17 @@ void main(tensor dst, tensor indices, tensor src,
         #pragma clang loop unroll(disable)
         for (int k = 0; k < inner; ++k) {
           const int d_idx = sa_read_idx(indices, k, s, o, idx_is_i64, dst_dim);
-          if (d_idx < 0) continue;
+          if (d_idx < 0) {
+            any_oob = 1;
+            continue;
+          }
           sa_accum_elem(dst, src, k, d_idx, s, o);
         }
       }
+    }
+    if (check_oob != 0 && any_oob != 0) {
+      const int slot = (int)((unsigned int)beg[0] & 31u);
+      s_i32_st_g(gen_addr((int5){0, slot, 0, 0, 0}, oob_flag), 1);
     }
     return;
   }
@@ -115,7 +124,10 @@ void main(tensor dst, tensor indices, tensor src,
       #pragma clang loop unroll(disable)
       for (int s = 0; s < src_dim; ++s) {
         const int d_idx = sa_read_idx(indices, 0, s, 0, idx_is_i64, dst_dim);
-        if (d_idx < 0) continue;
+        if (d_idx < 0) {
+          any_oob = 1;
+          continue;
+        }
         const unsigned int cl = (u_off + (unsigned int)d_idx) >> shift;
         if (u_mask != 0u && ((cl & u_mask) != u_wid)) continue;
         sa_accum_elem(dst, src, 0, d_idx, s, 0);
@@ -129,7 +141,10 @@ void main(tensor dst, tensor indices, tensor src,
         #pragma clang loop unroll(disable)
         for (int k = 0; k < inner; ++k) {
           const int d_idx = sa_read_idx(indices, k, s, o, idx_is_i64, dst_dim);
-          if (d_idx < 0) continue;
+          if (d_idx < 0) {
+            any_oob = 1;
+            continue;
+          }
           const unsigned int flat_dst = (o_base + (unsigned int)d_idx) * u_inner + (unsigned int)k;
           const unsigned int cl = (u_off + flat_dst) >> shift;
           if (u_mask != 0u && ((cl & u_mask) != u_wid)) continue;
@@ -137,5 +152,9 @@ void main(tensor dst, tensor indices, tensor src,
         }
       }
     }
+  }
+  if (check_oob != 0 && any_oob != 0) {
+    const int slot = (int)((unsigned int)beg[0] & 31u);
+    s_i32_st_g(gen_addr((int5){0, slot, 0, 0, 0}, oob_flag), 1);
   }
 }

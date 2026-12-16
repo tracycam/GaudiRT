@@ -167,7 +167,8 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
 void embedding(Stream& stream, KernelCache& cache,
                AddrRef weight, AddrRef indices, AddrRef out,
                uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
-               bool indices_are_i64 = false);
+               bool indices_are_i64 = false,
+               AddrRef oob_flag = AddrRef{});
 
 // Row quantization format for general >4 GiB 64-bit row gather tables.
 enum class TableQuantMode : uint8_t {
@@ -217,7 +218,8 @@ void row_gather(Stream& stream, KernelCache& cache,
                 bool skip_negative = false,
                 uint32_t src_col_stride = 1u,
                 uint32_t src_row_stride = 0u,
-                uint32_t rshift_i32 = 0u);
+                uint32_t rshift_i32 = 0u,
+                AddrRef oob_flag = AddrRef{});
 
 // Scatter packed integers into distinct rows of an INT32 matrix.
 // Caller supplies 0 <= starts[i] <= ends[i] <= width with sum(ends - starts) == count;
@@ -241,14 +243,16 @@ void row_scatter(Stream& stream, KernelCache& cache,
                  DType dtype = DType::BF16,
                  bool indices_are_i64 = false,
                  bool fill_zero = false,
-                 uint32_t dst_row_stride = 0u);
+                 uint32_t dst_row_stride = 0u,
+                 AddrRef oob_flag = AddrRef{});
 
 // 2D dim=1 gather: out[r, c] = (0 <= idx < src_cols) ? src[r, idx] : 0.
 void gather_dim1(Stream& stream, KernelCache& cache,
                  AddrRef src, AddrRef indices, AddrRef out,
                  uint32_t rows, uint32_t src_cols, uint32_t out_cols,
                  DType dtype = DType::FP32,
-                 bool indices_are_i64 = false);
+                 bool indices_are_i64 = false,
+                 AddrRef oob_flag = AddrRef{});
 
 // 2D dim=1 scatter: dst[r, idx] = fill_scalar ? scalar_bits : src[r, c] (OOB skipped).
 void scatter_dim1(Stream& stream, KernelCache& cache,
@@ -257,7 +261,8 @@ void scatter_dim1(Stream& stream, KernelCache& cache,
                   DType dtype = DType::FP32,
                   bool indices_are_i64 = false,
                   bool fill_scalar = false,
-                  uint32_t scalar_bits = 0u);
+                  uint32_t scalar_bits = 0u,
+                  AddrRef oob_flag = AddrRef{});
 
 // Prefix sum along the last dimension of [rows, cols] (INT32, FP32, BF16; supports out == in).
 void cumsum_last_dim(Stream& stream, KernelCache& cache,
@@ -428,6 +433,7 @@ enum class Int64BinaryOp : uint32_t {
   Abs        = 12,  // (a < 0) ? -a : a (`b` may be AddrRef{})
   Shl        = 13,  // a << b (shift >= 64 -> 0)
   Ashr       = 14,  // arithmetic a >> b (signed; shift >= 64 -> sign fill)
+  WrapNeg    = 15,  // exact 64-bit (a < 0) ? (a + b) : a
 };
 
 // Exact bit-level 256B-SIMD OCP E4M3FN (1-4-3, bias 7, max 448, RTNE, 0x7f/0xff NaN) <-> FP32 cast.
@@ -454,7 +460,8 @@ void searchsorted(Stream& stream, KernelCache& cache,
 void scatter_axis(Stream& stream, KernelCache& cache,
                   AddrRef src, AddrRef indices, AddrRef dst,
                   uint32_t outer, uint32_t idx_len, uint32_t dim_size,
-                  uint32_t inner_bytes, bool idx_is_i64);
+                  uint32_t inner_bytes, bool idx_is_i64,
+                  AddrRef oob_flag = AddrRef{});
 
 // Single-launch 256B-L1D-coherent deterministic ND axis scatter-add (zero atomics):
 //   dst[o, indices[o, s, k], k] += src[o, s, k]
@@ -464,7 +471,8 @@ void scatter_axis(Stream& stream, KernelCache& cache,
 void scatter_add_axis(Stream& stream, KernelCache& cache,
                       AddrRef dst, AddrRef indices, AddrRef src,
                       uint32_t outer, uint32_t dst_dim, uint32_t src_dim, uint32_t inner,
-                      DType data_dtype, bool data_is_i64, bool idx_is_i64);
+                      DType data_dtype, bool data_is_i64, bool idx_is_i64,
+                      AddrRef oob_flag = AddrRef{});
 
 // Single-launch 24-core 256B-SIMD axis block gather:
 //   dst[o, k, :] = src[o, indices[o, k], :] for o in [0, outer), k in [0, out_dim).
@@ -473,7 +481,8 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
 void gather_axis_block(Stream& stream, KernelCache& cache,
                        AddrRef src, AddrRef indices, AddrRef dst,
                        uint32_t outer, uint32_t src_dim, uint32_t out_dim,
-                       uint32_t inner_bytes, bool idx_is_i64);
+                       uint32_t inner_bytes, bool idx_is_i64,
+                       AddrRef oob_flag = AddrRef{});
 
 // Single-launch 24-core 256B-SIMD 64-bit row broadcast:
 //   dst[r, c] = src[r] for r in [0, rows), c in [0, cols) (64-bit elements, zero temp buffers).
@@ -1045,7 +1054,7 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         float threshold_acc, bool use_rejection);
 
 // =============================================================================
-// 48 MiB On-Chip SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+// 48 MiB On-Chip SRAM FlashAttention & Paged Attention
 // =============================================================================
 // All intermediates (Q/K/V tiles, FP32 scores, BF16 probs, FP32 PV, running max/sum/acc)
 // stay strictly inside 48 MiB on-chip SRAM with ZERO HBM spills; SramArena mark is
@@ -1054,7 +1063,7 @@ void flash_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                           const AttentionPlan& plan,
                           AddrRef q, AddrRef k, AddrRef v, AddrRef out);
 
-// FlashInfer-aligned Paged Attention: gathers paged NHD KV cache
+// Paged Attention: gathers paged NHD KV cache
 // `[max_slots, num_kv_heads, head_dim]` straight into 48 MiB SRAM via `kv_gather_3d_bf16`
 // using pre-planned `gather_indices` (`[num_kv_tiles, num_kv_heads, tile_k]` INT32).
 void paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -1064,7 +1073,7 @@ void paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
                           AddrRef gather_indices, uint32_t max_slots,
                           AddrRef out);
 
-// FlashInfer-aligned Heterogeneous Ragged-Batch Paged Attention:
+// Heterogeneous Ragged-Batch Paged Attention:
 // executes all variable-length requests in `plan` over packed NHD `q_packed` / `out_packed`
 // (`[total_q_tokens, num_q_heads, head_dim]`) sharing a common paged KV pool (`k_cache`, `v_cache`).
 void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -1074,7 +1083,7 @@ void batch_paged_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
                                 AddrRef flat_gather_indices, uint32_t max_slots,
                                 AddrRef out_packed);
 
-// Device-Dynamic Bucketed Paged Attention (vLLM / SGLang / FlashInfer CUDA-Graph aligned):
+// Device-Dynamic Bucketed Paged Attention (parameterized device-graph compatible):
 // reads `block_tables` (`[batch_size, max_blocks_per_seq]` INT32) and `seq_lens` (`[batch_size]`
 // INT32) directly on device inside 48 MiB SRAM Attention. Graph topology depends ONLY on
 // `(batch_size, bucket_plan.cfg.q_len, bucket_plan.cfg.kv_len)` — zero host index expansion
