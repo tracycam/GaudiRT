@@ -15,6 +15,8 @@
 namespace gaudirt::ops::detail {
 
 inline constexpr uint32_t kStreamingNumTpcCores = 24u;
+// Minimum column slice per core (8 VPU vectors = 512 cols) to amortize split + merge overhead.
+inline constexpr uint32_t kStreamingMinSplitWorkCols = 512u;
 
 inline uint32_t streaming_div_ceil(uint32_t a, uint32_t b) noexcept {
   return (a + b - 1u) / b;
@@ -298,6 +300,8 @@ struct PagedScorePlan {
   uint32_t tile_k = 0;
   uint32_t num_tiles = 0;
   uint32_t num_slots = 1;
+  uint32_t max_tile_splits = 1;        // Single-source-of-truth per-tile split ceiling (passed to device prep)
+  uint32_t max_compact_merge_rows = 0; // Max active rows that can ever split (>1) in compact mode (0 or <= 12)
   uint32_t num_splits = 1;
   uint32_t k_aligned = 64;
   uint32_t num_buckets = 0;
@@ -356,6 +360,31 @@ inline void paged_score_tile_pred_slot(uint32_t t, uint32_t slots_per_tile,
   }
 }
 
+// Single source of truth for per-tile split ceiling used by BOTH static planning
+// (`plan_paged_score_topk`) and dynamic device execution (`paged_score_pred_prep.c`):
+//   1. Never split when `force_row_grouped_bmax` or `n_units < 2`.
+//   2. Keep each split >= max(kStreamingMinSplitWorkCols, 2 * k) columns so every worker
+//      achieves >= 2x pruning ratio and saturates vector pipelines.
+inline uint32_t compute_paged_score_max_tile_splits(uint32_t tile_k,
+                                                    uint32_t n_units,
+                                                    uint32_t k,
+                                                    bool force_row_grouped_bmax) noexcept {
+  if (force_row_grouped_bmax || n_units < 2u || k == 0u || tile_k == 0u) return 1u;
+  const uint32_t min_cols_per_split = std::max<uint32_t>(kStreamingMinSplitWorkCols, 2u * k);
+  const uint32_t max_work_sp = std::max<uint32_t>(1u, tile_k / min_cols_per_split);
+  return std::max<uint32_t>(1u, std::min(n_units, max_work_sp));
+}
+
+// Identical dynamic/static active-row split assignment:
+//   sp = max(1, min(kStreamingNumTpcCores / active_rows, max_tile_splits))
+// Automatically yields sp == 1 whenever active_rows > kStreamingNumTpcCores / 2 (12)
+// or max_tile_splits == 1, with zero duplicated threshold branches.
+inline uint32_t compute_paged_score_splits(uint32_t active_rows,
+                                           uint32_t max_tile_splits) noexcept {
+  if (active_rows == 0u || max_tile_splits <= 1u) return 1u;
+  return std::max<uint32_t>(1u, std::min(kStreamingNumTpcCores / active_rows, max_tile_splits));
+}
+
 inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
                                             uint32_t num_heads,
                                             uint32_t head_dim,
@@ -408,15 +437,18 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     const size_t meta_b =
         use_compact ? align256(static_cast<size_t>(num_tiles) * meta_stride * sizeof(int32_t)) : 0u;
 
-    uint32_t splits = 1u;
-    if (!use_compact && !force_row_grouped_bmax && bc < 12u && units >= 2u) {
-      splits = std::min<uint32_t>(kStreamingNumTpcCores / bc, units);
-    }
+    const uint32_t max_tile_splits =
+        compute_paged_score_max_tile_splits(tk, units, k, force_row_grouped_bmax);
+    const uint32_t splits = use_compact ? 1u : compute_paged_score_splits(bc, max_tile_splits);
+    const uint32_t max_compact_merge_rows =
+        (use_compact && max_tile_splits >= 2u)
+            ? std::min<uint32_t>(bc, kStreamingNumTpcCores / 2u)
+            : 0u;
 
     const uint64_t run_h64 = static_cast<uint64_t>(bc) * k_aligned * sizeof(uint32_t);
-    // Compact mode dynamically splits across all 24 TPC cores whenever active_b < 12;
-    // total partial split slots across all active rows is strictly <= 24 regardless of bc!
-    const uint64_t part_h64 = use_compact
+    // Compact mode dynamically splits across all 24 TPC cores whenever active_b <= 12 and
+    // max_tile_splits >= 2; total partial slots across all active rows is strictly <= 24.
+    const uint64_t part_h64 = (max_compact_merge_rows > 0u)
         ? (static_cast<uint64_t>(kStreamingNumTpcCores) * k_aligned * sizeof(uint32_t))
         : ((splits > 1u) ? (static_cast<uint64_t>(bc) * splits * k_aligned * sizeof(uint32_t)) : 0ull);
     const uint64_t q_b64 = use_compact
@@ -447,6 +479,8 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     out.tile_k = tk;
     out.num_tiles = num_tiles;
     out.num_slots = num_slots;
+    out.max_tile_splits = max_tile_splits;
+    out.max_compact_merge_rows = max_compact_merge_rows;
     out.num_splits = splits;
     out.k_aligned = k_aligned;
     out.num_buckets = num_buckets;

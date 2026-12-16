@@ -2227,8 +2227,33 @@ void test_streaming_plans() {
     // Unaligned multi-row block_max still stays on the SINGLE unified MME trunk (row-grouped bmax).
     const auto mun = plan_paged_score_topk(
         4u, 32u, 128u, 800u, 256u, 8u, 100u, true, true, 0u, 48u * mib);
-    CHECK(mun.supported && mun.force_row_grouped_bmax && mun.num_splits == 1u,
-          "unaligned multi-row block_max uses unified MME trunk with row-grouped bmax");
+    CHECK(mun.supported && mun.force_row_grouped_bmax && mun.num_splits == 1u &&
+              mun.max_tile_splits == 1u && mun.max_compact_merge_rows == 0u &&
+              mun.part_vals_bytes == 0u,
+          "unaligned multi-row block_max uses unified MME trunk with zero split scratch");
+
+    // Single-source-of-truth paged-score split invariants (shared with paged_score_pred_prep.c):
+    //   act == 12 gets 2 splits (12*2 == 24 cores), act == 13 gets 1 split, >=2x prune ratio enforced.
+    const uint32_t cap_8k = detail::compute_paged_score_max_tile_splits(8192u, 128u, 512u, false);
+    CHECK(cap_8k == 8u, "tile_k=8192 k=512 caps splits at floor(8192 / (2*512)) = 8");
+    CHECK(detail::compute_paged_score_splits(1u, cap_8k) == 8u &&
+              detail::compute_paged_score_splits(3u, cap_8k) == 8u &&
+              detail::compute_paged_score_splits(12u, cap_8k) == 2u &&
+              detail::compute_paged_score_splits(13u, cap_8k) == 1u &&
+              detail::compute_paged_score_splits(24u, cap_8k) == 1u,
+          "compute_paged_score_splits derives act<=12 vs act>12 directly from 24/act");
+    const uint32_t cap_32k = detail::compute_paged_score_max_tile_splits(32768u, 512u, 512u, false);
+    CHECK(detail::compute_paged_score_splits(1u, cap_32k) == 24u,
+          "tile_k=32768 k=512 saturates all 24 TPC cores on B=1");
+    CHECK(detail::compute_paged_score_max_tile_splits(1024u, 16u, 512u, false) == 1u,
+          "tile_k=1024 with k=512 caps splits at floor(1024 / (2*512)) = 1");
+    CHECK(detail::compute_paged_score_max_tile_splits(8192u, 128u, 512u, true) == 1u,
+          "force_row_grouped_bmax forces max_tile_splits == 1");
+    const auto m_uncal = plan_paged_score_topk(
+        12u, 24u, 96u, 32768u, 256u, 16u, 2048u, true, true, 0u, 48u * mib);
+    CHECK(m_uncal.supported && m_uncal.use_compact && m_uncal.max_tile_splits >= 2u &&
+              m_uncal.max_compact_merge_rows == 12u && m_uncal.part_vals_bytes > 0u,
+          "uncalibrated B=12 H=24 D=96 K=256 BS=16 compact plan allocates <=12 merge rows");
 
     // Extreme B=4096 H=64 D=256 micro-batches cleanly inside 48 MiB SRAM with zero fallback path.
     const auto mbig = plan_paged_score_topk(
@@ -2236,6 +2261,7 @@ void test_streaming_plans() {
     CHECK(mbig.supported && mbig.batch_chunk < 4096u && mbig.sram_bytes <= 48u * mib,
           "huge batch micro-slices cleanly on unified MME trunk");
   }
+
 }
 
 void test_kv_format_helpers() {

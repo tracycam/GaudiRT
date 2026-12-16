@@ -1411,7 +1411,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   off += static_cast<int64_t>(plan.run_idx_bytes);
   AddrRef part_vals{};
   AddrRef part_idx{};
-  if (plan.use_compact || plan.num_splits > 1u) {
+  if (plan.max_compact_merge_rows > 0u || plan.num_splits > 1u) {
     part_vals = base + off;
     off += static_cast<int64_t>(plan.part_vals_bytes);
     part_idx = base + off;
@@ -1465,8 +1465,6 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   }
 
   const uint32_t gather_chunks = plan.tile_k / 64u;
-  const uint32_t unit_cols_eff = (block_size > 0u) ? (64u * block_size) : 64u;
-  const uint32_t tile_n_units = plan.tile_k / unit_cols_eff;
   const uint32_t is_running_u = (plan.num_splits == 1u) ? 1u : 0u;
   const bool direct_single_tile_merge =
       (!has_lens) && (plan.num_tiles == 1u) && (plan.num_splits > 1u);
@@ -1568,7 +1566,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             SrfArg(emit_v_u), SrfArg(emit_bm_u),
             SrfArg(plan.tile_k), SrfArg(plan.num_tiles),
             SrfArg(cur_compact ? 1u : 0u), SrfArg(cur_num_buckets),
-            SrfArg(tile_n_units), SrfArg(plan.force_row_grouped_bmax ? 1u : 0u),
+            SrfArg(plan.max_tile_splits),
         };
         stream.tpc(k_prep, {len_d, req_d, pred_w, meta_w}, lp);
 
@@ -1707,10 +1705,11 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             out_v_sram, DType::FP32, state_acc, {plan.k_aligned, out_s_dim, cur_b});
         const TensorDesc oi_sram = TensorDesc::contiguous(
             out_i_sram, DType::INT32, state_acc, {plan.k_aligned, out_s_dim, cur_b});
-        const TensorDesc pv_w = cur_compact
+        const bool cur_compact_splits = cur_compact && (plan.max_compact_merge_rows > 0u);
+        const TensorDesc pv_w = cur_compact_splits
             ? TensorDesc::write(part_vals, DType::FP32, {plan.k_aligned, 24u, 1u})
             : part_dummy;
-        const TensorDesc pi_w = cur_compact
+        const TensorDesc pi_w = cur_compact_splits
             ? TensorDesc::write(part_idx, DType::INT32, {plan.k_aligned, 24u, 1u})
             : part_dummy;
         const TensorDesc bm_t = emit_bmax
@@ -1757,11 +1756,11 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         stream.tpc(k_reduce,
                    {ds_r, w_d, ms_r, len_d, req_d, ov_sram, oi_sram, bm_t, meta_r, pv_w, pi_w}, lp);
 
-        if (cur_compact || plan.num_splits > 1u) {
-          const TensorDesc pv_r = cur_compact
+        if (cur_compact_splits || plan.num_splits > 1u) {
+          const TensorDesc pv_r = cur_compact_splits
               ? TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, 24u, 1u})
               : TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, plan.num_splits, cur_b});
-          const TensorDesc pi_r = cur_compact
+          const TensorDesc pi_r = cur_compact_splits
               ? TensorDesc::read(part_idx, DType::INT32, {plan.k_aligned, 24u, 1u})
               : TensorDesc::read(part_idx, DType::INT32, {plan.k_aligned, plan.num_splits, cur_b});
           const Access run_acc = (t > 0u) ? Access::ReadWrite : Access::Write;
@@ -1778,11 +1777,9 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
               ? TensorDesc::write(oi_c, DType::INT32, {k, cur_b})
               : TensorDesc::read(oi_c, DType::INT32, {k, cur_b}).with_accessed_bytes(0ull);
           TpcLaunchParams lp_m{};
-          if (cur_compact) {
-            // dyn_splits > 1 only when active_b <= 11 (paged_score_pred_prep.c), so at most 11
-            // active rows ever merge; keep core_range at default 0..10 so tid_base_dim_0 stays
-            // epoch-invariant across k_gather / k_reduce / k_merge!
-            const uint32_t n_merge_cores = std::min(cur_b, 11u);
+          if (cur_compact_splits) {
+            // Derived directly from streaming_plan.hpp: max_compact_merge_rows = min(bc, 24/2).
+            const uint32_t n_merge_cores = std::min(cur_b, plan.max_compact_merge_rows);
             lp_m.grid = {n_merge_cores, 1u, 1u, 1u, 1u};
             lp_m.box = {1u, 1u, 1u, 1u, 1u};
             lp_m.predicate = pr_t;

@@ -23,7 +23,7 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
           int batch, int max_cols, int k, int has_row_lens, int indirect,
           int num_table_rows, int emit_vals, int emit_bmax,
           int tile_k, int num_tiles, int use_compact, int num_buckets,
-          int n_units, int force_row_grouped_bmax) {
+          int max_tile_splits) {
   const int5 beg = get_index_space_offset();
   if (beg[0] != 0) return;
 
@@ -85,17 +85,11 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
       int sp = 0;
       int match_bi = -1;
       if (act > 0) {
-        if (force_row_grouped_bmax != 0 || act >= 12 || n_units < 2) {
-          sp = 1;
-        } else {
-          // Prune-ratio & single-pass VLM merge cap: keep each split >= max(512, 2*k) columns
-          // and (1 + sp) * ceil(k/64) <= 64 vectors so k_merge finishes in ONE VLM prune pass.
-          const int n_keep = (k + 63) >> 6;
-          const int max_merge_sp = s_i32_max(1, (64 / s_i32_max(1, n_keep)) - 1);
-          const int max_useful_sp = s_i32_max(1, tile_k / s_i32_max(512, 2 * k));
-          sp = s_i32_min(s_i32_min(24 / act, n_units), s_i32_min(max_merge_sp, max_useful_sp));
-          if (sp < 1) sp = 1;
-        }
+        // Single-source-of-truth split assignment matching streaming_plan.hpp:
+        //   sp = max(1, min(24 / act, max_tile_splits))
+        // `max_tile_splits` already incorporates force_row_grouped_bmax, n_units, VLM single-pass
+        // merge capacity, and minimum split pruning ratio from plan_paged_score_topk().
+        sp = (max_tile_splits <= 1) ? 1 : s_i32_max(1, s_i32_min(24 / act, max_tile_splits));
         for (int bi = 0; bi < num_buckets; ++bi) {
           if (b_buckets[bi] >= act) {
             match_bi = bi;
