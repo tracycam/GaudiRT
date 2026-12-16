@@ -1313,8 +1313,11 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   if (signal_sob_slot >= 0) {
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
     emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, pred, /*eb=*/true, /*mb=*/true);
-    if (emit_comp_signal && op.predicate.has_complement()) {
-      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, op.predicate.comp_pred_id,
+    const uint8_t comp_id = op.predicate.is_grouped()
+        ? op.predicate.group_comp_pred_id
+        : op.predicate.comp_pred_id;
+    if (emit_comp_signal && comp_id != 0u) {
+      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, comp_id,
                     /*eb=*/false, /*mb=*/true);
     }
   }
@@ -1366,14 +1369,15 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   }
 
   Gaudi2MmeDesc desc = raw_desc;
-  if (signal_sob_slot >= 0) {
+  if (signal_sob_slot >= 0 && !op.predicate.is_grouped()) {
     // Hardware MME so0 ADD +1 on master after master_wait_for_slv guarantees both master & slave COUT.
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
     desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
     desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
   } else {
     // Redirect MME so0 to DCORE0 WA SOB 8184 (SET 0) so master waits for slave COUT writeback
-    // without touching SCAL Virtual SOB sets.
+    // without touching SCAL Virtual SOB sets (grouped MME ops emit fixed +1/master via eb=true
+    // MSG_LONG on is_last_act so all buckets share one fixed signal_delta=2 regardless of acts).
     desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
     desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
   }
@@ -1428,12 +1432,23 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   emit_wreg32(prog, kMmeCommitOff, kMmeCommitRegNormal,
               /*swtc=*/false, /*mb=*/true, /*eb=*/false, pred);
 
-  if (is_last_act && signal_sob_slot >= 0 && emit_comp_signal && op.predicate.has_complement()) {
+  if (is_last_act && signal_sob_slot >= 0) {
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
-    const uint32_t add_n =
-        detail::encode_sob_add(static_cast<int16_t>(op.mme_acts.size()), /*is_long=*/false);
-    emit_msg_long(prog, sob_mmio, add_n, op.predicate.comp_pred_id,
-                  /*eb=*/false, /*mb=*/true);
+    if (op.predicate.is_grouped()) {
+      // Grouped mutually-exclusive MME op: eb=true drains all committed master+slave activations
+      // of the ONE active member and increments the shared group SOB by +1/master (+2 total);
+      // skipped members drop this predicated MSG_LONG in 1 QMAN cycle.
+      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, pred, /*eb=*/true, /*mb=*/true);
+      if (emit_comp_signal && op.predicate.group_comp_pred_id != 0u) {
+        emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, op.predicate.group_comp_pred_id,
+                      /*eb=*/false, /*mb=*/true);
+      }
+    } else if (emit_comp_signal && op.predicate.has_complement()) {
+      const uint32_t add_n =
+          detail::encode_sob_add(static_cast<int16_t>(op.mme_acts.size()), /*is_long=*/false);
+      emit_msg_long(prog, sob_mmio, add_n, op.predicate.comp_pred_id,
+                    /*eb=*/false, /*mb=*/true);
+    }
   }
 }
 
@@ -1586,9 +1601,27 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       sum.signal_delta = static_cast<uint16_t>(op_boxes[i].size());
     } else {
       sum.core_mask = 0x3u;
-      sum.signal_delta = static_cast<uint16_t>(ops[i].mme_acts.size() * detail::kStaticNumMmeCores);
+      sum.signal_delta = ops[i].predicate.is_grouped()
+          ? static_cast<uint16_t>(detail::kStaticNumMmeCores)
+          : static_cast<uint16_t>(ops[i].mme_acts.size() * detail::kStaticNumMmeCores);
     }
     for (size_t j = 0u; j < i; ++j) {
+      if (detail::same_mutex_group_distinct(ops[j].predicate, ops[i].predicate)) {
+        // Two members of the same runtime mutex group cannot both execute unless an intervening
+        // op rewrote their predicate line; check for intervening predicate-line writes.
+        const detail::Interval pl_iv = detail::Interval::make(
+            ops[i].predicate.line, detail::kPredicateLineBytes);
+        bool line_rewritten = false;
+        for (size_t k = j + 1u; k < i && !line_rewritten; ++k) {
+          for (const auto& wiv : ops[k].writes) {
+            if (wiv.overlaps_same_domain(pl_iv)) {
+              line_rewritten = true;
+              break;
+            }
+          }
+        }
+        if (!line_rewritten) continue;
+      }
       if (static_pred_ops_have_hazard(ops[j], ops[i])) {
         sum.hazard_preds.push_back(j);
         if (ops[i].predicate.active()) {
@@ -1616,25 +1649,27 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   const Device::Impl::StaticPipeSync* pipe_sync =
       any_pipe_sobs ? &dev.impl().static_pipe_sync() : nullptr;
 
-  struct ChunkDraft {
-    bool has_tpc = false;
-    bool has_mme = false;
-    bool tpc_used_pred = false;
-    bool mme_used_pred = false;
-    std::vector<std::vector<uint8_t>> tpc_progs{detail::kStaticNumTpcCores};
-    std::vector<std::vector<AddrPatchTarget>> tpc_addr_patches{detail::kStaticNumTpcCores};
-    std::vector<std::vector<SrfPatchTarget>> tpc_srf_patches{detail::kStaticNumTpcCores};
-    std::vector<std::vector<uint8_t>> mme_progs{detail::kStaticNumMmeCores};
-    std::vector<std::vector<AddrPatchTarget>> mme_addr_patches{detail::kStaticNumMmeCores};
-    std::vector<std::vector<SrfPatchTarget>> mme_srf_patches{detail::kStaticNumMmeCores};
+  struct TpcChunkDraft {
+    bool has_ops = false;
+    std::vector<std::vector<uint8_t>> progs{detail::kStaticNumTpcCores};
+    std::vector<std::vector<AddrPatchTarget>> addr_patches{detail::kStaticNumTpcCores};
+    std::vector<std::vector<SrfPatchTarget>> srf_patches{detail::kStaticNumTpcCores};
+  };
+  struct MmeChunkDraft {
+    bool has_ops = false;
+    std::vector<std::vector<uint8_t>> progs{detail::kStaticNumMmeCores};
+    std::vector<std::vector<AddrPatchTarget>> addr_patches{detail::kStaticNumMmeCores};
+    std::vector<std::vector<SrfPatchTarget>> srf_patches{detail::kStaticNumMmeCores};
   };
 
   // Pass 2: Emit each hard-barrier epoch as pipelined <=8191B chunks sharing ONE code blob per group.
   for (const auto& ep : dag.epochs) {
     if (ep.op_begin >= ep.op_end) continue;
 
-    std::vector<ChunkDraft> drafts;
-    drafts.emplace_back();
+    std::vector<TpcChunkDraft> tpc_drafts;
+    std::vector<MmeChunkDraft> mme_drafts;
+    tpc_drafts.emplace_back();
+    mme_drafts.emplace_back();
     std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
     std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
@@ -1668,17 +1703,20 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     // ONCE on the final chunk of each active group).
     bool epoch_tpc_used_pred = false;
     bool epoch_mme_used_pred = false;
-    auto start_next_chunk = [&]() {
-      if (!drafts.back().has_tpc && !drafts.back().has_mme) return;
-      drafts.emplace_back();
+    auto start_next_tpc_chunk = [&]() {
+      if (!tpc_drafts.back().has_ops) return;
+      tpc_drafts.emplace_back();
+    };
+    auto start_next_mme_chunk = [&]() {
+      if (!mme_drafts.back().has_ops) return;
+      mme_drafts.emplace_back();
     };
 
-    // Precompute structural compile-time lookahead inside this epoch:
-    //   - TPC core `c`: whether the next op touching `c` uses the exact same kernel address
-    //     (if so, unconditional delta-WREG amortizes the descriptor; if alternating kernels,
-    //     predicated WREG lets QMAN drop all register writes in 1-2 cycles when skipped).
-    //   - MME: whether another MME op follows in this epoch.
+    // Precompute TPC descriptors once per epoch and hoist epoch-invariant TPC register runs
+    // (contiguous invariant boundary runs >= 2 dwords or interior runs >= 4 dwords) ONCE per core
+    // with pred=0 so alternating predicated kernels omit all constant padding/unused dims/TIDs.
     const size_t ep_len = ep.op_end - ep.op_begin;
+    std::vector<PrebuiltStaticTpcDescs> ep_pre_tpc(ep_len);
     std::vector<uint32_t> tpc_next_same_mask(ep_len, 0u);
     std::vector<bool> mme_has_next(ep_len, false);
     {
@@ -1688,6 +1726,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       for (size_t idx = ep.op_end; idx-- > ep.op_begin;) {
         const size_t rel = idx - ep.op_begin;
         if (!ops[idx].is_mme) {
+          ep_pre_tpc[rel] = prebuild_static_tpc_descs(ops[idx]);
           uint32_t same_m = 0u;
           const uint32_t cm = summaries[idx].core_mask;
           for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
@@ -1704,6 +1743,146 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           seen_mme = true;
         }
       }
+
+      constexpr size_t kTW = TpcRegShadow::kTensorWords;
+      constexpr size_t kSrfWord0 =
+          offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf[0]) / 4u;
+      std::array<uint32_t, detail::kStaticNumTpcCores> core_op_cnt{};
+      std::array<std::array<std::array<uint8_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_st{};
+      std::array<std::array<std::array<uint32_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_val{};
+      std::array<std::array<uint8_t, kSrfWord0>, detail::kStaticNumTpcCores> d_st{};
+      std::array<std::array<uint32_t, kSrfWord0>, detail::kStaticNumTpcCores> d_val{};
+      auto merge_word = [](uint8_t& st, uint32_t& sv, uint32_t v) noexcept {
+        if (st == 0u) {
+          st = 1u;
+          sv = v;
+        } else if (st == 1u && sv != v) {
+          st = 2u;
+        }
+      };
+      for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
+        if (ops[idx].is_mme) continue;
+        const size_t rel = idx - ep.op_begin;
+        const auto& pre = ep_pre_tpc[rel];
+        for (const auto& cb : op_boxes[idx]) {
+          const uint32_t cid = cb.core_id;
+          core_op_cnt[cid] += 1u;
+          for (uint32_t t = 0u; t < ops[idx].tpc_tensors.size(); ++t) {
+            const auto* words = reinterpret_cast<const uint32_t*>(&pre.tensors[t]);
+            const bool patched = ops[idx].tpc_tensors[t].addr.is_patched();
+            for (size_t w = 0u; w < kTW; ++w) {
+              if (patched && w < 2u) {
+                t_st[cid][t][w] = 2u;
+              } else {
+                merge_word(t_st[cid][t][w], t_val[cid][t][w], words[w]);
+              }
+            }
+          }
+          gaudi2::block_tpc_non_tensor_descriptor desc = pre.desc;
+          desc.tid_base_dim_0.v = cb.tid_base[0];
+          desc.tid_size_dim_0.v = cb.tid_size[0];
+          desc.tid_base_dim_1.v = cb.tid_base[1];
+          desc.tid_size_dim_1.v = cb.tid_size[1];
+          desc.tid_base_dim_2.v = cb.tid_base[2];
+          desc.tid_size_dim_2.v = cb.tid_size[2];
+          desc.tid_base_dim_3.v = cb.tid_base[3];
+          desc.tid_size_dim_3.v = cb.tid_size[3];
+          desc.tid_base_dim_4.v = cb.tid_base[4];
+          desc.tid_size_dim_4.v = cb.tid_size[4];
+          const auto* dwords = reinterpret_cast<const uint32_t*>(&desc);
+          for (size_t w = 0u; w < kSrfWord0; ++w) {
+            merge_word(d_st[cid][w], d_val[cid][w], dwords[w]);
+          }
+        }
+      }
+      auto hoist_runs = [](std::vector<uint8_t>& prog, uint16_t base_off,
+                           const uint8_t* st, const uint32_t* val, size_t count,
+                           uint32_t* sh_val, bool* sh_valid) {
+        size_t i = 0u;
+        while (i < count) {
+          if (st[i] != 1u) {
+            ++i;
+            continue;
+          }
+          const size_t r0 = i;
+          while (i < count && st[i] == 1u) ++i;
+          const size_t rlen = i - r0;
+          if (rlen >= 4u || ((r0 == 0u || i == count) && rlen >= 2u)) {
+            emit_wregs_pred(prog, static_cast<uint16_t>(base_off + r0 * 4u),
+                            val + r0, rlen, /*pred=*/0u, /*first_eb=*/false);
+            for (size_t k = r0; k < i; ++k) {
+              sh_val[k] = val[k];
+              sh_valid[k] = true;
+            }
+          }
+        }
+      };
+      auto& tpc_cur = tpc_drafts.back();
+      for (uint32_t cid = 0u; cid < detail::kStaticNumTpcCores; ++cid) {
+        if (core_op_cnt[cid] < 4u) continue;
+        tpc_cur.progs[cid].reserve(4096u);
+        for (uint32_t t = 0u; t < 16u; ++t) {
+          const uint16_t base_off = static_cast<uint16_t>(
+              kTpcQmTensor0Off + t * sizeof(gaudi2::block_tpc_tensor));
+          hoist_runs(tpc_cur.progs[cid], base_off, t_st[cid][t].data(), t_val[cid][t].data(),
+                     kTW, tpc_shadows[cid].tensor_val[t].data(),
+                     tpc_shadows[cid].tensor_valid[t].data());
+        }
+        hoist_runs(tpc_cur.progs[cid], kTpcQmDescOff, d_st[cid].data(), d_val[cid].data(),
+                   kSrfWord0, tpc_shadows[cid].desc_val.data(),
+                   tpc_shadows[cid].desc_valid.data());
+      }
+
+      // Epoch-invariant MME descriptor hoisting (hoists constant config/strides/addresses ONCE
+      // per MME core so mutually-exclusive grouped MME buckets emit only varying batch/ROI dwords
+      // under their own hardware predicate -> zero register writes when skipped!).
+      uint32_t mme_act_cnt = 0u;
+      std::array<std::array<uint8_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_st{};
+      std::array<std::array<uint32_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_val{};
+      for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
+        if (!ops[idx].is_mme) continue;
+        const auto& mop = ops[idx];
+        const auto& msp = dag.ops[idx];
+        const bool c_patched = mop.gemm_params.addr_c.is_patched();
+        const bool a_patched = mop.gemm_params.addr_a.is_patched();
+        const bool b_patched = mop.gemm_params.addr_b.is_patched();
+        for (const auto& act_pair : mop.mme_acts) {
+          mme_act_cnt += 1u;
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            Gaudi2MmeDesc desc = act_pair.mme[core];
+            if (msp.signal_sob_slot >= 0 && !mop.predicate.is_grouped()) {
+              const uint64_t sob_mmio =
+                  pipe_sync->pipe_sobs.mmio_addr(static_cast<uint32_t>(msp.signal_sob_slot));
+              desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(sob_mmio & 0xFFFFFFFFull);
+              desc.words[kMmeSyncObjWordIdx + 2u] = kGaudi2SobAdd1;
+            } else {
+              desc.words[kMmeSyncObjWordIdx + 1u] = static_cast<uint32_t>(wa_sob_addr & 0xFFFFFFFFull);
+              desc.words[kMmeSyncObjWordIdx + 2u] = 0u;
+            }
+            desc.words[kMmeSyncObjWordIdx + 3u] = 0u;
+            desc.words[kMmeSyncObjWordIdx + 4u] = 0u;
+            desc.words[kMmeSyncObjWordIdx] &= ~((1u << 14) | (1u << 17));
+            for (size_t w = 0u; w < Gaudi2MmeDesc::kNumDwords; ++w) {
+              if ((c_patched && (w == 2u || w == 3u)) ||
+                  (a_patched && (w == 4u || w == 5u)) ||
+                  (b_patched && (w == 6u || w == 7u))) {
+                m_st[core][w] = 2u;
+              } else {
+                merge_word(m_st[core][w], m_val[core][w], desc.words[w]);
+              }
+            }
+          }
+        }
+      }
+      if (mme_act_cnt >= 4u) {
+        auto& mme_cur = mme_drafts.back();
+        for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+          mme_cur.progs[core].reserve(4096u);
+          hoist_runs(mme_cur.progs[core], Gaudi2MmeDesc::kBaseRegOffset,
+                     m_st[core].data(), m_val[core].data(), Gaudi2MmeDesc::kNumDwords,
+                     mme_shadows[core].val.data(), mme_shadows[core].valid.data());
+        }
+      }
     }
 
     StaticPredSubSeg sub{};
@@ -1716,7 +1895,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
 
       if (!op.is_mme) {
         const auto& boxes = op_boxes[i];
-        const PrebuiltStaticTpcDescs pre_tpc = prebuild_static_tpc_descs(op);
+        const PrebuiltStaticTpcDescs& pre_tpc = ep_pre_tpc[rel];
         // Single-pass direct emit into drafts.back(); only snapshot TpcRegShadow when a core
         // is close enough to kStaticChunkFlushBytes that an overflow is actually possible.
         const size_t max_op_bytes_ub =
@@ -1724,9 +1903,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             sp.waits.size() * 64u;
         bool may_overflow = false;
         {
-          const auto& cur = drafts.back();
+          const auto& cur = tpc_drafts.back();
           for (const auto& cb : boxes) {
-            if (cur.tpc_progs[cb.core_id].size() + max_op_bytes_ub +
+            if (cur.progs[cb.core_id].size() + max_op_bytes_ub +
                     detail::kStaticProgEpilogueReserve >
                 detail::kStaticChunkFlushBytes) {
               may_overflow = true;
@@ -1737,19 +1916,19 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         size_t n_emitted = 0u;
         bool overflows = false;
         {
-          auto& cur = drafts.back();
+          auto& cur = tpc_drafts.back();
           for (const auto& cb : boxes) {
             const uint32_t cid = cb.core_id;
-            const size_t prev_sz = cur.tpc_progs[cid].size();
+            const size_t prev_sz = cur.progs[cid].size();
             if (may_overflow) {
               tpc_rb[n_emitted].core_id = cid;
               tpc_rb[n_emitted].prog_sz = prev_sz;
-              tpc_rb[n_emitted].ap_sz = cur.tpc_addr_patches[cid].size();
-              tpc_rb[n_emitted].sp_sz = cur.tpc_srf_patches[cid].size();
+              tpc_rb[n_emitted].ap_sz = cur.addr_patches[cid].size();
+              tpc_rb[n_emitted].sp_sz = cur.srf_patches[cid].size();
               tpc_rb[n_emitted].shadow = tpc_shadows[cid];
               ++n_emitted;
             }
-            if (prev_sz == 0u) cur.tpc_progs[cid].reserve(4096u);
+            if (prev_sz == 0u) cur.progs[cid].reserve(4096u);
             const bool need_load =
                 op.predicate.active() &&
                 (!tpc_pred_loaded[cid] ||
@@ -1757,13 +1936,13 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             const bool wreg_uncond =
                 !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
             build_static_tpc_qman(
-                cur.tpc_progs[cid], cur.tpc_addr_patches[cid], cur.tpc_srf_patches[cid],
+                cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
                 op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
                 pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
                 pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
                 sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
                 wreg_uncond, &tpc_shadows[cid]);
-            const size_t after = cur.tpc_progs[cid].size();
+            const size_t after = cur.progs[cid].size();
             if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
                 (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
               if (!may_overflow) {
@@ -1776,19 +1955,19 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           if (overflows) {
             for (size_t k = 0u; k < n_emitted; ++k) {
               const uint32_t cid = tpc_rb[k].core_id;
-              cur.tpc_progs[cid].resize(tpc_rb[k].prog_sz);
-              cur.tpc_addr_patches[cid].resize(tpc_rb[k].ap_sz);
-              cur.tpc_srf_patches[cid].resize(tpc_rb[k].sp_sz);
+              cur.progs[cid].resize(tpc_rb[k].prog_sz);
+              cur.addr_patches[cid].resize(tpc_rb[k].ap_sz);
+              cur.srf_patches[cid].resize(tpc_rb[k].sp_sz);
               tpc_shadows[cid] = tpc_rb[k].shadow;
             }
-            start_next_chunk();
+            start_next_tpc_chunk();
           }
         }
-        auto& cur = drafts.back();
+        auto& cur = tpc_drafts.back();
         if (overflows) {
           for (const auto& cb : boxes) {
             const uint32_t cid = cb.core_id;
-            if (cur.tpc_progs[cid].empty()) cur.tpc_progs[cid].reserve(4096u);
+            if (cur.progs[cid].empty()) cur.progs[cid].reserve(4096u);
             const bool need_load =
                 op.predicate.active() &&
                 (!tpc_pred_loaded[cid] ||
@@ -1796,7 +1975,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             const bool wreg_uncond =
                 !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
             build_static_tpc_qman(
-                cur.tpc_progs[cid], cur.tpc_addr_patches[cid], cur.tpc_srf_patches[cid],
+                cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
                 op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
                 pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
                 pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
@@ -1819,13 +1998,12 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           if (need_load) {
             tpc_pred_loaded[cid] = true;
             tpc_loaded_pred[cid] = op.predicate.line;
-            cur.tpc_used_pred = true;
             epoch_tpc_used_pred = true;
           }
           tpc_has_op[cid] = true;
           tpc_prev_drained[cid] = (sp.signal_sob_slot >= 0);
         }
-        cur.has_tpc = true;
+        cur.has_ops = true;
         sub.has_tpc = true;
         sub.num_tpc_ops += 1u;
         if (op.predicate.active()) {
@@ -1845,24 +2023,25 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           const bool is_first_act = (a == 0u);
           const bool is_last_act = (a + 1u == op.mme_acts.size());
           const bool wreg_uncond =
-              !op.predicate.active() || !is_last_act || mme_has_next[rel];
+              !op.predicate.active() ||
+              (!op.predicate.is_grouped() && (!is_last_act || mme_has_next[rel]));
           uint32_t n_emitted = 0u;
           bool overflows = false;
           {
-            auto& cur = drafts.back();
+            auto& cur = mme_drafts.back();
             for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-              const size_t prev_sz = cur.mme_progs[core].size();
+              const size_t prev_sz = cur.progs[core].size();
               mme_rb[core].prog_sz = prev_sz;
-              mme_rb[core].ap_sz = cur.mme_addr_patches[core].size();
+              mme_rb[core].ap_sz = cur.addr_patches[core].size();
               mme_rb[core].shadow = mme_shadows[core];
               ++n_emitted;
-              if (prev_sz == 0u) cur.mme_progs[core].reserve(4096u);
+              if (prev_sz == 0u) cur.progs[core].reserve(4096u);
               const bool need_load =
                   op.predicate.active() &&
                   (!mme_pred_loaded[core] ||
                    !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
               build_static_mme_act_qman(
-                  cur.mme_progs[core], cur.mme_addr_patches[core],
+                  cur.progs[core], cur.addr_patches[core],
                   op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
                   pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
                   pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
@@ -1870,7 +2049,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                   mme_uncond_waited[core],
                   sp.signal_sob_slot, is_last_act, sp.emit_comp_signal,
                   wreg_uncond, &mme_shadows[core]);
-              const size_t after = cur.mme_progs[core].size();
+              const size_t after = cur.progs[core].size();
               if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
                   (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
                 overflows = true;
@@ -1879,23 +2058,23 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             }
             if (overflows) {
               for (uint32_t core = 0u; core < n_emitted; ++core) {
-                cur.mme_progs[core].resize(mme_rb[core].prog_sz);
-                cur.mme_addr_patches[core].resize(mme_rb[core].ap_sz);
+                cur.progs[core].resize(mme_rb[core].prog_sz);
+                cur.addr_patches[core].resize(mme_rb[core].ap_sz);
                 mme_shadows[core] = mme_rb[core].shadow;
               }
-              start_next_chunk();
+              start_next_mme_chunk();
             }
           }
-          auto& cur = drafts.back();
+          auto& cur = mme_drafts.back();
           if (overflows) {
             for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-              if (cur.mme_progs[core].empty()) cur.mme_progs[core].reserve(4096u);
+              if (cur.progs[core].empty()) cur.progs[core].reserve(4096u);
               const bool need_load =
                   op.predicate.active() &&
                   (!mme_pred_loaded[core] ||
                    !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
               build_static_mme_act_qman(
-                  cur.mme_progs[core], cur.mme_addr_patches[core],
+                  cur.progs[core], cur.addr_patches[core],
                   op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
                   pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
                   pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
@@ -1921,11 +2100,10 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             if (need_load) {
               mme_pred_loaded[core] = true;
               mme_loaded_pred[core] = op.predicate.line;
-              cur.mme_used_pred = true;
               epoch_mme_used_pred = true;
             }
           }
-          cur.has_mme = true;
+          cur.has_ops = true;
           sub.has_mme = true;
           sub.num_mme_ops += 1u;
           if (is_first_act) {
@@ -2033,13 +2211,11 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
     }
 
-    // Identify final active chunk for each group so done_sob is signaled ONCE per epoch.
-    int64_t last_tpc_c = -1;
-    int64_t last_mme_c = -1;
-    for (size_t c = 0u; c < drafts.size(); ++c) {
-      if (drafts[c].has_tpc) last_tpc_c = static_cast<int64_t>(c);
-      if (drafts[c].has_mme) last_mme_c = static_cast<int64_t>(c);
-    }
+    // Identify final active chunk for each group independently so done_sob is signaled ONCE
+    // per epoch and TPC chunk boundaries never artificially fragment MME ECBs (or vice versa).
+    const size_t n_tpc_c = sub.has_tpc ? tpc_drafts.size() : 0u;
+    const size_t n_mme_c = sub.has_mme ? mme_drafts.size() : 0u;
+    const size_t n_zip = std::max(n_tpc_c, n_mme_c);
     if (sub.has_tpc) {
       sub.expected_signals =
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumTpcCores);
@@ -2049,26 +2225,27 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumMmeCores);
     }
 
-    sub.chunks.reserve(drafts.size());
-    for (size_t c = 0u; c < drafts.size(); ++c) {
-      auto& dr = drafts[c];
-      if (!dr.has_tpc && !dr.has_mme) continue;
+    sub.chunks.reserve(n_zip);
+    for (size_t c = 0u; c < n_zip; ++c) {
+      const bool ch_tpc = (c < n_tpc_c && tpc_drafts[c].has_ops);
+      const bool ch_mme = (c < n_mme_c && mme_drafts[c].has_ops);
+      if (!ch_tpc && !ch_mme) continue;
       StaticPredChunk ch{};
-      ch.has_tpc = dr.has_tpc;
-      ch.has_mme = dr.has_mme;
-      if (dr.has_tpc) {
-        const bool is_last_tpc = (static_cast<int64_t>(c) == last_tpc_c);
+      ch.has_tpc = ch_tpc;
+      ch.has_mme = ch_mme;
+      if (ch_tpc) {
+        const bool is_last_tpc = (c + 1u == n_tpc_c);
         append_static_group_chunk_into_blob(
-            dr.tpc_progs, dr.tpc_addr_patches, dr.tpc_srf_patches,
+            tpc_drafts[c].progs, tpc_drafts[c].addr_patches, tpc_drafts[c].srf_patches,
             seg_done_sob_mmio, zero_pred_va,
             /*restore_predicates=*/(is_last_tpc && epoch_tpc_used_pred),
             /*emit_done_signal=*/is_last_tpc,
             sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
       }
-      if (dr.has_mme) {
-        const bool is_last_mme = (static_cast<int64_t>(c) == last_mme_c);
+      if (ch_mme) {
+        const bool is_last_mme = (c + 1u == n_mme_c);
         append_static_group_chunk_into_blob(
-            dr.mme_progs, dr.mme_addr_patches, dr.mme_srf_patches,
+            mme_drafts[c].progs, mme_drafts[c].addr_patches, mme_drafts[c].srf_patches,
             seg_done_sob_mmio, zero_pred_va,
             /*restore_predicates=*/(is_last_mme && epoch_mme_used_pred),
             /*emit_done_signal=*/is_last_mme,

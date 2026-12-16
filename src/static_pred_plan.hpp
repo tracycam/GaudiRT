@@ -25,10 +25,10 @@ inline constexpr uint32_t kStaticNumMmeCores = 2u;
 inline constexpr uint32_t kStaticNumPipeSobs = 128u;
 inline constexpr uint16_t kStaticPipeSobMaxVal = 30000u; // stay below 15-bit signed SOB cap (32767)
 inline constexpr size_t kStaticProgMaxBytes = 8191u;
-// Flush pipelined Static-CQ chunk before 8191B hardware cap (leaves room for largest MME/TPC op + epilogue).
-inline constexpr size_t kStaticChunkFlushBytes = 7600u;
 // Epilogue headroom per engine: 16B LOAD_AND_EXE restore + 16B MSG_LONG + 8B NOP + pad.
 inline constexpr size_t kStaticProgEpilogueReserve = 64u;
+// Pack each Static-CQ chunk right up to hardware 8191B cap minus epilogue (exact rollback guards overflow).
+inline constexpr size_t kStaticChunkFlushBytes = kStaticProgMaxBytes - kStaticProgEpilogueReserve;
 inline constexpr size_t kPredicateLineBytes = 256u;
 inline constexpr size_t kPredicateLineMinAlign = 128u;
 inline constexpr uint8_t kMinHardwarePredId = 3u;
@@ -50,9 +50,10 @@ inline constexpr uint64_t mme_static_fence3_addr(uint32_t core) noexcept {
 
 inline void validate_predicate_ref(const PredicateRef& pred, const char* where) {
   if (!pred.active()) {
-    if (pred.comp_pred_id != 0u) {
+    if (pred.comp_pred_id != 0u || pred.group_pred_id != 0u || pred.group_comp_pred_id != 0u) {
       throw std::invalid_argument(
-          std::string(where) + ": unconditional PredicateRef (pred_id=0) must have comp_pred_id=0");
+          std::string(where) +
+          ": unconditional PredicateRef (pred_id=0) must have comp_pred_id=0 and group_pred_id=0");
     }
     return;
   }
@@ -71,6 +72,35 @@ inline void validate_predicate_ref(const PredicateRef& pred, const char* where) 
       throw std::invalid_argument(
           std::string(where) + ": complement predicate ID must differ from pred_id");
     }
+  }
+  if (pred.group_pred_id != 0u) {
+    if (pred.group_pred_id < kMinHardwarePredId || pred.group_pred_id > kMaxHardwarePredId) {
+      throw std::invalid_argument(
+          std::string(where) + ": group predicate ID " +
+          std::to_string(pred.group_pred_id) + " is invalid (valid range is [3, 31])");
+    }
+    if (pred.group_pred_id == pred.pred_id ||
+        (pred.comp_pred_id != 0u && pred.group_pred_id == pred.comp_pred_id)) {
+      throw std::invalid_argument(
+          std::string(where) + ": group_pred_id must differ from pred_id and comp_pred_id");
+    }
+    if (pred.group_comp_pred_id != 0u) {
+      if (pred.group_comp_pred_id < kMinHardwarePredId ||
+          pred.group_comp_pred_id > kMaxHardwarePredId) {
+        throw std::invalid_argument(
+            std::string(where) + ": group complement predicate ID " +
+            std::to_string(pred.group_comp_pred_id) + " is invalid (valid range is [3, 31])");
+      }
+      if (pred.group_comp_pred_id == pred.group_pred_id ||
+          pred.group_comp_pred_id == pred.pred_id) {
+        throw std::invalid_argument(
+            std::string(where) +
+            ": group_comp_pred_id must differ from group_pred_id and pred_id");
+      }
+    }
+  } else if (pred.group_comp_pred_id != 0u) {
+    throw std::invalid_argument(
+        std::string(where) + ": group_comp_pred_id requires non-zero group_pred_id");
   }
   if (!pred.line.is_patched()) {
     if (pred.line.addr == 0ull) {
@@ -95,6 +125,20 @@ inline bool same_predicate_ref(const PredicateRef& a, const PredicateRef& b) noe
   if (a.pred_id != b.pred_id) return false;
   if (a.pred_id == 0u) return true;
   return same_addr_ref(a.line, b.line);
+}
+
+inline bool same_mutex_group(const PredicateRef& a, const PredicateRef& b) noexcept {
+  return a.is_grouped() && b.is_grouped() &&
+         a.group_pred_id == b.group_pred_id &&
+         same_addr_ref(a.line, b.line);
+}
+
+inline bool same_mutex_group_distinct(const PredicateRef& a, const PredicateRef& b) noexcept {
+  return same_mutex_group(a, b) && a.pred_id != b.pred_id;
+}
+
+inline bool same_effective_predicate_ref(const PredicateRef& a, const PredicateRef& b) noexcept {
+  return same_predicate_ref(a.effective(), b.effective());
 }
 
 struct TpcCoreBox {
@@ -251,20 +295,66 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
   size_t epoch_start = 0u;
   uint32_t epoch_id = 0u;
 
+  // Helper: check whether two ops in the same epoch belong to the same runtime mutex group
+  // (identical `(line, group_pred_id)` and identical `pred_line_preds` so no intervening op
+  // overwrote the predicate line).
+  auto in_same_runtime_group = [&](size_t a, size_t b) noexcept -> bool {
+    return same_mutex_group(ops[a].predicate, ops[b].predicate) &&
+           ops[a].pred_line_preds == ops[b].pred_line_preds;
+  };
+
   auto finalize_epoch_range = [&](size_t eb, size_t ee) {
     const size_t len = ee - eb;
+
+    // 0. Discover mutually-exclusive predicate groups within [eb, ee) and validate invariants.
+    std::vector<int32_t> op_group(len, -1);
+    std::vector<std::vector<size_t>> group_members;
+    for (size_t i = eb; i < ee; ++i) {
+      const size_t vi = i - eb;
+      if (!ops[i].predicate.is_grouped()) continue;
+      int32_t found = -1;
+      for (size_t g = 0u; g < group_members.size(); ++g) {
+        const size_t rep = group_members[g][0];
+        if (in_same_runtime_group(rep, i)) {
+          found = static_cast<int32_t>(g);
+          break;
+        }
+      }
+      if (found < 0) {
+        found = static_cast<int32_t>(group_members.size());
+        group_members.push_back({i});
+      } else {
+        const size_t rep = group_members[static_cast<size_t>(found)][0];
+        if (ops[rep].is_tpc != ops[i].is_tpc ||
+            ops[rep].signal_delta != ops[i].signal_delta ||
+            ops[rep].predicate.group_comp_pred_id != ops[i].predicate.group_comp_pred_id) {
+          throw std::invalid_argument(
+              "plan_static_pred_inline_dag: mutex group members must share engine kind, "
+              "signal_delta, and group_comp_pred_id");
+        }
+        for (size_t m : group_members[static_cast<size_t>(found)]) {
+          if (ops[m].predicate.pred_id == ops[i].predicate.pred_id) {
+            throw std::invalid_argument(
+                "plan_static_pred_inline_dag: mutex group members must have distinct pred_id");
+          }
+        }
+        group_members[static_cast<size_t>(found)].push_back(i);
+      }
+      op_group[vi] = found;
+    }
+
     // 1. Compute safe cross-predicate bridge eligibility & exact Hasse happens-before reachability
     //    within [eb, ee):
-    //    - An op i is bridge-eligible iff it is unconditional or has comp_pred_id AND every
-    //      hazard predecessor in [eb, ee) is bridge-eligible (so reverse comp_pred propagation
-    //      never requires comp_pred_id on an op lacking one).
-    //    - Any op with cross-predicate consumers emits its incoming data waits unconditionally
-    //      (pred=0) BEFORE running or firing comp_pred, so its SOB strictly happens-after all
-    //      of its predecessors under ALL runtime predicate outcomes -> full O(N) Hasse pruning!
+    //    - An op i is bridge-eligible iff its effective predicate is unconditional or has a
+    //      complement AND every hazard predecessor in [eb, ee) is bridge-eligible.
+    //    - Grouped ops act under their disjunction `effective()` predicate `(line, group_pred_id,
+    //      group_comp_pred_id)`, so `producer(P_G) -> group(P_G) -> consumer(P_G)` stays 100%
+    //      same-predicate with zero cross-predicate complement traffic.
     std::vector<uint8_t> can_bridge(len, 0u);
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
-      bool ok = !ops[i].predicate.active() || ops[i].predicate.has_complement();
+      const PredicateRef eff_i = ops[i].predicate.effective();
+      bool ok = !eff_i.active() || eff_i.has_complement();
       if (ok) {
         for (size_t j : ops[i].hazard_preds) {
           if (j < eb) continue;
@@ -283,14 +373,49 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
     auto has_reach = [&](size_t u, size_t v) noexcept -> bool {
       return ((reach_pred[v * reach_words + (u >> 6)] >> (u & 63u)) & 1ull) != 0ull;
     };
+    // Build effective hazard predecessors with same-predicate tail coalescing:
+    // If cross-predicate consumer `i` depends on predicated producer `j`, and a later non-grouped
+    // op `k` (j < k < i) with the SAME effective predicate strictly happens-after `j` AND shares
+    // engine cores with `i` (so `k` precedes `i` on the same core Static-CQ FIFO with zero loss of
+    // concurrency), redirect `(j -> i)` to `(k -> i)`. This avoids redundant `comp_pred` LBW writes
+    // and duplicate unconditional SOB waits on inner same-predicate stages.
+    std::vector<std::vector<size_t>> eff_hazard_preds(len);
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
-      uint64_t* dst_row = reach_pred.data() + vi * reach_words;
+      eff_hazard_preds[vi].reserve(ops[i].hazard_preds.size());
       for (size_t j : ops[i].hazard_preds) {
         if (j < eb) continue;
+        size_t eff_j = j;
+        const size_t uj = j - eb;
+        if (ops[j].predicate.active() &&
+            !same_effective_predicate_ref(ops[j].predicate, ops[i].predicate) &&
+            can_bridge[uj] != 0u &&
+            std::find(ops[i].pred_line_preds.begin(), ops[i].pred_line_preds.end(), j) ==
+                ops[i].pred_line_preds.end()) {
+          for (size_t k = i; --k > j;) {
+            const size_t uk = k - eb;
+            if (!ops[k].predicate.is_grouped() &&
+                same_effective_predicate_ref(ops[j].predicate, ops[k].predicate) &&
+                can_bridge[uk] != 0u &&
+                has_reach(uj, uk) &&
+                ops[k].is_tpc == ops[i].is_tpc &&
+                (ops[k].core_mask & ops[i].core_mask) != 0u) {
+              eff_j = k;
+              break;
+            }
+          }
+        }
+        if (std::find(eff_hazard_preds[vi].begin(), eff_hazard_preds[vi].end(), eff_j) ==
+            eff_hazard_preds[vi].end()) {
+          eff_hazard_preds[vi].push_back(eff_j);
+        }
+      }
+
+      uint64_t* dst_row = reach_pred.data() + vi * reach_words;
+      for (size_t j : eff_hazard_preds[vi]) {
         const size_t uj = j - eb;
         if (!ops[i].predicate.active() ||
-            same_predicate_ref(ops[j].predicate, ops[i].predicate) ||
+            same_effective_predicate_ref(ops[j].predicate, ops[i].predicate) ||
             (can_bridge[vi] != 0u && can_bridge[uj] != 0u)) {
           dst_row[uj >> 6] |= (1ull << (uj & 63u));
           const uint64_t* src_row = reach_pred.data() + uj * reach_words;
@@ -325,12 +450,12 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       }
       // 2b. Pruned data-dependency waits (exact Hasse reduction in O(D * words) via bitset union).
       std::fill(dominated.begin(), dominated.end(), 0ull);
-      for (size_t k : ops[i].hazard_preds) {
+      for (size_t k : eff_hazard_preds[vi]) {
         if (k < eb || k >= i) continue;
         const uint64_t* rk = reach_pred.data() + (k - eb) * reach_words;
         for (size_t w = 0u; w < reach_words; ++w) dominated[w] |= rk[w];
       }
-      for (size_t j : ops[i].hazard_preds) {
+      for (size_t j : eff_hazard_preds[vi]) {
         if (j < eb) continue;
         if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
         if (std::find(before_deps[vi].begin(), before_deps[vi].end(), j) !=
@@ -342,18 +467,17 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         add_unique(after_deps[vi], j);
         op_needs_signal[uj] = true;
         if (ops[j].predicate.active() &&
-            !same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+            !same_effective_predicate_ref(ops[j].predicate, ops[i].predicate)) {
           op_needs_comp[uj] = true;
         }
       }
     }
 
-    // 2c. Exact reverse propagation with same-predicate cross-ancestor collapse:
-    //     When a bridge op `i` (`op_bridge[vi]`) has a same-predicate predecessor `j` (`Pj == Pi`),
-    //     `Pi == 0` implies `Pj == 0` (`j` never executes!). Therefore wait `(j -> i)` stays
-    //     PREDICATED (so `j` avoids `comp_pred_id` LBW traffic!), and `i` only adds unconditional
-    //     waits on `j`'s nearest cross-predicate ancestors `direct_xanc[j]` (which `graph.cpp`
-    //     further elides to 0 bytes whenever `i`'s engine already waited on them in FIFO order!).
+    // 2c. Exact reverse propagation with same-effective-predicate cross-ancestor collapse:
+    //     When a bridge op `i` (`op_bridge[vi]`) has a same-effective-predicate predecessor `j`,
+    //     `P_eff(i) == 0` implies `P_eff(j) == 0` (`j` never executes!). Therefore wait `(j -> i)`
+    //     stays PREDICATED (zero `comp_pred_id` LBW traffic!), and `i` only adds unconditional
+    //     waits on `j`'s nearest cross-predicate ancestors `direct_xanc[j]`.
     std::vector<std::vector<size_t>> direct_xanc(len);
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
@@ -361,7 +485,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       for (size_t j : after_deps[vi]) {
         const size_t uj = j - eb;
         if (!ops[i].predicate.active() ||
-            !same_predicate_ref(ops[j].predicate, ops[i].predicate)) {
+            !same_effective_predicate_ref(ops[j].predicate, ops[i].predicate)) {
           add_unique(raw_x, j);
         } else {
           for (size_t x : direct_xanc[uj]) add_unique(raw_x, x);
@@ -405,6 +529,32 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       after_deps[vi].push_back(target_op);
       after_uncond[vi].push_back(1u);
     };
+    auto mark_bridge_group_aware = [&](size_t uj) {
+      op_bridge[uj] = 1u;
+      const int32_t g = op_group[uj];
+      if (g >= 0) {
+        for (size_t m : group_members[static_cast<size_t>(g)]) {
+          op_bridge[m - eb] = 1u;
+          op_needs_comp[m - eb] = true;
+        }
+      }
+    };
+    // Propagate any initial group `op_needs_comp` across all members before reverse sweep.
+    for (const auto& members : group_members) {
+      bool any_c = false;
+      for (size_t m : members) {
+        if (op_needs_comp[m - eb]) {
+          any_c = true;
+          break;
+        }
+      }
+      if (any_c) {
+        for (size_t m : members) {
+          op_needs_comp[m - eb] = true;
+          op_bridge[m - eb] = 1u;
+        }
+      }
+    }
     for (size_t i = ee; i-- > eb;) {
       const size_t vi = i - eb;
       if (op_bridge[vi] == 0u) continue;
@@ -413,25 +563,64 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         const size_t j = after_deps[vi][wi];
         const size_t uj = j - eb;
         const bool same_p =
-            ops[i].predicate.active() && same_predicate_ref(ops[j].predicate, ops[i].predicate);
+            ops[i].predicate.active() &&
+            same_effective_predicate_ref(ops[j].predicate, ops[i].predicate);
         if (!same_p) {
           after_uncond[vi][wi] = 1u;
           if (ops[j].predicate.active()) op_needs_comp[uj] = true;
-          op_bridge[uj] = 1u;
+          mark_bridge_group_aware(uj);
         } else {
           for (size_t x : direct_xanc[uj]) {
             const size_t ux = x - eb;
             ensure_uncond_wait(vi, x);
             op_needs_signal[ux] = true;
             if (ops[x].predicate.active()) op_needs_comp[ux] = true;
-            op_bridge[ux] = 1u;
+            mark_bridge_group_aware(ux);
+          }
+        }
+      }
+    }
+    // If a mutex group emits `group_comp_pred_id` (on its last member `tail`), ensure `tail`
+    // unconditionally waits on every unconditional wait of earlier members before signaling.
+    for (const auto& members : group_members) {
+      bool any_sig = false;
+      bool any_comp = false;
+      for (size_t m : members) {
+        if (op_needs_signal[m - eb]) any_sig = true;
+        if (op_needs_comp[m - eb]) any_comp = true;
+      }
+      if (any_sig) {
+        for (size_t m : members) op_needs_signal[m - eb] = true;
+      }
+      if (any_comp) {
+        const size_t tail_v = members.back() - eb;
+        for (size_t m : members) {
+          op_needs_comp[m - eb] = true;
+          const size_t mv = m - eb;
+          if (mv == tail_v) continue;
+          for (size_t wi = 0u; wi < after_deps[mv].size(); ++wi) {
+            if (after_uncond[mv][wi] != 0u) {
+              ensure_uncond_wait(tail_v, after_deps[mv][wi]);
+            }
           }
         }
       }
     }
 
-    // 3. Assign one exclusive SOB slot to each signaling producer in [eb, ee).
+    // 3. Assign one exclusive SOB slot per producer (or ONE shared SOB per mutex group) in [eb, ee),
+    //    and deduplicate consumer waits targeting multiple members of the same mutex group.
+    std::vector<int16_t> group_sob_slot(group_members.size(), -1);
     uint32_t next_slot = 0u;
+    auto add_dedup_wait = [](std::vector<InlineSobWait>& waits, InlineSobWait w) {
+      for (auto& ex : waits) {
+        if (ex.sob_slot == w.sob_slot && ex.before_pred_load == w.before_pred_load) {
+          ex.target = std::max(ex.target, w.target);
+          ex.unconditional = ex.unconditional || w.unconditional;
+          return;
+        }
+      }
+      waits.push_back(w);
+    };
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
       auto& sp = out.ops[i];
@@ -443,7 +632,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       for (size_t j : before_deps[vi]) {
         const int16_t slot = out.ops[j].signal_sob_slot;
         if (slot >= 0) {
-          sp.waits.push_back(InlineSobWait{
+          add_dedup_wait(sp.waits, InlineSobWait{
               static_cast<uint8_t>(slot), ops[j].signal_delta,
               /*before_pred_load=*/true, /*unconditional=*/true});
         }
@@ -452,15 +641,26 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         const size_t j = after_deps[vi][wi];
         const int16_t slot = out.ops[j].signal_sob_slot;
         if (slot >= 0) {
-          sp.waits.push_back(InlineSobWait{
+          add_dedup_wait(sp.waits, InlineSobWait{
               static_cast<uint8_t>(slot), ops[j].signal_delta,
               /*before_pred_load=*/false, /*unconditional=*/(after_uncond[vi][wi] != 0u)});
         }
       }
 
       if (op_needs_signal[vi]) {
-        sp.signal_sob_slot = static_cast<int16_t>(next_slot++);
-        sp.emit_comp_signal = op_needs_comp[vi];
+        const int32_t g = op_group[vi];
+        if (g >= 0) {
+          if (group_sob_slot[static_cast<size_t>(g)] < 0) {
+            group_sob_slot[static_cast<size_t>(g)] = static_cast<int16_t>(next_slot++);
+          }
+          sp.signal_sob_slot = group_sob_slot[static_cast<size_t>(g)];
+          // Only the final member of the mutex group emits `group_comp_pred_id` when needed!
+          sp.emit_comp_signal =
+              op_needs_comp[vi] && (i == group_members[static_cast<size_t>(g)].back());
+        } else {
+          sp.signal_sob_slot = static_cast<int16_t>(next_slot++);
+          sp.emit_comp_signal = op_needs_comp[vi];
+        }
       }
     }
 
@@ -484,10 +684,10 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
     auto check_dep = [&](size_t j, bool force_invariant) {
       if (j < epoch_start) return;
       if (!force_invariant && static_ops_same_single_tpc_core(ops[j], ops[i])) return;
-      const auto& pj = ops[j].predicate;
-      const auto& pi = ops[i].predicate;
-      const bool j_invariant = !pj.active() || pj.has_complement();
-      if ((force_invariant || !same_predicate_ref(pj, pi)) && !j_invariant) {
+      const PredicateRef eff_pj = ops[j].predicate.effective();
+      const PredicateRef eff_pi = ops[i].predicate.effective();
+      const bool j_invariant = !eff_pj.active() || eff_pj.has_complement();
+      if ((force_invariant || !same_predicate_ref(eff_pj, eff_pi)) && !j_invariant) {
         must_split = true;
         return;
       }
@@ -495,13 +695,23 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         must_split = true;
         return;
       }
-      if (!sim_signaled[j] && seen_stamp[j] != cur_stamp) {
+      // Canonical representative for mutex group SOB sharing within [epoch_start, i).
+      size_t sob_owner = j;
+      if (ops[j].predicate.is_grouped()) {
+        for (size_t k = epoch_start; k < j; ++k) {
+          if (in_same_runtime_group(k, j)) {
+            sob_owner = k;
+            break;
+          }
+        }
+      }
+      if (!sim_signaled[sob_owner] && seen_stamp[sob_owner] != cur_stamp) {
         if (tmp_sobs_used >= kStaticNumPipeSobs) {
           must_split = true;
           return;
         }
-        seen_stamp[j] = cur_stamp;
-        new_producers.push_back(j);
+        seen_stamp[sob_owner] = cur_stamp;
+        new_producers.push_back(sob_owner);
         ++tmp_sobs_used;
       }
     };

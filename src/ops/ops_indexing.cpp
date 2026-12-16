@@ -1400,22 +1400,32 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     pred_sram = base + off;
     off += static_cast<int64_t>(plan.pred_bytes);
   }
+  AddrRef tile_meta_sram{};
+  if (plan.use_compact) {
+    tile_meta_sram = base + off;
+    off += static_cast<int64_t>(plan.tile_meta_bytes);
+  }
   const AddrRef run_vals = base + off;
   off += static_cast<int64_t>(plan.run_vals_bytes);
   const AddrRef run_idx = base + off;
   off += static_cast<int64_t>(plan.run_idx_bytes);
   AddrRef part_vals{};
   AddrRef part_idx{};
-  if (plan.num_splits > 1u) {
+  if (plan.use_compact || plan.num_splits > 1u) {
     part_vals = base + off;
     off += static_cast<int64_t>(plan.part_vals_bytes);
     part_idx = base + off;
     off += static_cast<int64_t>(plan.part_idx_bytes);
   }
+  AddrRef q_sram[2]{};
   AddrRef k_sram[2]{};
   AddrRef dots_sram[2]{};
   AddrRef mask_sram[2]{};
   for (uint32_t sl = 0u; sl < plan.num_slots; ++sl) {
+    if (plan.use_compact) {
+      q_sram[sl] = base + off;
+      off += static_cast<int64_t>(plan.q_slot_bytes);
+    }
     k_sram[sl] = base + off;
     off += static_cast<int64_t>(plan.k_slot_bytes);
     dots_sram[sl] = base + off;
@@ -1424,12 +1434,11 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     off += static_cast<int64_t>(plan.mask_slot_bytes);
   }
 
-  auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
+  auto make_line_slot_pred = [&](uint32_t li, uint8_t pid, uint8_t comp_id,
+                                 uint8_t grp_id = 0u, uint8_t grp_comp = 0u) -> PredicateRef {
     if (!has_lens) return PredicateRef{};
-    const uint32_t li = pair_idx / 14u;
-    const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
     return PredicateRef(pred_sram + static_cast<int64_t>(li) * 256,
-                        pid, static_cast<uint8_t>(pid + 1u));
+                        pid, comp_id, grp_id, grp_comp);
   };
 
   if (!has_lens) {
@@ -1456,6 +1465,8 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   }
 
   const uint32_t gather_chunks = plan.tile_k / 64u;
+  const uint32_t unit_cols_eff = (block_size > 0u) ? (64u * block_size) : 64u;
+  const uint32_t tile_n_units = plan.tile_k / unit_cols_eff;
   const uint32_t is_running_u = (plan.num_splits == 1u) ? 1u : 0u;
   const bool direct_single_tile_merge =
       (!has_lens) && (plan.num_tiles == 1u) && (plan.num_splits > 1u);
@@ -1463,6 +1474,13 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   stream.run_batched([&] {
     for (uint32_t b0 = 0u; b0 < batch; b0 += plan.batch_chunk) {
       const uint32_t cur_b = std::min(plan.batch_chunk, batch - b0);
+      const bool cur_compact = plan.use_compact && (cur_b > 1u);
+      uint32_t cur_buckets[10]{};
+      const uint32_t cur_num_buckets =
+          cur_compact ? detail::fill_paged_score_buckets(cur_b, cur_buckets) : 0u;
+      const uint32_t cur_slots_per_tile = cur_compact ? (2u + cur_num_buckets) : 2u;
+      const uint32_t cur_num_pred_lines =
+          has_lens ? detail::paged_score_pred_line_count(plan.num_tiles, cur_slots_per_tile) : 0u;
       const AddrRef q_c =
           q + static_cast<int64_t>(b0) * num_heads * head_dim * static_cast<int64_t>(sizeof(uint16_t));
       const AddrRef w_c =
@@ -1495,6 +1513,9 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
           : TensorDesc::read(st_c, DType::INT32, {cur_b}).with_accessed_bytes(0ull);
       const TensorDesc ov_dummy = TensorDesc::read(q_c, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
       const TensorDesc bmax_dummy = TensorDesc::read(q_c, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
+      const TensorDesc meta_dummy = TensorDesc::read(q_c, DType::INT32, {1u, 1u}).with_accessed_bytes(0ull);
+      const TensorDesc q_dummy = TensorDesc::read(q_c, DType::INT32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
+      const TensorDesc part_dummy = TensorDesc::read(run_vals, DType::FP32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
 
       auto make_out_row_launch = [&]() -> TpcLaunchParams {
         if (!outputs_aligned) {
@@ -1510,14 +1531,33 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         return make_cacheline_row_launch(cur_b, out_descs);
       };
 
-      const PredicateRef pred_fast = make_pair_pred(0u);
-      const PredicateRef pred_any_scored = make_pair_pred(1u);
+      const PredicateRef pred_fast = make_line_slot_pred(0u, 3u, 4u);
+      const PredicateRef pred_any_scored = make_line_slot_pred(0u, 5u, 6u);
+      auto pred_tile_any = [&](uint32_t t) -> PredicateRef {
+        if (!has_lens) return PredicateRef{};
+        uint32_t li = 0u;
+        uint8_t s0 = 0u;
+        detail::paged_score_tile_pred_slot(t, cur_slots_per_tile, li, s0);
+        return make_line_slot_pred(li, s0, static_cast<uint8_t>(s0 + 1u));
+      };
+      auto pred_tile_mme = [&](uint32_t t, uint32_t bi) -> PredicateRef {
+        if (!has_lens) return PredicateRef{};
+        uint32_t li = 0u;
+        uint8_t s0 = 0u;
+        detail::paged_score_tile_pred_slot(t, cur_slots_per_tile, li, s0);
+        if (!cur_compact) return make_line_slot_pred(li, s0, static_cast<uint8_t>(s0 + 1u));
+        return make_line_slot_pred(li, static_cast<uint8_t>(s0 + 2u + bi), 0u,
+                                   s0, static_cast<uint8_t>(s0 + 1u));
+      };
 
       // Stage 0 (1-core Static-CQ inside the SAME epoch via CoreRange{0,1}): compute
-      // hardware predicate lines in SRAM from device `row_lens` with ZERO ARC barrier!
+      // hardware predicate lines and per-tile active-row compaction metadata in SRAM.
       if (has_lens) {
         const TensorDesc pred_w =
-            TensorDesc::write(pred_sram, DType::INT32, {64u, plan.num_pred_lines});
+            TensorDesc::write(pred_sram, DType::INT32, {64u, cur_num_pred_lines});
+        const TensorDesc meta_w = cur_compact
+            ? TensorDesc::write(tile_meta_sram, DType::INT32, {plan.meta_stride, plan.num_tiles})
+            : meta_dummy;
         TpcLaunchParams lp{};
         lp.grid = {1u, 1u, 1u, 1u, 1u};
         lp.box = {1u, 1u, 1u, 1u, 1u};
@@ -1527,8 +1567,10 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
             SrfArg(emit_v_u), SrfArg(emit_bm_u),
             SrfArg(plan.tile_k), SrfArg(plan.num_tiles),
+            SrfArg(cur_compact ? 1u : 0u), SrfArg(cur_num_buckets),
+            SrfArg(tile_n_units), SrfArg(plan.force_row_grouped_bmax ? 1u : 0u),
         };
-        stream.tpc(k_prep, {len_d, req_d, pred_w}, lp);
+        stream.tpc(k_prep, {len_d, req_d, pred_w, meta_w}, lp);
 
         // Op 0 (Static-CQ predicated on pred_fast): zero-score short-circuit for fast rows.
         const TensorDesc st_sc =
@@ -1547,6 +1589,10 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         stream.tpc(k_short, {st_sc, req_d, len_d, ov_sc, oi_sc}, lp_sc);
       }
 
+      const TensorDesc meta_r = cur_compact
+          ? TensorDesc::read(tile_meta_sram, DType::INT32, {plan.meta_stride, plan.num_tiles})
+          : meta_dummy;
+
       auto emit_gather = [&](uint32_t t) {
         const uint32_t sl = t % plan.num_slots;
         const uint32_t tile_col0 = t * plan.tile_k;
@@ -1557,13 +1603,26 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             : TensorDesc::read(st_c, DType::INT32, {table_cols, st_rows_c})
                   .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * sizeof(int32_t));
         const TensorDesc ms_w = TensorDesc::write(mask_sram[sl], DType::INT32, {plan.tile_k, cur_b});
-        TpcLaunchParams lp = detail::make_row_launch(gather_chunks * cur_b);
-        lp.predicate = make_pair_pred(2u + t);
+        const TensorDesc q_in_d = cur_compact
+            ? TensorDesc::read(q_c, DType::INT32, {head_dim / 2u, num_heads, cur_b})
+            : q_dummy;
+        const TensorDesc q_cmp_w = cur_compact
+            ? TensorDesc::write(q_sram[sl], DType::INT32, {head_dim / 2u, num_heads, cur_b})
+            : q_dummy;
+        TpcLaunchParams lp{};
+        if (cur_compact) {
+          lp.grid = {24u, 1u, 1u, 1u, 1u};
+          lp.box = {1u, 1u, 1u, 1u, 1u};
+        } else {
+          lp = detail::make_row_launch(gather_chunks * cur_b);
+        }
+        lp.predicate = pred_tile_any(t);
         lp.srfs = {
             SrfArg(cur_b), SrfArg(head_dim), SrfArg(num_pool_rows), SrfArg(max_cols),
             SrfArg(tile_col0), SrfArg(plan.tile_k), SrfArg(indirect ? 1u : 0u),
             SrfArg(slot_stride), SrfArg(slot_shift), SrfArg(has_lens ? 1u : 0u),
             SrfArg(k), SrfArg(block_size), SrfArg(emit_v_u),
+            SrfArg(cur_compact ? 1u : 0u), SrfArg(t), SrfArg(num_heads),
         };
         if (!quant_kv) {
           const TensorDesc kp_t = has_lens
@@ -1572,7 +1631,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
               : TensorDesc::read(k_pool, DType::INT32, {head_dim / 2u, num_pool_rows})
                     .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * kp_row_bytes);
           const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::INT32, {head_dim / 2u, plan.tile_k, cur_b});
-          stream.tpc(k_gather, {kp_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
+          stream.tpc(k_gather, {kp_t, st_t, req_d, len_d, ks_w, ms_w, q_in_d, q_cmp_w, meta_r}, lp);
         } else {
           const TensorDesc kp_t = has_lens
               ? TensorDesc::read(k_pool, kv_format_data_dtype(kv_format),
@@ -1587,43 +1646,73 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
               : TensorDesc::read(k_scale_pool, DType::UINT8, {head_dim / 32u, num_pool_rows})
                     .with_accessed_bytes(static_cast<uint64_t>(cur_b) * eff_tile_cols * ks_row_bytes);
           const TensorDesc ks_w = TensorDesc::write(k_sram[sl], DType::BF16, {head_dim, plan.tile_k, cur_b});
-          stream.tpc(k_gather, {kp_t, ksc_t, st_t, req_d, len_d, ks_w, ms_w}, lp);
+          stream.tpc(k_gather,
+                     {kp_t, ksc_t, st_t, req_d, len_d, ks_w, ms_w, q_in_d, q_cmp_w, meta_r}, lp);
         }
       };
 
       auto emit_mme = [&](uint32_t t) {
         const uint32_t sl = t % plan.num_slots;
-        GemmParams gp{};
-        gp.addr_a = q_c;
-        gp.addr_b = k_sram[sl];
-        gp.addr_c = dots_sram[sl];
-        gp.M = num_heads;
-        gp.N = plan.tile_k;
-        gp.K = head_dim;
-        gp.batch = cur_b;
-        gp.dtype_in = DType::BF16;
-        gp.dtype_out = DType::FP32;
-        gp.trans_b = true;
-        gp.relu = true;
-        gp.predicate = make_pair_pred(2u + t);
-        stream.gemm(gp);
+        if (!cur_compact) {
+          GemmParams gp{};
+          gp.addr_a = q_c;
+          gp.addr_b = k_sram[sl];
+          gp.addr_c = dots_sram[sl];
+          gp.M = num_heads;
+          gp.N = plan.tile_k;
+          gp.K = head_dim;
+          gp.batch = cur_b;
+          gp.dtype_in = DType::BF16;
+          gp.dtype_out = DType::FP32;
+          gp.trans_b = true;
+          gp.relu = true;
+          gp.predicate = pred_tile_mme(t, 0u);
+          stream.gemm(gp);
+          return;
+        }
+        // Mutually exclusive power-of-2 MME geometry buckets: only the smallest bucket
+        // >= active_b(t) executes on hardware; inactive buckets drop in ~2 QMAN cycles.
+        for (uint32_t bi = 0u; bi < cur_num_buckets; ++bi) {
+          GemmParams gp{};
+          gp.addr_a = q_sram[sl];
+          gp.addr_b = k_sram[sl];
+          gp.addr_c = dots_sram[sl];
+          gp.M = num_heads;
+          gp.N = plan.tile_k;
+          gp.K = head_dim;
+          gp.batch = cur_buckets[bi];
+          gp.dtype_in = DType::BF16;
+          gp.dtype_out = DType::FP32;
+          gp.trans_b = true;
+          gp.relu = true;
+          gp.predicate = pred_tile_mme(t, bi);
+          stream.gemm(gp);
+        }
       };
 
       auto emit_reduce_and_merge = [&](uint32_t t) {
         const uint32_t sl = t % plan.num_slots;
         const uint32_t tile_col0 = t * plan.tile_k;
         const uint32_t eff_tile_cols = std::min(plan.tile_k, max_cols - tile_col0);
-        const PredicateRef pr_t = make_pair_pred(2u + t);
+        const PredicateRef pr_t = pred_tile_any(t);
 
         const TensorDesc ds_r = TensorDesc::read(dots_sram[sl], DType::FP32, {plan.tile_k, num_heads, cur_b});
         const TensorDesc ms_r = TensorDesc::read(mask_sram[sl], DType::INT32, {plan.tile_k, cur_b});
-        const AddrRef out_v_sram = (plan.num_splits == 1u) ? run_vals : part_vals;
-        const AddrRef out_i_sram = (plan.num_splits == 1u) ? run_idx : part_idx;
-        const Access state_acc = (plan.num_splits == 1u && t > 0u) ? Access::ReadWrite : Access::Write;
+        const AddrRef out_v_sram = (cur_compact || plan.num_splits == 1u) ? run_vals : part_vals;
+        const AddrRef out_i_sram = (cur_compact || plan.num_splits == 1u) ? run_idx : part_idx;
+        const uint32_t out_s_dim = cur_compact ? 1u : plan.num_splits;
+        const Access state_acc =
+            ((cur_compact || plan.num_splits == 1u) && t > 0u) ? Access::ReadWrite : Access::Write;
         const TensorDesc ov_sram = TensorDesc::contiguous(
-            out_v_sram, DType::FP32, state_acc, {plan.k_aligned, plan.num_splits, cur_b});
+            out_v_sram, DType::FP32, state_acc, {plan.k_aligned, out_s_dim, cur_b});
         const TensorDesc oi_sram = TensorDesc::contiguous(
-            out_i_sram, DType::INT32, state_acc, {plan.k_aligned, plan.num_splits, cur_b});
+            out_i_sram, DType::INT32, state_acc, {plan.k_aligned, out_s_dim, cur_b});
+        const TensorDesc pv_w = cur_compact
+            ? TensorDesc::write(part_vals, DType::FP32, {plan.k_aligned, 24u, 1u})
+            : part_dummy;
+        const TensorDesc pi_w = cur_compact
+            ? TensorDesc::write(part_idx, DType::INT32, {plan.k_aligned, 24u, 1u})
+            : part_dummy;
         const TensorDesc bm_t = emit_bmax
             ? (has_lens
                   ? TensorDesc::contiguous(
@@ -1639,7 +1728,13 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             : bmax_dummy;
 
         TpcLaunchParams lp{};
-        if (plan.force_row_grouped_bmax) {
+        uint32_t srf_splits = plan.num_splits;
+        if (cur_compact) {
+          const uint32_t n_workers = plan.force_row_grouped_bmax ? 1u : 24u;
+          lp.grid = {n_workers, 1u, 1u, 1u, 1u};
+          lp.box = {1u, 1u, 1u, 1u, 1u};
+          srf_splits = n_workers;
+        } else if (plan.force_row_grouped_bmax) {
           lp.grid = {1u, cur_b, 1u, 1u, 1u};
           if (!outputs_aligned) {
             lp.box = {1u, cur_b, 1u, 1u, 1u};
@@ -1653,16 +1748,22 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         lp.predicate = pr_t;
         lp.srfs = {
             SrfArg(cur_b), SrfArg(num_heads), SrfArg(max_cols), SrfArg(tile_col0),
-            SrfArg(plan.tile_k), SrfArg(t), SrfArg(k), SrfArg(plan.num_splits),
+            SrfArg(plan.tile_k), SrfArg(t), SrfArg(k), SrfArg(srf_splits),
             SrfArg(w_bf16), SrfArg(has_lens ? 1u : 0u),
             SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
             SrfArg(block_size), SrfArg(emit_v_u), SrfArg(is_running_u),
+            SrfArg(cur_compact ? 1u : 0u),
         };
-        stream.tpc(k_reduce, {ds_r, w_d, ms_r, len_d, req_d, ov_sram, oi_sram, bm_t}, lp);
+        stream.tpc(k_reduce,
+                   {ds_r, w_d, ms_r, len_d, req_d, ov_sram, oi_sram, bm_t, meta_r, pv_w, pi_w}, lp);
 
-        if (plan.num_splits > 1u) {
-          const TensorDesc pv_r = TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, plan.num_splits, cur_b});
-          const TensorDesc pi_r = TensorDesc::read(part_idx,  DType::INT32, {plan.k_aligned, plan.num_splits, cur_b});
+        if (cur_compact || plan.num_splits > 1u) {
+          const TensorDesc pv_r = cur_compact
+              ? TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, 24u, 1u})
+              : TensorDesc::read(part_vals, DType::FP32, {plan.k_aligned, plan.num_splits, cur_b});
+          const TensorDesc pi_r = cur_compact
+              ? TensorDesc::read(part_idx, DType::INT32, {plan.k_aligned, 24u, 1u})
+              : TensorDesc::read(part_idx, DType::INT32, {plan.k_aligned, plan.num_splits, cur_b});
           const Access run_acc = (t > 0u) ? Access::ReadWrite : Access::Write;
           const TensorDesc rv_d = direct_single_tile_merge
               ? TensorDesc::read(run_vals, DType::FP32, {plan.k_aligned, 1u, cur_b}).with_accessed_bytes(0ull)
@@ -1676,17 +1777,28 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
           const TensorDesc oi_f = direct_single_tile_merge
               ? TensorDesc::write(oi_c, DType::INT32, {k, cur_b})
               : TensorDesc::read(oi_c, DType::INT32, {k, cur_b}).with_accessed_bytes(0ull);
-          TpcLaunchParams lp_m =
-              direct_single_tile_merge ? make_out_row_launch() : detail::make_row_launch(cur_b);
-          lp_m.predicate = pr_t;
+          TpcLaunchParams lp_m{};
+          if (cur_compact) {
+            // dyn_splits > 1 only when active_b <= 11 (paged_score_pred_prep.c), so at most 11
+            // active rows ever merge; keep core_range at default 0..10 so tid_base_dim_0 stays
+            // epoch-invariant across k_gather / k_reduce / k_merge!
+            const uint32_t n_merge_cores = std::min(cur_b, 11u);
+            lp_m.grid = {n_merge_cores, 1u, 1u, 1u, 1u};
+            lp_m.box = {1u, 1u, 1u, 1u, 1u};
+            lp_m.predicate = pr_t;
+          } else {
+            lp_m = direct_single_tile_merge ? make_out_row_launch() : detail::make_row_launch(cur_b);
+            lp_m.predicate = pr_t;
+          }
           lp_m.srfs = {
               SrfArg(cur_b), SrfArg(max_cols), SrfArg(k), SrfArg(plan.num_splits),
               SrfArg(tile_col0), SrfArg(t), SrfArg(has_lens ? 1u : 0u),
               SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
               SrfArg(emit_v_u), SrfArg(emit_bm_u),
               SrfArg(0u), SrfArg(direct_single_tile_merge ? 1u : 0u),
+              SrfArg(cur_compact ? 1u : 0u),
           };
-          stream.tpc(k_merge, {len_d, req_d, pv_r, pi_r, rv_d, ri_d, ov_f, oi_f}, lp_m);
+          stream.tpc(k_merge, {len_d, req_d, pv_r, pi_r, rv_d, ri_d, ov_f, oi_f, meta_r}, lp_m);
         }
       };
 
@@ -1726,9 +1838,9 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
             SrfArg(0u), SrfArg(0u), SrfArg(has_lens ? 1u : 0u),
             SrfArg(indirect ? 1u : 0u), SrfArg(st_rows_c),
             SrfArg(emit_v_u), SrfArg(emit_bm_u),
-            SrfArg(1u), SrfArg(0u),
+            SrfArg(1u), SrfArg(0u), SrfArg(0u),
         };
-        stream.tpc(k_merge, {len_d, req_d, pv_dummy, pi_dummy, rv_r, ri_r, ov_f, oi_f}, lp_f);
+        stream.tpc(k_merge, {len_d, req_d, pv_dummy, pi_dummy, rv_r, ri_r, ov_f, oi_f, meta_dummy}, lp_f);
       }
     }
   });

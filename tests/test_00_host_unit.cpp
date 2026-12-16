@@ -3073,8 +3073,11 @@ int main() {
       }
       // Same-pred producer gather(0) -> MME(0) has NO cross-pred consumers, so emit_comp_signal==false!
       CHECK(dag.ops[0].signal_sob_slot == 0 && !dag.ops[0].emit_comp_signal);
-      // Cross-pred producer MME(0) -> gather(2) (WAR) MUST emit comp_pred_id!
-      CHECK(dag.ops[1].signal_sob_slot == 1 && dag.ops[1].emit_comp_signal);
+      // Same-pred tail coalescing redirects gather(2)'s WAR from MME(0) to reduce(0) (which
+      // strictly precedes gather(2) on the same 24 TPC cores), so MME(0) omits comp_pred_id
+      // and reduce(0) serves as the single cross-pred barrier for tile 0!
+      CHECK(dag.ops[1].signal_sob_slot == 1 && !dag.ops[1].emit_comp_signal);
+      CHECK(dag.ops[2].signal_sob_slot == 2 && dag.ops[2].emit_comp_signal);
       CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
       CHECK(dag.ops[2].waits.size() == 1u && dag.ops[2].waits[0].target == 2u);
     }
@@ -3226,6 +3229,149 @@ int main() {
       for (uint32_t t = 0u; t < 30u; ++t) {
         CHECK(dag.ops[t * 2u + 1u].emit_comp_signal);
       }
+    }
+    //    (f) Mutually-exclusive predicate groups (group_pred_id / group_comp_pred_id):
+    //        - Validation rejects invalid group IDs / collisions.
+    //        - 17-tile 5-bucket compacted pipeline stays in 1 SINGLE epoch, allocates ONE shared
+    //          SOB per 5-bucket MME group, emits ZERO comp_pred on inner gather/MME ops, and
+    //          deduplicates reduce's waits on all 5 buckets down to 1 single predicated wait!
+    //        - Cross-predicate consumer directly on a mutex group sets emit_comp_signal ONLY on
+    //          the final member of the group (emitting group_comp_pred_id once).
+    {
+      auto expect_throw = [](const PredicateRef& pr, const char* tag) -> bool {
+        try {
+          validate_predicate_ref(pr, tag);
+        } catch (const std::invalid_argument&) {
+          return true;
+        }
+        return false;
+      };
+      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 0u, 0u, 3u, 4u), "uncond_group"));
+      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 0u, 4u), "group_comp_no_group"));
+      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 5u, 4u), "group_eq_pred"));
+      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 2u, 4u), "group_reserved"));
+      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 3u, 3u), "group_comp_eq_group"));
+      validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 3u, 4u), "valid_group");
+
+      std::vector<StaticPredOpSummary> pipe;
+      {
+        StaticPredOpSummary prep{};
+        prep.is_tpc = true; prep.core_mask = 0x1u; prep.signal_delta = 1u;
+        pipe.push_back(prep);
+      }
+      // 17 tiles of gather(P_t) -> 5 mutually-exclusive MME buckets(group=P_t) -> reduce(P_t) -> merge(P_t)
+      // sharing 1 SRAM slot (like B=16 128K compacted paged_weighted_score_topk).
+      std::vector<size_t> tile_g(17u), tile_m0(17u), tile_r(17u), tile_mg(17u);
+      for (uint32_t t = 0u; t < 17u; ++t) {
+        const uint32_t li = (t < 2u) ? 0u : (1u + (t - 2u) / 2u);
+        const uint32_t p0 = (t < 2u) ? (2u + t * 6u) : (((t - 2u) % 2u) * 6u);
+        const AddrRef line(0x20000ull + static_cast<uint64_t>(li) * 256ull);
+        const uint8_t grp_p = static_cast<uint8_t>(3u + 2u * p0);
+        const uint8_t grp_c = static_cast<uint8_t>(grp_p + 1u);
+        const PredicateRef pr_any(line, grp_p, grp_c);
+
+        tile_g[t] = pipe.size();
+        StaticPredOpSummary g{};
+        g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr_any;
+        g.hazard_preds.push_back(0u);
+        g.pred_line_preds.push_back(0u);
+        if (t > 0u) g.hazard_preds.push_back(tile_r[t - 1u]);
+        pipe.push_back(g);
+
+        tile_m0[t] = pipe.size();
+        for (uint32_t bi = 0u; bi < 5u; ++bi) {
+          const uint8_t bp = static_cast<uint8_t>(3u + 2u * (p0 + 1u + bi));
+          StaticPredOpSummary m{};
+          m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u;
+          m.predicate = PredicateRef(line, bp, static_cast<uint8_t>(bp + 1u), grp_p, grp_c);
+          m.hazard_preds.push_back(0u);
+          m.pred_line_preds.push_back(0u);
+          m.hazard_preds.push_back(tile_g[t]);
+          if (t > 0u) m.hazard_preds.push_back(tile_r[t - 1u]);
+          pipe.push_back(m);
+        }
+
+        tile_r[t] = pipe.size();
+        StaticPredOpSummary r{};
+        r.is_tpc = true; r.core_mask = 0xFFFFFFu; r.signal_delta = 24u; r.predicate = pr_any;
+        r.hazard_preds.push_back(0u);
+        r.pred_line_preds.push_back(0u);
+        r.hazard_preds.push_back(tile_g[t]);
+        for (uint32_t bi = 0u; bi < 5u; ++bi) r.hazard_preds.push_back(tile_m0[t] + bi);
+        if (t > 0u) r.hazard_preds.push_back(tile_mg[t - 1u]);
+        pipe.push_back(r);
+
+        tile_mg[t] = pipe.size();
+        StaticPredOpSummary mg{};
+        mg.is_tpc = true; mg.core_mask = 0xFFFFFFu; mg.signal_delta = 24u; mg.predicate = pr_any;
+        mg.hazard_preds.push_back(0u);
+        mg.pred_line_preds.push_back(0u);
+        mg.hazard_preds.push_back(tile_r[t]);
+        pipe.push_back(mg);
+      }
+      // Finalize op on pred_any_scored (pair 1 on line 0).
+      {
+        StaticPredOpSummary fin{};
+        fin.is_tpc = true; fin.core_mask = 0xFFFFu; fin.signal_delta = 16u;
+        fin.predicate = PredicateRef(AddrRef(0x20000ull), 5u, 6u);
+        fin.hazard_preds.push_back(0u);
+        fin.pred_line_preds.push_back(0u);
+        fin.hazard_preds.push_back(tile_mg[16u]);
+        pipe.push_back(fin);
+      }
+
+      const auto dag = plan_static_pred_inline_dag(pipe);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.epochs[0].num_pipe_sobs_used <= 72u);
+      for (uint32_t t = 0u; t < 17u; ++t) {
+        const int16_t grp_slot = dag.ops[tile_m0[t]].signal_sob_slot;
+        CHECK(grp_slot >= 0);
+        for (uint32_t bi = 0u; bi < 5u; ++bi) {
+          CHECK(dag.ops[tile_m0[t] + bi].signal_sob_slot == grp_slot);
+          CHECK(!dag.ops[tile_m0[t] + bi].emit_comp_signal);
+        }
+        CHECK(!dag.ops[tile_g[t]].emit_comp_signal);
+        // Same-predicate tail coalescing redirects G(t+1)'s WAR from R(t) to Mg(t), so R(t)
+        // emits ZERO comp_pred writes and ONLY Mg(t) serves as the single tile barrier!
+        CHECK(!dag.ops[tile_r[t]].emit_comp_signal);
+        CHECK(dag.ops[tile_mg[t]].emit_comp_signal);
+        // reduce(t) waits on pred_line(0) + ONE deduplicated wait on grp_slot (+ prev tile mg)!
+        int grp_wait_cnt = 0;
+        for (const auto& w : dag.ops[tile_r[t]].waits) {
+          if (w.sob_slot == static_cast<uint8_t>(grp_slot)) {
+            ++grp_wait_cnt;
+            CHECK(w.target == 2u && !w.unconditional && !w.before_pred_load);
+          }
+        }
+        CHECK(grp_wait_cnt == 1);
+      }
+
+      // Direct cross-predicate consumer on a 3-member mutex group: ONLY last member emits comp!
+      std::vector<StaticPredOpSummary> xgrp;
+      const AddrRef xline(0x30000ull);
+      for (uint32_t bi = 0u; bi < 3u; ++bi) {
+        StaticPredOpSummary m{};
+        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u;
+        m.predicate = PredicateRef(xline, static_cast<uint8_t>(5u + 2u * bi),
+                                   static_cast<uint8_t>(6u + 2u * bi), 3u, 4u);
+        xgrp.push_back(m);
+      }
+      {
+        StaticPredOpSummary post{};
+        post.is_tpc = true; post.core_mask = 0x1u; post.signal_delta = 1u;
+        post.hazard_preds = {0u, 1u, 2u};
+        xgrp.push_back(post);
+      }
+      const auto xdag = plan_static_pred_inline_dag(xgrp);
+      CHECK(xdag.epochs.size() == 1u);
+      CHECK(xdag.epochs[0].num_pipe_sobs_used == 1u);
+      CHECK(xdag.ops[0].signal_sob_slot == 0 && !xdag.ops[0].emit_comp_signal);
+      CHECK(xdag.ops[1].signal_sob_slot == 0 && !xdag.ops[1].emit_comp_signal);
+      CHECK(xdag.ops[2].signal_sob_slot == 0 && xdag.ops[2].emit_comp_signal);
+      CHECK(xdag.ops[3].waits.size() == 1u &&
+            xdag.ops[3].waits[0].sob_slot == 0u &&
+            xdag.ops[3].waits[0].target == 2u &&
+            xdag.ops[3].waits[0].unconditional);
     }
   }
 

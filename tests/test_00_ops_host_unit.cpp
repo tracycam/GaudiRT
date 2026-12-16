@@ -2208,13 +2208,14 @@ void test_streaming_plans() {
               m1.sram_bytes <= 48u * mib,
           "B=1 128K picks 32K double-buffered tiles (4 tiles, 24 splits, 1 pred line)");
 
-    // B=16 128K dynamic: switches to 1-slot larger tile_k (<= 20 tiles, 2 pred lines)
-    // and O(batch * k) online Top-K SRAM (independent of max_cols!).
+    // B=16 128K dynamic: switches to 1-slot larger tile_k (<= 20 tiles) with active-row
+    // compaction + 5 mutually exclusive MME buckets {1,2,4,8,16} and O(batch * k) online Top-K SRAM.
     const auto m16 = plan_paged_score_topk(
         16u, 32u, 128u, 131072u, 512u, 0u, 0u, true, true, 0u, 48u * mib);
-    CHECK(m16.supported && m16.batch_chunk == 16u && m16.num_tiles <= 20u &&
-              m16.num_splits == 1u && m16.num_pred_lines <= 2u && m16.sram_bytes <= 48u * mib,
-          "B=16 128K dynamic fits <= 20 tiles in 48 MiB SRAM with online Top-K");
+    CHECK(m16.supported && m16.use_compact && m16.batch_chunk == 16u && m16.num_tiles <= 20u &&
+              m16.num_buckets == 5u && m16.b_buckets[0] == 1u && m16.b_buckets[4] == 16u &&
+              m16.num_splits == 1u && m16.num_pred_lines <= 12u && m16.sram_bytes <= 48u * mib,
+          "B=16 128K dynamic uses compacted 5-bucket MME plan <= 20 tiles in 48 MiB SRAM");
 
     // B=16 16K bounded: 2-slot double-buffered (<= 6 tiles).
     const auto m16k = plan_paged_score_topk(

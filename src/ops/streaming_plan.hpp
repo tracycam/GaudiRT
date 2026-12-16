@@ -293,24 +293,68 @@ inline RowTopkDynamicPlan plan_row_topk_dynamic(uint32_t rows,
 //     micro-batches `batch_chunk` if a huge batch cannot fit even 1 unit tile.
 struct PagedScorePlan {
   bool supported = false;
+  bool use_compact = false;
   uint32_t batch_chunk = 0;
   uint32_t tile_k = 0;
   uint32_t num_tiles = 0;
   uint32_t num_slots = 1;
   uint32_t num_splits = 1;
   uint32_t k_aligned = 64;
+  uint32_t num_buckets = 0;
+  uint32_t b_buckets[10] = {};
+  uint32_t meta_stride = 0;
   uint32_t num_pred_lines = 0;
   bool force_row_grouped_bmax = false;
   size_t pred_bytes = 0;
+  size_t tile_meta_bytes = 0;
   size_t run_vals_bytes = 0;
   size_t run_idx_bytes = 0;
   size_t part_vals_bytes = 0;
   size_t part_idx_bytes = 0;
+  size_t q_slot_bytes = 0;
   size_t k_slot_bytes = 0;
   size_t dots_slot_bytes = 0;
   size_t mask_slot_bytes = 0;
   size_t sram_bytes = 0;
 };
+
+inline uint32_t fill_paged_score_buckets(uint32_t bc, uint32_t out_buckets[10]) noexcept {
+  uint32_t nb = 0u;
+  uint32_t b = 1u;
+  while (b < bc && nb < 9u) {
+    out_buckets[nb++] = b;
+    b <<= 1u;
+  }
+  out_buckets[nb++] = bc;
+  return nb;
+}
+
+// Whole-tile slot-level predicate line packing (slots 3..31 = 29 slots per 256B line;
+// slots 3..6 on line 0 hold `pred_fast` + `pred_any_scored` + complements, leaving 25 slots):
+// guarantees every tile's `pred_tile_any` (+ complement = 2 slots) and ALL `num_buckets`
+// single-slot mutually-exclusive MME predicates (`comp_pred_id = 0`) reside on the SAME 256B line!
+inline uint32_t paged_score_pred_line_count(uint32_t num_tiles,
+                                            uint32_t slots_per_tile) noexcept {
+  const uint32_t t0 = 25u / slots_per_tile;
+  if (num_tiles <= t0) return 1u;
+  const uint32_t tp = 29u / slots_per_tile;
+  return 1u + streaming_div_ceil(num_tiles - t0, tp);
+}
+
+inline void paged_score_tile_pred_slot(uint32_t t, uint32_t slots_per_tile,
+                                       uint32_t& out_line,
+                                       uint8_t& out_slot_in_line) noexcept {
+  const uint32_t t0 = 25u / slots_per_tile;
+  if (t < t0) {
+    out_line = 0u;
+    out_slot_in_line = static_cast<uint8_t>(7u + t * slots_per_tile);
+  } else {
+    const uint32_t tp = 29u / slots_per_tile;
+    const uint32_t rel = t - t0;
+    out_line = 1u + rel / tp;
+    out_slot_in_line = static_cast<uint8_t>(3u + (rel % tp) * slots_per_tile);
+  }
+}
 
 inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
                                             uint32_t num_heads,
@@ -351,48 +395,72 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     const uint32_t tk = units * unit_cols;
     const uint32_t num_tiles = streaming_div_ceil(max_cols, tk);
     const uint32_t num_slots = (num_tiles >= 2u) ? req_slots : 1u;
+    // Active-row compaction + mutually exclusive power-of-2 MME buckets activate whenever
+    // dynamic row lengths are present with multi-row chunks (bc in [2, 256]).
+    const bool use_compact = has_row_lens && (bc > 1u) && (bc <= 256u);
+    uint32_t buckets[10]{};
+    const uint32_t num_buckets = use_compact ? fill_paged_score_buckets(bc, buckets) : 0u;
+    const uint32_t slots_per_tile = use_compact ? (2u + num_buckets) : 2u;
     const uint32_t num_pred_lines =
-        has_row_lens ? streaming_div_ceil(2u + num_tiles, 14u) : 0u;
+        has_row_lens ? paged_score_pred_line_count(num_tiles, slots_per_tile) : 0u;
     const size_t pred_b = static_cast<size_t>(num_pred_lines) * 256u;
+    const uint32_t meta_stride = use_compact ? (streaming_div_ceil(2u + bc, 64u) * 64u) : 0u;
+    const size_t meta_b =
+        use_compact ? align256(static_cast<size_t>(num_tiles) * meta_stride * sizeof(int32_t)) : 0u;
 
     uint32_t splits = 1u;
-    if (!force_row_grouped_bmax && bc < 12u && units >= 2u) {
+    if (!use_compact && !force_row_grouped_bmax && bc < 12u && units >= 2u) {
       splits = std::min<uint32_t>(kStreamingNumTpcCores / bc, units);
     }
 
     const uint64_t run_h64 = static_cast<uint64_t>(bc) * k_aligned * sizeof(uint32_t);
-    const uint64_t part_h64 =
-        (splits > 1u) ? (static_cast<uint64_t>(bc) * splits * k_aligned * sizeof(uint32_t)) : 0ull;
+    // Compact mode dynamically splits across all 24 TPC cores whenever active_b < 12;
+    // total partial split slots across all active rows is strictly <= 24 regardless of bc!
+    const uint64_t part_h64 = use_compact
+        ? (static_cast<uint64_t>(kStreamingNumTpcCores) * k_aligned * sizeof(uint32_t))
+        : ((splits > 1u) ? (static_cast<uint64_t>(bc) * splits * k_aligned * sizeof(uint32_t)) : 0ull);
+    const uint64_t q_b64 = use_compact
+        ? (static_cast<uint64_t>(bc) * num_heads * head_dim * 2ull)
+        : 0ull;
     const uint64_t k_b64 = static_cast<uint64_t>(bc) * tk * head_dim * 2ull;
     const uint64_t d_b64 = static_cast<uint64_t>(bc) * num_heads * tk * 4ull;
     const uint64_t m_b64 = static_cast<uint64_t>(bc) * tk * 4ull;
-    if (run_h64 > avail || part_h64 > avail || k_b64 > avail || d_b64 > avail || m_b64 > avail) {
+    if (run_h64 > avail || part_h64 > avail || q_b64 > avail || k_b64 > avail ||
+        d_b64 > avail || m_b64 > avail) {
       return false;
     }
 
     const size_t run_h = align256(static_cast<size_t>(run_h64));
     const size_t part_h = align256(static_cast<size_t>(part_h64));
+    const size_t q_b = align256(static_cast<size_t>(q_b64));
     const size_t k_b = align256(static_cast<size_t>(k_b64));
     const size_t d_b = align256(static_cast<size_t>(d_b64));
     const size_t m_b = align256(static_cast<size_t>(m_b64));
-    const size_t total = pred_b + run_h * 2u + part_h * 2u + (k_b + d_b + m_b) * num_slots;
+    const size_t total =
+        pred_b + meta_b + run_h * 2u + part_h * 2u + (q_b + k_b + d_b + m_b) * num_slots;
     if (total > avail) return false;
 
     out = PagedScorePlan{};
     out.supported = true;
+    out.use_compact = use_compact;
     out.batch_chunk = bc;
     out.tile_k = tk;
     out.num_tiles = num_tiles;
     out.num_slots = num_slots;
     out.num_splits = splits;
     out.k_aligned = k_aligned;
+    out.num_buckets = num_buckets;
+    for (uint32_t i = 0u; i < num_buckets; ++i) out.b_buckets[i] = buckets[i];
+    out.meta_stride = meta_stride;
     out.num_pred_lines = num_pred_lines;
     out.force_row_grouped_bmax = force_row_grouped_bmax;
     out.pred_bytes = pred_b;
+    out.tile_meta_bytes = meta_b;
     out.run_vals_bytes = run_h;
     out.run_idx_bytes = run_h;
     out.part_vals_bytes = part_h;
     out.part_idx_bytes = part_h;
+    out.q_slot_bytes = q_b;
     out.k_slot_bytes = k_b;
     out.dots_slot_bytes = d_b;
     out.mask_slot_bytes = m_b;

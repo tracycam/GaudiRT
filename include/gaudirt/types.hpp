@@ -169,17 +169,34 @@ struct CommSliceArg {
 // Optional `comp_pred_id` (in [3, 31], != pred_id) names a complement slot on the same
 // line that holds `!line[pred_id]`, enabling zero-ARC-stall inline QMAN fences across
 // consumers with different predicates or unconditional post-stages.
+// Optional `group_pred_id` (in [3, 31], != pred_id) marks a mutually-exclusive dispatch
+// group on the SAME `line`: all ops sharing `(line, group_pred_id)` with distinct
+// `pred_id`s are mutually exclusive at runtime (exactly one `pred_id` is 1 iff
+// `line[group_pred_id] == 1`). Members of a group have zero inter-member WAW hazards,
+// share ONE completion SOB, and act under effective predicate `(line, group_pred_id,
+// group_comp_pred_id)`.
 struct PredicateRef {
   AddrRef line{};
   uint8_t pred_id = 0;
   uint8_t comp_pred_id = 0;
+  uint8_t group_pred_id = 0;
+  uint8_t group_comp_pred_id = 0;
 
   constexpr PredicateRef() = default;
-  constexpr PredicateRef(AddrRef pred_line, uint8_t id, uint8_t comp_id = 0u)
-      : line(pred_line), pred_id(id), comp_pred_id(comp_id) {}
+  constexpr PredicateRef(AddrRef pred_line, uint8_t id, uint8_t comp_id = 0u,
+                         uint8_t grp_id = 0u, uint8_t grp_comp_id = 0u)
+      : line(pred_line),
+        pred_id(id),
+        comp_pred_id(comp_id),
+        group_pred_id(grp_id),
+        group_comp_pred_id(grp_comp_id) {}
 
   constexpr bool active() const noexcept { return pred_id != 0u; }
   constexpr bool has_complement() const noexcept { return pred_id != 0u && comp_pred_id != 0u; }
+  constexpr bool is_grouped() const noexcept { return pred_id != 0u && group_pred_id != 0u; }
+  constexpr PredicateRef effective() const noexcept {
+    return is_grouped() ? PredicateRef(line, group_pred_id, group_comp_pred_id) : *this;
+  }
 };
 
 // Explicit TPC compute core sub-range [lo, hi) within Gaudi2's 24 compute TPC cores.

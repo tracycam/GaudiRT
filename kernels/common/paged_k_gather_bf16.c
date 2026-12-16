@@ -33,46 +33,84 @@ static inline int pg_lookup_slot(tensor slot_table, int indirect, int req_r, int
   return (raw >= 0 && raw < num_pool_rows) ? raw : -1;
 }
 
+static inline void pg_compact_copy_q(tensor q_in, tensor q_compact, tensor tile_meta,
+                                     int cid, int active_b, int num_heads, int d_pairs,
+                                     int tile_idx) {
+  const int total_qh = active_b * num_heads;
+  for (int qi = cid; qi < total_qh; qi += 24) {
+    const int r = qi / num_heads;
+    const int h = qi - r * num_heads;
+    const int orig_b = s_i32_ld_g(gen_addr((int5){2 + r, tile_idx, 0, 0, 0}, tile_meta));
+    for (int dp = 0; dp < d_pairs; dp += 64) {
+      const int rem_d = s_i32_min(64, d_pairs - dp);
+      if (rem_d == 64) {
+        const uint64 qv = v_u32_ld_tnsr_b((int5){dp, h, orig_b, 0, 0}, q_in);
+        v_u32_st_tnsr((int5){dp, h, r, 0, 0}, q_compact, qv);
+      } else {
+        const char cnt = (char)(rem_d - 1);
+        const uint64 qv = v_u32_ld_tnsr_partial_b((int5){dp, h, orig_b, 0, 0}, q_in, cnt, 0);
+        v_u32_st_tnsr_partial((int5){dp, h, r, 0, 0}, q_compact, qv, cnt, 0);
+      }
+    }
+  }
+}
+
 #if KV_FORMAT == 0
 
 void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
           tensor k_sram, tensor mask_sram,
+          tensor q_in, tensor q_compact, tensor tile_meta,
           int batch, int D, int num_pool_rows, int max_cols,
           int tile_col0, int tile_k, int indirect, int slot_stride,
           int slot_shift, int has_row_lens, int k, int block_size,
-          int emit_vals) {
+          int emit_vals, int use_compact, int tile_idx, int num_heads) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int n_chunks = tile_k >> 6;
-  const int total_items = batch * n_chunks;
-  const int i_end = s_i32_min(end[0], total_items);
+  const int d_pairs = D >> 1;
+
+  int i_beg = beg[0];
+  int i_end = s_i32_min(end[0], batch * n_chunks);
+  if (use_compact != 0) {
+    const int cid = beg[0];
+    if (cid < 0 || cid >= 24) return;
+    const int active_b = s_i32_ld_g(gen_addr((int5){0, tile_idx, 0, 0, 0}, tile_meta));
+    if (active_b <= 0) return;
+    pg_compact_copy_q(q_in, q_compact, tile_meta, cid, active_b, num_heads, d_pairs, tile_idx);
+    const int total_items = active_b * n_chunks;
+    i_beg = (total_items * cid) / 24;
+    i_end = (total_items * (cid + 1)) / 24;
+  }
 
   const int table_cols = get_dim_size(slot_table, 0);
   const int num_table_rows = get_dim_size(slot_table, 1);
-  const int d_pairs = D >> 1;
   const int allow_short = (emit_vals == 0) && (block_size == 0);
   const uint64 lid = read_lane_id_4b_b();
   const uint64 neg_one_v = (uint64)0xffffffffu;
 
   int slots_slm[64];
-  int cached_b = -1;
+  int cached_r = -1;
+  int orig_b = -1;
   int req_r = -1;
   int eff_len = 0;
   int is_fast = 0;
 
-  for (int item = beg[0]; item < i_end; ++item) {
-    const int b = item / n_chunks;
-    const int tc = item - b * n_chunks;
-    if (b != cached_b) {
-      cached_b = b;
-      req_r = b;
+  for (int item = i_beg; item < i_end; ++item) {
+    const int r = item / n_chunks;
+    const int tc = item - r * n_chunks;
+    if (r != cached_r) {
+      cached_r = r;
+      orig_b = (use_compact != 0)
+                   ? s_i32_ld_g(gen_addr((int5){2 + r, tile_idx, 0, 0, 0}, tile_meta))
+                   : r;
+      req_r = orig_b;
       if (indirect != 0) {
-        req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
+        req_r = s_i32_ld_g(gen_addr((int5){orig_b, 0, 0, 0, 0}, req_rows));
         if (req_r < 0 || req_r >= num_table_rows) req_r = -1;
       }
       int row_len = max_cols;
       if (has_row_lens != 0) {
-        row_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
+        row_len = s_i32_ld_g(gen_addr((int5){orig_b, 0, 0, 0, 0}, row_lens));
         row_len = s_i32_min(max_cols, s_i32_max(0, row_len));
       }
       eff_len = (indirect != 0 && req_r < 0) ? 0 : row_len;
@@ -82,7 +120,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
     const int tc0 = tc << 6;
     const int c0 = tile_col0 + tc0;
     if (is_fast != 0 || c0 >= eff_len) {
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, neg_one_v);
+      v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, neg_one_v);
       continue;
     }
 
@@ -92,7 +130,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
       int all_valid = 1;
       #pragma clang loop unroll(disable)
       for (int j = 0; j < 64; j += 4) {
-        int5 sc = {c0 + j, b, 0, 0, 0};
+        int5 sc = {c0 + j, orig_b, 0, 0, 0};
         int s0 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 1;
         int s1 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 2;
         int s2 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 3;
@@ -110,7 +148,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
         const uint64 k2 = v_u32_ld_tnsr_b(kp, k_pool); kp[1] = s3;
         const uint64 k3 = v_u32_ld_tnsr_b(kp, k_pool);
 
-        int5 op = {0, tc0 + j, b, 0, 0};
+        int5 op = {0, tc0 + j, r, 0, 0};
         v_u32_st_tnsr(op, k_sram, k0); op[1] = tc0 + j + 1;
         v_u32_st_tnsr(op, k_sram, k1); op[1] = tc0 + j + 2;
         v_u32_st_tnsr(op, k_sram, k2); op[1] = tc0 + j + 3;
@@ -125,7 +163,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
         }
         mask_v = v_i32_sel_eq_u32_b(vm, 1u, mask_v, -1);
       }
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
+      v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, (uint64)mask_v);
       continue;
     }
 
@@ -155,7 +193,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
         const uint64 k2 = v_u32_ld_tnsr_b(kp, k_pool); kp[1] = s3;
         const uint64 k3 = v_u32_ld_tnsr_b(kp, k_pool);
 
-        int5 op = {0, tc0 + j, b, 0, 0};
+        int5 op = {0, tc0 + j, r, 0, 0};
         v_u32_st_tnsr(op, k_sram, k0); op[1] = tc0 + j + 1;
         v_u32_st_tnsr(op, k_sram, k1); op[1] = tc0 + j + 2;
         v_u32_st_tnsr(op, k_sram, k2); op[1] = tc0 + j + 3;
@@ -170,13 +208,13 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
         }
         mask_v = v_i32_sel_eq_u32_b(vm, 1u, mask_v, -1);
       }
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
+      v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, (uint64)mask_v);
       continue;
     }
 
     int all_valid = (n_valid_c == 64) ? 1 : 0;
     for (int j = 0; j < n_valid_c; ++j) {
-      const int sl = pg_lookup_slot(slot_table, indirect, req_r, b, c0 + j,
+      const int sl = pg_lookup_slot(slot_table, indirect, req_r, orig_b, c0 + j,
                                     slot_stride, slot_shift, table_cols, num_pool_rows);
       slots_slm[j] = sl;
       if (sl < 0) all_valid = 0;
@@ -187,9 +225,9 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
             ? v_u32_ld_tnsr_b((int5){dp, sl, 0, 0, 0}, k_pool)
             : v_u32_ld_tnsr_partial_b((int5){dp, sl, 0, 0, 0}, k_pool, cnt, 0);
         if (rem_d == 64) {
-          v_u32_st_tnsr((int5){dp, tc0 + j, b, 0, 0}, k_sram, kv);
+          v_u32_st_tnsr((int5){dp, tc0 + j, r, 0, 0}, k_sram, kv);
         } else {
-          v_u32_st_tnsr_partial((int5){dp, tc0 + j, b, 0, 0}, k_sram, kv, cnt, 0);
+          v_u32_st_tnsr_partial((int5){dp, tc0 + j, r, 0, 0}, k_sram, kv, cnt, 0);
         }
       }
     }
@@ -203,7 +241,7 @@ void main(tensor k_pool, tensor slot_table, tensor req_rows, tensor row_lens,
       }
       mask_v = v_i32_sel_eq_u32_b(vm, 1u, mask_v, -1);
     }
-    v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
+    v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, (uint64)mask_v);
   }
 }
 
@@ -260,15 +298,28 @@ static inline void pg_dequant_store_bf16(
 
 void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, tensor row_lens,
           tensor k_sram, tensor mask_sram,
+          tensor q_in, tensor q_compact, tensor tile_meta,
           int batch, int D, int num_pool_rows, int max_cols,
           int tile_col0, int tile_k, int indirect, int slot_stride,
           int slot_shift, int has_row_lens, int k, int block_size,
-          int emit_vals) {
+          int emit_vals, int use_compact, int tile_idx, int num_heads) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int n_chunks = tile_k >> 6;
-  const int total_items = batch * n_chunks;
-  const int i_end = s_i32_min(end[0], total_items);
+  const int d_pairs = D >> 1;
+
+  int i_beg = beg[0];
+  int i_end = s_i32_min(end[0], batch * n_chunks);
+  if (use_compact != 0) {
+    const int cid = beg[0];
+    if (cid < 0 || cid >= 24) return;
+    const int active_b = s_i32_ld_g(gen_addr((int5){0, tile_idx, 0, 0, 0}, tile_meta));
+    if (active_b <= 0) return;
+    pg_compact_copy_q(q_in, q_compact, tile_meta, cid, active_b, num_heads, d_pairs, tile_idx);
+    const int total_items = active_b * n_chunks;
+    i_beg = (total_items * cid) / 24;
+    i_end = (total_items * (cid + 1)) / 24;
+  }
 
   const int table_cols = get_dim_size(slot_table, 0);
   const int num_table_rows = get_dim_size(slot_table, 1);
@@ -285,24 +336,28 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
 #endif
 
   int slots_slm[64];
-  int cached_b = -1;
+  int cached_r = -1;
+  int orig_b = -1;
   int req_r = -1;
   int eff_len = 0;
   int is_fast = 0;
 
-  for (int item = beg[0]; item < i_end; ++item) {
-    const int b = item / n_chunks;
-    const int tc = item - b * n_chunks;
-    if (b != cached_b) {
-      cached_b = b;
-      req_r = b;
+  for (int item = i_beg; item < i_end; ++item) {
+    const int r = item / n_chunks;
+    const int tc = item - r * n_chunks;
+    if (r != cached_r) {
+      cached_r = r;
+      orig_b = (use_compact != 0)
+                   ? s_i32_ld_g(gen_addr((int5){2 + r, tile_idx, 0, 0, 0}, tile_meta))
+                   : r;
+      req_r = orig_b;
       if (indirect != 0) {
-        req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
+        req_r = s_i32_ld_g(gen_addr((int5){orig_b, 0, 0, 0, 0}, req_rows));
         if (req_r < 0 || req_r >= num_table_rows) req_r = -1;
       }
       int row_len = max_cols;
       if (has_row_lens != 0) {
-        row_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
+        row_len = s_i32_ld_g(gen_addr((int5){orig_b, 0, 0, 0, 0}, row_lens));
         row_len = s_i32_min(max_cols, s_i32_max(0, row_len));
       }
       eff_len = (indirect != 0 && req_r < 0) ? 0 : row_len;
@@ -312,7 +367,7 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
     const int tc0 = tc << 6;
     const int c0 = tile_col0 + tc0;
     if (is_fast != 0 || c0 >= eff_len) {
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, neg_one_v);
+      v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, neg_one_v);
       continue;
     }
 
@@ -326,7 +381,7 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
       for (int j = 0; j < 64; j += 4) {
         int s0, s1, s2, s3;
         if (indirect == 0) {
-          int5 sc = {c0 + j, b, 0, 0, 0};
+          int5 sc = {c0 + j, orig_b, 0, 0, 0};
           s0 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 1;
           s1 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 2;
           s2 = s_i32_ld_g(gen_addr(sc, slot_table)); sc[0] = c0 + j + 3;
@@ -378,10 +433,10 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
 #endif
         bfloat128 o0, o1, o2, o3;
         TPC_KV_APPLY_UE8M0_QUAD_ROWS128(sr0, sr1, sr2, sr3, sh0, b0, b1, b2, b3, o0, o1, o2, o3);
-        v_bf16_st_tnsr((int5){0, tc0 + j + 0, b, 0, 0}, k_sram, o0);
-        v_bf16_st_tnsr((int5){0, tc0 + j + 1, b, 0, 0}, k_sram, o1);
-        v_bf16_st_tnsr((int5){0, tc0 + j + 2, b, 0, 0}, k_sram, o2);
-        v_bf16_st_tnsr((int5){0, tc0 + j + 3, b, 0, 0}, k_sram, o3);
+        v_bf16_st_tnsr((int5){0, tc0 + j + 0, r, 0, 0}, k_sram, o0);
+        v_bf16_st_tnsr((int5){0, tc0 + j + 1, r, 0, 0}, k_sram, o1);
+        v_bf16_st_tnsr((int5){0, tc0 + j + 2, r, 0, 0}, k_sram, o2);
+        v_bf16_st_tnsr((int5){0, tc0 + j + 3, r, 0, 0}, k_sram, o3);
       }
       int64 mask_v = (int64)(lid + (unsigned)c0);
       if (all_valid == 0) {
@@ -392,18 +447,18 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
         }
         mask_v = v_i32_sel_eq_u32_b(vm, 1u, mask_v, -1);
       }
-      v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
+      v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, (uint64)mask_v);
       continue;
     }
 
     int all_valid = (n_valid_c == 64) ? 1 : 0;
     #pragma clang loop unroll(disable)
     for (int j = 0; j < n_valid_c; ++j) {
-      const int sl = pg_lookup_slot(slot_table, indirect, req_r, b, c0 + j,
+      const int sl = pg_lookup_slot(slot_table, indirect, req_r, orig_b, c0 + j,
                                     slot_stride, slot_shift, table_cols, num_pool_rows);
       slots_slm[j] = sl;
       if (sl < 0) all_valid = 0;
-      pg_dequant_store_bf16(k_pool, k_scale, k_sram, sl, D, tc0 + j, b,
+      pg_dequant_store_bf16(k_pool, k_scale, k_sram, sl, D, tc0 + j, r,
                             z128, dg_shift, mxfp4_lut);
     }
 
@@ -416,7 +471,7 @@ void main(tensor k_pool, tensor k_scale, tensor slot_table, tensor req_rows, ten
       }
       mask_v = v_i32_sel_eq_u32_b(vm, 1u, mask_v, -1);
     }
-    v_u32_st_tnsr((int5){tc0, b, 0, 0, 0}, mask_sram, (uint64)mask_v);
+    v_u32_st_tnsr((int5){tc0, r, 0, 0, 0}, mask_sram, (uint64)mask_v);
   }
 }
 

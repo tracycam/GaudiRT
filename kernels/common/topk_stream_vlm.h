@@ -179,12 +179,14 @@ static inline uint64 st_vlm_prune_topk(
     uint64 lid,
     uchar256 mr1, uchar256 mr2, uchar256 mr4,
     uchar256 ml1, uchar256 ml2, uchar256 ml4) {
-  // Pass 0: [min_key, max_key] over all n_vecs vectors.
+  // Pass 0: Precompute monotonic descending keys ONCE in VLM and find [min_key, max_key].
+  uint64 buf_key[ST_MAX_BUF_VECS];
   uint64 min_k = (uint64)0xffffffffu;
   uint64 max_k = (uint64)0x00000000u;
   #pragma clang loop unroll(disable)
   for (int v = 0; v < n_vecs; ++v) {
     const uint64 key = st_encode_f32_desc_u32(buf_val[v], (int64)buf_idx[v]);
+    buf_key[v] = key;
     min_k = v_u32_min_b(min_k, key);
     max_k = v_u32_max_b(max_k, key);
   }
@@ -205,7 +207,7 @@ static inline uint64 st_vlm_prune_topk(
     int64 c1 = 0, c2 = 0, c3 = 0;
     #pragma clang loop unroll(disable)
     for (int v = 0; v < n_vecs; ++v) {
-      const uint64 key = st_encode_f32_desc_u32(buf_val[v], (int64)buf_idx[v]);
+      const uint64 key = buf_key[v];
       c1 += v_i32_sel_leq_u32_b(key, m1, 1, 0);
       c2 += v_i32_sel_leq_u32_b(key, m2, 1, 0);
       c3 += v_i32_sel_leq_u32_b(key, m3, 1, 0);
@@ -244,7 +246,7 @@ static inline uint64 st_vlm_prune_topk(
   int64 tie_vec = 0;
   #pragma clang loop unroll(disable)
   for (int v = 0; v < n_vecs; ++v) {
-    const uint64 key = st_encode_f32_desc_u32(buf_val[v], (int64)buf_idx[v]);
+    const uint64 key = buf_key[v];
     const int64 eq = v_i32_sel_eq_u32_b(key, pivot_k, 1, 0);
     const int64 cnt = v_i32_reduce_nolut_add(eq);
     const int64 nxt = sub_run + cnt;
@@ -281,7 +283,7 @@ static inline uint64 st_vlm_prune_topk(
   for (int v = 0; v < n_vecs; ++v) {
     const uint64 raw = buf_val[v];
     const uint64 idx = buf_idx[v];
-    const uint64 key = st_encode_f32_desc_u32(raw, (int64)idx);
+    const uint64 key = buf_key[v];
     const uint64 pos = lid + (unsigned)(v << 6);
     const uint64 keep = v_u32_sel_less_u32_b(
         key, pivot_k, 1u,
