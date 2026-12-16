@@ -52,7 +52,10 @@ constexpr uint32_t kQpWqSize = 2048u;
 constexpr uint32_t kMaxRoundCcbBytes = 8192u;
 constexpr uint32_t kRtrMsgBytes = 16u;
 // Small-message 1-RTT Direct-Inbox BF16 AllReduce (zero RTR, zero AG, FP32 deterministic sum).
-constexpr size_t kSmallArMaxBytes = 65536u;
+// 1-RTT Direct-Inbox fast-path threshold (256 KiB): covers BS=1..16 BF16 AllReduce
+// (10..160 KiB) & small Broadcast with zero Phase 0 RTR / Phase 2 AG / VA exchange
+// (14 MiB total HBM inbox on 8 cards = 8 slots * 7 peers * 256 KiB).
+constexpr size_t kSmallArMaxBytes = 262144u;
 constexpr uint32_t kSmallArStrideElems = static_cast<uint32_t>(kSmallArMaxBytes / 2u);
 constexpr size_t kSmallArSingleLinkBytes = 16384u;
 

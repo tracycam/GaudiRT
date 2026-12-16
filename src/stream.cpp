@@ -369,29 +369,49 @@ struct Stream::Impl {
       throw std::runtime_error(
           "emit_wait_long_so: missing scheduler DCCM message queue address for " + queue_name);
     }
+    auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
     const detail::MonRef lmon = ensure_long_mon();
     const uint64_t sm = ref.sm_base;
     const uint32_t m = lmon.mon_idx;
     const uint32_t so = ref.so_idx;
     const uint64_t tgt = ref.target;
     const uint64_t wa_addr = dev.impl().sync_pool().wa_sob_addr();
+    const uint32_t cfg = detail::encode_mon_config(so, /*wr_num_m1=*/1u, /*is_long=*/true);
 
-    // 1. Long Monitor config on m+0: long_sob=1, wr_num_m1=1 (2 payloads for SW-67146 WA).
-    push_lbw_write(detail::sm_mon_cfg(sm, m + 0u),
-                   detail::encode_mon_config(so, /*wr_num_m1=*/1u, /*is_long=*/true));
-    // 2. Payload 0 (m+0): MON_EXP_FENCE_UPDATE -> consumer scheduler DCCM message queue.
-    push_lbw_write(detail::sm_mon_addrh(sm, m + 0u),
-                   static_cast<uint32_t>(dccm_msg_q_addr >> 32));
-    push_lbw_write(detail::sm_mon_addrl(sm, m + 0u),
-                   static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFULL));
-    push_lbw_write(detail::sm_mon_data(sm, m + 0u),
-                   detail::encode_fence_update_payload(fence_id));
-    // 3. Payload 1 (m+1): Gaudi2 SW-67146 dummy write (0) to DCORE0 SOB 8184.
-    push_lbw_write(detail::sm_mon_addrh(sm, m + 1u),
-                   static_cast<uint32_t>(wa_addr >> 32));
-    push_lbw_write(detail::sm_mon_addrl(sm, m + 1u),
-                   static_cast<uint32_t>(wa_addr & 0xFFFFFFFFULL));
-    push_lbw_write(detail::sm_mon_data(sm, m + 1u), 0u);
+    // Persistent SM Long Monitor register cache: MON_PAY_ADDRH/L/DATA and MON_CONFIG
+    // survive monitor firing; only MON_ARM[m+3..m+0] disarm upon trigger. Skipping
+    // invariant payload/config writes cuts per-sync LBW traffic from 11 -> 4-5 writes
+    // while strictly preserving SW-67146 (wr_num_m1=1, m+1 dummy write) & arm ordering.
+    if (!pq.hw_long_mon_init) {
+      // 1. Long Monitor config on m+0: long_sob=1, wr_num_m1=1 (2 payloads for SW-67146 WA).
+      push_lbw_write(detail::sm_mon_cfg(sm, m + 0u), cfg);
+      // 2. Payload 0 (m+0): MON_EXP_FENCE_UPDATE -> consumer scheduler DCCM message queue.
+      push_lbw_write(detail::sm_mon_addrh(sm, m + 0u),
+                     static_cast<uint32_t>(dccm_msg_q_addr >> 32));
+      push_lbw_write(detail::sm_mon_addrl(sm, m + 0u),
+                     static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFULL));
+      push_lbw_write(detail::sm_mon_data(sm, m + 0u),
+                     detail::encode_fence_update_payload(fence_id));
+      // 3. Payload 1 (m+1): Gaudi2 SW-67146 dummy write (0) to DCORE0 SOB 8184.
+      push_lbw_write(detail::sm_mon_addrh(sm, m + 1u),
+                     static_cast<uint32_t>(wa_addr >> 32));
+      push_lbw_write(detail::sm_mon_addrl(sm, m + 1u),
+                     static_cast<uint32_t>(wa_addr & 0xFFFFFFFFULL));
+      push_lbw_write(detail::sm_mon_data(sm, m + 1u), 0u);
+      pq.hw_long_mon_init = true;
+      pq.hw_long_mon_last_cfg = cfg;
+      pq.hw_long_mon_last_fence = fence_id;
+    } else {
+      if (cfg != pq.hw_long_mon_last_cfg) {
+        push_lbw_write(detail::sm_mon_cfg(sm, m + 0u), cfg);
+        pq.hw_long_mon_last_cfg = cfg;
+      }
+      if (fence_id != pq.hw_long_mon_last_fence) {
+        push_lbw_write(detail::sm_mon_data(sm, m + 0u),
+                       detail::encode_fence_update_payload(fence_id));
+        pq.hw_long_mon_last_fence = fence_id;
+      }
+    }
     // 4. Arm upper 3 chained monitors (m+3, m+2, m+1) BEFORE base m+0.
     for (uint32_t k = 3u; k >= 1u; --k) {
       const uint16_t hi15 = static_cast<uint16_t>((tgt >> (15u * k)) & 0x7FFFu);
@@ -420,16 +440,34 @@ struct Stream::Impl {
       throw std::runtime_error(
           "emit_wait_gp_sob: missing scheduler DCCM message queue address for " + queue_name);
     }
+    auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
     const uint64_t sm = mon.sm_base;
     const uint32_t m = mon.mon_idx;
-    push_lbw_write(detail::sm_mon_cfg(sm, m),
-                   detail::encode_mon_config(sob.so_idx, /*wr_num_m1=*/0u, /*is_long=*/false));
-    push_lbw_write(detail::sm_mon_addrh(sm, m),
-                   static_cast<uint32_t>(dccm_msg_q_addr >> 32));
-    push_lbw_write(detail::sm_mon_addrl(sm, m),
-                   static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFULL));
-    push_lbw_write(detail::sm_mon_data(sm, m),
-                   detail::encode_fence_update_payload(fence_id));
+    const uint32_t cfg = detail::encode_mon_config(sob.so_idx, /*wr_num_m1=*/0u, /*is_long=*/false);
+    const bool same_mon = (pq.hw_gp_mon_last_sm == mon.sm_idx && pq.hw_gp_mon_last_idx == m);
+    if (!same_mon) {
+      push_lbw_write(detail::sm_mon_cfg(sm, m), cfg);
+      push_lbw_write(detail::sm_mon_addrh(sm, m),
+                     static_cast<uint32_t>(dccm_msg_q_addr >> 32));
+      push_lbw_write(detail::sm_mon_addrl(sm, m),
+                     static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFULL));
+      push_lbw_write(detail::sm_mon_data(sm, m),
+                     detail::encode_fence_update_payload(fence_id));
+      pq.hw_gp_mon_last_sm = mon.sm_idx;
+      pq.hw_gp_mon_last_idx = m;
+      pq.hw_gp_mon_last_cfg = cfg;
+      pq.hw_gp_mon_last_fence = fence_id;
+    } else {
+      if (cfg != pq.hw_gp_mon_last_cfg) {
+        push_lbw_write(detail::sm_mon_cfg(sm, m), cfg);
+        pq.hw_gp_mon_last_cfg = cfg;
+      }
+      if (fence_id != pq.hw_gp_mon_last_fence) {
+        push_lbw_write(detail::sm_mon_data(sm, m),
+                       detail::encode_fence_update_payload(fence_id));
+        pq.hw_gp_mon_last_fence = fence_id;
+      }
+    }
     push_lbw_write(detail::sm_mon_arm(sm, m),
                    detail::encode_mon_arm_ge(sob.so_idx, target));
     push_fence_wait(fence_id, 1u);

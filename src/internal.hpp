@@ -378,8 +378,15 @@ struct PhysicalQueueState {
   uint8_t nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
   uint32_t hw_wait_fence_id = 32;
   detail::MonRef hw_long_mon{};
+  bool hw_long_mon_init = false;
+  uint32_t hw_long_mon_last_cfg = 0;
+  uint32_t hw_long_mon_last_fence = UINT32_MAX;
   detail::MonRef hw_gp_mon_d1{};
   detail::MonRef hw_gp_mon_d2{};
+  uint32_t hw_gp_mon_last_sm = UINT32_MAX;
+  uint32_t hw_gp_mon_last_idx = UINT32_MAX;
+  uint32_t hw_gp_mon_last_cfg = 0;
+  uint32_t hw_gp_mon_last_fence = UINT32_MAX;
   detail::SobRef comm_long_so{};
   volatile uint32_t* sm3_objs = nullptr;
   bool initialized = false;
