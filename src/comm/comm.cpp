@@ -309,10 +309,14 @@ struct Comm::Impl {
   std::thread p2p_thread;
   bool p2p_stop = false;
 
-  // Independent P2P slot retirement & per-peer monotonic publish sequence + claim bitmaps.
-  std::array<uint64_t, kNumP2pSlots> inflight_p2p_slot_target{};
-  std::array<bool, kNumP2pSlots> p2p_slot_busy{};
-  uint64_t p2p_seq = 0;
+  // Strictly disjoint Send (TX-ACK) and Recv (RX-done) P2P SOB slot pools so concurrent
+  // bidirectional messages exceeding kNumP2pSlots can NEVER form a resource-allocation cycle.
+  std::array<uint64_t, kNumP2pSlots> inflight_p2p_send_target{};
+  std::array<uint64_t, kNumP2pSlots> inflight_p2p_recv_target{};
+  std::array<bool, kNumP2pSlots> p2p_send_slot_busy{};
+  std::array<bool, kNumP2pSlots> p2p_recv_slot_busy{};
+  uint64_t p2p_send_slot_rr = 0;
+  uint64_t p2p_recv_slot_rr = 0;
   std::array<uint64_t, kMaxWorldSize> p2p_send_seq{};
   std::array<uint64_t, kMaxWorldSize> p2p_recv_seq{};
   std::array<std::array<uint8_t, kP2pRingCap>, kMaxWorldSize> p2p_peer_send_claimed{};
@@ -350,6 +354,7 @@ struct Comm::Impl {
       Submitted = 2,
       Failed = 3,
     };
+    std::mutex advance_mu;
     std::mutex mu;
     std::condition_variable cv;
     std::atomic<uint8_t> stage{Matching};
@@ -359,6 +364,7 @@ struct Comm::Impl {
     std::chrono::steady_clock::time_point start_time;
     size_t slot = 0;
     bool has_slot = false;
+    bool slot_is_send = false;
     std::vector<PendingP2pRemSend> rem_sends;
     std::vector<PendingP2pRemRecv> rem_recvs;
     std::array<std::array<uint32_t, 3>, kMaxWorldSize> need_wqes{};
@@ -493,7 +499,7 @@ struct Comm::Impl {
                           sob_base.so_idx + static_cast<uint32_t>(s * 3u + 2u),
                           sob_base.domain};
   }
-  detail::SobRef p2p_rtr_sob(size_t s) const noexcept {
+  detail::SobRef p2p_tx_ack_sob(size_t s) const noexcept {
     return detail::SobRef{sob_base.sm_base, sob_base.sm_idx,
                           sob_base.so_idx + static_cast<uint32_t>(3u * kNumSyncSlots + s * 2u + 0u),
                           sob_base.domain};
@@ -3022,34 +3028,46 @@ struct Comm::Impl {
     return comm_stream.record();
   }
 
-  bool try_acquire_free_p2p_slot(size_t& out_slot) {
-    // First pick any slot not currently assigned to a queued/matching batch.
-    size_t cand = kNumP2pSlots;
-    uint64_t cand_target = 0u;
+  bool try_acquire_free_p2p_slot(bool is_send, size_t& out_slot) {
+    // Non-blocking acquisition from the strictly disjoint Send (TX-ACK) or Recv (RX-done)
+    // hardware SOB pool. Never blocks `p2p_thread` inside `wait_target()` so other messages
+    // always continue progressing.
+    auto& busy = is_send ? p2p_send_slot_busy : p2p_recv_slot_busy;
+    auto& targets = is_send ? inflight_p2p_send_target : inflight_p2p_recv_target;
+    auto& rr = is_send ? p2p_send_slot_rr : p2p_recv_slot_rr;
+
+    // First snapshot which slots' previous HW target has already retired on `comm_stream`.
+    std::array<uint8_t, kNumP2pSlots> hw_ready{};
     {
-      std::lock_guard<std::mutex> lk(p2p_mu);
-      for (size_t i = 0u; i < kNumP2pSlots; ++i) {
-        const size_t s = static_cast<size_t>((p2p_seq + i) % kNumP2pSlots);
-        if (!p2p_slot_busy[s]) {
-          cand = s;
-          p2p_slot_busy[s] = true;
-          ++p2p_seq;
-          break;
+      std::lock_guard<std::recursive_mutex> clk(comm_mu);
+      for (size_t s = 0u; s < kNumP2pSlots; ++s) {
+        const uint64_t t = targets[s];
+        if (t == 0u || StreamInternalAccess::poll_target(comm_stream, t)) {
+          hw_ready[s] = 1u;
         }
       }
     }
-    if (cand == kNumP2pSlots) return false;
-    {
-      std::lock_guard<std::recursive_mutex> clk(comm_mu);
-      cand_target = inflight_p2p_slot_target[cand];
-      if (cand_target != 0u && !StreamInternalAccess::poll_target(comm_stream, cand_target)) {
-        (void)flush_comm_stream_with_profiler();
-        StreamInternalAccess::wait_target(comm_stream, cand_target);
-        reap_completed_rounds();
+    std::lock_guard<std::mutex> lk(p2p_mu);
+    for (size_t i = 0u; i < kNumP2pSlots; ++i) {
+      const size_t s = static_cast<size_t>((rr + i) % kNumP2pSlots);
+      if (!busy[s] && hw_ready[s] != 0u) {
+        busy[s] = true;
+        ++rr;
+        out_slot = s;
+        return true;
       }
     }
-    out_slot = cand;
-    return true;
+    return false;
+  }
+
+  void release_p2p_slot_locked(const std::shared_ptr<PendingP2pState>& b) {
+    if (!b->has_slot) return;
+    if (b->slot_is_send) {
+      p2p_send_slot_busy[b->slot] = false;
+    } else {
+      p2p_recv_slot_busy[b->slot] = false;
+    }
+    b->has_slot = false;
   }
 
   void fail_p2p_batch(const std::shared_ptr<PendingP2pState>& b, const std::exception_ptr& ep) {
@@ -3075,10 +3093,7 @@ struct Comm::Impl {
         shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].state.store(
             0u, std::memory_order_release);
       }
-      if (b->has_slot) {
-        p2p_slot_busy[b->slot] = false;
-        b->has_slot = false;
-      }
+      release_p2p_slot_locked(b);
     }
     std::lock_guard<std::mutex> blk(b->mu);
     b->err = ep;
@@ -3086,9 +3101,11 @@ struct Comm::Impl {
     b->cv.notify_all();
   }
 
-  // Advance a pending P2P batch through Matching -> WaitingPeerSob -> Submitted.
-  // Returns true iff the batch reached a terminal state (Submitted or Failed).
+  // Advance a pending P2P message through Matching -> WaitingPeerSob -> Submitted.
+  // Returns true iff the message reached a terminal state (Submitted or Failed).
   bool advance_p2p_batch(const std::shared_ptr<PendingP2pState>& b) {
+    std::unique_lock<std::mutex> adv_lk(b->advance_mu, std::try_to_lock);
+    if (!adv_lk.owns_lock()) return false;
     const char* name = "Comm::p2p_batch_async";
     const uint8_t st = b->stage.load(std::memory_order_acquire);
     if (st >= PendingP2pState::Submitted) return true;
@@ -3259,8 +3276,9 @@ struct Comm::Impl {
         uint64_t ready_val = 1u;
         if (r.bytes > 0u) {
           size_t slot = 0u;
-          if (!try_acquire_free_p2p_slot(slot)) return false;
+          if (!try_acquire_free_p2p_slot(/*is_send=*/false, slot)) return false;
           b->slot = slot;
+          b->slot_is_send = false;
           b->has_slot = true;
           ready_val = p2p_done_sob(slot).mmio_addr();
         }
@@ -3283,8 +3301,9 @@ struct Comm::Impl {
       if (b->ev_fork.valid() && !b->ev_fork.is_complete()) return false;
       if (s.bytes > 0u && !b->has_slot) {
         size_t slot = 0u;
-        if (!try_acquire_free_p2p_slot(slot)) return false;
+        if (!try_acquire_free_p2p_slot(/*is_send=*/true, slot)) return false;
         b->slot = slot;
+        b->slot_is_send = true;
         b->has_slot = true;
       }
     } else if (!b->rem_recvs.empty()) {
@@ -3317,7 +3336,8 @@ struct Comm::Impl {
     try {
       if (b->exp_done > 0u) {
         std::lock_guard<std::recursive_mutex> clk(comm_mu);
-        const detail::SobRef loc_done = p2p_done_sob(b->slot);
+        const detail::SobRef loc_done =
+            b->slot_is_send ? p2p_tx_ack_sob(b->slot) : p2p_done_sob(b->slot);
         const uint32_t need_ccb_bytes =
             kMaxRoundCcbBytes + static_cast<uint32_t>(b->tx_wqes + 1u) * 64u;
         ensure_wqe_and_ccb_capacity(b->need_wqes, nullptr, nullptr, need_ccb_bytes);
@@ -3385,7 +3405,11 @@ struct Comm::Impl {
           }
         }
         inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
-        inflight_p2p_slot_target[b->slot] = target;
+        if (b->slot_is_send) {
+          inflight_p2p_send_target[b->slot] = target;
+        } else {
+          inflight_p2p_recv_target[b->slot] = target;
+        }
         stats.num_collectives += 1u;
         StreamInternalAccess::note_comm_stream_bytes(comm_stream, b->total_tx_bytes);
         ev_join = comm_stream.record();
@@ -3403,8 +3427,7 @@ struct Comm::Impl {
 
     if (b->has_slot) {
       std::lock_guard<std::mutex> lk(p2p_mu);
-      p2p_slot_busy[b->slot] = false;
-      b->has_slot = false;
+      release_p2p_slot_locked(b);
     }
     {
       std::lock_guard<std::mutex> blk(b->mu);
@@ -4046,7 +4069,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->slot_p2_sob(s), 0u, false);
   }
   for (size_t s = 0; s < kNumP2pSlots; ++s) {
-    StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->p2p_rtr_sob(s), 0u, false);
+    StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->p2p_tx_ack_sob(s), 0u, false);
     StreamInternalAccess::emit_reset_sob(impl->comm_stream, impl->p2p_done_sob(s), 0u, false);
   }
   const uint64_t init_t = StreamInternalAccess::bump_comm_target_and_signal(impl->comm_stream);
