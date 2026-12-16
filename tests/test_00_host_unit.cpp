@@ -3367,11 +3367,162 @@ int main() {
       CHECK(xdag.epochs[0].num_pipe_sobs_used == 1u);
       CHECK(xdag.ops[0].signal_sob_slot == 0 && !xdag.ops[0].emit_comp_signal);
       CHECK(xdag.ops[1].signal_sob_slot == 0 && !xdag.ops[1].emit_comp_signal);
-      CHECK(xdag.ops[2].signal_sob_slot == 0 && xdag.ops[2].emit_comp_signal);
+      CHECK(xdag.ops[2].signal_sob_slot == 0 && xdag.ops[2].emit_comp_signal &&
+            xdag.ops[2].comp_pred_id == 4u);
       CHECK(xdag.ops[3].waits.size() == 1u &&
             xdag.ops[3].waits[0].sob_slot == 0u &&
             xdag.ops[3].waits[0].target == 2u &&
             xdag.ops[3].waits[0].unconditional);
+
+      // Exact SOB credit simulator for any planned StaticPredDagPlan under a runtime predicate map.
+      auto verify_sob_liveness = [](const std::vector<StaticPredOpSummary>& ops_in,
+                                    const StaticPredDagPlan& plan,
+                                    auto&& eval_p) -> bool {
+        for (const auto& ep : plan.epochs) {
+          std::vector<uint32_t> sob_val(kStaticNumPipeSobs, 0u);
+          for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
+            const auto& sp = plan.ops[i];
+            const bool op_runs = !ops_in[i].predicate.active() ||
+                                 eval_p(ops_in[i].predicate.line, ops_in[i].predicate.pred_id);
+            for (const auto& w : sp.waits) {
+              const bool wait_runs = w.before_pred_load || w.unconditional || op_runs;
+              if (wait_runs && sob_val[w.sob_slot] < w.target) {
+                return false;  // Deadlock!
+              }
+            }
+            if (sp.signal_sob_slot >= 0) {
+              const size_t sl = static_cast<size_t>(sp.signal_sob_slot);
+              if (op_runs) sob_val[sl] += ops_in[i].signal_delta;
+              if (sp.emit_comp_signal && sp.comp_pred_id != 0u &&
+                  eval_p(ops_in[i].predicate.line, sp.comp_pred_id)) {
+                sob_val[sl] += ops_in[i].signal_delta;
+              }
+            }
+          }
+        }
+        return true;
+      };
+
+      // (g) Asymmetric non-complement producer feeding only ONE member of a mutex group:
+      //     P(0) feeds B(2) only (not A(1)); A(1), B(2) are mutex (group=3, comp=4); C(3) <- {A, B}.
+      //     Planner pulls split back to A(1) so Epoch 0 = [P], Epoch 1 = [A, B, C] -> 0 deadlocks!
+      for (int both : {1, 0}) {
+        const AddrRef gl(0x40000ull);
+        const AddrRef pl(0x50000ull);
+        std::vector<StaticPredOpSummary> ops(4u);
+        for (size_t i = 0u; i < 4u; ++i) {
+          ops[i].is_tpc = (i == 0u || i == 3u);
+          ops[i].core_mask = ops[i].is_tpc ? 1u : 3u;
+          ops[i].signal_delta = ops[i].is_tpc ? 1u : 2u;
+        }
+        ops[0].predicate = PredicateRef(pl, 3u);                  // P: no complement
+        ops[1].predicate = PredicateRef(gl, 5u, 0u, 3u, 4u);      // A: mutex group (3, comp 4)
+        ops[2].predicate = PredicateRef(gl, 6u, 0u, 3u, 4u);      // B: mutex group (3, comp 4)
+        if (both) ops[1].hazard_preds = {0u};
+        ops[2].hazard_preds = {0u};
+        ops[3].hazard_preds = {1u, 2u};
+        const auto dag = plan_static_pred_inline_dag(ops);
+        CHECK(dag.epochs.size() == 2u);
+        CHECK(dag.ops[0].epoch_id == 0u);
+        CHECK(dag.ops[1].epoch_id == 1u && dag.ops[2].epoch_id == 1u && dag.ops[3].epoch_id == 1u);
+        for (int active_arm : {0, 1, 2}) {  // 0=none, 1=A, 2=B
+          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
+            if (same_addr_ref(l, pl)) return pid == 3u;
+            if (pid == 5u) return active_arm == 1;
+            if (pid == 6u) return active_arm == 2;
+            if (pid == 3u) return active_arm != 0;
+            if (pid == 4u) return active_arm == 0;
+            return false;
+          }));
+        }
+      }
+
+      // (h) Non-complement producer interleaved INSIDE a mutex group [A(0), P(1), B(2), C(3)]
+      //     where B <- P: group cannot stay intact, cleanly degrades to individual predicates
+      //     (C splits to hard barrier since B has comp_pred_id=0) -> 0 deadlocks!
+      {
+        const AddrRef gl(0x41000ull);
+        const AddrRef pl(0x51000ull);
+        std::vector<StaticPredOpSummary> ops(4u);
+        ops[0].is_tpc = false; ops[0].core_mask = 3u; ops[0].signal_delta = 2u;
+        ops[0].predicate = PredicateRef(gl, 5u, 0u, 3u, 4u);
+        ops[1].is_tpc = true;  ops[1].core_mask = 1u; ops[1].signal_delta = 1u;
+        ops[1].predicate = PredicateRef(pl, 3u);
+        ops[2].is_tpc = false; ops[2].core_mask = 3u; ops[2].signal_delta = 2u;
+        ops[2].predicate = PredicateRef(gl, 6u, 0u, 3u, 4u);
+        ops[2].hazard_preds = {1u};
+        ops[3].is_tpc = true;  ops[3].core_mask = 1u; ops[3].signal_delta = 1u;
+        ops[3].hazard_preds = {0u, 2u};
+        const auto dag = plan_static_pred_inline_dag(ops);
+        CHECK(dag.epochs.size() == 3u);
+        CHECK(dag.ops[0].epoch_id == 0u && dag.ops[1].epoch_id == 0u &&
+              dag.ops[2].epoch_id == 1u && dag.ops[3].epoch_id == 2u);
+        CHECK(dag.ops[3].waits.empty());
+        for (int active_arm : {0, 1, 2}) {
+          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
+            if (same_addr_ref(l, pl)) return pid == 3u;
+            if (pid == 5u) return active_arm == 1;
+            if (pid == 6u) return active_arm == 2;
+            if (pid == 3u) return active_arm != 0;
+            if (pid == 4u) return active_arm == 0;
+            return false;
+          }));
+        }
+      }
+
+      // (i) Degraded group with individual comp_pred_id (9/10) emits individual comp_pred_id=10
+      //     (NEVER group_comp_pred_id=4!), and interleaved consumer [A(0), C(1), B(2)] degrades safely!
+      {
+        const AddrRef gl(0x42000ull);
+        const AddrRef pl(0x52000ull);
+        std::vector<StaticPredOpSummary> ops(4u);
+        ops[0].is_tpc = false; ops[0].core_mask = 3u; ops[0].signal_delta = 2u;
+        ops[0].predicate = PredicateRef(gl, 5u, 9u, 3u, 4u);
+        ops[1].is_tpc = true;  ops[1].core_mask = 1u; ops[1].signal_delta = 1u;
+        ops[1].predicate = PredicateRef(pl, 3u);
+        ops[2].is_tpc = false; ops[2].core_mask = 3u; ops[2].signal_delta = 2u;
+        ops[2].predicate = PredicateRef(gl, 6u, 10u, 3u, 4u);
+        ops[2].hazard_preds = {1u};
+        ops[3].is_tpc = true;  ops[3].core_mask = 1u; ops[3].signal_delta = 1u;
+        ops[3].hazard_preds = {0u, 2u};
+        const auto dag = plan_static_pred_inline_dag(ops);
+        CHECK(dag.epochs.size() == 2u);
+        CHECK(dag.ops[2].emit_comp_signal && dag.ops[2].comp_pred_id == 10u);
+        for (int active_arm : {0, 1, 2}) {
+          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
+            if (same_addr_ref(l, pl)) return pid == 3u;
+            if (pid == 5u) return active_arm == 1;
+            if (pid == 9u) return active_arm != 1;
+            if (pid == 6u) return active_arm == 2;
+            if (pid == 10u) return active_arm != 2;
+            if (pid == 3u) return active_arm != 0;
+            if (pid == 4u) return active_arm == 0;
+            return false;
+          }));
+        }
+
+        // Interleaved consumer [A(0), C(1)<-A, B(2)]: degrades group so C never waits on future B!
+        std::vector<StaticPredOpSummary> mid(3u);
+        mid[0].is_tpc = false; mid[0].core_mask = 3u; mid[0].signal_delta = 2u;
+        mid[0].predicate = PredicateRef(gl, 5u, 9u, 3u, 4u);
+        mid[1].is_tpc = true;  mid[1].core_mask = 1u; mid[1].signal_delta = 1u;
+        mid[1].hazard_preds = {0u};
+        mid[2].is_tpc = false; mid[2].core_mask = 3u; mid[2].signal_delta = 2u;
+        mid[2].predicate = PredicateRef(gl, 6u, 10u, 3u, 4u);
+        const auto mdag = plan_static_pred_inline_dag(mid);
+        CHECK(mdag.ops[0].emit_comp_signal && mdag.ops[0].comp_pred_id == 9u);
+        for (int active_arm : {0, 1, 2}) {
+          CHECK(verify_sob_liveness(mid, mdag, [&](const AddrRef&, uint8_t pid) {
+            if (pid == 5u) return active_arm == 1;
+            if (pid == 9u) return active_arm != 1;
+            if (pid == 6u) return active_arm == 2;
+            if (pid == 10u) return active_arm != 2;
+            if (pid == 3u) return active_arm != 0;
+            if (pid == 4u) return active_arm == 0;
+            return false;
+          }));
+        }
+      }
     }
   }
 
