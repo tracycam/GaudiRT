@@ -204,7 +204,7 @@ ctest --test-dir build --output-on-failure
 | [src/ops/vliw/](src/ops/vliw/) | 4-layer `Gaudi2VliwAsm` (ISA encoder, 128-bit compressor, scoreboard, SSA DAG scheduler, math & backend) |
 | [kernels/](kernels/) | 89 curated 0-SFU-LUT Gaudi2 TPC-C AOT kernels (Attention, MoE BF16/FP8/MXFP4, Conv1d, DeltaRule, >4 GiB Gather, Norm, Sampling) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Full 4-layer architecture, contracts, staged roadmap, and complete silicon verification ledger |
-| [docs/gaudi2-pitfalls.md](docs/gaudi2-pitfalls.md) | **30 hardware-verified Gaudi2 silicon & firmware pitfalls** (MME EU banks, Virtual SOBs, FP8/MXFP4, VLIW ISA hazards, Scale-Up RDMA, ARC sync & Host PMMU hugepages) |
+| [docs/gaudi2-pitfalls.md](docs/gaudi2-pitfalls.md) | **37 hardware-verified Gaudi2 silicon & firmware pitfalls** (MME EU banks, Virtual SOBs, FP8/MXFP4, VLIW ISA hazards, Scale-Up RDMA & per-QP DB FIFOs, Static-CQ predicates, 4 GiB CQ_PTR_LO, MME DISPATCH_BARRIER & Host PMMU hugepages) |
 | [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) | Companion L3 C11 ABI + zero-dep Python package (Paged Attention, `GaudiGraph`, real-weight Layer 0) |
 | [torch-gaudirt](https://github.com/tracycam/torch-gaudirt) | Companion PyTorch `PrivateUse1` (`torch.gaudi`) backend & `ProcessGroupGaudi` over `libgaudirt_c.so` |
 | [sglang-gaudirt](https://github.com/tracycam/sglang-gaudirt) | Out-of-tree upstream SGLang 1.0+ hardware platform plugin (TP=1/2/4, FP8/BF16, ViT, Speculative, Radix Cache) |

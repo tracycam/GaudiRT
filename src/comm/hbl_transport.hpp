@@ -13,6 +13,7 @@ namespace gaudirt::detail {
 
 struct QpLink {
   void* qp = nullptr;
+  void* usr_fifo = nullptr;
   volatile Gaudi2SqWqe* swq = nullptr;
   volatile Gaudi2RqWqe* rwq = nullptr;
   uint32_t hw_port = 0;    // 0-based physical Gaudi2 NIC port [0..23]
@@ -26,8 +27,10 @@ struct QpLink {
 
 // Device-shared thread-safe bare-metal Gaudi2 RDMA transport.
 // Lazily owned by Device::Impl so arbitrary overlapping Comm instances on the
-// same card share ONE ibv_context/ibv_pd/per-port CQ+USR_FIFO while each Comm
-// creates independent QPs on the physical ports connecting its peers.
+// same card share ONE ibv_context/ibv_pd/per-port CQ while each QP allocates
+// its own dedicated hardware doorbell USR_FIFO (Gaudi2 provides 30 DB FIFOs per
+// physical port for max_num_of_wqs=16), eliminating cross-stream FIRST32/SECOND32
+// doorbell register clobbering across concurrent time-sliced Comm streams.
 // Control-plane calls lock mu_; hot-path WQE/doorbell ops touch only QpLink (lock-free).
 class HblTransport {
  public:
@@ -62,8 +65,6 @@ class HblTransport {
   uint64_t hw_ports_mask_ = 0;
   uint32_t hw_to_ib_port_[24]{};
   void* port_cq_[24]{};
-  void* port_uf_[24]{};
-  uint64_t port_db_lbu_[24]{};
   uint32_t port_wq_size_[24]{};
   uint64_t configured_hw_ports_mask_ = 0;
 };

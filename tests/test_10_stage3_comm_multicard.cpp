@@ -458,43 +458,64 @@ int main(int argc, char** argv) {
             tp_comm->register_buffer(b_tp.addr(), b_tp.size);
             ep_comm->register_buffer(b_ep.addr(), b_ep.size);
 
-            // Exact powers-of-two per rank: rank r holds 2^r = {1, 2, 4, 8} -> exact BF16 sums!
-            // world sum = 1+2+4+8 = 15
-            // tp sums   = {0,1}: 1+2 = 3;   {2,3}: 4+8 = 12
-            // ep sums   = {0,2}: 1+4 = 5;   {1,3}: 2+8 = 10
-            const float my_val = static_cast<float>(1u << rank);
-            std::vector<uint16_t> h_init(kN, f32_to_bf16(my_val));
-            dev.copy_h2d(b_world.addr(), h_init.data(), b_world.size);
-            dev.copy_h2d(b_tp.addr(), h_init.data(), b_tp.size);
-            dev.copy_h2d(b_ep.addr(), h_init.data(), b_ep.size);
-
-            // Launch tp_comm AND ep_comm CONCURRENTLY on their own disjoint scaleout_send streams,
-            // AND simultaneously launch world_comm (sharing the exact same physical NIC ports!!).
-            world_oob.barrier(rank);
-            tp_comm->all_reduce(tp_comm->stream(), b_tp.addr(), b_tp.addr(), kN, DType::BF16, ReduceOp::Sum);
-            ep_comm->all_reduce(ep_comm->stream(), b_ep.addr(), b_ep.addr(), kN, DType::BF16, ReduceOp::Sum);
-            world_comm->all_reduce(world_comm->stream(), b_world.addr(), b_world.addr(), kN, DType::BF16, ReduceOp::Sum);
-            tp_comm->stream().sync();
-            ep_comm->stream().sync();
-            world_comm->stream().sync();
-
+            // Round-varying exact BF16 integers so stale results from round r_it-1 can never
+            // satisfy round r_it, AND rotated concurrent launch orders across rounds!
+            // With scale s in [1..7] (all exact BF16 integers <= 105):
+            //   rank r holds s * 2^r -> world = 15*s, tp = {3, 12}*s, ep = {5, 10}*s.
+            std::vector<uint16_t> h_init(kN);
             std::vector<uint16_t> got_w(kN), got_tp(kN), got_ep(kN);
-            dev.copy_d2h(got_w.data(), b_world.addr(), b_world.size);
-            dev.copy_d2h(got_tp.data(), b_tp.addr(), b_tp.size);
-            dev.copy_d2h(got_ep.data(), b_ep.addr(), b_ep.size);
 
-            const uint16_t exp_w  = f32_to_bf16(15.0f);
-            const uint16_t exp_tp = f32_to_bf16(tp_group == 0u ? 3.0f : 12.0f);
-            const uint16_t exp_ep = f32_to_bf16(ep_group == 0u ? 5.0f : 10.0f);
-            for (size_t i = 0; i < kN; ++i) {
-              if (got_w[i] != exp_w || got_tp[i] != exp_tp || got_ep[i] != exp_ep) {
-                throw std::runtime_error(
-                    "Test 1 concurrent multi-Comm mismatch on rank " + std::to_string(rank) +
-                    " idx " + std::to_string(i) +
-                    " world=" + std::to_string(bf16_to_f32(got_w[i])) +
-                    " tp=" + std::to_string(bf16_to_f32(got_tp[i])) +
-                    " ep=" + std::to_string(bf16_to_f32(got_ep[i])));
+            // Launch tp_comm, ep_comm, and world_comm CONCURRENTLY for 20 rounds on their
+            // disjoint scaleout_send streams sharing the exact same physical NIC ports, proving
+            // zero cross-stream FIRST32/SECOND32 doorbell FIFO clobbering (Pitfall #37).
+            constexpr int kOverlapRounds = 20;
+            for (int r_it = 0; r_it < kOverlapRounds; ++r_it) {
+              const float scale = static_cast<float>((r_it % 7) + 1);
+              const float my_val = scale * static_cast<float>(1u << rank);
+              std::fill(h_init.begin(), h_init.end(), f32_to_bf16(my_val));
+              const uint16_t exp_w  = f32_to_bf16(15.0f * scale);
+              const uint16_t exp_tp = f32_to_bf16((tp_group == 0u ? 3.0f : 12.0f) * scale);
+              const uint16_t exp_ep = f32_to_bf16((ep_group == 0u ? 5.0f : 10.0f) * scale);
+
+              dev.copy_h2d(b_world.addr(), h_init.data(), b_world.size);
+              dev.copy_h2d(b_tp.addr(), h_init.data(), b_tp.size);
+              dev.copy_h2d(b_ep.addr(), h_init.data(), b_ep.size);
+
+              world_oob.barrier(rank);
+              if (r_it % 3 == 0) {
+                tp_comm->all_reduce(tp_comm->stream(), b_tp.addr(), b_tp.addr(), kN, DType::BF16, ReduceOp::Sum);
+                ep_comm->all_reduce(ep_comm->stream(), b_ep.addr(), b_ep.addr(), kN, DType::BF16, ReduceOp::Sum);
+                world_comm->all_reduce(world_comm->stream(), b_world.addr(), b_world.addr(), kN, DType::BF16, ReduceOp::Sum);
+              } else if (r_it % 3 == 1) {
+                world_comm->all_reduce(world_comm->stream(), b_world.addr(), b_world.addr(), kN, DType::BF16, ReduceOp::Sum);
+                tp_comm->all_reduce(tp_comm->stream(), b_tp.addr(), b_tp.addr(), kN, DType::BF16, ReduceOp::Sum);
+                ep_comm->all_reduce(ep_comm->stream(), b_ep.addr(), b_ep.addr(), kN, DType::BF16, ReduceOp::Sum);
+              } else {
+                ep_comm->all_reduce(ep_comm->stream(), b_ep.addr(), b_ep.addr(), kN, DType::BF16, ReduceOp::Sum);
+                world_comm->all_reduce(world_comm->stream(), b_world.addr(), b_world.addr(), kN, DType::BF16, ReduceOp::Sum);
+                tp_comm->all_reduce(tp_comm->stream(), b_tp.addr(), b_tp.addr(), kN, DType::BF16, ReduceOp::Sum);
               }
+              tp_comm->stream().sync();
+              ep_comm->stream().sync();
+              world_comm->stream().sync();
+
+              dev.copy_d2h(got_w.data(), b_world.addr(), b_world.size);
+              dev.copy_d2h(got_tp.data(), b_tp.addr(), b_tp.size);
+              dev.copy_d2h(got_ep.data(), b_ep.addr(), b_ep.size);
+
+              for (size_t i = 0; i < kN; ++i) {
+                if (got_w[i] != exp_w || got_tp[i] != exp_tp || got_ep[i] != exp_ep) {
+                  throw std::runtime_error(
+                      "Test 1 concurrent multi-Comm mismatch on round " + std::to_string(r_it) +
+                      " rank " + std::to_string(rank) +
+                      " idx " + std::to_string(i) +
+                      " world=" + std::to_string(bf16_to_f32(got_w[i])) +
+                      "(exp " + std::to_string(bf16_to_f32(exp_w)) + ")" +
+                      " tp=" + std::to_string(bf16_to_f32(got_tp[i])) +
+                      " ep=" + std::to_string(bf16_to_f32(got_ep[i])));
+                }
+              }
+              world_oob.barrier(rank);
             }
             world_comm->unregister_buffer(b_world.addr());
             tp_comm->unregister_buffer(b_tp.addr());

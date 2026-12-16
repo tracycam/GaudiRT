@@ -214,19 +214,12 @@ void HblTransport::close_locked() noexcept {
   if (!ctx_ && !pd_) return;
   HblApi& api = hbl_api();
   for (int p = 0; p < 24; ++p) {
-    if (port_uf_[p]) {
-      if (api.dv_destroy_usr_fifo) {
-        (void)api.dv_destroy_usr_fifo(static_cast<struct hbldv_usr_fifo*>(port_uf_[p]));
-      }
-      port_uf_[p] = nullptr;
-    }
     if (port_cq_[p]) {
       if (api.destroy_cq) {
         (void)api.destroy_cq(static_cast<struct ibv_cq*>(port_cq_[p]));
       }
       port_cq_[p] = nullptr;
     }
-    port_db_lbu_[p] = 0;
     port_wq_size_[p] = 0;
     hw_to_ib_port_[p] = 0;
   }
@@ -298,20 +291,7 @@ void HblTransport::ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size) 
                              ") failed (errno=" + std::to_string(errno) + ")");
   }
 
-  struct hbldv_usr_fifo_attr fa{};
-  fa.port_num = ib_port;
-  fa.usr_fifo_type = HBLDV_USR_FIFO_TYPE_DB;
-  struct hbldv_usr_fifo* uf = api.dv_create_usr_fifo(ctx, &fa);
-  if (!uf) {
-    (void)api.destroy_cq(cq);
-    throw std::runtime_error("HblTransport: hbldv_create_usr_fifo(hw_port=" +
-                             std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
-                             ") failed (errno=" + std::to_string(errno) + ")");
-  }
-
   port_cq_[hw_port] = cq;
-  port_uf_[hw_port] = uf;
-  port_db_lbu_[hw_port] = nic_db_lbu(hw_port, uf->usr_fifo_num, uf->regs_offset);
   port_wq_size_[hw_port] = wq_size;
   configured_hw_ports_mask_ |= (1ULL << hw_port);
 }
@@ -325,13 +305,29 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
   const uint32_t ib_port = hw_to_ib_port_locked(hw_port);
 
   HblApi& api = hbl_api();
+  auto* ctx = static_cast<struct ibv_context*>(ctx_);
+
+  // Allocate a dedicated hardware doorbell FIFO (Gaudi2 offers 30 DB FIFOs per
+  // physical port vs max_num_of_wqs=16) so concurrent Comm streams sharing a
+  // physical port never interleave FIRST32/SECOND32 writes on a shared UMR FIFO.
+  struct hbldv_usr_fifo_attr fa{};
+  fa.port_num = ib_port;
+  fa.usr_fifo_type = HBLDV_USR_FIFO_TYPE_DB;
+  struct hbldv_usr_fifo* uf = api.dv_create_usr_fifo(ctx, &fa);
+  if (!uf) {
+    throw std::runtime_error("HblTransport: hbldv_create_usr_fifo(hw_port=" +
+                             std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
+                             ") failed (errno=" + std::to_string(errno) + ")");
+  }
+
   out_qp = QpLink{};
   out_qp.hw_port = hw_port;
   out_qp.ib_port = ib_port;
   out_qp.wq_size = port_wq_size_[hw_port];
   out_qp.wq_mask = out_qp.wq_size - 1u;
   out_qp.sq_pi = 0;
-  out_qp.db_lbu = port_db_lbu_[hw_port];
+  out_qp.usr_fifo = uf;
+  out_qp.db_lbu = nic_db_lbu(hw_port, uf->usr_fifo_num, uf->regs_offset);
 
   struct ibv_qp_init_attr qia{};
   qia.send_cq = static_cast<struct ibv_cq*>(port_cq_[hw_port]);
@@ -344,9 +340,12 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
 
   struct ibv_qp* qp = api.create_qp(static_cast<struct ibv_pd*>(pd_), &qia);
   if (!qp) {
+    const int err = errno;
+    (void)api.dv_destroy_usr_fifo(uf);
+    out_qp = QpLink{};
     throw std::runtime_error("HblTransport: hlibv_create_qp(hw_port=" +
                              std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
-                             ") failed (errno=" + std::to_string(errno) + ")");
+                             ") failed (errno=" + std::to_string(err) + ")");
   }
   out_qp.qp = qp;
 
@@ -366,6 +365,7 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
       &hqa);
   if (rc != 0) {
     (void)api.destroy_qp(qp);
+    (void)api.dv_destroy_usr_fifo(uf);
     out_qp = QpLink{};
     throw std::runtime_error("HblTransport: modify_qp(INIT, hw_port=" +
                              std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
@@ -376,6 +376,7 @@ void HblTransport::create_init_qp(QpLink& out_qp, uint32_t hw_port, uint32_t wq_
   rc = api.dv_query_qp(qp, &qqa);
   if (rc != 0) {
     (void)api.destroy_qp(qp);
+    (void)api.dv_destroy_usr_fifo(uf);
     out_qp = QpLink{};
     throw std::runtime_error("HblTransport: query_qp(INIT, hw_port=" +
                              std::to_string(hw_port) + ", ib_port=" + std::to_string(ib_port) +
@@ -462,17 +463,24 @@ void HblTransport::connect_qp_scaleup(QpLink& ql, uint32_t remote_qpn) {
 
 void HblTransport::destroy_qp(QpLink& ql) noexcept {
   std::lock_guard<std::mutex> lk(mu_);
+  HblApi& api = hbl_api();
   if (ql.qp) {
-    HblApi& api = hbl_api();
     if (api.destroy_qp) {
       (void)api.destroy_qp(static_cast<struct ibv_qp*>(ql.qp));
     }
     ql.qp = nullptr;
   }
+  if (ql.usr_fifo) {
+    if (api.dv_destroy_usr_fifo) {
+      (void)api.dv_destroy_usr_fifo(static_cast<struct hbldv_usr_fifo*>(ql.usr_fifo));
+    }
+    ql.usr_fifo = nullptr;
+  }
   ql.swq = nullptr;
   ql.rwq = nullptr;
   ql.local_qpn = 0;
   ql.sq_pi = 0;
+  ql.db_lbu = 0;
 }
 
 }  // namespace gaudirt::detail
