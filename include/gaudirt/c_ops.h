@@ -894,6 +894,7 @@ int32_t grt_op_verify_tree_greedy(grt_context_t* ctx,
                                   uint32_t batch_size, uint32_t num_verify_tokens,
                                   uint32_t max_accept);
 
+// ABI v20001 legacy entry (assumes uniform_samples width == num_verify_tokens).
 int32_t grt_op_verify_tree_sample(grt_context_t* ctx,
                                   grt_addr_t candidates, grt_addr_t retrieve_index,
                                   grt_addr_t retrieve_next_token, grt_addr_t retrieve_next_sib,
@@ -903,9 +904,22 @@ int32_t grt_op_verify_tree_sample(grt_context_t* ctx,
                                   grt_addr_t out_accept_num,
                                   uint32_t batch_size, uint32_t num_verify_tokens,
                                   uint32_t max_accept, uint32_t vocab_size,
-                                  uint32_t uniform_cols, uint32_t draft_cols,
-                                  float threshold_single, float threshold_acc,
-                                  uint32_t use_rejection);
+                                  uint32_t draft_cols, float threshold_single,
+                                  float threshold_acc, uint32_t use_rejection);
+
+// ABI v20002+ entry with explicit uniform_cols (supports compact [bs, k-1] chain rejection).
+int32_t grt_op_verify_tree_sample_v2(grt_context_t* ctx,
+                                     grt_addr_t candidates, grt_addr_t retrieve_index,
+                                     grt_addr_t retrieve_next_token, grt_addr_t retrieve_next_sib,
+                                     grt_addr_t uniform_samples, grt_addr_t final_uniform,
+                                     grt_addr_t target_probs, grt_addr_t draft_probs,
+                                     grt_addr_t out_predicts, grt_addr_t out_accept_index,
+                                     grt_addr_t out_accept_num,
+                                     uint32_t batch_size, uint32_t num_verify_tokens,
+                                     uint32_t max_accept, uint32_t vocab_size,
+                                     uint32_t uniform_cols, uint32_t draft_cols,
+                                     float threshold_single, float threshold_acc,
+                                     uint32_t use_rejection);
 
 #ifdef __cplusplus
 }  // extern "C"
