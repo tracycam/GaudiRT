@@ -46,6 +46,8 @@ class P2pWork {
   bool valid() const noexcept { return impl_ != nullptr; }
   // Non-blocking query: true iff rendezvous completed and hardware RDMA finished (or errored).
   bool is_completed() const;
+  // Non-blocking query: true iff no message in this work has failed (false once any op errors).
+  bool is_success() const;
   // Wait for tag rendezvous (rethrowing any mismatch/timeout error), then issue a hardware
   // Comm -> Compute Stream wait (zero host sync on RDMA completion).
   void wait_on(Stream& compute_stream) const;

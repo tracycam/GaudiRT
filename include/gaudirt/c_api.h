@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 20002u
+#define GRT_C_API_VERSION 20003u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -654,6 +654,7 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
                                   size_t count,
                                   grt_p2p_work_t** out_work);
 int32_t grt_p2p_work_is_completed(grt_p2p_work_t* work, int32_t* out_completed);
+int32_t grt_p2p_work_is_success(grt_p2p_work_t* work, int32_t* out_success);
 int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx);
 int32_t grt_p2p_work_wait_host(grt_p2p_work_t* work);
 void grt_p2p_work_destroy(grt_p2p_work_t* work);

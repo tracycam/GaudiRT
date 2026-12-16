@@ -3928,6 +3928,24 @@ int32_t grt_p2p_work_is_completed(grt_p2p_work_t* work, int32_t* out_completed) 
   }
 }
 
+int32_t grt_p2p_work_is_success(grt_p2p_work_t* work, int32_t* out_success) {
+  clear_last_error();
+  if (!out_success) {
+    set_last_error("grt_p2p_work_is_success: null out_success");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if (!work || !work->work.valid()) {
+    *out_success = 1;
+    return GRT_OK;
+  }
+  try {
+    *out_success = work->work.is_success() ? 1 : 0;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx) {
   clear_last_error();
   if (!ctx || !ctx->impl) {
