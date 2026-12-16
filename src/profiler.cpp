@@ -19,6 +19,7 @@
 
 #include "internal.hpp"
 #include "profiler_math.hpp"
+#include "static_pred_plan.hpp"
 
 namespace gaudirt {
 
@@ -67,6 +68,7 @@ struct SubmitRec {
   int32_t graph_step_idx = -1;
   uint32_t graph_replay_id = 0;
   detail::HwWorkMetrics work{};
+  std::vector<detail::PredMmeSnapRef> pred_mme_refs;
 };
 
 struct PendingCommFork {
@@ -116,6 +118,11 @@ struct StreamProfiler::Impl {
   std::unique_ptr<Stream> comm_obs_stream;
   std::vector<StagedCommHwInterval> staged_comm_hw;
   std::vector<CommHwIntervalRec> comm_hw_intervals;
+  // Lazy 4 MiB HBM snapshot pool for Pass-2 exact predicated MME FLOPs resolution
+  // (0 bytes allocated when profiler is never enabled or no predicated MME runs).
+  static constexpr uint32_t kMaxPredSnapLines = 16384u;
+  Buffer pred_snap_buf;
+  uint32_t pred_snap_next = 0;
   size_t next_ts_reg_idx = 0;
   uint32_t active_graph_replay_id = 0;
   uint32_t total_graph_replays = 0;
@@ -240,6 +247,7 @@ void StreamProfiler::reset() {
   p.scope_stack.clear();
   p.submits.clear();
   p.pending_comm_forks.clear();
+  p.pred_snap_next = 0;
   p.next_ts_reg_idx = 0;
   p.ts_next.store(0u, std::memory_order_relaxed);
   p.ts_overflow.store(0ull, std::memory_order_relaxed);
@@ -287,7 +295,7 @@ void StreamProfiler::scope_end(uint64_t handle) {
     const uint64_t t = StreamInternalAccess::emit_empty_barrier(p.stream, /*do_submit=*/true);
     (void)on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
                        /*graph_step_idx=*/-1, /*submitted_now=*/true,
-                       0u, 0u, 0u, 0u, 0u,
+                       nullptr,
                        /*comm_has_fork=*/true, prev_idx, rec.host_begin_ns);
   }
 
@@ -348,7 +356,7 @@ int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
   }
   return on_hw_submit(join_target, 0u, 0u, 0u, /*is_comm=*/true, bytes,
                       graph_step_idx, submitted_now,
-                      0u, 0u, 0u, 0u, 0u,
+                      nullptr,
                       has_fork, fork_idx, fork_host_ns);
 }
 
@@ -360,16 +368,10 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
                                      uint64_t comm_bytes,
                                      int32_t graph_step_idx,
                                      bool submitted_now,
-                                     uint64_t bf16_flops,
-                                     uint64_t fp8_flops,
-                                     uint64_t mme_hbm_bytes,
-                                     uint64_t tpc_hbm_bytes,
-                                     uint64_t edma_hbm_bytes,
+                                     const detail::HwWorkMetrics* work,
                                      bool comm_has_fork,
                                      int32_t comm_fork_submit_idx,
-                                     uint64_t comm_fork_host_ns,
-                                     uint64_t known_hbm_ops,
-                                     uint64_t unknown_hbm_ops) {
+                                     uint64_t comm_fork_host_ns) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return -1;
   SubmitRec rec{};
@@ -386,19 +388,43 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
   rec.comm_fork_host_ns = comm_fork_host_ns;
   rec.graph_step_idx = graph_step_idx;
   rec.graph_replay_id = p.active_graph_replay_id;
-  rec.work.bf16_flops = bf16_flops;
-  rec.work.fp8_flops = fp8_flops;
-  rec.work.mme_hbm_bytes = mme_hbm_bytes;
-  rec.work.tpc_hbm_bytes = tpc_hbm_bytes;
-  rec.work.edma_hbm_bytes = edma_hbm_bytes;
-  rec.work.known_hbm_ops = known_hbm_ops;
-  rec.work.unknown_hbm_ops = unknown_hbm_ops;
+  if (work != nullptr) {
+    rec.work = *work;
+  }
   const int32_t idx = static_cast<int32_t>(p.submits.size());
-  p.submits.push_back(rec);
+  p.submits.push_back(std::move(rec));
   if (submitted_now) {
     flush_pending_timestamps(target);
   }
   return idx;
+}
+
+bool StreamProfiler::alloc_pred_snap_lines(uint32_t num_lines,
+                                           uint64_t& dev_addr_out,
+                                           uint32_t& base_line_idx_out) {
+  auto& p = *impl_;
+  if (!p.enabled.load(std::memory_order_relaxed) || num_lines == 0u) return false;
+  if (p.pred_snap_next + num_lines > Impl::kMaxPredSnapLines) return false;
+  if (!p.pred_snap_buf) {
+    try {
+      p.pred_snap_buf = p.dev.alloc_hbm(
+          static_cast<size_t>(Impl::kMaxPredSnapLines) * detail::kPredicateLineBytes, 256u);
+    } catch (...) {
+      return false;
+    }
+  }
+  base_line_idx_out = p.pred_snap_next;
+  dev_addr_out = p.pred_snap_buf.dev_addr +
+                 static_cast<uint64_t>(base_line_idx_out) * detail::kPredicateLineBytes;
+  p.pred_snap_next += num_lines;
+  return true;
+}
+
+void StreamProfiler::attach_pred_mme_records(int32_t submit_idx,
+                                             std::vector<detail::PredMmeSnapRef> refs) {
+  auto& p = *impl_;
+  if (submit_idx < 0 || static_cast<size_t>(submit_idx) >= p.submits.size()) return;
+  p.submits[static_cast<size_t>(submit_idx)].pred_mme_refs = std::move(refs);
 }
 
 void StreamProfiler::stage_comm_hw_interval(uint64_t sm_base,
@@ -574,6 +600,13 @@ std::string StreamProfiler::export_json() {
         sc.flops, sc.hbm_bytes, sc.comm_bytes});
   }
 
+  std::vector<uint32_t> pred_snap_host;
+  if (p.pred_snap_next > 0u && p.pred_snap_buf) {
+    const size_t nbytes = static_cast<size_t>(p.pred_snap_next) * detail::kPredicateLineBytes;
+    pred_snap_host.resize(nbytes / sizeof(uint32_t), 0u);
+    p.dev.copy_d2h(pred_snap_host.data(), p.pred_snap_buf.dev_addr, nbytes);
+  }
+
   std::vector<detail::ProfSubmitInput> submits_in;
   submits_in.reserve(p.submits.size());
   for (const auto& s : p.submits) {
@@ -598,6 +631,38 @@ std::string StreamProfiler::export_json() {
     in.graph_step_idx = s.graph_step_idx;
     in.graph_replay_id = s.graph_replay_id;
     in.work = s.work;
+    if (!s.pred_mme_refs.empty() && !pred_snap_host.empty()) {
+      for (const auto& ref : s.pred_mme_refs) {
+        const size_t word_idx =
+            static_cast<size_t>(ref.snap_line_idx) * 64u + static_cast<size_t>(ref.pred_id);
+        if (word_idx >= pred_snap_host.size()) continue;
+        const bool executed = (pred_snap_host[word_idx] != 0u);
+        if (in.work.predicated_unknown_mme_ops > 0u) {
+          in.work.predicated_unknown_mme_ops -= 1u;
+        }
+        in.work.predicated_max_bf16_flops =
+            (in.work.predicated_max_bf16_flops >= ref.bf16_flops)
+                ? (in.work.predicated_max_bf16_flops - ref.bf16_flops)
+                : 0ull;
+        in.work.predicated_max_fp8_flops =
+            (in.work.predicated_max_fp8_flops >= ref.fp8_flops)
+                ? (in.work.predicated_max_fp8_flops - ref.fp8_flops)
+                : 0ull;
+        if (in.work.unknown_hbm_ops > 0u) {
+          in.work.unknown_hbm_ops -= 1u;
+          in.work.known_hbm_ops += 1u;
+        }
+        in.work.known_mme_ops += 1u;
+        if (executed) {
+          in.work.predicated_executed_mme_ops += 1u;
+          in.work.bf16_flops += ref.bf16_flops;
+          in.work.fp8_flops += ref.fp8_flops;
+          in.work.mme_hbm_bytes += ref.mme_hbm_bytes;
+        } else {
+          in.work.predicated_skipped_mme_ops += 1u;
+        }
+      }
+    }
     submits_in.push_back(in);
   }
 

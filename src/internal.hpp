@@ -129,6 +129,33 @@ struct StaticPredChunk {
   std::array<uint8_t, 512u> mme_meta_cpu{};
 };
 
+namespace detail {
+
+struct PredMmeSnapRef {
+  uint32_t snap_line_idx = 0;
+  uint8_t pred_id = 0;
+  uint64_t bf16_flops = 0;
+  uint64_t fp8_flops = 0;
+  uint64_t mme_hbm_bytes = 0;
+};
+
+}  // namespace detail
+
+struct PredMmeWorkRec {
+  AddrRef pred_line{};
+  uint8_t pred_id = 0;
+  uint32_t range_idx = UINT32_MAX;
+  uint32_t line_off = 0;
+  uint64_t bf16_flops = 0;
+  uint64_t fp8_flops = 0;
+  uint64_t mme_hbm_bytes = 0;
+};
+
+struct PredLineRange {
+  AddrRef base_line{};
+  uint32_t num_lines = 1;  // Coalesced contiguous 256B predicate lines
+};
+
 struct StaticPredSubSeg {
   bool has_tpc = false;
   bool has_mme = false;
@@ -142,6 +169,8 @@ struct StaticPredSubSeg {
   std::vector<detail::AddrPatchTarget> addr_patches;
   std::vector<detail::SrfPatchTarget> srf_patches;
   std::vector<detail::SlotOffsetBounds> addr_slot_bounds;
+  std::vector<PredMmeWorkRec> pred_mme_ops;
+  std::vector<PredLineRange> pred_snap_ranges;
   size_t num_mme_ops = 0;
   size_t num_tpc_ops = 0;
   detail::HwWorkMetrics work{};

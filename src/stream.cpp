@@ -999,7 +999,11 @@ struct Stream::Impl {
   // Eager batches across any combination of MME, TPC, and EDMA engines.
   void dispatch_eager_packed(const PackedGraph& packed,
                              std::shared_ptr<Buffer> single_kernel_ref,
-                             std::vector<std::shared_ptr<Buffer>> extra_kernel_refs) {
+                             std::vector<std::shared_ptr<Buffer>> extra_kernel_refs,
+                             bool do_submit = true,
+                             bool notify_profiler = true,
+                             void (*flush_cb)(void*) = nullptr,
+                             void* flush_ctx = nullptr) {
     constexpr size_t kMme = static_cast<size_t>(detail::PatchBlobKind::Mme);
     constexpr size_t kTpc = static_cast<size_t>(detail::PatchBlobKind::Tpc);
     constexpr size_t kEdma = static_cast<size_t>(detail::PatchBlobKind::Edma);
@@ -1022,8 +1026,8 @@ struct Stream::Impl {
     cur += ecb_sz;
     const size_t total = cur;
 
-    const auto [lo, hi] = use_hbm_ring ? reserve_hbm_ring_slice(total)
-                                       : reserve_ring_slice(total);
+    const auto [lo, hi] = use_hbm_ring ? reserve_hbm_ring_slice(total, flush_cb, flush_ctx)
+                                       : reserve_ring_slice(total, flush_cb, flush_ctx);
 
     auto* dst = static_cast<uint8_t*>(
                     use_hbm_ring ? hbm_stage_buf.host_ptr : ring_buf.host_ptr) +
@@ -1086,18 +1090,14 @@ struct Stream::Impl {
       meta.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
     }
 
-    ensure_ccb_space(1024u);
+    ensure_ccb_space(1024u, flush_cb, flush_ctx);
     const uint32_t ccb_pi_start = pi;
-    const uint64_t target = dispatch(meta, /*do_submit=*/true);
-    if (profiler != nullptr) {
+    const uint64_t target = dispatch(meta, do_submit);
+    if (notify_profiler && profiler != nullptr) {
       (void)profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
                                    packed.num_edma_ops, /*is_comm=*/false, 0u,
-                                   /*graph_step_idx=*/-1, /*submitted_now=*/true,
-                                   packed.work.bf16_flops, packed.work.fp8_flops,
-                                   packed.work.mme_hbm_bytes, packed.work.tpc_hbm_bytes,
-                                   packed.work.edma_hbm_bytes,
-                                   /*comm_has_fork=*/false, -1, 0ull,
-                                   packed.work.known_hbm_ops, packed.work.unknown_hbm_ops);
+                                   /*graph_step_idx=*/-1, /*submitted_now=*/do_submit,
+                                   &packed.work);
     }
     inflight_tickets.push_back(InflightTicket{
         use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
@@ -1198,6 +1198,10 @@ struct Stream::Impl {
     };
 
     const size_t n_sub = seg.sub_segs.size();
+    const bool capture_preds = (profiler != nullptr && profiler->is_enabled());
+    const GraphExec::Impl* graph_raw = keep_graph.get();
+    std::vector<detail::PredMmeSnapRef> pred_refs;
+    int32_t last_sidx = -1;
     for (size_t si = 0u; si < n_sub; ++si) {
       const auto& sub = seg.sub_segs[si];
       const bool is_last = (si + 1u == n_sub);
@@ -1322,9 +1326,11 @@ struct Stream::Impl {
       // 3. ONE hardware FENCE_WAIT at the end of the entire epoch!
       push_fence_wait(hw_wait_fence_id, 1u);
 
-      // 4. Advance CG counter whenever ring memory must be tracked or on the final sub-segment.
-      if (ring_need > 0u || is_last) {
-        const bool submit_here = is_last && do_submit;
+      // 4. Advance CG counter whenever ring memory must be tracked, snapshotting follows,
+      //    or on the final sub-segment.
+      const bool need_snap = capture_preds && !sub.pred_snap_ranges.empty();
+      if (ring_need > 0u || is_last || need_snap) {
+        const bool submit_here = is_last && do_submit && !need_snap;
         const uint64_t target = emit_empty_barrier(submit_here, flush_cb, flush_ctx);
         if (is_last) {
           inflight_tickets.push_back(InflightTicket{
@@ -1338,16 +1344,65 @@ struct Stream::Impl {
         }
         if (ring_need > 0u) ring_head = host_hi;
         if (is_last && profiler != nullptr) {
-          const int32_t sidx = profiler->on_hw_submit(
+          last_sidx = profiler->on_hw_submit(
               target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
               /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submit_here,
-              seg.work.bf16_flops, seg.work.fp8_flops,
-              seg.work.mme_hbm_bytes, seg.work.tpc_hbm_bytes, seg.work.edma_hbm_bytes,
-              /*comm_has_fork=*/false, -1, 0ull,
-              seg.work.known_hbm_ops, seg.work.unknown_hbm_ops);
-          if (out_submit_idx != nullptr) *out_submit_idx = sidx;
+              &seg.work);
+          if (out_submit_idx != nullptr) *out_submit_idx = last_sidx;
+        }
+        if (need_snap) {
+          // Pass-2 instrumented predicate snapshot: copy live 256B predicate lines via EDMA
+          // before the next segment/step can reuse SRAM. Zero profiler submit recorded!
+          std::vector<bool> range_ok(sub.pred_snap_ranges.size(), false);
+          std::vector<uint32_t> range_base(sub.pred_snap_ranges.size(), 0u);
+          bool submitted_after_snap = false;
+          for (size_t ri = 0u; ri < sub.pred_snap_ranges.size(); ++ri) {
+            const auto& rng = sub.pred_snap_ranges[ri];
+            uint64_t src_va = rng.base_line.addr;
+            if (rng.base_line.is_patched()) {
+              if (!graph_raw ||
+                  rng.base_line.patch_id >= graph_raw->patch_bases.size()) {
+                continue;
+              }
+              src_va = static_cast<uint64_t>(
+                  static_cast<int64_t>(graph_raw->patch_bases[rng.base_line.patch_id]) +
+                  rng.base_line.patch_offset);
+            }
+            uint64_t dst_va = 0ull;
+            uint32_t base_idx = 0u;
+            if (!profiler->alloc_pred_snap_lines(rng.num_lines, dst_va, base_idx)) {
+              continue;
+            }
+            range_ok[ri] = true;
+            range_base[ri] = base_idx;
+            const bool is_last_rng = (ri + 1u == sub.pred_snap_ranges.size());
+            const bool snap_submit = is_last && do_submit && is_last_rng;
+            const PackedGraph snap_pg = pack_single_edma_copy(
+                AddrRef(dst_va), AddrRef(src_va),
+                static_cast<size_t>(rng.num_lines) * detail::kPredicateLineBytes,
+                dev.props().sram_base, dev.props().sram_size);
+            dispatch_eager_packed(snap_pg, {}, {}, snap_submit,
+                                  /*notify_profiler=*/false, flush_cb, flush_ctx);
+            if (snap_submit) submitted_after_snap = true;
+          }
+          if (is_last && do_submit && !submitted_after_snap) {
+            submit();
+          }
+          for (const auto& rec : sub.pred_mme_ops) {
+            if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
+              pred_refs.push_back(detail::PredMmeSnapRef{
+                  range_base[rec.range_idx] + rec.line_off,
+                  rec.pred_id,
+                  rec.bf16_flops,
+                  rec.fp8_flops,
+                  rec.mme_hbm_bytes});
+            }
+          }
         }
       }
+    }
+    if (last_sidx >= 0 && !pred_refs.empty() && profiler != nullptr) {
+      profiler->attach_pred_mme_records(last_sidx, std::move(pred_refs));
     }
   }
 
@@ -2551,11 +2606,7 @@ void Stream::launch(const GraphExec& exec) {
       (void)s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
                                      ex.num_edma_ops, /*is_comm=*/false, 0u,
                                      /*graph_step_idx=*/0, /*submitted_now=*/true,
-                                     ex.work.bf16_flops, ex.work.fp8_flops,
-                                     ex.work.mme_hbm_bytes, ex.work.tpc_hbm_bytes,
-                                     ex.work.edma_hbm_bytes,
-                                     /*comm_has_fork=*/false, -1, 0ull,
-                                     ex.work.known_hbm_ops, ex.work.unknown_hbm_ops);
+                                     &ex.work);
       s.profiler->on_graph_replay_end();
     }
     return;
@@ -2715,11 +2766,7 @@ void Stream::launch(const GraphExec& exec) {
             step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
             /*is_comm=*/false, 0u, static_cast<int32_t>(i),
             /*submitted_now=*/false,
-            step.compute_seg->work.bf16_flops, step.compute_seg->work.fp8_flops,
-            step.compute_seg->work.mme_hbm_bytes, step.compute_seg->work.tpc_hbm_bytes,
-            step.compute_seg->work.edma_hbm_bytes,
-            /*comm_has_fork=*/false, -1, 0ull,
-            step.compute_seg->work.known_hbm_ops, step.compute_seg->work.unknown_hbm_ops);
+            &step.compute_seg->work);
       }
       step_long_so[i] = s.current_long_so();
       if (step_inbox_comm_idx[i] >= 0) {

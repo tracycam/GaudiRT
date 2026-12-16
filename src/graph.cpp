@@ -454,6 +454,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
   PackedGraph out{};
   for (const auto& op : mme_ops) {
     if (!op.is_gemm_head) continue;
+    out.work.known_mme_ops += 1u;
     out.work.bf16_flops += op.bf16_flops;
     out.work.fp8_flops += op.fp8_flops;
     if (!detail::is_sram_ref(op.addr_a, sram_base, sram_size)) out.work.mme_hbm_bytes += op.a_bytes;
@@ -1928,22 +1929,51 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           sub.has_mme = true;
           sub.num_mme_ops += 1u;
           if (is_first_act) {
+            MmeOpRec tmp_rec{};
+            populate_mme_work_fields(tmp_rec, op.gemm_params);
+            uint64_t mme_hbm = 0ull;
+            if (!detail::is_sram_ref(op.gemm_params.addr_a, sram_base, sram_size)) {
+              mme_hbm += tmp_rec.a_bytes;
+            }
+            if (!detail::is_sram_ref(op.gemm_params.addr_b, sram_base, sram_size)) {
+              mme_hbm += tmp_rec.b_bytes;
+            }
+            if (!detail::is_sram_ref(op.gemm_params.addr_c, sram_base, sram_size)) {
+              mme_hbm += tmp_rec.c_bytes;
+            }
             if (op.predicate.active()) {
+              sub.work.predicated_unknown_mme_ops += 1u;
+              sub.work.predicated_max_bf16_flops += tmp_rec.bf16_flops;
+              sub.work.predicated_max_fp8_flops += tmp_rec.fp8_flops;
               sub.work.unknown_hbm_ops += 1u;
+              // Predicate line can be safely snapshotted at end of this epoch iff no later op
+              // in [i+1, ep.op_end) overwrites it.
+              const detail::Interval pl_iv = detail::Interval::make(
+                  op.predicate.line, detail::kPredicateLineBytes);
+              bool overwritten = false;
+              for (size_t j = i + 1u; j < ep.op_end && !overwritten; ++j) {
+                for (const auto& wiv : ops[j].writes) {
+                  if (wiv.overlaps_same_domain(pl_iv)) {
+                    overwritten = true;
+                    break;
+                  }
+                }
+              }
+              if (!overwritten) {
+                sub.pred_mme_ops.push_back(PredMmeWorkRec{
+                    op.predicate.line,
+                    op.predicate.pred_id,
+                    UINT32_MAX,
+                    0u,
+                    tmp_rec.bf16_flops,
+                    tmp_rec.fp8_flops,
+                    mme_hbm});
+              }
             } else {
-              MmeOpRec tmp_rec{};
-              populate_mme_work_fields(tmp_rec, op.gemm_params);
+              sub.work.known_mme_ops += 1u;
               sub.work.bf16_flops += tmp_rec.bf16_flops;
               sub.work.fp8_flops += tmp_rec.fp8_flops;
-              if (!detail::is_sram_ref(op.gemm_params.addr_a, sram_base, sram_size)) {
-                sub.work.mme_hbm_bytes += tmp_rec.a_bytes;
-              }
-              if (!detail::is_sram_ref(op.gemm_params.addr_b, sram_base, sram_size)) {
-                sub.work.mme_hbm_bytes += tmp_rec.b_bytes;
-              }
-              if (!detail::is_sram_ref(op.gemm_params.addr_c, sram_base, sram_size)) {
-                sub.work.mme_hbm_bytes += tmp_rec.c_bytes;
-              }
+              sub.work.mme_hbm_bytes += mme_hbm;
               sub.work.known_hbm_ops += 1u;
             }
           }
@@ -1952,6 +1982,56 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     }
 
     if (!sub.has_tpc && !sub.has_mme) continue;
+
+    // Coalesce snapshotable predicate lines into minimal contiguous 256B EDMA ranges
+    // (zero cost when profiler is disabled; enables 1-EDMA exact Pass-2 FLOPs resolution).
+    if (!sub.pred_mme_ops.empty()) {
+      std::vector<size_t> order(sub.pred_mme_ops.size());
+      for (size_t k = 0u; k < order.size(); ++k) order[k] = k;
+      auto key_of = [&](size_t idx) -> std::tuple<uint64_t, uint32_t, int64_t, uint64_t> {
+        const AddrRef& r = sub.pred_mme_ops[idx].pred_line;
+        if (r.is_patched()) {
+          return {r.graph_id, r.patch_id, r.patch_offset, uint64_t(0)};
+        }
+        return {uint64_t(0), uint32_t(0), int64_t(0), r.addr};
+      };
+      std::sort(order.begin(), order.end(),
+                [&](size_t a, size_t b) { return key_of(a) < key_of(b); });
+      for (size_t k = 0u; k < order.size(); ++k) {
+        auto& rec = sub.pred_mme_ops[order[k]];
+        const AddrRef& cur_line = rec.pred_line;
+        if (!sub.pred_snap_ranges.empty()) {
+          auto& last = sub.pred_snap_ranges.back();
+          const bool same_slot =
+              (last.base_line.is_patched() == cur_line.is_patched()) &&
+              (!cur_line.is_patched() ||
+               (last.base_line.graph_id == cur_line.graph_id &&
+                last.base_line.patch_id == cur_line.patch_id));
+          if (same_slot) {
+            const int64_t diff = cur_line.is_patched()
+                                     ? (cur_line.patch_offset - last.base_line.patch_offset)
+                                     : static_cast<int64_t>(cur_line.addr - last.base_line.addr);
+            const int64_t span = static_cast<int64_t>(last.num_lines) * 256;
+            if (diff >= 0 && (diff % 256) == 0) {
+              if (diff < span) {
+                rec.range_idx = static_cast<uint32_t>(sub.pred_snap_ranges.size() - 1u);
+                rec.line_off = static_cast<uint32_t>(diff / 256);
+                continue;
+              }
+              if (diff == span) {
+                rec.range_idx = static_cast<uint32_t>(sub.pred_snap_ranges.size() - 1u);
+                rec.line_off = last.num_lines;
+                last.num_lines += 1u;
+                continue;
+              }
+            }
+          }
+        }
+        rec.range_idx = static_cast<uint32_t>(sub.pred_snap_ranges.size());
+        rec.line_off = 0u;
+        sub.pred_snap_ranges.push_back(PredLineRange{cur_line, 1u});
+      }
+    }
 
     // Identify final active chunk for each group so done_sob is signaled ONCE per epoch.
     int64_t last_tpc_c = -1;

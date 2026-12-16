@@ -3330,8 +3330,60 @@ int main() {
         CHECK(acts_pat_aligned[i].mme[1].words == acts_fixed[i].mme[1].words);
       }
     }
+    // 17. E4: Three-state predicated MME FLOPs accounting (complete, resolved, unknown -> null)
+    {
+      std::printf("[17] E4: Three-state predicated MME FLOPs accounting...\n");
+      // (a) Unresolved predicated MME ops -> flops_accounting_complete=false, null util (never false 0%)!
+      detail::ProfSubmitInput s_unk{};
+      s_unk.host_submit_ns = 1'000'000ull;
+      s_unk.hw_end_ns = 2'000'000ull;  // 1.0 ms active
+      s_unk.hw_ts_resolved = true;
+      s_unk.mme_ops = 16u;
+      s_unk.tpc_ops = 4u;
+      s_unk.work.known_mme_ops = 0u;
+      s_unk.work.predicated_unknown_mme_ops = 16u;
+      s_unk.work.predicated_max_bf16_flops = 16ull * 1'000'000'000ull;  // 16 GFLOPs upper bound
+      s_unk.work.unknown_hbm_ops = 20u;
+      const auto rep_unk = detail::analyze_prof_timeline({}, {s_unk}, 0u, 1u);
+      CHECK(!rep_unk.roofline.mme_flops_accounting_complete);
+      CHECK(rep_unk.roofline.mme_predicated_unknown_ops == 16u);
+      CHECK(rep_unk.roofline.mme_predicated_max_bf16_flops == 16ull * 1'000'000'000ull);
+      CHECK(rep_unk.roofline.mme_known_lower_bound_tflops == 0.0);
+      CHECK(rep_unk.roofline.mme_upper_bound_tflops > 15.9 &&
+            rep_unk.roofline.mme_upper_bound_tflops < 16.1);
+      const std::string j_unk = detail::format_prof_report_json(rep_unk);
+      CHECK(j_unk.find("\"flops_accounting_complete\": false") != std::string::npos);
+      CHECK(j_unk.find("\"achieved_tflops\": null") != std::string::npos);
+      CHECK(j_unk.find("\"peak_util_pct\": null") != std::string::npos);
+      CHECK(j_unk.find("\"mme_kernel_util_pct\": null") != std::string::npos);
+
+      // (b) Resolved predicated MME ops (Pass-2 hardware snapshot): exact executed FLOPs, complete=true!
+      detail::ProfSubmitInput s_res{};
+      s_res.host_submit_ns = 1'000'000ull;
+      s_res.hw_end_ns = 2'000'000ull;  // 1.0 ms active
+      s_res.hw_ts_resolved = true;
+      s_res.mme_ops = 16u;
+      s_res.tpc_ops = 4u;
+      s_res.work.known_mme_ops = 16u;
+      s_res.work.predicated_executed_mme_ops = 4u;
+      s_res.work.predicated_skipped_mme_ops = 12u;
+      s_res.work.predicated_unknown_mme_ops = 0u;
+      s_res.work.bf16_flops = 4ull * 10'800'000'000ull;  // 43.2 GFLOPs in 1 ms -> 43.2 TF = 10% BF16 peak
+      const auto rep_res = detail::analyze_prof_timeline({}, {s_res}, 0u, 1u);
+      CHECK(rep_res.roofline.mme_flops_accounting_complete);
+      CHECK(rep_res.roofline.mme_predicated_executed_ops == 4u);
+      CHECK(rep_res.roofline.mme_predicated_skipped_ops == 12u);
+      CHECK(rep_res.roofline.mme_achieved_tflops > 43.1 &&
+            rep_res.roofline.mme_achieved_tflops < 43.3);
+      CHECK(rep_res.roofline.mme_peak_util_pct > 9.99 &&
+            rep_res.roofline.mme_peak_util_pct < 10.01);
+      const std::string j_res = detail::format_prof_report_json(rep_res);
+      CHECK(j_res.find("\"flops_accounting_complete\": true") != std::string::npos);
+      CHECK(j_res.find("\"achieved_tflops\": null") == std::string::npos);
+      CHECK(j_res.find("\"peak_util_pct\": null") == std::string::npos);
+    }
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow) ===\n");
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
   return 0;
 }

@@ -35,6 +35,12 @@ struct HwWorkMetrics {
   uint64_t edma_hbm_bytes = 0;
   uint64_t known_hbm_ops = 0;
   uint64_t unknown_hbm_ops = 0;
+  uint64_t known_mme_ops = 0;
+  uint64_t predicated_executed_mme_ops = 0;
+  uint64_t predicated_skipped_mme_ops = 0;
+  uint64_t predicated_unknown_mme_ops = 0;
+  uint64_t predicated_max_bf16_flops = 0;
+  uint64_t predicated_max_fp8_flops = 0;
 
   HwWorkMetrics& operator+=(const HwWorkMetrics& o) noexcept {
     bf16_flops += o.bf16_flops;
@@ -44,6 +50,12 @@ struct HwWorkMetrics {
     edma_hbm_bytes += o.edma_hbm_bytes;
     known_hbm_ops += o.known_hbm_ops;
     unknown_hbm_ops += o.unknown_hbm_ops;
+    known_mme_ops += o.known_mme_ops;
+    predicated_executed_mme_ops += o.predicated_executed_mme_ops;
+    predicated_skipped_mme_ops += o.predicated_skipped_mme_ops;
+    predicated_unknown_mme_ops += o.predicated_unknown_mme_ops;
+    predicated_max_bf16_flops += o.predicated_max_bf16_flops;
+    predicated_max_fp8_flops += o.predicated_max_fp8_flops;
     return *this;
   }
 
@@ -88,6 +100,7 @@ inline HwWorkMetrics compute_gemm_work(const GemmParams& params,
   if (!is_sram_ref(params.addr_b, sram_base, sram_size)) w.mme_hbm_bytes += b_bytes;
   if (!is_sram_ref(params.addr_c, sram_base, sram_size)) w.mme_hbm_bytes += c_bytes;
   w.known_hbm_ops = 1u;
+  w.known_mme_ops = 1u;
   return w;
 }
 
@@ -304,6 +317,19 @@ struct ProfRoofline {
   uint64_t mme_bf16_flops = 0;
   uint64_t mme_fp8_flops = 0;
   uint64_t mme_total_flops = 0;
+  uint64_t mme_known_ops = 0;
+  uint64_t mme_predicated_executed_ops = 0;
+  uint64_t mme_predicated_skipped_ops = 0;
+  uint64_t mme_predicated_unknown_ops = 0;
+  uint64_t mme_predicated_max_bf16_flops = 0;
+  uint64_t mme_predicated_max_fp8_flops = 0;
+  double mme_coverage_pct = 100.0;
+  bool mme_flops_accounting_complete = true;
+  bool mme_kernel_accounting_complete = true;
+  double mme_known_lower_bound_tflops = 0.0;
+  double mme_known_lower_bound_peak_util_pct = 0.0;
+  double mme_upper_bound_tflops = 0.0;
+  double mme_upper_bound_peak_util_pct = 0.0;
   double mme_achieved_tflops = 0.0;
   double mme_peak_util_pct = 0.0;       // (bf16/432T + fp8/865T) / active_s * 100
   double mme_time_ms = 0.0;
@@ -458,12 +484,19 @@ inline ProfReport analyze_prof_timeline(
   uint64_t fork_to_join_span_ns = 0ull;
   uint64_t total_bf16_flops = 0ull;
   uint64_t total_fp8_flops = 0ull;
+  uint64_t total_known_mme_ops = 0ull;
+  uint64_t total_pred_exec_mme_ops = 0ull;
+  uint64_t total_pred_skip_mme_ops = 0ull;
+  uint64_t total_pred_unknown_mme_ops = 0ull;
+  uint64_t total_pred_max_bf16_flops = 0ull;
+  uint64_t total_pred_max_fp8_flops = 0ull;
   uint64_t total_mme_hbm = 0ull;
   uint64_t total_tpc_hbm = 0ull;
   uint64_t total_edma_hbm = 0ull;
   uint64_t pure_mme_hw_ns = 0ull;
   uint64_t pure_mme_bf16_flops = 0ull;
   uint64_t pure_mme_fp8_flops = 0ull;
+  uint64_t pure_mme_pred_unknown_ops = 0ull;
   uint64_t pure_tpc_known_hw_ns = 0ull;
   uint64_t pure_tpc_known_hbm_bytes = 0ull;
   uint64_t pure_tpc_unknown_dispatches = 0ull;
@@ -486,6 +519,12 @@ inline ProfReport analyze_prof_timeline(
 
     total_bf16_flops += s.work.bf16_flops;
     total_fp8_flops += s.work.fp8_flops;
+    total_known_mme_ops += s.work.known_mme_ops;
+    total_pred_exec_mme_ops += s.work.predicated_executed_mme_ops;
+    total_pred_skip_mme_ops += s.work.predicated_skipped_mme_ops;
+    total_pred_unknown_mme_ops += s.work.predicated_unknown_mme_ops;
+    total_pred_max_bf16_flops += s.work.predicated_max_bf16_flops;
+    total_pred_max_fp8_flops += s.work.predicated_max_fp8_flops;
     total_mme_hbm += s.work.mme_hbm_bytes;
     total_tpc_hbm += s.work.tpc_hbm_bytes;
     total_edma_hbm += s.work.edma_hbm_bytes;
@@ -506,6 +545,7 @@ inline ProfReport analyze_prof_timeline(
         pure_mme_hw_ns += dur;
         pure_mme_bf16_flops += s.work.bf16_flops;
         pure_mme_fp8_flops += s.work.fp8_flops;
+        pure_mme_pred_unknown_ops += s.work.predicated_unknown_mme_ops;
       } else if (s.mme_ops == 0u && s.tpc_ops > 0u && s.edma_ops == 0u) {
         if (s.work.unknown_hbm_ops > 0ull) {
           ++pure_tpc_unknown_dispatches;
@@ -686,6 +726,11 @@ inline ProfReport analyze_prof_timeline(
   const double min_mme_s =
       (static_cast<double>(total_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
       (static_cast<double>(total_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
+  const double max_mme_s =
+      (static_cast<double>(total_bf16_flops + total_pred_max_bf16_flops) /
+       (kGaudi2PeakBf16Tflops * 1e12)) +
+      (static_cast<double>(total_fp8_flops + total_pred_max_fp8_flops) /
+       (kGaudi2PeakFp8Tflops * 1e12));
   const double pure_min_mme_s =
       (static_cast<double>(pure_mme_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
       (static_cast<double>(pure_mme_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
@@ -694,12 +739,36 @@ inline ProfReport analyze_prof_timeline(
   rf.mme_bf16_flops = total_bf16_flops;
   rf.mme_fp8_flops = total_fp8_flops;
   rf.mme_total_flops = total_bf16_flops + total_fp8_flops;
+  rf.mme_known_ops = total_known_mme_ops;
+  rf.mme_predicated_executed_ops = total_pred_exec_mme_ops;
+  rf.mme_predicated_skipped_ops = total_pred_skip_mme_ops;
+  rf.mme_predicated_unknown_ops = total_pred_unknown_mme_ops;
+  rf.mme_predicated_max_bf16_flops = total_pred_max_bf16_flops;
+  rf.mme_predicated_max_fp8_flops = total_pred_max_fp8_flops;
+  rf.mme_flops_accounting_complete = (total_pred_unknown_mme_ops == 0ull);
+  rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull);
+  if (total_known_mme_ops + total_pred_unknown_mme_ops > 0ull) {
+    rf.mme_coverage_pct =
+        100.0 * static_cast<double>(total_known_mme_ops) /
+        static_cast<double>(total_known_mme_ops + total_pred_unknown_mme_ops);
+  } else {
+    rf.mme_coverage_pct = 100.0;
+  }
   rf.mme_time_ms = static_cast<double>(pure_mme_hw_ns) * 1e-6;
   if (active_s > 0.0) {
-    rf.mme_achieved_tflops = static_cast<double>(rf.mme_total_flops) / (active_s * 1e12);
-    rf.mme_peak_util_pct = 100.0 * (min_mme_s / active_s);
+    rf.mme_known_lower_bound_tflops = static_cast<double>(rf.mme_total_flops) / (active_s * 1e12);
+    rf.mme_known_lower_bound_peak_util_pct = 100.0 * (min_mme_s / active_s);
+    rf.mme_upper_bound_tflops =
+        static_cast<double>(rf.mme_total_flops + total_pred_max_bf16_flops +
+                            total_pred_max_fp8_flops) /
+        (active_s * 1e12);
+    rf.mme_upper_bound_peak_util_pct = 100.0 * (max_mme_s / active_s);
+    if (rf.mme_flops_accounting_complete) {
+      rf.mme_achieved_tflops = rf.mme_known_lower_bound_tflops;
+      rf.mme_peak_util_pct = rf.mme_known_lower_bound_peak_util_pct;
+    }
   }
-  if (pure_mme_s > 0.0) {
+  if (pure_mme_s > 0.0 && rf.mme_kernel_accounting_complete) {
     rf.mme_kernel_util_pct = 100.0 * (pure_min_mme_s / pure_mme_s);
   }
 
@@ -841,13 +910,35 @@ inline std::string format_prof_report_json(const ProfReport& r) {
      << ", \"fp8_tflops\": " << kGaudi2PeakFp8Tflops
      << ", \"hbm_gbps\": " << kGaudi2PeakHbmGbps << "},\n";
   os << "    \"mme\": {\n";
+  os << "      \"flops_accounting_complete\": "
+     << (rf.mme_flops_accounting_complete ? "true" : "false") << ",\n";
+  os << "      \"known_mme_ops\": " << rf.mme_known_ops << ",\n";
+  os << "      \"predicated_executed_mme_ops\": " << rf.mme_predicated_executed_ops << ",\n";
+  os << "      \"predicated_skipped_mme_ops\": " << rf.mme_predicated_skipped_ops << ",\n";
+  os << "      \"predicated_unknown_mme_ops\": " << rf.mme_predicated_unknown_ops << ",\n";
+  os << "      \"coverage_pct\": " << rf.mme_coverage_pct << ",\n";
   os << "      \"bf16_flops\": " << rf.mme_bf16_flops << ",\n";
   os << "      \"fp8_flops\": " << rf.mme_fp8_flops << ",\n";
   os << "      \"total_flops\": " << rf.mme_total_flops << ",\n";
-  os << "      \"achieved_tflops\": " << rf.mme_achieved_tflops << ",\n";
-  os << "      \"peak_util_pct\": " << rf.mme_peak_util_pct << ",\n";
+  os << "      \"predicated_max_bf16_flops\": " << rf.mme_predicated_max_bf16_flops << ",\n";
+  os << "      \"predicated_max_fp8_flops\": " << rf.mme_predicated_max_fp8_flops << ",\n";
+  os << "      \"known_lower_bound_tflops\": " << rf.mme_known_lower_bound_tflops << ",\n";
+  os << "      \"known_lower_bound_peak_util_pct\": " << rf.mme_known_lower_bound_peak_util_pct << ",\n";
+  os << "      \"upper_bound_tflops\": " << rf.mme_upper_bound_tflops << ",\n";
+  os << "      \"upper_bound_peak_util_pct\": " << rf.mme_upper_bound_peak_util_pct << ",\n";
+  if (rf.mme_flops_accounting_complete) {
+    os << "      \"achieved_tflops\": " << rf.mme_achieved_tflops << ",\n";
+    os << "      \"peak_util_pct\": " << rf.mme_peak_util_pct << ",\n";
+  } else {
+    os << "      \"achieved_tflops\": null,\n";
+    os << "      \"peak_util_pct\": null,\n";
+  }
   os << "      \"mme_category_hw_ms\": " << rf.mme_time_ms << ",\n";
-  os << "      \"mme_kernel_util_pct\": " << rf.mme_kernel_util_pct << "\n";
+  if (rf.mme_flops_accounting_complete && rf.mme_kernel_accounting_complete) {
+    os << "      \"mme_kernel_util_pct\": " << rf.mme_kernel_util_pct << "\n";
+  } else {
+    os << "      \"mme_kernel_util_pct\": null\n";
+  }
   os << "    },\n";
   os << "    \"tpc\": {\n";
   os << "      \"tpc_category_hw_ms\": " << rf.tpc_time_ms << ",\n";

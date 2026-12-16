@@ -7,11 +7,17 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gaudirt/device.hpp"
 #include "gaudirt/stream.hpp"
 
 namespace gaudirt {
+
+namespace detail {
+struct HwWorkMetrics;
+struct PredMmeSnapRef;
+}  // namespace detail
 
 enum class ProfCategory : uint32_t {
   Other = 0,
@@ -68,16 +74,15 @@ class StreamProfiler {
                        uint64_t comm_bytes,
                        int32_t graph_step_idx,
                        bool submitted_now,
-                       uint64_t bf16_flops = 0,
-                       uint64_t fp8_flops = 0,
-                       uint64_t mme_hbm_bytes = 0,
-                       uint64_t tpc_hbm_bytes = 0,
-                       uint64_t edma_hbm_bytes = 0,
+                       const detail::HwWorkMetrics* work = nullptr,
                        bool comm_has_fork = false,
                        int32_t comm_fork_submit_idx = -1,
-                       uint64_t comm_fork_host_ns = 0,
-                       uint64_t known_hbm_ops = 0,
-                       uint64_t unknown_hbm_ops = 0);
+                       uint64_t comm_fork_host_ns = 0);
+  bool alloc_pred_snap_lines(uint32_t num_lines,
+                             uint64_t& dev_addr_out,
+                             uint32_t& base_line_idx_out);
+  void attach_pred_mme_records(int32_t submit_idx,
+                               std::vector<detail::PredMmeSnapRef> refs);
   void stage_comm_hw_interval(uint64_t sm_base,
                               uint32_t sm_idx,
                               uint32_t so_idx,
