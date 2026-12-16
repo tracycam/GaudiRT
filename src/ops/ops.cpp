@@ -5206,6 +5206,124 @@ void scatter_axis(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
 }
 
+void scatter_add_axis(Stream& stream, KernelCache& cache,
+                      AddrRef dst, AddrRef indices, AddrRef src,
+                      uint32_t outer, uint32_t dst_dim, uint32_t src_dim, uint32_t inner,
+                      DType data_dtype, bool data_is_i64, bool idx_is_i64) {
+  const char* where = "scatter_add_axis";
+  if (!has_addr(dst) || !has_addr(indices) || !has_addr(src)) {
+    throw std::invalid_argument("scatter_add_axis: null device address");
+  }
+  check_tpc_dim_i32(outer, where, "outer");
+  check_tpc_dim_i32(dst_dim, where, "dst_dim");
+  check_tpc_dim_i32(src_dim, where, "src_dim");
+  check_tpc_dim_i32(inner, where, "inner");
+  if (outer == 0u || dst_dim == 0u || src_dim == 0u || inner == 0u) return;
+
+  const char* kname = nullptr;
+  uint32_t elem_bytes = 0u;
+  if (data_is_i64) {
+    if (data_dtype != DType::INT32) {
+      throw std::invalid_argument("scatter_add_axis: data_is_i64 requires data_dtype == DType::INT32");
+    }
+    kname = "common/scatter_add_axis_i64";
+    elem_bytes = 8u;
+  } else {
+    switch (data_dtype) {
+      case DType::FP32:  kname = "common/scatter_add_axis_f32";  elem_bytes = 4u; break;
+      case DType::BF16:  kname = "common/scatter_add_axis_bf16"; elem_bytes = 2u; break;
+      case DType::INT32: kname = "common/scatter_add_axis_i32";  elem_bytes = 4u; break;
+      default:
+        throw std::invalid_argument("scatter_add_axis: supported dtypes are FP32, BF16, INT32, INT64");
+    }
+  }
+
+  const uint64_t dst_slice_bytes = static_cast<uint64_t>(dst_dim) * inner * elem_bytes;
+  const uint64_t src_slice_bytes = static_cast<uint64_t>(src_dim) * inner * elem_bytes;
+  const uint64_t idx_slice_bytes = static_cast<uint64_t>(src_dim) * inner * (idx_is_i64 ? 8ull : 4ull);
+  if (dst_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      src_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      idx_slice_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument("scatter_add_axis: slice byte stride exceeds uint32 hardware stride");
+  }
+
+  const size_t dst_bytes = static_cast<size_t>(outer) * dst_slice_bytes;
+  const size_t src_bytes = static_cast<size_t>(outer) * src_slice_bytes;
+  const size_t idx_bytes = static_cast<size_t>(outer) * idx_slice_bytes;
+  stream.require_disjoint(dst, dst_bytes, src, src_bytes);
+  stream.require_disjoint(dst, dst_bytes, indices, idx_bytes);
+
+  const uint32_t o_group = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(dst_slice_bytes, 256ull)));
+  const bool split_outer = (outer > o_group) && stream.try_require_aligned(dst, 256u);
+
+  TpcLaunchParams lp{};
+  uint32_t cl_mask = 0u;
+  uint32_t dst_cl_elem_off = 0u;
+  if (split_outer) {
+    const uint32_t num_slabs = div_ceil(outer, o_group);
+    const uint32_t slabs_per_core = std::max(1u, div_ceil(num_slabs, kNumTpcCores));
+    lp.grid = {outer, 1u, 1u, 1u, 1u};
+    lp.box = {slabs_per_core * o_group, 1u, 1u, 1u, 1u};
+  } else {
+    uint32_t cl_cores = 1u;
+    const uint64_t total_dst_elems = static_cast<uint64_t>(outer) * dst_dim * inner;
+    uint32_t dst_byte_off = 0u;
+    bool cl_safe = false;
+    if (stream.try_require_aligned(dst, 256u)) {
+      dst_byte_off = 0u;
+      cl_safe = true;
+    } else if (!dst.is_patched() && ((dst.addr & (elem_bytes - 1u)) == 0ull)) {
+      dst_byte_off = static_cast<uint32_t>(dst.addr & 255ull);
+      cl_safe = true;
+    }
+    if (cl_safe) {
+      dst_cl_elem_off = dst_byte_off / elem_bytes;
+      if (static_cast<uint64_t>(dst_cl_elem_off) + total_dst_elems <=
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        const uint32_t elems_per_cl = 256u / elem_bytes;
+        const uint64_t num_cls =
+            (static_cast<uint64_t>(dst_cl_elem_off) + total_dst_elems + elems_per_cl - 1ull) /
+            elems_per_cl;
+        uint32_t p = 1u;
+        while ((p << 1u) <= 16u && static_cast<uint64_t>(p << 1u) <= num_cls) {
+          p <<= 1u;
+        }
+        cl_cores = p;
+      }
+    }
+    cl_mask = cl_cores - 1u;
+    lp.grid = {cl_cores, 1u, 1u, 1u, 1u};
+    lp.box = {1u, 1u, 1u, 1u, 1u};
+  }
+
+  lp.srfs = {
+      SrfArg(outer),
+      SrfArg(dst_dim),
+      SrfArg(src_dim),
+      SrfArg(inner),
+      SrfArg(idx_is_i64 ? 1u : 0u),
+      SrfArg(split_outer ? 1u : 0u),
+      SrfArg(cl_mask),
+      SrfArg(dst_cl_elem_off),
+  };
+
+  const uint64_t dst_accessed = std::min<uint64_t>(dst_bytes, 2ull * src_bytes);
+  const TensorDesc dst_desc = data_is_i64
+      ? TensorDesc::read_write(dst, DType::INT32, {2u, inner, dst_dim, outer})
+            .with_accessed_bytes(dst_accessed)
+      : TensorDesc::read_write(dst, data_dtype, {inner, dst_dim, outer})
+            .with_accessed_bytes(dst_accessed);
+  const TensorDesc idx_desc = idx_is_i64
+      ? TensorDesc::read(indices, DType::INT32, {2u, inner, src_dim, outer})
+      : TensorDesc::read(indices, DType::INT32, {inner, src_dim, outer});
+  const TensorDesc src_desc = data_is_i64
+      ? TensorDesc::read(src, DType::INT32, {2u, inner, src_dim, outer})
+      : TensorDesc::read(src, data_dtype, {inner, src_dim, outer});
+  const TpcKernel& kern = cache.load_aot(kname);
+  stream.tpc(kern, {dst_desc, idx_desc, src_desc}, lp);
+}
+
 void gather_axis_block(Stream& stream, KernelCache& cache,
                        AddrRef src, AddrRef indices, AddrRef dst,
                        uint32_t outer, uint32_t src_dim, uint32_t out_dim,

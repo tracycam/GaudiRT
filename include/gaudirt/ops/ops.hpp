@@ -456,6 +456,16 @@ void scatter_axis(Stream& stream, KernelCache& cache,
                   uint32_t outer, uint32_t idx_len, uint32_t dim_size,
                   uint32_t inner_bytes, bool idx_is_i64);
 
+// Single-launch 256B-L1D-coherent deterministic ND axis scatter-add (zero atomics):
+//   dst[o, indices[o, s, k], k] += src[o, s, k]
+//   for o in [0, outer), s in [0, src_dim), k in [0, inner).
+// Supports FP32 / BF16 / INT32 (`data_is_i64=false`) and INT64 (`data_dtype=INT32, data_is_i64=true`),
+// with INT32 or INT64 `indices`. Negative or >= dst_dim indices are skipped cleanly.
+void scatter_add_axis(Stream& stream, KernelCache& cache,
+                      AddrRef dst, AddrRef indices, AddrRef src,
+                      uint32_t outer, uint32_t dst_dim, uint32_t src_dim, uint32_t inner,
+                      DType data_dtype, bool data_is_i64, bool idx_is_i64);
+
 // Single-launch 24-core 256B-SIMD axis block gather:
 //   dst[o, k, :] = src[o, indices[o, k], :] for o in [0, outer), k in [0, out_dim).
 // `src`: [outer, src_dim, inner_bytes] raw bytes; `dst`: [outer, out_dim, inner_bytes] raw bytes;
