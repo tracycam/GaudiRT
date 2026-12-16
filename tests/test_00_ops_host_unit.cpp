@@ -833,13 +833,13 @@ void test_attention_and_argmax_plan() {
             "MXFP4 Qwen3-30B-A3B T=1 Auto picks VpuStreaming with tiny SRAM workspace");
       mx.num_tokens = 16;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 Qwen3-30B-A3B T=16 Auto stays VpuStreaming (calibrated Mod 2 crossover)");
+            "MXFP4 T=16 Auto stays VpuStreaming under physical roofline model");
       mx.num_tokens = 32;
-      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 Qwen3-30B-A3B T=32 Auto switches to HybridMme (calibrated Mod 2 crossover)");
+      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
+            "MXFP4 T=32 (mu=2) Auto stays VpuStreaming (silicon ABBA: VPU 1.81ms < MME 1.90ms)");
       mx.num_tokens = 64;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 Qwen3-30B-A3B T=64 Auto picks HybridMme (calibrated Mod 2 crossover)");
+            "MXFP4 T=64 (mu=4) Auto switches to HybridMme (silicon ABBA: MME 2.24ms < VPU 3.07ms)");
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);
