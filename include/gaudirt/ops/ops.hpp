@@ -264,6 +264,17 @@ void scatter_dim1(Stream& stream, KernelCache& cache,
                   uint32_t scalar_bits = 0u,
                   AddrRef oob_flag = AddrRef{});
 
+// 2D dim=1 scatter with explicit `idx_cols <= src_cols` row stride and native 64-bit int64 data.
+void scatter_dim1_ex(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef indices, AddrRef dst,
+                     uint32_t rows, uint32_t idx_cols, uint32_t src_cols, uint32_t dst_cols,
+                     DType dtype = DType::FP32,
+                     bool data_is_i64 = false,
+                     bool indices_are_i64 = false,
+                     bool fill_scalar = false,
+                     uint64_t scalar_bits64 = 0ull,
+                     AddrRef oob_flag = AddrRef{});
+
 // Prefix sum along the last dimension of [rows, cols] (INT32, FP32, BF16; supports out == in).
 void cumsum_last_dim(Stream& stream, KernelCache& cache,
                      AddrRef in, AddrRef out,

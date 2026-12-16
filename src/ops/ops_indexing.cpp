@@ -344,22 +344,34 @@ void gather_dim1(Stream& stream, KernelCache& cache,
   }
 }
 
-void scatter_dim1(Stream& stream, KernelCache& cache,
-                  AddrRef src, AddrRef indices, AddrRef dst,
-                  uint32_t rows, uint32_t src_cols, uint32_t dst_cols,
-                  DType dtype, bool indices_are_i64,
-                  bool fill_scalar, uint32_t scalar_bits, AddrRef oob_flag) {
+void scatter_dim1_ex(Stream& stream, KernelCache& cache,
+                     AddrRef src, AddrRef indices, AddrRef dst,
+                     uint32_t rows, uint32_t idx_cols, uint32_t src_cols, uint32_t dst_cols,
+                     DType dtype, bool data_is_i64, bool indices_are_i64,
+                     bool fill_scalar, uint64_t scalar_bits64, AddrRef oob_flag) {
   check_tpc_dim_i32(rows, "scatter_dim1", "rows");
+  check_tpc_dim_i32(idx_cols, "scatter_dim1", "idx_cols");
   check_tpc_dim_i32(src_cols, "scatter_dim1", "src_cols");
   check_tpc_dim_i32(dst_cols, "scatter_dim1", "dst_cols");
-  (void)check_indexing_dtype_elems_per_vec(dtype, "scatter_dim1");
+  if (!fill_scalar && src_cols < idx_cols) {
+    throw std::invalid_argument("scatter_dim1: src_cols must be >= idx_cols");
+  }
+  if (data_is_i64) {
+    if (dtype != DType::INT32) {
+      throw std::invalid_argument("scatter_dim1: data_is_i64 requires dtype == DType::INT32");
+    }
+  } else {
+    (void)check_indexing_dtype_elems_per_vec(dtype, "scatter_dim1");
+  }
   if (!has_addr(indices) || !has_addr(dst) || (!fill_scalar && !has_addr(src))) {
     throw std::invalid_argument("scatter_dim1: null device address");
   }
-  const uint64_t esz = static_cast<uint64_t>(dtype_size(dtype));
+  if (rows == 0u || idx_cols == 0u) return;
+
+  const uint64_t esz = data_is_i64 ? 8ull : static_cast<uint64_t>(dtype_size(dtype));
   const uint64_t dst_bytes = static_cast<uint64_t>(rows) * dst_cols * esz;
   const uint64_t idx_bytes =
-      static_cast<uint64_t>(rows) * src_cols * (indices_are_i64 ? 8ull : 4ull);
+      static_cast<uint64_t>(rows) * idx_cols * (indices_are_i64 ? 8ull : 4ull);
   stream.require_disjoint(dst, static_cast<size_t>(dst_bytes),
                           indices, static_cast<size_t>(idx_bytes));
   if (!fill_scalar) {
@@ -369,35 +381,56 @@ void scatter_dim1(Stream& stream, KernelCache& cache,
   }
 
   const bool check_oob = has_addr(oob_flag);
-  const std::string key = "idx_scatter_dim1_i64_" + std::string(indices_are_i64 ? "1" : "0") +
+  const std::string key = "idx_scatter_dim1_d64_" + std::string(data_is_i64 ? "1" : "0") +
+                          "_i64_" + std::string(indices_are_i64 ? "1" : "0") +
                           "_fill_" + (fill_scalar ? "1" : "0") +
                           "_oob_" + (check_oob ? "1" : "0");
   const TpcKernel& kern = cache.compile_or_get_vliw(key, [=]() {
-    return vliw::emit_scatter_dim1_vliw(indices_are_i64, fill_scalar, check_oob);
+    return vliw::emit_scatter_dim1_vliw(indices_are_i64, fill_scalar, check_oob, data_is_i64);
   });
 
-  const TensorDesc idx_desc = make_indices_2d_desc(indices, src_cols, rows, indices_are_i64);
+  const TensorDesc idx_desc = make_indices_2d_desc(indices, idx_cols, rows, indices_are_i64);
   const TensorDesc dst_desc =
-      TensorDesc::read_write(dst, dtype, {dst_cols, rows})
-          .with_accessed_bytes(static_cast<uint64_t>(rows) * src_cols * esz);
+      (data_is_i64
+           ? TensorDesc::read_write(dst, DType::INT32, {2u, dst_cols, rows})
+           : TensorDesc::read_write(dst, dtype, {dst_cols, rows}))
+          .with_accessed_bytes(static_cast<uint64_t>(rows) * idx_cols * esz);
   const TensorDesc oob_desc =
       TensorDesc::read_write(oob_flag, DType::INT32, {64u, 32u}).with_accessed_bytes(0ull);
   TpcLaunchParams lp = make_cacheline_row_launch(rows, {dst_desc});
   if (fill_scalar) {
-    lp.srfs = {SrfArg(scalar_bits)};
+    const uint32_t lo = static_cast<uint32_t>(scalar_bits64 & 0xFFFFFFFFull);
+    const uint32_t hi = static_cast<uint32_t>(scalar_bits64 >> 32);
+    lp.srfs = data_is_i64 ? std::vector<SrfArg>{SrfArg(lo), SrfArg(hi)}
+                          : std::vector<SrfArg>{SrfArg(lo)};
     if (check_oob) {
       stream.tpc(kern, {idx_desc, dst_desc, oob_desc}, lp);
     } else {
       stream.tpc(kern, {idx_desc, dst_desc}, lp);
     }
   } else {
-    const TensorDesc src_desc = TensorDesc::read(src, dtype, {src_cols, rows});
+    const TensorDesc src_desc =
+        (data_is_i64
+             ? TensorDesc::read(src, DType::INT32, {2u, src_cols, rows})
+             : TensorDesc::read(src, dtype, {src_cols, rows}))
+            .with_accessed_bytes(static_cast<uint64_t>(rows) * idx_cols * esz);
     if (check_oob) {
       stream.tpc(kern, {src_desc, idx_desc, dst_desc, oob_desc}, lp);
     } else {
       stream.tpc(kern, {src_desc, idx_desc, dst_desc}, lp);
     }
   }
+}
+
+void scatter_dim1(Stream& stream, KernelCache& cache,
+                  AddrRef src, AddrRef indices, AddrRef dst,
+                  uint32_t rows, uint32_t src_cols, uint32_t dst_cols,
+                  DType dtype, bool indices_are_i64,
+                  bool fill_scalar, uint32_t scalar_bits, AddrRef oob_flag) {
+  scatter_dim1_ex(stream, cache, src, indices, dst,
+                  rows, /*idx_cols=*/src_cols, src_cols, dst_cols,
+                  dtype, /*data_is_i64=*/false, indices_are_i64,
+                  fill_scalar, static_cast<uint64_t>(scalar_bits), oob_flag);
 }
 
 void cumsum_last_dim(Stream& stream, KernelCache& cache,

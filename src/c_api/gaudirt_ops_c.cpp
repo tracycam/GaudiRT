@@ -437,6 +437,22 @@ int32_t grt_op_scatter_dim1(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_scatter_dim1_v2(grt_context_t* ctx,
+                               grt_addr_t src, grt_addr_t indices, grt_addr_t dst,
+                               uint32_t rows, uint32_t idx_cols, uint32_t src_cols, uint32_t dst_cols,
+                               uint32_t dtype, uint32_t data_is_i64, uint32_t indices_are_i64,
+                               uint32_t fill_scalar, uint64_t scalar_bits64, uint32_t check_oob) {
+  GRT_OP_TRY(ctx, "grt_op_scatter_dim1_v2")
+  const gaudirt::AddrRef oob = check_oob ? arm_oob_flag_locked(ctx) : gaudirt::AddrRef{};
+  gaudirt::ops::scatter_dim1_ex(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(src), to_addr_ref(indices), to_addr_ref(dst),
+      rows, idx_cols, src_cols, dst_cols, to_dtype(dtype),
+      data_is_i64 != 0u, indices_are_i64 != 0u,
+      fill_scalar != 0u, scalar_bits64, oob);
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_gather_axis_block(grt_context_t* ctx,
                                  grt_addr_t src, grt_addr_t indices, grt_addr_t dst,
                                  uint32_t outer, uint32_t src_dim, uint32_t out_dim,

@@ -449,7 +449,7 @@ std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64, bool check_oob)
 }
 
 std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar,
-                                            bool check_oob) {
+                                            bool check_oob, bool data_is_i64) {
   const uint32_t idx_tid = fill_scalar ? 0u : 1u;
   const uint32_t dst_tid = fill_scalar ? 1u : 2u;
   const uint32_t oob_tid = fill_scalar ? 2u : 3u;
@@ -457,14 +457,12 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
   VliwProgram p;
   p.emit_prologue(kSTmp0);
 
-  constexpr SReg kSScalar{0};
-  p.ld_mmio(kSBound, tensor_dim_mmio_addr(dst_tid, 0u));
-  p.ld_mmio(kSRows, tensor_dim_mmio_addr(dst_tid, 1u));
-  if (fill_scalar) {
-    p.ld_mmio(kSCols, tensor_dim_mmio_addr(idx_tid, indices_are_i64 ? 1u : 0u));
-  } else {
-    p.ld_mmio(kSCols, tensor_dim_mmio_addr(0u, 0u));
-  }
+  constexpr SReg kSScalarLo{0};
+  constexpr SReg kSScalarHi{1};
+  p.ld_mmio(kSBound, tensor_dim_mmio_addr(dst_tid, data_is_i64 ? 1u : 0u));
+  p.ld_mmio(kSRows, tensor_dim_mmio_addr(dst_tid, data_is_i64 ? 2u : 1u));
+  // ALWAYS read loop column count from `indices` so `src` may have wider row stride (`src_cols >= idx_cols`).
+  p.ld_mmio(kSCols, tensor_dim_mmio_addr(idx_tid, indices_are_i64 ? 1u : 0u));
   p.s_mov_i32_imm(kSZero, 0u);
   if (check_oob) p.s_mov_i32_imm(kSOob, 0u);
 
@@ -483,9 +481,9 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
 
   const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
   if (!fill_scalar) {
-    p.set_indx(kISrc, 0x02u, kLoopS0);
+    p.set_indx(kISrc, data_is_i64 ? 0x04u : 0x02u, kLoopS0);
   }
-  p.set_indx(kIDst, 0x02u, kLoopS0);
+  p.set_indx(kIDst, data_is_i64 ? 0x04u : 0x02u, kLoopS0);
   p.set_indx(kIIdx, indices_are_i64 ? 0x04u : 0x02u, kLoopS0);
 
   {
@@ -496,15 +494,43 @@ std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scal
     emit_load_index_2d(p, idx_tid, kLoopS1, kIIdx, AdReg{0}, AdReg{1}, kSBound,
                        indices_are_i64, lbl_oob);
 
-    p.set_indx(kIDst, 0x01u, kSIdx);
-    p.gen_addr(AdReg{2}, dst_tid, kIDst);
-    if (fill_scalar) {
-      p.st_g(AdReg{2}, kSScalar);
+    if (!data_is_i64) {
+      p.set_indx(kIDst, 0x01u, kSIdx);
+      p.gen_addr(AdReg{2}, dst_tid, kIDst);
+      if (fill_scalar) {
+        p.st_g(AdReg{2}, kSScalarLo);
+      } else {
+        p.set_indx(kISrc, 0x01u, kLoopS1);
+        p.gen_addr(AdReg{0}, 0u, kISrc);
+        p.ld_g(kSTmp0, AdReg{0});
+        p.st_g(AdReg{2}, kSTmp0);
+      }
     } else {
-      p.set_indx(kISrc, 0x01u, kLoopS1);
-      p.gen_addr(AdReg{0}, 0u, kISrc);
-      p.ld_g(kSTmp0, AdReg{0});
-      p.st_g(AdReg{2}, kSTmp0);
+      // Exact 64-bit data scatter via {2, cols, rows} INT32 pairs (zero high-word truncation).
+      p.set_indx(kIDst, 0x02u, kSIdx);
+      if (fill_scalar) {
+        p.set_indx_imm(kIDst, 0x01u, 0u);
+        p.gen_addr(AdReg{2}, dst_tid, kIDst);
+        p.st_g(AdReg{2}, kSScalarLo);
+        p.set_indx_imm(kIDst, 0x01u, 1u);
+        p.gen_addr(AdReg{2}, dst_tid, kIDst);
+        p.st_g(AdReg{2}, kSScalarHi);
+      } else {
+        p.set_indx(kISrc, 0x02u, kLoopS1);
+        p.set_indx_imm(kISrc, 0x01u, 0u);
+        p.gen_addr(AdReg{0}, 0u, kISrc);
+        p.ld_g(kSTmp0, AdReg{0});
+        p.set_indx_imm(kISrc, 0x01u, 1u);
+        p.gen_addr(AdReg{0}, 0u, kISrc);
+        p.ld_g(kSTmp1, AdReg{0});
+
+        p.set_indx_imm(kIDst, 0x01u, 0u);
+        p.gen_addr(AdReg{2}, dst_tid, kIDst);
+        p.st_g(AdReg{2}, kSTmp0);
+        p.set_indx_imm(kIDst, 0x01u, 1u);
+        p.gen_addr(AdReg{2}, dst_tid, kIDst);
+        p.st_g(AdReg{2}, kSTmp1);
+      }
     }
 
     if (check_oob) {

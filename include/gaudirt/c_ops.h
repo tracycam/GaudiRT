@@ -347,6 +347,13 @@ int32_t grt_op_scatter_dim1(grt_context_t* ctx,
                             uint32_t dtype, uint32_t indices_are_i64,
                             uint32_t fill_scalar, uint32_t scalar_bits, uint32_t check_oob);
 
+// v20003+: supports explicit `idx_cols <= src_cols` row stride and exact 64-bit int64 data.
+int32_t grt_op_scatter_dim1_v2(grt_context_t* ctx,
+                               grt_addr_t src, grt_addr_t indices, grt_addr_t dst,
+                               uint32_t rows, uint32_t idx_cols, uint32_t src_cols, uint32_t dst_cols,
+                               uint32_t dtype, uint32_t data_is_i64, uint32_t indices_are_i64,
+                               uint32_t fill_scalar, uint64_t scalar_bits64, uint32_t check_oob);
+
 int32_t grt_op_gather_axis_block(grt_context_t* ctx,
                                  grt_addr_t src, grt_addr_t indices, grt_addr_t dst,
                                  uint32_t outer, uint32_t src_dim, uint32_t out_dim,

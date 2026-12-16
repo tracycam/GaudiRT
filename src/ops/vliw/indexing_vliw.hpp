@@ -43,11 +43,14 @@ std::vector<uint8_t> emit_row_scatter_vec_vliw(uint32_t elems_per_vec,
 //          T2=out {out_cols, rows}, optional T3=oob_flag {64, 32} INT32.
 std::vector<uint8_t> emit_gather_dim1_vliw(bool indices_are_i64, bool check_oob = false);
 
-// 2D dim=1 scatter: dst[r, idx] = fill_scalar ? S0 : src[r, c] (OOB skipped).
+// 2D dim=1 scatter: dst[r, idx] = fill_scalar ? scalar : src[r, c] (OOB skipped).
 // When fill_scalar=false: T0=src, T1=indices, T2=dst, optional T3=oob_flag.
-// When fill_scalar=true : T0=indices, T1=dst, optional T2=oob_flag, S0=scalar_bits.
+// When fill_scalar=true : T0=indices, T1=dst, optional T2=oob_flag, S0=scalar_lo (, S1=scalar_hi).
+// When data_is_i64=true : src={2, src_cols, rows} INT32, dst={2, dst_cols, rows} INT32.
+// Loop columns ALWAYS read from `indices` (so src_cols >= idx_cols uses src's true row stride).
 std::vector<uint8_t> emit_scatter_dim1_vliw(bool indices_are_i64, bool fill_scalar,
-                                            bool check_oob = false);
+                                            bool check_oob = false,
+                                            bool data_is_i64 = false);
 
 // Inclusive or exclusive prefix sum along the last dimension of [rows, cols].
 // Supports DType::INT32, DType::FP32, DType::BF16. Tensors: T0=in, T1=out (may alias T0).
