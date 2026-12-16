@@ -278,18 +278,24 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       can_bridge[vi] = ok ? 1u : 0u;
     }
 
-    std::vector<std::vector<uint8_t>> reach(len, std::vector<uint8_t>(len, 0u));
+    const size_t reach_words = (len + 63u) / 64u;
+    std::vector<uint64_t> reach_pred(len * reach_words, 0ull);
+    auto has_reach = [&](size_t u, size_t v) noexcept -> bool {
+      return ((reach_pred[v * reach_words + (u >> 6)] >> (u & 63u)) & 1ull) != 0ull;
+    };
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
+      uint64_t* dst_row = reach_pred.data() + vi * reach_words;
       for (size_t j : ops[i].hazard_preds) {
         if (j < eb) continue;
         const size_t uj = j - eb;
         if (!ops[i].predicate.active() ||
             same_predicate_ref(ops[j].predicate, ops[i].predicate) ||
             (can_bridge[vi] != 0u && can_bridge[uj] != 0u)) {
-          reach[uj][vi] = 1u;
-          for (size_t x = 0u; x < uj; ++x) {
-            if (reach[x][uj]) reach[x][vi] = 1u;
+          dst_row[uj >> 6] |= (1ull << (uj & 63u));
+          const uint64_t* src_row = reach_pred.data() + uj * reach_words;
+          for (size_t w = 0u; w < reach_words; ++w) {
+            dst_row[w] |= src_row[w];
           }
         }
       }
@@ -305,6 +311,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       if (std::find(v.begin(), v.end(), val) == v.end()) v.push_back(val);
     };
 
+    std::vector<uint64_t> dominated(reach_words, 0ull);
     for (size_t i = eb; i < ee; ++i) {
       const size_t vi = i - eb;
       // 2a. Unconditional pred_line waits: never pruned through predicated ops, and NEVER
@@ -316,7 +323,13 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         op_needs_signal[j - eb] = true;
         if (ops[j].predicate.active()) op_needs_comp[j - eb] = true;
       }
-      // 2b. Pruned data-dependency waits (exact Hasse reduction).
+      // 2b. Pruned data-dependency waits (exact Hasse reduction in O(D * words) via bitset union).
+      std::fill(dominated.begin(), dominated.end(), 0ull);
+      for (size_t k : ops[i].hazard_preds) {
+        if (k < eb || k >= i) continue;
+        const uint64_t* rk = reach_pred.data() + (k - eb) * reach_words;
+        for (size_t w = 0u; w < reach_words; ++w) dominated[w] |= rk[w];
+      }
       for (size_t j : ops[i].hazard_preds) {
         if (j < eb) continue;
         if (static_ops_same_single_tpc_core(ops[j], ops[i])) continue;
@@ -325,15 +338,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
           continue;
         }
         const size_t uj = j - eb;
-        bool redundant = false;
-        for (size_t k : ops[i].hazard_preds) {
-          if (k <= j || k >= i) continue;
-          if (reach[uj][k - eb]) {
-            redundant = true;
-            break;
-          }
-        }
-        if (redundant) continue;
+        if (((dominated[uj >> 6] >> (uj & 63u)) & 1ull) != 0ull) continue;
         add_unique(after_deps[vi], j);
         op_needs_signal[uj] = true;
         if (ops[j].predicate.active() &&
@@ -366,7 +371,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       for (size_t x : raw_x) {
         bool dom = false;
         for (size_t y : raw_x) {
-          if (y > x && reach[x - eb][y - eb] != 0u) {
+          if (y > x && has_reach(x - eb, y - eb)) {
             dom = true;
             break;
           }
@@ -465,12 +470,16 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
 
   // Partition into epochs greedily whenever an op cannot be inline-fenced inside current epoch.
   uint32_t sim_sobs_used = 0u;
-  std::vector<bool> sim_signaled(n, false);
+  std::vector<uint8_t> sim_signaled(n, 0u);
+  std::vector<uint32_t> seen_stamp(n, 0u);
+  std::vector<size_t> new_producers;
+  new_producers.reserve(kStaticNumPipeSobs);
 
   for (size_t i = 0u; i < n; ++i) {
     bool must_split = false;
     uint32_t tmp_sobs_used = sim_sobs_used;
-    std::vector<size_t> new_producers;
+    const uint32_t cur_stamp = static_cast<uint32_t>(i + 1u);
+    new_producers.clear();
 
     auto check_dep = [&](size_t j, bool force_invariant) {
       if (j < epoch_start) return;
@@ -486,12 +495,12 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         must_split = true;
         return;
       }
-      if (!sim_signaled[j] &&
-          std::find(new_producers.begin(), new_producers.end(), j) == new_producers.end()) {
+      if (!sim_signaled[j] && seen_stamp[j] != cur_stamp) {
         if (tmp_sobs_used >= kStaticNumPipeSobs) {
           must_split = true;
           return;
         }
+        seen_stamp[j] = cur_stamp;
         new_producers.push_back(j);
         ++tmp_sobs_used;
       }
@@ -514,7 +523,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       sim_sobs_used = 0u;
     } else {
       sim_sobs_used = tmp_sobs_used;
-      for (size_t j : new_producers) sim_signaled[j] = true;
+      for (size_t j : new_producers) sim_signaled[j] = 1u;
     }
   }
 

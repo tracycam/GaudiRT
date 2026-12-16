@@ -1094,10 +1094,57 @@ void emit_delta_wregs(std::vector<uint8_t>& prog,
   }
 }
 
+struct PrebuiltStaticTpcDescs {
+  std::array<gaudi2::block_tpc_tensor, 16u> tensors{};
+  gaudi2::block_tpc_non_tensor_descriptor desc{};
+  bool any_srf_patched = false;
+};
+
+PrebuiltStaticTpcDescs prebuild_static_tpc_descs(const StaticPredOpRec& op) {
+  PrebuiltStaticTpcDescs pre{};
+  for (uint32_t t = 0u; t < op.tpc_tensors.size(); ++t) {
+    const auto& td = op.tpc_tensors[t];
+    auto& hw = pre.tensors[t];
+    std::memset(&hw, 0, sizeof(hw));
+    hw.base_addr_low.v = static_cast<uint32_t>(td.addr.addr & 0xFFFFFFFFull);
+    hw.base_addr_high.v = static_cast<uint32_t>(td.addr.addr >> 32);
+    hw.padding_value.v = td.padding_value;
+    const uint32_t nd = std::clamp<uint32_t>(td.ndims, 1u, 5u);
+    hw.tensor_config.data_type = static_cast<uint32_t>(td.dtype) & 0xFu;
+    hw.tensor_config.valid_dim_mask = (1u << nd) - 1u;
+    hw.tensor_config.last_dim = nd - 1u;
+    hw.dim_0_size.v = td.dims[0];
+    hw.dim_0_stride.v = td.strides[0];
+    hw.dim_1_size.v = td.dims[1];
+    hw.dim_1_stride.v = td.strides[1];
+    hw.dim_2_size.v = td.dims[2];
+    hw.dim_2_stride.v = td.strides[2];
+    hw.dim_3_size.v = td.dims[3];
+    hw.dim_3_stride.v = td.strides[3];
+    hw.dim_4_size.v = td.dims[4];
+    hw.dim_4_stride.v = td.strides[4];
+  }
+  std::memset(&pre.desc, 0, sizeof(pre.desc));
+  pre.desc.kernel_base_address_low.v = static_cast<uint32_t>(op.tpc_kernel_addr & 0xFFFFFFFFull);
+  pre.desc.kernel_base_address_high.v = static_cast<uint32_t>(op.tpc_kernel_addr >> 32);
+  pre.desc.kernel_config.small_vlm = op.tpc_params.small_vlm ? 1u : 0u;
+  pre.desc.kernel_config.aso_evict_l0 = 1u;
+  pre.desc.kernel_config.num_valid_srfs = 32u;
+  pre.desc.kernel_config.rd_rate_limit_rst_token = 0x8u;
+  pre.desc.kernel_config.wr_rate_limit_rst_token = 0x6u;
+  pre.desc.kernel_config.irf_32bit_compatibility = 0x1u;
+  for (size_t s = 0u; s < op.tpc_params.srfs.size(); ++s) {
+    pre.desc.srf[s].v = op.tpc_params.srfs[s].value;
+    if (op.tpc_params.srfs[s].is_patched()) pre.any_srf_patched = true;
+  }
+  return pre;
+}
+
 void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            std::vector<AddrPatchTarget>& addr_patches,
                            std::vector<SrfPatchTarget>& srf_patches,
                            const StaticPredOpRec& op,
+                           const PrebuiltStaticTpcDescs& pre,
                            const detail::TpcCoreBox& cb,
                            uint64_t wa_sob_addr,
                            bool need_pred_load,
@@ -1148,25 +1195,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   //    entire WREG_BULK in 1-2 cycles on skipped ops while still omitting shadow matches).
   for (uint32_t t = 0u; t < op.tpc_tensors.size(); ++t) {
     const auto& td = op.tpc_tensors[t];
-    gaudi2::block_tpc_tensor hw{};
-    std::memset(&hw, 0, sizeof(hw));
-    hw.base_addr_low.v = static_cast<uint32_t>(td.addr.addr & 0xFFFFFFFFull);
-    hw.base_addr_high.v = static_cast<uint32_t>(td.addr.addr >> 32);
-    hw.padding_value.v = td.padding_value;
-    const uint32_t nd = std::clamp<uint32_t>(td.ndims, 1u, 5u);
-    hw.tensor_config.data_type = static_cast<uint32_t>(td.dtype) & 0xFu;
-    hw.tensor_config.valid_dim_mask = (1u << nd) - 1u;
-    hw.tensor_config.last_dim = nd - 1u;
-    hw.dim_0_size.v = td.dims[0];
-    hw.dim_0_stride.v = td.strides[0];
-    hw.dim_1_size.v = td.dims[1];
-    hw.dim_1_stride.v = td.strides[1];
-    hw.dim_2_size.v = td.dims[2];
-    hw.dim_2_stride.v = td.strides[2];
-    hw.dim_3_size.v = td.dims[3];
-    hw.dim_3_stride.v = td.strides[3];
-    hw.dim_4_size.v = td.dims[4];
-    hw.dim_4_stride.v = td.strides[4];
+    const auto& hw = pre.tensors[t];
 
     const uint16_t base_off = static_cast<uint16_t>(
         kTpcQmTensor0Off + t * sizeof(gaudi2::block_tpc_tensor));
@@ -1210,10 +1239,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   }
 
   // 3. Write TPC non-tensor descriptor (ISA, 5D TID base/size, kernel_config, SRFs).
-  gaudi2::block_tpc_non_tensor_descriptor desc{};
-  std::memset(&desc, 0, sizeof(desc));
-  desc.kernel_base_address_low.v = static_cast<uint32_t>(op.tpc_kernel_addr & 0xFFFFFFFFull);
-  desc.kernel_base_address_high.v = static_cast<uint32_t>(op.tpc_kernel_addr >> 32);
+  gaudi2::block_tpc_non_tensor_descriptor desc = pre.desc;
   desc.tid_base_dim_0.v = cb.tid_base[0];
   desc.tid_size_dim_0.v = cb.tid_size[0];
   desc.tid_base_dim_1.v = cb.tid_base[1];
@@ -1224,17 +1250,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   desc.tid_size_dim_3.v = cb.tid_size[3];
   desc.tid_base_dim_4.v = cb.tid_base[4];
   desc.tid_size_dim_4.v = cb.tid_size[4];
-  desc.kernel_config.small_vlm = op.tpc_params.small_vlm ? 1u : 0u;
-  desc.kernel_config.aso_evict_l0 = 1u;
-  desc.kernel_config.num_valid_srfs = 32u;
-  desc.kernel_config.rd_rate_limit_rst_token = 0x8u;
-  desc.kernel_config.wr_rate_limit_rst_token = 0x6u;
-  desc.kernel_config.irf_32bit_compatibility = 0x1u;
-  bool any_srf_patched = false;
-  for (size_t s = 0u; s < op.tpc_params.srfs.size(); ++s) {
-    desc.srf[s].v = op.tpc_params.srfs[s].value;
-    if (op.tpc_params.srfs[s].is_patched()) any_srf_patched = true;
-  }
+  const bool any_srf_patched = pre.any_srf_patched;
 
   constexpr size_t kSrfWord0 =
       offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf[0]) / 4u;
@@ -1630,6 +1646,21 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         mme_uncond_waited{};
     std::vector<TpcRegShadow> tpc_shadows(detail::kStaticNumTpcCores);
     std::vector<MmeRegShadow> mme_shadows(detail::kStaticNumMmeCores);
+    // Reusable rollback scratch allocated ONCE per epoch (zero per-op zero-init / heap traffic).
+    struct TpcCoreRollback {
+      uint32_t core_id = 0;
+      size_t prog_sz = 0;
+      size_t ap_sz = 0;
+      size_t sp_sz = 0;
+      TpcRegShadow shadow{};
+    };
+    struct MmeCoreRollback {
+      size_t prog_sz = 0;
+      size_t ap_sz = 0;
+      MmeRegShadow shadow{};
+    };
+    std::vector<TpcCoreRollback> tpc_rb(detail::kStaticNumTpcCores);
+    std::array<MmeCoreRollback, detail::kStaticNumMmeCores> mme_rb{};
 
     // Hardware QMAN registers, predicates, and engine execution persist seamlessly across
     // back-to-back Static-CQ chunks of the SAME epoch (Pitfall #24 zero-pred restore runs
@@ -1684,66 +1715,114 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
 
       if (!op.is_mme) {
         const auto& boxes = op_boxes[i];
-        bool overflows = false;
-        for (const auto& cb : boxes) {
-          std::vector<uint8_t> tmp;
-          std::vector<AddrPatchTarget> tmp_ap;
-          std::vector<SrfPatchTarget> tmp_sp;
-          const bool need_load =
-              op.predicate.active() &&
-              (!tpc_pred_loaded[cb.core_id] ||
-               !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
-          const bool wreg_uncond =
-              !op.predicate.active() || (((tpc_next_same_mask[rel] >> cb.core_id) & 1u) != 0u);
-          TpcRegShadow dry_shadow = tpc_shadows[cb.core_id];
-          build_static_tpc_qman(
-              tmp, tmp_ap, tmp_sp, op, cb, wa_sob_addr, need_load, tpc_has_op[cb.core_id],
-              tpc_prev_drained[cb.core_id],
-              pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
-              pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-              sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
-              wreg_uncond, &dry_shadow);
-          const size_t after = drafts.back().tpc_progs[cb.core_id].size() + tmp.size();
-          if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
-              (drafts.back().tpc_progs[cb.core_id].size() > 0u &&
-               after > detail::kStaticChunkFlushBytes)) {
-            overflows = true;
-            break;
+        const PrebuiltStaticTpcDescs pre_tpc = prebuild_static_tpc_descs(op);
+        // Single-pass direct emit into drafts.back(); only snapshot TpcRegShadow when a core
+        // is close enough to kStaticChunkFlushBytes that an overflow is actually possible.
+        const size_t max_op_bytes_ub =
+            384u + op.tpc_tensors.size() * 184u + op.tpc_params.srfs.size() * 12u +
+            sp.waits.size() * 64u;
+        bool may_overflow = false;
+        {
+          const auto& cur = drafts.back();
+          for (const auto& cb : boxes) {
+            if (cur.tpc_progs[cb.core_id].size() + max_op_bytes_ub +
+                    detail::kStaticProgEpilogueReserve >
+                detail::kStaticChunkFlushBytes) {
+              may_overflow = true;
+              break;
+            }
           }
         }
-        if (overflows) {
-          start_next_chunk();
+        size_t n_emitted = 0u;
+        bool overflows = false;
+        {
+          auto& cur = drafts.back();
+          for (const auto& cb : boxes) {
+            const uint32_t cid = cb.core_id;
+            const size_t prev_sz = cur.tpc_progs[cid].size();
+            if (may_overflow) {
+              tpc_rb[n_emitted].core_id = cid;
+              tpc_rb[n_emitted].prog_sz = prev_sz;
+              tpc_rb[n_emitted].ap_sz = cur.tpc_addr_patches[cid].size();
+              tpc_rb[n_emitted].sp_sz = cur.tpc_srf_patches[cid].size();
+              tpc_rb[n_emitted].shadow = tpc_shadows[cid];
+              ++n_emitted;
+            }
+            if (prev_sz == 0u) cur.tpc_progs[cid].reserve(4096u);
+            const bool need_load =
+                op.predicate.active() &&
+                (!tpc_pred_loaded[cid] ||
+                 !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
+            const bool wreg_uncond =
+                !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
+            build_static_tpc_qman(
+                cur.tpc_progs[cid], cur.tpc_addr_patches[cid], cur.tpc_srf_patches[cid],
+                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
+                pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
+                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
+                wreg_uncond, &tpc_shadows[cid]);
+            const size_t after = cur.tpc_progs[cid].size();
+            if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
+                (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
+              if (!may_overflow) {
+                throw std::logic_error("Static-CQ TPC op exceeded conservative size bound");
+              }
+              overflows = true;
+              break;
+            }
+          }
+          if (overflows) {
+            for (size_t k = 0u; k < n_emitted; ++k) {
+              const uint32_t cid = tpc_rb[k].core_id;
+              cur.tpc_progs[cid].resize(tpc_rb[k].prog_sz);
+              cur.tpc_addr_patches[cid].resize(tpc_rb[k].ap_sz);
+              cur.tpc_srf_patches[cid].resize(tpc_rb[k].sp_sz);
+              tpc_shadows[cid] = tpc_rb[k].shadow;
+            }
+            start_next_chunk();
+          }
         }
         auto& cur = drafts.back();
+        if (overflows) {
+          for (const auto& cb : boxes) {
+            const uint32_t cid = cb.core_id;
+            if (cur.tpc_progs[cid].empty()) cur.tpc_progs[cid].reserve(4096u);
+            const bool need_load =
+                op.predicate.active() &&
+                (!tpc_pred_loaded[cid] ||
+                 !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
+            const bool wreg_uncond =
+                !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
+            build_static_tpc_qman(
+                cur.tpc_progs[cid], cur.tpc_addr_patches[cid], cur.tpc_srf_patches[cid],
+                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
+                pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
+                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
+                wreg_uncond, &tpc_shadows[cid]);
+          }
+        }
         for (const auto& cb : boxes) {
+          const uint32_t cid = cb.core_id;
           const bool need_load =
               op.predicate.active() &&
-              (!tpc_pred_loaded[cb.core_id] ||
-               !detail::same_addr_ref(tpc_loaded_pred[cb.core_id], op.predicate.line));
-          const bool wreg_uncond =
-              !op.predicate.active() || (((tpc_next_same_mask[rel] >> cb.core_id) & 1u) != 0u);
-          build_static_tpc_qman(
-              cur.tpc_progs[cb.core_id], cur.tpc_addr_patches[cb.core_id],
-              cur.tpc_srf_patches[cb.core_id], op, cb, wa_sob_addr,
-              need_load, tpc_has_op[cb.core_id], tpc_prev_drained[cb.core_id],
-              pipe_sync ? &pipe_sync->tpc_mons[cb.core_id] : nullptr,
-              pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-              sp.waits, tpc_uncond_waited[cb.core_id], sp.signal_sob_slot, sp.emit_comp_signal,
-              wreg_uncond, &tpc_shadows[cb.core_id]);
+              (!tpc_pred_loaded[cid] ||
+               !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
           for (const auto& w : sp.waits) {
             if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
-              tpc_uncond_waited[cb.core_id][w.sob_slot] =
-                  std::max(tpc_uncond_waited[cb.core_id][w.sob_slot], w.target);
+              tpc_uncond_waited[cid][w.sob_slot] =
+                  std::max(tpc_uncond_waited[cid][w.sob_slot], w.target);
             }
           }
           if (need_load) {
-            tpc_pred_loaded[cb.core_id] = true;
-            tpc_loaded_pred[cb.core_id] = op.predicate.line;
+            tpc_pred_loaded[cid] = true;
+            tpc_loaded_pred[cid] = op.predicate.line;
             cur.tpc_used_pred = true;
             epoch_tpc_used_pred = true;
           }
-          tpc_has_op[cb.core_id] = true;
-          tpc_prev_drained[cb.core_id] = (sp.signal_sob_slot >= 0);
+          tpc_has_op[cid] = true;
+          tpc_prev_drained[cid] = (sp.signal_sob_slot >= 0);
         }
         cur.has_tpc = true;
         sub.has_tpc = true;
@@ -1766,48 +1845,70 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           const bool is_last_act = (a + 1u == op.mme_acts.size());
           const bool wreg_uncond =
               !op.predicate.active() || !is_last_act || mme_has_next[rel];
+          uint32_t n_emitted = 0u;
           bool overflows = false;
-          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-            std::vector<uint8_t> tmp;
-            std::vector<AddrPatchTarget> tmp_ap;
-            const bool need_load =
-                op.predicate.active() &&
-                (!mme_pred_loaded[core] ||
-                 !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-            MmeRegShadow dry_shadow = mme_shadows[core];
-            build_static_mme_act_qman(
-                tmp, tmp_ap, op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
-                pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
-                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                is_first_act ? &sp.waits : nullptr,
-                mme_uncond_waited[core],
-                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal, wreg_uncond, &dry_shadow);
-            const size_t after = drafts.back().mme_progs[core].size() + tmp.size();
-            if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
-                (drafts.back().mme_progs[core].size() > 0u &&
-                 after > detail::kStaticChunkFlushBytes)) {
-              overflows = true;
-              break;
+          {
+            auto& cur = drafts.back();
+            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+              const size_t prev_sz = cur.mme_progs[core].size();
+              mme_rb[core].prog_sz = prev_sz;
+              mme_rb[core].ap_sz = cur.mme_addr_patches[core].size();
+              mme_rb[core].shadow = mme_shadows[core];
+              ++n_emitted;
+              if (prev_sz == 0u) cur.mme_progs[core].reserve(4096u);
+              const bool need_load =
+                  op.predicate.active() &&
+                  (!mme_pred_loaded[core] ||
+                   !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
+              build_static_mme_act_qman(
+                  cur.mme_progs[core], cur.mme_addr_patches[core],
+                  op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
+                  pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
+                  pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                  is_first_act ? &sp.waits : nullptr,
+                  mme_uncond_waited[core],
+                  sp.signal_sob_slot, is_last_act, sp.emit_comp_signal,
+                  wreg_uncond, &mme_shadows[core]);
+              const size_t after = cur.mme_progs[core].size();
+              if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
+                  (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
+                overflows = true;
+                break;
+              }
+            }
+            if (overflows) {
+              for (uint32_t core = 0u; core < n_emitted; ++core) {
+                cur.mme_progs[core].resize(mme_rb[core].prog_sz);
+                cur.mme_addr_patches[core].resize(mme_rb[core].ap_sz);
+                mme_shadows[core] = mme_rb[core].shadow;
+              }
+              start_next_chunk();
             }
           }
-          if (overflows) {
-            start_next_chunk();
-          }
           auto& cur = drafts.back();
+          if (overflows) {
+            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+              if (cur.mme_progs[core].empty()) cur.mme_progs[core].reserve(4096u);
+              const bool need_load =
+                  op.predicate.active() &&
+                  (!mme_pred_loaded[core] ||
+                   !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
+              build_static_mme_act_qman(
+                  cur.mme_progs[core], cur.mme_addr_patches[core],
+                  op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
+                  pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
+                  pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
+                  is_first_act ? &sp.waits : nullptr,
+                  mme_uncond_waited[core],
+                  sp.signal_sob_slot, is_last_act, sp.emit_comp_signal,
+                  wreg_uncond, &mme_shadows[core]);
+            }
+          }
           for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
             const bool need_load =
                 op.predicate.active() &&
                 (!mme_pred_loaded[core] ||
                  !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-            build_static_mme_act_qman(
-                cur.mme_progs[core], cur.mme_addr_patches[core],
-                op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
-                pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
-                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                is_first_act ? &sp.waits : nullptr,
-                mme_uncond_waited[core],
-                sp.signal_sob_slot, is_last_act, sp.emit_comp_signal,
-                wreg_uncond, &mme_shadows[core]);
             if (is_first_act) {
               for (const auto& w : sp.waits) {
                 if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
@@ -2882,9 +2983,18 @@ void Graph::add_gemm(const GemmParams& params) {
     require_aligned(params.predicate.line, detail::kPredicateLineMinAlign);
   }
 
+  auto is_ref_128b_aligned = [&](const AddrRef& ref) -> bool {
+    if (!ref.is_patched()) return (ref.addr % 128u) == 0ull;
+    const auto& c = impl_->addr_slot_aligns[ref.patch_id];
+    if (c.align < 128u) return false;
+    return detail::slot_alignment_compatible(c, detail::make_slot_alignment(ref.patch_offset, 128u));
+  };
+
   const GemmResolvedLayout lay = resolve_gemm_layout(params);
   auto& acts = impl_->tmp_mme_acts;
-  build_gemm_activations_into(params, lay, acts);
+  build_gemm_activations_into(params, lay, acts,
+                              is_ref_128b_aligned(params.addr_a),
+                              is_ref_128b_aligned(params.addr_b));
   if (acts.size() > kMaxGraphMmeOps) {
     throw std::runtime_error("Single GEMM exceeds 8191 MME virtual SOB limit");
   }

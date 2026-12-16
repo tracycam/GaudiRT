@@ -3280,6 +3280,35 @@ int main() {
       threw = true;
     }
     CHECK(threw);
+
+    // PatchSlot 128B MME alignment contract: contracted PatchSlot must produce the exact
+    // same activation count & descriptor words as a 128B-aligned fixed address.
+    {
+      GemmParams gp_fixed{};
+      gp_fixed.addr_a = AddrRef(0x1001600200000000ull);
+      gp_fixed.addr_b = AddrRef(0x1001600201000000ull);
+      gp_fixed.addr_c = AddrRef(0x1001600202000000ull);
+      gp_fixed.M = 4096u; gp_fixed.N = 128u; gp_fixed.K = 2048u;
+      gp_fixed.dtype_in = DType::BF16; gp_fixed.dtype_out = DType::FP32;
+      gp_fixed.trans_b = true;
+      const auto lay_f = resolve_gemm_layout(gp_fixed);
+      std::vector<MmeActivationPair> acts_fixed, acts_pat_unaligned, acts_pat_aligned;
+      build_gemm_activations_into(gp_fixed, lay_f, acts_fixed);
+
+      GemmParams gp_pat = gp_fixed;
+      gp_pat.addr_a = AddrRef(0x1001600200000000ull, 1ull, 1u, 0ll);
+      gp_pat.addr_b = AddrRef(0x1001600201000000ull, 1ull, 2u, 0ll);
+      gp_pat.addr_c = AddrRef(0x1001600202000000ull, 1ull, 3u, 0ll);
+      const auto lay_p = resolve_gemm_layout(gp_pat);
+      build_gemm_activations_into(gp_pat, lay_p, acts_pat_unaligned, false, false);
+      build_gemm_activations_into(gp_pat, lay_p, acts_pat_aligned, true, true);
+      CHECK(acts_pat_unaligned.size() > acts_fixed.size());
+      CHECK(acts_pat_aligned.size() == acts_fixed.size());
+      for (size_t i = 0u; i < acts_fixed.size(); ++i) {
+        CHECK(acts_pat_aligned[i].mme[0].words == acts_fixed[i].mme[0].words);
+        CHECK(acts_pat_aligned[i].mme[1].words == acts_fixed[i].mme[1].words);
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow) ===\n");

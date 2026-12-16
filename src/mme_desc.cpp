@@ -163,7 +163,8 @@ const GeometrySpec& get_geo_spec(MmeGeometry g) {
   }
 }
 
-bool is_a_cl_aligned(const GemmParams& p, uint32_t in_bytes) {
+bool is_a_cl_aligned(const GemmParams& p, uint32_t in_bytes,
+                     bool a_base_128b_aligned = false) {
   const uint32_t eff_lda = (p.lda == 0u) ? p.K : p.lda;
   if ((static_cast<uint64_t>(eff_lda) * in_bytes) % kCachelineBytes != 0ull) {
     return false;
@@ -173,13 +174,14 @@ bool is_a_cl_aligned(const GemmParams& p, uint32_t in_bytes) {
     return false;
   }
   if (p.addr_a.is_patched()) {
-    return false;
+    return a_base_128b_aligned;
   }
   return (p.addr_a.addr % kCachelineBytes) == 0ull;
 }
 
 uint64_t a_sb_cachelines(const GeometrySpec& geo, const GemmParams& p,
-                         uint32_t tile_m_eff, uint32_t k_len, uint32_t in_bytes) {
+                         uint32_t tile_m_eff, uint32_t k_len, uint32_t in_bytes,
+                         bool a_base_128b_aligned = false) {
   const uint64_t rows_per_stream =
       (geo.kind == MmeGeometry::G_1w4h)
           ? div_ceil_u64(std::min(tile_m_eff, 256u), 4ull)
@@ -189,11 +191,12 @@ uint64_t a_sb_cachelines(const GeometrySpec& geo, const GemmParams& p,
   // Verified on Gaudi2 silicon: if row stride lda*in_bytes or base addr_a is not
   // 128B-aligned, every 128B AGU fetch straddles 2 CLs and doubles SB occupancy
   // (deadlocking above 2768 CLs on ReuseA, e.g. M=256, K=1424/4304 BF16).
-  const uint64_t cl_mult = is_a_cl_aligned(p, in_bytes) ? 1ull : 2ull;
+  const uint64_t cl_mult = is_a_cl_aligned(p, in_bytes, a_base_128b_aligned) ? 1ull : 2ull;
   return rows_per_stream * cls_per_row * cl_mult;
 }
 
-bool is_b_cl_aligned(const GemmParams& p, uint32_t in_bytes) {
+bool is_b_cl_aligned(const GemmParams& p, uint32_t in_bytes,
+                     bool b_base_128b_aligned = false) {
   const uint32_t eff_ldb = (p.ldb == 0u) ? (p.trans_b ? p.K : p.N) : p.ldb;
   if ((static_cast<uint64_t>(eff_ldb) * in_bytes) % kCachelineBytes != 0ull) {
     return false;
@@ -202,18 +205,18 @@ bool is_b_cl_aligned(const GemmParams& p, uint32_t in_bytes) {
       (static_cast<uint64_t>(p.stride_b) * in_bytes) % kCachelineBytes != 0ull) {
     return false;
   }
-  // When addr_b is hot-patched, runtime base alignment is not fixed at compile
-  // time (callers may bind any non-zero VA); assume conservative 2 CL/row so
-  // no set_addr() binding can ever overflow the 2768-CL Scratchpad Buffer.
+  // When addr_b is hot-patched without a 128B PatchSlot alignment contract,
+  // assume conservative 2 CL/row so no set_addr() binding can overflow the SB.
   if (p.addr_b.is_patched()) {
-    return false;
+    return b_base_128b_aligned;
   }
   return (p.addr_b.addr % kCachelineBytes) == 0ull;
 }
 
 uint64_t b_sb_cachelines(const GeometrySpec& /*geo*/, const GemmParams& p,
-                         bool fp8_in, uint32_t k_len, uint32_t in_bytes) {
-  const uint64_t cl_mult = is_b_cl_aligned(p, in_bytes) ? 1ull : 2ull;
+                         bool fp8_in, uint32_t k_len, uint32_t in_bytes,
+                         bool b_base_128b_aligned = false) {
+  const uint64_t cl_mult = is_b_cl_aligned(p, in_bytes, b_base_128b_aligned) ? 1ull : 2ull;
   if (p.trans_b) {
     // Each B SB half holds 64 rows x ceil(k_len * in_bytes / 128) CLs (x2 if
     // row stride ldb*in_bytes or base addr_b is not 128B-aligned).
@@ -266,7 +269,9 @@ struct CoreTilePlan {
 
 Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
                               const GemmResolvedLayout& lay,
-                              const CoreTilePlan& plan) {
+                              const CoreTilePlan& plan,
+                              bool a_base_128b_aligned = false,
+                              bool b_base_128b_aligned = false) {
   MmeDescRegs r{};
 
   const uint32_t N = p.N;
@@ -286,10 +291,12 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
   const uint32_t single_m = std::min(geo.tile_m, eff_m_rows);
   const bool do_reuse_a = plan.active && (plan.reuse == ReuseMode::ReuseA) &&
                           (eff_n_steps > 1u) && (eff_n_steps <= kSbMaxRepeatSteps) &&
-                          (a_sb_cachelines(geo, p, single_m, k_len, in_bytes) <= kSbMaxCachelines);
+                          (a_sb_cachelines(geo, p, single_m, k_len, in_bytes,
+                                           a_base_128b_aligned) <= kSbMaxCachelines);
   const bool do_reuse_b = plan.active && (plan.reuse == ReuseMode::ReuseB) &&
                           (eff_m_steps > 1u) && (eff_m_steps <= kSbMaxRepeatSteps) &&
-                          (b_sb_cachelines(geo, p, fp8_in, k_len, in_bytes) <= kSbMaxCachelines);
+                          (b_sb_cachelines(geo, p, fp8_in, k_len, in_bytes,
+                                           b_base_128b_aligned) <= kSbMaxCachelines);
 
   // For trans_b (row-major B[N, K] with row stride eff_ldb), shift base_addr.b
   // to col_base so each tiled activation only spans its own N-strip rows in
@@ -708,7 +715,9 @@ Gaudi2MmeDesc build_core_desc(const GemmParams& p, const GeometrySpec& geo,
 
 uint32_t choose_k_chunk(const GeometrySpec& geo, const GemmParams& p,
                         uint32_t tile_m_eff, ReuseMode reuse,
-                        uint32_t k_align) {
+                        uint32_t k_align,
+                        bool a_base_128b_aligned = false,
+                        bool b_base_128b_aligned = false) {
   const uint32_t in_bytes = mme_dtype_bytes(p.dtype_in);
   const bool fp8_in = is_fp8(p.dtype_in);
 
@@ -718,11 +727,11 @@ uint32_t choose_k_chunk(const GeometrySpec& geo, const GemmParams& p,
         (geo.kind == MmeGeometry::G_1w4h)
             ? div_ceil_u32(std::min(tile_m_eff, 256u), 4u)
             : div_ceil_u32(tile_m_eff, 2u * geo.a_sb_count);
-    const uint32_t cl_mult = is_a_cl_aligned(p, in_bytes) ? 1u : 2u;
+    const uint32_t cl_mult = is_a_cl_aligned(p, in_bytes, a_base_128b_aligned) ? 1u : 2u;
     const uint32_t max_cls_per_row = kSbMaxCachelines / std::max(1u, rows_per_stream * cl_mult);
     max_k = (max_cls_per_row * kCachelineBytes) / in_bytes;
   } else if (reuse == ReuseMode::ReuseB) {
-    const uint32_t cl_mult = is_b_cl_aligned(p, in_bytes) ? 1u : 2u;
+    const uint32_t cl_mult = is_b_cl_aligned(p, in_bytes, b_base_128b_aligned) ? 1u : 2u;
     if (p.trans_b) {
       const uint32_t max_cls_per_row = kSbMaxCachelines / (64u * cl_mult);
       max_k = (max_cls_per_row * kCachelineBytes) / in_bytes;
@@ -752,7 +761,9 @@ bool should_prefer_b_reuse(uint32_t m_tiles, uint32_t n_tiles,
 
 }  // namespace
 
-MmeGeometry select_mme_geometry(const GemmParams& p) {
+MmeGeometry select_mme_geometry_impl(const GemmParams& p,
+                                     bool a_base_128b_aligned,
+                                     bool b_base_128b_aligned) {
   if (p.geometry != MmeGeometry::Auto) {
     return p.geometry;
   }
@@ -817,7 +828,7 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
     uint32_t strips = 1u;
     if (use_b_reuse) {
       const bool b_fits_sb =
-          b_sb_cachelines(g, p, fp8_in, p.K, in_bytes_u32) <= kSbMaxCachelines;
+          b_sb_cachelines(g, p, fp8_in, p.K, in_bytes_u32, b_base_128b_aligned) <= kSbMaxCachelines;
       const uint32_t max_m_per_act =
           (!b_fits_sb && p.batch == 1u) ? kEuAccumBanks : kSbMaxRepeatSteps;
       const uint32_t max_m_group =
@@ -837,7 +848,8 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
       strips = (n_tiles == 1u) ? b_rereads : (div_ceil_u32(n_tiles, 2u) * b_rereads);
     } else {
       const bool a_fits_sb =
-          a_sb_cachelines(g, p, std::min(g.tile_m, p.M), p.K, in_bytes_u32) <= kSbMaxCachelines;
+          a_sb_cachelines(g, p, std::min(g.tile_m, p.M), p.K, in_bytes_u32,
+                          a_base_128b_aligned) <= kSbMaxCachelines;
       const uint32_t max_n_group =
           (!a_fits_sb && p.batch == 1u) ? (2u * kEuAccumBanks) : (2u * kSbMaxRepeatSteps);
       const uint32_t a_rereads = div_ceil_u32(n_tiles, max_n_group);
@@ -873,6 +885,10 @@ MmeGeometry select_mme_geometry(const GemmParams& p) {
     }
   }
   return best;
+}
+
+MmeGeometry select_mme_geometry(const GemmParams& p) {
+  return select_mme_geometry_impl(p, false, false);
 }
 
 GemmResolvedLayout resolve_gemm_layout(const GemmParams& p) {
@@ -1014,7 +1030,9 @@ inline void sub_desc_u64(Gaudi2MmeDesc& d, size_t word_idx, uint64_t base) {
 }
 
 void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayout& lay,
-                                     std::vector<MmeActivationPair>& acts) {
+                                     std::vector<MmeActivationPair>& acts,
+                                     bool a_base_128b_aligned,
+                                     bool b_base_128b_aligned) {
   acts.clear();
   const uint32_t in_bytes = lay.in_bytes;
   const uint32_t out_bytes = lay.out_bytes;
@@ -1027,7 +1045,8 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
   const uint64_t sb64 = lay.stride_b;
   const uint64_t sc64 = lay.stride_c;
 
-  const MmeGeometry resolved = select_mme_geometry(p);
+  const MmeGeometry resolved =
+      select_mme_geometry_impl(p, a_base_128b_aligned, b_base_128b_aligned);
   const GeometrySpec& geo = get_geo_spec(resolved);
 
   const uint32_t total_m_tiles = div_ceil_u32(p.M, geo.tile_m);
@@ -1096,10 +1115,11 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
       const uint32_t single_m0 = std::min(geo.tile_m, p0.m_rows);
       const bool fits_sb =
           (p0.reuse == ReuseMode::ReuseA)
-              ? (a_sb_cachelines(geo, p, single_m0, p.K, in_bytes) <= kSbMaxCachelines)
+              ? (a_sb_cachelines(geo, p, single_m0, p.K, in_bytes, a_base_128b_aligned) <=
+                 kSbMaxCachelines)
               : (p0.reuse == ReuseMode::ReuseB)
-                    ? (b_sb_cachelines(geo, p, is_fp8(p.dtype_in), p.K, in_bytes) <=
-                       kSbMaxCachelines)
+                    ? (b_sb_cachelines(geo, p, is_fp8(p.dtype_in), p.K, in_bytes,
+                                       b_base_128b_aligned) <= kSbMaxCachelines)
                     : true;
 
       // On-chip K-chunking with EU accumulator ring (double_accums=1 => 4 banks):
@@ -1123,13 +1143,14 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
         p1.apply_relu = p.relu;
 
         MmeActivationPair pair{};
-        pair.mme[0] = build_core_desc(p, geo, lay, p0);
-        pair.mme[1] = build_core_desc(p, geo, lay, p1);
+        pair.mme[0] = build_core_desc(p, geo, lay, p0, a_base_128b_aligned, b_base_128b_aligned);
+        pair.mme[1] = build_core_desc(p, geo, lay, p1, a_base_128b_aligned, b_base_128b_aligned);
         acts.push_back(pair);
         return;
       }
 
-      const uint32_t k_chunk = choose_k_chunk(geo, p, single_m0, p0.reuse, k_align);
+      const uint32_t k_chunk = choose_k_chunk(geo, p, single_m0, p0.reuse, k_align,
+                                              a_base_128b_aligned, b_base_128b_aligned);
       for (uint32_t k0 = 0; k0 < p.K; k0 += k_chunk) {
         const uint32_t kl = std::min(k_chunk, p.K - k0);
         const bool is_first = (k0 == 0u);
@@ -1159,8 +1180,10 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
         };
 
         MmeActivationPair pair{};
-        pair.mme[0] = build_core_desc(p, geo, lay, cfg_k(p0));
-        pair.mme[1] = build_core_desc(p, geo, lay, cfg_k(p1));
+        pair.mme[0] = build_core_desc(p, geo, lay, cfg_k(p0),
+                                      a_base_128b_aligned, b_base_128b_aligned);
+        pair.mme[1] = build_core_desc(p, geo, lay, cfg_k(p1),
+                                      a_base_128b_aligned, b_base_128b_aligned);
         acts.push_back(pair);
       }
     };
@@ -1189,7 +1212,7 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
       // B-SB Reuse Schedule: outer loop over N-strips, inner loop over M-tiles
       // =====================================================================
       const bool b_fits_full =
-          b_sb_cachelines(geo, p, is_fp8(p.dtype_in), p.K, in_bytes) <=
+          b_sb_cachelines(geo, p, is_fp8(p.dtype_in), p.K, in_bytes, b_base_128b_aligned) <=
           kSbMaxCachelines;
       // When K > SB and batch == 1, cap M-steps per activation to 4 (EU accum banks)
       // so on-chip K-chunking keeps B resident in SB across all M-steps!
@@ -1390,7 +1413,7 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
           const uint64_t c_strip = base_c + static_cast<uint64_t>(m0) * eff_ldc * out_bytes;
 
           const bool a_fits_full =
-              a_sb_cachelines(geo, p, tm, p.K, in_bytes) <= kSbMaxCachelines;
+              a_sb_cachelines(geo, p, tm, p.K, in_bytes, a_base_128b_aligned) <= kSbMaxCachelines;
           uint32_t max_n_per_core =
               (!a_fits_full && b_chunk == 1u) ? kEuAccumBanks
                                               : std::min(kSbMaxRepeatSteps, kMaxConvLoopSteps);
@@ -1473,7 +1496,9 @@ void build_gemm_activations_uncached(const GemmParams& p, const GemmResolvedLayo
 }  // namespace
 
 void build_gemm_activations_into(const GemmParams& p, const GemmResolvedLayout& lay,
-                                 std::vector<MmeActivationPair>& acts) {
+                                 std::vector<MmeActivationPair>& acts,
+                                 bool a_base_128b_aligned,
+                                 bool b_base_128b_aligned) {
   if ((!p.addr_a.is_patched() && p.addr_a.addr == 0) ||
       (!p.addr_b.is_patched() && p.addr_b.addr == 0) ||
       (!p.addr_c.is_patched() && p.addr_c.addr == 0)) {
@@ -1482,8 +1507,10 @@ void build_gemm_activations_into(const GemmParams& p, const GemmResolvedLayout& 
 
   // Exact address-invariant template key: every word outside base_addr.{cout0,a,b}
   // (words[2..7]) depends solely on geometry, strides, dtypes, flags, and 128B CL alignment.
-  const bool a_cl = !p.addr_a.is_patched() && ((p.addr_a.addr % kCachelineBytes) == 0ull);
-  const bool b_cl = !p.addr_b.is_patched() && ((p.addr_b.addr % kCachelineBytes) == 0ull);
+  const bool a_cl = p.addr_a.is_patched() ? a_base_128b_aligned
+                                          : ((p.addr_a.addr % kCachelineBytes) == 0ull);
+  const bool b_cl = p.addr_b.is_patched() ? b_base_128b_aligned
+                                          : ((p.addr_b.addr % kCachelineBytes) == 0ull);
   GemmTemplateKey key{};
   key.M = p.M;
   key.N = p.N;
@@ -1526,7 +1553,7 @@ void build_gemm_activations_into(const GemmParams& p, const GemmResolvedLayout& 
     }
   }
 
-  build_gemm_activations_uncached(p, lay, acts);
+  build_gemm_activations_uncached(p, lay, acts, a_base_128b_aligned, b_base_128b_aligned);
   if (acts.size() <= kGemmTemplateMaxActs) {
     auto& slot = tl_cache[tl_cursor++ % kGemmTemplateCacheSlots];
     slot.valid = true;

@@ -24,6 +24,9 @@
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
 #endif
 
 #include "gaudirt/types.hpp"
@@ -366,6 +369,20 @@ class ScopedNumaPreferred {
 // + 2 MMEs DMA-read descriptors. Flushing those lines out of the remote socket cache
 // avoids the snoop storm while keeping the fast path (cur_numa == dev_numa) a pure
 // ~12 ns vDSO check with zero flushes (preserving local LLC / Intel DDIO hits).
+inline bool cpu_has_clflushopt() noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+  static const bool supported = []() noexcept -> bool {
+    unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    if (__get_cpuid_max(0u, nullptr) < 7u) return false;
+    __cpuid_count(7u, 0u, eax, ebx, ecx, edx);
+    return (ebx & (1u << 23)) != 0u;  // CPUID.(EAX=7,ECX=0):EBX[23] = CLFLUSHOPT
+  }();
+  return supported;
+#else
+  return false;
+#endif
+}
+
 inline bool flush_host_dma_if_remote_numa(const void* ptr, size_t bytes,
                                           int32_t dev_numa) noexcept {
   if (!ptr || bytes == 0u || dev_numa < 0) return false;
@@ -375,6 +392,16 @@ inline bool flush_host_dma_if_remote_numa(const void* ptr, size_t bytes,
   if (static_cast<int32_t>(cur_node) == dev_numa) return false;
   const uintptr_t base = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63u);
   const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+#if defined(__GNUC__) || defined(__clang__)
+  if (cpu_has_clflushopt()) {
+    // Pipelined CLFLUSHOPT avoids serializing every 64B cacheline (~10x faster than CLFLUSH).
+    for (uintptr_t p = base; p < end; p += 64u) {
+      asm volatile("clflushopt (%0)" : : "r"(p) : "memory");
+    }
+    _mm_sfence();
+    return true;
+  }
+#endif
   for (uintptr_t p = base; p < end; p += 64u) {
     _mm_clflush(reinterpret_cast<const void*>(p));
   }
