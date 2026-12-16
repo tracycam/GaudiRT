@@ -1037,6 +1037,8 @@ void verify_tree_greedy(Stream& stream, KernelCache& cache,
 //   uniform_samples     : [bs, k] FP32
 //   final_uniform       : [bs] FP32
 //   target_probs        : [bs, k, vocab_size] FP32
+//   uniform_samples     : [bs, uniform_cols] FP32
+//                         (uniform_cols >= k for target-only; >= min(max_accept, k)-1 for rejection)
 //   draft_probs         : [bs, draft_cols, vocab_size] FP32 (required iff use_rejection == true)
 //   out_predicts        : [bs * k] INT32
 //   out_accept_index    : [bs, max_accept] INT32
@@ -1050,8 +1052,9 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         AddrRef out_accept_num,
                         uint32_t batch_size, uint32_t num_verify_tokens,
                         uint32_t max_accept, uint32_t vocab_size,
-                        uint32_t draft_cols, float threshold_single,
-                        float threshold_acc, bool use_rejection);
+                        uint32_t uniform_cols, uint32_t draft_cols,
+                        float threshold_single, float threshold_acc,
+                        bool use_rejection);
 
 // =============================================================================
 // 48 MiB On-Chip SRAM FlashAttention & Paged Attention

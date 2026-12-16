@@ -1577,8 +1577,9 @@ int32_t grt_op_verify_tree_sample(grt_context_t* ctx,
                                   grt_addr_t out_accept_num,
                                   uint32_t batch_size, uint32_t num_verify_tokens,
                                   uint32_t max_accept, uint32_t vocab_size,
-                                  uint32_t draft_cols, float threshold_single,
-                                  float threshold_acc, uint32_t use_rejection) {
+                                  uint32_t uniform_cols, uint32_t draft_cols,
+                                  float threshold_single, float threshold_acc,
+                                  uint32_t use_rejection) {
   GRT_OP_TRY(ctx, "grt_op_verify_tree_sample")
   gaudirt::ops::verify_tree_sample(
       stream_locked(ctx), cache_locked(ctx),
@@ -1587,7 +1588,7 @@ int32_t grt_op_verify_tree_sample(grt_context_t* ctx,
       to_addr_ref(uniform_samples), to_addr_ref(final_uniform),
       to_addr_ref(target_probs), to_addr_ref(draft_probs),
       to_addr_ref(out_predicts), to_addr_ref(out_accept_index), to_addr_ref(out_accept_num),
-      batch_size, num_verify_tokens, max_accept, vocab_size, draft_cols,
+      batch_size, num_verify_tokens, max_accept, vocab_size, uniform_cols, draft_cols,
       threshold_single, threshold_acc, use_rejection != 0u);
   GRT_OP_CATCH()
 }

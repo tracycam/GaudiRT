@@ -3676,22 +3676,30 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         AddrRef out_accept_num,
                         uint32_t batch_size, uint32_t num_verify_tokens,
                         uint32_t max_accept, uint32_t vocab_size,
-                        uint32_t draft_cols, float threshold_single,
-                        float threshold_acc, bool use_rejection) {
+                        uint32_t uniform_cols, uint32_t draft_cols,
+                        float threshold_single, float threshold_acc,
+                        bool use_rejection) {
   check_tpc_dim_i32(batch_size, "verify_tree_sample", "batch_size");
   check_tpc_dim_i32(vocab_size, "verify_tree_sample", "vocab_size");
   if (num_verify_tokens == 0u || max_accept == 0u || vocab_size == 0u) {
     throw std::invalid_argument(
         "verify_tree_sample: num_verify_tokens, max_accept, and vocab_size must be >= 1");
   }
+  const uint32_t max_step = std::min(max_accept, num_verify_tokens);
+  const uint32_t req_uniform_cols =
+      use_rejection ? (max_step > 1u ? max_step - 1u : 0u) : num_verify_tokens;
+  if (uniform_cols < req_uniform_cols) {
+    throw std::invalid_argument(
+        "verify_tree_sample: uniform_cols too small for verification mode");
+  }
   if (!std::isfinite(threshold_single) || !std::isfinite(threshold_acc) || threshold_acc < 0.0f) {
     throw std::invalid_argument(
         "verify_tree_sample: threshold_single and threshold_acc must be finite (threshold_acc >= 0)");
   }
   if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
-      !has_addr(retrieve_next_sib) || !has_addr(uniform_samples) || !has_addr(final_uniform) ||
-      !has_addr(target_probs) || !has_addr(out_predicts) || !has_addr(out_accept_index) ||
-      !has_addr(out_accept_num)) {
+      !has_addr(retrieve_next_sib) || (uniform_cols > 0u && !has_addr(uniform_samples)) ||
+      !has_addr(final_uniform) || !has_addr(target_probs) || !has_addr(out_predicts) ||
+      !has_addr(out_accept_index) || !has_addr(out_accept_num)) {
     throw std::invalid_argument("verify_tree_sample: null required device address");
   }
   const bool has_draft = has_addr(draft_probs) && draft_cols > 0u;
@@ -3716,6 +3724,9 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
       SrfArg(use_rejection ? 1u : 0u),
       SrfArg(has_draft ? 1u : 0u),
   };
+  const TensorDesc uniform_td = (uniform_cols > 0u)
+      ? TensorDesc::read(uniform_samples, DType::FP32, {uniform_cols, batch_size})
+      : TensorDesc::read(final_uniform, DType::FP32, {1u, batch_size}).with_accessed_bytes(0ull);
   const TensorDesc draft_td = has_draft
       ? TensorDesc::read(draft_probs, DType::FP32, {vocab_size, draft_cols, batch_size})
       : TensorDesc::read(target_probs, DType::FP32, {1u, 1u, batch_size}).with_accessed_bytes(0ull);
@@ -3724,7 +3735,7 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
               TensorDesc::read(retrieve_index, DType::INT32, {num_verify_tokens, batch_size}),
               TensorDesc::read(retrieve_next_token, DType::INT32, {num_verify_tokens, batch_size}),
               TensorDesc::read(retrieve_next_sib, DType::INT32, {num_verify_tokens, batch_size}),
-              TensorDesc::read(uniform_samples, DType::FP32, {num_verify_tokens, batch_size}),
+              uniform_td,
               TensorDesc::read(final_uniform, DType::FP32, {batch_size}),
               TensorDesc::read(target_probs, DType::FP32, {vocab_size, num_verify_tokens, batch_size}),
               draft_td,

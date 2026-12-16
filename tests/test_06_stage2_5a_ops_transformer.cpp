@@ -2214,7 +2214,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
                          d_rsib.addr(), d_us.addr(), d_uf.addr(), d_tp.addr(),
                          AddrRef{}, d_opred.addr(), d_aidx.addr(),
                          d_anum.addr(), bs, k, max_accept, vocab,
-                         0u, 1.0f, 1.0f, /*use_rejection=*/false);
+                         k, 0u, 1.0f, 1.0f, /*use_rejection=*/false);
       stream.sync();
       dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
       dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
@@ -2238,7 +2238,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
                          d_rsib.addr(), d_us.addr(), d_uf.addr(), d_tp.addr(),
                          AddrRef{}, d_opred.addr(), d_aidx.addr(),
                          d_anum.addr(), bs, k, max_accept, vocab,
-                         0u, 1.0f, 0.5f, /*use_rejection=*/false);
+                         k, 0u, 1.0f, 0.5f, /*use_rejection=*/false);
       stream.sync();
       dev.copy_d2h(h_opred.data(), d_opred.addr(), h_opred.size() * 4u);
       dev.copy_d2h(h_aidx.data(), d_aidx.addr(), h_aidx.size() * 4u);
@@ -2255,8 +2255,8 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
         fail_msg("AOT VerifyTreeSample ThreshAcc", buf);
       }
 
-      // Case C: Classic chain rejection sampling (bs=2, k=4, draft_cols=3, coin at step-1)
-      const uint32_t ck = 4u, cma = 4u, cdc = 3u;
+      // Case C: Classic chain rejection sampling (bs=2, k=4, uniform_cols=3, draft_cols=3)
+      const uint32_t ck = 4u, cma = 4u, cuc = 3u, cdc = 3u;
       const std::vector<int32_t> c_cands = {0, 10, 20, 30,  0, 40, 50, 60};
       const std::vector<int32_t> c_ridx  = {0, 1, 2, 3,     4, 5, 6, 7};
       const std::vector<int32_t> c_rnxt  = {1, 2, 3, -1,    1, 2, 3, -1};
@@ -2264,7 +2264,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       // b=0: step 1 coin=0.5, p[10]=0.8 q[10]=0.5 -> 0.25<0.8 acc;
       //      step 2 coin=0.6, p[20]=0.2 q[20]=0.5 -> 0.30>=0.2 rej -> sample max(p-q,0) at row 1 -> 250
       // b=1: step 1..3 all acc (p=0.9,q=0.5,coin=0.1) -> all_accepted bonus samples pure p at row 3 -> 258
-      const std::vector<float> c_us = {0.5f, 0.6f, 0.1f, 0.99f,  0.1f, 0.1f, 0.1f, 0.99f};
+      const std::vector<float> c_us = {0.5f, 0.6f, 0.1f,  0.1f, 0.1f, 0.1f};
       const std::vector<float> c_uf = {0.0f, 0.5f};
       std::vector<float> c_tp(static_cast<size_t>(bs) * ck * vocab, 0.0f);
       std::vector<float> c_dp(static_cast<size_t>(bs) * cdc * vocab, 0.0f);
@@ -2299,7 +2299,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       verify_tree_sample(stream, cache, dc_c.addr(), dc_ri.addr(), dc_rn.addr(), dc_rs.addr(),
                          dc_us.addr(), dc_uf.addr(), dc_tp.addr(), dc_dp.addr(),
                          dc_op.addr(), dc_ai.addr(), dc_an.addr(),
-                         bs, ck, cma, vocab, cdc, 1.0f, 1.0f, /*use_rejection=*/true);
+                         bs, ck, cma, vocab, cuc, cdc, 1.0f, 1.0f, /*use_rejection=*/true);
       stream.sync();
       std::vector<int32_t> hc_op(bs * ck), hc_ai(bs * cma), hc_an(bs);
       dev.copy_d2h(hc_op.data(), dc_op.addr(), hc_op.size() * 4u);
