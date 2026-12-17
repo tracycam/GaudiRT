@@ -451,6 +451,37 @@ int main(int argc, char** argv) {
     printf("  PASS: F1/F1.1 memset_u32 alignment + strict Device::close() contract PASS!\n");
   }
 
+  // Test 7: Reopen + Device::retire(Buffer/HostBuffer/HostMapping) + clean close + reopen on silicon.
+  {
+    auto dev2 = Device::open(mod_id);
+    if (dev2->is_faulted() || dev2->is_close_unconfirmed()) {
+      printf("  FAIL: freshly opened Device reported faulted/unconfirmed\n");
+      return 1;
+    }
+    auto b = dev2->alloc_hbm(4096u, 256u);
+    auto hb = dev2->alloc_host_pinned(4096u);
+    alignas(4096) uint8_t user_buf[4096]{};
+    auto hm = dev2->register_host_memory(user_buf, sizeof(user_buf));
+    dev2->retire(std::move(b));
+    dev2->retire(std::move(hb));
+    dev2->retire(std::move(hm));
+    if (b || hb || hm) {
+      printf("  FAIL: Device::retire did not clear moved-from handles\n");
+      return 1;
+    }
+    dev2->close();
+    if (dev2->is_open() || dev2->is_close_unconfirmed()) {
+      printf("  FAIL: Device::close after retire failed to confirm close\n");
+      return 1;
+    }
+    // Verify device reopens cleanly and accepts HBM alloc after retire+close.
+    auto dev3 = Device::open(mod_id);
+    auto b3 = dev3->alloc_hbm(256u, 256u);
+    b3.reset();
+    dev3->close();
+    printf("  PASS: Device::retire(Buffer/HostBuffer/HostMapping) + close + reopen PASS!\n");
+  }
+
   printf("=== TEST 01 PASSED ===\n");
   return 0;
 }

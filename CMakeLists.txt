@@ -228,6 +228,30 @@ if(GAUDIRT_BUILD_DEVICE)
   target_compile_options(test_01_c_api_contract PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_01_c_api_contract COMMAND test_01_c_api_contract ${GAUDIRT_TEST_MODULE_ID})
 
+  # Real-production LD_PRELOAD fault-injection suite (tests unmodified libgaudirt.so + libgaudirt_c.so
+  # without touching /dev/accel/* or adding test-only branches to production code).
+  add_library(gaudirt_test_mock_scal SHARED tests/test_mock_scal.cpp)
+  target_include_directories(gaudirt_test_mock_scal
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    SYSTEM PRIVATE
+      ${HLTHUNK_INCLUDE_DIR}
+      /usr/include/drm
+      /usr/include/libdrm
+  )
+  target_link_libraries(gaudirt_test_mock_scal PRIVATE Threads::Threads)
+  target_compile_options(gaudirt_test_mock_scal PRIVATE -Wall -Wextra)
+
+  add_executable(test_00_l0_mock_fault tests/test_00_l0_mock_fault.cpp)
+  target_include_directories(test_00_l0_mock_fault PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(test_00_l0_mock_fault PRIVATE gaudirt_c ${CMAKE_DL_LIBS} Threads::Threads)
+  target_compile_options(test_00_l0_mock_fault PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_00_l0_mock_fault COMMAND test_00_l0_mock_fault)
+  set_tests_properties(test_00_l0_mock_fault PROPERTIES
+    ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:gaudirt_test_mock_scal>"
+  )
+
   # Compile bare-metal TPC-C kernels with tpc-clang when available
   find_program(TPC_CLANG_BIN NAMES tpc-clang PATHS /opt/habanalabs/bin)
 

@@ -485,3 +485,22 @@ All five audited TPC kernels had zero lookup or vector local-memory instructions
   1. Model compute dispatch as a single `Device`-owned physical resource (`Device::Impl::StaticCqResource` + `StaticCqArbiter`) shared by both `Stream::Impl::dispatch()` (Dynamic-WD) and `Stream::Impl::dispatch_static_pred_seg()` (Static-CQ).
   2. When only one `Compute` stream is active (`active_compute_streams <= 1`), emit zero extra CCB commands or doorbells and acquire no cross-stream wait. When multiple `Compute` streams are active, validate all engine groups and pre-allocate the Long Monitor outside `static_cq.mu`, then insert a non-blocking on-device Long SO handoff (`emit_wait_long_so`) from the previous compute epoch before updating recipe bases (never stalling the host).
 - **Verification**: [src/internal.hpp](../src/internal.hpp), [src/stream.cpp](../src/stream.cpp), and [tests/test_11_static_pred_corerange.cpp](../tests/test_11_static_pred_corerange.cpp) (Test 6: `Static||Static`, `Dyn||Dyn`, and `Dyn||Static` concurrent dual-stream `compute0`/`compute1` dispatch, 12 rounds each, 3/3 runs passed on HL-225 `Mod 4` with `0` kernel faults).
+
+
+---
+
+## 39. Indeterminate SCAL Submission Errors & `HblTransport` Teardown Ordering
+
+- **Symptom**:
+  1. Rewinding `pi = saved_pi` after `scal_completion_group_set_expected_ctr()` returns a non-zero error assumes closed-source `libscal.so` left the completion-group counter and scheduler state unmodified.
+  2. Closing `HblTransport` before `scal_destroy()` or ignoring a non-zero return from `HblTransport::close()` / `hlthunk_close(fd)` can tear down `ibverbs` `core_fd` state while SCAL still holds queues or allow callers to free/reuse pinned host memory while the kernel driver could not confirm device stop.
+  3. Calling `CcbTxGuard::on_commit()` unconditionally after emitting a wait without advancing `expected_target` marks earlier uncovered `pending_waits` as covered by the previous already-in-flight target.
+- **Root Cause**:
+  1. Closed-source `libscal.so` does not publish a strong rollback guarantee on `scal_completion_group_set_expected_ctr()` or `scal_stream_submit()` failure.
+  2. `HblTransport::open()` stores `core_fd` independently of `scal`, so `scal_destroy()` must stop scheduler/engine activity before `HblTransport::close()` releases RDMA QPs/doorbells, and `HblTransport::close()` must complete before `hlthunk_close(core_fd)`.
+  3. `Stream::wait(ev_a); Stream::wait(ev_b);` does not bump `expected_target`; covering `ev_a` with the prior target drops `ev_a` when the prior op finishes.
+- **Hard Rule**:
+  1. Treat any non-zero return from `scal_completion_group_set_expected_ctr()` or `scal_stream_submit()` as `Indeterminate`: transition `DeviceLifetimeState::exec_state` to `Faulted` (sticky fail-stop) and never rewind `pi` or reuse the queue slot.
+  2. In `Device::Impl::teardown_locked()`, execute strictly `scal_destroy()` -> `HblTransport::close()` -> `hlthunk_close(fd)`. Only publish `DeviceLifeState::Closed` (and free retired `HostBuffer` pointers / fire deferred C-ABI pin callbacks) when both `HblTransport::close()` and `hlthunk_close(fd)` succeed; otherwise publish `ClosedUnconfirmed` and suppress host frees/callbacks.
+  3. Advance `pending_waits.cover_uncovered(expected_target)` strictly when `expected_target` actually increased during the `QueueTxGuard` scope.
+- **Verification**: [src/device.cpp](../src/device.cpp), [src/stream.cpp](../src/stream.cpp), [src/runtime_guards.hpp](../src/runtime_guards.hpp), [tests/test_00_host_unit.cpp](../tests/test_00_host_unit.cpp), and [tests/test_00_l0_mock_fault.cpp](../tests/test_00_l0_mock_fault.cpp).

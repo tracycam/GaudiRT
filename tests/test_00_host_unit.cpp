@@ -4798,6 +4798,86 @@ int main() {
         g_oom_gate.forbid = false;
         CHECK(src_l.empty() && dst_l.size() == 2u && g_oom_gate.allocs == before);
       }
+
+      // 26c. Controlled 2-thread concurrency race: acquire_external vs finalize_device_close
+      //      and mark_faulted (barrier-synchronized, zero sleep).
+      {
+        constexpr int kIters = 500;
+        for (int iter = 0; iter < kIters; ++iter) {
+          auto st = std::make_shared<detail::DeviceLifetimeState>(static_cast<uint64_t>(iter + 1));
+          std::atomic<int> ready{0};
+          std::atomic<bool> go{false};
+          std::atomic<bool> acquired_ok{false};
+          std::atomic<bool> lease_held{false};
+          std::atomic<bool> in_teardown{false};
+          std::atomic<bool> closed_ok{false};
+          std::atomic<bool> teardown_saw_live{false};
+
+          std::thread t_acq([&]() {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {}
+            try {
+              detail::DeviceLease lease(st, detail::DeviceResourceKind::Buffer, "race");
+              acquired_ok.store(true, std::memory_order_release);
+              lease_held.store(true, std::memory_order_seq_cst);
+              // Note: life() may transiently be Closing if finalize_device_close is about to
+              // see counts[Buffer]==1 and roll back, but teardown MUST NOT be executing.
+              if (in_teardown.load(std::memory_order_seq_cst)) {
+                teardown_saw_live.store(true, std::memory_order_release);
+              }
+              if ((iter & 3) == 0) st->mark_faulted();
+              lease_held.store(false, std::memory_order_seq_cst);
+            } catch (const std::exception&) {
+            }
+          });
+          std::thread t_cls([&]() {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {}
+            try {
+              detail::finalize_device_close(*st, [&]() noexcept {
+                // While inside teardown, life_state MUST be Closing and NO thread may hold a
+                // committed DeviceLease (raw counts[] may transiently be 1 during a doomed
+                // speculative acquire_external() that observes Closing and rolls back).
+                in_teardown.store(true, std::memory_order_seq_cst);
+                if (st->life() != detail::DeviceLifeState::Closing ||
+                    lease_held.load(std::memory_order_seq_cst)) {
+                  teardown_saw_live.store(true, std::memory_order_release);
+                }
+                in_teardown.store(false, std::memory_order_seq_cst);
+                return true;
+              });
+              closed_ok.store(true, std::memory_order_release);
+            } catch (const std::exception&) {
+            }
+          });
+          while (ready.load(std::memory_order_acquire) != 2) {}
+          go.store(true, std::memory_order_release);
+          t_acq.join();
+          t_cls.join();
+          CHECK(!teardown_saw_live.load());
+          if (closed_ok.load()) {
+            CHECK(st->life() == detail::DeviceLifeState::Closed);
+            // Post-close acquire MUST always reject.
+            bool post_rejected = false;
+            try {
+              detail::DeviceLease l(st, detail::DeviceResourceKind::Buffer, "post");
+            } catch (const std::exception&) {
+              post_rejected = true;
+            }
+            CHECK(post_rejected);
+          } else {
+            CHECK(st->life() == detail::DeviceLifeState::Open);
+            // Symmetric seq_cst backoff may also reject both concurrently (t_acq rolls back
+            // on seeing Closing while t_cls rolls back on seeing counts[Buffer]==1), leaving
+            // the Device safely Open with zero leaked leases (checked below).
+            (void)acquired_ok.load();
+          }
+          // Every lease must have been released back to 0.
+          for (size_t k = 0; k < st->counts.size(); ++k) {
+            CHECK(st->counts[k].load(std::memory_order_acquire) == 0u);
+          }
+        }
+      }
     }
   }
 
