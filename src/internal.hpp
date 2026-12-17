@@ -314,6 +314,9 @@ struct StreamInternalAccess {
   static void fault_and_quarantine(Stream& s) noexcept;
   static uint64_t submit_epoch(const Stream& s) noexcept;
   static bool is_faulted(const Stream& s) noexcept;
+  static void work_epoch(const Stream& s, uint64_t& expected_target,
+                         uint64_t& external_wait_gen, bool& has_eager_batch) noexcept;
+  static size_t pdma_batch_max_descs(const Stream& s) noexcept;
   static void prepare_wait_producer(Stream& consumer, const Stream& producer);
   static Event record_and_wait_prepared_noexcept(Stream& producer, Stream& consumer) noexcept;
   static Event record_submitted_noexcept(Stream& s) noexcept;

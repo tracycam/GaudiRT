@@ -25,6 +25,20 @@ uint64_t stream_submit_epoch(const Stream& s) noexcept;
 bool stream_is_faulted(const Stream& s) noexcept;
 void stream_fault_and_quarantine(Stream& s) noexcept;
 
+// Monotonic work epoch for detecting whether a Compute Stream emitted real hardware work
+// or an external cross-stream wait (distinct from prepared H2D/D2H reverse waits).
+struct StreamWorkEpoch {
+  uint64_t expected_target = 0u;
+  uint64_t external_wait_gen = 0u;
+  bool has_eager_batch = false;
+  bool operator==(const StreamWorkEpoch&) const noexcept = default;
+};
+StreamWorkEpoch stream_work_epoch(const Stream& s) noexcept;
+
+// Maximum non-zero PDMA descriptors packed into a single physical PDMA submission on `s`
+// (single source of truth matching submit_pdma_batch's compute_pdma_batch_max_descs).
+size_t stream_pdma_batch_max_descs(const Stream& s) noexcept;
+
 // Pre-reserves Long Monitor, sync-pool WA address, pending-wait frontier slot, and
 // 512 B CCB space on `consumer`, and validates same-device SM3 Long SO alignment and
 // health for both `consumer` and `producer` so `stream_record_and_wait_prepared_noexcept`

@@ -178,6 +178,7 @@ struct Stream::Impl {
   uint64_t expected_target = 0;
   uint64_t submitted_expected_target = 0;
   uint64_t submit_epoch = 0;  // Incremented strictly after scal_stream_submit() succeeds.
+  uint64_t external_wait_gen = 0;  // Incremented on emit_wait_long_so (not prepared DMA waits).
   uint64_t completed_target = 0;
   uint64_t cached_wa_sob_addr = 0;
   bool stream_faulted = false;
@@ -672,6 +673,7 @@ struct Stream::Impl {
     const detail::MonRef lmon = ensure_long_mon();
     const uint64_t wa_addr = dev.impl().sync_pool().wa_sob_addr();
     emit_wait_long_so_prepared_noexcept(ref, fence_id, lmon, wa_addr);
+    ++external_wait_gen;
     if (do_submit) {
       submit();
     }
@@ -2198,15 +2200,24 @@ struct Stream::Impl {
                              sched_arc_pdma_dir_t dir, uint8_t engine_group) {
     require_healthy("Stream::submit_pdma_batch");
     // Validate all non-zero descriptors up front before encoding any command.
-    std::vector<Stream::PdmaCopyDesc> live;
-    live.reserve(count);
+    constexpr size_t kStackLive = 16u;
+    Stream::PdmaCopyDesc stack_live[kStackLive];
+    std::vector<Stream::PdmaCopyDesc> heap_live;
+    if (count > kStackLive) heap_live.reserve(count);
+    size_t live_n = 0u;
     for (size_t i = 0; i < count; ++i) {
       if (descs[i].bytes == 0u) continue;
       detail::validate_dma_range(descs[i].src_addr, descs[i].bytes, "Stream::copy_*_batch(src)");
       detail::validate_dma_range(descs[i].dst_addr, descs[i].bytes, "Stream::copy_*_batch(dst)");
-      live.push_back(descs[i]);
+      if (count > kStackLive) {
+        heap_live.push_back(descs[i]);
+      } else {
+        stack_live[live_n] = descs[i];
+      }
+      ++live_n;
     }
-    if (live.empty()) return expected_target;
+    if (live_n == 0u) return expected_target;
+    const Stream::PdmaCopyDesc* live_ptr = (count > kStackLive) ? heap_live.data() : stack_live;
 
     // sched_arc_cmd_pdma_batch_transfer_t::batch_count is a 3-bit field (max 7),
     // and 16 + 7 * 20 = 156 bytes fits within one 256-byte CCB chunk.
@@ -2221,8 +2232,8 @@ struct Stream::Impl {
     const size_t max_descs_per_submit =
         detail::compute_pdma_batch_max_descs(ccb_size, cmd_align, sizeof(BatchCmdBuf));
     uint64_t last_target = expected_target;
-    for (size_t chunk_off = 0u; chunk_off < live.size(); chunk_off += max_descs_per_submit) {
-      const size_t chunk_end = std::min(live.size(), chunk_off + max_descs_per_submit);
+    for (size_t chunk_off = 0u; chunk_off < live_n; chunk_off += max_descs_per_submit) {
+      const size_t chunk_end = std::min(live_n, chunk_off + max_descs_per_submit);
       const size_t chunk_n = chunk_end - chunk_off;
       const size_t num_pkts = (chunk_n + kMaxBatchPerCmd - 1u) / kMaxBatchPerCmd;
       const size_t pkts_per_chunk =
@@ -2249,9 +2260,9 @@ struct Stream::Impl {
         cmd.hdr.memset = 0u;
         cmd.hdr.pay_addr = is_last ? cg_info.index_in_scheduler : 0u;
         for (size_t j = 0; j < n; ++j) {
-          cmd.params[j].transfer_size = live[off + j].bytes;
-          cmd.params[j].src_addr = live[off + j].src_addr;
-          cmd.params[j].dst_addr = live[off + j].dst_addr;
+          cmd.params[j].transfer_size = live_ptr[off + j].bytes;
+          cmd.params[j].src_addr = live_ptr[off + j].src_addr;
+          cmd.params[j].dst_addr = live_ptr[off + j].dst_addr;
         }
         const size_t cmd_bytes =
             sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
@@ -2797,6 +2808,33 @@ uint64_t StreamInternalAccess::submit_epoch(const Stream& s) noexcept {
 
 bool StreamInternalAccess::is_faulted(const Stream& s) noexcept {
   return s.impl_ ? s.impl_->stream_faulted : true;
+}
+
+void StreamInternalAccess::work_epoch(const Stream& s, uint64_t& expected_target,
+                                      uint64_t& external_wait_gen,
+                                      bool& has_eager_batch) noexcept {
+  if (!s.impl_) {
+    expected_target = 0u;
+    external_wait_gen = 0u;
+    has_eager_batch = false;
+    return;
+  }
+  expected_target = s.impl_->expected_target;
+  external_wait_gen = s.impl_->external_wait_gen;
+  has_eager_batch = (s.impl_->eager_batch_depth > 0u && s.impl_->eager_batch_graph != nullptr);
+}
+
+size_t StreamInternalAccess::pdma_batch_max_descs(const Stream& s) noexcept {
+  if (!s.impl_) return 0u;
+  constexpr size_t kMaxPdmaBatchPacketBytes =
+      sizeof(sched_arc_cmd_pdma_batch_transfer_t) +
+      detail::kPdmaMaxDescsPerPacket * sizeof(sched_arc_pdma_commands_params_t);
+  try {
+    return detail::compute_pdma_batch_max_descs(
+        s.impl_->ccb_size, s.impl_->cmd_align, kMaxPdmaBatchPacketBytes);
+  } catch (...) {
+    return 0u;
+  }
 }
 
 void StreamInternalAccess::prepare_wait_producer(Stream& consumer, const Stream& producer) {
@@ -4288,6 +4326,15 @@ uint64_t stream_submit_epoch(const Stream& s) noexcept {
 }
 bool stream_is_faulted(const Stream& s) noexcept {
   return StreamInternalAccess::is_faulted(s);
+}
+StreamWorkEpoch stream_work_epoch(const Stream& s) noexcept {
+  StreamWorkEpoch out{};
+  StreamInternalAccess::work_epoch(s, out.expected_target, out.external_wait_gen,
+                                   out.has_eager_batch);
+  return out;
+}
+size_t stream_pdma_batch_max_descs(const Stream& s) noexcept {
+  return StreamInternalAccess::pdma_batch_max_descs(s);
 }
 void stream_fault_and_quarantine(Stream& s) noexcept {
   StreamInternalAccess::fault_and_quarantine(s);

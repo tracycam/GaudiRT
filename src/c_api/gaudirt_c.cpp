@@ -671,9 +671,26 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
 
   std::list<TxTicket> tx_tickets;
   gaudirt::Event last_h2d_ev;
+  gaudirt::detail::StreamWorkEpoch h2d_ordered_compute_epoch{};
 
   std::list<PendingD2H> pending_d2h;
   gaudirt::Event last_d2h_ev;
+  gaudirt::detail::StreamWorkEpoch d2h_ordered_compute_epoch{};
+
+  // Orders `dma_stream` after any real Compute work or external cross-stream wait emitted
+  // on `*stream` since `ordered_epoch`. Skips stream->record() (which flushes dirty CCBs)
+  // when only unsubmitted reverse DMA waits sit on `*stream`, eliminating redundant
+  // H2D -> Compute -> H2D (and D2H -> Compute -> D2H) ping-pong doorbells while preserving
+  // exact stream-order dependencies (H2D/D2H queues are FIFO, and cross-DMA/Comm waits are
+  // handled explicitly via last_h2d_ev / last_d2h_ev / last_comm_evs).
+  void order_dma_after_compute_locked(gaudirt::Stream& dma_stream,
+                                      gaudirt::detail::StreamWorkEpoch& ordered_epoch) {
+    const auto cur = gaudirt::detail::stream_work_epoch(*stream);
+    if (cur.has_eager_batch || !(cur == ordered_epoch)) {
+      dma_stream.wait(stream->record());
+      ordered_epoch = gaudirt::detail::stream_work_epoch(*stream);
+    }
+  }
 
   void require_open(const char* what) const {
     if (closed.load(std::memory_order_acquire) || !dev || !stream) {
@@ -875,14 +892,6 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
             ": total 64-byte-aligned batch exceeds 4 MiB staged async limit; "
             "split batch or use grt_copy_h2d_pinned_async_v2()");
       }
-      const grt_h2d_copy_desc_t* prev_arr = heap_live.empty() ? stack_live : heap_live.data();
-      for (size_t j = 0u; j < live_n; ++j) {
-        if (intervals_overlap_u64(prev_arr[j].dst_addr, prev_arr[j].bytes, d.dst_addr, d.bytes)) {
-          throw std::invalid_argument(
-              std::string(api_name) +
-              ": overlapping destination ranges within a single batch; split into sequential calls");
-        }
-      }
       if (count > kStackLive) {
         heap_live.push_back(d);
       } else {
@@ -892,7 +901,41 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     }
     if (live_n == 0u) return;
 
-    const grt_h2d_copy_desc_t* live = heap_live.empty() ? stack_live : heap_live.data();
+    const grt_h2d_copy_desc_t* live = (count > kStackLive) ? heap_live.data() : stack_live;
+
+    // O(N log N) destination overlap check preserving caller's descriptor order in `live`,
+    // reusing the sorted intervals below for O(N) monotonic buffer-retention deduplication.
+    struct DstSpan {
+      uint64_t lo;
+      uint64_t hi;
+    };
+    DstSpan stack_spans[kStackLive];
+    std::vector<DstSpan> heap_spans;
+    DstSpan* spans = stack_spans;
+    if (live_n > kStackLive) {
+      heap_spans.resize(live_n);
+      spans = heap_spans.data();
+    }
+    for (size_t i = 0u; i < live_n; ++i) {
+      const uint64_t lo = live[i].dst_addr;
+      const uint64_t hi = (live[i].bytes > std::numeric_limits<uint64_t>::max() - lo)
+                              ? std::numeric_limits<uint64_t>::max()
+                              : (lo + live[i].bytes);
+      spans[i] = DstSpan{lo, hi};
+    }
+    if (live_n >= 2u) {
+      std::sort(spans, spans + live_n, [](const DstSpan& a, const DstSpan& b) noexcept {
+        return (a.lo != b.lo) ? (a.lo < b.lo) : (a.hi < b.hi);
+      });
+      for (size_t i = 1u; i < live_n; ++i) {
+        if (spans[i - 1u].hi > spans[i].lo) {
+          throw std::invalid_argument(
+              std::string(api_name) +
+              ": overlapping destination ranges within a single batch; split into sequential calls");
+        }
+      }
+    }
+
     const auto [lo, hi] = reserve_tx_ring_slice(total_snap, bag);
 
     gaudirt::Stream::PdmaCopyDesc stack_pdma[kStackLive];
@@ -900,16 +943,29 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     if (live_n > kStackLive) heap_pdma.resize(live_n);
     gaudirt::Stream::PdmaCopyDesc* pdma = heap_pdma.empty() ? stack_pdma : heap_pdma.data();
 
-    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
     size_t cur_off = lo;
     for (size_t i = 0u; i < live_n; ++i) {
       std::memcpy(static_cast<uint8_t*>(tx_ring.host_ptr) + cur_off, live[i].src, live[i].bytes);
       pdma[i] = gaudirt::Stream::PdmaCopyDesc{
           tx_ring.dev_addr + cur_off, live[i].dst_addr, static_cast<uint32_t>(live[i].bytes)};
-      if (auto sp = find_containing_buffer(live[i].dst_addr)) {
-        push_unique_buf(keep_bufs, std::move(sp));
-      }
       cur_off += align_up_64(live[i].bytes);
+    }
+
+    // Retain each distinct managed HBM buffer covering any descriptor via a monotonic
+    // cursor over the sorted `spans` (managed buffers are disjoint; 1 map lookup per buffer).
+    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+    uint64_t cached_lo = 0ull;
+    uint64_t cached_hi = 0ull;
+    for (size_t i = 0u; i < live_n; ++i) {
+      const uint64_t addr = spans[i].lo;
+      if (addr >= cached_lo && addr < cached_hi) continue;
+      if (auto sp = find_containing_buffer(addr)) {
+        cached_lo = sp->base_addr;
+        cached_hi = (sp->size > std::numeric_limits<uint64_t>::max() - sp->base_addr)
+                        ? std::numeric_limits<uint64_t>::max()
+                        : (sp->base_addr + sp->size);
+        keep_bufs.push_back(std::move(sp));
+      }
     }
 
     std::list<TxTicket> staged;
@@ -917,7 +973,7 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     std::atomic_thread_fence(std::memory_order_release);
 
     // Hardware-order DmaH2D AFTER active Compute, Comm, and DmaD2H work (zero CPU blocking).
-    h2d_stream->wait(stream->record());
+    order_dma_after_compute_locked(*h2d_stream, h2d_ordered_compute_epoch);
     for (const auto& ce : last_comm_evs) {
       if (ce.valid() && !ce.is_complete()) {
         h2d_stream->wait(ce);
@@ -1701,6 +1757,8 @@ bool teardown_context_device_locked(GrtContextImpl& c,
 
   c.last_h2d_ev = {};
   c.last_d2h_ev = {};
+  c.h2d_ordered_compute_epoch = {};
+  c.d2h_ordered_compute_epoch = {};
   c.last_compute_ev = {};
   c.last_comm_evs.clear();
   c.oob_armed.store(false, std::memory_order_release);
@@ -2650,6 +2708,24 @@ size_t grt_copy_h2d_async_max_bytes(void) {
   return kAsyncH2DMaxBytes;
 }
 
+size_t grt_copy_h2d_batch_async_max_descs(grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_copy_h2d_batch_async_max_descs: ctx is null");
+    return 0u;
+  }
+  try {
+    auto& c = *ctx->impl;
+    CtxLockGuard lk(ctx->impl);
+    c.require_open("grt_copy_h2d_batch_async_max_descs");
+    c.ensure_h2d_stream();
+    return gaudirt::detail::stream_pdma_batch_max_descs(*c.h2d_stream);
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+    return 0u;
+  }
+}
+
 int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes) {
   clear_last_error();
   if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || !src))) {
@@ -3087,7 +3163,7 @@ int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
     std::atomic_thread_fence(std::memory_order_release);
 
     // Hardware-order DmaH2D AFTER active Compute, Comm, and DmaD2H work (zero CPU blocking).
-    c.h2d_stream->wait(c.stream->record());
+    c.order_dma_after_compute_locked(*c.h2d_stream, c.h2d_ordered_compute_epoch);
     for (const auto& ce : c.last_comm_evs) {
       if (ce.valid() && !ce.is_complete()) {
         c.h2d_stream->wait(ce);
@@ -3190,7 +3266,7 @@ int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
     staged.push_back(PendingD2H{gaudirt::Event{}, pin_sp, std::move(keep_src)});
 
     // Hardware-order DmaD2H AFTER active Compute, H2D, and Comm work (zero CPU blocking).
-    c.d2h_stream->wait(c.stream->record());
+    c.order_dma_after_compute_locked(*c.d2h_stream, c.d2h_ordered_compute_epoch);
     if (c.last_h2d_ev.valid() && !c.last_h2d_ev.is_complete()) {
       c.d2h_stream->wait(c.last_h2d_ev);
     }

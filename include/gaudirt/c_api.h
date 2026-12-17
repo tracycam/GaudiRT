@@ -292,18 +292,30 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
 // staged payload accepted by grt_copy_h2d_batch_async() (4 MiB).
 size_t grt_copy_h2d_async_max_bytes(void);
 
-// Descriptor for explicit single-doorbell batched staged H2D submission (v20006+).
+// Maximum number of non-zero descriptors packed into ONE physical PDMA submission by
+// grt_copy_h2d_batch_async() on `ctx` (derived directly from the H2D queue's CCB geometry,
+// v20007+). Returns 0 if `ctx` is null, closed, or the H2D queue cannot be queried.
+size_t grt_copy_h2d_batch_async_max_descs(grt_context_t* ctx);
+
+// Descriptor for explicit batched staged H2D submission (v20006+).
 typedef struct grt_h2d_copy_desc_t {
   uint64_t dst_addr;
   const void* src;
   size_t bytes;
 } grt_h2d_copy_desc_t;
 
-// Atomically validates `count` staged H2D descriptors, copies all non-zero payloads into the
-// internal pinned TX ring, and submits them together in one explicit PDMA batch doorbell.
+// Atomically validates `count` staged H2D descriptors (preserving caller descriptor order
+// while checking destination overlaps in O(N log N)), copies all non-zero payloads into one
+// contiguous slice of the internal pinned TX ring, and submits them immediately under one
+// completion ticket.
+// Logical batch vs. physical submissions:
+//   - When live non-zero descriptor count <= grt_copy_h2d_batch_async_max_descs(ctx), the
+//     entire batch is issued as ONE physical PDMA doorbell.
+//   - Larger logical batches are chunked into ceil(live_count / max_descs) consecutive
+//     physical PDMA doorbells on the same FIFO H2D queue.
 // Rejects overlapping non-zero destination ranges within the same batch with
-// GRT_ERR_INVALID_ARG, and total 64-byte-aligned payload > grt_copy_h2d_async_max_bytes()
-// with GRT_ERR_UNSUPPORTED.
+// GRT_ERR_INVALID_ARG (before mutating ring state or issuing any doorbell), and total
+// 64-byte-aligned payload > grt_copy_h2d_async_max_bytes() with GRT_ERR_UNSUPPORTED.
 int32_t grt_copy_h2d_batch_async(grt_context_t* ctx,
                                  const grt_h2d_copy_desc_t* descs,
                                  size_t count);
