@@ -495,11 +495,12 @@ struct Device::Impl {
   mutable std::unique_ptr<Stream> sys_rx;
   mutable HostBuffer dma_stage;
 
-  // Explicit Device-managed Static-CQ physical execution resource (single source of truth).
-  // Gaudi2 Engine ARCs share a single UPDATE_RECIPE_BASE_V2 base[0] bank per group and a
-  // single verified Static-CQ context (`kCmptStreamIndex = 3`, `kQmanFenceId = 3`). Until
-  // a second independent hardware Static-CQ context is proven, `compute0` and `compute1`
-  // share this resource and serialize epochs on-device via `arbiter`'s Long SO frontier.
+  // Explicit Device-managed Compute dispatch & Static-CQ physical resource (single source
+  // of truth). Gaudi2 Engine ARCs share a single UPDATE_RECIPE_BASE_V2 base[0] bank per
+  // group, a shared scheduler SO-set pool across compute0/compute1, and a single verified
+  // Static-CQ context (`kCmptStreamIndex = 3`, `kQmanFenceId = 3`). Both Dynamic-WD and
+  // Static-CQ epochs across `compute0` and `compute1` serialize on-device via `arbiter`'s
+  // Long SO frontier (zero host wait; zero extra CCB commands/doorbells when single-stream).
   struct StaticPipeSync {
     static constexpr uint32_t kNumPipeSobs = 128u;
     bool valid = false;

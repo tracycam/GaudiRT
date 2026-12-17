@@ -681,14 +681,14 @@ int main(int argc, char** argv) {
     }
 
     // (a) Multi-chunk Static-CQ GraphExec straddling target_4g if unguarded
-    write_pred_line(pred_line_a, {{0u, 1}});
+    write_pred_line(pred_line_a, {{3u, 1}});
     s.begin_capture();
     for (uint32_t rep = 0u; rep < 36u; ++rep) {
       TpcLaunchParams lp{};
       lp.grid = {1u, 24u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
       lp.srfs = {SrfArg::f32(static_cast<float>(rep + 1u))};
-      lp.predicate = PredicateRef(pred_line_a.dev_addr, 0u);
+      lp.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
       s.tpc(k_scale, {TensorDesc::read(in_b.dev_addr, DType::FP32, {64u, 24u}),
                       TensorDesc::write(out_b.dev_addr, DType::FP32, {64u, 24u})}, lp);
     }
@@ -858,7 +858,54 @@ int main(int argc, char** argv) {
           msg.find("buffers=") != std::string::npos;
     }
     REQUIRE(refused_with_counts && dev->is_open());
-    std::printf("[Test 6] Dual-stream compute0 || compute1 Static-CQ serialization (interleaved + 2-thread) PASS\n");
+    // 6d. Unsynchronized Dynamic-WD || Dynamic-WD and Dynamic-WD || Static-CQ across compute0/1.
+    auto build_dyn_graph = [&](Stream& st, uint64_t in_a, uint64_t out_a,
+                               float scale) -> GraphExec {
+      st.begin_capture();
+      for (uint32_t rep = 0u; rep < 4u; ++rep) {
+        TpcLaunchParams lp{};
+        lp.grid = {1u, 24u, 1u, 1u, 1u};
+        lp.box = {1u, 1u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg::f32(scale + static_cast<float>(rep))};
+        st.tpc(k_scale, {TensorDesc::read(in_a, DType::FP32, {64u, 24u}),
+                         TensorDesc::write(out_a, DType::FP32, {64u, 24u})}, lp);
+      }
+      return st.end_capture();
+    };
+    GraphExec gd0 = build_dyn_graph(s, in0.dev_addr, out0.dev_addr, 4.0f);
+    GraphExec gd1 = build_dyn_graph(s1, in1.dev_addr, out1.dev_addr, 9.0f);
+    write_pred_line(pred0, {{3u, 1}});
+    write_pred_line(pred1, {{3u, 1}});
+    for (uint32_t r = 0u; r < 12u; ++r) {
+      std::vector<float> ho0(elems, 0.0f), ho1(elems, 0.0f);
+      // Dyn || Dyn
+      gd0.launch(s);
+      gd1.launch(s1);
+      s.sync();
+      s1.sync();
+      dev->copy_d2h(ho0.data(), out0.dev_addr, bytes);
+      dev->copy_d2h(ho1.data(), out1.dev_addr, bytes);
+      for (float v : ho0) REQUIRE(std::fabs(v - 1.5f * 7.0f) < 1e-3f);
+      for (float v : ho1) REQUIRE(std::fabs(v - 2.0f * 12.0f) < 1e-3f);
+      // Dyn || Static (and reverse)
+      if ((r & 1u) == 0u) {
+        gd0.launch(s);
+        g1.launch(s1);
+      } else {
+        g0.launch(s);
+        gd1.launch(s1);
+      }
+      s.sync();
+      s1.sync();
+      dev->copy_d2h(ho0.data(), out0.dev_addr, bytes);
+      dev->copy_d2h(ho1.data(), out1.dev_addr, bytes);
+      const float e0 = ((r & 1u) == 0u) ? (1.5f * 7.0f) : (1.5f * 6.0f);
+      const float e1 = ((r & 1u) == 0u) ? (2.0f * 14.0f) : (2.0f * 12.0f);
+      for (float v : ho0) REQUIRE(std::fabs(v - e0) < 1e-3f);
+      for (float v : ho1) REQUIRE(std::fabs(v - e1) < 1e-3f);
+    }
+
+    std::printf("[Test 6] Dual-stream compute0 || compute1 (Static||Static, Dyn||Dyn, Dyn||Static, 2-thread) PASS\n");
   }
 
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");

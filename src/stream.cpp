@@ -869,12 +869,46 @@ struct Stream::Impl {
     tx.sync();
   }
 
-  uint64_t dispatch(const DispatchMeta& meta, bool do_submit = true) {
+  uint64_t dispatch(const DispatchMeta& meta, bool do_submit = true,
+                    void (*flush_cb)(void*) = nullptr,
+                    void* flush_ctx = nullptr) {
     if (!meta.has_mme && !meta.has_tpc && !meta.has_edma) {
       throw std::invalid_argument("DispatchMeta has no MME, TPC, or EDMA ops");
     }
     if (meta.dynamic_wd_dev_addr == 0) {
       throw std::invalid_argument("DispatchMeta missing dynamic WD base address");
+    }
+    detail::require_same_4g_window(meta.dynamic_wd_dev_addr, meta.dynamic_wd_bytes,
+                                   "Stream::dispatch(dynamic_wd)");
+
+    const struct {
+      bool active;
+      size_t dom;
+      uint8_t group;
+    } engine_groups[detail::kNumEngineBlobDomains] = {
+        {meta.has_mme, static_cast<size_t>(detail::PatchBlobKind::Mme), SCAL_MME_COMPUTE_GROUP},
+        {meta.has_tpc, static_cast<size_t>(detail::PatchBlobKind::Tpc), SCAL_TPC_COMPUTE_GROUP},
+        {meta.has_edma, static_cast<size_t>(detail::PatchBlobKind::Edma), SCAL_EDMA_COMPUTE_GROUP},
+    };
+    // Validate all active engine groups up front before acquiring the arbiter or pushing
+    // any CCB commands so invalid metadata never leaves a partial command sequence.
+    for (const auto& eg : engine_groups) {
+      if (!eg.active) continue;
+      const uint64_t imm_addr = meta.imm_dev_addr[eg.dom];
+      const uint64_t pat_addr = meta.pat_dev_addr[eg.dom];
+      if (imm_addr == 0 && pat_addr == 0) {
+        throw std::invalid_argument("DispatchMeta missing static recipe base address");
+      }
+      if (imm_addr != 0) {
+        detail::require_same_4g_window(imm_addr, meta.imm_bytes[eg.dom], "Stream::dispatch(imm_base)");
+      }
+      if (pat_addr != 0) {
+        detail::require_same_4g_window(pat_addr, meta.pat_bytes[eg.dom], "Stream::dispatch(pat_base)");
+      }
+      if (imm_addr != 0 && pat_addr != 0 && (imm_addr >> 32) != (pat_addr >> 32)) {
+        throw std::logic_error(
+            "Gaudi2 static CQ requires base[0] and base[1] to share upper 32 bits");
+      }
     }
 
     struct alignas(4) UpdateBase2Cmd {
@@ -888,25 +922,9 @@ struct Stream::Impl {
     static_assert(sizeof(UpdateBase2Cmd) == 24, "Unexpected UpdateBase2Cmd size");
     static_assert(sizeof(UpdateBase3Cmd) == 32, "Unexpected UpdateBase3Cmd size");
 
-    auto emit_update_base = [&](uint64_t imm_addr, size_t imm_sz,
-                                uint64_t pat_addr, size_t pat_sz,
+    auto emit_update_base = [&](uint64_t imm_addr, uint64_t pat_addr,
                                 const uint8_t* groups, uint32_t ng) {
-      if (imm_addr == 0 && pat_addr == 0) {
-        throw std::invalid_argument("DispatchMeta missing static recipe base address");
-      }
-      if (imm_addr != 0) {
-        detail::require_same_4g_window(imm_addr, imm_sz, "Stream::dispatch(imm_base)");
-      }
-      if (pat_addr != 0) {
-        detail::require_same_4g_window(pat_addr, pat_sz, "Stream::dispatch(pat_base)");
-      }
-      detail::require_same_4g_window(meta.dynamic_wd_dev_addr, meta.dynamic_wd_bytes,
-                                     "Stream::dispatch(dynamic_wd)");
       if (imm_addr != 0 && pat_addr != 0) {
-        if ((imm_addr >> 32) != (pat_addr >> 32)) {
-          throw std::logic_error(
-              "Gaudi2 static CQ requires base[0] and base[1] to share upper 32 bits");
-        }
         UpdateBase3Cmd upd{};
         upd.hdr.opcode = SCHED_COMPUTE_ARC_CMD_UPDATE_RECIPE_BASE_V2;
         upd.hdr.num_recipe_addrs = 3;
@@ -935,22 +953,27 @@ struct Stream::Impl {
       }
     };
 
+    const auto& scq = dev.impl().static_cq;
+    if (scq.active_compute_streams.load(std::memory_order_acquire) > 1u) {
+      (void)ensure_long_mon();
+    }
+
+    // Serialize compute0 <-> compute1 dispatch epochs on-device (shared UPDATE_RECIPE_BASE_V2
+    // bank and scheduler SO-set pool). Callers pre-reserve >= 1536 B CCB so no blocking
+    // hardware wait occurs inside `scq.mu`.
+    std::lock_guard<std::mutex> scq_lk(scq.mu);
+    detail::LongSoRef prev_lso{};
+    const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
+    if (switched) {
+      emit_wait_long_so(prev_lso, hw_wait_fence_id, /*do_submit=*/false);
+    }
+
     // Program MME, TPC, and EDMA recipe bases independently per Engine ARC group so
     // unpatched engine groups keep their static descriptors in local HBM while any
     // patched MME/TPC group stays on the zero-PDMA host_shared ring.
-    const struct {
-      bool active;
-      size_t dom;
-      uint8_t group;
-    } engine_groups[detail::kNumEngineBlobDomains] = {
-        {meta.has_mme, static_cast<size_t>(detail::PatchBlobKind::Mme), SCAL_MME_COMPUTE_GROUP},
-        {meta.has_tpc, static_cast<size_t>(detail::PatchBlobKind::Tpc), SCAL_TPC_COMPUTE_GROUP},
-        {meta.has_edma, static_cast<size_t>(detail::PatchBlobKind::Edma), SCAL_EDMA_COMPUTE_GROUP},
-    };
     for (const auto& eg : engine_groups) {
       if (!eg.active) continue;
-      emit_update_base(meta.imm_dev_addr[eg.dom], meta.imm_bytes[eg.dom],
-                       meta.pat_dev_addr[eg.dom], meta.pat_bytes[eg.dom],
+      emit_update_base(meta.imm_dev_addr[eg.dom], meta.pat_dev_addr[eg.dom],
                        &eg.group, 1u);
     }
 
@@ -1017,10 +1040,18 @@ struct Stream::Impl {
     db.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
     push_cmd(&db, sizeof(db));
 
-    const uint64_t target = bump_target(1, /*set_ctr_now=*/do_submit);
-    if (do_submit) {
-      submit();
+    const bool multi_compute =
+        switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
+    const bool must_submit = do_submit || multi_compute;
+    const uint64_t target = bump_target(1, /*set_ctr_now=*/must_submit);
+    if (must_submit) {
+      if (!do_submit && flush_cb) {
+        flush_cb(flush_ctx);
+      } else {
+        submit();
+      }
     }
+    scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
     return target;
   }
 
@@ -1121,9 +1152,9 @@ struct Stream::Impl {
       meta.edma_single_dynamic_chunk = packed.edma_single_dynamic_chunk;
     }
 
-    ensure_ccb_space(1024u, flush_cb, flush_ctx);
+    ensure_ccb_space(1536u, flush_cb, flush_ctx);
     const uint32_t ccb_pi_start = pi;
-    const uint64_t target = dispatch(meta, do_submit);
+    const uint64_t target = dispatch(meta, do_submit, flush_cb, flush_ctx);
     if (notify_profiler && profiler != nullptr) {
       (void)profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
                                    packed.num_edma_ops, /*is_comm=*/false, 0u,
@@ -1237,6 +1268,9 @@ struct Stream::Impl {
     std::vector<detail::PredMmeSnapRef> pred_refs;
     int32_t last_sidx = -1;
     const auto& scq = dev.impl().static_cq;
+    if (scq.active_compute_streams.load(std::memory_order_acquire) > 1u) {
+      (void)ensure_long_mon();
+    }
     for (size_t si = 0u; si < n_sub; ++si) {
       const auto& sub = seg.sub_segs[si];
       const bool is_last = (si + 1u == n_sub);
@@ -2700,9 +2734,9 @@ void Stream::launch(const GraphExec& exec) {
       s.upload_hbm_ring_slice(hbm_lo, total_hbm_snap);
     }
 
-    s.ensure_ccb_space(1024u, flush_cb, flush_ctx);
+    s.ensure_ccb_space(1536u, flush_cb, flush_ctx);
     const uint32_t ccb_pi_start = s.pi;
-    const uint64_t target = s.dispatch(meta, do_submit);
+    const uint64_t target = s.dispatch(meta, do_submit, flush_cb, flush_ctx);
     s.inflight_tickets.push_back(InflightTicket{
         host_lo, host_hi, hbm_lo, hbm_hi, target, ccb_pi_start, std::move(keep_ref), {}, {}});
     if (host_hi > host_lo) s.ring_head = host_hi;
