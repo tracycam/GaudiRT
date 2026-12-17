@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Real-production LD_PRELOAD fault-injection suite covering all 6 L0 contract counterexamples
-// against the UNMODIFIED libgaudirt.so and libgaudirt_c.so (zero test-only production branches).
+// Real-production LD_PRELOAD fault-injection suite covering L0 & C-ABI contract
+// counterexamples CE1-CE10 against the UNMODIFIED libgaudirt.so and libgaudirt_c.so
+// (zero test-only production branches).
 // Run via CTest with LD_PRELOAD=$<TARGET_FILE:gaudirt_test_mock_scal>.
 #include "gaudirt/c_api.h"
+#include "gaudirt/c_interop.hpp"
 #include "gaudirt/gaudirt.hpp"
 #include "gaudirt/profiler.hpp"
 #include "test_mock_scal.h"
@@ -12,15 +14,96 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace {
+thread_local int g_alloc_fail_countdown = -1;
+thread_local const volatile uint32_t* g_alloc_trigger_ptr = nullptr;
+thread_local uint32_t g_alloc_trigger_val = 0u;
+thread_local int g_alloc_injected = 0;
+
+bool should_fail_alloc() noexcept {
+  if (g_alloc_fail_countdown < 0) return false;
+  if (g_alloc_trigger_ptr != nullptr && *g_alloc_trigger_ptr < g_alloc_trigger_val) {
+    return false;
+  }
+  if (g_alloc_fail_countdown == 0) {
+    g_alloc_fail_countdown = -1;
+    ++g_alloc_injected;
+    return true;
+  }
+  --g_alloc_fail_countdown;
+  return false;
+}
+
+struct AllocFaultScope {
+  AllocFaultScope(int countdown,
+                  const volatile uint32_t* trigger_ptr = nullptr,
+                  uint32_t trigger_val = 0u) noexcept {
+    g_alloc_injected = 0;
+    g_alloc_trigger_ptr = trigger_ptr;
+    g_alloc_trigger_val = trigger_val;
+    g_alloc_fail_countdown = countdown;
+  }
+  ~AllocFaultScope() noexcept {
+    g_alloc_fail_countdown = -1;
+    g_alloc_trigger_ptr = nullptr;
+    g_alloc_trigger_val = 0u;
+  }
+  void disarm() noexcept {
+    g_alloc_fail_countdown = -1;
+    g_alloc_trigger_ptr = nullptr;
+  }
+};
+}  // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GRT_TEST_ALLOC_ATTR __attribute__((noinline, visibility("default")))
+#else
+#define GRT_TEST_ALLOC_ATTR
+#endif
+
+GRT_TEST_ALLOC_ATTR void* operator new(std::size_t sz) {
+  if (should_fail_alloc()) throw std::bad_alloc();
+  if (void* p = std::malloc(sz ? sz : 1u)) return p;
+  throw std::bad_alloc();
+}
+GRT_TEST_ALLOC_ATTR void* operator new[](std::size_t sz) { return ::operator new(sz); }
+GRT_TEST_ALLOC_ATTR void* operator new(std::size_t sz, std::align_val_t al) {
+  if (should_fail_alloc()) throw std::bad_alloc();
+  std::size_t a = static_cast<std::size_t>(al);
+  if (a < sizeof(void*)) a = sizeof(void*);
+  void* p = nullptr;
+  if (::posix_memalign(&p, a, sz ? sz : 1u) == 0) return p;
+  throw std::bad_alloc();
+}
+GRT_TEST_ALLOC_ATTR void* operator new[](std::size_t sz, std::align_val_t al) {
+  return ::operator new(sz, al);
+}
+GRT_TEST_ALLOC_ATTR void operator delete(void* p) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete[](void* p) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+GRT_TEST_ALLOC_ATTR void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+GRT_TEST_ALLOC_ATTR void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
+  std::free(p);
+}
+#undef GRT_TEST_ALLOC_ATTR
 
 #define CHECK(cond)                                                                         \
   do {                                                                                      \
@@ -589,6 +672,577 @@ int main() {
   }
   std::printf("  PASS [CE6]: ClosedUnconfirmed (0 cb, no double-close), unmap fail, profiler lifetime\n");
 
-  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 6 COUNTEREXAMPLES) ===\n");
+  // =========================================================================
+  // Counterexample 7 (P0): Unified Prepare -> Submit -> Publish under
+  // operator new std::bad_alloc sweeps (pre-submit, post-submit, multi-chunk,
+  // prepare_op/commit_op/abort_op, auto-abort, and legacy track_op fail-closed).
+  // =========================================================================
+  {
+    // 7a. grt_copy_d2d pre-submit bad_alloc (before compute_submit_calls advances)
+    //     must either not submit (0 submits, Device stays Healthy) or retain both buffers.
+    for (int n = 0; n <= 10; ++n) {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* a = nullptr;
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      ctrl->hold_completions = 1;
+      const uint32_t sub0 = ctrl->compute_submit_calls;
+      int32_t rc = GRT_OK;
+      {
+        AllocFaultScope af(n);
+        rc = grt_copy_d2d(ctx, grt_buffer_addr(a), grt_buffer_addr(b), 4096u);
+      }
+      const uint32_t sub_d = ctrl->compute_submit_calls - sub0;
+      const uint32_t f0 = ctrl->free_buf_calls;
+      const uint32_t w0 = ctrl->wait_blocking_calls;
+      grt_buffer_free(a);
+      grt_buffer_free(b);
+      CHECK(ctrl->wait_blocking_calls == w0);
+      if (sub_d == 0u) {
+        CHECK(rc != GRT_OK);
+        CHECK(ctrl->free_buf_calls - f0 == 2u);
+        // Device must remain Healthy on pre-submit OOM.
+        ctrl->hold_completions = 0;
+        CHECK(grt_context_sync(ctx) == GRT_OK);
+      } else {
+        CHECK(ctrl->free_buf_calls - f0 == 0u);  // NEVER free in-flight buffers!
+        ctrl->hold_completions = 0;
+        CHECK(grt_context_sync(ctx) == GRT_OK);
+        CHECK(ctrl->free_buf_calls - f0 == 2u);
+      }
+      uint32_t cs = 0u;
+      CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+
+    // 7b. grt_copy_d2d post-submit bad_alloc (triggered on compute_submit_calls >= 1):
+    //     MUST perform ZERO allocations after submit and retain both buffers until sync!
+    for (int n = 0; n <= 10; ++n) {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* a = nullptr;
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      ctrl->hold_completions = 1;
+      const uint32_t sub0 = ctrl->compute_submit_calls;
+      int32_t rc = GRT_OK;
+      int injected = 0;
+      {
+        AllocFaultScope af(n, &ctrl->compute_submit_calls, sub0 + 1u);
+        rc = grt_copy_d2d(ctx, grt_buffer_addr(a), grt_buffer_addr(b), 4096u);
+        injected = g_alloc_injected;
+      }
+      CHECK(rc == GRT_OK);
+      CHECK(injected == 0);
+      const uint32_t f0 = ctrl->free_buf_calls;
+      grt_buffer_free(a);
+      grt_buffer_free(b);
+      CHECK(ctrl->free_buf_calls - f0 == 0u);
+      ctrl->hold_completions = 0;
+      CHECK(grt_context_sync(ctx) == GRT_OK);
+      CHECK(ctrl->free_buf_calls - f0 == 2u);
+      CHECK(grt_context_close(ctx) == GRT_OK);
+    }
+
+    // 7c. Multi-chunk grt_copy_d2d (600 MiB = 512 MiB + 88 MiB): fail on chunk 1 submission
+    //     after chunk 0 submitted -> both buffers MUST stay retained until sync / close!
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      constexpr size_t kBig = 600ull * 1024ull * 1024ull;
+      grt_buffer_t* a = nullptr;
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, kBig, &a) == GRT_OK);
+      CHECK(grt_buffer_alloc(ctx, kBig, &b) == GRT_OK);
+      ctrl->hold_completions = 1;
+      std::snprintf(ctrl->submit_filter, sizeof(ctrl->submit_filter), "compute");
+      ctrl->fail_submit_after = 1;  // chunk 0 succeeds, chunk 1 faults
+      const int32_t rc = grt_copy_d2d(ctx, grt_buffer_addr(a), grt_buffer_addr(b), kBig);
+      CHECK(rc != GRT_OK);
+      const uint32_t f0 = ctrl->free_buf_calls;
+      grt_buffer_free(a);
+      grt_buffer_free(b);
+      CHECK(ctrl->free_buf_calls - f0 == 0u);
+      CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+    }
+
+    // 7d. grt_sram_prefetch post-submit bad_alloc: 0 post-submit allocations, buffer retained.
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* a = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
+      ctrl->hold_completions = 1;
+      const uint32_t sub0 = ctrl->compute_submit_calls;
+      uint64_t sram_addr = 0;
+      int injected = 0;
+      int32_t rc = GRT_OK;
+      {
+        AllocFaultScope af(0, &ctrl->compute_submit_calls, sub0 + 1u);
+        rc = grt_sram_prefetch(ctx, grt_addr_t{grt_buffer_addr(a), 0ull, 0u, 0ll}, 4096u, 256u,
+                               &sram_addr);
+        injected = g_alloc_injected;
+      }
+      CHECK(rc == GRT_OK);
+      CHECK(injected == 0);
+      const uint32_t f0 = ctrl->free_buf_calls;
+      grt_buffer_free(a);
+      CHECK(ctrl->free_buf_calls - f0 == 0u);
+      ctrl->hold_completions = 0;
+      CHECK(grt_context_sync(ctx) == GRT_OK);
+      CHECK(ctrl->free_buf_calls - f0 == 1u);
+      CHECK(grt_context_close(ctx) == GRT_OK);
+    }
+
+    // 7e. grt_context_prepare_op / commit_op (0-alloc) / abort_op / auto-abort on unlock,
+    //     and legacy grt_context_track_op fail-closed on eager OOM.
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* a = nullptr;
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      const grt_operand_span_t rd{{grt_buffer_addr(a), 0ull, 0u, 0ll}, 4096u};
+      const grt_operand_span_t wr{{grt_buffer_addr(b), 0ull, 0u, 0ll}, 4096u};
+
+      // OOM in prepare_op keeps Device Healthy (0 new submits).
+      {
+        grt_context_lock(ctx);
+        const uint32_t sub0 = ctrl->compute_submit_calls;
+        int32_t prc = GRT_OK;
+        {
+          AllocFaultScope af(0);
+          prc = grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u);
+        }
+        CHECK(prc == GRT_ERR_RUNTIME);
+        CHECK(ctrl->compute_submit_calls == sub0);
+        // Explicit abort_op on unsubmitted prepared op succeeds cleanly (0 submits).
+        CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+        grt_context_abort_op(ctx);
+        CHECK(ctrl->compute_submit_calls == sub0);
+        grt_context_unlock(ctx);
+        CHECK(grt_context_sync(ctx) == GRT_OK);
+      }
+
+      // Explicit prepare_op + submit + commit_op (0 allocations inside commit_op).
+      {
+        ctrl->hold_completions = 1;
+        grt_context_lock(ctx);
+        CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+        CHECK(grt_stream_edma_copy(ctx, wr.addr, rd.addr, 4096u) == GRT_OK);
+        int injected = 0;
+        int32_t crc = GRT_OK;
+        {
+          AllocFaultScope af(0);
+          crc = grt_context_commit_op(ctx);
+          injected = g_alloc_injected;
+        }
+        CHECK(crc == GRT_OK);
+        CHECK(injected == 0);
+        grt_context_unlock(ctx);
+        ctrl->hold_completions = 0;
+        CHECK(grt_context_sync(ctx) == GRT_OK);
+      }
+
+      // Auto-abort/publish on outermost unlock when caller omits commit_op after submit.
+      ctrl->hold_completions = 1;
+      grt_context_lock(ctx);
+      CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+      CHECK(grt_stream_edma_copy(ctx, wr.addr, rd.addr, 4096u) == GRT_OK);
+      grt_context_unlock(ctx);  // Must auto-publish because submit_epoch advanced!
+      const uint32_t f0 = ctrl->free_buf_calls;
+      grt_buffer_free(a);
+      grt_buffer_free(b);
+      CHECK(ctrl->free_buf_calls - f0 == 0u);
+      ctrl->hold_completions = 0;
+      CHECK(grt_context_sync(ctx) == GRT_OK);
+      CHECK(ctrl->free_buf_calls - f0 == 2u);
+
+      // Legacy post-submit grt_context_track_op OOM -> fail-closed (0 early frees, faulted close).
+      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      const grt_operand_span_t rd2{{grt_buffer_addr(a), 0ull, 0u, 0ll}, 4096u};
+      const grt_operand_span_t wr2{{grt_buffer_addr(b), 0ull, 0u, 0ll}, 4096u};
+      ctrl->hold_completions = 1;
+      CHECK(grt_stream_edma_copy(ctx, wr2.addr, rd2.addr, 4096u) == GRT_OK);
+      int32_t trc = GRT_OK;
+      {
+        AllocFaultScope af(0);
+        trc = grt_context_track_op(ctx, &rd2, 1u, &wr2, 1u, 0u);
+      }
+      CHECK(trc == GRT_ERR_RUNTIME);
+      const uint32_t f1 = ctrl->free_buf_calls;
+      grt_buffer_free(a);
+      grt_buffer_free(b);
+      CHECK(ctrl->free_buf_calls - f1 == 0u);  // Retired, NOT freed early!
+      CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+    }
+  }
+  std::printf("  PASS [CE7]: Unified Prepare-Submit-Publish bad_alloc sweep + prepare/commit/abort + legacy fail-closed\n");
+
+  // =========================================================================
+  // Counterexample 8 (P1): Multi-holder close stop proof & grt_host_unregister_v3
+  // across threads (including ClosedUnconfirmed & healthy surviving child).
+  // =========================================================================
+  {
+    struct WaiterState {
+      std::atomic<int> calls{0};
+      std::atomic<uint32_t> state{0u};
+    };
+    auto on_done = [](void* p, uint32_t st) {
+      auto* ws = static_cast<WaiterState*>(p);
+      ws->state.store(st, std::memory_order_release);
+      ws->calls.fetch_add(1, std::memory_order_acq_rel);
+    };
+
+    // 8a. Two handles, faulted DMA, unregister_v3, first close returns GRT_ERR_INFLIGHT,
+    //     second close on ANOTHER thread delivers CLOSED_AFTER_FAULT once.
+    api.reset();
+    grt_context_t* c1 = nullptr;
+    grt_context_t* c2 = nullptr;
+    CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &c1) == GRT_OK);
+    CHECK(grt_context_retain(c1, &c2) == GRT_OK);
+    grt_buffer_t* b = nullptr;
+    CHECK(grt_buffer_alloc(c1, 4096u, &b) == GRT_OK);
+    alignas(4096) uint8_t mem[4096]{};
+    uint64_t va = 0;
+    grt_host_mapping_t* hm = nullptr;
+    CHECK(grt_host_register(c1, mem, sizeof(mem), &va, &hm) == GRT_OK);
+    ctrl->hold_completions = 1;
+    CHECK(grt_copy_h2d_pinned_async_v2(c1, grt_buffer_addr(b), va, 4096u, nullptr, nullptr) ==
+          GRT_OK);
+    std::snprintf(ctrl->wait_filter, sizeof(ctrl->wait_filter), "pdma_tx");
+    ctrl->fail_wait_after = 0;
+    ctrl->fail_wait_rc = -2;
+    WaiterState ws;
+    CHECK(grt_host_unregister_v3(hm, &ws, on_done) == GRT_ERR_INFLIGHT);
+    CHECK(ws.calls.load() == 0);
+    grt_buffer_free(b);
+
+    uint32_t cs1 = 0u;
+    CHECK(grt_context_close_v2(c1, &cs1) == GRT_ERR_INFLIGHT);
+    CHECK(cs1 == GRT_CLOSE_STATE_HANDLE_RELEASED_FAULTED);
+    CHECK(ctrl->close_ok_calls == 0u);
+    CHECK(ws.calls.load() == 0);
+
+    int32_t rc2 = GRT_OK;
+    uint32_t cs2 = 0u;
+    std::thread closer([&]() { rc2 = grt_context_close_v2(c2, &cs2); });
+    closer.join();
+    CHECK(rc2 == GRT_ERR_RUNTIME);
+    CHECK(cs2 == GRT_CLOSE_STATE_CLOSED_AFTER_FAULT);
+    CHECK(ctrl->close_ok_calls == 1u);
+    CHECK(ws.calls.load() == 1);
+    CHECK(ws.state.load() == GRT_CLOSE_STATE_CLOSED_AFTER_FAULT);
+
+    // 8b. ClosedUnconfirmed notifies waiter with CLOSED_UNCONFIRMED (never hangs),
+    //     and unregistering a second mapping after ClosedUnconfirmed also delivers it once.
+    api.reset();
+    CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &c1) == GRT_OK);
+    CHECK(grt_buffer_alloc(c1, 4096u, &b) == GRT_OK);
+    uint64_t va2 = 0;
+    grt_host_mapping_t* hm2 = nullptr;
+    alignas(4096) uint8_t mem2[4096]{};
+    CHECK(grt_host_register(c1, mem, sizeof(mem), &va, &hm) == GRT_OK);
+    CHECK(grt_host_register(c1, mem2, sizeof(mem2), &va2, &hm2) == GRT_OK);
+    ctrl->hold_completions = 1;
+    CHECK(grt_copy_h2d_pinned_async_v2(c1, grt_buffer_addr(b), va, 4096u, nullptr, nullptr) ==
+          GRT_OK);
+    std::snprintf(ctrl->wait_filter, sizeof(ctrl->wait_filter), "pdma_tx");
+    ctrl->fail_wait_after = 0;
+    ctrl->fail_wait_rc = -2;
+    WaiterState ws_u1, ws_u2;
+    CHECK(grt_host_unregister_v3(hm, &ws_u1, on_done) == GRT_ERR_INFLIGHT);
+    grt_buffer_free(b);
+    ctrl->fail_close_rc = -1;
+    uint32_t csu = 0u;
+    CHECK(grt_context_close_v2(c1, &csu) == GRT_ERR_INFLIGHT);
+    CHECK(csu == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED);
+    CHECK(ws_u1.calls.load() == 1);
+    CHECK(ws_u1.state.load() == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED);
+    CHECK(grt_host_unregister_v3(hm2, &ws_u2, on_done) == GRT_ERR_INFLIGHT);
+    CHECK(ws_u2.calls.load() == 1);
+    CHECK(ws_u2.state.load() == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED);
+
+    // 8c. Healthy close with surviving child buffer reports DRAINED_CHILDREN_ALIVE.
+    api.reset();
+    CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &c1) == GRT_OK);
+    CHECK(grt_buffer_alloc(c1, 4096u, &b) == GRT_OK);
+    uint32_t csh = 0u;
+    CHECK(grt_context_close_v2(c1, &csh) == GRT_OK);
+    CHECK(csh == GRT_CLOSE_STATE_DRAINED_CHILDREN_ALIVE);
+    CHECK(ctrl->close_ok_calls == 0u);
+    grt_buffer_free(b);
+    CHECK(ctrl->close_ok_calls == 1u);
+  }
+  std::printf("  PASS [CE8]: Multi-holder close_v2 stop proof & unregister_v3 cross-thread delivery\n");
+
+  // =========================================================================
+  // Counterexample 9 (P1): Outermost callback delivery boundary — another
+  // thread MUST be able to acquire grt_context_lock inside callbacks even when
+  // the triggering call was nested inside grt_context_lock or capi::ContextLock.
+  // =========================================================================
+  {
+    struct CrossThreadObs {
+      grt_context_t* ctx = nullptr;
+      std::atomic<bool> started{false};
+      std::atomic<bool> trying{false};
+      std::atomic<bool> entered{false};
+      std::atomic<bool> entered_during_cb{false};
+    };
+    auto obs_cb = [](void* p) {
+      auto* o = static_cast<CrossThreadObs*>(p);
+      o->started.store(true, std::memory_order_release);
+      while (!o->trying.load(std::memory_order_acquire)) std::this_thread::yield();
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      while (!o->entered.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < until) {
+        std::this_thread::yield();
+      }
+      o->entered_during_cb.store(o->entered.load(std::memory_order_acquire),
+                                 std::memory_order_release);
+    };
+    auto verify_unlocked_in_cb = [&](grt_context_t* ctx, auto&& trigger_fn) {
+      CrossThreadObs o{ctx};
+      std::thread peer([&]() {
+        while (!o.started.load(std::memory_order_acquire)) std::this_thread::yield();
+        o.trying.store(true, std::memory_order_release);
+        grt_context_lock(o.ctx);
+        o.entered.store(true, std::memory_order_release);
+        grt_context_unlock(o.ctx);
+      });
+      trigger_fn(&o);
+      peer.join();
+      CHECK(o.started.load());
+      CHECK(o.entered_during_cb.load());
+    };
+
+    // 9a. Pinned H2D callback (no outer lock, C outer lock, C++ ContextLock outer lock).
+    for (int mode = 0; mode < 3; ++mode) {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      void* hp = nullptr;
+      uint64_t va = 0;
+      grt_host_mapping_t* hm = nullptr;
+      CHECK(grt_host_alloc_pinned(ctx, 4096u, &hp, &va, &hm) == GRT_OK);
+      verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
+        ctrl->hold_completions = 1;
+        CHECK(grt_copy_h2d_pinned_async_v2(ctx, grt_buffer_addr(b), va, 4096u, o, obs_cb) ==
+              GRT_OK);
+        CHECK(!o->started.load());
+        ctrl->hold_completions = 0;
+        if (mode == 0) {
+          CHECK(grt_context_sync(ctx) == GRT_OK);
+        } else if (mode == 1) {
+          grt_context_lock(ctx);
+          CHECK(grt_context_sync(ctx) == GRT_OK);
+          CHECK(!o->started.load());  // Must NOT run before outermost unlock!
+          grt_context_unlock(ctx);
+        } else {
+          gaudirt::capi::ContextLock clk(ctx);
+          CHECK(grt_context_sync(ctx) == GRT_OK);
+          CHECK(!o->started.load());
+        }
+      });
+      grt_host_free_pinned(hm);
+      grt_buffer_free(b);
+      CHECK(grt_context_close(ctx) == GRT_OK);
+    }
+
+    // 9b. Zero-length direct release, set_addr_checked replacement, and grt_graph_destroy
+    //     all nested inside an outer grt_context_lock.
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      grt_buffer_t* b = nullptr;
+      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
+      verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
+        grt_context_lock(ctx);
+        CHECK(grt_copy_d2h_async(ctx, nullptr, 0ull, 0u, o, obs_cb) == GRT_OK);
+        CHECK(!o->started.load());
+        grt_context_unlock(ctx);
+      });
+      verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
+        grt_context_lock(ctx);
+        CHECK(grt_context_pin_external(ctx, 0ull, o, obs_cb) == GRT_OK);
+        CHECK(!o->started.load());
+        grt_context_unlock(ctx);
+      });
+      // Capture graph with 1 PatchParam; test set_addr_checked replacement & graph_destroy.
+      CHECK(grt_capture_begin(ctx) == GRT_OK);
+      grt_addr_t p_src{};
+      CHECK(grt_capture_param_addr(ctx, grt_buffer_addr(b), &p_src) == GRT_OK);
+      grt_addr_t dst_fixed{grt_buffer_addr(b) + 2048u, 0ull, 0u, 0ll};
+      CHECK(grt_stream_edma_copy(ctx, dst_fixed, p_src, 256u) == GRT_OK);
+      grt_operand_span_t rd{p_src, 256u};
+      grt_operand_span_t wr{dst_fixed, 256u};
+      CHECK(grt_context_track_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+      grt_graph_t* g = nullptr;
+      CHECK(grt_capture_end(ctx, &g) == GRT_OK);
+      verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
+        CHECK(grt_graph_set_addr_checked(g, p_src, grt_buffer_addr(b), 4096u, o, obs_cb) ==
+              GRT_OK);
+        grt_context_lock(ctx);
+        CHECK(grt_graph_set_addr_checked(g, p_src, grt_buffer_addr(b), 4096u, nullptr, nullptr) ==
+              GRT_OK);
+        CHECK(!o->started.load());
+        grt_context_unlock(ctx);
+      });
+      verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
+        CHECK(grt_graph_set_addr_checked(g, p_src, grt_buffer_addr(b), 4096u, o, obs_cb) ==
+              GRT_OK);
+        grt_context_lock(ctx);
+        grt_graph_destroy(g);
+        CHECK(!o->started.load());
+        grt_context_unlock(ctx);
+      });
+      grt_buffer_free(b);
+      CHECK(grt_context_close(ctx) == GRT_OK);
+    }
+  }
+  std::printf("  PASS [CE9]: Outermost callback delivery (cross-thread lock ok under C & C++ nesting)\n");
+
+  // =========================================================================
+  // Counterexample 10 (P1): O(N log N) batch H2D planning, exact max_descs
+  // single-doorbell boundary, mid-batch fault retention, and zero DMA-Compute
+  // ping-pong on consecutive H2D/D2H transfers.
+  // =========================================================================
+  {
+    api.reset();
+    grt_context_t* ctx = nullptr;
+    CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+    constexpr size_t kFourMiB = 4u * 1024u * 1024u;
+    grt_buffer_t* b = nullptr;
+    grt_buffer_t* b2 = nullptr;
+    CHECK(grt_buffer_alloc(ctx, kFourMiB, &b) == GRT_OK);
+    CHECK(grt_buffer_alloc(ctx, 4096u, &b2) == GRT_OK);
+    const uint64_t base = grt_buffer_addr(b);
+    const size_t max_descs = grt_copy_h2d_batch_async_max_descs(ctx);
+    CHECK(max_descs > 0u);
+
+    uint8_t src[64]{};
+    // Overlap cases: unsorted partial, nested, duplicate -> all rejected with 0 TX submits.
+    const uint32_t tx0 = ctrl->pdma_tx_submit_calls;
+    grt_h2d_copy_desc_t unsorted_ov[3] = {
+        {base + 1024u, src, 64u},
+        {base + 256u, src, 64u},
+        {base + 288u, src, 64u},
+    };
+    CHECK(grt_copy_h2d_batch_async(ctx, unsorted_ov, 3u) == GRT_ERR_INVALID_ARG);
+    grt_h2d_copy_desc_t nested_ov[2] = {
+        {base + 512u, src, 64u},
+        {base + 520u, src, 8u},
+    };
+    CHECK(grt_copy_h2d_batch_async(ctx, nested_ov, 2u) == GRT_ERR_INVALID_ARG);
+    grt_h2d_copy_desc_t dup_ov[2] = {
+        {base + 128u, src, 16u},
+        {base + 128u, src, 16u},
+    };
+    CHECK(grt_copy_h2d_batch_async(ctx, dup_ov, 2u) == GRT_ERR_INVALID_ARG);
+    CHECK(ctrl->pdma_tx_submit_calls == tx0);
+
+    // Adjacent touching + interleaved zero-length (unsorted) -> accepted in 1 TX submit.
+    grt_h2d_copy_desc_t adj_ok[4] = {
+        {base + 16u, src, 16u},
+        {0ull, nullptr, 0u},
+        {base + 0u, src, 16u},
+        {base + 32u, src, 16u},
+    };
+    CHECK(grt_copy_h2d_batch_async(ctx, adj_ok, 4u) == GRT_OK);
+    CHECK(ctrl->pdma_tx_submit_calls == tx0 + 1u);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    // Exact boundary: max_descs -> 1 submit; max_descs + 1 -> 2 submits;
+    // 65,536 descriptors (4 MiB) -> ceil(65536 / max_descs) submits and fast (< 500 ms).
+    std::vector<grt_h2d_copy_desc_t> big(65536u);
+    for (size_t i = 0u; i < big.size(); ++i) {
+      // Reverse order to prove O(N log N) sorting handles unsorted input.
+      const size_t slot = big.size() - 1u - i;
+      big[i] = {base + slot * 64u, src, 64u};
+    }
+    const uint32_t txa = ctrl->pdma_tx_submit_calls;
+    CHECK(grt_copy_h2d_batch_async(ctx, big.data(), max_descs) == GRT_OK);
+    CHECK(ctrl->pdma_tx_submit_calls == txa + 1u);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    const uint32_t txb = ctrl->pdma_tx_submit_calls;
+    CHECK(grt_copy_h2d_batch_async(ctx, big.data(), max_descs + 1u) == GRT_OK);
+    CHECK(ctrl->pdma_tx_submit_calls == txb + 2u);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    const uint32_t txc = ctrl->pdma_tx_submit_calls;
+    const auto t_start = std::chrono::steady_clock::now();
+    CHECK(grt_copy_h2d_batch_async(ctx, big.data(), big.size()) == GRT_OK);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t_start)
+                                .count();
+    const uint32_t exp_chunks =
+        static_cast<uint32_t>((big.size() + max_descs - 1u) / max_descs);
+    CHECK(ctrl->pdma_tx_submit_calls == txc + exp_chunks);
+    CHECK(elapsed_ms < 500);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    // 16x consecutive staged H2D with zero intervening Compute work -> tx=16, cmp=0!
+    const uint32_t txd = ctrl->pdma_tx_submit_calls;
+    const uint32_t cmpd = ctrl->compute_submit_calls;
+    for (int k = 0; k < 16; ++k) {
+      CHECK(grt_copy_h2d_async(ctx, base + static_cast<size_t>(k) * 64u, src, 64u) == GRT_OK);
+    }
+    CHECK(ctrl->pdma_tx_submit_calls == txd + 16u);
+    CHECK(ctrl->compute_submit_calls == cmpd);  // ZERO spurious Compute doorbells!
+    // Intervening Compute op advances expected_target, so 17th H2D properly orders after Compute.
+    CHECK(grt_copy_d2d(ctx, grt_buffer_addr(b2), base, 64u) == GRT_OK);
+    const uint32_t cmpe = ctrl->compute_submit_calls;
+    CHECK(cmpe > cmpd);
+    CHECK(grt_copy_h2d_async(ctx, base, src, 64u) == GRT_OK);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    // 16x consecutive pinned D2H with zero intervening Compute work -> rx=16, cmp=0!
+    void* hp = nullptr;
+    uint64_t va = 0;
+    grt_host_mapping_t* hm = nullptr;
+    CHECK(grt_host_alloc_pinned(ctx, 4096u, &hp, &va, &hm) == GRT_OK);
+    // Warm up d2h_stream once and sync so it is ordered at the current Compute epoch.
+    CHECK(grt_copy_d2h_pinned_async_v2(ctx, va, base, 64u, nullptr, nullptr) == GRT_OK);
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+    const uint32_t rxd = ctrl->pdma_rx_submit_calls;
+    const uint32_t cmpr = ctrl->compute_submit_calls;
+    for (int k = 0; k < 16; ++k) {
+      CHECK(grt_copy_d2h_pinned_async_v2(ctx, va + static_cast<size_t>(k) * 64u, base, 64u,
+                                         nullptr, nullptr) == GRT_OK);
+    }
+    CHECK(ctrl->pdma_rx_submit_calls == rxd + 16u);
+    CHECK(ctrl->compute_submit_calls == cmpr);  // ZERO spurious Compute doorbells!
+    CHECK(grt_context_sync(ctx) == GRT_OK);
+
+    // Mid-batch bad_alloc/submit fault after chunk 0 submits retains `b`.
+    ctrl->hold_completions = 1;
+    std::snprintf(ctrl->submit_filter, sizeof(ctrl->submit_filter), "pdma_tx");
+    ctrl->fail_submit_after = 1;
+    CHECK(grt_copy_h2d_batch_async(ctx, big.data(), max_descs + 1u) != GRT_OK);
+    const uint32_t fb = ctrl->free_buf_calls;
+    grt_buffer_free(b);
+    CHECK(ctrl->free_buf_calls == fb);  // Retained until close!
+    grt_buffer_free(b2);
+    grt_host_free_pinned(hm);
+    CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+    std::printf("  PASS [CE10]: O(N log N) batch (65536=%lld ms, max_descs=%zu, chunks=%u) + 0 DMA-Compute ping-pong\n",
+                static_cast<long long>(elapsed_ms), max_descs, exp_chunks);
+  }
+
+  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 10 COUNTEREXAMPLES) ===\n");
   return 0;
 }

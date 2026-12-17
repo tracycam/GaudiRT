@@ -186,13 +186,47 @@ int main(int argc, char** argv) {
   CHECK(grt_context_sync(ctx) == GRT_OK);
   CHECK(pin_count == 8);
   CHECK(memcmp(ps, pd, 4096u) == 0);
-  CHECK(grt_host_unregister_v2(hm_src) == GRT_OK);
+  // 8. v20007 contracts: grt_copy_h2d_batch_async_max_descs, prepare_op/commit_op/abort_op,
+  //    grt_host_unregister_v3 (immediate GRT_OK must not fire on_done), and grt_context_close_v2.
+  CHECK(grt_copy_h2d_batch_async_max_descs(NULL) == 0u);
+  const size_t max_descs = grt_copy_h2d_batch_async_max_descs(ctx);
+  CHECK(max_descs > 0u);
+  {
+    grt_buffer_t* b2 = NULL;
+    CHECK(grt_buffer_alloc(ctx, 4096u, &b2) == GRT_OK);
+    const grt_operand_span_t rd = {{base, 0ull, 0u, 0ll}, 256u};
+    const grt_operand_span_t wr = {{grt_buffer_addr(b2), 0ull, 0u, 0ll}, 256u};
+    grt_context_lock(ctx);
+    CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+    CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_ERR_INVALID_ARG);
+    grt_context_abort_op(ctx);
+    CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+    CHECK(grt_stream_edma_copy(ctx, wr.addr, rd.addr, 256u) == GRT_OK);
+    CHECK(grt_context_commit_op(ctx) == GRT_OK);
+    grt_context_unlock(ctx);
+    uint32_t tmp_out[64] = {0};
+    CHECK(grt_copy_d2h(ctx, tmp_out, grt_buffer_addr(b2), sizeof(tmp_out)) == GRT_OK);
+    CHECK(memcmp(tmp_out, ps, sizeof(tmp_out)) == 0);
+    grt_buffer_free(b2);
+  }
+  grt_context_t* retained = NULL;
+  CHECK(grt_context_retain(ctx, &retained) == GRT_OK);
+  uint32_t cs_ret = 0u;
+  CHECK(grt_context_close_v2(retained, &cs_ret) == GRT_OK);
+  CHECK(cs_ret == GRT_CLOSE_STATE_HANDLE_RELEASED_OPEN);
+  int unreg_cb_calls = 0;
+  CHECK(grt_host_unregister_v3(
+            hm_src, &unreg_cb_calls,
+            [](void* p, uint32_t) { ++(*static_cast<int*>(p)); }) == GRT_OK);
+  CHECK(unreg_cb_calls == 0);
   CHECK(grt_host_unregister_v2(NULL) == GRT_OK);
   grt_host_free_pinned(hm_dst);
 
   grt_buffer_free(buf);
   CHECK(grt_context_close(NULL) == GRT_OK);
-  CHECK(grt_context_close(ctx) == GRT_OK);
+  uint32_t cs_final = 0u;
+  CHECK(grt_context_close_v2(ctx, &cs_final) == GRT_OK);
+  CHECK(cs_final == GRT_CLOSE_STATE_CLOSED_CLEAN);
   printf("=== TEST 01 C-ABI CONTRACT PASSED ===\n");
   return 0;
 }
