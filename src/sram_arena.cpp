@@ -52,6 +52,14 @@ SramArena::SramArena(uint64_t base_addr, size_t capacity_bytes, uint64_t device_
   }
 }
 
+size_t SramArena::available_aligned(size_t alignment) const {
+  size_t aligned_off = 0u;
+  if (!compute_aligned_offset(base_, capacity_, offset_, alignment, aligned_off)) {
+    return 0u;
+  }
+  return capacity_ - aligned_off;
+}
+
 bool SramArena::can_fit(size_t bytes, size_t alignment) const {
   size_t aligned_off = 0u;
   if (!compute_aligned_offset(base_, capacity_, offset_, alignment, aligned_off)) {

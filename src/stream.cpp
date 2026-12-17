@@ -111,10 +111,11 @@ static_assert(std::is_nothrow_move_assignable_v<Buffer>,
 }  // namespace
 
 struct Stream::Impl {
+  // Declared first so the external Stream lease is released last, after all internal
+  // buffers, tickets, and hardware queue slots finish tearing down.
+  detail::DeviceLease external_lease;
   const Device& dev;
   std::shared_ptr<detail::DeviceLifetimeState> lifetime;
-  bool track_external = true;
-  bool tracked_external_acquired = false;
   StreamKind kind = StreamKind::Compute;
   uint32_t index = 0;
   int owned_slot = -1;
@@ -230,8 +231,8 @@ struct Stream::Impl {
     attached_comm_streams.clear();
   }
 
-  Impl(const Device& d, StreamKind k, uint32_t idx, bool external = true)
-      : dev(d), lifetime(d.impl().lifetime), track_external(external), kind(k), index(idx) {
+  Impl(const Device& d, StreamKind k, uint32_t idx)
+      : dev(d), lifetime(d.impl().lifetime), kind(k), index(idx) {
     inflight_tickets.reserve(512);
   }
 
@@ -251,8 +252,6 @@ struct Stream::Impl {
     pending_waits.clear();
     hbm_stage_buf.reset();
     auto& q = quarantine_slot.bundle();
-    BufferAccess::detach_external(ring_buf);
-    BufferAccess::detach_external(hbm_ring_buf);
     q.ring = std::move(ring_buf);
     q.hbm_ring = std::move(hbm_ring_buf);
     q.tickets = std::move(inflight_tickets);
@@ -277,10 +276,6 @@ struct Stream::Impl {
                    static_cast<unsigned long long>(lifetime->device_uid));
       owned_slot = -1;
       pending_waits.clear();
-      if (tracked_external_acquired) {
-        lifetime->release_external(detail::DeviceResourceKind::Stream);
-        tracked_external_acquired = false;
-      }
       return;
     }
     // Only release in-flight device buffers and the physical SCAL queue slot
@@ -330,10 +325,6 @@ struct Stream::Impl {
     if (compute_stream_counted) {
       dev.impl().static_cq.active_compute_streams.fetch_sub(1u, std::memory_order_acq_rel);
       compute_stream_counted = false;
-    }
-    if (tracked_external_acquired && lifetime) {
-      lifetime->release_external(detail::DeviceResourceKind::Stream);
-      tracked_external_acquired = false;
     }
   }
 
@@ -845,7 +836,7 @@ struct Stream::Impl {
                                                void (*flush_cb)(void*) = nullptr,
                                                void* flush_ctx = nullptr) {
     if (!ring_buf) {
-      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256, track_external);
+      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256, /*track_external=*/false);
       ring_head = 0;
     }
     return reserve_ring_slice_impl(
@@ -860,8 +851,8 @@ struct Stream::Impl {
     if (!hbm_ring_buf || !hbm_stage_buf) {
       detail::ensure_pair_initialized(
           hbm_ring_buf, hbm_stage_buf,
-          [&]() { return dev.impl().alloc_hbm_shared(kStreamHbmRingBytes, 256, track_external); },
-          [&]() { return dev.impl().alloc_host_pinned_internal(kStreamHbmRingBytes, track_external); });
+          [&]() { return dev.impl().alloc_hbm_shared(kStreamHbmRingBytes, 256, /*track_external=*/false); },
+          [&]() { return dev.impl().alloc_host_pinned_internal(kStreamHbmRingBytes, /*track_external=*/false); });
       hbm_ring_head = 0;
     }
     return reserve_ring_slice_impl(
@@ -1633,12 +1624,14 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
   resolve_stream_slot_and_names(kind, index, allow_internal, slot, stream_name,
                                 cg_name);
 
-  auto impl = std::make_shared<Stream::Impl>(dev, kind, index, track_external);
-  if (track_external && impl->lifetime) {
-    impl->lifetime->acquire_external(detail::DeviceResourceKind::Stream, "Stream::create");
-    impl->tracked_external_acquired = true;
-  } else {
-    dev.impl().require_open("Stream::create");
+  detail::DeviceLease lease(
+      dev.impl().lifetime,
+      track_external ? detail::DeviceResourceKind::Stream
+                     : detail::DeviceResourceKind::ActiveOp,
+      "Stream::create");
+  auto impl = std::make_shared<Stream::Impl>(dev, kind, index);
+  if (track_external) {
+    impl->external_lease = std::move(lease);
   }
   if (preacquired_lease != nullptr) {
     const auto [ps, pt] = preacquired_lease->transfer();
@@ -1837,14 +1830,17 @@ Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
 }
 
 Stream StreamInternalAccess::create_comm_stream(const Device& dev) {
-  dev.impl().require_open("Stream::create_comm_stream");
+  detail::DeviceLease op_guard(
+      dev.impl().lifetime, detail::DeviceResourceKind::ActiveOp, "Stream::create_comm_stream");
   const auto [slot, token] = dev.impl().acquire_first_free_comm_slot();
   SlotLease lease{&dev, slot, token};
   const uint32_t comm_idx = static_cast<uint32_t>(slot - 6);
   // Single ownership transfer: if create_stream_impl throws before transfer(), `lease`
   // releases `slot` once; after transfer(), `~Stream::Impl()` releases (or faults) it once.
+  // Comm owns the external Device lease, so its internal comm_stream is untracked.
   return Stream(create_stream_impl(dev, StreamKind::Comm, comm_idx,
-                                   /*allow_internal=*/true, &lease));
+                                   /*allow_internal=*/true, &lease,
+                                   /*track_external=*/false));
 }
 
 const Device& StreamInternalAccess::device(const Stream& s) {

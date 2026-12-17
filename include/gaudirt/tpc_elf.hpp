@@ -18,9 +18,12 @@ struct TpcKernelAccess;
 // device completion, so callers may destroy TpcKernel right after enqueue/compile.
 class TpcKernel {
  public:
-  TpcKernel() = default;
-  TpcKernel(TpcKernel&&) noexcept = default;
-  TpcKernel& operator=(TpcKernel&&) noexcept = default;
+  TpcKernel() noexcept;
+  ~TpcKernel() noexcept;
+  TpcKernel(const TpcKernel&) = delete;
+  TpcKernel& operator=(const TpcKernel&) = delete;
+  TpcKernel(TpcKernel&& other) noexcept;
+  TpcKernel& operator=(TpcKernel&& other) noexcept;
 
   static TpcKernel load(const Device& dev, const std::string& elf_path);
   static TpcKernel load_bytes(const Device& dev, const uint8_t* elf_bytes,
@@ -39,7 +42,9 @@ class TpcKernel {
 
  private:
   friend struct TpcKernelAccess;
+  void reset() noexcept;
   std::shared_ptr<Buffer> code_buf_;
+  std::shared_ptr<DeviceLifetimeState> lifetime_;
   uint64_t device_uid_ = 0;
   size_t code_size_ = 0;
   bool small_vlm_ = false;

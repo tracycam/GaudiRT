@@ -135,6 +135,10 @@ class SramArena {
   SramArena(uint64_t base_addr, size_t capacity_bytes);
 
   SramSlice alloc(size_t bytes, size_t alignment = 256);
+  // Returns the maximum byte count that can be allocated at the requested power-of-two
+  // `alignment` starting from the current physical address (`base_ + offset_`), or 0 if
+  // even the alignment padding exceeds `remaining()`.
+  size_t available_aligned(size_t alignment = 256) const;
   bool can_fit(size_t bytes, size_t alignment = 256) const;
   void reset() noexcept { offset_ = 0; }
   void restore(size_t mark);

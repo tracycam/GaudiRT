@@ -1412,7 +1412,7 @@ size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   const bool has_bias = has_addr(bias);
   const bool has_res  = has_addr(residual);
   const bool bias_f32 = (bias_dtype == DType::FP32);
-  const auto plan = detail::plan_block_fp8(M, N, K, sram.remaining() & ~size_t{255});
+  const auto plan = detail::plan_block_fp8(M, N, K, sram.available_aligned(256u));
   const uint32_t n_nb = div_ceil(N, block_n);
   const size_t x_bytes   = static_cast<size_t>(M) * K * 2u;
   const size_t w_bytes   = static_cast<size_t>(N) * K;
@@ -1530,7 +1530,7 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   if (add_res && !same_addr(residual, out)) stream.require_disjoint(out, out_bytes, residual, out_bytes);
 
   const auto [tile, slots, sc_off, acc_off, slot_bytes] =
-      detail::plan_fp8_linear(m, n, k, sram.remaining(), quantize);
+      detail::plan_fp8_linear(m, n, k, sram.available_aligned(256u), quantize);
   const size_t workspace = slots * slot_bytes;
   detail::SramReservation reservation(sram);
   const AddrRef base(sram.alloc(workspace, 256u));
@@ -1819,7 +1819,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
        TensorDesc::write(out_post, DType::FP32, {num_streams, num_tokens}),
        TensorDesc::write(out_comb, DType::FP32, {num_streams * num_streams, num_tokens})});
 
-  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  const size_t avail_sram = sram.available_aligned(256u) & ~size_t{255u};
   auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
 
   detail::SramReservation reservation(sram);
@@ -2280,7 +2280,7 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   const size_t probs_tok_bytes  = static_cast<size_t>(num_q_heads) * k_pad * 2u;
   const size_t tok_bytes = kv_tok_bytes + mask_tok_bytes + scores_tok_bytes + probs_tok_bytes;
 
-  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  const size_t avail_sram = sram.available_aligned(256u) & ~size_t{255u};
   if (tok_bytes > avail_sram) {
     throw std::runtime_error(
         "sparse_kv_attention_sram: single token working set exceeds remaining 48 MiB SRAM");
@@ -2701,7 +2701,7 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   }
 
   auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
-  const size_t avail_sram = sram.remaining() & ~size_t{255u};
+  const size_t avail_sram = sram.available_aligned(256u) & ~size_t{255u};
 
   // Pick optimal Q_BLK so K_PAD = align_up(Q_BLK + W - 1, 128) hits full MME height (M = Q_BLK * H_q)
   // while keeping 2-slot SRAM Ping-Pong well within 48 MiB SRAM.
@@ -3850,7 +3850,7 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
                     "paged_attention_dynamic_sram", "max_slots * num_kv_heads");
   check_tpc_dim_i32(static_cast<uint64_t>(max_blocks_per_seq) * page_size,
                     "paged_attention_dynamic_sram", "max_blocks_per_seq * page_size");
-  if (sram.remaining() < bucket_plan.sram_bytes_required) {
+  if (sram.available_aligned(256u) < bucket_plan.sram_bytes_required) {
     throw std::invalid_argument(
         "paged_attention_dynamic_sram: insufficient remaining SRAM for AttentionPlan");
   }
@@ -4006,7 +4006,7 @@ CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& 
     throw std::runtime_error(
         "CompiledAttention::compile_flash cannot be called while Stream is capturing");
   }
-  if (sram.remaining() < plan.sram_bytes_required) {
+  if (sram.available_aligned(256u) < plan.sram_bytes_required) {
     throw std::invalid_argument(
         "CompiledAttention::compile_flash: insufficient remaining SRAM for AttentionPlan");
   }
@@ -4060,7 +4060,7 @@ CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& 
   }
   check_tpc_dim_i32(static_cast<uint64_t>(max_slots) * cfg.num_kv_heads,
                     "CompiledAttention::compile_paged", "max_slots * num_kv_heads");
-  if (sram.remaining() < plan.sram_bytes_required) {
+  if (sram.available_aligned(256u) < plan.sram_bytes_required) {
     throw std::invalid_argument(
         "CompiledAttention::compile_paged: insufficient remaining SRAM for AttentionPlan");
   }
@@ -4121,7 +4121,7 @@ CompiledAttention CompiledAttention::compile_batch_paged(Stream& stream, KernelC
   }
   check_tpc_dim_i32(static_cast<uint64_t>(max_slots) * scfg.num_kv_heads,
                     "CompiledAttention::compile_batch_paged", "max_slots * num_kv_heads");
-  if (sram.remaining() < plan.max_sram_bytes_required) {
+  if (sram.available_aligned(256u) < plan.max_sram_bytes_required) {
     throw std::invalid_argument(
         "CompiledAttention::compile_batch_paged: insufficient remaining SRAM for BatchAttentionPlan");
   }
@@ -4367,7 +4367,7 @@ size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
   //   - rows >  256: prefer 2-slot Ping-Pong with largest tile_m <= min(512, ceil(rows/2))
   //                  that fits 2 disjoint slots in sram.remaining(); falls back to 1-slot tiled
   //                  only if 2 slots cannot fit even at tile_m=64.
-  const size_t avail = sram.remaining();
+  const size_t avail = sram.available_aligned(256u);
   uint32_t tile_m = 0u;
   bool use_ping_pong = false;
 

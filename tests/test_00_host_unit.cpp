@@ -3808,17 +3808,27 @@ int main() {
       {
         // Unaligned external arena base: returned physical addr must still satisfy alignment.
         SramArena u(0x1001ull, 4096u);
+        CHECK(u.available_aligned(256u) == 4096u - 255u);
         CHECK(u.can_fit(32u, 256u));
         const auto s = u.alloc(32u, 256u);
         CHECK(s.addr == 0x1100ull && (s.addr % 256u) == 0u);
         CHECK(u.used() == (0x1100u - 0x1001u) + 32u);
+        CHECK(u.available_aligned(256u) == 4096u - 511u);
         // Zero-byte alloc still aligns physical address.
         const auto z = u.alloc(0u, 256u);
         CHECK((z.addr % 256u) == 0u);
         // Tiny unaligned arena where no 256B-aligned address fits inside capacity.
         SramArena tiny(0x1001ull, 100u);
+        CHECK(tiny.available_aligned(256u) == 0u);
+        CHECK(!tiny.can_fit(0u, 256u));
         CHECK(!tiny.can_fit(1u, 256u));
         CHECK(expect_throw_f1([&] { (void)tiny.alloc(1u, 256u); }));
+        CHECK(expect_throw_f1([&] { (void)tiny.available_aligned(3u); }));
+        // Exact unaligned reproduction: base=4097, capacity=2048 -> pad=255 -> 1793 B usable.
+        SramArena repro(4097ull, 2048u);
+        CHECK(repro.available_aligned(256u) == 1793u);
+        CHECK(!repro.can_fit(2048u, 256u));
+        CHECK(repro.can_fit(1793u, 256u));
       }
       {
         // Alignment near SIZE_MAX must not overflow.
@@ -3896,56 +3906,82 @@ int main() {
         }));
       }
 
-      // 19d. DeviceLifetimeState: close() refusal/retry/idempotency + destroy() fatal skip.
+      // 19d. DeviceLifetimeState: close() refusal/retry/idempotency, DeviceLease,
+      //      ActiveOp exclusion, all resource kinds, and destroy() fatal skip.
       {
-        detail::DeviceLifetimeState st(42ull);
+        auto st = std::make_shared<detail::DeviceLifetimeState>(42ull);
         int teardown_calls = 0;
-        auto no_exempt = []() { return std::pair<size_t, size_t>{0u, 0u}; };
-        st.acquire_external(detail::DeviceResourceKind::Buffer, "buf");
-        st.acquire_external(detail::DeviceResourceKind::Stream, "str");
-        CHECK(expect_throw_f1([&] {
-          detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
-        }));
-        CHECK(teardown_calls == 0);
-        CHECK(st.alive.load() && st.accepting_new.load());
-        // Still accepts new resources while open after refused close.
-        st.acquire_external(detail::DeviceResourceKind::HostMapping, "hm");
-        st.release_external(detail::DeviceResourceKind::HostMapping);
-        st.release_external(detail::DeviceResourceKind::Buffer);
-        st.release_external(detail::DeviceResourceKind::Stream);
-        detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
-        CHECK(teardown_calls == 1 && !st.alive.load() && !st.accepting_new.load());
+        {
+          detail::DeviceLease b_lease(st, detail::DeviceResourceKind::Buffer, "buf");
+          detail::DeviceLease s_lease(st, detail::DeviceResourceKind::Stream, "str");
+          detail::DeviceLease k_lease(st, detail::DeviceResourceKind::TpcKernel, "kern");
+          detail::DeviceLease g_lease(st, detail::DeviceResourceKind::GraphExec, "graph");
+          detail::DeviceLease c_lease(st, detail::DeviceResourceKind::Comm, "comm");
+          detail::DeviceLease p_lease(st, detail::DeviceResourceKind::Profiler, "prof");
+          detail::DeviceLease op_lease(st, detail::DeviceResourceKind::ActiveOp, "copy_h2d");
+          // Move transfer preserves exact count (no double release).
+          detail::DeviceLease k_moved(std::move(k_lease));
+          CHECK(!k_lease && static_cast<bool>(k_moved));
+          CHECK(st->count(detail::DeviceResourceKind::TpcKernel) == 1u);
+          bool saw_all_fields = false;
+          try {
+            detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+          } catch (const std::runtime_error& e) {
+            const std::string msg(e.what());
+            saw_all_fields =
+                msg.find("buffers=1") != std::string::npos &&
+                msg.find("streams=1") != std::string::npos &&
+                msg.find("kernels=1") != std::string::npos &&
+                msg.find("graphs=1") != std::string::npos &&
+                msg.find("comms=1") != std::string::npos &&
+                msg.find("profilers=1") != std::string::npos &&
+                msg.find("active_ops=1") != std::string::npos;
+          }
+          CHECK(saw_all_fields);
+          CHECK(teardown_calls == 0 && st->alive.load() && st->accepting_new.load());
+          // Still accepts new resources while open after refused close.
+          st->acquire_external(detail::DeviceResourceKind::HostMapping, "hm");
+          st->release_external(detail::DeviceResourceKind::HostMapping);
+          // Even a sole ActiveOp lease (concurrent synchronous Device call) blocks close().
+          b_lease.reset();
+          s_lease.reset();
+          k_moved.reset();
+          g_lease.reset();
+          c_lease.reset();
+          p_lease.reset();
+          CHECK(expect_throw_f1([&] {
+            detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+          }));
+          CHECK(teardown_calls == 0 && st->alive.load() && st->accepting_new.load());
+        }
+        // Once all external leases drop (even if internal keepalive buffers remain in
+        // quarantine, which are untracked by construction), close() succeeds cleanly.
+        detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+        CHECK(teardown_calls == 1 && !st->alive.load() && !st->accepting_new.load());
         // Idempotent second close.
-        detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
+        detail::finalize_device_close(*st, [&] { ++teardown_calls; });
         CHECK(teardown_calls == 1);
         // Acquiring after close fails and does not leak count.
         CHECK(expect_throw_f1([&] {
-          st.acquire_external(detail::DeviceResourceKind::Buffer, "after");
+          st->acquire_external(detail::DeviceResourceKind::Buffer, "after");
         }));
-        CHECK(st.count(detail::DeviceResourceKind::Buffer) == 0u);
+        CHECK(st->count(detail::DeviceResourceKind::Buffer) == 0u);
+        CHECK(expect_throw_f1([&] {
+          detail::DeviceLease late(st, detail::DeviceResourceKind::ActiveOp, "late_op");
+        }));
+        CHECK(st->count(detail::DeviceResourceKind::ActiveOp) == 0u);
       }
       {
         // Destructor with leaked external handle skips teardown and marks alive=false.
         detail::DeviceLifetimeState st(43ull);
         int teardown_calls = 0;
-        st.acquire_external(detail::DeviceResourceKind::HostBuffer, "hb");
+        st.acquire_external(detail::DeviceResourceKind::Profiler, "prof");
         const bool clean = detail::finalize_device_destroy(
-            st, []() { return std::pair<size_t, size_t>{0u, 0u}; },
-            [&]() noexcept { ++teardown_calls; });
+            st, [&]() noexcept { ++teardown_calls; });
         CHECK(!clean && teardown_calls == 0 && !st.alive.load() && !st.accepting_new.load());
         // Dangling child release still decrements cleanly without calling teardown.
-        st.release_external(detail::DeviceResourceKind::HostBuffer);
-        CHECK(st.count(detail::DeviceResourceKind::HostBuffer) == 0u);
-      }
-      {
-        // Exempt quarantined buffers do not block close.
-        detail::DeviceLifetimeState st(44ull);
-        int teardown_calls = 0;
-        st.acquire_external(detail::DeviceResourceKind::Buffer, "qbuf");
-        detail::finalize_device_close(
-            st, []() { return std::pair<size_t, size_t>{1u, 0u}; },
-            [&] { ++teardown_calls; });
-        CHECK(teardown_calls == 1 && !st.alive.load());
+        st.release_external(detail::DeviceResourceKind::Profiler);
+        CHECK(st.count(detail::DeviceResourceKind::Profiler) == 0u);
       }
     }
 

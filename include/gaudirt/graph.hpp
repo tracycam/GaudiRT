@@ -198,9 +198,11 @@ class GraphExec {
  private:
   friend class Graph;
   friend class Stream;
-  explicit GraphExec(std::shared_ptr<Impl> impl);
+  explicit GraphExec(std::shared_ptr<Impl> impl,
+                     std::shared_ptr<DeviceLifetimeState> lifetime = nullptr);
   std::shared_ptr<Impl> shared_impl() const { return impl_; }
   std::shared_ptr<Impl> impl_;
+  std::shared_ptr<DeviceLifetimeState> lifetime_;
 };
 
 // Declarative bare-metal DAG builder with deterministic RAW/WAR/WAW Virtual SOB insertion.

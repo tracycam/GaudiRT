@@ -5,9 +5,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "gaudirt/gaudirt.hpp"
+#include "gaudirt/profiler.hpp"
 
 using namespace gaudirt;
 
@@ -299,6 +301,72 @@ int main(int argc, char** argv) {
     }
     printf("  PASS: Batched PDMA copy_h2d_batch/copy_d2h_batch (%zu xfers, 1 CG barrier) BIT-EXACT!\n",
            kNumXfers);
+  }
+
+  // Test 7: F1/F1.1 — memset_u32 4-byte alignment, strict Device::close() refusal/recovery/idempotency
+  {
+    auto d_chk = dev->alloc_hbm(256, 256);
+    auto expect_throw = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const std::exception&) {
+        return true;
+      }
+    };
+    if (!expect_throw([&] { dev->memset_u32(d_chk.dev_addr + 2u, 0u, 16u); }) ||
+        !expect_throw([&] { dev->memset_u32(d_chk.dev_addr, 0u, 6u); })) {
+      printf("  FAIL: memset_u32 accepted unaligned address or byte count\n");
+      return 1;
+    }
+    // Refuses close while Buffer + Stream (rx) remain live; Device stays open and usable.
+    if (!expect_throw([&] { dev->close(); }) || !dev->is_open()) {
+      printf("  FAIL: Device::close() did not refuse while external handles were active\n");
+      return 1;
+    }
+    dev->memset_u32(d_chk.dev_addr, 0xCAFEBABEu, 64u);
+    uint32_t word = 0u;
+    dev->copy_d2h(&word, d_chk.dev_addr, sizeof(word));
+    if (word != 0xCAFEBABEu) {
+      printf("  FAIL: Device unusable after refused close()\n");
+      return 1;
+    }
+    // Also verify StreamProfiler lease blocks close().
+    {
+      Stream cs = dev->create_stream(StreamKind::Compute, 0u);
+      StreamProfiler prof(*dev, cs);
+      d_chk.reset();
+      {
+        Stream drop_tx = std::move(tx);
+        Stream drop_rx = std::move(rx);
+      }
+      bool saw_prof = false;
+      try {
+        dev->close();
+      } catch (const std::runtime_error& e) {
+        saw_prof = std::string(e.what()).find("profilers=1") != std::string::npos;
+      }
+      if (!saw_prof || !dev->is_open()) {
+        printf("  FAIL: Device::close() did not report active StreamProfiler\n");
+        return 1;
+      }
+    }
+    // All external handles destroyed -> close() succeeds, is idempotent, and rejects new ops.
+    dev->close();
+    if (dev->is_open()) {
+      printf("  FAIL: Device still reports open after close()\n");
+      return 1;
+    }
+    dev->close();  // idempotent
+    uint64_t f = 0, t = 0;
+    if (!expect_throw([&] { (void)dev->alloc_hbm(256); }) ||
+        !expect_throw([&] { dev->mem_get_info(f, t); }) ||
+        !expect_throw([&] { (void)dev->sram_arena(); }) ||
+        !expect_throw([&] { dev->copy_h2d(0x1000, &word, sizeof(word)); })) {
+      printf("  FAIL: closed Device accepted post-close operation\n");
+      return 1;
+    }
+    printf("  PASS: F1/F1.1 memset_u32 alignment + strict Device::close() contract PASS!\n");
   }
 
   printf("=== TEST 01 PASSED ===\n");

@@ -258,6 +258,9 @@ struct Comm::Impl {
     uint32_t qpn = 0;
   };
 
+  // Declared first so the external Comm lease is released last, after comm_stream,
+  // internal buffers, and internal kernels finish tearing down.
+  detail::DeviceLease external_lease;
   const Device& dev;
   uint32_t rank = 0;
   uint32_t world_size = 2;
@@ -389,9 +392,10 @@ struct Comm::Impl {
   detail::RegisteredBufferTable reg_table;
   CommStats stats{};
 
-  Impl(const Device& d, uint32_t r, uint32_t ws,
+  Impl(detail::DeviceLease lease, const Device& d, uint32_t r, uint32_t ws,
        std::function<void(const void*, void*, size_t)> ag, Stream cs)
-      : dev(d),
+      : external_lease(std::move(lease)),
+        dev(d),
         rank(r),
         world_size(ws),
         oob_allgather(std::move(ag)),
@@ -427,57 +431,73 @@ struct Comm::Impl {
       }
       pending_p2p_batches.clear();
     }
-    // Only return GP SOBs/Monitor to the shared SyncPool, destroy QPs, and release
-    // rtr_dummy_buf after a verified clean drain. If draining fails (e.g. peer timeout),
-    // permanently isolate SOBs/Monitor/QPs/rtr_dummy_buf and fault the comm_stream slot
-    // (zero heap allocations, strictly noexcept) so no subsequent Comm on this Device
-    // can ever reuse hardware sync resources still targeted by in-flight work.
-    detail::finalize_stream_drain(
-        /*has_pending_work=*/true, "Comm",
-        [&]() {
-          comm_stream.sync();
-        },
-        [&]() noexcept {
-          try {
-            auto& tr = dev.impl().hbl_transport();
+    const auto& lt = external_lease.state();
+    const bool dev_alive = !lt || lt->alive.load(std::memory_order_acquire);
+    if (!dev_alive) {
+      std::fprintf(stderr,
+                   "[GaudiRT FATAL] ~Comm(uid=%llu) outlived owning Device; "
+                   "skipping drain and transport/sync-pool release to prevent use-after-free\n",
+                   static_cast<unsigned long long>(lt->device_uid));
+      gp_mon = {};
+      sob_base = {};
+      for (uint32_t p = 0u; p < world_size; ++p) {
+        for (int l = 0; l < peers[p].num_links; ++l) {
+          peers[p].links[static_cast<size_t>(l)] = {};
+        }
+      }
+    } else {
+      // Only return GP SOBs/Monitor to the shared SyncPool, destroy QPs, and release
+      // rtr_dummy_buf after a verified clean drain. If draining fails (e.g. peer timeout),
+      // permanently isolate SOBs/Monitor/QPs/rtr_dummy_buf and fault the comm_stream slot
+      // (zero heap allocations, strictly noexcept) so no subsequent Comm on this Device
+      // can ever reuse hardware sync resources still targeted by in-flight work.
+      detail::finalize_stream_drain(
+          /*has_pending_work=*/true, "Comm",
+          [&]() {
+            comm_stream.sync();
+          },
+          [&]() noexcept {
+            try {
+              auto& tr = dev.impl().hbl_transport();
+              for (uint32_t p = 0u; p < world_size; ++p) {
+                if (p == rank) continue;
+                for (int l = 0; l < peers[p].num_links; ++l) {
+                  tr.destroy_qp(peers[p].links[static_cast<size_t>(l)]);
+                }
+              }
+            } catch (...) {
+            }
+            try {
+              auto& sp = dev.impl().sync_pool();
+              if (gp_mon.valid()) {
+                sp.free_mon(gp_mon);
+                gp_mon = {};
+              }
+              if (sob_base.valid()) {
+                sp.free_sob(sob_base, kTotalSobCount);
+                sob_base = {};
+              }
+            } catch (...) {
+            }
+            rtr_dummy_buf.reset();
+            inbox_buf.reset();
+            reduce_scratch_bufs.clear();
+          },
+          [&]() noexcept {
+            gp_mon = {};
+            sob_base = {};
             for (uint32_t p = 0u; p < world_size; ++p) {
-              if (p == rank) continue;
               for (int l = 0; l < peers[p].num_links; ++l) {
-                tr.destroy_qp(peers[p].links[static_cast<size_t>(l)]);
+                peers[p].links[static_cast<size_t>(l)] = {};
               }
             }
-          } catch (...) {
-          }
-          try {
-            auto& sp = dev.impl().sync_pool();
-            if (gp_mon.valid()) {
-              sp.free_mon(gp_mon);
-              gp_mon = {};
-            }
-            if (sob_base.valid()) {
-              sp.free_sob(sob_base, kTotalSobCount);
-              sob_base = {};
-            }
-          } catch (...) {
-          }
-          rtr_dummy_buf.reset();
-          inbox_buf.reset();
-          reduce_scratch_bufs.clear();
-        },
-        [&]() noexcept {
-          gp_mon = {};
-          sob_base = {};
-          for (uint32_t p = 0u; p < world_size; ++p) {
-            for (int l = 0; l < peers[p].num_links; ++l) {
-              peers[p].links[static_cast<size_t>(l)] = {};
-            }
-          }
-          rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
-          rtr_quarantine_slot.bundle().hbm_ring = std::move(inbox_buf);
-          rtr_quarantine_slot.bundle().extra_bufs = std::move(reduce_scratch_bufs);
-          dev.impl().quarantine_stream(rtr_quarantine_slot);
-          StreamInternalAccess::fault_and_quarantine(comm_stream);
-        });
+            rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
+            rtr_quarantine_slot.bundle().hbm_ring = std::move(inbox_buf);
+            rtr_quarantine_slot.bundle().extra_bufs = std::move(reduce_scratch_bufs);
+            dev.impl().quarantine_stream(rtr_quarantine_slot);
+            StreamInternalAccess::fault_and_quarantine(comm_stream);
+          });
+    }
     if (shm_page) {
       ::munmap(shm_page, kShmVaBytes);
       shm_page = nullptr;
@@ -1033,7 +1053,8 @@ struct Comm::Impl {
         alloc_bytes = std::max(alloc_bytes, prev * 2u);
       }
     }
-    Buffer buf = dev.alloc_hbm(alloc_bytes, 256u);
+    Buffer buf = dev.impl().alloc_from_pool(
+        dev.impl().pool_hbm, alloc_bytes, 256u, /*track_external=*/false);
     RegBufExchange my_ex{buf.dev_addr, static_cast<uint64_t>(alloc_bytes)};
     std::vector<RegBufExchange> all_ex(world_size);
     oob_allgather(&my_ex, all_ex.data(), sizeof(RegBufExchange));
@@ -3999,9 +4020,11 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     throw std::invalid_argument("Comm::create: CommConfig::oob_allgather callback is required");
   }
 
+  detail::DeviceLease comm_lease(
+      dev.impl().lifetime, detail::DeviceResourceKind::Comm, "Comm::create");
   Stream cs = StreamInternalAccess::create_comm_stream(dev);
-  auto impl = std::make_shared<Impl>(dev, cfg.rank, cfg.world_size, cfg.oob_allgather,
-                                     std::move(cs));
+  auto impl = std::make_shared<Impl>(std::move(comm_lease), dev, cfg.rank, cfg.world_size,
+                                     cfg.oob_allgather, std::move(cs));
 
   // 1. Exchange module_ids across all ranks and verify distinct HLS2 module IDs in [0..7].
   const uint32_t my_mod = dev.props().module_id;
@@ -4042,24 +4065,26 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   auto& sp = dev.impl().sync_pool();
   impl->sob_base = sp.alloc_sob(detail::SyncDomain::NetworkDcore1, kTotalSobCount);
   impl->gp_mon = sp.alloc_mon(detail::SyncDomain::NetworkDcore1, 1u);
-  impl->rtr_dummy_buf = dev.alloc_hbm(64u, 256u);
+  impl->rtr_dummy_buf = dev.impl().alloc_from_pool(
+      dev.impl().pool_hbm, 64u, 256u, /*track_external=*/false);
   dev.memset_u32(impl->rtr_dummy_buf.dev_addr, 0u, 64u);
   const size_t inbox_bytes = kNumSyncSlots * (cfg.world_size - 1u) * kSmallArMaxBytes;
-  impl->inbox_buf = dev.alloc_hbm(inbox_bytes, 256u);
+  impl->inbox_buf = dev.impl().alloc_from_pool(
+      dev.impl().pool_hbm, inbox_bytes, 256u, /*track_external=*/false);
   dev.memset_u32(impl->inbox_buf.dev_addr, 0u, inbox_bytes);
   {
     const auto code_ip = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, true);
     const auto code_oop = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, false);
     const auto code_r2d_bf16 = detail::emit_comm_reduce_2d_vliw(DType::BF16, cfg.world_size);
     const auto code_r2d_fp32 = detail::emit_comm_reduce_2d_vliw(DType::FP32, cfg.world_size);
-    impl->small_ar_inplace_kern =
-        TpcKernel::load_raw_text(dev, code_ip.data(), code_ip.size(), /*small_vlm=*/true);
-    impl->small_ar_oop_kern =
-        TpcKernel::load_raw_text(dev, code_oop.data(), code_oop.size(), /*small_vlm=*/true);
-    impl->reduce_2d_bf16_kern =
-        TpcKernel::load_raw_text(dev, code_r2d_bf16.data(), code_r2d_bf16.size(), /*small_vlm=*/true);
-    impl->reduce_2d_fp32_kern =
-        TpcKernel::load_raw_text(dev, code_r2d_fp32.data(), code_r2d_fp32.size(), /*small_vlm=*/true);
+    impl->small_ar_inplace_kern = TpcKernelAccess::load_raw_text_internal(
+        dev, code_ip.data(), code_ip.size(), /*small_vlm=*/true);
+    impl->small_ar_oop_kern = TpcKernelAccess::load_raw_text_internal(
+        dev, code_oop.data(), code_oop.size(), /*small_vlm=*/true);
+    impl->reduce_2d_bf16_kern = TpcKernelAccess::load_raw_text_internal(
+        dev, code_r2d_bf16.data(), code_r2d_bf16.size(), /*small_vlm=*/true);
+    impl->reduce_2d_fp32_kern = TpcKernelAccess::load_raw_text_internal(
+        dev, code_r2d_fp32.data(), code_r2d_fp32.size(), /*small_vlm=*/true);
   }
 
   // Zero all 3 * kNumSyncSlots + 2 * kNumP2pSlots GP SOBs via scaleout_send ARC and sync once.

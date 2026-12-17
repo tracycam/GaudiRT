@@ -51,7 +51,11 @@ std::unique_ptr<Device> Device::open(uint32_t) {
   return std::unique_ptr<Device>(new Device(std::make_unique<Impl>()));
 }
 
-Buffer::~Buffer() = default;
+Buffer::~Buffer() noexcept = default;
+TpcKernel::TpcKernel() noexcept = default;
+TpcKernel::~TpcKernel() noexcept = default;
+TpcKernel::TpcKernel(TpcKernel&&) noexcept = default;
+TpcKernel& TpcKernel::operator=(TpcKernel&&) noexcept = default;
 
 TpcKernel TpcKernel::load(const Device&, const std::string& elf_path) {
   std::ifstream ifs(elf_path, std::ios::binary | std::ios::ate);
@@ -2099,17 +2103,27 @@ void test_indexing_plan() {
   using gaudirt::ops::detail::plan_topk;
   using gaudirt::DType;
   constexpr size_t mib = 1u << 20;
-  const auto p = plan_topk(25, 131072, 512, DType::FP32, 0, 48 * mib);
+  const auto p = plan_topk(25, 131072, 512, DType::FP32, 48 * mib);
   CHECK(p.batch == 24 && p.bytes == 48 * mib && p.launches == 12, "budget per SRAM batch");
-  const auto half = plan_topk(25, 131072, 512, DType::BF16, 0, 48 * mib);
+  const auto half = plan_topk(25, 131072, 512, DType::BF16, 48 * mib);
   CHECK(half.bytes == p.bytes && half.launches == p.launches, "BF16 shares 32-bit keys");
-  CHECK(!plan_topk(1, 131072, 512, DType::FP32, 0, 0).bytes, "stream without SRAM");
-  CHECK(!plan_topk(1, 131072, 512, DType::FP32, 4, 2 * mib).bytes, "alignment overhead");
-  CHECK(!plan_topk(1, 1u << 30, 512, DType::FP32, 0, SIZE_MAX).bytes, "index packing limit");
-  CHECK(!plan_topk(1, 131072, 1, DType::FP32, 0, 48 * mib).bytes, "one-pass reducer");
-  CHECK(!plan_topk(1, 16384, 4, DType::FP32, 0, 48 * mib).bytes, "short scan uses one launch");
-  CHECK(plan_topk(1, 131072, 4, DType::FP32, 0, 48 * mib).bytes, "wide scan amortizes the tree");
-  const auto odd = plan_topk(1, 131073, 32, DType::FP32, 0, 48 * mib);
+  CHECK(!plan_topk(1, 131072, 512, DType::FP32, 0).bytes, "stream without SRAM");
+  {
+    // Unaligned physical base: SramArena::available_aligned(256u) deducts physical padding.
+    gaudirt::SramArena arena(0x100000ull, 2 * mib + 4);
+    (void)arena.alloc(4, 1);
+    CHECK(arena.available_aligned(256u) < 2 * mib, "nonzero mark reduces aligned availability");
+    CHECK(!plan_topk(1, 131072, 512, DType::FP32, arena.available_aligned(256u)).bytes,
+          "alignment overhead");
+    gaudirt::SramArena unal_base(4097ull, 2 * mib);
+    CHECK(!plan_topk(1, 131072, 512, DType::FP32, unal_base.available_aligned(256u)).bytes,
+          "unaligned physical base prevents OOM plan");
+  }
+  CHECK(!plan_topk(1, 1u << 30, 512, DType::FP32, SIZE_MAX).bytes, "index packing limit");
+  CHECK(!plan_topk(1, 131072, 1, DType::FP32, 48 * mib).bytes, "one-pass reducer");
+  CHECK(!plan_topk(1, 16384, 4, DType::FP32, 48 * mib).bytes, "short scan uses one launch");
+  CHECK(plan_topk(1, 131072, 4, DType::FP32, 48 * mib).bytes, "wide scan amortizes the tree");
+  const auto odd = plan_topk(1, 131073, 32, DType::FP32, 48 * mib);
   CHECK(odd.leaves == 2049 && odd.capacity == 64 && odd.launches == 13,
         "small-k merge with odd leaf tail");
 }
@@ -2136,44 +2150,60 @@ void test_streaming_plans() {
 
   // 2. scan_last_dim plan: multi-block SRAM split for long narrow rows + fallback without SRAM
   {
-    const auto long1 = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 0u, 48u * mib);
+    const auto long1 = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 48u * mib);
     CHECK(long1.use_multiblock && long1.num_blocks == 24u && (long1.blk_cols % 64u) == 0u &&
               long1.sram_bytes == 24u * 256u,
           "1x131072 FP32 scan splits into 24 SRAM blocks");
-    const auto long_i64 = plan_scan_last_dim(4u, 32768u, DType::INT32, true, true, 0u, 48u * mib);
+    const auto long_i64 = plan_scan_last_dim(4u, 32768u, DType::INT32, true, true, 48u * mib);
     CHECK(long_i64.use_multiblock && long_i64.num_blocks * 4u <= 24u &&
               (long_i64.blk_cols % 64u) == 0u,
           "4x32768 INT64 scan splits across 24 cores");
-    const auto nosram = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 0u, 0u);
+    const auto nosram = plan_scan_last_dim(1u, 131072u, DType::FP32, false, true, 0u);
     CHECK(!nosram.use_multiblock && nosram.sram_bytes == 0u, "zero SRAM falls back to single-pass");
-    const auto many_rows = plan_scan_last_dim(64u, 131072u, DType::BF16, false, true, 0u, 48u * mib);
+    const auto many_rows = plan_scan_last_dim(64u, 131072u, DType::BF16, false, true, 48u * mib);
     CHECK(!many_rows.use_multiblock && many_rows.row_mult == 1u, "64 rows uses 1-pass row-parallel");
-    const auto unal = plan_scan_last_dim(1u, 131072u, DType::FP32, false, false, 0u, 48u * mib);
+    const auto unal = plan_scan_last_dim(1u, 131072u, DType::FP32, false, false, 48u * mib);
     CHECK(!unal.use_multiblock && unal.row_mult == 1u, "unaligned output stays single-pass");
+    // Exact unaligned-base SramArena agreement: base=4097, bytes=2048 cannot fit 2048 B aligned.
+    gaudirt::SramArena unal_scan(4097ull, 2048u);
+    const auto p_unal = plan_scan_last_dim(
+        1u, 4096u, DType::FP32, false, true, unal_scan.available_aligned(256u));
+    CHECK(!p_unal.use_multiblock && p_unal.sram_bytes == 0u,
+          "unaligned SramArena(4097, 2048) agrees with can_fit(2048, 256)==false");
+    gaudirt::SramArena al_scan(4096ull, 2048u);
+    const auto p_al = plan_scan_last_dim(
+        1u, 4096u, DType::FP32, false, true, al_scan.available_aligned(256u));
+    CHECK(p_al.use_multiblock && p_al.sram_bytes == 2048u && al_scan.can_fit(p_al.sram_bytes, 256u),
+          "aligned SramArena(4096, 2048) fits 2048 B scan workspace");
   }
 
   // 3. reduce_axis plan: comm reduce (outer=1, P=8, inner=65536), long last-axis, narrow non-last axis
   {
     // ProcessGroupGaudi allreduce/reduce_scatter reduction: [1, 8, 65536] INT64
-    const auto pg = plan_reduce_axis(1u, 8u, 65536u, DType::INT32, true, true, 0u, 48u * mib);
+    const auto pg = plan_reduce_axis(1u, 8u, 65536u, DType::INT32, true, true, 48u * mib);
     CHECK(pg.mode == 0u && !pg.use_two_stage && pg.inner_blocks == 1024u && pg.outer_group == 1u,
           "comm dim=0 reduction is 1-stage 24-core");
     // Long single-row last-axis reduction: [1, 131072, 1] BF16 -> 2-stage SRAM 24 parts
-    const auto last1 = plan_reduce_axis(1u, 131072u, 1u, DType::BF16, false, true, 0u, 48u * mib);
+    const auto last1 = plan_reduce_axis(1u, 131072u, 1u, DType::BF16, false, true, 48u * mib);
     CHECK(last1.mode == 1u && last1.use_two_stage && last1.num_parts == 24u &&
               (last1.part_len % 128u) == 0u && last1.sram_bytes == 24u * 256u,
           "1x131072 BF16 last-axis reduction uses 24 SRAM parts");
+    // Unaligned-base agreement for reduce_axis (24 * 256 = 6144 B).
+    gaudirt::SramArena unal_red(4097ull, 6144u);
+    CHECK(!plan_reduce_axis(1u, 131072u, 1u, DType::BF16, false, true,
+                            unal_red.available_aligned(256u)).use_two_stage,
+          "unaligned SramArena(4097, 6144) rejects 6144 B reduce workspace");
     // Narrow non-last axis: [2, 4096, 64] FP32 -> io_units=2 < 24 -> 2-stage SRAM 12 parts
-    const auto narrow = plan_reduce_axis(2u, 4096u, 64u, DType::FP32, false, true, 0u, 48u * mib);
+    const auto narrow = plan_reduce_axis(2u, 4096u, 64u, DType::FP32, false, true, 48u * mib);
     CHECK(narrow.mode == 0u && narrow.use_two_stage && narrow.num_parts == 12u &&
               narrow.inner_pad == 64u && (narrow.inner_blocks * narrow.num_parts * 2u) <= kStreamingNumTpcCores,
           "2x4096x64 FP32 uses 2-stage SRAM with <=24 boxes");
     // Verify <=24 box invariant on Stage 1 across odd outer/inner combos
-    const auto odd_m0 = plan_reduce_axis(32u, 4096u, 3u, DType::FP32, false, true, 0u, 48u * mib);
+    const auto odd_m0 = plan_reduce_axis(32u, 4096u, 3u, DType::FP32, false, true, 48u * mib);
     CHECK(odd_m0.mode == 0u && !odd_m0.use_two_stage && odd_m0.outer_group == 64u,
           "32x4096x3 respects 24-box limit and 256B outer_group");
     // Zero SRAM fallback
-    const auto ns = plan_reduce_axis(1u, 131072u, 1u, DType::FP32, false, true, 0u, 0u);
+    const auto ns = plan_reduce_axis(1u, 131072u, 1u, DType::FP32, false, true, 0u);
     CHECK(!ns.use_two_stage && ns.sram_bytes == 0u, "zero SRAM falls back to 1-stage");
   }
 
@@ -2181,18 +2211,22 @@ void test_streaming_plans() {
   {
     using gaudirt::ops::detail::plan_row_topk_dynamic;
     const auto p_unsort = plan_row_topk_dynamic(
-        1u, 16384u, 2048u, false, false, true, 0u, 48u * mib);
+        1u, 16384u, 2048u, false, false, true, 48u * mib);
     CHECK(p_unsort.num_splits == 2u && p_unsort.k_aligned == 2048u &&
               p_unsort.sram_bytes == 2u * 2048u * 4u * 2u,
           "FP32 unsorted B=1 16K k=2048 caps splits to 2 for single-pass Stage-2 merge");
+    gaudirt::SramArena unal_dyn(4097ull, p_unsort.sram_bytes);
+    CHECK(plan_row_topk_dynamic(1u, 16384u, 2048u, false, false, true,
+                                unal_dyn.available_aligned(256u)).num_splits == 1u,
+          "unaligned SramArena rejects exact-sized row_topk_dynamic workspace");
 
     const auto p_sort = plan_row_topk_dynamic(
-        1u, 16384u, 2048u, false, true, true, 0u, 48u * mib);
+        1u, 16384u, 2048u, false, true, true, 48u * mib);
     CHECK(p_sort.num_splits == 1u && p_sort.sram_bytes == 0u,
           "sorted row_topk_dynamic stays single-stage");
 
     const auto p_bf16 = plan_row_topk_dynamic(
-        1u, 16384u, 512u, true, false, true, 0u, 48u * mib);
+        1u, 16384u, 512u, true, false, true, 48u * mib);
     CHECK(p_bf16.num_splits == 1u && p_bf16.sram_bytes == 0u,
           "BF16 row_topk_dynamic stays single-stage");
   }
@@ -2202,7 +2236,7 @@ void test_streaming_plans() {
     using gaudirt::ops::detail::plan_paged_score_topk;
     // B=1 128K: 2-slot double-buffered 32K tiles (only 4 tiles, 1 pred line, 24 splits).
     const auto m1 = plan_paged_score_topk(
-        1u, 32u, 128u, 131072u, 512u, 8u, 16384u, true, true, 0u, 48u * mib);
+        1u, 32u, 128u, 131072u, 512u, 8u, 16384u, true, true, 48u * mib);
     CHECK(m1.supported && m1.batch_chunk == 1u && m1.tile_k == 32768u && m1.num_tiles == 4u &&
               m1.num_slots == 2u && m1.num_splits == 24u && m1.num_pred_lines == 1u &&
               m1.sram_bytes <= 48u * mib,
@@ -2211,7 +2245,7 @@ void test_streaming_plans() {
     // B=16 128K dynamic: switches to 1-slot larger tile_k (<= 20 tiles) with active-row
     // compaction + 5 mutually exclusive MME buckets {1,2,4,8,16} and O(batch * k) online Top-K SRAM.
     const auto m16 = plan_paged_score_topk(
-        16u, 32u, 128u, 131072u, 512u, 0u, 0u, true, true, 0u, 48u * mib);
+        16u, 32u, 128u, 131072u, 512u, 0u, 0u, true, true, 48u * mib);
     CHECK(m16.supported && m16.use_compact && m16.batch_chunk == 16u && m16.num_tiles <= 20u &&
               m16.num_buckets == 5u && m16.b_buckets[0] == 1u && m16.b_buckets[4] == 16u &&
               m16.num_splits == 1u && m16.num_pred_lines <= 12u && m16.sram_bytes <= 48u * mib,
@@ -2219,18 +2253,24 @@ void test_streaming_plans() {
 
     // B=16 16K bounded: 2-slot double-buffered (<= 6 tiles).
     const auto m16k = plan_paged_score_topk(
-        16u, 32u, 128u, 16384u, 512u, 0u, 0u, true, true, 0u, 48u * mib);
+        16u, 32u, 128u, 16384u, 512u, 0u, 0u, true, true, 48u * mib);
     CHECK(m16k.supported && m16k.num_slots == 2u && m16k.num_tiles <= 6u &&
               m16k.sram_bytes <= 48u * mib,
           "B=16 16K uses 2-slot SRAM double-buffering");
 
     // Unaligned multi-row block_max still stays on the SINGLE unified MME trunk (row-grouped bmax).
     const auto mun = plan_paged_score_topk(
-        4u, 32u, 128u, 800u, 256u, 8u, 100u, true, true, 0u, 48u * mib);
+        4u, 32u, 128u, 800u, 256u, 8u, 100u, true, true, 48u * mib);
     CHECK(mun.supported && mun.force_row_grouped_bmax && mun.num_splits == 1u &&
               mun.max_tile_splits == 1u && mun.max_compact_merge_rows == 0u &&
               mun.part_vals_bytes == 0u,
           "unaligned multi-row block_max uses unified MME trunk with zero split scratch");
+    // Unaligned SramArena agreement: plan returned for exact unaligned arena must always fit.
+    gaudirt::SramArena unal_ps(4097ull, mun.sram_bytes);
+    const auto mun_unal = plan_paged_score_topk(
+        4u, 32u, 128u, 800u, 256u, 8u, 100u, true, true, unal_ps.available_aligned(256u));
+    CHECK(!mun_unal.supported || unal_ps.can_fit(mun_unal.sram_bytes, 256u),
+          "plan_paged_score_topk never exceeds unaligned SramArena::can_fit");
 
     // Single-source-of-truth paged-score split invariants (shared with paged_score_pred_prep.c):
     //   act == 12 gets 2 splits (12*2 == 24 cores), act == 13 gets 1 split, >=2x prune ratio enforced.
@@ -2250,14 +2290,14 @@ void test_streaming_plans() {
     CHECK(detail::compute_paged_score_max_tile_splits(8192u, 128u, 512u, true) == 1u,
           "force_row_grouped_bmax forces max_tile_splits == 1");
     const auto m_uncal = plan_paged_score_topk(
-        12u, 24u, 96u, 32768u, 256u, 16u, 2048u, true, true, 0u, 48u * mib);
+        12u, 24u, 96u, 32768u, 256u, 16u, 2048u, true, true, 48u * mib);
     CHECK(m_uncal.supported && m_uncal.use_compact && m_uncal.max_tile_splits >= 2u &&
               m_uncal.max_compact_merge_rows == 12u && m_uncal.part_vals_bytes > 0u,
           "uncalibrated B=12 H=24 D=96 K=256 BS=16 compact plan allocates <=12 merge rows");
 
     // Extreme B=4096 H=64 D=256 micro-batches cleanly inside 48 MiB SRAM with zero fallback path.
     const auto mbig = plan_paged_score_topk(
-        4096u, 64u, 256u, 131072u, 512u, 0u, 0u, false, true, 0u, 48u * mib);
+        4096u, 64u, 256u, 131072u, 512u, 0u, 0u, false, true, 48u * mib);
     CHECK(mbig.supported && mbig.batch_chunk < 4096u && mbig.sram_bytes <= 48u * mib,
           "huge batch micro-slices cleanly on unified MME trunk");
 
@@ -2265,7 +2305,7 @@ void test_streaming_plans() {
     // overflows SRAM due to huge `num_tiles` pred/meta overhead, while larger `units` fits!
     // Exact reverse scan MUST find the feasible larger `units` instead of failing binary search.
     const auto m_nonmono = plan_paged_score_topk(
-        1u, 1u, 64u, 524288u, 16u, 64u, 8192u, false, true, 0u, 6u * mib);
+        1u, 1u, 64u, 524288u, 16u, 64u, 8192u, false, true, 6u * mib);
     CHECK(m_nonmono.supported && m_nonmono.sram_bytes <= 6u * mib,
           "non-monotonic SRAM budget finds feasible larger tile_k instead of binary-search failure");
   }

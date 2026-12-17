@@ -1051,9 +1051,7 @@ int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
   GRT_OP_TRY(ctx, "grt_op_moe_routed_experts")
   if (!cfg) throw std::invalid_argument("grt_op_moe_routed_experts: null cfg");
   auto& sram = sram_locked(ctx);
-  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
-  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
-  const auto plan = gaudirt::ops::MoePlan::plan(to_moe_cfg(*cfg), aligned_rem);
+  const auto plan = gaudirt::ops::MoePlan::plan(to_moe_cfg(*cfg), sram.available_aligned(256u));
   gaudirt::ops::moe_routed_experts(
       stream_locked(ctx), cache_locked(ctx), sram, plan,
       to_addr_ref(x_bf16), to_addr_ref(topk_ids), to_addr_ref(topk_weights),
@@ -1074,9 +1072,7 @@ int32_t grt_op_moe_block(grt_context_t* ctx,
   GRT_OP_TRY(ctx, "grt_op_moe_block")
   if (!cfg) throw std::invalid_argument("grt_op_moe_block: null cfg");
   auto& sram = sram_locked(ctx);
-  const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
-  const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
-  const auto plan = gaudirt::ops::MoePlan::plan(to_moe_cfg(*cfg), aligned_rem);
+  const auto plan = gaudirt::ops::MoePlan::plan(to_moe_cfg(*cfg), sram.available_aligned(256u));
   gaudirt::ops::moe_block(
       stream_locked(ctx), cache_locked(ctx), sram, plan,
       to_addr_ref(x_bf16), to_addr_ref(w_router_bf16), to_addr_ref(correction_bias),
@@ -1167,7 +1163,7 @@ int32_t grt_op_paged_attention_dynamic_sram(grt_context_t* ctx,
   ac.kv_layout = to_kv_layout(cfg->kv_layout);
   ac.out_layout = to_kv_layout(cfg->out_layout);
   auto& sram = sram_locked(ctx);
-  const auto plan = gaudirt::ops::AttentionPlan::plan_auto(ac, sram.remaining());
+  const auto plan = gaudirt::ops::AttentionPlan::plan_auto(ac, sram.available_aligned(256u));
   gaudirt::ops::paged_attention_dynamic_sram(
       stream_locked(ctx), cache_locked(ctx), sram, plan, batch_size,
       to_addr_ref(q_packed), to_addr_ref(k_cache), to_addr_ref(v_cache),
@@ -1401,7 +1397,7 @@ int32_t grt_op_delta_rule_prefill_wy(grt_context_t* ctx,
   if (!cfg) throw std::invalid_argument("grt_op_delta_rule_prefill_wy: null cfg");
   auto& sram = sram_locked(ctx);
   const auto plan = gaudirt::ops::DeltaRulePlan::plan(
-      to_delta_cfg(*cfg), num_tokens, batch_size, sram.remaining());
+      to_delta_cfg(*cfg), num_tokens, batch_size, sram.available_aligned(256u));
   gaudirt::ops::delta_rule_prefill_wy(
       stream_locked(ctx), cache_locked(ctx), sram, plan,
       to_addr_ref(q), to_addr_ref(k), to_addr_ref(v),

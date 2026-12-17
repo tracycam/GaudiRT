@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "gaudirt/device.hpp"
@@ -716,6 +718,147 @@ int main(int argc, char** argv) {
     dev->copy_d2h(hout.data(), out_b.dev_addr, elems * 4u);
     for (float v : hout) REQUIRE(std::fabs(v - 2.5f * 97.0f) < 1e-3f);
     std::printf("[Test 5] Pitfall #35 4 GiB boundary straddle (Static-CQ + Dynamic-WD) PASS\n");
+  }
+
+  // =========================================================================
+  // Test 6: F2 — Dual-stream compute0 || compute1 Static-CQ serialization
+  //         Both interleaved sequential and concurrent 2-thread submissions of
+  //         predicated Static-CQ graphs onto independent compute streams share
+  //         the Device-owned StaticCqResource (cmpt_stream_index=3, FENCE3)
+  //         via on-device Long SO handoff without corrupting each other.
+  // =========================================================================
+  {
+    Stream s1 = dev->create_stream(StreamKind::Compute, 1u);
+    const uint32_t elems = 64u * 24u;
+    const size_t bytes = elems * sizeof(float);
+    Buffer in0 = dev->alloc_hbm(bytes, 256u);
+    Buffer out0 = dev->alloc_hbm(bytes, 256u);
+    Buffer in1 = dev->alloc_hbm(bytes, 256u);
+    Buffer out1 = dev->alloc_hbm(bytes, 256u);
+    Buffer pred0 = dev->alloc_hbm(256u, 256u);
+    Buffer pred1 = dev->alloc_hbm(256u, 256u);
+    std::vector<float> hin0(elems, 1.5f), hin1(elems, 2.0f);
+    dev->copy_h2d(in0.dev_addr, hin0.data(), bytes);
+    dev->copy_h2d(in1.dev_addr, hin1.data(), bytes);
+
+    auto build_pred_graph = [&](Stream& st, uint64_t in_a, uint64_t out_a,
+                                uint64_t pred_a, float scale) -> GraphExec {
+      st.begin_capture();
+      for (uint32_t rep = 0u; rep < 4u; ++rep) {
+        TpcLaunchParams lp{};
+        lp.grid = {1u, 24u, 1u, 1u, 1u};
+        lp.box = {1u, 1u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg::f32(scale + static_cast<float>(rep))};
+        lp.predicate = PredicateRef(pred_a, 3u);
+        st.tpc(k_scale, {TensorDesc::read(in_a, DType::FP32, {64u, 24u}),
+                         TensorDesc::write(out_a, DType::FP32, {64u, 24u})}, lp);
+      }
+      return st.end_capture();
+    };
+
+    // 6a. Interleaved sequential launches across compute0 and compute1 (ON/OFF toggling).
+    GraphExec g0 = build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 3.0f);
+    GraphExec g1 = build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 11.0f);
+    for (uint32_t round = 0u; round < 12u; ++round) {
+      const bool on0 = (round % 2u) == 0u;
+      const bool on1 = (round % 3u) != 0u;
+      const float sentinel0 = -10.0f - static_cast<float>(round);
+      const float sentinel1 = -100.0f - static_cast<float>(round);
+      std::vector<float> init0(elems, sentinel0), init1(elems, sentinel1);
+      dev->copy_h2d(out0.dev_addr, init0.data(), bytes);
+      dev->copy_h2d(out1.dev_addr, init1.data(), bytes);
+      write_pred_line(pred0, {{3u, on0 ? 1 : 0}});
+      write_pred_line(pred1, {{3u, on1 ? 1 : 0}});
+      g0.launch(s);
+      g1.launch(s1);
+      s.sync();
+      s1.sync();
+      std::vector<float> ho0(elems, 0.0f), ho1(elems, 0.0f);
+      dev->copy_d2h(ho0.data(), out0.dev_addr, bytes);
+      dev->copy_d2h(ho1.data(), out1.dev_addr, bytes);
+      const float exp0 = on0 ? (1.5f * 6.0f) : sentinel0;
+      const float exp1 = on1 ? (2.0f * 14.0f) : sentinel1;
+      for (float v : ho0) REQUIRE(std::fabs(v - exp0) < 1e-3f);
+      for (float v : ho1) REQUIRE(std::fabs(v - exp1) < 1e-3f);
+    }
+
+    // 6b. Concurrent 2-thread contention with distinct graphs and varying values.
+    std::array<GraphExec, 4> gs0{
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 2.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 5.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 8.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 12.0f),
+    };
+    std::array<GraphExec, 4> gs1{
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 17.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 21.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 25.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 29.0f),
+    };
+    const float scales0[4] = {5.0f, 8.0f, 11.0f, 15.0f};
+    const float scales1[4] = {20.0f, 24.0f, 28.0f, 32.0f};
+    write_pred_line(pred0, {{3u, 1}});
+    write_pred_line(pred1, {{3u, 1}});
+    bool ok0 = false, ok1 = false;
+    std::string err0, err1;
+    std::thread t0([&]() {
+      try {
+        std::vector<float> ho(elems, 0.0f);
+        for (uint32_t r = 0u; r < 16u; ++r) {
+          gs0[r & 3u].launch(s);
+          s.sync();
+          dev->copy_d2h(ho.data(), out0.dev_addr, bytes);
+          const float exp = 1.5f * scales0[r & 3u];
+          for (float v : ho) {
+            if (std::fabs(v - exp) >= 1e-3f) {
+              throw std::runtime_error("compute0 mismatch");
+            }
+          }
+        }
+        ok0 = true;
+      } catch (const std::exception& e) {
+        err0 = e.what();
+      }
+    });
+    std::thread t1([&]() {
+      try {
+        std::vector<float> ho(elems, 0.0f);
+        for (uint32_t r = 0u; r < 16u; ++r) {
+          gs1[r & 3u].launch(s1);
+          s1.sync();
+          dev->copy_d2h(ho.data(), out1.dev_addr, bytes);
+          const float exp = 2.0f * scales1[r & 3u];
+          for (float v : ho) {
+            if (std::fabs(v - exp) >= 1e-3f) {
+              throw std::runtime_error("compute1 mismatch");
+            }
+          }
+        }
+        ok1 = true;
+      } catch (const std::exception& e) {
+        err1 = e.what();
+      }
+    });
+    t0.join();
+    t1.join();
+    if (!ok0) std::fprintf(stderr, "compute0 thread failed: %s\n", err0.c_str());
+    if (!ok1) std::fprintf(stderr, "compute1 thread failed: %s\n", err1.c_str());
+    REQUIRE(ok0 && ok1);
+
+    // 6c. Device::close() refuses while external handles remain live and reports kernel/graph/stream/buffer.
+    bool refused_with_counts = false;
+    try {
+      dev->close();
+    } catch (const std::runtime_error& e) {
+      const std::string msg(e.what());
+      refused_with_counts =
+          msg.find("streams=") != std::string::npos &&
+          msg.find("kernels=") != std::string::npos &&
+          msg.find("graphs=") != std::string::npos &&
+          msg.find("buffers=") != std::string::npos;
+    }
+    REQUIRE(refused_with_counts && dev->is_open());
+    std::printf("[Test 6] Dual-stream compute0 || compute1 Static-CQ serialization (interleaved + 2-thread) PASS\n");
   }
 
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");

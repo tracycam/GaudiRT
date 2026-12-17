@@ -52,15 +52,6 @@ struct BufferAccess {
     b.tracked_external_ = external;
     b.lifetime_ = std::move(lt);
   }
-  static void detach_external(Buffer& b) noexcept {
-    if (b.tracked_external_ && b.lifetime_) {
-      b.lifetime_->release_external(detail::DeviceResourceKind::Buffer);
-      b.tracked_external_ = false;
-    }
-  }
-  static bool is_tracked_external(const Buffer& b) noexcept {
-    return b.tracked_external_ && b.handle_ != nullptr;
-  }
 };
 
 struct HostBufferAccess {
@@ -90,6 +81,8 @@ struct TpcKernelAccess {
   static uint64_t device_uid(const TpcKernel& k) {
     return k.device_uid_;
   }
+  static TpcKernel load_raw_text_internal(const Device& dev, const uint8_t* text_bytes,
+                                          size_t text_size, bool small_vlm = false);
 };
 
 enum class CommOpKind : uint8_t {
@@ -231,7 +224,7 @@ struct GraphStep {
 
 struct StreamInternalAccess {
   static Stream create_internal(const Device& dev, StreamKind kind, uint32_t index,
-                                bool track_external = true);
+                                bool track_external = false);
   static Stream create_comm_stream(const Device& dev);
   static const Device& device(const Stream& s);
   static void emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_t data);
@@ -544,20 +537,19 @@ struct Device::Impl {
   bool is_open() const noexcept;
   void close();
   bool destroy_noexcept() noexcept;
-  std::pair<size_t, size_t> count_quarantined_external_resources() const noexcept;
   void teardown_locked() noexcept;
 
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
-                         size_t alignment, bool track_external = true) const;
+                         size_t alignment, bool track_external = false) const;
   Buffer alloc_from_pool_within_4g(scal_pool_handle_t pool, size_t bytes,
-                                   size_t alignment, bool track_external = true) const;
+                                   size_t alignment, bool track_external = false) const;
   Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256,
-                             bool track_external = true) const;
+                             bool track_external = false) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256,
-                          bool track_external = true) const;
+                          bool track_external = false) const;
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256,
-                           bool track_external = true) const;
-  HostBuffer alloc_host_pinned_internal(size_t bytes, bool track_external) const;
+                           bool track_external = false) const;
+  HostBuffer alloc_host_pinned_internal(size_t bytes, bool track_external = false) const;
   Stream& get_sys_tx(const Device& dev) const;
   Stream& get_sys_rx(const Device& dev) const;
   HostBuffer& get_dma_stage(const Device& dev) const;

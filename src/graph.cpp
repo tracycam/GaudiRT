@@ -2360,7 +2360,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           out.patched_blob_bytes += sub.mme_code_cpu.size();
         }
       }
-      auto stage = dev.alloc_host_pinned(stage_sz);
+      auto stage = dev.impl().alloc_host_pinned_internal(stage_sz, /*track_external=*/false);
       auto* sptr = static_cast<uint8_t*>(stage.host_ptr);
       for (size_t c = 0u; c < sub.chunks.size(); ++c) {
         if (sub.chunks[c].has_tpc) {
@@ -3675,7 +3675,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   }
 
   const size_t stage_sz = hbm_imm_total + edma_shared_sz + wd_sz + ecb_sz;
-  auto stage = dev.alloc_host_pinned(stage_sz);
+  auto stage = dev.impl().alloc_host_pinned_internal(stage_sz, /*track_external=*/false);
   std::memset(stage.host_ptr, 0, stage_sz);
   auto* stage_u8 = static_cast<uint8_t*>(stage.host_ptr);
   for (size_t e = 0; e < detail::kNumEngineBlobDomains; ++e) {
@@ -3766,6 +3766,8 @@ GraphExec Graph::compile(const Device& dev) const {
   if (empty()) {
     throw std::invalid_argument("Cannot compile an empty Graph");
   }
+  detail::DeviceLease graph_lease(
+      dev.impl().lifetime, detail::DeviceResourceKind::GraphExec, "Graph::compile");
   if (impl_->bound_device_uid != 0u && impl_->bound_device_uid != dev.impl().device_uid) {
     throw std::invalid_argument(
         "Graph::compile(): Graph contains resources (TpcKernel/Comm) bound to a different Device");
@@ -3800,7 +3802,7 @@ GraphExec Graph::compile(const Device& dev) const {
     }
     detail::merge_dedup_alias_pairs(ex->alias_pairs, impl_->graph_disjoint_pairs);
     ex->addr_dirty = !ex->alias_pairs.empty();
-    return GraphExec(std::move(ex));
+    return GraphExec(std::move(ex), graph_lease.release());
   };
 
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
@@ -4060,17 +4062,41 @@ GraphExec Graph::compile(const Device& dev) const {
   top->launch_scratch.step_inbox_comm_idx.resize(nsteps, -1);
   top->launch_scratch.step_submit_idx.resize(nsteps, -1);
 
-  return GraphExec(std::move(top));
+  return GraphExec(std::move(top), graph_lease.release());
 }
 
 // -----------------------------------------------------------------------------
 // GraphExec
 // -----------------------------------------------------------------------------
 GraphExec::GraphExec() = default;
-GraphExec::~GraphExec() = default;
-GraphExec::GraphExec(GraphExec&&) noexcept = default;
-GraphExec& GraphExec::operator=(GraphExec&&) noexcept = default;
-GraphExec::GraphExec(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+GraphExec::~GraphExec() {
+  impl_.reset();
+  if (lifetime_) {
+    lifetime_->release_external(DeviceResourceKind::GraphExec);
+    lifetime_.reset();
+  }
+}
+
+GraphExec::GraphExec(GraphExec&& other) noexcept
+    : impl_(std::move(other.impl_)), lifetime_(std::move(other.lifetime_)) {}
+
+GraphExec& GraphExec::operator=(GraphExec&& other) noexcept {
+  if (this != &other) {
+    impl_.reset();
+    if (lifetime_) {
+      lifetime_->release_external(DeviceResourceKind::GraphExec);
+      lifetime_.reset();
+    }
+    impl_ = std::move(other.impl_);
+    lifetime_ = std::move(other.lifetime_);
+  }
+  return *this;
+}
+
+GraphExec::GraphExec(std::shared_ptr<Impl> impl,
+                     std::shared_ptr<DeviceLifetimeState> lifetime)
+    : impl_(std::move(impl)), lifetime_(std::move(lifetime)) {}
 
 namespace {
 

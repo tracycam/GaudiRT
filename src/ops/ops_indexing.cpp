@@ -590,7 +590,7 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
     return 0u;
   }
 
-  const auto plan = detail::plan_topk(rows, cols, k, dtype, sram.used(), sram.remaining());
+  const auto plan = detail::plan_topk(rows, cols, k, dtype, sram.available_aligned(256u));
   if (plan.bytes) {
     const auto [leaves, capacity, batch, launches, bytes] = plan;
     const size_t mark = sram.mark();
@@ -784,10 +784,9 @@ size_t scan_last_dim(Stream& stream, KernelCache& cache, SramArena* sram,
       out, desc_dt, inplace ? Access::ReadWrite : Access::Write, {dim0, rows});
 
   const bool out_aligned = stream.try_require_aligned(out, 256u);
-  const size_t sram_used = (sram != nullptr) ? sram->used() : 0u;
-  const size_t sram_rem = (sram != nullptr) ? sram->remaining() : 0u;
+  const size_t sram_avail = (sram != nullptr) ? sram->available_aligned(256u) : 0u;
   const auto plan = detail::plan_scan_last_dim(
-      rows, cols, dtype, is_i64, out_aligned, sram_used, sram_rem);
+      rows, cols, dtype, is_i64, out_aligned, sram_avail);
 
   const TpcKernel& kern = cache.load_aot(kern_name);
   const uint32_t op_u = static_cast<uint32_t>(op);
@@ -922,10 +921,9 @@ size_t reduce_axis(Stream& stream, KernelCache& cache, SramArena* sram,
                           in, static_cast<size_t>(in_bytes));
 
   const bool out_aligned = stream.try_require_aligned(out, 256u);
-  const size_t sram_used = (sram != nullptr) ? sram->used() : 0u;
-  const size_t sram_rem = (sram != nullptr) ? sram->remaining() : 0u;
+  const size_t sram_avail = (sram != nullptr) ? sram->available_aligned(256u) : 0u;
   const auto plan = detail::plan_reduce_axis(
-      outer, reduce_dim, inner, dtype, is_i64, out_aligned, sram_used, sram_rem);
+      outer, reduce_dim, inner, dtype, is_i64, out_aligned, sram_avail);
 
   const TpcKernel& kern = cache.load_aot(kern_name);
   const uint32_t op_u = static_cast<uint32_t>(op);
@@ -1167,10 +1165,9 @@ size_t row_topk_dynamic(Stream& stream, KernelCache& cache, SramArena* sram,
   stream.require_disjoint(out_indices, oi_bytes, row_lens, len_bytes);
 
   const bool outputs_aligned = stream.try_require_aligned({out_values, out_indices}, 256u);
-  const size_t sram_used = (sram != nullptr) ? sram->used() : 0u;
-  const size_t sram_rem = (sram != nullptr) ? sram->remaining() : 0u;
+  const size_t sram_avail = (sram != nullptr) ? sram->available_aligned(256u) : 0u;
   const auto plan = detail::plan_row_topk_dynamic(
-      rows, max_cols, k, is_bf16, sorted, outputs_aligned, sram_used, sram_rem);
+      rows, max_cols, k, is_bf16, sorted, outputs_aligned, sram_avail);
 
   const TpcKernel& k_tdl = cache.load_aot("common/topk_dynamic_len");
   // Dynamic row lengths: HBM read volume is strictly runtime-dependent (DynamicUnknown).
@@ -1413,7 +1410,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   //   - Hardware QMAN predication skips inactive tiles & short-circuits L <= K in 1 epoch.
   const auto plan = detail::plan_paged_score_topk(
       batch, num_heads, head_dim, max_cols, k, block_size, max_blocks,
-      has_lens, outputs_aligned, sram.used(), sram.remaining());
+      has_lens, outputs_aligned, sram.available_aligned(256u));
   if (!plan.supported) {
     throw std::runtime_error(
         "paged_weighted_score_topk: insufficient SRAM for minimal MME scoring tile");

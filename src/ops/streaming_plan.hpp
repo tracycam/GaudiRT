@@ -72,8 +72,7 @@ struct ScanLastDimPlan {
 inline ScanLastDimPlan plan_scan_last_dim(uint32_t rows, uint32_t cols,
                                           DType dtype, bool is_i64,
                                           bool out_aligned_256,
-                                          size_t sram_used,
-                                          size_t sram_remaining) noexcept {
+                                          size_t sram_available_aligned) noexcept {
   ScanLastDimPlan p{};
   if (rows == 0u || cols == 0u) return p;
 
@@ -98,7 +97,7 @@ inline ScanLastDimPlan plan_scan_last_dim(uint32_t rows, uint32_t cols,
   const uint32_t min_cols_for_split = std::max<uint32_t>(4096u, vec_w * 16u);
 
   if (rows < kStreamingNumTpcCores && cols >= min_cols_for_split &&
-      out_aligned_256 && row_256_aligned && sram_remaining > 0u) {
+      out_aligned_256 && row_256_aligned && sram_available_aligned > 0u) {
     // Target enough blocks across rows so all 24 TPC cores are saturated.
     uint32_t target_blocks = streaming_div_ceil(kStreamingNumTpcCores, rows);
     if (rows == 1u && cols >= 65536u) {
@@ -109,9 +108,8 @@ inline ScanLastDimPlan plan_scan_last_dim(uint32_t rows, uint32_t cols,
     const uint32_t num_blocks = std::min<uint32_t>(target_blocks, max_useful_blocks);
     if (num_blocks >= 2u) {
       // Each block total slot is 256B-spaced ({64, num_blocks, rows}) to prevent L1 races.
-      const size_t pad = (-sram_used) & 255u;
       const size_t need = static_cast<size_t>(rows) * num_blocks * 256u;
-      if (sram_remaining >= pad && (sram_remaining - pad) >= need) {
+      if (sram_available_aligned >= need) {
         const uint32_t raw_blk = streaming_div_ceil(cols, num_blocks);
         const uint32_t blk_cols = streaming_div_ceil(raw_blk, vec_w) * vec_w;
         const uint32_t eff_blocks = streaming_div_ceil(cols, blk_cols);
@@ -145,8 +143,7 @@ struct ReduceAxisPlan {
 inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
                                        uint32_t inner, DType dtype, bool is_i64,
                                        bool out_aligned_256,
-                                       size_t sram_used,
-                                       size_t sram_remaining) noexcept {
+                                       size_t sram_available_aligned) noexcept {
   ReduceAxisPlan p{};
   if (outer == 0u || reduce_dim == 0u || inner == 0u) return p;
 
@@ -154,20 +151,19 @@ inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
   if (esz == 0u) return p;
   const uint32_t vec_w = (!is_i64 && dtype == DType::BF16) ? 128u : 64u;
   const uint32_t line_elems = 256u / esz;  // 64 f32/i32, 128 bf16, 32 i64
-  const size_t pad = (-sram_used) & 255u;
 
   if (inner == 1u) {
     p.mode = 1u;
     p.out_slabs = streaming_div_ceil(outer, line_elems);
     // Split reduce_dim across 24 cores in SRAM when outer has too few slabs to fill 24 cores.
     if (p.out_slabs < kStreamingNumTpcCores && outer < kStreamingNumTpcCores &&
-        reduce_dim >= 1024u && sram_remaining > 0u) {
+        reduce_dim >= 1024u && sram_available_aligned > 0u) {
       const uint32_t target_parts = streaming_div_ceil(kStreamingNumTpcCores, outer);
       const uint32_t max_parts = std::max<uint32_t>(1u, reduce_dim / (vec_w * 4u));
       const uint32_t num_parts = std::min<uint32_t>(target_parts, max_parts);
       if (num_parts >= 2u) {
         const size_t need = static_cast<size_t>(outer) * num_parts * 256u;
-        if (sram_remaining >= pad && (sram_remaining - pad) >= need) {
+        if (sram_available_aligned >= need) {
           const uint32_t raw_pl = streaming_div_ceil(reduce_dim, num_parts);
           const uint32_t part_len = streaming_div_ceil(raw_pl, vec_w) * vec_w;
           const uint32_t eff_parts = streaming_div_ceil(reduce_dim, part_len);
@@ -202,7 +198,7 @@ inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
                                     ? io_units
                                     : static_cast<uint64_t>(streaming_div_ceil(outer, p.outer_group));
   if (io_units < kStreamingNumTpcCores && single_units < kStreamingNumTpcCores &&
-      reduce_dim >= 128u && sram_remaining > 0u) {
+      reduce_dim >= 128u && sram_available_aligned > 0u) {
     const uint32_t target_parts = streaming_div_ceil(
         kStreamingNumTpcCores, static_cast<uint32_t>(std::max<uint64_t>(1ull, io_units)));
     const uint32_t max_parts = std::max<uint32_t>(1u, reduce_dim / 16u);
@@ -213,8 +209,7 @@ inline ReduceAxisPlan plan_reduce_axis(uint32_t outer, uint32_t reduce_dim,
       const uint32_t inner_pad = p.inner_blocks * vec_w;
       const uint64_t need64 =
           static_cast<uint64_t>(outer) * num_parts * inner_pad * part_esz;
-      if (need64 <= sram_remaining && sram_remaining >= pad &&
-          (sram_remaining - pad) >= static_cast<size_t>(need64)) {
+      if (need64 <= sram_available_aligned) {
         const uint32_t part_len = streaming_div_ceil(reduce_dim, num_parts);
         const uint32_t eff_parts = streaming_div_ceil(reduce_dim, part_len);
         if (eff_parts >= 2u) {
@@ -247,14 +242,13 @@ inline RowTopkDynamicPlan plan_row_topk_dynamic(uint32_t rows,
                                                 bool is_bf16,
                                                 bool sorted,
                                                 bool outputs_aligned_256,
-                                                size_t sram_used,
-                                                size_t sram_remaining) noexcept {
+                                                size_t sram_available_aligned) noexcept {
   RowTopkDynamicPlan p{};
   if (rows == 0u || max_cols == 0u || k == 0u) return p;
 
   p.k_aligned = streaming_div_ceil(k, 64u) * 64u;
   if (is_bf16 || sorted || !outputs_aligned_256 || rows >= kStreamingNumTpcCores ||
-      max_cols < 4096u || sram_remaining == 0u) {
+      max_cols < 4096u || sram_available_aligned == 0u) {
     return p;
   }
 
@@ -270,12 +264,11 @@ inline RowTopkDynamicPlan plan_row_topk_dynamic(uint32_t rows,
       target_splits, std::min<uint32_t>(max_tiles, std::min<uint32_t>(max_merge_splits, max_useful_splits)));
   if (splits < 2u) return p;
 
-  const size_t pad = (-sram_used) & 255u;
   const size_t half =
       static_cast<size_t>(rows) * splits * p.k_aligned * sizeof(uint32_t);
   const size_t half_aligned = (half + 255u) & ~size_t(255u);
   const size_t total = half_aligned * 2u;
-  if (sram_remaining >= pad && (sram_remaining - pad) >= total) {
+  if (sram_available_aligned >= total) {
     p.num_splits = splits;
     p.part_vals_bytes = half_aligned;
     p.part_idx_bytes = half_aligned;
@@ -394,11 +387,10 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
                                             uint32_t max_blocks,
                                             bool has_row_lens,
                                             bool outputs_aligned_256,
-                                            size_t sram_used,
-                                            size_t sram_remaining) noexcept {
+                                            size_t sram_available_aligned) noexcept {
   PagedScorePlan p{};
   if (batch == 0u || num_heads == 0u || head_dim == 0u || max_cols == 0u || k == 0u ||
-      sram_remaining == 0u) {
+      sram_available_aligned == 0u) {
     return p;
   }
 
@@ -410,9 +402,7 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
       (block_size > 0u) && (batch > 1u) && ((max_blocks % 64u) != 0u);
   const bool force_row_grouped_bmax = bmax_row_unaligned || !outputs_aligned_256;
 
-  const size_t pad = (-sram_used) & 255u;
-  if (sram_remaining <= pad) return p;
-  const size_t avail = sram_remaining - pad;
+  const size_t avail = sram_available_aligned;
 
   // Cap per-tile columns at 32768 so MME batched QK^T stays within hardware ROI limits.
   const uint32_t max_tile_units = std::max<uint32_t>(1u, 32768u / unit_cols);

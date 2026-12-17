@@ -9,8 +9,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 #ifdef __linux__
@@ -337,30 +335,25 @@ Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
         std::to_string(alignment) + ")");
   }
   if (bytes == 0u) return {};
-  if (track_external && lifetime) {
-    lifetime->acquire_external(detail::DeviceResourceKind::Buffer, "Device::alloc");
-  } else {
-    require_open("Device::alloc");
-  }
+  detail::DeviceLease lease(
+      lifetime,
+      track_external ? detail::DeviceResourceKind::Buffer
+                     : detail::DeviceResourceKind::ActiveOp,
+      "Device::alloc");
   scal_buffer_handle_t h = nullptr;
   const int rc = scal_allocate_aligned_buffer(pool, bytes, alignment, &h);
   if (rc != SCAL_SUCCESS || !h) {
-    if (track_external && lifetime) {
-      lifetime->release_external(detail::DeviceResourceKind::Buffer);
-    }
     throw_rc("scal_allocate_aligned_buffer", rc);
   }
   scal_buffer_info_t info{};
   const int irc = scal_buffer_get_info(h, &info);
   if (irc != SCAL_SUCCESS) {
     scal_free_buffer(h);
-    if (track_external && lifetime) {
-      lifetime->release_external(detail::DeviceResourceKind::Buffer);
-    }
     throw_rc("scal_buffer_get_info", irc);
   }
   Buffer buf;
-  BufferAccess::set(buf, h, device_uid, track_external, lifetime);
+  BufferAccess::set(buf, h, device_uid, track_external,
+                    track_external ? lease.release() : lifetime);
   buf.dev_addr = info.device_address;
   buf.core_addr = info.core_address;
   buf.host_ptr = info.host_address;
@@ -574,76 +567,6 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   return std::unique_ptr<Device>(new Device(std::move(impl)));
 }
 
-std::pair<size_t, size_t> Device::Impl::count_quarantined_external_resources() const noexcept {
-  std::lock_guard<std::mutex> lk(quarantine_mu);
-  if (quarantined_streams.empty()) return {0u, 0u};
-  try {
-    size_t exempt_bufs = 0u;
-    std::unordered_map<const Buffer*, std::pair<size_t, long>> buf_refs;
-    std::unordered_map<const GraphExec::Impl*, std::pair<size_t, const GraphExec::Impl*>> graph_refs;
-    std::unordered_map<const GraphExec::Impl*, long> graph_use;
-    auto note_buf_sp = [&](const std::shared_ptr<Buffer>& sp) {
-      if (!sp || !BufferAccess::is_tracked_external(*sp)) return;
-      auto& e = buf_refs[sp.get()];
-      e.first += 1u;
-      e.second = sp.use_count();
-    };
-    for (const auto& q : quarantined_streams) {
-      if (BufferAccess::is_tracked_external(q.ring)) ++exempt_bufs;
-      if (BufferAccess::is_tracked_external(q.hbm_ring)) ++exempt_bufs;
-      for (const auto& eb : q.extra_bufs) {
-        if (BufferAccess::is_tracked_external(eb)) ++exempt_bufs;
-      }
-      for (const auto& t : q.tickets) {
-        note_buf_sp(t.kernel_ref);
-        for (const auto& ek : t.extra_kernel_refs) note_buf_sp(ek);
-        if (t.graph_ref) {
-          auto& ge = graph_refs[t.graph_ref.get()];
-          ge.first += 1u;
-          ge.second = t.graph_ref.get();
-          graph_use[t.graph_ref.get()] = t.graph_ref.use_count();
-        }
-      }
-    }
-    auto count_graph_bufs = [&](const GraphExec::Impl& gx, auto&& self) -> void {
-      if (BufferAccess::is_tracked_external(gx.hbm_immutable_buf)) ++exempt_bufs;
-      if (BufferAccess::is_tracked_external(gx.host_immutable_buf)) ++exempt_bufs;
-      if (BufferAccess::is_tracked_external(gx.edma_hbm_shared_imm_buf)) ++exempt_bufs;
-      if (BufferAccess::is_tracked_external(gx.dynamic_wd_buf)) ++exempt_bufs;
-      if (BufferAccess::is_tracked_external(gx.ecb_buf)) ++exempt_bufs;
-      for (const auto& kr : gx.kernel_refs) note_buf_sp(kr);
-      for (const auto& st : gx.steps) {
-        if (st.compute_seg && st.compute_seg.use_count() == 1) {
-          self(*st.compute_seg, self);
-        }
-        if (st.static_pred_seg && st.static_pred_seg.use_count() == 1) {
-          for (const auto& sub : st.static_pred_seg->sub_segs) {
-            if (BufferAccess::is_tracked_external(sub.tpc_code_buf)) ++exempt_bufs;
-            if (BufferAccess::is_tracked_external(sub.mme_code_buf)) ++exempt_bufs;
-            for (const auto& ch : sub.chunks) {
-              if (BufferAccess::is_tracked_external(ch.tpc_meta_buf)) ++exempt_bufs;
-              if (BufferAccess::is_tracked_external(ch.mme_meta_buf)) ++exempt_bufs;
-            }
-          }
-        }
-      }
-    };
-    for (const auto& kv : graph_refs) {
-      if (static_cast<long>(kv.second.first) == graph_use[kv.first]) {
-        count_graph_bufs(*kv.second.second, count_graph_bufs);
-      }
-    }
-    for (const auto& kv : buf_refs) {
-      if (static_cast<long>(kv.second.first) == kv.second.second) {
-        ++exempt_bufs;
-      }
-    }
-    return {exempt_bufs, 0u};
-  } catch (...) {
-    return {0u, 0u};
-  }
-}
-
 void Device::Impl::teardown_locked() noexcept {
   // Destroy internal DMA streams before tearing down SCAL.
   sys_tx.reset();
@@ -715,18 +638,12 @@ void Device::Impl::teardown_locked() noexcept {
 
 void Device::Impl::close() {
   if (!lifetime) return;
-  detail::finalize_device_close(
-      *lifetime,
-      [&]() { return count_quarantined_external_resources(); },
-      [&]() { teardown_locked(); });
+  detail::finalize_device_close(*lifetime, [&]() { teardown_locked(); });
 }
 
 bool Device::Impl::destroy_noexcept() noexcept {
   if (!lifetime) return true;
-  return detail::finalize_device_destroy(
-      *lifetime,
-      [&]() { return count_quarantined_external_resources(); },
-      [&]() noexcept { teardown_locked(); });
+  return detail::finalize_device_destroy(*lifetime, [&]() noexcept { teardown_locked(); });
 }
 
 Device::~Device() noexcept {
@@ -753,7 +670,8 @@ uint64_t Device::uid() const noexcept {
 const DeviceProps& Device::props() const { return impl_->props; }
 
 void Device::mem_get_info(uint64_t& free_bytes, uint64_t& total_bytes) const {
-  impl_->require_open("Device::mem_get_info");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::mem_get_info");
   scal_memory_pool_info pinfo{};
   const int rc = scal_pool_get_info(impl_->pool_hbm, &pinfo);
   if (rc != SCAL_SUCCESS) {
@@ -769,30 +687,22 @@ Buffer Device::alloc_hbm(size_t bytes, size_t alignment) const {
 
 HostBuffer Device::Impl::alloc_host_pinned_internal(size_t bytes, bool track_external) const {
   if (bytes == 0u) return {};
-  if (track_external && lifetime) {
-    lifetime->acquire_external(detail::DeviceResourceKind::HostBuffer,
-                               "Device::alloc_host_pinned");
-  } else {
-    require_open("Device::alloc_host_pinned");
-  }
-  auto release_on_fail = [&]() noexcept {
-    if (track_external && lifetime) {
-      lifetime->release_external(detail::DeviceResourceKind::HostBuffer);
-    }
-  };
+  detail::DeviceLease lease(
+      lifetime,
+      track_external ? detail::DeviceResourceKind::HostBuffer
+                     : detail::DeviceResourceKind::ActiveOp,
+      "Device::alloc_host_pinned");
   detail::ScopedNumaPreferred numa_guard(props.numa_node);
   constexpr size_t kPageAlign = 4096u;
   constexpr size_t kHugeAlign = 2ull * 1024ull * 1024ull;
   const bool use_huge = (bytes >= kHugeAlign);
   const size_t align = use_huge ? kHugeAlign : kPageAlign;
   if (bytes > std::numeric_limits<size_t>::max() - (align - 1u)) {
-    release_on_fail();
     throw std::bad_alloc();
   }
   const size_t alloc_bytes = detail::checked_align_up_sz(bytes, align);
   void* ptr = std::aligned_alloc(align, alloc_bytes);
   if (!ptr) {
-    release_on_fail();
     throw std::bad_alloc();
   }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -805,7 +715,6 @@ HostBuffer Device::Impl::alloc_host_pinned_internal(size_t bytes, bool track_ext
   if (dev_va == 0) {
     const int err = errno;
     std::free(ptr);
-    release_on_fail();
     throw std::runtime_error("hlthunk_host_memory_map failed (errno=" +
                              std::to_string(err) + ")");
   }
@@ -816,7 +725,7 @@ HostBuffer Device::Impl::alloc_host_pinned_internal(size_t bytes, bool track_ext
   buf.size = bytes;
   buf.device_uid_ = device_uid;
   buf.tracked_external_ = track_external;
-  buf.lifetime_ = lifetime;
+  buf.lifetime_ = track_external ? lease.release() : lifetime;
   return buf;
 }
 
@@ -841,19 +750,12 @@ HostMapping Device::register_host_memory(void* host_ptr, size_t bytes) const {
     throw std::invalid_argument("Device::register_host_memory: aligned size overflow");
   }
   const size_t map_bytes = detail::checked_align_up_sz(span, 4096u);
-  if (impl_->lifetime) {
-    impl_->lifetime->acquire_external(detail::DeviceResourceKind::HostMapping,
-                                      "Device::register_host_memory");
-  } else {
-    impl_->require_open("Device::register_host_memory");
-  }
+  detail::DeviceLease lease(impl_->lifetime, detail::DeviceResourceKind::HostMapping,
+                            "Device::register_host_memory");
   const uint64_t base_va = hlthunk_host_memory_map(
       impl_->fd, reinterpret_cast<void*>(aligned_base), 0, map_bytes);
   if (base_va == 0) {
     const int err = errno;
-    if (impl_->lifetime) {
-      impl_->lifetime->release_external(detail::DeviceResourceKind::HostMapping);
-    }
     throw std::runtime_error(
         "Device::register_host_memory: hlthunk_host_memory_map failed (errno=" +
         std::to_string(err) + ")");
@@ -866,12 +768,13 @@ HostMapping Device::register_host_memory(void* host_ptr, size_t bytes) const {
   mapping.unmap_dev_addr_ = base_va;
   mapping.device_uid_ = impl_->device_uid;
   mapping.tracked_external_ = true;
-  mapping.lifetime_ = impl_->lifetime;
+  mapping.lifetime_ = lease.release();
   return mapping;
 }
 
 SramArena Device::sram_arena() const {
-  impl_->require_open("Device::sram_arena");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::sram_arena");
   return SramArena(impl_->props.sram_base, impl_->props.sram_size, impl_->device_uid);
 }
 
@@ -881,7 +784,8 @@ Stream Device::create_stream(StreamKind kind, uint32_t index) const {
 
 void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
                       size_t bytes) const {
-  impl_->require_open("Device::copy_h2d");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::copy_h2d");
   if (bytes == 0u) return;
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_h2d(dst)");
   detail::validate_host_ptr(src_host, bytes, "Device::copy_h2d(src)");
@@ -903,7 +807,8 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
 }
 
 void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
-  impl_->require_open("Device::copy_d2h");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::copy_d2h");
   if (bytes == 0u) return;
   detail::validate_host_ptr(dst_host, bytes, "Device::copy_d2h(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2h(src)");
@@ -927,7 +832,8 @@ void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
 }
 
 void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {
-  impl_->require_open("Device::copy_d2d");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::copy_d2d");
   if (bytes == 0u) return;
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_d2d(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2d(src)");
@@ -938,7 +844,8 @@ void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {
 }
 
 void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
-  impl_->require_open("Device::memset_u32");
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::memset_u32");
   if (bytes == 0u) return;
   validate_memset_u32_args(dst_dev, bytes, "Device::memset_u32");
   std::lock_guard<std::mutex> lk(impl_->dma_mu);

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -549,21 +550,41 @@ namespace gaudirt {
 
 // Strict unique-Device lifetime & external-child registration state.
 // Holds ZERO pointers back to Device, SCAL, or child resources (cycle-free by construction).
+// Ownership separation:
+//   - Each public handle (Buffer, HostBuffer, HostMapping, Stream, TpcKernel, GraphExec,
+//     Comm, StreamProfiler) acquires its own explicit lease at construction and releases it
+//     when the public handle is destroyed.
+//   - Internal storage buffers and in-flight hardware keepalive references (e.g. Stream
+//     rings, TpcKernel code buffers, GraphExec blobs, quarantined tickets) are NOT tracked
+//     as external handles, so quarantine requires zero graph traversal or use_count guessing.
+//   - Synchronous Device operations acquire an ActiveOp lease so concurrent Device::close()
+//     cannot tear down SCAL/fd while an operation is executing.
 enum class DeviceResourceKind : uint8_t {
   Buffer = 0,
   HostBuffer = 1,
   HostMapping = 2,
   Stream = 3,
+  TpcKernel = 4,
+  GraphExec = 5,
+  Comm = 6,
+  Profiler = 7,
+  ActiveOp = 8,
+  Count = 9,
 };
+
+inline constexpr size_t kDeviceResourceKindCount =
+    static_cast<size_t>(DeviceResourceKind::Count);
 
 struct DeviceLifetimeState {
   uint64_t device_uid = 0;
   std::atomic<bool> accepting_new{true};
   std::atomic<bool> alive{true};
-  std::array<std::atomic<size_t>, 4> counts{0u, 0u, 0u, 0u};
+  std::array<std::atomic<size_t>, kDeviceResourceKindCount> counts{};
   mutable std::mutex close_mu;
 
-  explicit DeviceLifetimeState(uint64_t uid) noexcept : device_uid(uid) {}
+  explicit DeviceLifetimeState(uint64_t uid) noexcept : device_uid(uid) {
+    for (auto& c : counts) c.store(0u, std::memory_order_relaxed);
+  }
 
   void acquire_external(DeviceResourceKind kind, const char* what) {
     auto& c = counts[static_cast<size_t>(kind)];
@@ -590,29 +611,30 @@ struct DeviceLifetimeState {
     return counts[static_cast<size_t>(kind)].load(std::memory_order_seq_cst);
   }
 
-  std::array<size_t, 4> remaining_counts(size_t exempt_buffers = 0u,
-                                         size_t exempt_host_buffers = 0u) const noexcept {
-    const size_t b = count(DeviceResourceKind::Buffer);
-    const size_t hb = count(DeviceResourceKind::HostBuffer);
-    const size_t hm = count(DeviceResourceKind::HostMapping);
-    const size_t s = count(DeviceResourceKind::Stream);
-    return {
-        (b > exempt_buffers) ? (b - exempt_buffers) : 0u,
-        (hb > exempt_host_buffers) ? (hb - exempt_host_buffers) : 0u,
-        hm,
-        s,
-    };
+  std::array<size_t, kDeviceResourceKindCount> snapshot_counts() const noexcept {
+    std::array<size_t, kDeviceResourceKindCount> out{};
+    for (size_t i = 0u; i < kDeviceResourceKindCount; ++i) {
+      out[i] = counts[i].load(std::memory_order_seq_cst);
+    }
+    return out;
   }
 
-  static size_t sum_counts(const std::array<size_t, 4>& c) noexcept {
-    return c[0] + c[1] + c[2] + c[3];
+  static size_t sum_counts(const std::array<size_t, kDeviceResourceKindCount>& c) noexcept {
+    size_t total = 0u;
+    for (size_t v : c) total += v;
+    return total;
   }
 
-  static std::string format_counts(const std::array<size_t, 4>& c) {
+  static std::string format_counts(const std::array<size_t, kDeviceResourceKindCount>& c) {
     return "buffers=" + std::to_string(c[0]) +
            ", host_buffers=" + std::to_string(c[1]) +
            ", host_mappings=" + std::to_string(c[2]) +
-           ", streams=" + std::to_string(c[3]);
+           ", streams=" + std::to_string(c[3]) +
+           ", kernels=" + std::to_string(c[4]) +
+           ", graphs=" + std::to_string(c[5]) +
+           ", comms=" + std::to_string(c[6]) +
+           ", profilers=" + std::to_string(c[7]) +
+           ", active_ops=" + std::to_string(c[8]);
   }
 };
 
@@ -623,19 +645,60 @@ namespace gaudirt::detail {
 using gaudirt::DeviceLifetimeState;
 using gaudirt::DeviceResourceKind;
 
-// Fallible, idempotent close coordinator: if any external child resource remains active,
-// restores `accepting_new = true` (Device remains open & valid) and throws.
-template <typename ExemptFn, typename TeardownFn>
-inline void finalize_device_close(DeviceLifetimeState& st,
-                                  ExemptFn&& get_exempt,
-                                  TeardownFn&& teardown) {
+// RAII scoped/transferable registration lease against a DeviceLifetimeState.
+class DeviceLease {
+ public:
+  DeviceLease() noexcept = default;
+  DeviceLease(std::shared_ptr<DeviceLifetimeState> lt,
+              DeviceResourceKind kind,
+              const char* what)
+      : lt_(std::move(lt)), kind_(kind) {
+    if (!lt_) {
+      throw std::logic_error(std::string(what) + ": Device is closed");
+    }
+    lt_->acquire_external(kind_, what);
+  }
+  DeviceLease(const DeviceLease&) = delete;
+  DeviceLease& operator=(const DeviceLease&) = delete;
+  DeviceLease(DeviceLease&& other) noexcept
+      : lt_(std::move(other.lt_)), kind_(other.kind_) {}
+  DeviceLease& operator=(DeviceLease&& other) noexcept {
+    if (this != &other) {
+      reset();
+      lt_ = std::move(other.lt_);
+      kind_ = other.kind_;
+    }
+    return *this;
+  }
+  ~DeviceLease() noexcept { reset(); }
+
+  void reset() noexcept {
+    if (lt_) {
+      lt_->release_external(kind_);
+      lt_.reset();
+    }
+  }
+
+  std::shared_ptr<DeviceLifetimeState> release() noexcept { return std::move(lt_); }
+  const std::shared_ptr<DeviceLifetimeState>& state() const noexcept { return lt_; }
+  explicit operator bool() const noexcept { return lt_ != nullptr; }
+
+ private:
+  std::shared_ptr<DeviceLifetimeState> lt_;
+  DeviceResourceKind kind_ = DeviceResourceKind::ActiveOp;
+};
+
+// Fallible, idempotent close coordinator: if any external child resource or active
+// synchronous operation remains live, restores `accepting_new = true` (Device remains
+// open & valid) and throws.
+template <typename TeardownFn>
+inline void finalize_device_close(DeviceLifetimeState& st, TeardownFn&& teardown) {
   std::lock_guard<std::mutex> lk(st.close_mu);
   if (!st.alive.load(std::memory_order_acquire)) {
     return;  // Already closed (idempotent).
   }
   st.accepting_new.store(false, std::memory_order_seq_cst);
-  const auto [ex_b, ex_hb] = get_exempt();
-  const auto rem = st.remaining_counts(ex_b, ex_hb);
+  const auto rem = st.snapshot_counts();
   const size_t total = DeviceLifetimeState::sum_counts(rem);
   if (total > 0u) {
     st.accepting_new.store(true, std::memory_order_seq_cst);
@@ -656,26 +719,24 @@ inline void finalize_device_close(DeviceLifetimeState& st,
 // Noexcept destructor coordinator: returns true iff teardown executed cleanly (or device
 // was already closed); returns false if external resources leaked (in which case `alive`
 // is set false and destructive teardown is skipped to prevent dangling-handle UAF).
-template <typename ExemptFn, typename TeardownFn>
-inline bool finalize_device_destroy(DeviceLifetimeState& st,
-                                    ExemptFn&& get_exempt,
-                                    TeardownFn&& teardown) noexcept {
+template <typename TeardownFn>
+inline bool finalize_device_destroy(DeviceLifetimeState& st, TeardownFn&& teardown) noexcept {
   if (!st.alive.load(std::memory_order_acquire)) {
     return true;
   }
   st.accepting_new.store(false, std::memory_order_seq_cst);
-  const auto [ex_b, ex_hb] = get_exempt();
-  const auto rem = st.remaining_counts(ex_b, ex_hb);
+  const auto rem = st.snapshot_counts();
   const size_t total = DeviceLifetimeState::sum_counts(rem);
   if (total > 0u) {
     std::fprintf(
         stderr,
         "[GaudiRT FATAL] ~Device(uid=%llu) destroyed with %zu active external resource(s) "
-        "(buffers=%zu, host_buffers=%zu, host_mappings=%zu, streams=%zu); "
+        "(buffers=%zu, host_buffers=%zu, host_mappings=%zu, streams=%zu, kernels=%zu, "
+        "graphs=%zu, comms=%zu, profilers=%zu, active_ops=%zu); "
         "skipping destructive teardown to prevent use-after-free. "
         "Destroy all child handles or call Device::close() first.\n",
         static_cast<unsigned long long>(st.device_uid),
-        total, rem[0], rem[1], rem[2], rem[3]);
+        total, rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7], rem[8]);
     st.alive.store(false, std::memory_order_release);
     return false;
   }

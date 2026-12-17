@@ -1074,7 +1074,7 @@ MoeWorkspaceBases resolve_moe_workspace_bases(SramArena& sram, const MoePlan& pl
       throw std::invalid_argument(
           std::string(where) +
           ": split-workspace plan requires plan.sram_workspace_bytes in SramArena; "
-          "re-plan with MoePlan::plan(cfg, sram.remaining())");
+          "re-plan with MoePlan::plan(cfg, sram.available_aligned(256u))");
     }
     return {hbm_workspace, AddrRef(sram.alloc(plan.sram_workspace_bytes, 256u))};
   }

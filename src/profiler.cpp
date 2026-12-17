@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,8 @@ struct CommHwIntervalRec {
 }  // namespace
 
 struct StreamProfiler::Impl {
+  // Declared first so the external Profiler lease is released last.
+  detail::DeviceLease external_lease;
   const Device& dev;
   Stream& stream;
   StreamProfiler* owner = nullptr;
@@ -128,19 +131,34 @@ struct StreamProfiler::Impl {
   uint32_t total_graph_replays = 0;
 
   Impl(const Device& d, Stream& s, StreamProfiler* self, uint32_t max_ts)
-      : dev(d), stream(s), owner(self), max_hw_timestamps(std::max<uint32_t>(max_ts, 64u)) {
+      : external_lease(d.impl().lifetime, detail::DeviceResourceKind::Profiler,
+                       "StreamProfiler::create"),
+        dev(d),
+        stream(s),
+        owner(self),
+        max_hw_timestamps(std::max<uint32_t>(max_ts, 64u)) {
     fd = d.impl().fd;
   }
 
   ~Impl() {
-    StreamProfiler* expected = owner;
-    dev.impl().active_profiler.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-    if (enabled.load(std::memory_order_relaxed)) {
-      StreamInternalAccess::set_profiler(stream, nullptr);
+    const auto& lt = external_lease.state();
+    const bool dev_alive = !lt || lt->alive.load(std::memory_order_acquire);
+    if (dev_alive) {
+      StreamProfiler* expected = owner;
+      dev.impl().active_profiler.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+      if (enabled.load(std::memory_order_relaxed)) {
+        StreamInternalAccess::set_profiler(stream, nullptr);
+        enabled.store(false, std::memory_order_relaxed);
+      }
+      // Drain observer stream before unmapping the shared timestamp pool.
+      comm_obs_stream.reset();
+    } else {
+      std::fprintf(stderr,
+                   "[GaudiRT FATAL] ~StreamProfiler(uid=%llu) outlived owning Device; "
+                   "skipping active_profiler/stream detach to prevent use-after-free\n",
+                   static_cast<unsigned long long>(lt->device_uid));
       enabled.store(false, std::memory_order_relaxed);
     }
-    // Drain observer stream before unmapping the shared timestamp pool.
-    comm_obs_stream.reset();
     if (ts_buf != nullptr && ts_mmap_bytes > 0u) {
       ::munmap(const_cast<uint64_t*>(ts_buf), ts_mmap_bytes);
       ts_buf = nullptr;
@@ -407,8 +425,10 @@ bool StreamProfiler::alloc_pred_snap_lines(uint32_t num_lines,
   if (p.pred_snap_next + num_lines > Impl::kMaxPredSnapLines) return false;
   if (!p.pred_snap_buf) {
     try {
-      p.pred_snap_buf = p.dev.alloc_hbm(
-          static_cast<size_t>(Impl::kMaxPredSnapLines) * detail::kPredicateLineBytes, 256u);
+      p.pred_snap_buf = p.dev.impl().alloc_from_pool(
+          p.dev.impl().pool_hbm,
+          static_cast<size_t>(Impl::kMaxPredSnapLines) * detail::kPredicateLineBytes,
+          256u, /*track_external=*/false);
     } catch (...) {
       return false;
     }
@@ -470,7 +490,8 @@ void StreamProfiler::flush_comm_hw_intervals(uint32_t so_idx) {
   if (!p.comm_obs_stream) {
     try {
       p.comm_obs_stream = std::make_unique<Stream>(
-          StreamInternalAccess::create_internal(p.dev, StreamKind::DmaH2D, 2u));
+          StreamInternalAccess::create_internal(p.dev, StreamKind::DmaH2D, 2u,
+                                                /*track_external=*/false));
     } catch (...) {
       p.ts_overflow.fetch_add(static_cast<uint64_t>(batch.size()) * 2ull, std::memory_order_relaxed);
       for (const auto& iv : batch) {
