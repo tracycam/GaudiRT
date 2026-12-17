@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -25,7 +26,7 @@ namespace gaudirt {
 namespace {
 
 size_t align_up(size_t v, size_t align) {
-  return (v + align - 1) & ~(align - 1);
+  return detail::checked_align_up_sz(v, align);
 }
 
 [[noreturn]] void throw_rc(const char* what, int rc) {
@@ -111,6 +112,9 @@ static_assert(std::is_nothrow_move_assignable_v<Buffer>,
 
 struct Stream::Impl {
   const Device& dev;
+  std::shared_ptr<detail::DeviceLifetimeState> lifetime;
+  bool track_external = true;
+  bool tracked_external_acquired = false;
   StreamKind kind = StreamKind::Compute;
   uint32_t index = 0;
   int owned_slot = -1;
@@ -226,8 +230,8 @@ struct Stream::Impl {
     attached_comm_streams.clear();
   }
 
-  Impl(const Device& d, StreamKind k, uint32_t idx)
-      : dev(d), kind(k), index(idx) {
+  Impl(const Device& d, StreamKind k, uint32_t idx, bool external = true)
+      : dev(d), lifetime(d.impl().lifetime), track_external(external), kind(k), index(idx) {
     inflight_tickets.reserve(512);
   }
 
@@ -243,6 +247,8 @@ struct Stream::Impl {
     pending_waits.clear();
     hbm_stage_buf.reset();
     auto& q = quarantine_slot.bundle();
+    BufferAccess::detach_external(ring_buf);
+    BufferAccess::detach_external(hbm_ring_buf);
     q.ring = std::move(ring_buf);
     q.hbm_ring = std::move(hbm_ring_buf);
     q.tickets = std::move(inflight_tickets);
@@ -255,6 +261,24 @@ struct Stream::Impl {
     capture_graph.reset();
     eager_batch_graph.reset();
     eager_batch_depth = 0u;
+    const bool dev_alive = !lifetime || lifetime->alive.load(std::memory_order_acquire);
+    if (!dev_alive) {
+      if (drain_failed) {
+        drain_failed->store(true, std::memory_order_release);
+      }
+      std::fprintf(stderr,
+                   "[GaudiRT FATAL] ~Stream(queue='%s', uid=%llu) outlived owning Device; "
+                   "skipping drain and slot release to prevent use-after-free\n",
+                   queue_name.c_str(),
+                   static_cast<unsigned long long>(lifetime->device_uid));
+      owned_slot = -1;
+      pending_waits.clear();
+      if (tracked_external_acquired) {
+        lifetime->release_external(detail::DeviceResourceKind::Stream);
+        tracked_external_acquired = false;
+      }
+      return;
+    }
     // Only release in-flight device buffers and the physical SCAL queue slot
     // after a verified clean drain. If draining fails (timeout or driver error),
     // splice all still-in-flight resources into the pre-allocated QuarantineSlot
@@ -295,6 +319,10 @@ struct Stream::Impl {
         [&]() noexcept {
           quarantine_after_drain_failure();
         });
+    if (tracked_external_acquired && lifetime) {
+      lifetime->release_external(detail::DeviceResourceKind::Stream);
+      tracked_external_acquired = false;
+    }
   }
 
   void write_nop_padding(size_t pad_bytes) {
@@ -805,7 +833,7 @@ struct Stream::Impl {
                                                void (*flush_cb)(void*) = nullptr,
                                                void* flush_ctx = nullptr) {
     if (!ring_buf) {
-      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256);
+      ring_buf = dev.impl().alloc_host_shared(kStreamRingBytes, 256, track_external);
       ring_head = 0;
     }
     return reserve_ring_slice_impl(
@@ -820,8 +848,8 @@ struct Stream::Impl {
     if (!hbm_ring_buf || !hbm_stage_buf) {
       detail::ensure_pair_initialized(
           hbm_ring_buf, hbm_stage_buf,
-          [&]() { return dev.impl().alloc_hbm_shared(kStreamHbmRingBytes, 256); },
-          [&]() { return dev.alloc_host_pinned(kStreamHbmRingBytes); });
+          [&]() { return dev.impl().alloc_hbm_shared(kStreamHbmRingBytes, 256, track_external); },
+          [&]() { return dev.impl().alloc_host_pinned_internal(kStreamHbmRingBytes, track_external); });
       hbm_ring_head = 0;
     }
     return reserve_ring_slice_impl(
@@ -1469,11 +1497,13 @@ struct Stream::Impl {
 
   uint64_t submit_pdma_batch(const Stream::PdmaCopyDesc* descs, size_t count,
                              sched_arc_pdma_dir_t dir, uint8_t engine_group) {
-    // Filter out zero-byte descriptors cleanly; if none remain, no-op.
+    // Validate all non-zero descriptors up front before encoding any command.
     std::vector<Stream::PdmaCopyDesc> live;
     live.reserve(count);
     for (size_t i = 0; i < count; ++i) {
       if (descs[i].bytes == 0u) continue;
+      detail::validate_dma_range(descs[i].src_addr, descs[i].bytes, "Stream::copy_*_batch(src)");
+      detail::validate_dma_range(descs[i].dst_addr, descs[i].bytes, "Stream::copy_*_batch(dst)");
       live.push_back(descs[i]);
     }
     if (live.empty()) return expected_target;
@@ -1523,13 +1553,20 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
                                                  StreamKind kind,
                                                  uint32_t index,
                                                  bool allow_internal,
-                                                 bool slot_preacquired = false) {
+                                                 bool slot_preacquired = false,
+                                                 bool track_external = true) {
   int slot = -1;
   std::string stream_name, cg_name;
   resolve_stream_slot_and_names(kind, index, allow_internal, slot, stream_name,
                                 cg_name);
 
-  auto impl = std::make_shared<Stream::Impl>(dev, kind, index);
+  auto impl = std::make_shared<Stream::Impl>(dev, kind, index, track_external);
+  if (track_external && impl->lifetime) {
+    impl->lifetime->acquire_external(detail::DeviceResourceKind::Stream, "Stream::create");
+    impl->tracked_external_acquired = true;
+  } else {
+    dev.impl().require_open("Stream::create");
+  }
   if (!slot_preacquired) {
     dev.impl().acquire_stream_slot(slot, stream_name.c_str());
   }
@@ -1569,7 +1606,7 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
     }
 
     if (!pq.ccb_buf) {
-      Buffer ccb = dev.impl().alloc_host_shared(pq.ccb_size, 4096);
+      Buffer ccb = dev.impl().alloc_host_shared(pq.ccb_size, 4096, /*track_external=*/false);
       std::memset(ccb.host_ptr, 0, pq.ccb_size);
       rc = scal_stream_set_commands_buffer(pq.stream, BufferAccess::raw(ccb));
       if (rc != SCAL_SUCCESS) {
@@ -1713,8 +1750,9 @@ Stream::Impl& require_live(const std::shared_ptr<Stream::Impl>& p) {
 }  // namespace
 
 Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
-                                             uint32_t index) {
-  return Stream(create_stream_impl(dev, kind, index, /*allow_internal=*/true));
+                                             uint32_t index, bool track_external) {
+  return Stream(create_stream_impl(dev, kind, index, /*allow_internal=*/true,
+                                   /*slot_preacquired=*/false, track_external));
 }
 
 Stream StreamInternalAccess::create_comm_stream(const Device& dev) {
@@ -2381,11 +2419,17 @@ SramSlice Stream::prefetch_to_sram(SramArena& sram,
   if (alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
     throw std::invalid_argument("Stream::prefetch_to_sram(): alignment must be a power of two");
   }
-  const uint64_t sram_base = s.dev.props().sram_base;
-  const uint64_t sram_end = sram_base + static_cast<uint64_t>(s.dev.props().sram_size);
-  if (sram.base() < sram_base || sram.base() + sram.capacity() > sram_end) {
+  if (sram.device_uid() != s.dev.impl().device_uid) {
     throw std::invalid_argument(
         "Stream::prefetch_to_sram(): SramArena does not belong to this Stream's Device");
+  }
+  const uint64_t sram_base = s.dev.props().sram_base;
+  const uint64_t sram_size = static_cast<uint64_t>(s.dev.props().sram_size);
+  const uint64_t sram_end = sram_base + sram_size;
+  if (sram.base() < sram_base || sram.base() > sram_end ||
+      static_cast<uint64_t>(sram.capacity()) > sram_end - sram.base()) {
+    throw std::invalid_argument(
+        "Stream::prefetch_to_sram(): SramArena range falls outside this Device's SRAM");
   }
   if (bytes == 0u) {
     return SramSlice{sram.base() + sram.used(), 0u};
@@ -2935,23 +2979,12 @@ void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) 
     throw std::logic_error("copy_h2d() requires a StreamKind::DmaH2D stream");
   }
   if (bytes == 0u) return;
-  constexpr size_t kMaxSinglePdma = 1024ull * 1024ull * 1024ull;  // 1 GiB
-  if (bytes <= kMaxSinglePdma) {
-    s.submit_pdma(src_host_dev_va, dst_dev, bytes,
-                  PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
-    return;
-  }
-  if (bytes > std::numeric_limits<uint64_t>::max() - dst_dev ||
-      bytes > std::numeric_limits<uint64_t>::max() - src_host_dev_va) {
-    throw std::invalid_argument("copy_h2d(): address range overflows 64-bit address space");
-  }
-  size_t off = 0u;
-  while (off < bytes) {
-    const size_t chunk = std::min(kMaxSinglePdma, bytes - off);
+  detail::validate_dma_range(dst_dev, bytes, "Stream::copy_h2d(dst)");
+  detail::validate_dma_range(src_host_dev_va, bytes, "Stream::copy_h2d(src)");
+  detail::for_each_pdma_chunk(bytes, [&](size_t off, size_t chunk) {
     s.submit_pdma(src_host_dev_va + off, dst_dev + off, chunk,
                   PDMA_DIR_HOST2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
-    off += chunk;
-  }
+  });
 }
 
 void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) {
@@ -2960,23 +2993,12 @@ void Stream::copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes) 
     throw std::logic_error("copy_d2h() requires a StreamKind::DmaD2H stream");
   }
   if (bytes == 0u) return;
-  constexpr size_t kMaxSinglePdma = 1024ull * 1024ull * 1024ull;  // 1 GiB
-  if (bytes <= kMaxSinglePdma) {
-    s.submit_pdma(src_dev, dst_host_dev_va, bytes,
-                  PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
-    return;
-  }
-  if (bytes > std::numeric_limits<uint64_t>::max() - dst_host_dev_va ||
-      bytes > std::numeric_limits<uint64_t>::max() - src_dev) {
-    throw std::invalid_argument("copy_d2h(): address range overflows 64-bit address space");
-  }
-  size_t off = 0u;
-  while (off < bytes) {
-    const size_t chunk = std::min(kMaxSinglePdma, bytes - off);
+  detail::validate_dma_range(dst_host_dev_va, bytes, "Stream::copy_d2h(dst)");
+  detail::validate_dma_range(src_dev, bytes, "Stream::copy_d2h(src)");
+  detail::for_each_pdma_chunk(bytes, [&](size_t off, size_t chunk) {
     s.submit_pdma(src_dev + off, dst_host_dev_va + off, chunk,
                   PDMA_DIR_DEV2HOST, SCAL_PDMA_RX_GROUP, /*is_memset=*/false);
-    off += chunk;
-  }
+  });
 }
 
 void Stream::copy_h2d_batch(const PdmaCopyDesc* descs, size_t count) {
@@ -3008,14 +3030,19 @@ void Stream::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) {
   if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("copy_d2d() requires a StreamKind::DmaH2D stream");
   }
+  if (bytes == 0u) return;
+  detail::validate_dma_range(dst_dev, bytes, "Stream::copy_d2d(dst)");
+  detail::validate_dma_range(src_dev, bytes, "Stream::copy_d2d(src)");
   // PDMA H2D/D2D transfers do not carry an intra-engine RAW barrier between
   // consecutive PDMA_BATCH_TRANSFER commands; drain prior writes on this stream
   // so chained H2D -> D2D -> D2D maintains strict CUDA-like FIFO semantics.
   if (s.expected_target > s.completed_target) {
     sync();
   }
-  s.submit_pdma(src_dev, dst_dev, bytes,
-                PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+  detail::for_each_pdma_chunk(bytes, [&](size_t off, size_t chunk) {
+    s.submit_pdma(src_dev + off, dst_dev + off, chunk,
+                  PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/false);
+  });
 }
 
 void Stream::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) {
@@ -3023,11 +3050,19 @@ void Stream::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) {
   if (s.kind != StreamKind::DmaH2D) {
     throw std::logic_error("memset_u32() requires a StreamKind::DmaH2D stream");
   }
+  if (bytes == 0u) return;
+  detail::validate_dma_range(dst_dev, bytes, "Stream::memset_u32(dst)");
+  if ((bytes & 3u) != 0u || (dst_dev & 3u) != 0u) {
+    throw std::invalid_argument(
+        "Stream::memset_u32: dst_dev and bytes must be 4-byte aligned for 32-bit memset");
+  }
   // Gaudi2 PDMA memset replicates the full 64-bit src_addr payload across 8B beats.
   const uint64_t pattern64 =
       (static_cast<uint64_t>(value) << 32) | static_cast<uint64_t>(value);
-  s.submit_pdma(pattern64, dst_dev, bytes,
-                PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/true);
+  detail::for_each_pdma_chunk(bytes, [&](size_t off, size_t chunk) {
+    s.submit_pdma(pattern64, dst_dev + off, chunk,
+                  PDMA_DIR_DEV2DEV, SCAL_PDMA_TX_DATA_GROUP, /*is_memset=*/true);
+  });
 }
 
 Event Stream::record() {

@@ -1369,10 +1369,6 @@ int32_t grt_sram_restore(grt_context_t* ctx, size_t mark) {
   }
   try {
     std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
-    if (mark > ctx->impl->sram.used()) {
-      throw std::invalid_argument(
-          "grt_sram_restore: mark exceeds current SRAM usage");
-    }
     ctx->impl->sram.restore(mark);
     return GRT_OK;
   } catch (const std::exception& e) {

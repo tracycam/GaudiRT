@@ -11,83 +11,104 @@ namespace gaudirt {
 
 class Device;
 class Stream;
+struct BufferAccess;
+struct HostBufferAccess;
+struct HostMappingAccess;
+struct DeviceLifetimeState;
 
 // RAII device HBM / shared-pool allocation (zero vendor header exposure).
+// Must be destroyed before its owning Device closes or is destroyed.
 struct Buffer {
   uint64_t dev_addr = 0;
   uint32_t core_addr = 0;
   void* host_ptr = nullptr;
   size_t size = 0;
 
-  Buffer() = default;
+  Buffer() noexcept;
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
   Buffer(Buffer&& other) noexcept;
   Buffer& operator=(Buffer&& other) noexcept;
-  ~Buffer();
+  ~Buffer() noexcept;
 
-  void reset();
-  uint64_t addr() const { return dev_addr; }
-  explicit operator bool() const { return handle_ != nullptr; }
+  void reset() noexcept;
+  uint64_t addr() const noexcept { return dev_addr; }
+  uint64_t device_uid() const noexcept { return device_uid_; }
+  explicit operator bool() const noexcept { return handle_ != nullptr; }
 
  private:
   friend class Device;
   friend struct BufferAccess;
   void* handle_ = nullptr;
+  uint64_t device_uid_ = 0;
+  bool tracked_external_ = false;
+  std::shared_ptr<DeviceLifetimeState> lifetime_;
 };
 
 // Page-locked, device-mapped host memory for zero-copy PDMA transfers.
+// Must be destroyed before its owning Device closes or is destroyed.
 struct HostBuffer {
   void* host_ptr = nullptr;
   uint64_t dev_addr = 0;
   size_t size = 0;
 
-  HostBuffer() = default;
+  HostBuffer() noexcept;
   HostBuffer(const HostBuffer&) = delete;
   HostBuffer& operator=(const HostBuffer&) = delete;
   HostBuffer(HostBuffer&& other) noexcept;
   HostBuffer& operator=(HostBuffer&& other) noexcept;
-  ~HostBuffer();
+  ~HostBuffer() noexcept;
 
-  void reset();
+  void reset() noexcept;
+  uint64_t device_uid() const noexcept { return device_uid_; }
   bool is_hugepage_mapped() const noexcept {
     // Gaudi2 PMMU 2 MiB hugepage pool starts at 0xfff0_8000_0000_0000
     // (4 KiB pool is 0xfff0_0000_0000_0000 .. 0xfff0_7fff_ffff_ffff).
     return (dev_addr >> 47) == 0x1ffe1ull;
   }
-  explicit operator bool() const { return host_ptr != nullptr; }
+  explicit operator bool() const noexcept { return host_ptr != nullptr; }
 
  private:
   friend class Device;
+  friend struct HostBufferAccess;
   int fd_ = -1;
+  uint64_t device_uid_ = 0;
+  bool tracked_external_ = false;
+  std::shared_ptr<DeviceLifetimeState> lifetime_;
 };
 
 // Non-owning RAII mapping of caller-provided host memory into Gaudi2 PMMU VA space.
 // Caller retains ownership of `host_ptr` and must keep it mapped until ~HostMapping()
 // (or reset()) completes. Safe for direct TPC/MME PCIe reads and zero-copy PDMA.
+// Must be destroyed before its owning Device closes or is destroyed.
 struct HostMapping {
   void* host_ptr = nullptr;
   uint64_t dev_addr = 0;
   size_t size = 0;
 
-  HostMapping() = default;
+  HostMapping() noexcept;
   HostMapping(const HostMapping&) = delete;
   HostMapping& operator=(const HostMapping&) = delete;
   HostMapping(HostMapping&& other) noexcept;
   HostMapping& operator=(HostMapping&& other) noexcept;
-  ~HostMapping();
+  ~HostMapping() noexcept;
 
-  void reset();
-  uint64_t addr() const { return dev_addr; }
+  void reset() noexcept;
+  uint64_t addr() const noexcept { return dev_addr; }
+  uint64_t device_uid() const noexcept { return device_uid_; }
   bool is_hugepage_mapped() const noexcept {
     return (dev_addr >> 47) == 0x1ffe1ull;
   }
-  explicit operator bool() const { return dev_addr != 0; }
+  explicit operator bool() const noexcept { return dev_addr != 0; }
 
  private:
   friend class Device;
+  friend struct HostMappingAccess;
   int fd_ = -1;
   uint64_t unmap_dev_addr_ = 0;
+  uint64_t device_uid_ = 0;
+  bool tracked_external_ = false;
+  std::shared_ptr<DeviceLifetimeState> lifetime_;
 };
 
 // Explicit slice inside the 48 MiB on-chip SRAM.
@@ -100,25 +121,38 @@ struct SramSlice {
 };
 
 // Explicit 48 MiB on-chip SRAM bump allocator. Fail-fast on OOM; never spills to HBM.
+// Base-address contract:
+//   - For `capacity_bytes > 0`, `base_addr` must be non-zero and `base_addr + capacity_bytes`
+//     must not overflow `uint64_t`.
+//   - `base_addr` is not required to be aligned to any particular granularity; `alloc()` and
+//     `can_fit()` always align the actual returned physical address (`base_ + offset_`) up to
+//     the requested power-of-two `alignment`, never merely `offset_`.
+//   - `restore(mark)` rejects `mark > used()` with `std::invalid_argument`.
+//   - Arenas obtained from `Device::sram_arena()` carry the owning `device_uid()`; manually
+//     constructed arenas have `device_uid() == 0` (unbound to any Device).
 class SramArena {
  public:
-  SramArena(uint64_t base_addr, size_t capacity_bytes)
-      : base_(base_addr), capacity_(capacity_bytes), offset_(0) {}
+  SramArena(uint64_t base_addr, size_t capacity_bytes);
 
   SramSlice alloc(size_t bytes, size_t alignment = 256);
-  void reset() { offset_ = 0; }
-  void restore(size_t mark) { offset_ = mark; }
-  size_t mark() const { return offset_; }
+  bool can_fit(size_t bytes, size_t alignment = 256) const;
+  void reset() noexcept { offset_ = 0; }
+  void restore(size_t mark);
+  size_t mark() const noexcept { return offset_; }
 
-  uint64_t base() const { return base_; }
-  size_t capacity() const { return capacity_; }
-  size_t used() const { return offset_; }
-  size_t remaining() const { return capacity_ - offset_; }
+  uint64_t base() const noexcept { return base_; }
+  size_t capacity() const noexcept { return capacity_; }
+  size_t used() const noexcept { return offset_; }
+  size_t remaining() const noexcept { return capacity_ - offset_; }
+  uint64_t device_uid() const noexcept { return device_uid_; }
 
  private:
-  uint64_t base_;
-  size_t capacity_;
-  size_t offset_;
+  friend class Device;
+  SramArena(uint64_t base_addr, size_t capacity_bytes, uint64_t device_uid);
+  uint64_t base_ = 0;
+  size_t capacity_ = 0;
+  size_t offset_ = 0;
+  uint64_t device_uid_ = 0;
 };
 
 struct DeviceProps {
@@ -138,14 +172,25 @@ struct DeviceProps {
 };
 
 // Bare-metal Intel Gaudi2 device handle (links only libhl-thunk + libscal).
+// Strict unique ownership contract:
+//   - All externally owned child resources (Buffer, HostBuffer, HostMapping, Stream,
+//     TpcKernel, GraphExec, Comm, StreamProfiler) must be destroyed before close() or ~Device().
+//   - `close()` is idempotent and fallible: if any external resource remains active, it throws
+//     `std::runtime_error` naming the active counts and leaves the Device open and valid.
+//   - `~Device()` is `noexcept`: if external resources remain active on destruction, it emits
+//     a deterministic fatal diagnostic to stderr, marks the lifetime dead, and skips
+//     destructive teardown so dangling child destructors do not cause use-after-free.
 class Device {
  public:
   static std::unique_ptr<Device> open(uint32_t module_id);
-  ~Device();
+  ~Device() noexcept;
 
   Device(const Device&) = delete;
   Device& operator=(const Device&) = delete;
 
+  void close();
+  bool is_open() const noexcept;
+  uint64_t uid() const noexcept;
   const DeviceProps& props() const;
 
   // Query live global HBM pool free and total byte capacity (excludes SCAL/FW reserved HBM).

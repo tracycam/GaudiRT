@@ -3754,6 +3754,200 @@ int main() {
       }
       CHECK(c_waits_on_x);
     }
+
+    // 19. F1: SramArena physical alignment/overflow/restore, DMA validation, hex format,
+    //         EDMA PatchSlot end-of-span PMMU check, and DeviceLifetimeState close/destroy.
+    {
+      auto expect_throw_f1 = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::exception&) {
+          return true;
+        }
+      };
+
+      // 19a. SramArena: all 4 user-reproduced boundaries + constructor overflow.
+      CHECK(expect_throw_f1([] { (void)SramArena(0ull, 4096u); }));
+      CHECK(expect_throw_f1([] { (void)SramArena(UINT64_MAX - 100ull, 200u); }));
+      {
+        SramArena empty_a(0ull, 0u);
+        CHECK(empty_a.capacity() == 0u && empty_a.device_uid() == 0ull);
+        CHECK(expect_throw_f1([&] { (void)empty_a.alloc(1u, 256u); }));
+      }
+      {
+        SramArena a(0x1000ull, 4096u);
+        CHECK(expect_throw_f1([&] { (void)a.alloc(std::numeric_limits<size_t>::max(), 256u); }));
+        CHECK(a.used() == 0u);
+        CHECK(expect_throw_f1([&] { (void)a.alloc(16u, 0u); }));
+        CHECK(expect_throw_f1([&] { (void)a.alloc(16u, 3u); }));
+        CHECK(expect_throw_f1([&] { (void)a.alloc(16u, 6u); }));
+        CHECK(!a.can_fit(std::numeric_limits<size_t>::max(), 256u));
+        CHECK(expect_throw_f1([&] { (void)a.can_fit(16u, 3u); }));
+        CHECK(expect_throw_f1([&] { a.restore(1u); }));
+        CHECK(expect_throw_f1([&] { a.restore(4097u); }));
+        CHECK(a.remaining() == 4096u);
+        const auto s0 = a.alloc(1u, 256u);
+        CHECK(s0.addr == 0x1000ull && a.used() == 1u);
+        const size_t mk = a.mark();
+        const auto s1 = a.alloc(16u, 256u);
+        CHECK(s1.addr == 0x1100ull && (s1.addr % 256u) == 0u);
+        CHECK(expect_throw_f1([&] { a.restore(a.used() + 1u); }));
+        // Alignment pushes past capacity -> OOM message must not underflow remaining.
+        CHECK(!a.can_fit(1u, 8192u));
+        bool oom_ok = false;
+        try {
+          (void)a.alloc(1u, 8192u);
+        } catch (const std::runtime_error& e) {
+          oom_ok = (std::string(e.what()).find("remaining 0 B") != std::string::npos);
+        }
+        CHECK(oom_ok);
+        a.restore(mk);
+        CHECK(a.used() == 1u);
+      }
+      {
+        // Unaligned external arena base: returned physical addr must still satisfy alignment.
+        SramArena u(0x1001ull, 4096u);
+        CHECK(u.can_fit(32u, 256u));
+        const auto s = u.alloc(32u, 256u);
+        CHECK(s.addr == 0x1100ull && (s.addr % 256u) == 0u);
+        CHECK(u.used() == (0x1100u - 0x1001u) + 32u);
+        // Zero-byte alloc still aligns physical address.
+        const auto z = u.alloc(0u, 256u);
+        CHECK((z.addr % 256u) == 0u);
+        // Tiny unaligned arena where no 256B-aligned address fits inside capacity.
+        SramArena tiny(0x1001ull, 100u);
+        CHECK(!tiny.can_fit(1u, 256u));
+        CHECK(expect_throw_f1([&] { (void)tiny.alloc(1u, 256u); }));
+      }
+      {
+        // Alignment near SIZE_MAX must not overflow.
+        SramArena a(0x1000ull, 4096u);
+        const size_t huge_pow2 = size_t{1u} << (sizeof(size_t) * 8u - 1u);
+        CHECK(!a.can_fit(1u, huge_pow2));
+        CHECK(expect_throw_f1([&] { (void)a.alloc(1u, huge_pow2); }));
+      }
+
+      // 19b. checked_align_up_sz, format_hex_u64, validate_dma_range, for_each_pdma_chunk.
+      CHECK(detail::checked_align_up_sz(0u, 256u) == 0u);
+      CHECK(detail::checked_align_up_sz(1u, 256u) == 256u);
+      CHECK(detail::checked_align_up_sz(256u, 256u) == 256u);
+      CHECK(expect_throw_f1([] { (void)detail::checked_align_up_sz(1u, 0u); }));
+      CHECK(expect_throw_f1([] { (void)detail::checked_align_up_sz(1u, 3u); }));
+      CHECK(expect_throw_f1([] {
+        (void)detail::checked_align_up_sz(std::numeric_limits<size_t>::max(), 256u);
+      }));
+      CHECK(detail::format_hex_u64(0x1234abcdULL) == "0x1234abcd");
+      {
+        bool hex_ok = false;
+        try {
+          detail::require_same_4g_window(0x1fffffff0ull, 32u, "test");
+        } catch (const std::logic_error& e) {
+          hex_ok = (std::string(e.what()).find("0x1fffffff0") != std::string::npos);
+        }
+        CHECK(hex_ok);
+      }
+      detail::validate_dma_range(0ull, 0u, "ok");
+      detail::validate_host_ptr(nullptr, 0u, "ok");
+      CHECK(expect_throw_f1([] { detail::validate_dma_range(0ull, 1u, "null"); }));
+      CHECK(expect_throw_f1([] { detail::validate_dma_range(UINT64_MAX - 8ull, 16u, "ovf"); }));
+      CHECK(expect_throw_f1([] { detail::validate_host_ptr(nullptr, 1u, "null"); }));
+      {
+        size_t chunks = 0u, total = 0u;
+        bool chunks_ok = true;
+        const size_t want = 2ull * detail::kPdmaMaxChunkBytes + 123u;
+        detail::for_each_pdma_chunk(want, [&](size_t off, size_t len) {
+          if (off != total || len > detail::kPdmaMaxChunkBytes) chunks_ok = false;
+          ++chunks;
+          total += len;
+        });
+        CHECK(chunks_ok && chunks == 3u && total == want);
+      }
+
+      // 19c. SlotOffsetBounds EDMA tail crossing into Host PMMU (0xfff0_...).
+      {
+        std::vector<detail::AddrPatchTarget> pts = {
+            detail::AddrPatchTarget{1u, 0ll, 0u, 4u, detail::PatchBlobKind::Edma, 4096u},
+        };
+        auto b = detail::build_slot_offset_bounds(2u, pts);
+        // Base is 1024 B below 0xfff0_0000_0000_0000, so tail reaches into Host PMMU.
+        const uint64_t just_below = 0xfff0000000000000ull - 1024ull;
+        CHECK(expect_throw_f1([&] { detail::validate_addr_slot_bounds(just_below, b[1]); }));
+        // Base 4096 B below fits cleanly.
+        detail::validate_addr_slot_bounds(0xfff0000000000000ull - 4096ull, b[1]);
+        // Base near UINT64_MAX where offset+tail overflows uint64_t must throw.
+        CHECK(expect_throw_f1([&] {
+          detail::validate_addr_slot_bounds(UINT64_MAX - 100ull, b[1]);
+        }));
+        // Merge preserves larger EDMA tail.
+        std::vector<detail::AddrPatchTarget> pts2 = {
+            detail::AddrPatchTarget{1u, 0ll, 0u, 4u, detail::PatchBlobKind::Edma, 8192u},
+        };
+        auto b2 = detail::build_slot_offset_bounds(2u, pts2);
+        detail::merge_slot_offset_bounds(b, b2);
+        CHECK(expect_throw_f1([&] {
+          detail::validate_addr_slot_bounds(0xfff0000000000000ull - 4096ull, b[1]);
+        }));
+        // Initial patched addr span crossing PMMU in plan_edma_linear_ops must throw.
+        CHECK(expect_throw_f1([&] {
+          AddrRef d(just_below, 1ull, 1u, 0ll);
+          AddrRef s(0x10000000ull);
+          (void)detail::plan_edma_linear_ops(d, s, 4096u);
+        }));
+      }
+
+      // 19d. DeviceLifetimeState: close() refusal/retry/idempotency + destroy() fatal skip.
+      {
+        detail::DeviceLifetimeState st(42ull);
+        int teardown_calls = 0;
+        auto no_exempt = []() { return std::pair<size_t, size_t>{0u, 0u}; };
+        st.acquire_external(detail::DeviceResourceKind::Buffer, "buf");
+        st.acquire_external(detail::DeviceResourceKind::Stream, "str");
+        CHECK(expect_throw_f1([&] {
+          detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
+        }));
+        CHECK(teardown_calls == 0);
+        CHECK(st.alive.load() && st.accepting_new.load());
+        // Still accepts new resources while open after refused close.
+        st.acquire_external(detail::DeviceResourceKind::HostMapping, "hm");
+        st.release_external(detail::DeviceResourceKind::HostMapping);
+        st.release_external(detail::DeviceResourceKind::Buffer);
+        st.release_external(detail::DeviceResourceKind::Stream);
+        detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
+        CHECK(teardown_calls == 1 && !st.alive.load() && !st.accepting_new.load());
+        // Idempotent second close.
+        detail::finalize_device_close(st, no_exempt, [&] { ++teardown_calls; });
+        CHECK(teardown_calls == 1);
+        // Acquiring after close fails and does not leak count.
+        CHECK(expect_throw_f1([&] {
+          st.acquire_external(detail::DeviceResourceKind::Buffer, "after");
+        }));
+        CHECK(st.count(detail::DeviceResourceKind::Buffer) == 0u);
+      }
+      {
+        // Destructor with leaked external handle skips teardown and marks alive=false.
+        detail::DeviceLifetimeState st(43ull);
+        int teardown_calls = 0;
+        st.acquire_external(detail::DeviceResourceKind::HostBuffer, "hb");
+        const bool clean = detail::finalize_device_destroy(
+            st, []() { return std::pair<size_t, size_t>{0u, 0u}; },
+            [&]() noexcept { ++teardown_calls; });
+        CHECK(!clean && teardown_calls == 0 && !st.alive.load() && !st.accepting_new.load());
+        // Dangling child release still decrements cleanly without calling teardown.
+        st.release_external(detail::DeviceResourceKind::HostBuffer);
+        CHECK(st.count(detail::DeviceResourceKind::HostBuffer) == 0u);
+      }
+      {
+        // Exempt quarantined buffers do not block close.
+        detail::DeviceLifetimeState st(44ull);
+        int teardown_calls = 0;
+        st.acquire_external(detail::DeviceResourceKind::Buffer, "qbuf");
+        detail::finalize_device_close(
+            st, []() { return std::pair<size_t, size_t>{1u, 0u}; },
+            [&] { ++teardown_calls; });
+        CHECK(teardown_calls == 1 && !st.alive.load());
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

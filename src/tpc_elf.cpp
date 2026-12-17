@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/tpc_elf.hpp"
 #include "internal.hpp"
+#include "runtime_guards.hpp"
 #include "tpc_elf_parse.hpp"
 
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace gaudirt {
-
-namespace {
-
-size_t align_up(size_t v, size_t align) {
-  return (v + align - 1) & ~(align - 1);
-}
-
-}  // namespace
 
 TpcKernel TpcKernel::load(const Device& dev, const std::string& elf_path) {
   std::ifstream ifs(elf_path, std::ios::binary | std::ios::ate);
   if (!ifs) {
     throw std::runtime_error("Cannot open TPC ELF: " + elf_path);
   }
-  const size_t file_size = static_cast<size_t>(ifs.tellg());
+  const std::streampos end_pos = ifs.tellg();
+  if (end_pos < 0) {
+    throw std::runtime_error("Cannot determine size of TPC ELF: " + elf_path);
+  }
+  const auto file_size_u64 = static_cast<uint64_t>(end_pos);
+  if (file_size_u64 == 0u ||
+      file_size_u64 > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+    throw std::runtime_error("Invalid TPC ELF size: " + elf_path);
+  }
+  const size_t file_size = static_cast<size_t>(file_size_u64);
   ifs.seekg(0, std::ios::beg);
   std::vector<uint8_t> bytes(file_size);
   if (!ifs.read(reinterpret_cast<char*>(bytes.data()),
@@ -39,7 +42,7 @@ TpcKernel TpcKernel::load_raw_text(const Device& dev, const uint8_t* text_bytes,
     throw std::invalid_argument(
         "TpcKernel::load_raw_text: text_bytes must be non-null and 16-byte aligned in size");
   }
-  const size_t padded_size = align_up(text_size, 256);
+  const size_t padded_size = detail::checked_align_up_sz(text_size, 256u);
   std::vector<uint8_t> padded(padded_size, 0);
   std::memcpy(padded.data(), text_bytes, text_size);
 

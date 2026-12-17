@@ -39,6 +39,7 @@ add_test(
 # Guard 2 (host-only): Numerical verifier + HazardEngine + MME descriptor + SyncPool + CommProtocol unit tests (zero SDK required).
 add_executable(test_00_host_unit
   tests/test_00_host_unit.cpp
+  src/sram_arena.cpp
   src/mme_desc.cpp
   src/hw/sync_pool.cpp
   src/ops/vliw/vliw_program.cpp
@@ -48,6 +49,7 @@ target_include_directories(test_00_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/tests
 )
+target_link_libraries(test_00_host_unit PRIVATE Threads::Threads)
 target_compile_definitions(test_00_host_unit PRIVATE GAUDIRT_HOST_ONLY=1)
 target_compile_options(test_00_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
@@ -114,6 +116,7 @@ if(GAUDIRT_BUILD_DEVICE)
 
   add_library(gaudirt SHARED
     src/device.cpp
+    src/sram_arena.cpp
     src/stream.cpp
     src/profiler.cpp
     src/tpc_elf.cpp

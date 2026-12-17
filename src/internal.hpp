@@ -42,10 +42,45 @@ inline constexpr size_t kMaxConcurrentUnjoinedComms = 8u;
 inline constexpr size_t kMaxConcurrentForkComputeSegs = 16u;
 
 struct BufferAccess {
-  static scal_buffer_handle_t raw(const Buffer& b) {
+  static scal_buffer_handle_t raw(const Buffer& b) noexcept {
     return static_cast<scal_buffer_handle_t>(b.handle_);
   }
-  static void set(Buffer& b, scal_buffer_handle_t h) { b.handle_ = h; }
+  static void set(Buffer& b, scal_buffer_handle_t h, uint64_t uid, bool external,
+                  std::shared_ptr<detail::DeviceLifetimeState> lt) noexcept {
+    b.handle_ = h;
+    b.device_uid_ = uid;
+    b.tracked_external_ = external;
+    b.lifetime_ = std::move(lt);
+  }
+  static void detach_external(Buffer& b) noexcept {
+    if (b.tracked_external_ && b.lifetime_) {
+      b.lifetime_->release_external(detail::DeviceResourceKind::Buffer);
+      b.tracked_external_ = false;
+    }
+  }
+  static bool is_tracked_external(const Buffer& b) noexcept {
+    return b.tracked_external_ && b.handle_ != nullptr;
+  }
+};
+
+struct HostBufferAccess {
+  static void detach_external(HostBuffer& b) noexcept {
+    if (b.tracked_external_ && b.lifetime_) {
+      b.lifetime_->release_external(detail::DeviceResourceKind::HostBuffer);
+      b.tracked_external_ = false;
+    }
+  }
+  static void* release_raw_host_ptr_without_unmap(HostBuffer& b) noexcept {
+    detach_external(b);
+    void* p = b.host_ptr;
+    b.fd_ = -1;
+    b.host_ptr = nullptr;
+    b.dev_addr = 0;
+    b.size = 0;
+    b.device_uid_ = 0;
+    b.lifetime_.reset();
+    return p;
+  }
 };
 
 struct TpcKernelAccess {
@@ -195,7 +230,8 @@ struct GraphStep {
 };
 
 struct StreamInternalAccess {
-  static Stream create_internal(const Device& dev, StreamKind kind, uint32_t index);
+  static Stream create_internal(const Device& dev, StreamKind kind, uint32_t index,
+                                bool track_external = true);
   static Stream create_comm_stream(const Device& dev);
   static const Device& device(const Stream& s);
   static void emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_t data);
@@ -425,6 +461,7 @@ struct PhysicalQueueState {
 // Private implementation of Device.
 struct Device::Impl {
   uint64_t device_uid = 0;  // Monotonic per-Device::open() identity (ABA-free)
+  std::shared_ptr<detail::DeviceLifetimeState> lifetime;
   int fd = -1;
   scal_handle_t scal = nullptr;
   scal_pool_handle_t pool_hbm = nullptr;
@@ -494,13 +531,24 @@ struct Device::Impl {
   uint64_t zero_pred_line_addr(const Device& dev) const;
   detail::SobRef static_seg_done_sob() const;
   const StaticPipeSync& static_pipe_sync() const;
+  void require_open(const char* what) const;
+  bool is_open() const noexcept;
+  void close();
+  bool destroy_noexcept() noexcept;
+  std::pair<size_t, size_t> count_quarantined_external_resources() const noexcept;
+  void teardown_locked() noexcept;
+
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
-                         size_t alignment) const;
+                         size_t alignment, bool track_external = true) const;
   Buffer alloc_from_pool_within_4g(scal_pool_handle_t pool, size_t bytes,
-                                   size_t alignment) const;
-  Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256) const;
-  Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256) const;
-  Buffer alloc_host_shared(size_t bytes, size_t alignment = 256) const;
+                                   size_t alignment, bool track_external = true) const;
+  Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256,
+                             bool track_external = true) const;
+  Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256,
+                          bool track_external = true) const;
+  Buffer alloc_host_shared(size_t bytes, size_t alignment = 256,
+                           bool track_external = true) const;
+  HostBuffer alloc_host_pinned_internal(size_t bytes, bool track_external) const;
   Stream& get_sys_tx(const Device& dev) const;
   Stream& get_sys_rx(const Device& dev) const;
   HostBuffer& get_dma_stage(const Device& dev) const;

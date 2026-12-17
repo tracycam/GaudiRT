@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,7 @@ struct AddrPatchTarget {
   size_t lo_word_off = 0;  // Byte offset of 32-bit addr_lo inside target patched blob
   size_t hi_word_off = 0;  // Byte offset of 32-bit addr_hi inside target patched blob
   PatchBlobKind target_blob = PatchBlobKind::Tpc;
+  size_t access_bytes = 0;  // Bounding access length in bytes (0 = base-byte only)
 };
 
 struct SrfPatchTarget {
@@ -66,6 +68,11 @@ struct SlotOffsetBounds {
   bool touches_edma = false;
   int64_t min_offset = std::numeric_limits<int64_t>::max();
   int64_t max_offset = std::numeric_limits<int64_t>::min();
+  // Exact inclusive [edma_min_offset, edma_max_end_i64 + edma_max_end_extra] byte bounds
+  // across all EDMA targets (captures `offset + access_bytes - 1` even past INT64_MAX).
+  int64_t edma_min_offset = std::numeric_limits<int64_t>::max();
+  int64_t edma_max_end_i64 = std::numeric_limits<int64_t>::min();
+  uint64_t edma_max_end_extra = 0;
 };
 
 // Per-PatchSlot congruence constraint: (base_addr + offset) % align == 0,
@@ -77,6 +84,51 @@ struct SlotAlignmentConstraint {
 
 inline constexpr bool is_power_of_two_u64(uint64_t v) noexcept {
   return v != 0ull && (v & (v - 1ull)) == 0ull;
+}
+
+inline size_t checked_align_up_sz(size_t v, size_t align) {
+  if (!is_power_of_two_u64(align)) {
+    throw std::invalid_argument("checked_align_up_sz: alignment must be a non-zero power of two");
+  }
+  const size_t mask = align - 1u;
+  if (v > std::numeric_limits<size_t>::max() - mask) {
+    throw std::overflow_error("checked_align_up_sz: size overflow");
+  }
+  return (v + mask) & ~mask;
+}
+
+inline std::string format_hex_u64(uint64_t v) {
+  char buf[20];
+  std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+  return std::string(buf);
+}
+
+inline void validate_host_ptr(const void* ptr, size_t bytes, const char* what) {
+  if (bytes > 0u && ptr == nullptr) {
+    throw std::invalid_argument(std::string(what) + ": null host pointer for non-zero transfer");
+  }
+}
+
+inline void validate_dma_range(uint64_t addr, size_t bytes, const char* what) {
+  if (bytes == 0u) return;
+  if (addr == 0ull) {
+    throw std::invalid_argument(std::string(what) + ": null device address for non-zero transfer");
+  }
+  if (static_cast<uint64_t>(bytes) > std::numeric_limits<uint64_t>::max() - addr) {
+    throw std::invalid_argument(std::string(what) + ": address range overflows 64-bit address space");
+  }
+}
+
+inline constexpr size_t kPdmaMaxChunkBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB
+
+template <typename Fn>
+inline void for_each_pdma_chunk(size_t bytes, Fn&& fn) {
+  size_t off = 0u;
+  while (off < bytes) {
+    const size_t chunk = std::min(kPdmaMaxChunkBytes, bytes - off);
+    fn(off, chunk);
+    off += chunk;
+  }
 }
 
 inline SlotAlignmentConstraint make_slot_alignment(int64_t patch_offset, uint64_t align) {
@@ -164,8 +216,8 @@ inline constexpr bool same_4g_window(uint64_t addr, size_t bytes) noexcept {
 inline void require_same_4g_window(uint64_t addr, size_t bytes, const char* context) {
   if (!same_4g_window(addr, bytes)) {
     throw std::logic_error(
-        std::string(context) + ": recipe buffer [0x" +
-        std::to_string(addr) + ", +" + std::to_string(bytes) +
+        std::string(context) + ": recipe buffer [" +
+        format_hex_u64(addr) + ", +" + std::to_string(bytes) +
         " B) straddles a 4 GiB boundary (violates Gaudi2 32-bit static CQ_PTR_LO)");
   }
 }
@@ -188,6 +240,71 @@ inline uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
   return base + pos;
 }
 
+inline void normalize_signed_plus_span(int64_t offset, uint64_t extra,
+                                       int64_t& out_i64, uint64_t& out_extra) noexcept {
+  const uint64_t room = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+                        static_cast<uint64_t>(offset);
+  if (extra <= room) {
+    out_i64 = static_cast<int64_t>(static_cast<uint64_t>(offset) + extra);
+    out_extra = 0ull;
+  } else {
+    out_i64 = std::numeric_limits<int64_t>::max();
+    out_extra = extra - room;
+  }
+}
+
+inline bool normalized_end_greater(int64_t a_i64, uint64_t a_extra,
+                                   int64_t b_i64, uint64_t b_extra) noexcept {
+  return (a_i64 != b_i64) ? (a_i64 > b_i64) : (a_extra > b_extra);
+}
+
+inline void record_edma_span(SlotOffsetBounds& b, int64_t offset, size_t access_bytes) noexcept {
+  const uint64_t tail = (access_bytes > 0u) ? static_cast<uint64_t>(access_bytes - 1u) : 0ull;
+  int64_t end_i64 = 0;
+  uint64_t end_extra = 0;
+  normalize_signed_plus_span(offset, tail, end_i64, end_extra);
+  if (!b.touches_edma) {
+    b.touches_edma = true;
+    b.edma_min_offset = offset;
+    b.edma_max_end_i64 = end_i64;
+    b.edma_max_end_extra = end_extra;
+  } else {
+    if (offset < b.edma_min_offset) b.edma_min_offset = offset;
+    if (normalized_end_greater(end_i64, end_extra, b.edma_max_end_i64, b.edma_max_end_extra)) {
+      b.edma_max_end_i64 = end_i64;
+      b.edma_max_end_extra = end_extra;
+    }
+  }
+}
+
+inline void merge_slot_offset_bounds(std::vector<SlotOffsetBounds>& dst,
+                                     const std::vector<SlotOffsetBounds>& src) noexcept {
+  for (size_t i = 0; i < src.size() && i < dst.size(); ++i) {
+    if (!src[i].has_targets) continue;
+    if (!dst[i].has_targets) {
+      dst[i] = src[i];
+      continue;
+    }
+    dst[i].min_offset = std::min(dst[i].min_offset, src[i].min_offset);
+    dst[i].max_offset = std::max(dst[i].max_offset, src[i].max_offset);
+    if (src[i].touches_edma) {
+      if (!dst[i].touches_edma) {
+        dst[i].touches_edma = true;
+        dst[i].edma_min_offset = src[i].edma_min_offset;
+        dst[i].edma_max_end_i64 = src[i].edma_max_end_i64;
+        dst[i].edma_max_end_extra = src[i].edma_max_end_extra;
+      } else {
+        dst[i].edma_min_offset = std::min(dst[i].edma_min_offset, src[i].edma_min_offset);
+        if (normalized_end_greater(src[i].edma_max_end_i64, src[i].edma_max_end_extra,
+                                   dst[i].edma_max_end_i64, dst[i].edma_max_end_extra)) {
+          dst[i].edma_max_end_i64 = src[i].edma_max_end_i64;
+          dst[i].edma_max_end_extra = src[i].edma_max_end_extra;
+        }
+      }
+    }
+  }
+}
+
 inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
     size_t num_slots, const std::vector<AddrPatchTarget>& patches) {
   std::vector<SlotOffsetBounds> out(num_slots);
@@ -197,7 +314,7 @@ inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
     }
     auto& b = out[t.patch_id];
     if (t.target_blob == PatchBlobKind::Edma) {
-      b.touches_edma = true;
+      record_edma_span(b, t.byte_offset, t.access_bytes);
     }
     if (!b.has_targets) {
       b.has_targets = true;
@@ -225,7 +342,18 @@ inline void validate_addr_slot_bounds(uint64_t new_base_addr,
         "PatchSlot offset resolves to invalid zero device address");
   }
   if (bounds.touches_edma) {
-    require_edma_non_host_pmmu(lo_addr, hi_addr, "GraphExec::set_addr");
+    uint64_t edma_lo = lo_addr;
+    uint64_t edma_hi = hi_addr;
+    if (bounds.edma_min_offset <= bounds.edma_max_end_i64) {
+      edma_lo = apply_signed_offset(new_base_addr, bounds.edma_min_offset);
+      edma_hi = apply_signed_offset(new_base_addr, bounds.edma_max_end_i64);
+      if (bounds.edma_max_end_extra > std::numeric_limits<uint64_t>::max() - edma_hi) {
+        throw std::invalid_argument(
+            "GraphExec::set_addr: EDMA transfer span overflows 64-bit address space");
+      }
+      edma_hi += bounds.edma_max_end_extra;
+    }
+    require_edma_non_host_pmmu(edma_lo, edma_hi, "GraphExec::set_addr");
   }
 }
 
@@ -415,6 +543,147 @@ inline bool flush_host_dma_if_remote_numa(const void* ptr, size_t bytes,
 #endif
 }
 
+}  // namespace gaudirt::detail
+
+namespace gaudirt {
+
+// Strict unique-Device lifetime & external-child registration state.
+// Holds ZERO pointers back to Device, SCAL, or child resources (cycle-free by construction).
+enum class DeviceResourceKind : uint8_t {
+  Buffer = 0,
+  HostBuffer = 1,
+  HostMapping = 2,
+  Stream = 3,
+};
+
+struct DeviceLifetimeState {
+  uint64_t device_uid = 0;
+  std::atomic<bool> accepting_new{true};
+  std::atomic<bool> alive{true};
+  std::array<std::atomic<size_t>, 4> counts{0u, 0u, 0u, 0u};
+  mutable std::mutex close_mu;
+
+  explicit DeviceLifetimeState(uint64_t uid) noexcept : device_uid(uid) {}
+
+  void acquire_external(DeviceResourceKind kind, const char* what) {
+    auto& c = counts[static_cast<size_t>(kind)];
+    c.fetch_add(1u, std::memory_order_seq_cst);
+    if (!accepting_new.load(std::memory_order_seq_cst)) {
+      c.fetch_sub(1u, std::memory_order_seq_cst);
+      throw std::logic_error(std::string(what) + ": Device is closed");
+    }
+  }
+
+  void release_external(DeviceResourceKind kind) noexcept {
+    auto& c = counts[static_cast<size_t>(kind)];
+    const size_t prev = c.fetch_sub(1u, std::memory_order_seq_cst);
+    if (prev == 0u) {
+      std::fprintf(stderr,
+                   "[GaudiRT FATAL] DeviceLifetimeState(uid=%llu) counter underflow (kind=%u)\n",
+                   static_cast<unsigned long long>(device_uid),
+                   static_cast<unsigned>(kind));
+      std::abort();
+    }
+  }
+
+  size_t count(DeviceResourceKind kind) const noexcept {
+    return counts[static_cast<size_t>(kind)].load(std::memory_order_seq_cst);
+  }
+
+  std::array<size_t, 4> remaining_counts(size_t exempt_buffers = 0u,
+                                         size_t exempt_host_buffers = 0u) const noexcept {
+    const size_t b = count(DeviceResourceKind::Buffer);
+    const size_t hb = count(DeviceResourceKind::HostBuffer);
+    const size_t hm = count(DeviceResourceKind::HostMapping);
+    const size_t s = count(DeviceResourceKind::Stream);
+    return {
+        (b > exempt_buffers) ? (b - exempt_buffers) : 0u,
+        (hb > exempt_host_buffers) ? (hb - exempt_host_buffers) : 0u,
+        hm,
+        s,
+    };
+  }
+
+  static size_t sum_counts(const std::array<size_t, 4>& c) noexcept {
+    return c[0] + c[1] + c[2] + c[3];
+  }
+
+  static std::string format_counts(const std::array<size_t, 4>& c) {
+    return "buffers=" + std::to_string(c[0]) +
+           ", host_buffers=" + std::to_string(c[1]) +
+           ", host_mappings=" + std::to_string(c[2]) +
+           ", streams=" + std::to_string(c[3]);
+  }
+};
+
+}  // namespace gaudirt
+
+namespace gaudirt::detail {
+
+using gaudirt::DeviceLifetimeState;
+using gaudirt::DeviceResourceKind;
+
+// Fallible, idempotent close coordinator: if any external child resource remains active,
+// restores `accepting_new = true` (Device remains open & valid) and throws.
+template <typename ExemptFn, typename TeardownFn>
+inline void finalize_device_close(DeviceLifetimeState& st,
+                                  ExemptFn&& get_exempt,
+                                  TeardownFn&& teardown) {
+  std::lock_guard<std::mutex> lk(st.close_mu);
+  if (!st.alive.load(std::memory_order_acquire)) {
+    return;  // Already closed (idempotent).
+  }
+  st.accepting_new.store(false, std::memory_order_seq_cst);
+  const auto [ex_b, ex_hb] = get_exempt();
+  const auto rem = st.remaining_counts(ex_b, ex_hb);
+  const size_t total = DeviceLifetimeState::sum_counts(rem);
+  if (total > 0u) {
+    st.accepting_new.store(true, std::memory_order_seq_cst);
+    throw std::runtime_error(
+        "Device::close(uid=" + std::to_string(st.device_uid) + "): cannot close while " +
+        std::to_string(total) + " external resource(s) remain active (" +
+        DeviceLifetimeState::format_counts(rem) + "); Device remains open");
+  }
+  try {
+    teardown();
+  } catch (...) {
+    st.alive.store(false, std::memory_order_release);
+    throw;
+  }
+  st.alive.store(false, std::memory_order_release);
+}
+
+// Noexcept destructor coordinator: returns true iff teardown executed cleanly (or device
+// was already closed); returns false if external resources leaked (in which case `alive`
+// is set false and destructive teardown is skipped to prevent dangling-handle UAF).
+template <typename ExemptFn, typename TeardownFn>
+inline bool finalize_device_destroy(DeviceLifetimeState& st,
+                                    ExemptFn&& get_exempt,
+                                    TeardownFn&& teardown) noexcept {
+  if (!st.alive.load(std::memory_order_acquire)) {
+    return true;
+  }
+  st.accepting_new.store(false, std::memory_order_seq_cst);
+  const auto [ex_b, ex_hb] = get_exempt();
+  const auto rem = st.remaining_counts(ex_b, ex_hb);
+  const size_t total = DeviceLifetimeState::sum_counts(rem);
+  if (total > 0u) {
+    std::fprintf(
+        stderr,
+        "[GaudiRT FATAL] ~Device(uid=%llu) destroyed with %zu active external resource(s) "
+        "(buffers=%zu, host_buffers=%zu, host_mappings=%zu, streams=%zu); "
+        "skipping destructive teardown to prevent use-after-free. "
+        "Destroy all child handles or call Device::close() first.\n",
+        static_cast<unsigned long long>(st.device_uid),
+        total, rem[0], rem[1], rem[2], rem[3]);
+    st.alive.store(false, std::memory_order_release);
+    return false;
+  }
+  teardown();
+  st.alive.store(false, std::memory_order_release);
+  return true;
+}
+
 // Physical SCAL queue ownership & fault quarantine state machine.
 enum class QueueSlotState : uint8_t {
   Free = 0,
@@ -577,6 +846,18 @@ struct EdmaOpPlan {
   bool is_2d = false;
 };
 
+inline size_t edma_op_src_span(const EdmaOpPlan& op) noexcept {
+  if (!op.is_2d || op.rows <= 1u) return op.row_bytes;
+  const uint32_t stride = op.src_stride ? op.src_stride : op.row_bytes;
+  return static_cast<size_t>(static_cast<uint64_t>(op.rows - 1u) * stride + op.row_bytes);
+}
+
+inline size_t edma_op_dst_span(const EdmaOpPlan& op) noexcept {
+  if (!op.is_2d || op.rows <= 1u) return op.row_bytes;
+  const uint32_t stride = op.dst_stride ? op.dst_stride : op.row_bytes;
+  return static_cast<size_t>(static_cast<uint64_t>(op.rows - 1u) * stride + op.row_bytes);
+}
+
 inline uint32_t checked_edma_u32(uint64_t val, const char* what) {
   if (val > UINT32_MAX) {
     throw std::invalid_argument(
@@ -601,12 +882,18 @@ inline void for_each_edma_linear_chunk(AddrRef dst, AddrRef src, size_t bytes, F
   if (!dst.is_patched()) {
     require_edma_non_host_pmmu(dst.addr, dst.addr + (bytes - 1u), "edma_copy dst");
   } else if (dst.addr != 0) {
-    require_edma_non_host_pmmu(dst.addr, dst.addr, "edma_copy dst PatchSlot initial addr");
+    const uint64_t hi = (bytes - 1u <= std::numeric_limits<uint64_t>::max() - dst.addr)
+                            ? (dst.addr + (bytes - 1u))
+                            : std::numeric_limits<uint64_t>::max();
+    require_edma_non_host_pmmu(dst.addr, hi, "edma_copy dst PatchSlot initial addr");
   }
   if (!src.is_patched()) {
     require_edma_non_host_pmmu(src.addr, src.addr + (bytes - 1u), "edma_copy src");
   } else if (src.addr != 0) {
-    require_edma_non_host_pmmu(src.addr, src.addr, "edma_copy src PatchSlot initial addr");
+    const uint64_t hi = (bytes - 1u <= std::numeric_limits<uint64_t>::max() - src.addr)
+                            ? (src.addr + (bytes - 1u))
+                            : std::numeric_limits<uint64_t>::max();
+    require_edma_non_host_pmmu(src.addr, hi, "edma_copy src PatchSlot initial addr");
   }
   size_t off = 0u;
   for (;;) {
@@ -681,12 +968,18 @@ inline std::vector<EdmaOpPlan> plan_edma_2d_ops(AddrRef dst, AddrRef src,
   if (!src.is_patched()) {
     require_edma_non_host_pmmu(src.addr, src.addr + (src_span64 - 1u), "edma_copy_2d src");
   } else if (src.addr != 0) {
-    require_edma_non_host_pmmu(src.addr, src.addr, "edma_copy_2d src PatchSlot initial addr");
+    const uint64_t hi = (src_span64 - 1u <= std::numeric_limits<uint64_t>::max() - src.addr)
+                            ? (src.addr + (src_span64 - 1u))
+                            : std::numeric_limits<uint64_t>::max();
+    require_edma_non_host_pmmu(src.addr, hi, "edma_copy_2d src PatchSlot initial addr");
   }
   if (!dst.is_patched()) {
     require_edma_non_host_pmmu(dst.addr, dst.addr + (dst_span64 - 1u), "edma_copy_2d dst");
   } else if (dst.addr != 0) {
-    require_edma_non_host_pmmu(dst.addr, dst.addr, "edma_copy_2d dst PatchSlot initial addr");
+    const uint64_t hi = (dst_span64 - 1u <= std::numeric_limits<uint64_t>::max() - dst.addr)
+                            ? (dst.addr + (dst_span64 - 1u))
+                            : std::numeric_limits<uint64_t>::max();
+    require_edma_non_host_pmmu(dst.addr, hi, "edma_copy_2d dst PatchSlot initial addr");
   }
   src_span_out = static_cast<size_t>(src_span64);
   dst_span_out = static_cast<size_t>(dst_span64);

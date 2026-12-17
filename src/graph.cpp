@@ -864,6 +864,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
             blob_off + base_payload_off + 0u,
             blob_off + base_payload_off + 4u,
             detail::PatchBlobKind::Edma,
+            detail::edma_op_src_span(op.plan),
         });
       }
       if (op.plan.dst.is_patched()) {
@@ -873,6 +874,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
             blob_off + base_payload_off + 8u,
             blob_off + base_payload_off + 12u,
             detail::PatchBlobKind::Edma,
+            detail::edma_op_dst_span(op.plan),
         });
       }
       blob_vec.insert(blob_vec.end(), op_qman.begin(), op_qman.end());
@@ -3755,16 +3757,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
 
 void merge_slot_bounds(std::vector<detail::SlotOffsetBounds>& dst,
                        const std::vector<detail::SlotOffsetBounds>& src) {
-  for (size_t i = 0; i < src.size() && i < dst.size(); ++i) {
-    if (!src[i].has_targets) continue;
-    if (!dst[i].has_targets) {
-      dst[i] = src[i];
-    } else {
-      dst[i].touches_edma = dst[i].touches_edma || src[i].touches_edma;
-      dst[i].min_offset = std::min(dst[i].min_offset, src[i].min_offset);
-      dst[i].max_offset = std::max(dst[i].max_offset, src[i].max_offset);
-    }
-  }
+  detail::merge_slot_offset_bounds(dst, src);
 }
 
 }  // namespace

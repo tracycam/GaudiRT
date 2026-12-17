@@ -1050,8 +1050,7 @@ void validate_moe_weights(const MoePlan& plan,
 }
 
 bool sram_can_fit_aligned(const SramArena& arena, size_t bytes, size_t align = 256u) {
-  const size_t aligned_off = (arena.used() + align - 1u) & ~(align - 1u);
-  return aligned_off <= arena.capacity() && (arena.capacity() - aligned_off) >= bytes;
+  return arena.can_fit(bytes, align);
 }
 
 struct MoeWorkspaceBases {
