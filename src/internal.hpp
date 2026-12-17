@@ -58,6 +58,16 @@ struct BufferAccess {
       b.tracked_external_ = false;
     }
   }
+  static void release_without_free(Buffer& b) noexcept {
+    detach_external(b);
+    b.handle_ = nullptr;
+    b.dev_addr = 0;
+    b.core_addr = 0;
+    b.host_ptr = nullptr;
+    b.size = 0;
+    b.device_uid_ = 0;
+    b.lifetime_.reset();
+  }
 };
 
 struct HostBufferAccess {
@@ -67,9 +77,14 @@ struct HostBufferAccess {
       b.tracked_external_ = false;
     }
   }
-  static void* release_raw_host_ptr_without_unmap(HostBuffer& b) noexcept {
+  static void* release_raw_host_ptr_without_unmap(HostBuffer& b,
+                                                  RetireNode** out_node = nullptr) noexcept {
     detach_external(b);
     void* p = b.host_ptr;
+    if (out_node) {
+      *out_node = b.retire_node_;
+      b.retire_node_ = nullptr;
+    }
     b.fd_ = -1;
     b.host_ptr = nullptr;
     b.dev_addr = 0;
@@ -304,6 +319,7 @@ struct StreamInternalAccess {
   static bool is_faulted(const Stream& s) noexcept;
   static void prepare_wait_producer(Stream& consumer, const Stream& producer);
   static Event record_and_wait_prepared_noexcept(Stream& producer, Stream& consumer) noexcept;
+  static Event record_submitted_noexcept(Stream& s) noexcept;
   static void set_profiler(
       Stream& s, StreamProfiler* profiler,
       std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
@@ -442,13 +458,6 @@ struct InflightTicket {
   std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;
 };
 
-struct QuarantinedStream {
-  Buffer ring;
-  Buffer hbm_ring;
-  std::vector<Buffer> extra_bufs;
-  std::vector<InflightTicket> tickets;
-};
-
 // Persistent per-physical-SCAL-queue CCB & monotonic producer index state owned
 // by Device::Impl. Gaudi2 SCAL binds a stream's CCB once for the lifetime of the
 // scal_handle_t and never resets ARC hardware CI/PI on re-bind, so Stream
@@ -516,22 +525,6 @@ struct Device::Impl {
   mutable std::mutex hbl_mu;
   mutable std::unique_ptr<detail::HblTransport> hbl_transport_ptr;
 
-  // Resources quarantined after a failed ~Stream() drain so their device VAs
-  // are never recycled while the Device remains open. Each Stream pre-allocates
-  // a QuarantineSlot<QuarantinedStream> at construction so splicing into this
-  // list on drain failure is strictly noexcept and allocation-free.
-  mutable std::mutex quarantine_mu;
-  mutable std::list<QuarantinedStream> quarantined_streams;
-  // Quarantined pinned staging HostBuffers whose raw host_ptr is freed ONLY after
-  // hlthunk_close(fd) in teardown_locked() (skipping hlthunk_memory_unmap, zero alloc).
-  mutable std::list<HostBuffer> quarantined_host_bufs;
-  // Quarantined non-owning PMMU HostMappings (dropped strictly after hlthunk_close(fd)).
-  mutable std::list<HostMapping> quarantined_host_mappings;
-  // Quarantined SCAL device/host_shared Buffers (kept out of pool reuse while Device
-  // is open; dropped after scal_destroy() + hlthunk_close(fd) skipping scal_free_buffer).
-  mutable std::list<Buffer> quarantined_bufs;
-  mutable std::list<std::vector<Buffer>> quarantined_buf_vecs;
-
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
   static constexpr size_t kPersistentDmaStageBytes = 1024u * 1024u;
@@ -539,7 +532,6 @@ struct Device::Impl {
   mutable std::unique_ptr<Stream> sys_tx;
   mutable std::unique_ptr<Stream> sys_rx;
   mutable HostBuffer dma_stage;
-  mutable std::atomic<uint64_t> sys_dma_fault_gen{0u};
 
   // Explicit Device-managed Compute dispatch & Static-CQ physical resource (single source
   // of truth). Gaudi2 Engine ARCs share a single UPDATE_RECIPE_BASE_V2 base[0] bank per
@@ -570,68 +562,71 @@ struct Device::Impl {
   std::pair<int, uint64_t> acquire_first_free_comm_slot() const;
   bool release_stream_slot(int slot, uint64_t token) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
-  void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
-  void quarantine_host_buffer(detail::QuarantineSlot<HostBuffer>& slot) const noexcept;
-  void quarantine_host_mapping(detail::QuarantineSlot<HostMapping>& slot) const noexcept;
-  void quarantine_buffer(detail::QuarantineSlot<Buffer>& slot) const noexcept;
-  void quarantine_buffers(detail::QuarantineSlot<std::vector<Buffer>>& slot) const noexcept;
+  void mark_faulted() const noexcept {
+    if (lifetime) lifetime->mark_faulted();
+  }
+  bool is_faulted() const noexcept {
+    return lifetime && lifetime->is_faulted();
+  }
+  bool is_close_unconfirmed() const noexcept {
+    return lifetime && lifetime->is_close_unconfirmed();
+  }
+  void retire_buffer_unchecked(Buffer& buf) const noexcept;
+  void retire_host_buffer_unchecked(HostBuffer& buf) const noexcept;
+  void retire_host_mapping_unchecked(HostMapping& mapping) const noexcept;
 
-  // Unified synchronous system-DMA staging helper (L0-05 / P0-A / F7.2).
-  // Caller holds `dma_mu` and pre-allocated `qslot` before entering.
-  //   - If `submit_fn` throws strictly before any doorbell (epoch unchanged, !faulted),
-  //     leaves `sys_tx`/`sys_rx`, `stage`, and destination buffers intact and rethrows.
-  //   - If earlier chunks were submitted (`epoch` advanced) and `ch` is still healthy,
-  //     attempts `ch.sync()` once; if it succeeds, no DMA remains in flight.
-  //   - Otherwise (`ch` faulted or drain failed), faults/discards `sys_tx`/`sys_rx`,
-  //     splices `stage` into `quarantined_host_bufs`, and invokes `on_fault_noexcept()`
-  //     so destination buffers are quarantined alongside `stage` (zero allocation).
+  // Unified synchronous system-DMA staging helper routed through detail::run_dma_commit
+  // (zero heap allocation on both normal and fault paths; single drain with no 2x timeout).
+  // Caller holds `dma_mu`. Returns the exact DmaCommitOutcome (throws original error on
+  // NotSubmitted / PartialDrained / Indeterminate; on Indeterminate, marks Device Faulted,
+  // faults/resets `sys_tx`/`sys_rx`, retires `stage`, and invokes `on_fault_noexcept()`).
   template <typename Fn, typename OnFaultFn>
   void run_sys_dma_staged_locked(const Device& dev, bool is_tx, HostBuffer& stage,
-                                 detail::QuarantineSlot<HostBuffer>& qslot,
                                  Fn&& submit_fn,
                                  OnFaultFn&& on_fault_noexcept) const {
+    if (is_faulted()) {
+      throw std::runtime_error(
+          "Device::copy: Device is permanently faulted (fail-stop); retire buffers and close");
+    }
     Stream& ch = is_tx ? get_sys_tx(dev) : get_sys_rx(dev);
-    const uint64_t pre_epoch = StreamInternalAccess::submit_epoch(ch);
-    try {
-      submit_fn(ch);
-      ch.sync();
-    } catch (...) {
-      bool must_quarantine = StreamInternalAccess::is_faulted(ch);
-      if (!must_quarantine && StreamInternalAccess::submit_epoch(ch) != pre_epoch) {
-        try {
-          ch.sync();
-        } catch (...) {
-          must_quarantine = true;
-        }
-      }
-      if (must_quarantine) {
-        sys_dma_fault_gen.fetch_add(1u, std::memory_order_acq_rel);
-        StreamInternalAccess::fault_and_quarantine(ch);
-        if (is_tx) {
-          sys_tx.reset();
-        } else {
-          sys_rx.reset();
-        }
-        if (stage) {
-          qslot.bundle() = std::move(stage);
-          quarantine_host_buffer(qslot);
-        }
-        on_fault_noexcept();
-      }
-      throw;
+    std::exception_ptr err;
+    const auto outcome = detail::run_dma_commit(
+        /*wait_after_submit=*/true,
+        [&]() noexcept { return StreamInternalAccess::submit_epoch(ch); },
+        [&]() noexcept { return StreamInternalAccess::is_faulted(ch) || is_faulted(); },
+        [&]() { submit_fn(ch); },
+        [&]() { ch.sync(); },
+        []() noexcept {},
+        [&]() noexcept {
+          mark_faulted();
+          StreamInternalAccess::fault_and_quarantine(ch);
+          if (is_tx) {
+            sys_tx.reset();
+          } else {
+            sys_rx.reset();
+          }
+          if (stage) {
+            retire_host_buffer_unchecked(stage);
+          }
+          on_fault_noexcept();
+        },
+        []() noexcept {},
+        &err);
+    if (outcome != detail::DmaCommitOutcome::Accepted) {
+      if (err) std::rethrow_exception(err);
+      throw std::runtime_error("Device system DMA failed");
     }
   }
 
   template <typename Fn>
   void run_sys_dma_staged_locked(const Device& dev, bool is_tx, HostBuffer& stage,
-                                 detail::QuarantineSlot<HostBuffer>& qslot,
                                  Fn&& submit_fn) const {
-    run_sys_dma_staged_locked(dev, is_tx, stage, qslot,
+    run_sys_dma_staged_locked(dev, is_tx, stage,
                               std::forward<Fn>(submit_fn), []() noexcept {});
   }
 
   // Copies `src_host` into `dst` (or fills `dst` via memset_u32) via Device::copy_h2d /
-  // memset_u32 and quarantines `dst` zero-alloc if the underlying sys_tx stream faulted.
+  // memset_u32 and retires `dst` zero-alloc if the call triggered a fail-stop fault.
   void copy_h2d_with_dst_quarantine(const Device& dev, Buffer& dst,
                                     const void* src_host, size_t bytes) const;
   void memset_u32_with_dst_quarantine(const Device& dev, Buffer& dst,
@@ -645,11 +640,10 @@ struct Device::Impl {
   const StaticPipeSync& static_pipe_sync_locked() const;
   void static_cq_note_completed(int owner_slot, uint64_t completed_target) const noexcept;
   void static_cq_mark_faulted_if_owner(int owner_slot) const noexcept;
-  void require_open(const char* what) const;
   bool is_open() const noexcept;
   void close();
   bool destroy_noexcept() noexcept;
-  void teardown_locked() noexcept;
+  bool teardown_locked() noexcept;
 
   Buffer alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
                          size_t alignment, bool track_external = false) const;

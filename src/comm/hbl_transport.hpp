@@ -35,7 +35,7 @@ struct QpLink {
 class HblTransport {
  public:
   HblTransport() = default;
-  ~HblTransport() { close(); }
+  ~HblTransport() { (void)close(); }
 
   HblTransport(const HblTransport&) = delete;
   HblTransport& operator=(const HblTransport&) = delete;
@@ -44,7 +44,8 @@ class HblTransport {
   static std::string resolve_ib_dev_name(int hlthunk_fd);
 
   void open(const std::string& ib_dev_name, int core_fd);
-  void close() noexcept;
+  // Returns true iff every non-null CQ/PD/context destroy call returned 0 (or already closed).
+  bool close() noexcept;
 
   uint32_t hw_to_ib_port(uint32_t hw_port) const;
 
@@ -54,7 +55,7 @@ class HblTransport {
 
  private:
   // Caller must hold mu_.
-  void close_locked() noexcept;
+  bool close_locked() noexcept;
   uint32_t hw_to_ib_port_locked(uint32_t hw_port) const;
   void ensure_port_ready_locked(uint32_t hw_port, uint32_t wq_size);
 

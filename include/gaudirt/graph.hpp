@@ -198,6 +198,7 @@ class GraphExec {
  private:
   friend class Graph;
   friend class Stream;
+  friend struct GraphExecAccess;
   explicit GraphExec(std::shared_ptr<Impl> impl,
                      std::shared_ptr<DeviceLifetimeState> lifetime = nullptr);
   std::shared_ptr<Impl> shared_impl() const { return impl_; }

@@ -292,8 +292,6 @@ struct Comm::Impl {
   // cross-stream mixtures (Compute 0 -> Compute 1 / comm.stream()) strictly order
   // inbox consumption before any peer can advance by 2 rounds and reuse a slot.
   detail::LongSoRef prev_inbox_consumer_lso{};
-  // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
-  detail::QuarantineSlot<QuarantinedStream> rtr_quarantine_slot;
 
   // 3 * kNumSyncSlots + 2 * kNumP2pSlots contiguous GP SOBs + 1 GP monitor in SM dcore 1.
   detail::SobRef sob_base{};
@@ -432,7 +430,7 @@ struct Comm::Impl {
       pending_p2p_batches.clear();
     }
     const auto& lt = external_lease.state();
-    const bool dev_alive = !lt || lt->alive.load(std::memory_order_acquire);
+    const bool dev_alive = !lt || lt->is_alive_for_teardown();
     if (!dev_alive) {
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~Comm(uid=%llu) outlived owning Device; "
@@ -491,10 +489,14 @@ struct Comm::Impl {
                 peers[p].links[static_cast<size_t>(l)] = {};
               }
             }
-            rtr_quarantine_slot.bundle().ring = std::move(rtr_dummy_buf);
-            rtr_quarantine_slot.bundle().hbm_ring = std::move(inbox_buf);
-            rtr_quarantine_slot.bundle().extra_bufs = std::move(reduce_scratch_bufs);
-            dev.impl().quarantine_stream(rtr_quarantine_slot);
+            auto& di = dev.impl();
+            di.mark_faulted();
+            if (rtr_dummy_buf) di.retire_buffer_unchecked(rtr_dummy_buf);
+            if (inbox_buf) di.retire_buffer_unchecked(inbox_buf);
+            for (auto& b : reduce_scratch_bufs) {
+              if (b) di.retire_buffer_unchecked(b);
+            }
+            reduce_scratch_bufs.clear();
             StreamInternalAccess::fault_and_quarantine(comm_stream);
           });
     }

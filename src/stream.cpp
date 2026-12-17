@@ -123,9 +123,20 @@ constexpr size_t kStreamRingBytes = 16u * 1024u * 1024u;    // 16 MiB host_share
 constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
 
 static_assert(std::is_nothrow_move_assignable_v<std::vector<InflightTicket>>,
-              "Moving in-flight tickets into QuarantineSlot must be noexcept");
+              "Moving in-flight tickets into StreamRetireNode must be noexcept");
 static_assert(std::is_nothrow_move_assignable_v<Buffer>,
-              "Moving Buffer into QuarantineSlot must be noexcept");
+              "Moving Buffer must be noexcept");
+
+struct StreamRetireNode final : RetireNode {
+  std::vector<InflightTicket> tickets;
+  static void reclaim_fn(RetireNode* base, bool /*hw_stopped*/) noexcept {
+    // Device life_state is already Closed or ClosedUnconfirmed, so nested Buffer and
+    // HostBuffer destructors inside GraphExec/TpcKernel skip scal_free_buffer/unmap
+    // (and skip std::free when ClosedUnconfirmed).
+    delete static_cast<StreamRetireNode*>(base);
+  }
+  StreamRetireNode() noexcept { reclaim = &reclaim_fn; }
+};
 
 }  // namespace
 
@@ -166,7 +177,6 @@ struct Stream::Impl {
   uint64_t completed_target = 0;
   uint64_t cached_wa_sob_addr = 0;
   bool stream_faulted = false;
-  bool quarantined_once = false;
   bool in_scq_lock = false;
   uint64_t dccm_msg_q_addr = 0;
   uint8_t nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
@@ -214,7 +224,7 @@ struct Stream::Impl {
   HostBuffer hbm_stage_buf;
   size_t hbm_ring_head = 0;
 
-  // Contiguous ticket list (pre-reserved to 512; moving into QuarantineSlot is noexcept & 0-alloc).
+  // Contiguous ticket list (pre-reserved to 512; moving into StreamRetireNode is noexcept & 0-alloc).
   std::vector<InflightTicket> inflight_tickets;
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
@@ -234,8 +244,9 @@ struct Stream::Impl {
   uint64_t eager_prof_fork_token = 0;
   uint64_t eager_prof_comm_bytes = 0;
 
-  // Pre-allocated single-node quarantine slot so drain-failure quarantine never allocates.
-  detail::QuarantineSlot<QuarantinedStream> quarantine_slot;
+  // Pre-allocated intrusive retirement node (allocated once per Stream) so retiring
+  // in-flight tickets on drain/submit failure is strictly noexcept and zero-alloc.
+  std::unique_ptr<StreamRetireNode> retire_node_ = std::make_unique<StreamRetireNode>();
 
   // Active capture Graph when inside begin_capture() .. end_capture().
   std::unique_ptr<Graph> capture_graph;
@@ -390,9 +401,11 @@ struct Stream::Impl {
   };
 
   void quarantine_after_drain_failure() noexcept {
-    if (quarantined_once) return;
-    quarantined_once = true;
+    if (stream_faulted) return;
     stream_faulted = true;
+    if (lifetime) {
+      lifetime->mark_faulted();
+    }
     if (completion) {
       completion->mark_failed();
     }
@@ -409,14 +422,15 @@ struct Stream::Impl {
       owned_slot = -1;
       owned_slot_token = 0;
     }
-    completed_target = expected_target;
     pending_waits.clear();
-    hbm_stage_buf.reset();
-    auto& q = quarantine_slot.bundle();
-    q.ring = std::move(ring_buf);
-    q.hbm_ring = std::move(hbm_ring_buf);
-    q.tickets = std::move(inflight_tickets);
-    dev.impl().quarantine_stream(quarantine_slot);
+    auto& di = dev.impl();
+    if (ring_buf) di.retire_buffer_unchecked(ring_buf);
+    if (hbm_ring_buf) di.retire_buffer_unchecked(hbm_ring_buf);
+    if (hbm_stage_buf) di.retire_host_buffer_unchecked(hbm_stage_buf);
+    if (retire_node_ && lifetime) {
+      retire_node_->tickets = std::move(inflight_tickets);
+      lifetime->retire_list.push(retire_node_.release());
+    }
   }
 
   ~Impl() noexcept {
@@ -429,7 +443,7 @@ struct Stream::Impl {
     if (completion) {
       completion->begin_drain();
     }
-    const bool dev_alive = !lifetime || lifetime->alive.load(std::memory_order_acquire);
+    const bool dev_alive = !lifetime || lifetime->is_alive_for_teardown();
     if (!dev_alive) {
       if (completion) {
         completion->mark_failed();
@@ -459,7 +473,7 @@ struct Stream::Impl {
     }
     // Only release in-flight device buffers and the physical SCAL queue slot
     // after a verified clean drain. If draining fails (timeout or driver error),
-    // splice all still-in-flight resources into the pre-allocated QuarantineSlot
+    // move all still-in-flight tickets into the pre-allocated StreamRetireNode
     // (zero heap allocations, strictly noexcept) and fault the queue slot.
     const bool has_pending =
         ((cg != nullptr || kind == StreamKind::Comm) &&
@@ -1257,16 +1271,15 @@ struct Stream::Impl {
 
   void upload_hbm_ring_slice(size_t lo, size_t bytes) {
     std::atomic_thread_fence(std::memory_order_release);
-    detail::QuarantineSlot<HostBuffer> qslot;
     try {
       std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
-      dev.impl().run_sys_dma_staged_locked(dev, /*is_tx=*/true, hbm_stage_buf, qslot, [&](Stream& tx) {
+      dev.impl().run_sys_dma_staged_locked(dev, /*is_tx=*/true, hbm_stage_buf, [&](Stream& tx) {
         tx.copy_h2d(hbm_ring_buf.dev_addr + lo, hbm_stage_buf.dev_addr + lo, bytes);
       });
     } catch (...) {
       // `sys_tx` may still have an in-flight write targeting `hbm_ring_buf`; quarantine
       // this stream after releasing `dma_mu` so `hbm_ring_buf` is never freed or replaced.
-      if (!hbm_stage_buf) {
+      if (!hbm_stage_buf || dev.is_faulted()) {
         quarantine_after_drain_failure();
       }
       throw;
@@ -2732,6 +2745,14 @@ Event StreamInternalAccess::record_and_wait_prepared_noexcept(Stream& producer,
   return ev;
 }
 
+Event StreamInternalAccess::record_submitted_noexcept(Stream& s) noexcept {
+  auto& si = *s.impl_;
+  const detail::LongSoRef lso = si.current_long_so();
+  return Event(s.impl_, si.completion, si.expected_target,
+               si.dev.impl().device_uid,
+               lso.sm_base, lso.sm_idx, lso.so_idx, {}, 0ull, 0ull);
+}
+
 void StreamInternalAccess::set_profiler(
     Stream& s, StreamProfiler* profiler,
     std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
@@ -4115,9 +4136,6 @@ namespace detail {
 uint64_t stream_submit_epoch(const Stream& s) noexcept {
   return StreamInternalAccess::submit_epoch(s);
 }
-uint64_t stream_expected_target(const Stream& s) noexcept {
-  return StreamInternalAccess::expected_target(s);
-}
 bool stream_is_faulted(const Stream& s) noexcept {
   return StreamInternalAccess::is_faulted(s);
 }
@@ -4130,6 +4148,9 @@ void stream_prepare_wait_producer(Stream& consumer, const Stream& producer) {
 Event stream_record_and_wait_prepared_noexcept(Stream& producer,
                                                Stream& consumer) noexcept {
   return StreamInternalAccess::record_and_wait_prepared_noexcept(producer, consumer);
+}
+Event stream_record_submitted_noexcept(Stream& s) noexcept {
+  return StreamInternalAccess::record_submitted_noexcept(s);
 }
 
 }  // namespace detail

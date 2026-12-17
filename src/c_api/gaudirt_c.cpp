@@ -128,9 +128,6 @@ struct GrtContextImpl;
 struct GrtBufferImpl {
   std::weak_ptr<GrtContextImpl> owner_weak;
   gaudirt::Buffer buf;
-  // Pre-allocated single-node quarantine slot so teardown drain failure can hand
-  // `buf` to Device quarantine with zero heap allocations.
-  gaudirt::detail::QuarantineSlot<gaudirt::Buffer> qslot;
   uint64_t base_addr = 0;
   size_t size = 0;
   uint64_t last_compute_write_seq = 0;
@@ -205,7 +202,6 @@ struct InflightSubmission {
   std::vector<std::shared_ptr<GrtBufferImpl>> keep_buffers;
   std::vector<std::shared_ptr<ExternalPin>> keep_externals;
   std::vector<gaudirt::Buffer> temp_buffers;
-  gaudirt::detail::QuarantineSlot<std::vector<gaudirt::Buffer>> temp_bufs_qslot{};
 };
 
 struct TrackedPatchSlot {
@@ -347,15 +343,12 @@ struct GrtContextImpl {
   // Per-context 8 KiB (32 x 256B cache lines) sticky OOB error buffer for public indexing ops.
   static constexpr size_t kOobFlagLines = 32u;
   static constexpr size_t kOobFlagBytes = kOobFlagLines * 256u;
-  gaudirt::detail::QuarantineSlot<gaudirt::Buffer> oob_flag_qslot;
   gaudirt::Buffer oob_flag_buf;
   std::atomic<bool> oob_armed{false};
   // Pinned DMA rings declared BEFORE `h2d_stream`/`d2h_stream` so reverse-order
   // C++ destruction tears down DMA streams strictly before rings.
-  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> tx_ring_qslot;
   gaudirt::HostBuffer tx_ring;
   size_t tx_ring_head = 0;
-  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> rx_ring_qslot;
   gaudirt::HostBuffer rx_ring;
   size_t rx_ring_head = 0;
   std::unique_ptr<gaudirt::Stream> h2d_stream;
@@ -387,8 +380,7 @@ struct GrtContextImpl {
 
   void quarantine_grt_buf(const std::shared_ptr<GrtBufferImpl>& b) noexcept {
     if (dev && b && b->buf) {
-      b->qslot.bundle() = std::move(b->buf);
-      gaudirt::detail::device_quarantine_buffer(*dev, b->qslot);
+      dev->retire(std::move(b->buf));
     }
   }
 
@@ -403,9 +395,8 @@ struct GrtContextImpl {
     try {
       dev->memset_u32(oob_flag_buf.addr(), 0u, kOobFlagBytes);
     } catch (...) {
-      if (oob_flag_buf) {
-        oob_flag_qslot.bundle() = std::move(oob_flag_buf);
-        gaudirt::detail::device_quarantine_buffer(*dev, oob_flag_qslot);
+      if (oob_flag_buf && dev && dev->is_faulted()) {
+        dev->retire(std::move(oob_flag_buf));
       }
       throw;
     }
@@ -459,8 +450,7 @@ struct GrtContextImpl {
         quarantine_grt_buf(e.dst_buf);
       }
       if (dev && oob_flag_buf) {
-        oob_flag_qslot.bundle() = std::move(oob_flag_buf);
-        gaudirt::detail::device_quarantine_buffer(*dev, oob_flag_qslot);
+        dev->retire(std::move(oob_flag_buf));
       }
     } else {
       completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
@@ -489,8 +479,10 @@ struct GrtContextImpl {
         for (const auto& b : sub.keep_graph_refs->unique_bufs) quarantine_grt_buf(b);
       }
       if (dev && !sub.temp_buffers.empty()) {
-        sub.temp_bufs_qslot.bundle() = std::move(sub.temp_buffers);
-        gaudirt::detail::device_quarantine_buffers(*dev, sub.temp_bufs_qslot);
+        for (auto& tb : sub.temp_buffers) {
+          if (tb) dev->retire(std::move(tb));
+        }
+        sub.temp_buffers.clear();
       }
     }
 
@@ -500,14 +492,12 @@ struct GrtContextImpl {
         any_drain_failed || d2h_faulted || any_dma_quarantined ||
         !deferred_pending_d2h.empty() || !deferred_pending_d2h_batch.empty();
     if (dev && tx_ring && keep_tx_ring) {
-      tx_ring_qslot.bundle() = std::move(tx_ring);
-      gaudirt::detail::device_quarantine_host_buffer(*dev, tx_ring_qslot);
+      dev->retire(std::move(tx_ring));
     } else {
       tx_ring.reset();
     }
     if (dev && rx_ring && keep_rx_ring) {
-      rx_ring_qslot.bundle() = std::move(rx_ring);
-      gaudirt::detail::device_quarantine_host_buffer(*dev, rx_ring_qslot);
+      dev->retire(std::move(rx_ring));
     } else {
       rx_ring.reset();
     }
@@ -629,7 +619,8 @@ struct GrtContextImpl {
       pending_d2h_batch.clear();
     };
     std::exception_ptr err;
-    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+    const auto outcome = gaudirt::detail::run_dma_commit(
+        /*wait_after_submit=*/false,
         [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*d2h_stream); },
         [&]() noexcept { return gaudirt::detail::stream_is_faulted(*d2h_stream); },
         [&]() { d2h_stream->copy_d2h_batch(descs.data(), descs.size()); },
@@ -692,7 +683,8 @@ struct GrtContextImpl {
     gaudirt::detail::stream_prepare_wait_producer(stream, *h2d_stream);
 
     std::exception_ptr err;
-    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+    const auto outcome = gaudirt::detail::run_dma_commit(
+        /*wait_after_submit=*/false,
         [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*h2d_stream); },
         [&]() noexcept { return gaudirt::detail::stream_is_faulted(*h2d_stream); },
         [&]() { h2d_stream->copy_h2d_batch(descs.data(), descs.size()); },
@@ -1103,8 +1095,6 @@ struct grt_host_mapping_t {
   bool owned_buf = false;
   gaudirt::HostBuffer owned;
   gaudirt::HostMapping borrowed;
-  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> owned_qslot;
-  gaudirt::detail::QuarantineSlot<gaudirt::HostMapping> borrowed_qslot;
 };
 
 struct grt_lease_t {
@@ -2072,14 +2062,12 @@ void grt_host_unregister(grt_host_mapping_t* mapping) {
       sync_ok = false;
     }
     if (!sync_ok && owner->dev) {
-      // Do NOT unmap PMMU while PDMA may still reference this host mapping (F7.3).
+      // Do NOT unmap PMMU while PDMA may still reference this host mapping.
       if (mapping->borrowed) {
-        mapping->borrowed_qslot.bundle() = std::move(mapping->borrowed);
-        gaudirt::detail::device_quarantine_host_mapping(*owner->dev, mapping->borrowed_qslot);
+        owner->dev->retire(std::move(mapping->borrowed));
       }
       if (mapping->owned) {
-        mapping->owned_qslot.bundle() = std::move(mapping->owned);
-        gaudirt::detail::device_quarantine_host_buffer(*owner->dev, mapping->owned_qslot);
+        owner->dev->retire(std::move(mapping->owned));
       }
     }
   }
@@ -2223,7 +2211,8 @@ int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
     gaudirt::detail::stream_prepare_wait_producer(c.stream, *c.h2d_stream);
 
     std::exception_ptr err;
-    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+    const auto outcome = gaudirt::detail::run_dma_commit(
+        /*wait_after_submit=*/false,
         [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*c.h2d_stream); },
         [&]() noexcept { return gaudirt::detail::stream_is_faulted(*c.h2d_stream); },
         [&]() { c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes); },
@@ -2330,7 +2319,8 @@ int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
     gaudirt::detail::stream_prepare_wait_producer(c.stream, *c.d2h_stream);
 
     std::exception_ptr err;
-    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+    const auto outcome = gaudirt::detail::run_dma_commit(
+        /*wait_after_submit=*/false,
         [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*c.d2h_stream); },
         [&]() noexcept { return gaudirt::detail::stream_is_faulted(*c.d2h_stream); },
         [&]() { c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes); },

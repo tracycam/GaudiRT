@@ -139,7 +139,7 @@ std::string HblTransport::resolve_ib_dev_name(int hlthunk_fd) {
 
 void HblTransport::open(const std::string& ib_dev_name, int core_fd) {
   std::lock_guard<std::mutex> lk(mu_);
-  close_locked();
+  (void)close_locked();
   HblApi& api = hbl_api();
   api.ensure_loaded();
 
@@ -205,18 +205,20 @@ void HblTransport::open(const std::string& ib_dev_name, int core_fd) {
   }
 }
 
-void HblTransport::close() noexcept {
+bool HblTransport::close() noexcept {
   std::lock_guard<std::mutex> lk(mu_);
-  close_locked();
+  return close_locked();
 }
 
-void HblTransport::close_locked() noexcept {
-  if (!ctx_ && !pd_) return;
+bool HblTransport::close_locked() noexcept {
+  if (!ctx_ && !pd_) return true;
+  bool all_ok = true;
   HblApi& api = hbl_api();
   for (int p = 0; p < 24; ++p) {
     if (port_cq_[p]) {
-      if (api.destroy_cq) {
-        (void)api.destroy_cq(static_cast<struct ibv_cq*>(port_cq_[p]));
+      if (api.destroy_cq &&
+          api.destroy_cq(static_cast<struct ibv_cq*>(port_cq_[p])) != 0) {
+        all_ok = false;
       }
       port_cq_[p] = nullptr;
     }
@@ -224,16 +226,23 @@ void HblTransport::close_locked() noexcept {
     hw_to_ib_port_[p] = 0;
   }
   if (pd_) {
-    if (api.dealloc_pd) (void)api.dealloc_pd(static_cast<struct ibv_pd*>(pd_));
+    if (api.dealloc_pd &&
+        api.dealloc_pd(static_cast<struct ibv_pd*>(pd_)) != 0) {
+      all_ok = false;
+    }
     pd_ = nullptr;
   }
   if (ctx_) {
-    if (api.close_device) (void)api.close_device(static_cast<struct ibv_context*>(ctx_));
+    if (api.close_device &&
+        api.close_device(static_cast<struct ibv_context*>(ctx_)) != 0) {
+      all_ok = false;
+    }
     ctx_ = nullptr;
   }
   hw_ports_mask_ = 0;
   configured_hw_ports_mask_ = 0;
   ib_dev_name_.clear();
+  return all_ok;
 }
 
 uint32_t HblTransport::hw_to_ib_port(uint32_t hw_port) const {

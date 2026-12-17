@@ -83,12 +83,45 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept {
 
 Buffer::~Buffer() noexcept { reset(); }
 
+namespace {
+
+struct HostBufRetireNode final : RetireNode {
+  void* host_ptr = nullptr;
+  std::atomic<size_t>* unconfirmed_counter = nullptr;
+
+  static void reclaim_fn(RetireNode* base, bool hw_stopped) noexcept {
+    auto* self = static_cast<HostBufRetireNode*>(base);
+    if (self->host_ptr) {
+      if (hw_stopped) {
+        std::free(self->host_ptr);
+      } else if (self->unconfirmed_counter) {
+        self->unconfirmed_counter->fetch_add(1u, std::memory_order_relaxed);
+      }
+    }
+    delete self;
+  }
+
+  explicit HostBufRetireNode(void* p = nullptr,
+                               std::atomic<size_t>* unconf = nullptr) noexcept
+      : host_ptr(p), unconfirmed_counter(unconf) {
+    reclaim = &reclaim_fn;
+  }
+};
+
+}  // namespace
+
 void Buffer::reset() noexcept {
   if (handle_) {
-    const bool dev_alive = !lifetime_ || lifetime_->alive.load(std::memory_order_acquire);
-    if (dev_alive) {
-      scal_free_buffer(static_cast<scal_buffer_handle_t>(handle_));
-    } else if (!lifetime_ || !lifetime_->teardown_complete.load(std::memory_order_acquire)) {
+    const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
+    const bool can_free =
+        (life == DeviceLifeState::Open) ||
+        (life == DeviceLifeState::Closing && !tracked_external_);
+    if (can_free) {
+      const int rc = scal_free_buffer(static_cast<scal_buffer_handle_t>(handle_));
+      if (rc != SCAL_SUCCESS && lifetime_) {
+        lifetime_->mark_faulted();
+      }
+    } else if (tracked_external_) {
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~Buffer(uid=%llu, addr=0x%llx, size=%zu) outlived "
                    "owning Device; skipping scal_free_buffer to prevent UAF\n",
@@ -117,6 +150,7 @@ HostBuffer::HostBuffer(HostBuffer&& other) noexcept
       fd_(std::exchange(other.fd_, -1)),
       device_uid_(std::exchange(other.device_uid_, 0)),
       tracked_external_(std::exchange(other.tracked_external_, false)),
+      retire_node_(std::exchange(other.retire_node_, nullptr)),
       lifetime_(std::move(other.lifetime_)) {}
 
 HostBuffer& HostBuffer::operator=(HostBuffer&& other) noexcept {
@@ -128,6 +162,7 @@ HostBuffer& HostBuffer::operator=(HostBuffer&& other) noexcept {
     fd_ = std::exchange(other.fd_, -1);
     device_uid_ = std::exchange(other.device_uid_, 0);
     tracked_external_ = std::exchange(other.tracked_external_, false);
+    retire_node_ = std::exchange(other.retire_node_, nullptr);
     lifetime_ = std::move(other.lifetime_);
   }
   return *this;
@@ -136,21 +171,58 @@ HostBuffer& HostBuffer::operator=(HostBuffer&& other) noexcept {
 HostBuffer::~HostBuffer() noexcept { reset(); }
 
 void HostBuffer::reset() noexcept {
-  const bool dev_alive = !lifetime_ || lifetime_->alive.load(std::memory_order_acquire);
+  auto* rnode = static_cast<HostBufRetireNode*>(std::exchange(retire_node_, nullptr));
+  const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
+  bool free_host_now = false;
   if (fd_ >= 0 && dev_addr != 0) {
-    if (dev_alive) {
-      hlthunk_memory_unmap(fd_, dev_addr);
+    const bool can_unmap =
+        (life == DeviceLifeState::Open) ||
+        (life == DeviceLifeState::Closing && !tracked_external_);
+    if (can_unmap) {
+      const int rc = hlthunk_memory_unmap(fd_, dev_addr);
+      if (rc == 0) {
+        free_host_now = true;
+      } else {
+        // Cannot prove PMMU unmapped; mark Device faulted and defer free until Closed.
+        if (lifetime_) lifetime_->mark_faulted();
+        if (rnode && host_ptr && lifetime_) {
+          rnode->host_ptr = host_ptr;
+          rnode->unconfirmed_counter = &lifetime_->unconfirmed_host_buffers;
+          lifetime_->retired_host_buffers.fetch_add(1u, std::memory_order_relaxed);
+          lifetime_->retire_list.push(rnode);
+          rnode = nullptr;
+        }
+      }
+    } else if (life == DeviceLifeState::Closed) {
+      if (tracked_external_) {
+        std::fprintf(stderr,
+                     "[GaudiRT FATAL] ~HostBuffer(uid=%llu, dev_addr=0x%llx, size=%zu) outlived "
+                     "owning Device; skipping hlthunk_memory_unmap\n",
+                     static_cast<unsigned long long>(device_uid_),
+                     static_cast<unsigned long long>(dev_addr), size);
+      }
+      // hlthunk_close(fd) == 0 confirmed hardware stopped; safe to free CPU backing store.
+      free_host_now = true;
     } else {
-      std::fprintf(stderr,
-                   "[GaudiRT FATAL] ~HostBuffer(uid=%llu, dev_addr=0x%llx, size=%zu) outlived "
-                   "owning Device; skipping hlthunk_memory_unmap and free to prevent DMA UAF\n",
-                   static_cast<unsigned long long>(device_uid_),
-                   static_cast<unsigned long long>(dev_addr), size);
+      // ClosedUnconfirmed (or Closing with tracked_external_): never free host_ptr.
+      if (tracked_external_) {
+        std::fprintf(stderr,
+                     "[GaudiRT FATAL] ~HostBuffer(uid=%llu, dev_addr=0x%llx, size=%zu) outlived "
+                     "owning Device; skipping hlthunk_memory_unmap and free to prevent DMA UAF\n",
+                     static_cast<unsigned long long>(device_uid_),
+                     static_cast<unsigned long long>(dev_addr), size);
+      }
+      if (host_ptr && lifetime_) {
+        lifetime_->unconfirmed_host_buffers.fetch_add(1u, std::memory_order_relaxed);
+      }
     }
+  } else {
+    free_host_now = true;
   }
-  if (host_ptr && (dev_alive || dev_addr == 0)) {
+  if (free_host_now && host_ptr) {
     std::free(host_ptr);
   }
+  delete rnode;
   release_lifetime_ref(lifetime_, tracked_external_, detail::DeviceResourceKind::HostBuffer);
   fd_ = -1;
   host_ptr = nullptr;
@@ -193,10 +265,16 @@ HostMapping::~HostMapping() noexcept { reset(); }
 
 void HostMapping::reset() noexcept {
   if (fd_ >= 0 && unmap_dev_addr_ != 0) {
-    const bool dev_alive = !lifetime_ || lifetime_->alive.load(std::memory_order_acquire);
-    if (dev_alive) {
-      hlthunk_memory_unmap(fd_, unmap_dev_addr_);
-    } else {
+    const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
+    const bool can_unmap =
+        (life == DeviceLifeState::Open) ||
+        (life == DeviceLifeState::Closing && !tracked_external_);
+    if (can_unmap) {
+      const int rc = hlthunk_memory_unmap(fd_, unmap_dev_addr_);
+      if (rc != 0 && lifetime_) {
+        lifetime_->mark_faulted();
+      }
+    } else if (tracked_external_) {
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~HostMapping(uid=%llu, dev_addr=0x%llx, size=%zu) outlived "
                    "owning Device; skipping hlthunk_memory_unmap to prevent fd-reuse hazard\n",
@@ -238,14 +316,30 @@ detail::HblTransport& Device::Impl::hbl_transport() const {
 }
 
 uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
-  std::lock_guard<std::mutex> lk(static_cq.mu);
-  if (!static_cq.zero_pred_line_buf) {
-    Buffer buf = alloc_from_pool(pool_hbm, 256u, 256u, /*track_external=*/false);
-    std::array<uint8_t, 256u> zeros{};
-    copy_h2d_with_dst_quarantine(dev, buf, zeros.data(), zeros.size());
-    static_cq.zero_pred_line_buf = std::move(buf);
+  {
+    std::lock_guard<std::mutex> lk(static_cq.mu);
+    if (static_cq.zero_pred_line_buf) {
+      return static_cq.zero_pred_line_buf.dev_addr;
+    }
   }
-  return static_cq.zero_pred_line_buf.dev_addr;
+  // Allocate and upload strictly outside `static_cq.mu` so blocking PDMA sync never
+  // stalls concurrent compute dispatch (internal.hpp contract).
+  Buffer buf = alloc_from_pool(pool_hbm, 256u, 256u, /*track_external=*/false);
+  std::array<uint8_t, 256u> zeros{};
+  copy_h2d_with_dst_quarantine(dev, buf, zeros.data(), zeros.size());
+  Buffer discard;
+  uint64_t addr = 0;
+  {
+    std::lock_guard<std::mutex> lk(static_cq.mu);
+    if (!static_cq.zero_pred_line_buf) {
+      static_cq.zero_pred_line_buf = std::move(buf);
+    } else {
+      discard = std::move(buf);
+    }
+    addr = static_cq.zero_pred_line_buf.dev_addr;
+  }
+  // `discard` frees outside `static_cq.mu` if another thread raced and published first.
+  return addr;
 }
 
 detail::SobRef Device::Impl::static_seg_done_sob() const {
@@ -316,12 +410,6 @@ void Device::Impl::static_cq_mark_faulted_if_owner(int owner_slot) const noexcep
   if (owner_slot < 0) return;
   std::lock_guard<std::mutex> lk(static_cq.mu);
   static_cq.arbiter.mark_faulted_if_owner(owner_slot);
-}
-
-void Device::Impl::require_open(const char* what) const {
-  if (!is_open()) {
-    throw std::logic_error(std::string(what) + ": Device is closed");
-  }
 }
 
 bool Device::Impl::is_open() const noexcept {
@@ -424,48 +512,60 @@ void Device::Impl::fault_stream_slot(int slot) const noexcept {
   queue_slots.mark_faulted(slot);
 }
 
-void Device::Impl::quarantine_stream(
-    detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept {
-  slot.commit_into(quarantine_mu, quarantined_streams);
-}
-
-void Device::Impl::quarantine_host_buffer(
-    detail::QuarantineSlot<HostBuffer>& slot) const noexcept {
-  HostBufferAccess::detach_external(slot.bundle());
-  slot.commit_into(quarantine_mu, quarantined_host_bufs);
-}
-
-void Device::Impl::quarantine_host_mapping(
-    detail::QuarantineSlot<HostMapping>& slot) const noexcept {
-  HostMappingAccess::detach_external(slot.bundle());
-  slot.commit_into(quarantine_mu, quarantined_host_mappings);
-}
-
-void Device::Impl::quarantine_buffer(
-    detail::QuarantineSlot<Buffer>& slot) const noexcept {
-  BufferAccess::detach_external(slot.bundle());
-  slot.commit_into(quarantine_mu, quarantined_bufs);
-}
-
-void Device::Impl::quarantine_buffers(
-    detail::QuarantineSlot<std::vector<Buffer>>& slot) const noexcept {
-  for (auto& b : slot.bundle()) {
-    BufferAccess::detach_external(b);
+void Device::Impl::retire_buffer_unchecked(Buffer& buf) const noexcept {
+  if (!buf) return;
+  BufferAccess::release_without_free(buf);
+  if (lifetime) {
+    lifetime->retired_buffers.fetch_add(1u, std::memory_order_relaxed);
   }
-  slot.commit_into(quarantine_mu, quarantined_buf_vecs);
+}
+
+void Device::Impl::retire_host_buffer_unchecked(HostBuffer& buf) const noexcept {
+  if (!buf) return;
+  RetireNode* raw_node = nullptr;
+  void* p = HostBufferAccess::release_raw_host_ptr_without_unmap(buf, &raw_node);
+  auto* rnode = static_cast<HostBufRetireNode*>(raw_node);
+  if (!p) {
+    delete rnode;
+    return;
+  }
+  if (!lifetime || lifetime->is_closed()) {
+    std::free(p);
+    delete rnode;
+    return;
+  }
+  if (lifetime->is_close_unconfirmed()) {
+    lifetime->unconfirmed_host_buffers.fetch_add(1u, std::memory_order_relaxed);
+    delete rnode;
+    return;
+  }
+  lifetime->retired_host_buffers.fetch_add(1u, std::memory_order_relaxed);
+  if (rnode) {
+    rnode->host_ptr = p;
+    rnode->unconfirmed_counter = &lifetime->unconfirmed_host_buffers;
+    lifetime->retire_list.push(rnode);
+  } else {
+    // Should never occur (alloc_host_pinned_internal always allocates rnode); never free early.
+    lifetime->unconfirmed_host_buffers.fetch_add(1u, std::memory_order_relaxed);
+  }
+}
+
+void Device::Impl::retire_host_mapping_unchecked(HostMapping& mapping) const noexcept {
+  if (!mapping) return;
+  HostMappingAccess::release_without_unmap(mapping);
+  if (lifetime) {
+    lifetime->retired_host_mappings.fetch_add(1u, std::memory_order_relaxed);
+  }
 }
 
 void Device::Impl::copy_h2d_with_dst_quarantine(const Device& dev, Buffer& dst,
                                                 const void* src_host,
                                                 size_t bytes) const {
-  detail::QuarantineSlot<Buffer> dst_qslot;
-  const uint64_t pre_gen = sys_dma_fault_gen.load(std::memory_order_acquire);
   try {
     dev.copy_h2d(dst.dev_addr, src_host, bytes);
   } catch (...) {
-    if (dst && sys_dma_fault_gen.load(std::memory_order_acquire) != pre_gen) {
-      dst_qslot.bundle() = std::move(dst);
-      quarantine_buffer(dst_qslot);
+    if (dst && is_faulted()) {
+      retire_buffer_unchecked(dst);
     }
     throw;
   }
@@ -474,14 +574,11 @@ void Device::Impl::copy_h2d_with_dst_quarantine(const Device& dev, Buffer& dst,
 void Device::Impl::memset_u32_with_dst_quarantine(const Device& dev, Buffer& dst,
                                                   uint32_t value,
                                                   size_t bytes) const {
-  detail::QuarantineSlot<Buffer> dst_qslot;
-  const uint64_t pre_gen = sys_dma_fault_gen.load(std::memory_order_acquire);
   try {
     dev.memset_u32(dst.dev_addr, value, bytes);
   } catch (...) {
-    if (dst && sys_dma_fault_gen.load(std::memory_order_acquire) != pre_gen) {
-      dst_qslot.bundle() = std::move(dst);
-      quarantine_buffer(dst_qslot);
+    if (dst && is_faulted()) {
+      retire_buffer_unchecked(dst);
     }
     throw;
   }
@@ -626,18 +723,19 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   return std::unique_ptr<Device>(new Device(std::move(impl)));
 }
 
-void Device::Impl::teardown_locked() noexcept {
-  // Destroy internal DMA streams before tearing down SCAL (drain or quarantine).
+bool Device::Impl::teardown_locked() noexcept {
+  // Destroy internal DMA streams before tearing down SCAL (drain or retire).
   sys_tx.reset();
   sys_rx.reset();
-  // Release sync objects and non-faulted persistent queue CCBs before scal_destroy().
-  // Faulted queue CCBs, quarantined_streams, quarantined_bufs, quarantined_buf_vecs,
-  // quarantined_host_bufs, and quarantined_host_mappings are ALL held until strictly
-  // after scal_destroy() and hlthunk_close(fd) so no quarantined SCAL buffer or PMMU
-  // mapping is unmapped/freed while ARC cores or the kernel fd remain active (F7.2).
+  const bool faulted = is_faulted();
+  // Release sync objects and non-faulted persistent queue CCBs before scal_destroy()
+  // only while the Device is still Healthy. Under fail-stop Faulted, defer freeing
+  // all CCBs and zero_pred_line_buf until strictly after scal_destroy() + hlthunk_close().
   for (size_t qi = 0; qi < physical_queues.size(); ++qi) {
     auto& pq = physical_queues[qi];
-    if (sync_pool_ptr) {
+    const bool slot_faulted =
+        faulted || (queue_slots.state(static_cast<int>(qi)) == detail::QueueSlotState::Faulted);
+    if (!slot_faulted && sync_pool_ptr) {
       try {
         if (pq.hw_long_mon.valid()) {
           sync_pool_ptr->free_mon(pq.hw_long_mon);
@@ -654,87 +752,90 @@ void Device::Impl::teardown_locked() noexcept {
       } catch (...) {
       }
     }
-    const bool is_faulted =
-        (queue_slots.state(static_cast<int>(qi)) == detail::QueueSlotState::Faulted);
-    if (!is_faulted) {
+    if (!slot_faulted) {
       pq.ccb_buf.reset();
     }
     pq.ccb_host = nullptr;
     pq.initialized = false;
   }
-  static_cq.zero_pred_line_buf.reset();
-  try {
-    if (sync_pool_ptr && static_cq.done_sob.valid()) {
-      sync_pool_ptr->free_sob(static_cq.done_sob, 1u);
-      static_cq.done_sob = {};
-    }
-    if (sync_pool_ptr && static_cq.pipe_sync.valid) {
-      sync_pool_ptr->free_sob(static_cq.pipe_sync.pipe_sobs,
-                              Device::Impl::StaticPipeSync::kNumPipeSobs);
-      for (auto& m : static_cq.pipe_sync.tpc_mons) {
-        if (m.valid()) sync_pool_ptr->free_mon(m);
-        m = {};
+  if (!faulted) {
+    static_cq.zero_pred_line_buf.reset();
+    try {
+      if (sync_pool_ptr && static_cq.done_sob.valid()) {
+        sync_pool_ptr->free_sob(static_cq.done_sob, 1u);
+        static_cq.done_sob = {};
       }
-      for (auto& m : static_cq.pipe_sync.mme_mons) {
-        if (m.valid()) sync_pool_ptr->free_mon(m);
-        m = {};
+      if (sync_pool_ptr && static_cq.pipe_sync.valid) {
+        sync_pool_ptr->free_sob(static_cq.pipe_sync.pipe_sobs,
+                                Device::Impl::StaticPipeSync::kNumPipeSobs);
+        for (auto& m : static_cq.pipe_sync.tpc_mons) {
+          if (m.valid()) sync_pool_ptr->free_mon(m);
+          m = {};
+        }
+        for (auto& m : static_cq.pipe_sync.mme_mons) {
+          if (m.valid()) sync_pool_ptr->free_mon(m);
+          m = {};
+        }
+        static_cq.pipe_sync.pipe_sobs = {};
+        static_cq.pipe_sync.valid = false;
       }
-      static_cq.pipe_sync.pipe_sobs = {};
-      static_cq.pipe_sync.valid = false;
+    } catch (...) {
     }
-  } catch (...) {
   }
   static_cq.arbiter.reset();
-  hbl_transport_ptr.reset();
   sync_pool_ptr.reset();
   if (scal) {
     scal_destroy(scal);
     scal = nullptr;
   }
-  // Unmap persistent pinned DMA staging buffer after SCAL teardown and before closing fd.
-  dma_stage.reset();
+  // Tear down HblTransport strictly AFTER scal_destroy() (so scaleout_send ARC is halted
+  // before QPs/USR_FIFOs/ibv_context close) and BEFORE hlthunk_close(fd) (core_fd valid).
+  bool hbl_ok = true;
+  if (hbl_transport_ptr) {
+    hbl_ok = hbl_transport_ptr->close();
+    hbl_transport_ptr.reset();
+  }
+  // Unmap persistent pinned DMA staging buffer before closing fd when Healthy;
+  // retire it if Faulted so host_ptr is only freed after confirmed close.
+  if (dma_stage) {
+    if (!faulted && !is_faulted()) {
+      dma_stage.reset();
+    } else {
+      retire_host_buffer_unchecked(dma_stage);
+    }
+  }
+  bool fd_ok = true;
   if (fd >= 0) {
-    hlthunk_close(fd);
+    fd_ok = (hlthunk_close(fd) == 0);
     fd = -1;
   }
-  // P0-A / F7.2: Only AFTER scal_destroy() and hlthunk_close(fd) sever all device
-  // DMA/PMMU access, mark teardown_complete so quarantined Buffer handles (including
-  // nested Buffers inside GraphExec/TpcKernel in quarantined_streams) silently skip
-  // scal_free_buffer, free quarantined HostBuffer raw host_ptrs without unmap, and
-  // drop quarantined HostMappings without unmap (strictly noexcept, zero allocation).
+  const bool hw_stopped = hbl_ok && fd_ok;
+  // Publish terminal life_state BEFORE clearing remaining Buffers or draining RetireList
+  // so nested Buffer/HostBuffer destructors observe Closed vs ClosedUnconfirmed accurately.
   if (lifetime) {
-    lifetime->teardown_complete.store(true, std::memory_order_release);
-    lifetime->alive.store(false, std::memory_order_release);
+    lifetime->life_state.store(
+        static_cast<uint8_t>(hw_stopped ? DeviceLifeState::Closed
+                                        : DeviceLifeState::ClosedUnconfirmed),
+        std::memory_order_release);
   }
   for (auto& pq : physical_queues) {
     pq.ccb_buf.reset();
   }
-  {
-    std::lock_guard<std::mutex> lk(quarantine_mu);
-    quarantined_streams.clear();
-    quarantined_bufs.clear();
-    quarantined_buf_vecs.clear();
-    for (auto& hb : quarantined_host_bufs) {
-      if (void* p = HostBufferAccess::release_raw_host_ptr_without_unmap(hb)) {
-        std::free(p);
-      }
-    }
-    quarantined_host_bufs.clear();
-    for (auto& hm : quarantined_host_mappings) {
-      HostMappingAccess::release_without_unmap(hm);
-    }
-    quarantined_host_mappings.clear();
+  static_cq.zero_pred_line_buf.reset();
+  if (lifetime) {
+    (void)lifetime->retire_list.drain(hw_stopped);
   }
+  return hw_stopped;
 }
 
 void Device::Impl::close() {
   if (!lifetime) return;
-  detail::finalize_device_close(*lifetime, [&]() { teardown_locked(); });
+  detail::finalize_device_close(*lifetime, [&]() noexcept { return teardown_locked(); });
 }
 
 bool Device::Impl::destroy_noexcept() noexcept {
   if (!lifetime) return true;
-  return detail::finalize_device_destroy(*lifetime, [&]() noexcept { teardown_locked(); });
+  return detail::finalize_device_destroy(*lifetime, [&]() noexcept { return teardown_locked(); });
 }
 
 Device::~Device() noexcept {
@@ -752,6 +853,38 @@ void Device::close() {
 
 bool Device::is_open() const noexcept {
   return impl_ && impl_->is_open();
+}
+
+bool Device::is_faulted() const noexcept {
+  return impl_ && impl_->is_faulted();
+}
+
+bool Device::is_close_unconfirmed() const noexcept {
+  return impl_ && impl_->is_close_unconfirmed();
+}
+
+void Device::retire(Buffer&& buf) const {
+  if (!buf) return;
+  if (!impl_ || buf.device_uid() != impl_->device_uid) {
+    throw std::invalid_argument("Device::retire(Buffer): handle belongs to a different Device");
+  }
+  impl_->retire_buffer_unchecked(buf);
+}
+
+void Device::retire(HostBuffer&& buf) const {
+  if (!buf) return;
+  if (!impl_ || buf.device_uid() != impl_->device_uid) {
+    throw std::invalid_argument("Device::retire(HostBuffer): handle belongs to a different Device");
+  }
+  impl_->retire_host_buffer_unchecked(buf);
+}
+
+void Device::retire(HostMapping&& mapping) const {
+  if (!mapping) return;
+  if (!impl_ || mapping.device_uid() != impl_->device_uid) {
+    throw std::invalid_argument("Device::retire(HostMapping): handle belongs to a different Device");
+  }
+  impl_->retire_host_mapping_unchecked(mapping);
 }
 
 uint64_t Device::uid() const noexcept {
@@ -802,6 +935,13 @@ HostBuffer Device::Impl::alloc_host_pinned_internal(size_t bytes, bool track_ext
   }
 #endif
   std::memset(ptr, 0, alloc_bytes);
+  std::unique_ptr<HostBufRetireNode> rnode;
+  try {
+    rnode = std::make_unique<HostBufRetireNode>(ptr);
+  } catch (...) {
+    std::free(ptr);
+    throw;
+  }
   const uint64_t dev_va = hlthunk_host_memory_map(fd, ptr, 0, alloc_bytes);
   if (dev_va == 0) {
     const int err = errno;
@@ -816,6 +956,7 @@ HostBuffer Device::Impl::alloc_host_pinned_internal(size_t bytes, bool track_ext
   buf.size = bytes;
   buf.device_uid_ = device_uid;
   buf.tracked_external_ = track_external;
+  buf.retire_node_ = rnode.release();
   buf.lifetime_ = track_external ? lease.release() : lifetime;
   return buf;
 }
@@ -880,12 +1021,15 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
   if (bytes == 0u) return;
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_h2d(dst)");
   detail::validate_host_ptr(src_host, bytes, "Device::copy_h2d(src)");
-  detail::QuarantineSlot<HostBuffer> qslot;
+  if (impl_->is_faulted()) {
+    throw std::runtime_error(
+        "Device::copy_h2d: Device is permanently faulted (fail-stop); retire buffers and close");
+  }
   if (bytes <= Impl::kPersistentDmaStageBytes) {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
     HostBuffer& stage = impl_->get_dma_stage(*this);
     std::memcpy(stage.host_ptr, src_host, bytes);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, [&](Stream& tx) {
       tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
     });
     return;
@@ -893,7 +1037,7 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
   auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
   std::memcpy(stage.host_ptr, src_host, bytes);
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, [&](Stream& tx) {
     tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
   });
 }
@@ -904,11 +1048,14 @@ void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
   if (bytes == 0u) return;
   detail::validate_host_ptr(dst_host, bytes, "Device::copy_d2h(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2h(src)");
-  detail::QuarantineSlot<HostBuffer> qslot;
+  if (impl_->is_faulted()) {
+    throw std::runtime_error(
+        "Device::copy_d2h: Device is permanently faulted (fail-stop); retire buffers and close");
+  }
   if (bytes <= Impl::kPersistentDmaStageBytes) {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
     HostBuffer& stage = impl_->get_dma_stage(*this);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, qslot, [&](Stream& rx) {
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, [&](Stream& rx) {
       rx.copy_d2h(stage.dev_addr, src_dev, bytes);
     });
     std::memcpy(dst_host, stage.host_ptr, bytes);
@@ -917,7 +1064,7 @@ void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
   auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
   {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, qslot, [&](Stream& rx) {
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, [&](Stream& rx) {
       rx.copy_d2h(stage.dev_addr, src_dev, bytes);
     });
   }
@@ -931,9 +1078,8 @@ void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_d2d(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2d(src)");
   HostBuffer no_stage;
-  detail::QuarantineSlot<HostBuffer> qslot;
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, qslot, [&](Stream& tx) {
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, [&](Stream& tx) {
     tx.copy_d2d(dst_dev, src_dev, bytes);
   });
 }
@@ -944,30 +1090,25 @@ void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
   if (bytes == 0u) return;
   validate_memset_u32_args(dst_dev, bytes, "Device::memset_u32");
   HostBuffer no_stage;
-  detail::QuarantineSlot<HostBuffer> qslot;
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, qslot, [&](Stream& tx) {
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, [&](Stream& tx) {
     tx.memset_u32(dst_dev, value, bytes);
   });
 }
 
 namespace detail {
 
-void device_quarantine_host_buffer(const Device& dev,
-                                   QuarantineSlot<HostBuffer>& slot) noexcept {
-  dev.impl().quarantine_host_buffer(slot);
+void device_detach_external_buffer(Buffer& buf) noexcept {
+  BufferAccess::detach_external(buf);
 }
-void device_quarantine_host_mapping(const Device& dev,
-                                    QuarantineSlot<HostMapping>& slot) noexcept {
-  dev.impl().quarantine_host_mapping(slot);
+void device_detach_external_host_buffer(HostBuffer& buf) noexcept {
+  HostBufferAccess::detach_external(buf);
 }
-void device_quarantine_buffer(const Device& dev,
-                              QuarantineSlot<Buffer>& slot) noexcept {
-  dev.impl().quarantine_buffer(slot);
+void device_detach_external_host_mapping(HostMapping& mapping) noexcept {
+  HostMappingAccess::detach_external(mapping);
 }
-void device_quarantine_buffers(const Device& dev,
-                               QuarantineSlot<std::vector<Buffer>>& slot) noexcept {
-  dev.impl().quarantine_buffers(slot);
+void device_mark_faulted(const Device& dev) noexcept {
+  dev.impl().mark_faulted();
 }
 
 }  // namespace detail

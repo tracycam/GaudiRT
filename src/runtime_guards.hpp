@@ -579,22 +579,101 @@ enum class DeviceResourceKind : uint8_t {
 inline constexpr size_t kDeviceResourceKindCount =
     static_cast<size_t>(DeviceResourceKind::Count);
 
+enum class DeviceExecState : uint8_t {
+  Healthy = 0,
+  Faulted = 1,  // Sticky fail-stop: post-submit/indeterminate/drain/unmap fault occurred.
+};
+
+enum class DeviceLifeState : uint8_t {
+  Open = 0,
+  Closing = 1,            // close() / ~Device() tearing down; new external leases rejected.
+  Closed = 2,             // scal_destroy + transport close + hlthunk_close == 0 confirmed.
+  ClosedUnconfirmed = 3,  // Teardown skipped (leaked external) or driver close failed.
+};
+
+// Intrusive singly-linked retirement node (16 B, zero allocation on push/drain).
+struct RetireNode {
+  RetireNode* next = nullptr;
+  void (*reclaim)(RetireNode*, bool hw_stopped) noexcept = nullptr;
+};
+
+// Single device-wide intrusive retirement list. Push and drain are strictly noexcept
+// and perform zero heap allocations.
+class RetireList {
+ public:
+  void push(RetireNode* node) noexcept {
+    if (!node) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    node->next = head_;
+    head_ = node;
+  }
+
+  size_t drain(bool hw_stopped) noexcept {
+    RetireNode* cur = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cur = std::exchange(head_, nullptr);
+    }
+    size_t count = 0u;
+    while (cur) {
+      RetireNode* next = cur->next;
+      cur->next = nullptr;
+      if (cur->reclaim) {
+        cur->reclaim(cur, hw_stopped);
+      }
+      cur = next;
+      ++count;
+    }
+    return count;
+  }
+
+  bool empty() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return head_ == nullptr;
+  }
+
+  ~RetireList() noexcept {
+    // Only reachable if DeviceLifetimeState was destroyed without calling drain().
+    (void)drain(/*hw_stopped=*/false);
+  }
+
+ private:
+  mutable std::mutex mu_;
+  RetireNode* head_ = nullptr;
+};
+
 struct DeviceLifetimeState {
   uint64_t device_uid = 0;
-  std::atomic<bool> accepting_new{true};
-  std::atomic<bool> alive{true};
-  // Set strictly after scal_destroy() and hlthunk_close(fd) finish inside
-  // Device::Impl::teardown_locked(), so quarantined Buffer handles cleared
-  // post-close silently skip scal_free_buffer while leaked external handles
-  // (where teardown was skipped) still emit a fatal diagnostic.
-  std::atomic<bool> teardown_complete{false};
+  std::atomic<uint8_t> exec_state{static_cast<uint8_t>(DeviceExecState::Healthy)};
+  std::atomic<uint8_t> life_state{static_cast<uint8_t>(DeviceLifeState::Open)};
   std::array<std::atomic<size_t>, kDeviceResourceKindCount> counts{};
+  RetireList retire_list;
+  std::atomic<size_t> retired_buffers{0u};
+  std::atomic<size_t> retired_host_mappings{0u};
+  std::atomic<size_t> retired_host_buffers{0u};
+  std::atomic<size_t> unconfirmed_host_buffers{0u};
   mutable std::mutex close_mu;
 
-  // Lock-free atomic state check (true iff alive and currently accepting new work).
-  bool is_open() const noexcept {
-    return alive.load(std::memory_order_acquire) &&
-           accepting_new.load(std::memory_order_acquire);
+  DeviceExecState exec() const noexcept {
+    return static_cast<DeviceExecState>(exec_state.load(std::memory_order_acquire));
+  }
+  DeviceLifeState life() const noexcept {
+    return static_cast<DeviceLifeState>(life_state.load(std::memory_order_acquire));
+  }
+  bool is_open() const noexcept { return life() == DeviceLifeState::Open; }
+  bool is_faulted() const noexcept { return exec() == DeviceExecState::Faulted; }
+  bool is_healthy() const noexcept { return is_open() && !is_faulted(); }
+  bool is_closed() const noexcept { return life() == DeviceLifeState::Closed; }
+  bool is_close_unconfirmed() const noexcept {
+    return life() == DeviceLifeState::ClosedUnconfirmed;
+  }
+  bool is_alive_for_teardown() const noexcept {
+    const auto l = life();
+    return l == DeviceLifeState::Open || l == DeviceLifeState::Closing;
+  }
+  void mark_faulted() noexcept {
+    exec_state.store(static_cast<uint8_t>(DeviceExecState::Faulted),
+                     std::memory_order_release);
   }
 
   explicit DeviceLifetimeState(uint64_t uid) noexcept : device_uid(uid) {
@@ -604,7 +683,8 @@ struct DeviceLifetimeState {
   void acquire_external(DeviceResourceKind kind, const char* what) {
     auto& c = counts[static_cast<size_t>(kind)];
     c.fetch_add(1u, std::memory_order_seq_cst);
-    if (!accepting_new.load(std::memory_order_seq_cst)) {
+    if (life_state.load(std::memory_order_seq_cst) !=
+        static_cast<uint8_t>(DeviceLifeState::Open)) {
       c.fetch_sub(1u, std::memory_order_seq_cst);
       throw std::logic_error(std::string(what) + ": Device is closed");
     }
@@ -778,8 +858,12 @@ inline uint64_t read_60bit_long_so_checked(ReadLimbFn&& read_limb,
       "read_60bit_long_so_checked: Long SO limbs failed to stabilize within retry bound");
 }
 
+using gaudirt::DeviceExecState;
+using gaudirt::DeviceLifeState;
 using gaudirt::DeviceLifetimeState;
 using gaudirt::DeviceResourceKind;
+using gaudirt::RetireList;
+using gaudirt::RetireNode;
 
 // RAII scoped/transferable registration lease against a DeviceLifetimeState.
 class DeviceLease {
@@ -824,43 +908,71 @@ class DeviceLease {
   DeviceResourceKind kind_ = DeviceResourceKind::ActiveOp;
 };
 
-// Fallible, idempotent close coordinator: if any external child resource or active
-// synchronous operation remains live, restores `accepting_new = true` (Device remains
-// open & valid) and throws.
+// Fallible close coordinator: if any external child resource or active synchronous
+// operation remains live, restores `Open` (Device remains open & valid) and throws.
+// `teardown()` returns `true` iff driver teardown confirmed hardware stopped.
+// Repeated calls after `Closed` are idempotent; repeated calls after `ClosedUnconfirmed`
+// keep throwing without re-running teardown or double-closing the fd.
 template <typename TeardownFn>
 inline void finalize_device_close(DeviceLifetimeState& st, TeardownFn&& teardown) {
   std::lock_guard<std::mutex> lk(st.close_mu);
-  if (!st.alive.load(std::memory_order_acquire)) {
-    return;  // Already closed (idempotent).
+  const auto cur = st.life();
+  if (cur == DeviceLifeState::Closed) {
+    return;
   }
-  st.accepting_new.store(false, std::memory_order_seq_cst);
+  if (cur == DeviceLifeState::ClosedUnconfirmed) {
+    throw std::runtime_error(
+        "Device::close(uid=" + std::to_string(st.device_uid) +
+        "): previous close could not confirm hardware stopped; retired host memory "
+        "remains retained");
+  }
+  st.life_state.store(static_cast<uint8_t>(DeviceLifeState::Closing),
+                      std::memory_order_seq_cst);
   const auto rem = st.snapshot_counts();
   const size_t total = DeviceLifetimeState::sum_counts(rem);
   if (total > 0u) {
-    st.accepting_new.store(true, std::memory_order_seq_cst);
+    st.life_state.store(static_cast<uint8_t>(DeviceLifeState::Open),
+                        std::memory_order_seq_cst);
     throw std::runtime_error(
         "Device::close(uid=" + std::to_string(st.device_uid) + "): cannot close while " +
         std::to_string(total) + " external resource(s) remain active (" +
         DeviceLifetimeState::format_counts(rem) + "); Device remains open");
   }
+  bool hw_stopped = false;
   try {
-    teardown();
+    hw_stopped = static_cast<bool>(teardown());
   } catch (...) {
-    st.alive.store(false, std::memory_order_release);
+    st.life_state.store(static_cast<uint8_t>(DeviceLifeState::ClosedUnconfirmed),
+                        std::memory_order_release);
+    (void)st.retire_list.drain(/*hw_stopped=*/false);
     throw;
   }
-  st.alive.store(false, std::memory_order_release);
+  st.life_state.store(
+      static_cast<uint8_t>(hw_stopped ? DeviceLifeState::Closed
+                                      : DeviceLifeState::ClosedUnconfirmed),
+      std::memory_order_release);
+  (void)st.retire_list.drain(hw_stopped);
+  if (!hw_stopped) {
+    throw std::runtime_error(
+        "Device::close(uid=" + std::to_string(st.device_uid) +
+        "): driver close did not confirm hardware stopped; retired host memory "
+        "remains retained");
+  }
 }
 
-// Noexcept destructor coordinator: returns true iff teardown executed cleanly (or device
-// was already closed); returns false if external resources leaked (in which case `alive`
-// is set false and destructive teardown is skipped to prevent dangling-handle UAF).
+// Noexcept destructor coordinator: returns true iff `Device::Impl` may be destroyed
+// (teardown executed or already ran); returns false iff external resources leaked (in
+// which case `life_state` becomes `ClosedUnconfirmed` and teardown is skipped to prevent
+// dangling-handle UAF).
 template <typename TeardownFn>
 inline bool finalize_device_destroy(DeviceLifetimeState& st, TeardownFn&& teardown) noexcept {
-  if (!st.alive.load(std::memory_order_acquire)) {
+  std::lock_guard<std::mutex> lk(st.close_mu);
+  const auto cur = st.life();
+  if (cur == DeviceLifeState::Closed || cur == DeviceLifeState::ClosedUnconfirmed) {
     return true;
   }
-  st.accepting_new.store(false, std::memory_order_seq_cst);
+  st.life_state.store(static_cast<uint8_t>(DeviceLifeState::Closing),
+                      std::memory_order_seq_cst);
   const auto rem = st.snapshot_counts();
   const size_t total = DeviceLifetimeState::sum_counts(rem);
   if (total > 0u) {
@@ -870,14 +982,26 @@ inline bool finalize_device_destroy(DeviceLifetimeState& st, TeardownFn&& teardo
         "(buffers=%zu, host_buffers=%zu, host_mappings=%zu, streams=%zu, kernels=%zu, "
         "graphs=%zu, comms=%zu, profilers=%zu, active_ops=%zu); "
         "skipping destructive teardown to prevent use-after-free. "
-        "Destroy all child handles or call Device::close() first.\n",
+        "Destroy or Device::retire() all child handles, or call Device::close() first.\n",
         static_cast<unsigned long long>(st.device_uid),
         total, rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7], rem[8]);
-    st.alive.store(false, std::memory_order_release);
+    st.life_state.store(static_cast<uint8_t>(DeviceLifeState::ClosedUnconfirmed),
+                        std::memory_order_release);
     return false;
   }
-  teardown();
-  st.alive.store(false, std::memory_order_release);
+  const bool hw_stopped = static_cast<bool>(teardown());
+  st.life_state.store(
+      static_cast<uint8_t>(hw_stopped ? DeviceLifeState::Closed
+                                      : DeviceLifeState::ClosedUnconfirmed),
+      std::memory_order_release);
+  (void)st.retire_list.drain(hw_stopped);
+  if (!hw_stopped) {
+    std::fprintf(
+        stderr,
+        "[GaudiRT WARN] ~Device(uid=%llu): driver close did not confirm hardware stopped; "
+        "retired host memory remains retained to prevent DMA use-after-free\n",
+        static_cast<unsigned long long>(st.device_uid));
+  }
   return true;
 }
 
@@ -1140,27 +1264,6 @@ void ensure_pair_initialized(First& first, Second& second,
   second = std::move(tmp_second);
 }
 
-// Pre-allocated single-node quarantine carrier. Allocates its std::list node up
-// front during normal resource construction so committing resources into a
-// device-wide quarantine list on destructor drain failure is strictly noexcept
-// and performs ZERO heap allocations (immune to std::bad_alloc).
-template <typename Bundle>
-class QuarantineSlot {
- public:
-  QuarantineSlot() { node_.emplace_back(); }
-
-  Bundle& bundle() noexcept { return node_.front(); }
-
-  void commit_into(std::mutex& mu, std::list<Bundle>& dst) noexcept {
-    if (node_.empty()) return;
-    std::lock_guard<std::mutex> lk(mu);
-    dst.splice(dst.end(), node_);
-  }
-
- private:
-  std::list<Bundle> node_;
-};
-
 // Per-physical-queue irreversible commit-point guard (F7 / P0-1).
 // Rewinds unsubmitted `pi` and `expected_target` on scope exit ONLY when:
 //   1. `commit()` was not called, AND
@@ -1372,21 +1475,25 @@ struct ProfilerForkState {
   }
 };
 
-// Explicit 3-state ownership outcome for asynchronous DMA submissions (F7.3 / P0-2).
+// Explicit 4-state outcome for DMA submissions (distinguishing memory safety from
+// partial destination modification).
 enum class DmaCommitOutcome : uint8_t {
-  NotSubmitted = 0,   // Proved zero hardware ops remain in flight; caller retains ownership.
-  Accepted = 1,       // Submitted cleanly; runtime owns pin/ticket until completion.
-  Indeterminate = 2,  // Hardware may still access source/dest; runtime retains pin/ticket
-                      // in quarantine until Device close — caller MUST NOT free.
+  NotSubmitted = 0,    // 0 chunks visible to HW; caller keeps memory; dst untouched.
+  PartialDrained = 1,  // Earlier chunk(s) submitted & proved drained; caller keeps memory,
+                       // but destination bytes for completed chunks were already modified.
+  Accepted = 2,        // All chunks submitted (and drained if wait_after_submit); runtime owns pin.
+  Indeterminate = 3,   // Hardware may still access source/dest; Device transitions to Faulted
+                       // and memory/pins remain retained until confirmed Device close.
 };
 
-// Pure-host 3-state asynchronous DMA commit coordinator shared by C-ABI pinned async
-// transfers and batched TX/RX ring flushes. All fallible pre-submit setup (ticket/pin
-// allocation, consumer-wait preparation) must complete before calling this helper.
+// Unified 4-state DMA commit coordinator shared by synchronous system DMA uploads and
+// C-ABI async DMA paths. All fallible pre-submit setup (ticket/pin allocation,
+// consumer-wait preparation) must complete before entering this helper.
 template <typename GetEpochFn, typename IsFaultedFn, typename SubmitFn,
           typename TryDrainFn, typename CommitFn, typename QuarantineFn,
           typename ReapFn>
-inline DmaCommitOutcome run_staged_dma_commit(
+inline DmaCommitOutcome run_dma_commit(
+    bool wait_after_submit,
     GetEpochFn&& get_epoch,
     IsFaultedFn&& is_faulted,
     SubmitFn&& submit_fn,
@@ -1398,12 +1505,25 @@ inline DmaCommitOutcome run_staged_dma_commit(
   const uint64_t pre_epoch = get_epoch();
   const bool pre_faulted = is_faulted();
   std::exception_ptr err;
+  bool submit_ok = false;
   try {
     submit_fn();
+    submit_ok = true;
   } catch (...) {
     err = std::current_exception();
   }
-  if (!err) {
+  if (submit_ok && wait_after_submit) {
+    try {
+      try_drain_fn();
+    } catch (...) {
+      // Never retry drain a second time after a timeout/error (avoids 2x timeout).
+      err = std::current_exception();
+      if (out_error) *out_error = err;
+      quarantine_indeterminate_noexcept();
+      return DmaCommitOutcome::Indeterminate;
+    }
+  }
+  if (submit_ok) {
     commit_accepted_noexcept();
     try {
       reap_fn();
@@ -1414,10 +1534,11 @@ inline DmaCommitOutcome run_staged_dma_commit(
   if (out_error) *out_error = err;
   bool still_in_flight = (!pre_faulted && is_faulted());
   if (!still_in_flight && get_epoch() != pre_epoch) {
-    // Earlier chunk(s) were accepted before a later chunk failed pre-doorbell; only
-    // report NotSubmitted if we can prove those accepted chunks drained cleanly.
+    // Earlier chunk(s) were accepted before a later chunk failed pre-doorbell; probe
+    // drain once. Draining cleanly makes host memory safe, but dst is partially written.
     try {
       try_drain_fn();
+      return DmaCommitOutcome::PartialDrained;
     } catch (...) {
       still_in_flight = true;
     }

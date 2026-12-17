@@ -958,14 +958,25 @@ int main() {
     CHECK(ring_res && stage_res && ring_res.id == 2 && stage_res.id == 3);
     CHECK(live_first == 1 && live_second == 1);
 
-    // 6e. Zero-allocation drain-failure quarantine under simulated total host OOM!
-    struct MockQuarantineBundle {
+    // 6e. Zero-allocation drain-failure retirement under simulated total host OOM!
+    struct MockRetireNode final : RetireNode {
       std::shared_ptr<int> ccb;
       std::vector<std::shared_ptr<int>> tickets;
+      bool* reclaimed_flag = nullptr;
+      bool* stopped_flag = nullptr;
+      static void reclaim_fn(RetireNode* base, bool hw_stopped) noexcept {
+        auto* self = static_cast<MockRetireNode*>(base);
+        if (self->reclaimed_flag) *self->reclaimed_flag = true;
+        if (self->stopped_flag) *self->stopped_flag = hw_stopped;
+        delete self;
+      }
+      MockRetireNode(bool* r, bool* s) noexcept : reclaimed_flag(r), stopped_flag(s) {
+        reclaim = &reclaim_fn;
+      }
     };
-    std::mutex q_mu;
-    std::list<MockQuarantineBundle> device_quarantine;
-    QuarantineSlot<MockQuarantineBundle> q_slot;  // Pre-allocated during Stream ctor
+    RetireList device_retire;
+    bool reclaimed = false, saw_stopped = false;
+    auto rnode = std::make_unique<MockRetireNode>(&reclaimed, &saw_stopped);  // Stream ctor
 
     auto ccb_sp = std::make_shared<int>(100);
     auto graph_sp = std::make_shared<int>(200);
@@ -982,19 +993,20 @@ int main() {
         [&]() noexcept {
           const size_t before = g_host_alloc_count;
           g_fail_host_allocs = true;
-          auto& b = q_slot.bundle();
-          b.ccb = std::move(ccb_sp);
-          b.tickets = std::move(tickets);
-          q_slot.commit_into(q_mu, device_quarantine);
+          rnode->ccb = std::move(ccb_sp);
+          rnode->tickets = std::move(tickets);
+          device_retire.push(rnode.release());
           g_fail_host_allocs = false;
           allocs_during_quarantine = g_host_alloc_count - before;
         });
 
     CHECK(!drained_oom);
     CHECK(allocs_during_quarantine == 0u);  // Strictly zero heap allocations!
-    CHECK(device_quarantine.size() == 1u);
+    CHECK(!device_retire.empty());
     CHECK(!ccb_obs.expired() && ccb_obs.use_count() == 1);
     CHECK(!graph_obs.expired() && graph_obs.use_count() == 1);
+    CHECK(device_retire.drain(/*hw_stopped=*/true) == 1u);
+    CHECK(reclaimed && saw_stopped && ccb_obs.expired() && graph_obs.expired());
 
     // 6f. Alignment-aware !trans_b B-SB K-chunking (zero cost on aligned, safe on unaligned)
     GemmParams ntb{};
@@ -1847,9 +1859,13 @@ int main() {
       CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
       CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
 
-      std::mutex q_mu;
-      std::list<std::shared_ptr<int>> device_quarantine;
-      QuarantineSlot<std::shared_ptr<int>> rtr_qslot;
+      struct RtrNode final : RetireNode {
+        std::shared_ptr<int> buf;
+        static void reclaim_fn(RetireNode* b, bool) noexcept { delete static_cast<RtrNode*>(b); }
+        RtrNode() noexcept { reclaim = &reclaim_fn; }
+      };
+      RetireList device_retire;
+      auto rtr_node = std::make_unique<RtrNode>();
       auto rtr_buf = std::make_shared<int>(42);
       std::weak_ptr<int> rtr_obs = rtr_buf;
       bool qp_destroyed = false;
@@ -1869,15 +1885,16 @@ int main() {
             g_fail_host_allocs = true;
             comm1_mon = {};
             comm1_sobs = {};
-            rtr_qslot.bundle() = std::move(rtr_buf);
-            rtr_qslot.commit_into(q_mu, device_quarantine);
+            rtr_node->buf = std::move(rtr_buf);
+            device_retire.push(rtr_node.release());
             g_fail_host_allocs = false;
             allocs_on_fault = g_host_alloc_count - before;
           });
 
       CHECK(!drained && !qp_destroyed);
       CHECK(allocs_on_fault == 0u);
-      CHECK(device_quarantine.size() == 1u && !rtr_obs.expired());
+      CHECK(!device_retire.empty() && !rtr_obs.expired());
+      CHECK(device_retire.drain(/*hw_stopped=*/true) == 1u && rtr_obs.expired());
       // Shared SyncPool retains comm1's 24 SOBs & 1 Monitor permanently isolated!
       CHECK(sp.sob_used(SyncDomain::NetworkDcore1) == 24u);
       CHECK(sp.mon_used(SyncDomain::NetworkDcore1) == 1u);
@@ -3953,7 +3970,7 @@ int main() {
           CHECK(st->count(detail::DeviceResourceKind::TpcKernel) == 1u);
           bool saw_all_fields = false;
           try {
-            detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+            detail::finalize_device_close(*st, [&] { ++teardown_calls; return true; });
           } catch (const std::runtime_error& e) {
             const std::string msg(e.what());
             saw_all_fields =
@@ -3966,7 +3983,7 @@ int main() {
                 msg.find("active_ops=1") != std::string::npos;
           }
           CHECK(saw_all_fields);
-          CHECK(teardown_calls == 0 && st->alive.load() && st->accepting_new.load());
+          CHECK(teardown_calls == 0 && st->is_open() && !st->is_faulted());
           // Still accepts new resources while open after refused close.
           st->acquire_external(detail::DeviceResourceKind::HostMapping, "hm");
           st->release_external(detail::DeviceResourceKind::HostMapping);
@@ -3978,16 +3995,15 @@ int main() {
           c_lease.reset();
           p_lease.reset();
           CHECK(expect_throw_f1([&] {
-            detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+            detail::finalize_device_close(*st, [&] { ++teardown_calls; return true; });
           }));
-          CHECK(teardown_calls == 0 && st->alive.load() && st->accepting_new.load());
+          CHECK(teardown_calls == 0 && st->is_open());
         }
-        // Once all external leases drop (even if internal keepalive buffers remain in
-        // quarantine, which are untracked by construction), close() succeeds cleanly.
-        detail::finalize_device_close(*st, [&] { ++teardown_calls; });
-        CHECK(teardown_calls == 1 && !st->alive.load() && !st->accepting_new.load());
+        // Once all external leases drop, close() succeeds cleanly.
+        detail::finalize_device_close(*st, [&] { ++teardown_calls; return true; });
+        CHECK(teardown_calls == 1 && !st->is_open() && st->is_closed());
         // Idempotent second close.
-        detail::finalize_device_close(*st, [&] { ++teardown_calls; });
+        detail::finalize_device_close(*st, [&] { ++teardown_calls; return true; });
         CHECK(teardown_calls == 1);
         // Acquiring after close fails and does not leak count.
         CHECK(expect_throw_f1([&] {
@@ -4000,16 +4016,45 @@ int main() {
         CHECK(st->count(detail::DeviceResourceKind::ActiveOp) == 0u);
       }
       {
-        // Destructor with leaked external handle skips teardown and marks alive=false.
+        // Destructor with leaked external handle skips teardown and marks ClosedUnconfirmed.
         detail::DeviceLifetimeState st(43ull);
         int teardown_calls = 0;
         st.acquire_external(detail::DeviceResourceKind::Profiler, "prof");
         const bool clean = detail::finalize_device_destroy(
-            st, [&]() noexcept { ++teardown_calls; });
-        CHECK(!clean && teardown_calls == 0 && !st.alive.load() && !st.accepting_new.load());
+            st, [&]() noexcept { ++teardown_calls; return true; });
+        CHECK(!clean && teardown_calls == 0 && !st.is_open() && st.is_close_unconfirmed());
         // Dangling child release still decrements cleanly without calling teardown.
         st.release_external(detail::DeviceResourceKind::Profiler);
         CHECK(st.count(detail::DeviceResourceKind::Profiler) == 0u);
+      }
+      {
+        // Unconfirmed driver close (teardown returns false) throws on first and repeated
+        // close() without re-running teardown or claiming hw_stopped on RetireList.
+        detail::DeviceLifetimeState st(44ull);
+        int teardown_calls = 0;
+        bool freed = false;
+        struct FlagNode final : detail::RetireNode {
+          bool* freed_p = nullptr;
+          static void fn(detail::RetireNode* b, bool hw_stopped) noexcept {
+            auto* s = static_cast<FlagNode*>(b);
+            if (hw_stopped && s->freed_p) *s->freed_p = true;
+            delete s;
+          }
+          explicit FlagNode(bool* p) noexcept : freed_p(p) { reclaim = &fn; }
+        };
+        st.retire_list.push(new FlagNode(&freed));
+        CHECK(expect_throw_f1([&] {
+          detail::finalize_device_close(st, [&] { ++teardown_calls; return false; });
+        }));
+        CHECK(teardown_calls == 1 && !st.is_open() && st.is_close_unconfirmed() && !freed);
+        // Repeated close keeps throwing without re-running teardown.
+        CHECK(expect_throw_f1([&] {
+          detail::finalize_device_close(st, [&] { ++teardown_calls; return true; });
+        }));
+        CHECK(teardown_calls == 1 && !freed);
+        // ~Device after ClosedUnconfirmed allows Impl destroy (returns true) without re-teardown.
+        CHECK(detail::finalize_device_destroy(st, [&]() noexcept { ++teardown_calls; return true; }));
+        CHECK(teardown_calls == 1 && !freed);
       }
     }
 
@@ -4289,13 +4334,22 @@ int main() {
       if (armed) ++released;
       CHECK(released == 1);
 
-      // 23c. QuarantineSlot<int> splices zero-alloc and supports deferred teardown ordering.
-      std::mutex qmu;
-      std::list<int> qlist;
-      detail::QuarantineSlot<int> slot;
-      slot.bundle() = 99;
-      slot.commit_into(qmu, qlist);
-      CHECK(qlist.size() == 1u && qlist.front() == 99);
+      // 23c. RetireList pushes zero-alloc and reports hw_stopped on drain.
+      detail::RetireList rlist;
+      int drained_val = 0;
+      struct IntNode final : detail::RetireNode {
+        int v = 0;
+        int* out = nullptr;
+        static void fn(detail::RetireNode* b, bool hw_stopped) noexcept {
+          auto* s = static_cast<IntNode*>(b);
+          if (hw_stopped && s->out) *s->out = s->v;
+          delete s;
+        }
+        IntNode(int val, int* o) noexcept : v(val), out(o) { reclaim = &fn; }
+      };
+      rlist.push(new IntNode(99, &drained_val));
+      CHECK(!rlist.empty() && drained_val == 0);
+      CHECK(rlist.drain(/*hw_stopped=*/true) == 1u && rlist.empty() && drained_val == 99);
     }
 
     // 24. F7.1: Per-queue irreversible commit point (QueueTxGuard) & CompositeFlushCoordinator (P0-1).
@@ -4474,12 +4528,12 @@ int main() {
     {
       // 25a. is_open() stays true after rejected close, false during teardown and after close.
       auto lt = std::make_shared<detail::DeviceLifetimeState>(77ull);
-      CHECK(lt->is_open() && !lt->teardown_complete.load());
+      CHECK(lt->is_open() && !lt->is_closed() && !lt->is_faulted());
       {
         detail::DeviceLease lease(lt, detail::DeviceResourceKind::Buffer, "test");
         bool threw = false;
         try {
-          detail::finalize_device_close(*lt, []() {});
+          detail::finalize_device_close(*lt, []() { return true; });
         } catch (const std::runtime_error&) {
           threw = true;
         }
@@ -4487,11 +4541,10 @@ int main() {
       }
       bool saw_closed_in_teardown = false;
       detail::finalize_device_close(*lt, [&]() {
-        saw_closed_in_teardown = !lt->is_open();
-        lt->teardown_complete.store(true, std::memory_order_release);
-        lt->alive.store(false, std::memory_order_release);
+        saw_closed_in_teardown = !lt->is_open() && lt->is_alive_for_teardown();
+        return true;
       });
-      CHECK(saw_closed_in_teardown && !lt->is_open() && lt->teardown_complete.load());
+      CHECK(saw_closed_in_teardown && !lt->is_open() && lt->is_closed());
 
       // 25b. Concurrent 2-thread is_open() polling vs finalize_device_close (zero race).
       for (int iter = 0; iter < 50; ++iter) {
@@ -4504,9 +4557,7 @@ int main() {
           }
           if (st->is_open()) ok.store(false, std::memory_order_relaxed);
         });
-        detail::finalize_device_close(*st, [&]() {
-          st->teardown_complete.store(true, std::memory_order_release);
-        });
+        detail::finalize_device_close(*st, [&]() { return true; });
         done.store(true, std::memory_order_release);
         reader.join();
         CHECK(ok.load());
@@ -4570,8 +4621,10 @@ int main() {
         auto& pin_ref = staged.front().pin;
 
         if (mode == 5) faulted = true;
+        int drain_calls = 0;
         std::exception_ptr err;
-        const auto outcome = detail::run_staged_dma_commit(
+        const auto outcome = detail::run_dma_commit(
+            /*wait_after_submit=*/(mode == 6),
             [&]() noexcept { return epoch; },
             [&]() noexcept { return faulted; },
             [&]() {
@@ -4583,7 +4636,9 @@ int main() {
               ++epoch;
             },
             [&]() {
+              ++drain_calls;
               if (mode == 2) { faulted = true; throw std::runtime_error("drain timeout"); }
+              if (mode == 6) { throw std::runtime_error("sync timeout without fault flag"); }
             },
             [&]() noexcept {
               pin_ref->armed = true;
@@ -4600,7 +4655,8 @@ int main() {
             &err);
 
         // Simulate caller following v2 3-state contract (GRT_OK / GRT_ERR_INFLIGHT / other).
-        if (outcome == detail::DmaCommitOutcome::NotSubmitted) {
+        if (outcome == detail::DmaCommitOutcome::NotSubmitted ||
+            outcome == detail::DmaCommitOutcome::PartialDrained) {
           staged.clear();  // unarmed
           CHECK(releases == 0 && active.empty() && deferred.empty());
           ++releases;      // caller deletes its own pin once
@@ -4622,16 +4678,18 @@ int main() {
           active.clear();
           CHECK(releases == 1);
         }
+        CHECK(mode != 6 || drain_calls == 1);  // Must NOT retry sync() a second time on timeout.
         *out_outcome = outcome;
         return 0;
       };
       detail::DmaCommitOutcome oc = detail::DmaCommitOutcome::NotSubmitted;
       CHECK(run_case(0, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);
-      CHECK(run_case(1, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);   // partial chunk drained OK
+      CHECK(run_case(1, &oc) == 0 && oc == detail::DmaCommitOutcome::PartialDrained); // partial chunk drained OK (dst modified!)
       CHECK(run_case(2, &oc) == 0 && oc == detail::DmaCommitOutcome::Indeterminate);  // partial chunk + drain timeout
       CHECK(run_case(3, &oc) == 0 && oc == detail::DmaCommitOutcome::Indeterminate);  // single-chunk doorbell fault
       CHECK(run_case(4, &oc) == 0 && oc == detail::DmaCommitOutcome::Accepted);       // post-commit reap throw swallowed
       CHECK(run_case(5, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);   // pre-faulted stream rejects before doorbell
+      CHECK(run_case(6, &oc) == 0 && oc == detail::DmaCommitOutcome::Indeterminate);  // sync timeout: single drain, no 2x retry
 
       // 26b. Verify std::list::splice performs 0 allocations under hard OOM (throwing allocator).
       {

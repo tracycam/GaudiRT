@@ -15,9 +15,11 @@ struct BufferAccess;
 struct HostBufferAccess;
 struct HostMappingAccess;
 struct DeviceLifetimeState;
+struct RetireNode;
 
 // RAII device HBM / shared-pool allocation (zero vendor header exposure).
-// Must be destroyed before its owning Device closes or is destroyed.
+// Must be destroyed — or transferred to the owning Device via `Device::retire()` after a
+// fault — before the owning Device closes or is destroyed.
 struct Buffer {
   uint64_t dev_addr = 0;
   uint32_t core_addr = 0;
@@ -46,7 +48,8 @@ struct Buffer {
 };
 
 // Page-locked, device-mapped host memory for zero-copy PDMA transfers.
-// Must be destroyed before its owning Device closes or is destroyed.
+// Must be destroyed — or transferred to the owning Device via `Device::retire()` after a
+// fault — before the owning Device closes or is destroyed.
 struct HostBuffer {
   void* host_ptr = nullptr;
   uint64_t dev_addr = 0;
@@ -74,13 +77,15 @@ struct HostBuffer {
   int fd_ = -1;
   uint64_t device_uid_ = 0;
   bool tracked_external_ = false;
+  RetireNode* retire_node_ = nullptr;
   std::shared_ptr<DeviceLifetimeState> lifetime_;
 };
 
 // Non-owning RAII mapping of caller-provided host memory into Gaudi2 PMMU VA space.
 // Caller retains ownership of `host_ptr` and must keep it mapped until ~HostMapping()
 // (or reset()) completes. Safe for direct TPC/MME PCIe reads and zero-copy PDMA.
-// Must be destroyed before its owning Device closes or is destroyed.
+// Must be destroyed — or transferred to the owning Device via `Device::retire()` after a
+// fault — before the owning Device closes or is destroyed.
 struct HostMapping {
   void* host_ptr = nullptr;
   uint64_t dev_addr = 0;
@@ -193,9 +198,23 @@ class Device {
   Device& operator=(const Device&) = delete;
 
   void close();
-  // Lock-free atomic state query: returns true iff the Device is alive and currently
-  // accepting new operations (returns false while close() is tearing down or after close).
+  // Lock-free atomic state queries:
+  //   - `is_open()`: true iff Device is currently Open (not Closing/Closed/ClosedUnconfirmed).
+  //   - `is_faulted()`: true iff Device entered sticky fail-stop after a post-submit,
+  //     indeterminate, drain, or unmap failure. Pre-submit rejections leave it false.
+  //   - `is_close_unconfirmed()`: true iff a prior close() could not confirm hardware stopped
+  //     (e.g. driver close failed); retired host memory remains retained.
   bool is_open() const noexcept;
+  bool is_faulted() const noexcept;
+  bool is_close_unconfirmed() const noexcept;
+
+  // Transfers an externally owned memory handle to Device retirement without freeing or
+  // unmapping it until Device::close() confirms hardware stopped (zero allocation on the
+  // call; detaches the external ownership count immediately so close() can proceed).
+  // Empty handles are a no-op; throws std::invalid_argument if owned by another Device.
+  void retire(Buffer&& buf) const;
+  void retire(HostBuffer&& buf) const;
+  void retire(HostMapping&& mapping) const;
   uint64_t uid() const noexcept;
   const DeviceProps& props() const;
 
@@ -215,10 +234,11 @@ class Device {
                        uint32_t index = 0) const;
 
   // Convenience synchronous host <-> device transfers via internal system DMA streams.
-  // On DMA fault/timeout, Device automatically quarantines its internal pinned staging
-  // host buffer until Device::close(); because Device does not own raw caller addresses,
-  // callers must keep any referenced device Buffer alive until Device::close() if a call
-  // throws after hardware submission.
+  // On DMA fault/timeout, Device transitions to fail-stop (`is_faulted() == true`) and
+  // retires its internal staging buffer until `Device::close()`. Because Device does not
+  // own raw caller addresses, if a call throws and `is_faulted()` is true, callers should
+  // transfer any referenced `Buffer` / `HostBuffer` / `HostMapping` via `Device::retire()`
+  // before calling `Device::close()` (keeping memory pinned until close confirms stop).
   void copy_h2d(uint64_t dst_dev, const void* src_host, size_t bytes) const;
   void copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const;
   void copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const;

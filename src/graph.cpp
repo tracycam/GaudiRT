@@ -2379,12 +2379,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         std::memcpy(sptr + mme_code_off, sub.mme_code_cpu.data(), sub.mme_code_cpu.size());
       }
       {
-        detail::QuarantineSlot<HostBuffer> qslot;
-        detail::QuarantineSlot<std::vector<Buffer>> dst_qslot;
-        dst_qslot.bundle().reserve(sub.chunks.size() * 2u + 2u);
         std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
         dev.impl().run_sys_dma_staged_locked(
-            dev, /*is_tx=*/true, stage, qslot,
+            dev, /*is_tx=*/true, stage,
             [&](Stream& tx) {
               for (size_t c = 0u; c < sub.chunks.size(); ++c) {
                 if (sub.chunks[c].has_tpc) {
@@ -2406,14 +2403,13 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               }
             },
             [&]() noexcept {
-              auto& dsts = dst_qslot.bundle();
+              auto& di = dev.impl();
               for (auto& ch : sub.chunks) {
-                if (ch.tpc_meta_buf) dsts.push_back(std::move(ch.tpc_meta_buf));
-                if (ch.mme_meta_buf) dsts.push_back(std::move(ch.mme_meta_buf));
+                if (ch.tpc_meta_buf) di.retire_buffer_unchecked(ch.tpc_meta_buf);
+                if (ch.mme_meta_buf) di.retire_buffer_unchecked(ch.mme_meta_buf);
               }
-              if (sub.tpc_code_buf && !tpc_patched) dsts.push_back(std::move(sub.tpc_code_buf));
-              if (sub.mme_code_buf && !mme_patched) dsts.push_back(std::move(sub.mme_code_buf));
-              dev.impl().quarantine_buffers(dst_qslot);
+              if (sub.tpc_code_buf && !tpc_patched) di.retire_buffer_unchecked(sub.tpc_code_buf);
+              if (sub.mme_code_buf && !mme_patched) di.retire_buffer_unchecked(sub.mme_code_buf);
             });
       }
       if (sub.has_tpc && !tpc_patched) sub.tpc_code_cpu.clear();
@@ -3709,12 +3705,9 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   std::memcpy(stage_u8 + ecb_off, packed.ecb.data(), packed.ecb.size());
 
   {
-    detail::QuarantineSlot<HostBuffer> qslot;
-    detail::QuarantineSlot<std::vector<Buffer>> dst_qslot;
-    dst_qslot.bundle().reserve(4u);
     std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
     dev.impl().run_sys_dma_staged_locked(
-        dev, /*is_tx=*/true, stage, qslot,
+        dev, /*is_tx=*/true, stage,
         [&](Stream& tx) {
           if (hbm_imm_total > 0u) {
             tx.copy_h2d(ex->hbm_immutable_buf.dev_addr, stage.dev_addr, hbm_imm_total);
@@ -3727,12 +3720,11 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
           tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + ecb_off, ecb_sz);
         },
         [&]() noexcept {
-          auto& dsts = dst_qslot.bundle();
-          if (ex->hbm_immutable_buf) dsts.push_back(std::move(ex->hbm_immutable_buf));
-          if (ex->edma_hbm_shared_imm_buf) dsts.push_back(std::move(ex->edma_hbm_shared_imm_buf));
-          if (ex->dynamic_wd_buf) dsts.push_back(std::move(ex->dynamic_wd_buf));
-          if (ex->ecb_buf) dsts.push_back(std::move(ex->ecb_buf));
-          dev.impl().quarantine_buffers(dst_qslot);
+          auto& di = dev.impl();
+          if (ex->hbm_immutable_buf) di.retire_buffer_unchecked(ex->hbm_immutable_buf);
+          if (ex->edma_hbm_shared_imm_buf) di.retire_buffer_unchecked(ex->edma_hbm_shared_imm_buf);
+          if (ex->dynamic_wd_buf) di.retire_buffer_unchecked(ex->dynamic_wd_buf);
+          if (ex->ecb_buf) di.retire_buffer_unchecked(ex->ecb_buf);
         });
   }
 
@@ -4096,6 +4088,21 @@ GraphExec Graph::compile(const Device& dev) const {
 // -----------------------------------------------------------------------------
 // GraphExec
 // -----------------------------------------------------------------------------
+struct GraphExecAccess {
+  static void detach_external(GraphExec& exec) noexcept {
+    if (exec.lifetime_) {
+      exec.lifetime_->release_external(DeviceResourceKind::GraphExec);
+      exec.lifetime_.reset();
+    }
+  }
+};
+
+namespace detail {
+void device_detach_external_graph_exec(GraphExec& exec) noexcept {
+  GraphExecAccess::detach_external(exec);
+}
+}  // namespace detail
+
 GraphExec::GraphExec() = default;
 
 GraphExec::~GraphExec() {

@@ -137,7 +137,7 @@ struct StreamProfiler::Impl {
 
   ~Impl() {
     const auto& lt = external_lease.state();
-    const bool dev_alive = !lt || lt->alive.load(std::memory_order_acquire);
+    const bool dev_alive = !lt || lt->is_alive_for_teardown();
     if (dev_alive) {
       StreamProfiler* expected = owner;
       dev.impl().active_profiler.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
