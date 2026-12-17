@@ -353,7 +353,8 @@ void emit_tpc_tensor_wregs(std::vector<uint8_t>& out, uint32_t tensor_idx,
   if (td.addr.is_patched()) {
     patches.push_back(AddrPatchTarget{
         td.addr.patch_id, td.addr.patch_offset, lo_off, hi_off,
-        detail::PatchBlobKind::Tpc});
+        detail::PatchBlobKind::Tpc,
+        detail::validate_tpc_tensor_desc(td)});
   }
 }
 
@@ -399,6 +400,9 @@ struct MmeOpRec {
   AddrRef addr_a;
   AddrRef addr_b;
   AddrRef addr_c;
+  size_t a_span_bytes = 0;
+  size_t b_span_bytes = 0;
+  size_t c_span_bytes = 0;
   bool is_gemm_head = false;
   uint64_t bf16_flops = 0;
   uint64_t fp8_flops = 0;
@@ -558,22 +562,29 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
 
         // Record hot-patch targets inside MME patched blob for COUT0, A, B.
         if (is_patched) {
-          auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx) {
+          auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx, size_t span_bytes) {
             if (!ref.is_patched()) return;
             const uint64_t core_addr = read_desc_u64(op.pair.mme[core], word_idx);
             const int64_t strip_delta =
                 static_cast<int64_t>(core_addr - ref.addr);
+            size_t eff_span = span_bytes;
+            if (strip_delta > 0 && static_cast<size_t>(strip_delta) < span_bytes) {
+              eff_span = span_bytes - static_cast<size_t>(strip_delta);
+            } else if (strip_delta > 0) {
+              eff_span = 0u;
+            }
             out.addr_patches.push_back(AddrPatchTarget{
                 ref.patch_id,
                 ref.patch_offset + strip_delta,
                 base + word_idx * 4u,
                 base + (word_idx + 1u) * 4u,
                 detail::PatchBlobKind::Mme,
+                eff_span,
             });
           };
-          record_mme_patch(op.addr_c, 2u);
-          record_mme_patch(op.addr_a, 4u);
-          record_mme_patch(op.addr_b, 6u);
+          record_mme_patch(op.addr_c, 2u, op.c_span_bytes);
+          record_mme_patch(op.addr_a, 4u, op.a_span_bytes);
+          record_mme_patch(op.addr_b, 6u, op.b_span_bytes);
         }
       }
 
@@ -1195,6 +1206,9 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
 
   // 0a. Unconditional inline waits on predicate-line producers MUST complete BEFORE LOAD_AND_EXE.
   for (const auto& w : inline_waits) {
+    if (w.sob_slot >= detail::kStaticNumPipeSobs) {
+      throw std::logic_error("build_static_tpc_qman: inline wait sob_slot out of bounds");
+    }
     if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
       emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
     }
@@ -1209,6 +1223,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
           addr_off,
           addr_off + 4u,
           detail::PatchBlobKind::Tpc,
+          detail::kPredicateLineBytes,
       });
     }
   }
@@ -1239,7 +1254,8 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                                         words[1], false, true, false, wreg_pred);
       addr_patches.push_back(AddrPatchTarget{
           td.addr.patch_id, td.addr.patch_offset, lo_off, hi_off,
-          detail::PatchBlobKind::Tpc});
+          detail::PatchBlobKind::Tpc,
+          detail::validate_tpc_tensor_desc(td)});
       if (shadow != nullptr) {
         shadow->tensor_valid[t][0] = false;
         shadow->tensor_valid[t][1] = false;
@@ -1407,12 +1423,22 @@ void emit_static_mme_desc(std::vector<uint8_t>& prog,
     }
     const uint64_t core_addr = read_desc_u64(raw_desc, w0);
     const int64_t strip_delta = static_cast<int64_t>(core_addr - ref.addr);
+    const GemmResolvedLayout mlay = resolve_gemm_layout(op.gemm_params);
+    const size_t raw_span =
+        (w0 == 2u) ? mlay.c_span_bytes : ((w0 == 4u) ? mlay.a_span_bytes : mlay.b_span_bytes);
+    size_t eff_span = raw_span;
+    if (strip_delta > 0 && static_cast<size_t>(strip_delta) < raw_span) {
+      eff_span = raw_span - static_cast<size_t>(strip_delta);
+    } else if (strip_delta > 0) {
+      eff_span = 0u;
+    }
     addr_patches->push_back(AddrPatchTarget{
         ref.patch_id,
         ref.patch_offset + strip_delta,
         lo_off,
         hi_off,
         detail::PatchBlobKind::Mme,
+        eff_span,
     });
   };
 
@@ -1448,6 +1474,9 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
   const uint8_t wreg_pred = wreg_uncond ? 0u : pred;
   if (inline_waits != nullptr) {
     for (const auto& w : *inline_waits) {
+      if (w.sob_slot >= detail::kStaticNumPipeSobs) {
+        throw std::logic_error("build_static_mme_act_qman: inline wait sob_slot out of bounds");
+      }
       if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
         emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
       }
@@ -1462,6 +1491,7 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
           addr_off,
           addr_off + 4u,
           detail::PatchBlobKind::Mme,
+          detail::kPredicateLineBytes,
       });
     }
   }
@@ -1938,6 +1968,27 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       const auto& op = ops[i];
       const auto& sp = dag.ops[i];
       const size_t rel = i - ep.op_begin;
+      // Invalidate cached loaded predicate lines if this op has a before_pred_load wait
+      // (meaning a producer may have overwritten the predicate line).
+      bool has_before_pred_wait = false;
+      for (const auto& w : sp.waits) {
+        if (w.before_pred_load) {
+          has_before_pred_wait = true;
+          break;
+        }
+      }
+      if (has_before_pred_wait && op.predicate.active()) {
+        for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
+          if (tpc_pred_loaded[c] && detail::same_addr_ref(tpc_loaded_pred[c], op.predicate.line)) {
+            tpc_pred_loaded[c] = false;
+          }
+        }
+        for (uint32_t c = 0u; c < detail::kStaticNumMmeCores; ++c) {
+          if (mme_pred_loaded[c] && detail::same_addr_ref(mme_loaded_pred[c], op.predicate.line)) {
+            mme_pred_loaded[c] = false;
+          }
+        }
+      }
 
       if (!op.is_mme) {
         const auto& boxes = op_boxes[i];
@@ -2036,7 +2087,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               (!tpc_pred_loaded[cid] ||
                !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
           for (const auto& w : sp.waits) {
-            if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
+            if (w.sob_slot < detail::kStaticNumPipeSobs &&
+                (w.before_pred_load || w.unconditional || !op.predicate.active())) {
               tpc_uncond_waited[cid][w.sob_slot] =
                   std::max(tpc_uncond_waited[cid][w.sob_slot], w.target);
             }
@@ -2137,7 +2189,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                  !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
             if (is_first_act) {
               for (const auto& w : sp.waits) {
-                if (w.before_pred_load || w.unconditional || !op.predicate.active()) {
+                if (w.sob_slot < detail::kStaticNumPipeSobs &&
+                    (w.before_pred_load || w.unconditional || !op.predicate.active())) {
                   mme_uncond_waited[core][w.sob_slot] =
                       std::max(mme_uncond_waited[core][w.sob_slot], w.target);
                 }
@@ -2199,6 +2252,31 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               sub.work.fp8_flops += tmp_rec.fp8_flops;
               sub.work.mme_hbm_bytes += mme_hbm;
               sub.work.known_hbm_ops += 1u;
+            }
+          }
+        }
+      }
+      // Invalidate any cached loaded predicate line overlapped by this op's writes.
+      if (!op.writes.empty()) {
+        for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
+          if (!tpc_pred_loaded[c]) continue;
+          const detail::Interval pl_iv =
+              detail::Interval::make(tpc_loaded_pred[c], detail::kPredicateLineBytes);
+          for (const auto& wiv : op.writes) {
+            if (wiv.overlaps_same_domain(pl_iv)) {
+              tpc_pred_loaded[c] = false;
+              break;
+            }
+          }
+        }
+        for (uint32_t c = 0u; c < detail::kStaticNumMmeCores; ++c) {
+          if (!mme_pred_loaded[c]) continue;
+          const detail::Interval pl_iv =
+              detail::Interval::make(mme_loaded_pred[c], detail::kPredicateLineBytes);
+          for (const auto& wiv : op.writes) {
+            if (wiv.overlaps_same_domain(pl_iv)) {
+              mme_pred_loaded[c] = false;
+              break;
             }
           }
         }
@@ -3198,6 +3276,9 @@ CommSliceArg Graph::param_comm_slices(uint32_t world_size,
 }
 
 void Graph::barrier() {
+  if (!impl_->static_pred_ops.empty()) {
+    (void)impl_->seal_compute_segment();
+  }
   impl_->hazard.barrier();
 }
 
@@ -3374,6 +3455,9 @@ void Graph::add_gemm(const GemmParams& params) {
     rec.addr_a = params.addr_a;
     rec.addr_b = params.addr_b;
     rec.addr_c = params.addr_c;
+    rec.a_span_bytes = lay.a_span_bytes;
+    rec.b_span_bytes = lay.b_span_bytes;
+    rec.c_span_bytes = lay.c_span_bytes;
     if (i == 0u) populate_mme_work_fields(rec, params);
     impl_->mme_ops.push_back(rec);
   }

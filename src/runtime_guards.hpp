@@ -73,6 +73,10 @@ struct SlotOffsetBounds {
   bool touches_edma = false;
   int64_t min_offset = std::numeric_limits<int64_t>::max();
   int64_t max_offset = std::numeric_limits<int64_t>::min();
+  // Exact inclusive max end byte `offset + access_bytes - 1` across ALL target blobs
+  // (catches 64-bit wraparound for patched MME/TPC/predicate targets, not only EDMA).
+  int64_t max_end_i64 = std::numeric_limits<int64_t>::min();
+  uint64_t max_end_extra = 0;
   // Exact inclusive [edma_min_offset, edma_max_end_i64 + edma_max_end_extra] byte bounds
   // across all EDMA targets (captures `offset + access_bytes - 1` even past INT64_MAX).
   int64_t edma_min_offset = std::numeric_limits<int64_t>::max();
@@ -292,6 +296,11 @@ inline void merge_slot_offset_bounds(std::vector<SlotOffsetBounds>& dst,
     }
     dst[i].min_offset = std::min(dst[i].min_offset, src[i].min_offset);
     dst[i].max_offset = std::max(dst[i].max_offset, src[i].max_offset);
+    if (normalized_end_greater(src[i].max_end_i64, src[i].max_end_extra,
+                               dst[i].max_end_i64, dst[i].max_end_extra)) {
+      dst[i].max_end_i64 = src[i].max_end_i64;
+      dst[i].max_end_extra = src[i].max_end_extra;
+    }
     if (src[i].touches_edma) {
       if (!dst[i].touches_edma) {
         dst[i].touches_edma = true;
@@ -321,13 +330,24 @@ inline std::vector<SlotOffsetBounds> build_slot_offset_bounds(
     if (t.target_blob == PatchBlobKind::Edma) {
       record_edma_span(b, t.byte_offset, t.access_bytes);
     }
+    const uint64_t tail =
+        (t.access_bytes > 0u) ? static_cast<uint64_t>(t.access_bytes - 1u) : 0ull;
+    int64_t end_i64 = 0;
+    uint64_t end_extra = 0;
+    normalize_signed_plus_span(t.byte_offset, tail, end_i64, end_extra);
     if (!b.has_targets) {
       b.has_targets = true;
       b.min_offset = t.byte_offset;
       b.max_offset = t.byte_offset;
+      b.max_end_i64 = end_i64;
+      b.max_end_extra = end_extra;
     } else {
       if (t.byte_offset < b.min_offset) b.min_offset = t.byte_offset;
       if (t.byte_offset > b.max_offset) b.max_offset = t.byte_offset;
+      if (normalized_end_greater(end_i64, end_extra, b.max_end_i64, b.max_end_extra)) {
+        b.max_end_i64 = end_i64;
+        b.max_end_extra = end_extra;
+      }
     }
   }
   return out;
@@ -345,6 +365,13 @@ inline void validate_addr_slot_bounds(uint64_t new_base_addr,
   if (lo_addr == 0) {
     throw std::invalid_argument(
         "PatchSlot offset resolves to invalid zero device address");
+  }
+  if (bounds.min_offset <= bounds.max_end_i64) {
+    const uint64_t end_base = apply_signed_offset(new_base_addr, bounds.max_end_i64);
+    if (bounds.max_end_extra > std::numeric_limits<uint64_t>::max() - end_base) {
+      throw std::invalid_argument(
+          "GraphExec::set_addr: patched operand access span overflows 64-bit address space");
+    }
   }
   if (bounds.touches_edma) {
     uint64_t edma_lo = lo_addr;

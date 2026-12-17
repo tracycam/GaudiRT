@@ -378,6 +378,11 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
 
   auto finalize_epoch_range = [&](size_t eb, size_t ee) {
     const size_t len = ee - eb;
+    for (int pass = 0; pass < 2; ++pass) {
+      const bool allow_tail_coalesce = (pass == 0);
+      for (size_t i = eb; i < ee; ++i) {
+        out.ops[i] = StaticPredOpSyncPlan{};
+      }
 
     // 0. Collect active (non-degraded, guaranteed unsplit) mutex groups within [eb, ee).
     std::vector<int32_t> op_group(len, -1);
@@ -440,7 +445,8 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         if (j < eb) continue;
         size_t eff_j = j;
         const size_t uj = j - eb;
-        if (ops[j].predicate.active() &&
+        if (allow_tail_coalesce &&
+            ops[j].predicate.active() &&
             !same_eff_pred_ops(j, i) &&
             can_bridge[uj] != 0u &&
             std::find(ops[i].pred_line_preds.begin(), ops[i].pred_line_preds.end(), j) ==
@@ -448,6 +454,7 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
           for (size_t k = i; --k > j;) {
             const size_t uk = k - eb;
             if (!op_is_active_grouped(k) &&
+                ops[k].signal_delta <= kStaticPipeSobMaxVal &&
                 same_eff_pred_ops(j, k) &&
                 can_bridge[uk] != 0u &&
                 has_reach(uj, uk) &&
@@ -722,8 +729,21 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
       }
     }
 
+    if (next_slot > kStaticNumPipeSobs) {
+      if (allow_tail_coalesce) {
+        // Redirecting (j -> k) added a distinct signaling producer past 128 SOBs;
+        // retry this epoch without tail coalescing (guaranteed <= kStaticNumPipeSobs
+        // by the epoch partitioner).
+        continue;
+      }
+      throw std::logic_error(
+          "plan_static_pred_inline_dag: epoch exceeded kStaticNumPipeSobs (128)");
+    }
+
     out.epochs.push_back(StaticPredEpochSummary{eb, ee, next_slot});
     ++epoch_id;
+    return;
+    }
   };
 
   // Partition into epochs while guaranteeing NO active mutex group is EVER split across epochs.

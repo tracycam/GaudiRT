@@ -579,9 +579,9 @@ struct Comm::Impl {
     if (!StreamInternalAccess::ccb_dirty(comm_stream)) {
       return false;
     }
-    if (StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire)) {
+    if (auto prof = dev.impl().acquire_active_profiler()) {
       const detail::LongSoRef cur = StreamInternalAccess::current_long_so(comm_stream);
-      StreamInternalAccess::profiler_flush_comm_hw_intervals(prof, cur.so_idx);
+      detail::profiler_flush_comm_hw_intervals(prof, cur.so_idx);
     }
     if (StreamInternalAccess::submit_if_dirty(comm_stream)) {
       stats.total_scal_submits += 1u;
@@ -1371,7 +1371,7 @@ struct Comm::Impl {
     host_wqe_sfence();
 
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
-    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    auto prof = dev.impl().acquire_active_profiler();
     detail::LongSoRef prof_start_ref{};
     if (prof != nullptr) {
       (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
@@ -1393,7 +1393,7 @@ struct Comm::Impl {
     if (prof != nullptr && prof_start_ref.valid()) {
       const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
       const uint64_t tx_bytes = static_cast<uint64_t>(world_size - 1u) * bytes;
-      StreamInternalAccess::profiler_stage_comm_hw_interval(
+      detail::profiler_stage_comm_hw_interval(
           prof, prof_start_ref, prof_end_ref, tx_bytes);
     }
     if (submit_now) {
@@ -1522,7 +1522,7 @@ struct Comm::Impl {
     host_wqe_sfence();
 
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
-    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    auto prof = dev.impl().acquire_active_profiler();
     detail::LongSoRef prof_start_ref{};
     if (prof != nullptr) {
       (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
@@ -1550,7 +1550,7 @@ struct Comm::Impl {
       const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
       const uint64_t tx_bytes =
           (rank == root) ? (static_cast<uint64_t>(world_size - 1u) * bytes) : 0ull;
-      StreamInternalAccess::profiler_stage_comm_hw_interval(
+      detail::profiler_stage_comm_hw_interval(
           prof, prof_start_ref, prof_end_ref, tx_bytes);
     }
     if (submit_now) {
@@ -1703,7 +1703,7 @@ struct Comm::Impl {
 
     // Emit the entire autonomous collective into this Comm's scaleout_send ARC CCB (1 SCAL submit!).
     emit_comm_wait_frontier(wait_refs, num_wait_refs);
-    StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+    auto prof = dev.impl().acquire_active_profiler();
     detail::LongSoRef prof_start_ref{};
     if (prof != nullptr) {
       (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
@@ -1740,7 +1740,7 @@ struct Comm::Impl {
       uint64_t tx_bytes = 0ull;
       for (const auto& xf : p1_xfers) tx_bytes += xf.bytes;
       for (const auto& xf : p2_xfers) tx_bytes += xf.bytes;
-      StreamInternalAccess::profiler_stage_comm_hw_interval(
+      detail::profiler_stage_comm_hw_interval(
           prof, prof_start_ref, prof_end_ref, tx_bytes);
     }
     if (submit_now) {
@@ -3476,7 +3476,7 @@ struct Comm::Impl {
               std::chrono::duration_cast<std::chrono::nanoseconds>(wqe_t1 - wqe_t0).count());
         }
 
-        StreamProfiler* prof = dev.impl().active_profiler.load(std::memory_order_acquire);
+        auto prof = dev.impl().acquire_active_profiler();
         detail::LongSoRef prof_start_ref{};
         if (prof != nullptr) {
           (void)StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
@@ -3494,7 +3494,7 @@ struct Comm::Impl {
             StreamInternalAccess::bump_comm_target_and_signal(comm_stream, /*submit_now=*/false);
         if (prof != nullptr && prof_start_ref.valid()) {
           const detail::LongSoRef prof_end_ref = StreamInternalAccess::current_long_so(comm_stream);
-          StreamInternalAccess::profiler_stage_comm_hw_interval(
+          detail::profiler_stage_comm_hw_interval(
               prof, prof_start_ref, prof_end_ref, b->total_tx_bytes);
         }
         (void)flush_comm_stream_with_profiler();

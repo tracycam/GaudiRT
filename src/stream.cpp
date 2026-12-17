@@ -786,7 +786,10 @@ struct Stream::Impl {
         (kind == StreamKind::Comm) ? expected_target : submitted_expected_target,
         std::memory_order_release);
     if (profiler != nullptr && kind == StreamKind::Compute) {
-      profiler->flush_pending_timestamps(submitted_expected_target);
+      try {
+        profiler->flush_pending_timestamps(submitted_expected_target);
+      } catch (...) {
+      }
     }
     return true;
   }
@@ -1135,6 +1138,21 @@ struct Stream::Impl {
       }
     }
     mark_completed(inflight_tickets[lo].target);
+  }
+
+  bool try_ensure_ccb_space_noblock(uint32_t need_bytes) noexcept {
+    if (stream_faulted || (lifetime && !lifetime->is_healthy())) return false;
+    if (need_bytes >= ccb_size ||
+        static_cast<uint64_t>(need_bytes) + detail::kCcbSafetyMarginBytes >= ccb_size) {
+      return false;
+    }
+    try {
+      reap_completed_tickets_nonblocking();
+    } catch (...) {
+      return false;
+    }
+    const uint32_t used = static_cast<uint32_t>(pi - ccb_tail_pi);
+    return static_cast<uint64_t>(used) + need_bytes + detail::kCcbSafetyMarginBytes < ccb_size;
   }
 
   void ensure_ccb_space(uint32_t need_bytes,
@@ -1962,14 +1980,37 @@ struct Stream::Impl {
         for (size_t ri = 0u; ri < sub.pred_snap_ranges.size(); ++ri) {
           const auto& rng = sub.pred_snap_ranges[ri];
           uint64_t src_va = rng.base_line.addr;
+          const size_t snap_bytes =
+              static_cast<size_t>(rng.num_lines) * detail::kPredicateLineBytes;
+          if (rng.num_lines == 0u ||
+              rng.num_lines > (std::numeric_limits<size_t>::max() / detail::kPredicateLineBytes)) {
+            continue;
+          }
           if (rng.base_line.is_patched()) {
             if (!graph_raw ||
                 rng.base_line.patch_id >= graph_raw->patch_bases.size()) {
               continue;
             }
-            src_va = static_cast<uint64_t>(
-                static_cast<int64_t>(graph_raw->patch_bases[rng.base_line.patch_id]) +
-                rng.base_line.patch_offset);
+            const uint64_t pbase = graph_raw->patch_bases[rng.base_line.patch_id];
+            const int64_t poff = rng.base_line.patch_offset;
+            if (poff < 0) {
+              const uint64_t mag = 0ull - static_cast<uint64_t>(poff);
+              if (mag > pbase) continue;
+              src_va = pbase - mag;
+            } else {
+              const uint64_t pos = static_cast<uint64_t>(poff);
+              if (pbase > std::numeric_limits<uint64_t>::max() - pos) continue;
+              src_va = pbase + pos;
+            }
+          }
+          if (src_va == 0ull ||
+              src_va > std::numeric_limits<uint64_t>::max() - (snap_bytes - 1u)) {
+            continue;
+          }
+          // Gaudi2 Compute EDMA cannot read Host PMMU PCIe addresses (0xfff0_...);
+          // skip snapshot so these predicated MME ops stay honestly marked unknown.
+          if (detail::range_touches_host_pmmu(src_va, src_va + (snap_bytes - 1u))) {
+            continue;
           }
           uint64_t dst_va = 0ull;
           uint32_t base_idx = 0u;
@@ -1980,13 +2021,17 @@ struct Stream::Impl {
           range_base[ri] = base_idx;
           const bool is_last_rng = (ri + 1u == sub.pred_snap_ranges.size());
           const bool snap_submit = is_last && do_submit && is_last_rng;
-          const PackedGraph snap_pg = pack_single_edma_copy(
-              AddrRef(dst_va), AddrRef(src_va),
-              static_cast<size_t>(rng.num_lines) * detail::kPredicateLineBytes,
-              dev.props().sram_base, dev.props().sram_size);
-          dispatch_eager_packed(snap_pg, {}, {}, snap_submit,
-                                /*notify_profiler=*/false, flush_cb, flush_ctx);
-          if (snap_submit) submitted_after_snap = true;
+          try {
+            const PackedGraph snap_pg = pack_single_edma_copy(
+                AddrRef(dst_va), AddrRef(src_va), snap_bytes,
+                dev.props().sram_base, dev.props().sram_size);
+            dispatch_eager_packed(snap_pg, {}, {}, snap_submit,
+                                  /*notify_profiler=*/false, flush_cb, flush_ctx);
+            if (snap_submit) submitted_after_snap = true;
+          } catch (...) {
+            range_ok[ri] = false;
+            if (dev.is_faulted()) throw;
+          }
         }
         if (is_last && do_submit && !submitted_after_snap) {
           submit();
@@ -2775,6 +2820,27 @@ Event StreamInternalAccess::record_submitted_noexcept(Stream& s) noexcept {
                lso.sm_base, lso.sm_idx, lso.so_idx, {}, 0ull, 0ull);
 }
 
+std::weak_ptr<void> StreamInternalAccess::weak_impl_token(const Stream& s) noexcept {
+  return s.impl_;
+}
+
+void StreamInternalAccess::clear_profiler_by_token(const std::weak_ptr<void>& token,
+                                                   const StreamProfiler* expected) noexcept {
+  auto sp = token.lock();
+  if (!sp) return;
+  auto si = std::static_pointer_cast<Stream::Impl>(sp);
+  if (si->profiler == expected || expected == nullptr) {
+    si->profiler = nullptr;
+    std::lock_guard<std::mutex> lk(si->prof_fork_mu);
+    si->prof_fork_state.reset();
+    si->prof_fork_active.store(false, std::memory_order_release);
+  }
+}
+
+bool StreamInternalAccess::try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept {
+  return s.impl_ && s.impl_->try_ensure_ccb_space_noblock(need_bytes);
+}
+
 void StreamInternalAccess::set_profiler(
     Stream& s, StreamProfiler* profiler,
     std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
@@ -2804,22 +2870,6 @@ uint64_t StreamInternalAccess::emit_empty_barrier(Stream& s, bool do_submit) {
 uint64_t StreamInternalAccess::emit_zero_engine_barrier(Stream& s, bool do_submit) {
   auto& si = require_live(s.impl_);
   return si.emit_zero_engine_barrier(do_submit);
-}
-
-void StreamInternalAccess::profiler_stage_comm_hw_interval(
-    StreamProfiler* prof,
-    const detail::LongSoRef& start_ref,
-    const detail::LongSoRef& end_ref,
-    uint64_t tx_bytes) {
-  if (!prof || !start_ref.valid() || !end_ref.valid()) return;
-  prof->stage_comm_hw_interval(start_ref.sm_base, start_ref.sm_idx, start_ref.so_idx,
-                               start_ref.target, end_ref.target, tx_bytes);
-}
-
-void StreamInternalAccess::profiler_flush_comm_hw_intervals(
-    StreamProfiler* prof, uint32_t so_idx) {
-  if (!prof) return;
-  prof->flush_comm_hw_intervals(so_idx);
 }
 
 void StreamInternalAccess::profiler_on_eager_comm_fork(
@@ -3485,16 +3535,30 @@ void Stream::launch(const GraphExec& exec) {
     ex.addr_dirty = false;
   }
 
+  struct ProfilerReplayGuard {
+    StreamProfiler* prof = nullptr;
+    explicit ProfilerReplayGuard(StreamProfiler* p) noexcept : prof(p) {
+      if (prof) {
+        try {
+          prof->on_graph_replay_begin();
+        } catch (...) {
+        }
+      }
+    }
+    ~ProfilerReplayGuard() noexcept {
+      if (prof) prof->on_graph_replay_end();
+    }
+  };
+
   // Pure-compute fast path (zero overhead vs single-segment GraphExec).
   if (ex.steps.empty()) {
-    if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
+    ProfilerReplayGuard replay_guard(s.profiler);
     launch_single_compute_seg(ex, std::move(exec_sp), /*do_submit=*/true, nullptr, nullptr);
     if (s.profiler != nullptr) {
       (void)s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
                                      ex.num_edma_ops, /*is_comm=*/false, 0u,
                                      /*graph_step_idx=*/0, /*submitted_now=*/true,
                                      &ex.work);
-      s.profiler->on_graph_replay_end();
     }
     return;
   }
@@ -3678,7 +3742,7 @@ void Stream::launch(const GraphExec& exec) {
   const int32_t pre_graph_submit_idx =
       (s.profiler != nullptr) ? s.profiler->last_submit_idx() : -1;
 
-  if (s.profiler != nullptr) s.profiler->on_graph_replay_begin();
+  ProfilerReplayGuard replay_guard(s.profiler);
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
@@ -3852,7 +3916,6 @@ void Stream::launch(const GraphExec& exec) {
   }
   flush_guard.armed = false;
   flush_ctx.flush();
-  if (s.profiler != nullptr) s.profiler->on_graph_replay_end();
 }
 
 void Stream::copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes) {

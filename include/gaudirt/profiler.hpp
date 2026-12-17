@@ -109,7 +109,7 @@ class StreamProfiler {
   void on_graph_replay_begin();
   void on_graph_replay_end();
 
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace gaudirt

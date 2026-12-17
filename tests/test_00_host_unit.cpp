@@ -3766,6 +3766,90 @@ int main() {
       const auto rep_no_comp = detail::analyze_prof_timeline({}, {s_empty}, 0u, 0u, {nic_iv});
       CHECK(rep_no_comp.roofline.physical_overlap_ms == 0.0);
       CHECK(rep_no_comp.roofline.physical_overlap_pct == 0.0);
+
+      // (e) Unresolved NIC HW interval sets timing_complete=false & nulls derived rates/overlap.
+      detail::ProfSubmitInput s_c{};
+      s_c.host_submit_ns = 1'000'000ull;
+      s_c.hw_end_ns = 2'000'000ull;
+      s_c.hw_ts_resolved = true;
+      s_c.tpc_ops = 1u;
+      s_c.graph_step_idx = 0;
+      s_c.work.tpc_hbm_bytes = 1024u * 1024u;
+      s_c.work.known_hbm_ops = 1u;
+      detail::ProfSubmitInput s_comm{};
+      s_comm.host_submit_ns = 1'500'000ull;
+      s_comm.hw_end_ns = 3'000'000ull;
+      s_comm.hw_ts_resolved = true;
+      s_comm.is_comm = true;
+      s_comm.comm_bytes = 2u * 1024u * 1024u;
+      s_comm.graph_step_idx = 1;
+      detail::ProfCommHwIntervalInput nic_unres{};
+      nic_unres.resolved = false;
+      nic_unres.tx_bytes = 2u * 1024u * 1024u;
+      const auto rep_unres =
+          detail::analyze_prof_timeline({}, {s_c, s_comm}, 0u, 1u, {nic_iv, nic_unres});
+      CHECK(!rep_unres.timing_complete);
+      CHECK(rep_unres.unresolved_hw_ts == 1u);
+      CHECK(rep_unres.roofline.comm_hw_intervals_total == 2u);
+      CHECK(rep_unres.roofline.comm_hw_intervals_resolved == 1u);
+      const std::string j_unres = detail::format_prof_report_json(rep_unres);
+      CHECK(j_unres.find("\"effective_hbm_gbps\": null") != std::string::npos);
+      CHECK(j_unres.find("\"exposed_comm_pct\": null") != std::string::npos);
+      CHECK(j_unres.find("\"physical_overlap_pct\": null") != std::string::npos);
+      CHECK(j_unres.find("\"nic_physical_tx_gbps\": null") != std::string::npos);
+      CHECK(j_unres.find("\"rdma_gbps\": null") != std::string::npos);
+      CHECK(j_unres.find("\"time_share_pct\": null") != std::string::npos);
+      CHECK(j_unres.find("\"self_pct\": null") != std::string::npos);
+
+      // (f) Compute submit after unresolved prev submit (untrusted start) excluded from overlap.
+      detail::ProfSubmitInput s_bad_prev{};
+      s_bad_prev.host_submit_ns = 1'000'000ull;
+      s_bad_prev.hw_ts_resolved = false;
+      detail::ProfSubmitInput s_after = s_c;
+      s_after.host_submit_ns = 1'000'000ull;  // <= prev_end (1_000_000), inherits untrusted start
+      s_after.hw_end_ns = 3'000'000ull;
+      s_after.hw_ts_resolved = true;
+      const auto rep_untrust =
+          detail::analyze_prof_timeline({}, {s_bad_prev, s_after}, 0u, 0u, {nic_iv});
+      CHECK(!rep_untrust.timing_complete);
+      CHECK(rep_untrust.roofline.physical_overlap_ms == 0.0);
+
+      // (g) SlotOffsetBounds catches 64-bit wraparound for patched MME/TPC access_bytes > 0.
+      std::vector<detail::AddrPatchTarget> mme_targets;
+      mme_targets.push_back(detail::AddrPatchTarget{
+          1u, 0, 0u, 4u, detail::PatchBlobKind::Mme, 4096u});
+      auto mme_bounds = detail::build_slot_offset_bounds(2u, mme_targets);
+      detail::validate_addr_slot_bounds(UINT64_MAX - 4095ull, mme_bounds[1]);
+      bool mme_wrapped = false;
+      try {
+        detail::validate_addr_slot_bounds(UINT64_MAX - 4094ull, mme_bounds[1]);
+      } catch (const std::invalid_argument&) {
+        mme_wrapped = true;
+      }
+      CHECK(mme_wrapped);
+
+      // (h) Static-CQ tail coalescing never redirects onto signal_delta > kStaticPipeSobMaxVal.
+      {
+        using namespace detail;
+        std::vector<StaticPredOpSummary> pops;
+        const PredicateRef p_a(AddrRef(0x10000ull), 1u, 2u);
+        const PredicateRef p_b(AddrRef(0x10000ull), 3u, 4u);
+        // op 0: j (pred A, delta 1)
+        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u, 1u, p_a, {}, {}});
+        // op 1: k (pred A, depends on 0, delta 30001 > kStaticPipeSobMaxVal)
+        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u,
+                                           static_cast<uint16_t>(kStaticPipeSobMaxVal + 1u),
+                                           p_a, {0u}, {}});
+        // op 2: i (pred B, depends on 0, shares core_mask with k)
+        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u, 1u, p_b, {0u}, {}});
+        const auto plan = plan_static_pred_inline_dag(pops);
+        for (const auto& op_plan : plan.ops) {
+          for (const auto& w : op_plan.waits) {
+            CHECK(w.sob_slot < kStaticNumPipeSobs);
+            CHECK(w.target <= kStaticPipeSobMaxVal);
+          }
+        }
+      }
     }
 
     // 18. L0 mutex-group transitive data-dependency soundness counterexample:

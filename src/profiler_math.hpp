@@ -540,7 +540,9 @@ inline ProfReport analyze_prof_timeline(
 
     if (!s.is_comm) {
       const bool has_compute_work = (s.mme_ops > 0u || s.tpc_ops > 0u || s.edma_ops > 0u);
-      if (ts_ok[i] != 0u && has_compute_work && hw_end[i] > hw_start[i]) {
+      const bool start_trusted =
+          (i == 0u) || (s.host_submit_ns > hw_end[i - 1u]) || (ts_ok[i - 1u] != 0u);
+      if (ts_ok[i] != 0u && start_trusted && has_compute_work && hw_end[i] > hw_start[i]) {
         compute_intervals.emplace_back(hw_start[i], hw_end[i]);
       }
       if (s.work.unknown_hbm_ops > 0ull) {
@@ -753,6 +755,22 @@ inline ProfReport analyze_prof_timeline(
   rf.mme_predicated_unknown_ops = total_pred_unknown_mme_ops;
   rf.mme_predicated_max_bf16_flops = total_pred_max_bf16_flops;
   rf.mme_predicated_max_fp8_flops = total_pred_max_fp8_flops;
+  // Scan independent NIC HW timestamp intervals BEFORE computing timing_complete so
+  // unresolved NIC intervals contribute to unresolved_hw_ts and gate derived rates.
+  rf.comm_hw_intervals_total = comm_hw_intervals.size();
+  std::vector<std::pair<uint64_t, uint64_t>> nic_intervals;
+  nic_intervals.reserve(comm_hw_intervals.size());
+  for (const auto& iv : comm_hw_intervals) {
+    if (!iv.resolved || iv.hw_end_ns < iv.hw_start_ns) {
+      ++r.unresolved_hw_ts;
+      continue;
+    }
+    ++rf.comm_hw_intervals_resolved;
+    rf.nic_physical_tx_bytes += iv.tx_bytes;
+    if (iv.hw_end_ns > iv.hw_start_ns) {
+      nic_intervals.emplace_back(iv.hw_start_ns, iv.hw_end_ns);
+    }
+  }
   r.timing_complete = (r.ts_overflow == 0ull && r.unresolved_hw_ts == 0ull);
   rf.mme_flops_accounting_complete = (total_pred_unknown_mme_ops == 0ull && r.timing_complete);
   rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull && r.timing_complete);
@@ -784,7 +802,7 @@ inline ProfReport analyze_prof_timeline(
   rf.tpc_time_ms = static_cast<double>(tpc_cat_ns) * 1e-6;
   rf.tpc_hbm_bytes = total_tpc_hbm;
   rf.tpc_unknown_dispatches = pure_tpc_unknown_dispatches;
-  if (pure_tpc_known_s > 0.0) {
+  if (pure_tpc_known_s > 0.0 && r.timing_complete) {
     rf.tpc_effective_hbm_gbps =
         static_cast<double>(pure_tpc_known_hbm_bytes) / (pure_tpc_known_s * 1e9);
   }
@@ -822,41 +840,34 @@ inline ProfReport analyze_prof_timeline(
   rf.serial_comm_ms = static_cast<double>(serial_comm_ns) * 1e-6;
   rf.overlapped_exposed_comm_ms = static_cast<double>(overlapped_exposed_comm_ns) * 1e-6;
   rf.exposed_comm_ms = static_cast<double>(r.exposed_comm_ns) * 1e-6;
-  rf.exposed_comm_pct =
-      (r.total_active_ns > 0ull)
-          ? (100.0 * static_cast<double>(r.exposed_comm_ns) / static_cast<double>(r.total_active_ns))
-          : 0.0;
   rf.overlap_compute_window_ms = static_cast<double>(total_overlap_window_ns) * 1e-6;
   rf.fork_to_join_span_ms = static_cast<double>(fork_to_join_span_ns) * 1e-6;
-  if (r.exposed_comm_ns > 0ull && r.total_comm_bytes > 0ull) {
-    rf.nic_effective_exposed_gbs =
-        static_cast<double>(r.total_comm_bytes) / static_cast<double>(r.exposed_comm_ns);
-    rf.nic_effective_exposed_gbps = rf.nic_effective_exposed_gbs * 8.0;
-  }
-  if (fork_to_join_span_ns > 0ull && r.total_comm_bytes > 0ull) {
-    rf.nic_effective_span_gbs =
-        static_cast<double>(r.total_comm_bytes) / static_cast<double>(fork_to_join_span_ns);
+  if (r.timing_complete) {
+    rf.exposed_comm_pct =
+        (r.total_active_ns > 0ull)
+            ? (100.0 * static_cast<double>(r.exposed_comm_ns) / static_cast<double>(r.total_active_ns))
+            : 0.0;
+    if (r.exposed_comm_ns > 0ull && r.total_comm_bytes > 0ull) {
+      rf.nic_effective_exposed_gbs =
+          static_cast<double>(r.total_comm_bytes) / static_cast<double>(r.exposed_comm_ns);
+      rf.nic_effective_exposed_gbps = rf.nic_effective_exposed_gbs * 8.0;
+    }
+    if (fork_to_join_span_ns > 0ull && r.total_comm_bytes > 0ull) {
+      rf.nic_effective_span_gbs =
+          static_cast<double>(r.total_comm_bytes) / static_cast<double>(fork_to_join_span_ns);
+    }
   }
 
   // Exact interval-union physical Compute || NIC concurrency from independent HW timestamps.
-  rf.comm_hw_intervals_total = comm_hw_intervals.size();
-  std::vector<std::pair<uint64_t, uint64_t>> nic_intervals;
-  nic_intervals.reserve(comm_hw_intervals.size());
-  for (const auto& iv : comm_hw_intervals) {
-    if (!iv.resolved || iv.hw_end_ns < iv.hw_start_ns) continue;
-    ++rf.comm_hw_intervals_resolved;
-    rf.nic_physical_tx_bytes += iv.tx_bytes;
-    if (iv.hw_end_ns > iv.hw_start_ns) {
-      nic_intervals.emplace_back(iv.hw_start_ns, iv.hw_end_ns);
-    }
-  }
   const auto merged_compute = merge_time_intervals(std::move(compute_intervals));
   const auto merged_nic = merge_time_intervals(std::move(nic_intervals));
   const uint64_t nic_phys_ns = intervals_total_ns(merged_nic);
   const uint64_t phys_overlap_ns = intervals_intersection_ns(merged_compute, merged_nic);
   rf.nic_physical_active_ms = static_cast<double>(nic_phys_ns) * 1e-6;
   rf.physical_overlap_ms = static_cast<double>(phys_overlap_ns) * 1e-6;
-  if (nic_phys_ns > 0ull) {
+  if (r.timing_complete &&
+      rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total &&
+      nic_phys_ns > 0ull) {
     rf.physical_overlap_pct =
         100.0 * static_cast<double>(phys_overlap_ns) / static_cast<double>(nic_phys_ns);
     if (rf.nic_physical_tx_bytes > 0ull) {
@@ -963,7 +974,11 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"tpc_category_hw_ms\": " << rf.tpc_time_ms << ",\n";
   os << "      \"hbm_bytes\": " << rf.tpc_hbm_bytes << ",\n";
   os << "      \"unknown_dispatches\": " << rf.tpc_unknown_dispatches << ",\n";
-  os << "      \"effective_hbm_gbps\": " << rf.tpc_effective_hbm_gbps << "\n";
+  if (r.timing_complete) {
+    os << "      \"effective_hbm_gbps\": " << rf.tpc_effective_hbm_gbps << "\n";
+  } else {
+    os << "      \"effective_hbm_gbps\": null\n";
+  }
   os << "    },\n";
   os << "    \"hbm\": {\n";
   os << "      \"accounting_complete\": " << (rf.hbm_accounting_complete ? "true" : "false") << ",\n";
@@ -995,20 +1010,30 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"serial_comm_ms\": " << rf.serial_comm_ms << ",\n";
   os << "      \"overlapped_exposed_comm_ms\": " << rf.overlapped_exposed_comm_ms << ",\n";
   os << "      \"exposed_comm_ms\": " << rf.exposed_comm_ms << ",\n";
-  os << "      \"exposed_comm_pct\": " << rf.exposed_comm_pct << ",\n";
+  auto emit_opt_double = [&](double v, bool valid) {
+    if (valid) {
+      os << v;
+    } else {
+      os << "null";
+    }
+  };
+  const bool tc = r.timing_complete;
+  const bool nic_complete =
+      tc && (rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total);
+  os << "      \"exposed_comm_pct\": "; emit_opt_double(rf.exposed_comm_pct, tc); os << ",\n";
   os << "      \"overlap_compute_window_ms\": " << rf.overlap_compute_window_ms << ",\n";
   os << "      \"fork_to_join_span_ms\": " << rf.fork_to_join_span_ms << ",\n";
-  os << "      \"effective_exposed_gbs\": " << rf.nic_effective_exposed_gbs << ",\n";
-  os << "      \"effective_exposed_gbps\": " << rf.nic_effective_exposed_gbps << ",\n";
-  os << "      \"effective_span_gbs\": " << rf.nic_effective_span_gbs << ",\n";
+  os << "      \"effective_exposed_gbs\": "; emit_opt_double(rf.nic_effective_exposed_gbs, tc); os << ",\n";
+  os << "      \"effective_exposed_gbps\": "; emit_opt_double(rf.nic_effective_exposed_gbps, tc); os << ",\n";
+  os << "      \"effective_span_gbs\": "; emit_opt_double(rf.nic_effective_span_gbs, tc); os << ",\n";
   os << "      \"hw_intervals_total\": " << rf.comm_hw_intervals_total << ",\n";
   os << "      \"hw_intervals_resolved\": " << rf.comm_hw_intervals_resolved << ",\n";
   os << "      \"nic_physical_tx_bytes\": " << rf.nic_physical_tx_bytes << ",\n";
   os << "      \"nic_physical_active_ms\": " << rf.nic_physical_active_ms << ",\n";
   os << "      \"physical_overlap_ms\": " << rf.physical_overlap_ms << ",\n";
-  os << "      \"physical_overlap_pct\": " << rf.physical_overlap_pct << ",\n";
-  os << "      \"nic_physical_tx_gbs\": " << rf.nic_physical_tx_gbs << ",\n";
-  os << "      \"nic_physical_tx_gbps\": " << rf.nic_physical_tx_gbps << "\n";
+  os << "      \"physical_overlap_pct\": "; emit_opt_double(rf.physical_overlap_pct, nic_complete); os << ",\n";
+  os << "      \"nic_physical_tx_gbs\": "; emit_opt_double(rf.nic_physical_tx_gbs, nic_complete); os << ",\n";
+  os << "      \"nic_physical_tx_gbps\": "; emit_opt_double(rf.nic_physical_tx_gbps, nic_complete); os << "\n";
   os << "    }\n";
   os << "  },\n";
 
@@ -1031,18 +1056,18 @@ inline std::string format_prof_report_json(const ProfReport& r) {
             ? (static_cast<double>(c.hbm_bytes) / (cat_s * 1e9))
             : 0.0;
     os << "    {\"category\": \"" << c.name << "\", \"hw_ms\": " << ms
-       << ", \"time_share_pct\": " << pct
-       << ", \"active_pct\": " << pct
-       << ", \"dispatches\": " << c.dispatches
+       << ", \"time_share_pct\": "; emit_opt_double(pct, tc);
+    os << ", \"active_pct\": "; emit_opt_double(pct, tc);
+    os << ", \"dispatches\": " << c.dispatches
        << ", \"mme_ops\": " << c.mme_ops
        << ", \"tpc_ops\": " << c.tpc_ops
        << ", \"edma_ops\": " << c.edma_ops
        << ", \"bf16_flops\": " << c.bf16_flops
        << ", \"fp8_flops\": " << c.fp8_flops
        << ", \"hbm_bytes\": " << c.hbm_bytes
-       << ", \"effective_tflops\": " << eff_tflops
-       << ", \"hbm_gbps\": " << hbm_gbps
-       << ", \"comm_bytes\": " << c.comm_bytes << "}";
+       << ", \"effective_tflops\": "; emit_opt_double(eff_tflops, tc);
+    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc);
+    os << ", \"comm_bytes\": " << c.comm_bytes << "}";
   }
   os << "\n  ],\n";
 
@@ -1072,8 +1097,8 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"category\": \"" << prof_category_name(s.cat) << "\""
        << ", \"calls\": " << s.calls
        << ", \"self_hw_ms\": " << self_ms
-       << ", \"self_pct\": " << self_pct
-       << ", \"incl_hw_ms\": " << incl_ms
+       << ", \"self_pct\": "; emit_opt_double(self_pct, tc);
+    os << ", \"incl_hw_ms\": " << incl_ms
        << ", \"host_ms\": " << host_ms
        << ", \"dispatches\": " << s.dispatches
        << ", \"mme_ops\": " << s.mme_ops
@@ -1084,9 +1109,10 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"fp8_flops\": " << s.fp8_flops
        << ", \"hbm_bytes\": " << s.hbm_bytes
        << ", \"comm_bytes\": " << s.comm_bytes
-       << ", \"tflops\": " << tflops
-       << ", \"hbm_gbps\": " << hbm_gbps
-       << ", \"comm_gbps\": " << comm_gbps << "}";
+       << ", \"tflops\": "; emit_opt_double(tflops, tc);
+    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc);
+    os << ", \"comm_gbps\": "; emit_opt_double(comm_gbps, tc);
+    os << "}";
   }
   os << "\n  ],\n";
 
@@ -1107,15 +1133,15 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "    \"exposed_comm_hw_ms\": " << gm_ms << ",\n";
   os << "    \"comm_hw_ms\": " << gm_ms << ",\n";
   os << "    \"overlap_compute_window_ms\": " << gov_ms << ",\n";
-  os << "    \"compute_pct\": " << (g_tot > 0.0 ? 100.0 * gc_ms / g_tot : 0.0) << ",\n";
-  os << "    \"exposed_comm_pct\": " << (g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0) << ",\n";
-  os << "    \"comm_pct\": " << (g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0) << ",\n";
+  os << "    \"compute_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gc_ms / g_tot : 0.0, tc); os << ",\n";
+  os << "    \"exposed_comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc); os << ",\n";
+  os << "    \"comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc); os << ",\n";
   os << "    \"compute_segments\": " << r.graph_compute_segs << ",\n";
   os << "    \"comm_steps\": " << g_comm_steps << ",\n";
   os << "    \"serial_comm_steps\": " << r.graph_serial_comm_steps << ",\n";
   os << "    \"overlapped_comm_steps\": " << r.graph_overlapped_comm_steps << ",\n";
   os << "    \"comm_bytes\": " << r.graph_comm_bytes << ",\n";
-  os << "    \"rdma_gbps\": " << g_rdma_gbps << ",\n";
+  os << "    \"rdma_gbps\": "; emit_opt_double(g_rdma_gbps, tc); os << ",\n";
   os << "    \"steps\": [\n";
   for (size_t i = 0; i < r.graph_steps.size(); ++i) {
     const auto& gs = r.graph_steps[i];

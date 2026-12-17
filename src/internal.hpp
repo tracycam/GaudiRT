@@ -320,20 +320,28 @@ struct StreamInternalAccess {
   static void set_profiler(
       Stream& s, StreamProfiler* profiler,
       std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
+  static std::weak_ptr<void> weak_impl_token(const Stream& s) noexcept;
+  static void clear_profiler_by_token(const std::weak_ptr<void>& token,
+                                      const StreamProfiler* expected) noexcept;
+  static bool try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept;
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
   static uint64_t emit_empty_barrier(Stream& s, bool do_submit);
   static uint64_t emit_zero_engine_barrier(Stream& s, bool do_submit);
-  static void profiler_stage_comm_hw_interval(StreamProfiler* prof,
-                                              const detail::LongSoRef& start_ref,
-                                              const detail::LongSoRef& end_ref,
-                                              uint64_t tx_bytes);
-  static void profiler_flush_comm_hw_intervals(StreamProfiler* prof, uint32_t so_idx);
   static void profiler_on_eager_comm_fork(Stream& s, uint64_t comm_token, uint64_t comm_bytes);
   static void profiler_on_eager_comm_join(Stream& s, uint64_t comm_token, uint64_t comm_bytes,
                                           bool do_submit = true);
   static void note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept;
 };
+
+namespace detail {
+void profiler_stage_comm_hw_interval(const std::shared_ptr<StreamProfiler::Impl>& prof,
+                                     const LongSoRef& start_ref,
+                                     const LongSoRef& end_ref,
+                                     uint64_t tx_bytes) noexcept;
+void profiler_flush_comm_hw_intervals(const std::shared_ptr<StreamProfiler::Impl>& prof,
+                                      uint32_t so_idx) noexcept;
+}  // namespace detail
 
 struct CommInternalAccess {
   static std::shared_ptr<Comm::Impl> shared_impl(const Comm& c);
@@ -510,8 +518,17 @@ struct Device::Impl {
   //   14: pdma_tx2 (internal profiler Comm hardware timestamp observer).
   mutable detail::QueueSlotTable<detail::kNumPhysicalQueueSlots> queue_slots;
   mutable std::array<PhysicalQueueState, detail::kNumPhysicalQueueSlots> physical_queues;
-  // Active hardware profiler on this Device (null when profiling is disabled).
-  mutable std::atomic<StreamProfiler*> active_profiler{nullptr};
+  // Active hardware profiler on this Device (lock-free relaxed/acquire check when disabled;
+  // mutex-guarded weak_ptr prevents UAF when Comm threads flush concurrently with ~StreamProfiler).
+  mutable std::atomic<bool> active_profiler_enabled{false};
+  mutable std::mutex active_profiler_mu;
+  mutable std::weak_ptr<StreamProfiler::Impl> active_profiler_wp;
+
+  std::shared_ptr<StreamProfiler::Impl> acquire_active_profiler() const noexcept {
+    if (!active_profiler_enabled.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(active_profiler_mu);
+    return active_profiler_wp.lock();
+  }
 
   // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
   mutable std::mutex sync_pool_mu;
