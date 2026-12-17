@@ -360,7 +360,10 @@ void run_conv1d_tests(const Device& dev, Stream& stream, KernelCache& cache) {
     dev.copy_h2d(d_ci.dev_addr, c_idx.data(), c_idx.size() * 4u);
     dev.copy_h2d(d_hi.dev_addr, has_init.data(), has_init.size() * 4u);
     dev.copy_h2d(d_st.dev_addr, h_state.data(), h_state.size() * 2u);
-    dev.memset_u32(d_out.dev_addr, 0x7FC17FC1u, h_x.size() * 2u);
+    {
+      std::vector<uint16_t> poison(h_x.size(), 0x7FC1u);
+      dev.copy_h2d(d_out.dev_addr, poison.data(), poison.size() * 2u);
+    }
 
     causal_conv1d_prefill(stream, cache, cfg,
                           d_x.dev_addr, d_w.dev_addr,
@@ -391,7 +394,10 @@ void run_conv1d_tests(const Device& dev, Stream& stream, KernelCache& cache) {
     auto d_uout = dev.alloc_hbm(h_ux.size() * 2u, 256);
     dev.copy_h2d(d_ux.dev_addr, h_ux.data(), h_ux.size() * 2u);
     dev.copy_h2d(d_ui.dev_addr, upd_idx.data(), upd_idx.size() * 4u);
-    dev.memset_u32(d_uout.dev_addr, 0x7FC17FC1u, h_ux.size() * 2u);
+    {
+      std::vector<uint16_t> poison(h_ux.size(), 0x7FC1u);
+      dev.copy_h2d(d_uout.dev_addr, poison.data(), poison.size() * 2u);
+    }
 
     causal_conv1d_update(stream, cache, cfg,
                          d_ux.dev_addr, d_w.dev_addr,

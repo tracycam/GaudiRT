@@ -4466,7 +4466,11 @@ void run_section5_extended_vliw_and_indexing(Device& dev, Stream& stream, Kernel
     dev.copy_h2d(du.addr(), hu.data(), hu.size());
     dev.copy_h2d(dru.addr(), hrow_u.data(), hrow_u.size());
     dev.copy_h2d(dci.addr(), hcol_i.data(), hcol_i.size() * 4u);
-    dev.memset_u32(do_u.addr(), 0x7f7f7f7fu, do_u.size);
+    {
+      // do_u.size = 5*193 + 256 = 1221 (not 4-byte aligned); poison all bytes via copy_h2d.
+      std::vector<uint8_t> poison_u(do_u.size, 0x7fu);
+      dev.copy_h2d(do_u.addr(), poison_u.data(), poison_u.size());
+    }
 
     PointwiseBuilder pb("test06_u8_i32_cmp_where");
     Val vu = pb.input(DType::UINT8, Broadcast::Full2D);
