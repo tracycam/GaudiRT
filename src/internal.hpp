@@ -446,8 +446,7 @@ struct PhysicalQueueState {
   bool hw_long_mon_init = false;
   uint32_t hw_long_mon_last_cfg = 0;
   uint32_t hw_long_mon_last_fence = UINT32_MAX;
-  detail::MonRef hw_gp_mon_d1{};
-  detail::MonRef hw_gp_mon_d2{};
+  detail::MonRef hw_gp_mon_d0{};
   uint32_t hw_gp_mon_last_sm = UINT32_MAX;
   uint32_t hw_gp_mon_last_idx = UINT32_MAX;
   uint32_t hw_gp_mon_last_cfg = 0;
@@ -503,11 +502,11 @@ struct Device::Impl {
   mutable std::unique_ptr<Stream> sys_rx;
   mutable HostBuffer dma_stage;
 
-  // Lazy shared Static-CQ resources for hardware predication (cmpt_stream_index = 3):
-  //   - zero_pred_line_buf: 256B all-zero HBM line for Pitfall #24 pred[0..31]=0 restore
-  //   - static_seg_done_sob_ref: 1 ComputeDcore0 GP SOB signaled by Static-CQ engines
-  //   - static_pipe_sync: 128 exclusive ComputeDcore0 GP SOBs + 26 GP Monitors (24 TPC + 2 MME)
-  //     for zero-ARC-stall inline engine-to-engine hardware fences (PACKET_FENCE id=3)
+  // Explicit Device-managed Static-CQ physical execution resource (single source of truth).
+  // Gaudi2 Engine ARCs share a single UPDATE_RECIPE_BASE_V2 base[0] bank per group and a
+  // single verified Static-CQ context (`kCmptStreamIndex = 3`, `kQmanFenceId = 3`). Until
+  // a second independent hardware Static-CQ context is proven, `compute0` and `compute1`
+  // share this resource and serialize epochs on-device via `arbiter`'s Long SO frontier.
   struct StaticPipeSync {
     static constexpr uint32_t kNumPipeSobs = 128u;
     bool valid = false;
@@ -515,14 +514,21 @@ struct Device::Impl {
     std::array<detail::MonRef, 24u> tpc_mons{};
     std::array<detail::MonRef, 2u> mme_mons{};
   };
-  mutable std::mutex static_cq_mu;
-  mutable Buffer zero_pred_line_buf;
-  mutable detail::SobRef static_seg_done_sob_ref{};
-  mutable StaticPipeSync static_pipe_sync_res{};
+  struct StaticCqResource {
+    static constexpr uint32_t kCmptStreamIndex = 3u;
+    static constexpr uint32_t kQmanFenceId = 3u;
+    mutable std::mutex mu;  // Guards lazy init & arbiter during CCB encode (never across HW wait)
+    mutable Buffer zero_pred_line_buf;
+    mutable detail::SobRef done_sob{};
+    mutable StaticPipeSync pipe_sync{};
+    mutable detail::StaticCqArbiter<detail::LongSoRef> arbiter{};
+    mutable std::atomic<uint32_t> active_compute_streams{0u};
+  };
+  StaticCqResource static_cq;
 
-  void acquire_stream_slot(int slot, const char* name) const;
-  int acquire_first_free_comm_slot() const;
-  void release_stream_slot(int slot) const noexcept;
+  uint64_t acquire_stream_slot(int slot, const char* name) const;
+  std::pair<int, uint64_t> acquire_first_free_comm_slot() const;
+  bool release_stream_slot(int slot, uint64_t token) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
   void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
 
@@ -531,6 +537,9 @@ struct Device::Impl {
   uint64_t zero_pred_line_addr(const Device& dev) const;
   detail::SobRef static_seg_done_sob() const;
   const StaticPipeSync& static_pipe_sync() const;
+  const StaticPipeSync& static_pipe_sync_locked() const;
+  void static_cq_note_completed(int owner_slot, uint64_t completed_target) const noexcept;
+  void static_cq_mark_faulted_if_owner(int owner_slot) const noexcept;
   void require_open(const char* what) const;
   bool is_open() const noexcept;
   void close();

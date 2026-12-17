@@ -694,12 +694,13 @@ enum class QueueSlotState : uint8_t {
 template <size_t N>
 class QueueSlotTable {
  public:
-  void acquire(int slot, const char* name) {
+  uint64_t acquire(int slot, const char* name) {
     if (slot < 0 || static_cast<size_t>(slot) >= N) {
       throw std::invalid_argument("Invalid physical stream slot");
     }
     std::lock_guard<std::mutex> lk(mu_);
-    const QueueSlotState st = slots_[static_cast<size_t>(slot)];
+    const size_t idx = static_cast<size_t>(slot);
+    const QueueSlotState st = slots_[idx];
     if (st == QueueSlotState::Owned) {
       throw std::runtime_error(
           std::string("Physical Gaudi2 queue '") + name +
@@ -710,19 +711,29 @@ class QueueSlotTable {
           std::string("Physical Gaudi2 queue '") + name +
           "' is permanently faulted after an unsuccessful drain and cannot be reused");
     }
-    slots_[static_cast<size_t>(slot)] = QueueSlotState::Owned;
+    const uint64_t tok = next_token_++;
+    if (next_token_ == 0u) next_token_ = 1u;
+    slots_[idx] = QueueSlotState::Owned;
+    owners_[idx] = tok;
+    return tok;
   }
 
   // Atomically acquires the lowest-index Free slot in [first_slot, last_slot_inclusive].
-  int acquire_first_free(int first_slot, int last_slot_inclusive, const char* family_name) {
+  int acquire_first_free(int first_slot, int last_slot_inclusive, const char* family_name,
+                         uint64_t* out_token = nullptr) {
     if (first_slot < 0 || last_slot_inclusive < first_slot ||
         static_cast<size_t>(last_slot_inclusive) >= N) {
       throw std::invalid_argument("Invalid physical stream slot range");
     }
     std::lock_guard<std::mutex> lk(mu_);
     for (int s = first_slot; s <= last_slot_inclusive; ++s) {
-      if (slots_[static_cast<size_t>(s)] == QueueSlotState::Free) {
-        slots_[static_cast<size_t>(s)] = QueueSlotState::Owned;
+      const size_t idx = static_cast<size_t>(s);
+      if (slots_[idx] == QueueSlotState::Free) {
+        const uint64_t tok = next_token_++;
+        if (next_token_ == 0u) next_token_ = 1u;
+        slots_[idx] = QueueSlotState::Owned;
+        owners_[idx] = tok;
+        if (out_token) *out_token = tok;
         return s;
       }
     }
@@ -731,18 +742,26 @@ class QueueSlotTable {
         "' are currently owned or faulted");
   }
 
-  void release_clean(int slot) noexcept {
-    if (slot < 0 || static_cast<size_t>(slot) >= N) return;
+  // Releases an Owned slot back to Free. When `token != 0`, releases ONLY if `token`
+  // matches the active acquisition token (preventing a stale/double release from
+  // stealing a slot concurrently re-acquired by another thread).
+  bool release_clean(int slot, uint64_t token = 0u) noexcept {
+    if (slot < 0 || static_cast<size_t>(slot) >= N) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    if (slots_[static_cast<size_t>(slot)] == QueueSlotState::Owned) {
-      slots_[static_cast<size_t>(slot)] = QueueSlotState::Free;
-    }
+    const size_t idx = static_cast<size_t>(slot);
+    if (slots_[idx] != QueueSlotState::Owned) return false;
+    if (token != 0u && owners_[idx] != token) return false;
+    slots_[idx] = QueueSlotState::Free;
+    owners_[idx] = 0u;
+    return true;
   }
 
   void mark_faulted(int slot) noexcept {
     if (slot < 0 || static_cast<size_t>(slot) >= N) return;
     std::lock_guard<std::mutex> lk(mu_);
-    slots_[static_cast<size_t>(slot)] = QueueSlotState::Faulted;
+    const size_t idx = static_cast<size_t>(slot);
+    slots_[idx] = QueueSlotState::Faulted;
+    owners_[idx] = 0u;
   }
 
   QueueSlotState state(int slot) const noexcept {
@@ -751,9 +770,80 @@ class QueueSlotTable {
     return slots_[static_cast<size_t>(slot)];
   }
 
+  uint64_t owner_token(int slot) const noexcept {
+    if (slot < 0 || static_cast<size_t>(slot) >= N) return 0u;
+    std::lock_guard<std::mutex> lk(mu_);
+    return owners_[static_cast<size_t>(slot)];
+  }
+
  private:
   mutable std::mutex mu_;
+  uint64_t next_token_ = 1u;
   std::array<QueueSlotState, N> slots_{};
+  std::array<uint64_t, N> owners_{};
+};
+
+// Pure-host arbitration state machine for a single shared Static-CQ physical execution
+// resource (cmpt_stream_index=3, FENCE3) across multiple Compute streams (compute0/1).
+// Caller holds the owning StaticCqResource mutex strictly while encoding/publishing
+// CCB commands (never across blocking hardware waits).
+template <typename LongSoRefT>
+class StaticCqArbiter {
+ public:
+  bool begin_epoch(int owner_slot, LongSoRefT& wait_lso_out) const {
+    if (faulted_) {
+      throw std::runtime_error(
+          "Static-CQ physical resource is faulted after an unsuccessful drain "
+          "on its previous owner stream");
+    }
+    if (last_owner_slot_ >= 0 && last_owner_slot_ != owner_slot &&
+        last_completion_lso_.valid()) {
+      wait_lso_out = last_completion_lso_;
+      return true;
+    }
+    wait_lso_out = LongSoRefT{};
+    return false;
+  }
+
+  void publish_epoch(int owner_slot, const LongSoRefT& done_lso,
+                     bool configured_pipe_mons) noexcept {
+    last_owner_slot_ = owner_slot;
+    last_completion_lso_ = done_lso;
+    if (configured_pipe_mons) {
+      pipe_mons_configured_ = true;
+    }
+  }
+
+  void note_stream_completed(int owner_slot, uint64_t completed_target) noexcept {
+    if (last_owner_slot_ == owner_slot &&
+        (!last_completion_lso_.valid() || completed_target >= last_completion_lso_.target)) {
+      last_owner_slot_ = -1;
+      last_completion_lso_ = LongSoRefT{};
+    }
+  }
+
+  void mark_faulted_if_owner(int owner_slot) noexcept {
+    if (owner_slot >= 0 && last_owner_slot_ == owner_slot) {
+      faulted_ = true;
+    }
+  }
+
+  void invalidate_pipe_mons_config() noexcept { pipe_mons_configured_ = false; }
+  bool pipe_mons_configured() const noexcept { return pipe_mons_configured_; }
+  bool is_faulted() const noexcept { return faulted_; }
+  int last_owner_slot() const noexcept { return last_owner_slot_; }
+  void reset() noexcept {
+    last_owner_slot_ = -1;
+    last_completion_lso_ = LongSoRefT{};
+    pipe_mons_configured_ = false;
+    faulted_ = false;
+  }
+
+ private:
+  int last_owner_slot_ = -1;
+  LongSoRefT last_completion_lso_{};
+  bool pipe_mons_configured_ = false;
+  bool faulted_ = false;
 };
 
 // Destructor drain coordinator shared by Stream::Impl::~Impl() and host tests:

@@ -129,7 +129,7 @@ uint32_t SyncPool::Bitmap::alloc(uint32_t count, uint32_t align,
   if (sm_base == 0 || count > capacity) {
     throw std::runtime_error(std::string("SyncPool: insufficient ") + kind_name + " capacity");
   }
-  for (uint32_t pos = 0; pos + count <= capacity; ++pos) {
+  for (uint32_t pos = 0; pos <= capacity - count; ++pos) {
     const uint32_t hw_idx = base_idx + pos;
     if ((hw_idx % align) != 0u) continue;
     bool ok = true;
@@ -153,20 +153,28 @@ uint32_t SyncPool::Bitmap::alloc(uint32_t count, uint32_t align,
 void SyncPool::Bitmap::free(uint32_t hw_idx, uint32_t count,
                             const char* kind_name) {
   if (count == 0u) return;
-  if (hw_idx < base_idx || (hw_idx - base_idx) + count > capacity) {
+  if (hw_idx < base_idx || count > capacity - (hw_idx - base_idx)) {
     throw std::invalid_argument(std::string("SyncPool: out-of-range ") + kind_name + " free");
   }
   const uint32_t pos = hw_idx - base_idx;
+  // Two-phase check: reject double-free / unallocated slots without partial mutation.
   for (uint32_t j = 0; j < count; ++j) {
-    if (used[pos + j] != 0u) {
-      used[pos + j] = 0u;
-      --used_count;
+    if (used[pos + j] == 0u) {
+      throw std::logic_error(std::string("SyncPool: double-free or unallocated ") + kind_name);
     }
+  }
+  for (uint32_t j = 0; j < count; ++j) {
+    used[pos + j] = 0u;
+    --used_count;
   }
 }
 
-void SyncPool::init_mock() {
+void SyncPool::init_mock(uint64_t device_uid) {
   std::lock_guard<std::mutex> lk(mu_);
+  if (initialized_) {
+    throw std::logic_error("SyncPool: already initialized");
+  }
+  device_uid_ = device_uid;
   wa_sob_addr_ = kDcoreSmBases[0] + static_cast<uint64_t>(kSw67146WaSob) * 4ULL;
   sm_objs_ = {nullptr, nullptr, nullptr, nullptr};
 
@@ -181,16 +189,21 @@ void SyncPool::init_mock() {
 
   sob_pools_[3].init(kDcoreSmBases[3], 3u, 1600u, 256u);
   mon_pools_[3].init(kDcoreSmBases[3], 3u, 1048u, 64u);
+  initialized_ = true;
 }
 
 #ifndef GAUDIRT_HOST_ONLY
 
-void SyncPool::init_from_scal(void* scal_handle) {
+void SyncPool::init_from_scal(void* scal_handle, uint64_t device_uid) {
   std::lock_guard<std::mutex> lk(mu_);
+  if (initialized_) {
+    throw std::logic_error("SyncPool: already initialized");
+  }
   auto scal = static_cast<scal_handle_t>(scal_handle);
   if (!scal) {
     throw std::invalid_argument("SyncPool::init_from_scal: null SCAL handle");
   }
+  device_uid_ = device_uid;
 
   for (unsigned sm = 0; sm < 4u; ++sm) {
     scal_sm_info_t smi{};
@@ -294,8 +307,38 @@ void SyncPool::init_from_scal(void* scal_handle) {
   }
   init_mon(SyncDomain::LongDcore3,
            {"network_long_monitors_0", "network_long_monitors_1",
-            "network_long_monitors_2", "compute_gp_monitors"},
+            "network_long_monitors_2"},
            0u, 4u);
+
+  // Verify every monitor pool resides on the same SM as its paired SOB pool, and
+  // verify all SOB and monitor pools are pairwise disjoint within each SM.
+  auto check_disjoint = [](const std::array<Bitmap, 4>& pools, const char* kind) {
+    for (size_t i = 0u; i < 4u; ++i) {
+      if (pools[i].capacity == 0u) continue;
+      const uint64_t a0 = pools[i].base_idx;
+      const uint64_t a1 = a0 + pools[i].capacity;
+      for (size_t j = i + 1u; j < 4u; ++j) {
+        if (pools[j].capacity == 0u || pools[i].sm_idx != pools[j].sm_idx) continue;
+        const uint64_t b0 = pools[j].base_idx;
+        const uint64_t b1 = b0 + pools[j].capacity;
+        if (a0 < b1 && b0 < a1) {
+          throw std::runtime_error(
+              std::string("SyncPool: overlapping SCAL ") + kind + " pools between domains " +
+              std::to_string(i) + " and " + std::to_string(j) +
+              " on SM " + std::to_string(pools[i].sm_idx));
+        }
+      }
+    }
+  };
+  for (size_t d = 0u; d < 4u; ++d) {
+    if (mon_pools_[d].capacity > 0u && sob_pools_[d].capacity > 0u &&
+        mon_pools_[d].sm_idx != sob_pools_[d].sm_idx) {
+      throw std::runtime_error(
+          "SyncPool: monitor/SOB SM index mismatch in domain " + std::to_string(d));
+    }
+  }
+  check_disjoint(sob_pools_, "SOB");
+  check_disjoint(mon_pools_, "monitor");
 
   // SW-67146 WA dummy write SOB (DCORE0 SOB 8184)
   scal_so_pool_info wa_info{};
@@ -304,6 +347,7 @@ void SyncPool::init_from_scal(void* scal_handle) {
   } else {
     wa_sob_addr_ = kDcoreSmBases[0] + static_cast<uint64_t>(kSw67146WaSob) * 4ULL;
   }
+  initialized_ = true;
 }
 
 #endif  // !GAUDIRT_HOST_ONLY
@@ -314,7 +358,7 @@ SobRef SyncPool::alloc_sob(SyncDomain domain, uint32_t count) {
   auto& p = sob_pools_[idx];
   const uint32_t align = (domain == SyncDomain::LongDcore3) ? 8u : 1u;
   const uint32_t so = p.alloc(count, align, "sob");
-  return SobRef{p.sm_base, p.sm_idx, so, static_cast<uint32_t>(idx)};
+  return SobRef{p.sm_base, p.sm_idx, so, static_cast<uint32_t>(idx), device_uid_};
 }
 
 void SyncPool::free_sob(SobRef h, uint32_t count) {
@@ -322,7 +366,7 @@ void SyncPool::free_sob(SobRef h, uint32_t count) {
   if (h.domain >= 4u) throw std::invalid_argument("SyncPool::free_sob: invalid domain");
   std::lock_guard<std::mutex> lk(mu_);
   auto& p = sob_pools_[h.domain];
-  if (h.sm_idx != p.sm_idx || h.sm_base != p.sm_base) {
+  if (h.sm_idx != p.sm_idx || h.sm_base != p.sm_base || h.device_uid != device_uid_) {
     throw std::invalid_argument("SyncPool::free_sob: handle mismatch");
   }
   p.free(h.so_idx, count, "sob");
@@ -334,7 +378,7 @@ MonRef SyncPool::alloc_mon(SyncDomain domain, uint32_t count) {
   auto& p = mon_pools_[idx];
   const uint32_t align = (count >= 4u && (count % 4u) == 0u) ? 4u : 1u;
   const uint32_t mon = p.alloc(count, align, "monitor");
-  return MonRef{p.sm_base, p.sm_idx, mon, count, static_cast<uint32_t>(idx)};
+  return MonRef{p.sm_base, p.sm_idx, mon, count, static_cast<uint32_t>(idx), device_uid_};
 }
 
 void SyncPool::free_mon(MonRef h) {
@@ -342,7 +386,7 @@ void SyncPool::free_mon(MonRef h) {
   if (h.domain >= 4u) throw std::invalid_argument("SyncPool::free_mon: invalid domain");
   std::lock_guard<std::mutex> lk(mu_);
   auto& p = mon_pools_[h.domain];
-  if (h.sm_idx != p.sm_idx || h.sm_base != p.sm_base) {
+  if (h.sm_idx != p.sm_idx || h.sm_base != p.sm_base || h.device_uid != device_uid_) {
     throw std::invalid_argument("SyncPool::free_mon: handle mismatch");
   }
   p.free(h.mon_idx, h.count, "monitor");

@@ -26,6 +26,7 @@ struct SobRef {
   uint32_t sm_idx = 0;
   uint32_t so_idx = 0;
   uint32_t domain = 0;
+  uint64_t device_uid = 0;
 
   constexpr bool valid() const noexcept { return sm_base != 0; }
   constexpr uint64_t mmio_addr(uint32_t offset = 0) const noexcept {
@@ -39,6 +40,7 @@ struct MonRef {
   uint32_t mon_idx = 0;
   uint32_t count = 0;
   uint32_t domain = 0;
+  uint64_t device_uid = 0;
 
   constexpr bool valid() const noexcept { return sm_base != 0 && count > 0; }
 };
@@ -265,12 +267,13 @@ class SyncPool {
  public:
   SyncPool() = default;
 
-  // Deterministic pure-host mock pools for host unit tests.
-  void init_mock();
+  // Deterministic pure-host mock pools for host unit tests (single-init guard).
+  void init_mock(uint64_t device_uid = 0);
 
 #ifndef GAUDIRT_HOST_ONLY
   // Query real Gaudi2 SCAL SOB/Monitor pools, skipping all SCAL CG Long SOs.
-  void init_from_scal(void* scal_handle);
+  // Fails fast on double-init, mismatched SM indices, or overlapping domain pools.
+  void init_from_scal(void* scal_handle, uint64_t device_uid = 0);
 #endif
 
   SobRef alloc_sob(SyncDomain domain, uint32_t count = 1);
@@ -304,6 +307,8 @@ class SyncPool {
   };
 
   mutable std::mutex mu_;
+  bool initialized_ = false;
+  uint64_t device_uid_ = 0;
   std::array<Bitmap, 4> sob_pools_{};
   std::array<Bitmap, 4> mon_pools_{};
   std::array<volatile uint32_t*, 4> sm_objs_{nullptr, nullptr, nullptr, nullptr};

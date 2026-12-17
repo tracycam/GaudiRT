@@ -278,7 +278,7 @@ void emit_fence3(std::vector<uint8_t>& out, uint8_t pred = 0u, bool eb = false, 
   std::memset(&pkt, 0, sizeof(pkt));
   pkt.dec_val = 1u;
   pkt.target_val = 1u;
-  pkt.id = 3u;
+  pkt.id = Device::Impl::StaticCqResource::kQmanFenceId;
   pkt.pred = pred & 0x1Fu;
   pkt.opcode = gaudi2::PACKET_FENCE;
   pkt.eng_barrier = eb ? 1u : 0u;

@@ -221,7 +221,7 @@ detail::SyncPool& Device::Impl::sync_pool() const {
   std::lock_guard<std::mutex> lk(sync_pool_mu);
   if (!sync_pool_ptr) {
     auto sp = std::make_unique<detail::SyncPool>();
-    sp->init_from_scal(scal);
+    sp->init_from_scal(scal, device_uid);
     sync_pool_ptr = std::move(sp);
   }
   return *sync_pool_ptr;
@@ -239,33 +239,52 @@ detail::HblTransport& Device::Impl::hbl_transport() const {
 }
 
 uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
-  std::lock_guard<std::mutex> lk(static_cq_mu);
-  if (!zero_pred_line_buf) {
+  std::lock_guard<std::mutex> lk(static_cq.mu);
+  if (!static_cq.zero_pred_line_buf) {
     Buffer buf = alloc_from_pool(pool_hbm, 256u, 256u, /*track_external=*/false);
     std::array<uint8_t, 256u> zeros{};
     dev.copy_h2d(buf.dev_addr, zeros.data(), zeros.size());
-    zero_pred_line_buf = std::move(buf);
+    static_cq.zero_pred_line_buf = std::move(buf);
   }
-  return zero_pred_line_buf.dev_addr;
+  return static_cq.zero_pred_line_buf.dev_addr;
 }
 
 detail::SobRef Device::Impl::static_seg_done_sob() const {
-  std::lock_guard<std::mutex> lk(static_cq_mu);
-  if (!static_seg_done_sob_ref.valid()) {
-    static_seg_done_sob_ref = sync_pool().alloc_sob(detail::SyncDomain::ComputeDcore0, 1u);
+  std::lock_guard<std::mutex> lk(static_cq.mu);
+  if (!static_cq.done_sob.valid()) {
+    static_cq.done_sob = sync_pool().alloc_sob(detail::SyncDomain::ComputeDcore0, 1u);
   }
-  return static_seg_done_sob_ref;
+  return static_cq.done_sob;
 }
 
-const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
-  std::lock_guard<std::mutex> lk(static_cq_mu);
-  if (!static_pipe_sync_res.valid) {
+const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync_locked() const {
+  if (!static_cq.pipe_sync.valid) {
     auto& sp = sync_pool();
     StaticPipeSync res{};
     constexpr uint32_t kNumPipeSobs = StaticPipeSync::kNumPipeSobs;
+    struct Rollback {
+      detail::SyncPool* pool = nullptr;
+      StaticPipeSync* res = nullptr;
+      bool armed = true;
+      ~Rollback() noexcept {
+        if (!armed || !pool || !res) return;
+        try {
+          if (res->pipe_sobs.valid()) {
+            pool->free_sob(res->pipe_sobs, kNumPipeSobs);
+          }
+          for (const auto& m : res->tpc_mons) {
+            if (m.valid()) pool->free_mon(m);
+          }
+          for (const auto& m : res->mme_mons) {
+            if (m.valid()) pool->free_mon(m);
+          }
+        } catch (...) {
+        }
+      }
+    } guard{&sp, &res, /*armed=*/true};
+
     res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore0, kNumPipeSobs);
     if ((res.pipe_sobs.so_idx >> 11) != ((res.pipe_sobs.so_idx + kNumPipeSobs - 1u) >> 11)) {
-      sp.free_sob(res.pipe_sobs, kNumPipeSobs);
       throw std::runtime_error(
           "StaticPipeSync: allocated ComputeDcore0 SOB pool straddles a 2048-SOB monitor group");
     }
@@ -276,9 +295,28 @@ const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
       res.mme_mons[m] = sp.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
     }
     res.valid = true;
-    static_pipe_sync_res = res;
+    static_cq.pipe_sync = res;
+    guard.armed = false;
   }
-  return static_pipe_sync_res;
+  return static_cq.pipe_sync;
+}
+
+const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync() const {
+  std::lock_guard<std::mutex> lk(static_cq.mu);
+  return static_pipe_sync_locked();
+}
+
+void Device::Impl::static_cq_note_completed(int owner_slot,
+                                            uint64_t completed_target) const noexcept {
+  if (owner_slot < 0) return;
+  std::lock_guard<std::mutex> lk(static_cq.mu);
+  static_cq.arbiter.note_stream_completed(owner_slot, completed_target);
+}
+
+void Device::Impl::static_cq_mark_faulted_if_owner(int owner_slot) const noexcept {
+  if (owner_slot < 0) return;
+  std::lock_guard<std::mutex> lk(static_cq.mu);
+  static_cq.arbiter.mark_faulted_if_owner(owner_slot);
 }
 
 void Device::Impl::require_open(const char* what) const {
@@ -373,17 +411,19 @@ Buffer Device::Impl::alloc_host_shared(size_t bytes, size_t alignment,
   return alloc_from_pool_within_4g(pool_host_shared, bytes, alignment, track_external);
 }
 
-void Device::Impl::acquire_stream_slot(int slot, const char* name) const {
-  queue_slots.acquire(slot, name);
+uint64_t Device::Impl::acquire_stream_slot(int slot, const char* name) const {
+  return queue_slots.acquire(slot, name);
 }
 
-int Device::Impl::acquire_first_free_comm_slot() const {
-  return queue_slots.acquire_first_free(6, 6 + static_cast<int>(kMaxCommStreamsPerDevice) - 1,
-                                        "scaleout_send");
+std::pair<int, uint64_t> Device::Impl::acquire_first_free_comm_slot() const {
+  uint64_t tok = 0u;
+  const int slot = queue_slots.acquire_first_free(
+      6, 6 + static_cast<int>(kMaxCommStreamsPerDevice) - 1, "scaleout_send", &tok);
+  return {slot, tok};
 }
 
-void Device::Impl::release_stream_slot(int slot) const noexcept {
-  queue_slots.release_clean(slot);
+bool Device::Impl::release_stream_slot(int slot, uint64_t token) const noexcept {
+  return queue_slots.release_clean(slot, token);
 }
 
 void Device::Impl::fault_stream_slot(int slot) const noexcept {
@@ -621,13 +661,9 @@ void Device::Impl::teardown_locked() noexcept {
           sync_pool_ptr->free_mon(pq.hw_long_mon);
           pq.hw_long_mon = {};
         }
-        if (pq.hw_gp_mon_d1.valid()) {
-          sync_pool_ptr->free_mon(pq.hw_gp_mon_d1);
-          pq.hw_gp_mon_d1 = {};
-        }
-        if (pq.hw_gp_mon_d2.valid()) {
-          sync_pool_ptr->free_mon(pq.hw_gp_mon_d2);
-          pq.hw_gp_mon_d2 = {};
+        if (pq.hw_gp_mon_d0.valid()) {
+          sync_pool_ptr->free_mon(pq.hw_gp_mon_d0);
+          pq.hw_gp_mon_d0 = {};
         }
         if (pq.comm_long_so.valid()) {
           sync_pool_ptr->free_sob(pq.comm_long_so, 8u);
@@ -640,28 +676,29 @@ void Device::Impl::teardown_locked() noexcept {
     pq.ccb_host = nullptr;
     pq.initialized = false;
   }
-  zero_pred_line_buf.reset();
+  static_cq.zero_pred_line_buf.reset();
   try {
-    if (sync_pool_ptr && static_seg_done_sob_ref.valid()) {
-      sync_pool_ptr->free_sob(static_seg_done_sob_ref, 1u);
-      static_seg_done_sob_ref = {};
+    if (sync_pool_ptr && static_cq.done_sob.valid()) {
+      sync_pool_ptr->free_sob(static_cq.done_sob, 1u);
+      static_cq.done_sob = {};
     }
-    if (sync_pool_ptr && static_pipe_sync_res.valid) {
-      sync_pool_ptr->free_sob(static_pipe_sync_res.pipe_sobs,
+    if (sync_pool_ptr && static_cq.pipe_sync.valid) {
+      sync_pool_ptr->free_sob(static_cq.pipe_sync.pipe_sobs,
                               Device::Impl::StaticPipeSync::kNumPipeSobs);
-      for (auto& m : static_pipe_sync_res.tpc_mons) {
+      for (auto& m : static_cq.pipe_sync.tpc_mons) {
         if (m.valid()) sync_pool_ptr->free_mon(m);
         m = {};
       }
-      for (auto& m : static_pipe_sync_res.mme_mons) {
+      for (auto& m : static_cq.pipe_sync.mme_mons) {
         if (m.valid()) sync_pool_ptr->free_mon(m);
         m = {};
       }
-      static_pipe_sync_res.pipe_sobs = {};
-      static_pipe_sync_res.valid = false;
+      static_cq.pipe_sync.pipe_sobs = {};
+      static_cq.pipe_sync.valid = false;
     }
   } catch (...) {
   }
+  static_cq.arbiter.reset();
   hbl_transport_ptr.reset();
   sync_pool_ptr.reset();
   if (scal) {

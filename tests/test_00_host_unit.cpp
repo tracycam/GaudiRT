@@ -3948,6 +3948,99 @@ int main() {
         CHECK(teardown_calls == 1 && !st.alive.load());
       }
     }
+
+    // 20. F2: QueueSlotTable owner tokens (L0-06), SyncPool guards (L0-18),
+    //         StaticCqArbiter cross-stream serialization (L0-01), and rollback (L0-12).
+    {
+      auto expect_throw_f2 = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::exception&) {
+          return true;
+        }
+      };
+
+      // 20a. QueueSlotTable stale token cannot steal a re-acquired slot.
+      {
+        detail::QueueSlotTable<4> qt;
+        const uint64_t t1 = qt.acquire(0, "q0");
+        CHECK(t1 != 0u && qt.owner_token(0) == t1);
+        CHECK(qt.release_clean(0, t1));
+        uint64_t t2 = 0u;
+        const int s = qt.acquire_first_free(0, 1, "fam", &t2);
+        CHECK(s == 0 && t2 != 0u && t2 != t1);
+        // Stale double-release with t1 MUST be rejected; slot stays Owned by t2.
+        CHECK(!qt.release_clean(0, t1));
+        CHECK(qt.state(0) == detail::QueueSlotState::Owned && qt.owner_token(0) == t2);
+        CHECK(qt.release_clean(0, t2));
+        CHECK(qt.state(0) == detail::QueueSlotState::Free);
+        // Mark faulted clears token and rejects subsequent acquire.
+        const uint64_t t3 = qt.acquire(1, "q1");
+        qt.mark_faulted(1);
+        CHECK(!qt.release_clean(1, t3));
+        CHECK(qt.state(1) == detail::QueueSlotState::Faulted);
+        CHECK(expect_throw_f2([&] { (void)qt.acquire(1, "q1"); }));
+      }
+
+      // 20b. SyncPool double-init, double-free (no partial mutation), overflow free, cross-device.
+      {
+        detail::SyncPool p1, p2;
+        p1.init_mock(/*device_uid=*/101ull);
+        p2.init_mock(/*device_uid=*/202ull);
+        CHECK(expect_throw_f2([&] { p1.init_mock(101ull); }));
+        const auto s = p1.alloc_sob(detail::SyncDomain::ComputeDcore0, 4u);
+        CHECK(s.device_uid == 101ull);
+        // Cross-device free rejected despite identical sm_base & sm_idx.
+        CHECK(expect_throw_f2([&] { p2.free_sob(s, 4u); }));
+        // Huge count overflow rejected without mutating bitmap.
+        CHECK(expect_throw_f2([&] { p1.free_sob(s, UINT32_MAX); }));
+        CHECK(p1.sob_used(detail::SyncDomain::ComputeDcore0) == 4u);
+        // Free partial [2..4), then attempting to free [0..4) hits double-free on [2..4)
+        // and must NOT clear [0..2) (two-phase check).
+        auto s_hi = s;
+        s_hi.so_idx += 2u;
+        p1.free_sob(s_hi, 2u);
+        CHECK(p1.sob_used(detail::SyncDomain::ComputeDcore0) == 2u);
+        CHECK(expect_throw_f2([&] { p1.free_sob(s, 4u); }));
+        CHECK(p1.sob_used(detail::SyncDomain::ComputeDcore0) == 2u);
+        p1.free_sob(s, 2u);
+        CHECK(p1.sob_used(detail::SyncDomain::ComputeDcore0) == 0u);
+        CHECK(expect_throw_f2([&] { p1.free_sob(s, 2u); }));
+
+        const auto m = p1.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
+        CHECK(expect_throw_f2([&] { p2.free_mon(m); }));
+        p1.free_mon(m);
+        CHECK(expect_throw_f2([&] { p1.free_mon(m); }));
+      }
+
+      // 20c. StaticCqArbiter cross-stream handoff, clean drain clear, and fault propagation.
+      {
+        detail::StaticCqArbiter<detail::LongSoRef> arb;
+        detail::LongSoRef wait_ref{};
+        const detail::LongSoRef lso0{detail::kDcoreSmBases[3], 3u, 8u, 10ull};
+        const detail::LongSoRef lso1{detail::kDcoreSmBases[3], 3u, 16u, 5ull};
+        CHECK(!arb.begin_epoch(0, wait_ref) && !wait_ref.valid());
+        arb.publish_epoch(0, lso0, /*configured_pipe_mons=*/true);
+        CHECK(arb.pipe_mons_configured());
+        // Same owner needs no cross-stream wait.
+        CHECK(!arb.begin_epoch(0, wait_ref));
+        // Different owner must wait on lso0.
+        CHECK(arb.begin_epoch(1, wait_ref) && wait_ref.target == 10ull && wait_ref.so_idx == 8u);
+        arb.publish_epoch(1, lso1, /*configured_pipe_mons=*/false);
+        CHECK(arb.pipe_mons_configured());
+        // Clean completion of current owner clears pending wait.
+        arb.note_stream_completed(1, 5ull);
+        CHECK(!arb.begin_epoch(0, wait_ref));
+        // Fault on current owner makes subsequent begin_epoch fail fast.
+        arb.publish_epoch(0, lso0, false);
+        arb.mark_faulted_if_owner(1);  // Not current owner -> stays healthy.
+        CHECK(!arb.is_faulted());
+        arb.mark_faulted_if_owner(0);
+        CHECK(arb.is_faulted());
+        CHECK(expect_throw_f2([&] { (void)arb.begin_epoch(1, wait_ref); }));
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

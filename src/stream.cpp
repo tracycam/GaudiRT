@@ -118,6 +118,8 @@ struct Stream::Impl {
   StreamKind kind = StreamKind::Compute;
   uint32_t index = 0;
   int owned_slot = -1;
+  uint64_t owned_slot_token = 0;
+  bool compute_stream_counted = false;
   std::string queue_name;
   std::shared_ptr<std::atomic<bool>> drain_failed =
       std::make_shared<std::atomic<bool>>(false);
@@ -183,10 +185,8 @@ struct Stream::Impl {
   HostBuffer hbm_stage_buf;
   size_t hbm_ring_head = 0;
 
-  // Contiguous ticket list (pre-reserved to 64; moving into QuarantineSlot is noexcept & 0-alloc).
+  // Contiguous ticket list (pre-reserved to 512; moving into QuarantineSlot is noexcept & 0-alloc).
   std::vector<InflightTicket> inflight_tickets;
-  // One-time configuration guard for the 26 ComputeDcore0 inline Static-CQ fence monitors.
-  bool static_pipe_mons_configured = false;
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
   StreamProfiler* profiler = nullptr;
@@ -240,8 +240,12 @@ struct Stream::Impl {
       drain_failed->store(true, std::memory_order_release);
     }
     if (owned_slot >= 0) {
+      if (kind == StreamKind::Compute) {
+        dev.impl().static_cq_mark_faulted_if_owner(owned_slot);
+      }
       dev.impl().fault_stream_slot(owned_slot);
       owned_slot = -1;
+      owned_slot_token = 0;
     }
     completed_target = expected_target;
     pending_waits.clear();
@@ -312,13 +316,21 @@ struct Stream::Impl {
               pq.submitted_expected_target = submitted_expected_target;
               pq.completed_target = completed_target;
             }
-            dev.impl().release_stream_slot(owned_slot);
+            if (kind == StreamKind::Compute) {
+              dev.impl().static_cq_note_completed(owned_slot, completed_target);
+            }
+            (void)dev.impl().release_stream_slot(owned_slot, owned_slot_token);
             owned_slot = -1;
+            owned_slot_token = 0;
           }
         },
         [&]() noexcept {
           quarantine_after_drain_failure();
         });
+    if (compute_stream_counted) {
+      dev.impl().static_cq.active_compute_streams.fetch_sub(1u, std::memory_order_acq_rel);
+      compute_stream_counted = false;
+    }
     if (tracked_external_acquired && lifetime) {
       lifetime->release_external(detail::DeviceResourceKind::Stream);
       tracked_external_acquired = false;
@@ -379,12 +391,12 @@ struct Stream::Impl {
     return pq.hw_long_mon;
   }
 
-  detail::MonRef ensure_gp_mon_d2() {
+  detail::MonRef ensure_gp_mon_d0() {
     auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
-    if (!pq.hw_gp_mon_d2.valid()) {
-      pq.hw_gp_mon_d2 = dev.impl().sync_pool().alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
+    if (!pq.hw_gp_mon_d0.valid()) {
+      pq.hw_gp_mon_d0 = dev.impl().sync_pool().alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
     }
-    return pq.hw_gp_mon_d2;
+    return pq.hw_gp_mon_d0;
   }
 
   void emit_wait_long_so(const detail::LongSoRef& ref, uint32_t fence_id, bool do_submit) {
@@ -1145,12 +1157,9 @@ struct Stream::Impl {
     dispatch_eager_packed(packed, std::move(kernel_ref), {});
   }
 
-  void ensure_static_pipe_mons_configured(void (*flush_cb)(void*) = nullptr,
-                                          void* flush_ctx = nullptr) {
-    if (static_pipe_mons_configured) return;
-    const auto& ps = dev.impl().static_pipe_sync();
-    // 26 monitors x 4 LBW writes x 12B = 1,248 bytes in CCB (paid ONCE per Stream lifetime).
-    ensure_ccb_space(2048u, flush_cb, flush_ctx);
+  void emit_static_pipe_mons_config(const Device::Impl::StaticPipeSync& ps) {
+    // 26 monitors x 4 LBW writes x 12B = 1,248 bytes in CCB (paid ONCE per Device lifetime).
+    // Caller must have already ensured >= 2048 B of free CCB space.
     auto cfg_one = [&](const detail::MonRef& mon, uint64_t fence3_addr) {
       const uint64_t sm = mon.sm_base;
       const uint32_t m = mon.mon_idx;
@@ -1169,7 +1178,6 @@ struct Stream::Impl {
     for (uint32_t m = 0u; m < detail::kStaticNumMmeCores; ++m) {
       cfg_one(ps.mme_mons[m], detail::mme_static_fence3_addr(m));
     }
-    static_pipe_mons_configured = true;
   }
 
   void dispatch_static_pred_seg(const StaticPredSegment& seg,
@@ -1183,10 +1191,17 @@ struct Stream::Impl {
                                 int32_t* out_submit_idx = nullptr) {
     if (seg.sub_segs.empty()) return;
     const detail::SobRef done_sob = dev.impl().static_seg_done_sob();
-    const detail::MonRef done_mon = ensure_gp_mon_d2();
+    const detail::MonRef done_mon = ensure_gp_mon_d0();
+    const Device::Impl::StaticPipeSync* pipe_sync = nullptr;
+    for (const auto& sub : seg.sub_segs) {
+      if (sub.num_pipe_sobs_used > 0u) {
+        pipe_sync = &dev.impl().static_pipe_sync();
+        break;
+      }
+    }
 
-    // Hardware barrier against any prior in-flight Dynamic-WD Compute work (cmpt_stream_index=0)
-    // before issuing cmpt_stream_index=3 Static-CQ programs (e.g. pred-line producer -> consumer).
+    // Hardware barrier against any prior in-flight Dynamic-WD Compute work on this stream
+    // before issuing Static-CQ programs (e.g. pred-line producer -> consumer).
     if (expected_target > completed_target) {
       ensure_ccb_space(512u, flush_cb, flush_ctx);
       emit_wait_long_so(current_long_so(), hw_wait_fence_id, /*do_submit=*/false);
@@ -1214,7 +1229,7 @@ struct Stream::Impl {
       sched_arc_cmd_dispatch_compute_ecb_list_t disp{};
       std::memset(&disp, 0, sizeof(disp));
       disp.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_COMPUTE_ECB_LIST_V3;
-      disp.cmpt_stream_index = 3u;
+      disp.cmpt_stream_index = Device::Impl::StaticCqResource::kCmptStreamIndex;
       disp.use_gc_nop = 0u;
       disp.engine_group_type = engine_group;
       disp.single_static_chunk = 1u;
@@ -1230,14 +1245,11 @@ struct Stream::Impl {
     const GraphExec::Impl* graph_raw = keep_graph.get();
     std::vector<detail::PredMmeSnapRef> pred_refs;
     int32_t last_sidx = -1;
+    const auto& scq = dev.impl().static_cq;
     for (size_t si = 0u; si < n_sub; ++si) {
       const auto& sub = seg.sub_segs[si];
       const bool is_last = (si + 1u == n_sub);
       if (sub.chunks.empty()) continue;
-
-      if (sub.num_pipe_sobs_used > 0u) {
-        ensure_static_pipe_mons_configured(flush_cb, flush_ctx);
-      }
 
       const bool tpc_code_on_ring = sub.has_tpc && !sub.tpc_code_cpu.empty();
       const bool mme_code_on_ring = sub.has_mme && !sub.mme_code_cpu.empty();
@@ -1265,6 +1277,8 @@ struct Stream::Impl {
         ring_need += align_up(std::max<size_t>(sub.mme_code_cpu.size(), 256u), 256u);
       }
 
+      // Reserve host ring & CCB strictly BEFORE acquiring `scq.mu` so no blocking
+      // hardware wait can ever run while holding the cross-stream Static-CQ mutex.
       size_t host_lo = 0u, host_hi = 0u;
       if (ring_need > 0u) {
         std::tie(host_lo, host_hi) = reserve_ring_slice(ring_need, flush_cb, flush_ctx);
@@ -1289,142 +1303,186 @@ struct Stream::Impl {
         std::atomic_thread_fence(std::memory_order_release);
       }
 
-      const uint32_t need_ccb = static_cast<uint32_t>(
-          1024u + sub.num_pipe_sobs_used * 16u + sub.chunks.size() * 64u);
-      ensure_ccb_space(need_ccb, flush_cb, flush_ctx);
-      const uint32_t ccb_pi_start = pi;
-
-      // 1. Reset any inline pipe SOBs used by this epoch, plus seg_done_sob, and arm done_mon.
-      if (sub.num_pipe_sobs_used > 0u) {
-        const auto& ps = dev.impl().static_pipe_sync();
-        for (uint32_t s = 0u; s < sub.num_pipe_sobs_used; ++s) {
-          push_lbw_write(ps.pipe_sobs.mmio_addr(s), detail::encode_sob_set(0u, /*is_long=*/false));
-        }
-      }
-      push_lbw_write(done_sob.mmio_addr(), detail::encode_sob_set(0u, /*is_long=*/false));
-      const uint64_t sm = done_mon.sm_base;
-      const uint32_t m = done_mon.mon_idx;
-      push_lbw_write(detail::sm_mon_cfg(sm, m),
-                     detail::encode_mon_config(done_sob.so_idx, /*wr_num_m1=*/0u, /*is_long=*/false));
-      push_lbw_write(detail::sm_mon_addrh(sm, m),
-                     static_cast<uint32_t>(dccm_msg_q_addr >> 32));
-      push_lbw_write(detail::sm_mon_addrl(sm, m),
-                     static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFull));
-      push_lbw_write(detail::sm_mon_data(sm, m),
-                     detail::encode_fence_update_payload(hw_wait_fence_id));
-      push_lbw_write(detail::sm_mon_arm(sm, m),
-                     detail::encode_mon_arm_ge(done_sob.so_idx, sub.expected_signals));
-
-      // 2. Program base[0] ONCE per group for this epoch, then queue all pipelined chunks
-      //    back-to-back into cmpt_stream_index=3 with ZERO Scheduler ARC stalls between chunks!
+      // Validate 4 GiB code windows before entering the arbiter or advancing CCB PI.
+      uint64_t tpc_code_va = 0ull;
+      uint64_t mme_code_va = 0ull;
       if (sub.has_tpc) {
-        const uint64_t code_va = tpc_code_on_ring ? (ring_buf.dev_addr + host_lo + tpc_code_off)
-                                                  : sub.tpc_code_buf.dev_addr;
+        tpc_code_va = tpc_code_on_ring ? (ring_buf.dev_addr + host_lo + tpc_code_off)
+                                       : sub.tpc_code_buf.dev_addr;
         const size_t code_sz = tpc_code_on_ring ? sub.tpc_code_cpu.size() : sub.tpc_code_buf.size;
-        detail::require_same_4g_window(code_va, code_sz,
+        detail::require_same_4g_window(tpc_code_va, code_sz,
                                        "Stream::dispatch_static_pred_seg(tpc_code)");
-        push_update_base(SCAL_TPC_COMPUTE_GROUP, code_va);
       }
       if (sub.has_mme) {
-        const uint64_t code_va = mme_code_on_ring ? (ring_buf.dev_addr + host_lo + mme_code_off)
-                                                  : sub.mme_code_buf.dev_addr;
+        mme_code_va = mme_code_on_ring ? (ring_buf.dev_addr + host_lo + mme_code_off)
+                                       : sub.mme_code_buf.dev_addr;
         const size_t code_sz = mme_code_on_ring ? sub.mme_code_cpu.size() : sub.mme_code_buf.size;
-        detail::require_same_4g_window(code_va, code_sz,
+        detail::require_same_4g_window(mme_code_va, code_sz,
                                        "Stream::dispatch_static_pred_seg(mme_code)");
-        push_update_base(SCAL_MME_COMPUTE_GROUP, code_va);
-      }
-      for (size_t c = 0u; c < sub.chunks.size(); ++c) {
-        const auto& ch = sub.chunks[c];
-        if (ch.has_tpc) {
-          const uint32_t meta_ca =
-              !ch.tpc_meta_buf
-                  ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_offs[c])
-                  : ch.tpc_meta_buf.core_addr;
-          push_dispatch_chunk(SCAL_TPC_COMPUTE_GROUP, meta_ca);
-        }
-        if (ch.has_mme) {
-          const uint32_t meta_ca =
-              !ch.mme_meta_buf
-                  ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_offs[c])
-                  : ch.mme_meta_buf.core_addr;
-          push_dispatch_chunk(SCAL_MME_COMPUTE_GROUP, meta_ca);
-        }
       }
 
-      // 3. ONE hardware FENCE_WAIT at the end of the entire epoch!
-      push_fence_wait(hw_wait_fence_id, 1u);
+      // Include headroom for optional 2048 B one-time monitor config + 512 B cross-stream
+      // Long-SO wait + 512 B trailing empty barrier so encoding inside `scq.mu` never blocks.
+      const size_t need_ccb_sz =
+          4096u + static_cast<size_t>(sub.num_pipe_sobs_used) * 16u + sub.chunks.size() * 64u;
+      if (need_ccb_sz >= static_cast<size_t>(ccb_size)) {
+        throw std::runtime_error(
+            "Static-CQ sub-segment CCB footprint exceeds Stream CCB capacity");
+      }
+      ensure_ccb_space(static_cast<uint32_t>(need_ccb_sz), flush_cb, flush_ctx);
 
-      // 4. Advance CG counter whenever ring memory must be tracked, snapshotting follows,
-      //    or on the final sub-segment.
       const bool need_snap = capture_preds && !sub.pred_snap_ranges.empty();
-      if (ring_need > 0u || is_last || need_snap) {
-        const bool submit_here = is_last && do_submit && !need_snap;
-        const uint64_t target = emit_empty_barrier(submit_here, flush_cb, flush_ctx);
-        if (is_last) {
-          inflight_tickets.push_back(InflightTicket{
-              host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
-              std::move(keep_graph), std::move(single_kernel_ref),
-              std::move(extra_kernel_refs)});
-        } else {
-          inflight_tickets.push_back(InflightTicket{
-              host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
-              keep_graph, single_kernel_ref, extra_kernel_refs});
+      uint64_t target = 0u;
+      bool submitted_here = false;
+      uint32_t ccb_pi_start = 0u;
+      {
+        std::lock_guard<std::mutex> scq_lk(scq.mu);
+        detail::LongSoRef prev_lso{};
+        const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
+        ccb_pi_start = pi;
+
+        // 0. If the previous Static-CQ epoch ran on a different Compute stream, order
+        //    this epoch strictly after it on-device (zero host blocking).
+        if (switched) {
+          emit_wait_long_so(prev_lso, hw_wait_fence_id, /*do_submit=*/false);
         }
-        if (ring_need > 0u) ring_head = host_hi;
-        if (is_last && profiler != nullptr) {
-          last_sidx = profiler->on_hw_submit(
-              target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
-              /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submit_here,
-              &seg.work);
-          if (out_submit_idx != nullptr) *out_submit_idx = last_sidx;
+
+        bool configured_mons = false;
+        if (sub.num_pipe_sobs_used > 0u && !scq.arbiter.pipe_mons_configured()) {
+          emit_static_pipe_mons_config(*pipe_sync);
+          configured_mons = true;
         }
-        if (need_snap) {
-          // Pass-2 instrumented predicate snapshot: copy live 256B predicate lines via EDMA
-          // before the next segment/step can reuse SRAM. Zero profiler submit recorded!
-          std::vector<bool> range_ok(sub.pred_snap_ranges.size(), false);
-          std::vector<uint32_t> range_base(sub.pred_snap_ranges.size(), 0u);
-          bool submitted_after_snap = false;
-          for (size_t ri = 0u; ri < sub.pred_snap_ranges.size(); ++ri) {
-            const auto& rng = sub.pred_snap_ranges[ri];
-            uint64_t src_va = rng.base_line.addr;
-            if (rng.base_line.is_patched()) {
-              if (!graph_raw ||
-                  rng.base_line.patch_id >= graph_raw->patch_bases.size()) {
-                continue;
-              }
-              src_va = static_cast<uint64_t>(
-                  static_cast<int64_t>(graph_raw->patch_bases[rng.base_line.patch_id]) +
-                  rng.base_line.patch_offset);
-            }
-            uint64_t dst_va = 0ull;
-            uint32_t base_idx = 0u;
-            if (!profiler->alloc_pred_snap_lines(rng.num_lines, dst_va, base_idx)) {
-              continue;
-            }
-            range_ok[ri] = true;
-            range_base[ri] = base_idx;
-            const bool is_last_rng = (ri + 1u == sub.pred_snap_ranges.size());
-            const bool snap_submit = is_last && do_submit && is_last_rng;
-            const PackedGraph snap_pg = pack_single_edma_copy(
-                AddrRef(dst_va), AddrRef(src_va),
-                static_cast<size_t>(rng.num_lines) * detail::kPredicateLineBytes,
-                dev.props().sram_base, dev.props().sram_size);
-            dispatch_eager_packed(snap_pg, {}, {}, snap_submit,
-                                  /*notify_profiler=*/false, flush_cb, flush_ctx);
-            if (snap_submit) submitted_after_snap = true;
+
+        // 1. Reset any inline pipe SOBs used by this epoch, plus seg_done_sob, and arm done_mon.
+        if (sub.num_pipe_sobs_used > 0u) {
+          for (uint32_t s = 0u; s < sub.num_pipe_sobs_used; ++s) {
+            push_lbw_write(pipe_sync->pipe_sobs.mmio_addr(s),
+                           detail::encode_sob_set(0u, /*is_long=*/false));
           }
-          if (is_last && do_submit && !submitted_after_snap) {
+        }
+        push_lbw_write(done_sob.mmio_addr(), detail::encode_sob_set(0u, /*is_long=*/false));
+        const uint64_t sm = done_mon.sm_base;
+        const uint32_t m = done_mon.mon_idx;
+        push_lbw_write(detail::sm_mon_cfg(sm, m),
+                       detail::encode_mon_config(done_sob.so_idx, /*wr_num_m1=*/0u, /*is_long=*/false));
+        push_lbw_write(detail::sm_mon_addrh(sm, m),
+                       static_cast<uint32_t>(dccm_msg_q_addr >> 32));
+        push_lbw_write(detail::sm_mon_addrl(sm, m),
+                       static_cast<uint32_t>(dccm_msg_q_addr & 0xFFFFFFFFull));
+        push_lbw_write(detail::sm_mon_data(sm, m),
+                       detail::encode_fence_update_payload(hw_wait_fence_id));
+        push_lbw_write(detail::sm_mon_arm(sm, m),
+                       detail::encode_mon_arm_ge(done_sob.so_idx, sub.expected_signals));
+
+        // 2. Program base[0] ONCE per group for this epoch, then queue all pipelined chunks
+        //    back-to-back into Static-CQ with ZERO Scheduler ARC stalls between chunks.
+        if (sub.has_tpc) {
+          push_update_base(SCAL_TPC_COMPUTE_GROUP, tpc_code_va);
+        }
+        if (sub.has_mme) {
+          push_update_base(SCAL_MME_COMPUTE_GROUP, mme_code_va);
+        }
+        for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+          const auto& ch = sub.chunks[c];
+          if (ch.has_tpc) {
+            const uint32_t meta_ca =
+                !ch.tpc_meta_buf
+                    ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_offs[c])
+                    : ch.tpc_meta_buf.core_addr;
+            push_dispatch_chunk(SCAL_TPC_COMPUTE_GROUP, meta_ca);
+          }
+          if (ch.has_mme) {
+            const uint32_t meta_ca =
+                !ch.mme_meta_buf
+                    ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_offs[c])
+                    : ch.mme_meta_buf.core_addr;
+            push_dispatch_chunk(SCAL_MME_COMPUTE_GROUP, meta_ca);
+          }
+        }
+
+        // 3. ONE hardware FENCE_WAIT at the end of the entire epoch, followed by a
+        //    completion barrier so both CCB reclaim and cross-stream arbitration have
+        //    a concrete, monotonic Long SO target for every non-empty epoch.
+        push_fence_wait(hw_wait_fence_id, 1u);
+        const bool multi_compute =
+            switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
+        submitted_here = is_last && do_submit && !need_snap;
+        target = emit_empty_barrier(submitted_here, flush_cb, flush_ctx);
+        if (multi_compute && !submitted_here) {
+          if (flush_cb) {
+            flush_cb(flush_ctx);
+          } else {
             submit();
           }
-          for (const auto& rec : sub.pred_mme_ops) {
-            if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
-              pred_refs.push_back(detail::PredMmeSnapRef{
-                  range_base[rec.range_idx] + rec.line_off,
-                  rec.pred_id,
-                  rec.bf16_flops,
-                  rec.fp8_flops,
-                  rec.mme_hbm_bytes});
+          submitted_here = true;
+        }
+        scq.arbiter.publish_epoch(owned_slot, current_long_so(), configured_mons);
+      }
+
+      if (is_last) {
+        inflight_tickets.push_back(InflightTicket{
+            host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
+            std::move(keep_graph), std::move(single_kernel_ref),
+            std::move(extra_kernel_refs)});
+      } else {
+        inflight_tickets.push_back(InflightTicket{
+            host_lo, host_hi, 0u, 0u, target, ccb_pi_start,
+            keep_graph, single_kernel_ref, extra_kernel_refs});
+      }
+      if (ring_need > 0u) ring_head = host_hi;
+      if (is_last && profiler != nullptr) {
+        last_sidx = profiler->on_hw_submit(
+            target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
+            /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submitted_here,
+            &seg.work);
+        if (out_submit_idx != nullptr) *out_submit_idx = last_sidx;
+      }
+      if (need_snap) {
+        // Pass-2 instrumented predicate snapshot: copy live 256B predicate lines via EDMA
+        // before the next segment/step can reuse SRAM. Zero profiler submit recorded!
+        std::vector<bool> range_ok(sub.pred_snap_ranges.size(), false);
+        std::vector<uint32_t> range_base(sub.pred_snap_ranges.size(), 0u);
+        bool submitted_after_snap = false;
+        for (size_t ri = 0u; ri < sub.pred_snap_ranges.size(); ++ri) {
+          const auto& rng = sub.pred_snap_ranges[ri];
+          uint64_t src_va = rng.base_line.addr;
+          if (rng.base_line.is_patched()) {
+            if (!graph_raw ||
+                rng.base_line.patch_id >= graph_raw->patch_bases.size()) {
+              continue;
             }
+            src_va = static_cast<uint64_t>(
+                static_cast<int64_t>(graph_raw->patch_bases[rng.base_line.patch_id]) +
+                rng.base_line.patch_offset);
+          }
+          uint64_t dst_va = 0ull;
+          uint32_t base_idx = 0u;
+          if (!profiler->alloc_pred_snap_lines(rng.num_lines, dst_va, base_idx)) {
+            continue;
+          }
+          range_ok[ri] = true;
+          range_base[ri] = base_idx;
+          const bool is_last_rng = (ri + 1u == sub.pred_snap_ranges.size());
+          const bool snap_submit = is_last && do_submit && is_last_rng;
+          const PackedGraph snap_pg = pack_single_edma_copy(
+              AddrRef(dst_va), AddrRef(src_va),
+              static_cast<size_t>(rng.num_lines) * detail::kPredicateLineBytes,
+              dev.props().sram_base, dev.props().sram_size);
+          dispatch_eager_packed(snap_pg, {}, {}, snap_submit,
+                                /*notify_profiler=*/false, flush_cb, flush_ctx);
+          if (snap_submit) submitted_after_snap = true;
+        }
+        if (is_last && do_submit && !submitted_after_snap) {
+          submit();
+        }
+        for (const auto& rec : sub.pred_mme_ops) {
+          if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
+            pred_refs.push_back(detail::PredMmeSnapRef{
+                range_base[rec.range_idx] + rec.line_off,
+                rec.pred_id,
+                rec.bf16_flops,
+                rec.fp8_flops,
+                rec.mme_hbm_bytes});
           }
         }
       }
@@ -1549,11 +1607,26 @@ struct Stream::Impl {
 
 namespace {
 
+struct SlotLease {
+  const Device* dev = nullptr;
+  int slot = -1;
+  uint64_t token = 0;
+  ~SlotLease() noexcept {
+    if (dev && slot >= 0) {
+      (void)dev->impl().release_stream_slot(slot, token);
+    }
+  }
+  std::pair<int, uint64_t> transfer() noexcept {
+    dev = nullptr;
+    return {std::exchange(slot, -1), std::exchange(token, 0u)};
+  }
+};
+
 std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
                                                  StreamKind kind,
                                                  uint32_t index,
                                                  bool allow_internal,
-                                                 bool slot_preacquired = false,
+                                                 SlotLease* preacquired_lease = nullptr,
                                                  bool track_external = true) {
   int slot = -1;
   std::string stream_name, cg_name;
@@ -1567,10 +1640,18 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
   } else {
     dev.impl().require_open("Stream::create");
   }
-  if (!slot_preacquired) {
-    dev.impl().acquire_stream_slot(slot, stream_name.c_str());
+  if (preacquired_lease != nullptr) {
+    const auto [ps, pt] = preacquired_lease->transfer();
+    impl->owned_slot = ps;
+    impl->owned_slot_token = pt;
+  } else {
+    impl->owned_slot_token = dev.impl().acquire_stream_slot(slot, stream_name.c_str());
+    impl->owned_slot = slot;
   }
-  impl->owned_slot = slot;
+  if (kind == StreamKind::Compute) {
+    dev.impl().static_cq.active_compute_streams.fetch_add(1u, std::memory_order_acq_rel);
+    impl->compute_stream_counted = true;
+  }
   impl->queue_name = stream_name;
 
   auto& pq = dev.impl().physical_queues[static_cast<size_t>(slot)];
@@ -1752,20 +1833,18 @@ Stream::Impl& require_live(const std::shared_ptr<Stream::Impl>& p) {
 Stream StreamInternalAccess::create_internal(const Device& dev, StreamKind kind,
                                              uint32_t index, bool track_external) {
   return Stream(create_stream_impl(dev, kind, index, /*allow_internal=*/true,
-                                   /*slot_preacquired=*/false, track_external));
+                                   /*preacquired_lease=*/nullptr, track_external));
 }
 
 Stream StreamInternalAccess::create_comm_stream(const Device& dev) {
-  const int slot = dev.impl().acquire_first_free_comm_slot();
+  dev.impl().require_open("Stream::create_comm_stream");
+  const auto [slot, token] = dev.impl().acquire_first_free_comm_slot();
+  SlotLease lease{&dev, slot, token};
   const uint32_t comm_idx = static_cast<uint32_t>(slot - 6);
-  try {
-    return Stream(create_stream_impl(dev, StreamKind::Comm, comm_idx,
-                                     /*allow_internal=*/true,
-                                     /*slot_preacquired=*/true));
-  } catch (...) {
-    dev.impl().release_stream_slot(slot);
-    throw;
-  }
+  // Single ownership transfer: if create_stream_impl throws before transfer(), `lease`
+  // releases `slot` once; after transfer(), `~Stream::Impl()` releases (or faults) it once.
+  return Stream(create_stream_impl(dev, StreamKind::Comm, comm_idx,
+                                   /*allow_internal=*/true, &lease));
 }
 
 const Device& StreamInternalAccess::device(const Stream& s) {
