@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 20006u
+#define GRT_C_API_VERSION 20007u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -109,17 +109,48 @@ int32_t grt_context_create(uint32_t module_id,
 // KernelCache, SramArena, and buffer lifetime registry (for zero-copy peer frontend interop).
 int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx);
 
-// Releases one handle and closes the shared context when the final context handle drops.
-// Returns:
-//   - GRT_OK           : non-final handle released, or final handle drained cleanly (and
-//                        closed cleanly if no child handles remain).
-//   - GRT_ERR_RUNTIME  : context was faulted or drain failed, but hardware teardown was
-//                        confirmed stopped (all deferred pin callbacks ran once outside
-//                        internal locks; borrowed host memory is safe to reuse).
-//   - GRT_ERR_INFLIGHT : hardware teardown could NOT be confirmed stopped
-//                        (ClosedUnconfirmed); deferred pin callbacks were NOT invoked and
-//                        host/borrowed memory is NOT safe to free or reuse.
-// Passing NULL is a safe no-op returning GRT_OK.
+// Terminal or intermediate physical-teardown state reported by grt_context_close_v2()
+// and grt_teardown_done_fn_t (v20007+). Separates handle release, drain completion, and
+// confirmed physical Device teardown.
+typedef enum grt_context_close_state_t {
+  // Non-final context handle released; context remains open and healthy (device NOT closed).
+  GRT_CLOSE_STATE_HANDLE_RELEASED_OPEN = 1,
+  // Non-final context handle released; context is faulted or has retired host mappings
+  // pending teardown (hardware NOT yet confirmed stopped; borrowed memory NOT safe to reuse).
+  GRT_CLOSE_STATE_HANDLE_RELEASED_FAULTED = 2,
+  // Final context handle released and all in-flight work drained cleanly, but surviving
+  // child handles (e.g. grt_buffer_t) defer physical Device::close() until they are freed.
+  GRT_CLOSE_STATE_DRAINED_CHILDREN_ALIVE = 3,
+  // Final context handle released and physical Device teardown confirmed stopped cleanly.
+  GRT_CLOSE_STATE_CLOSED_CLEAN = 4,
+  // Final context handle released; context was faulted or drain failed, and physical
+  // Device teardown was confirmed stopped (retired/borrowed host memory is safe to reuse).
+  GRT_CLOSE_STATE_CLOSED_AFTER_FAULT = 5,
+  // Physical Device teardown could NOT be confirmed stopped (ClosedUnconfirmed); deferred
+  // pin callbacks were suppressed and retired/borrowed host memory is NOT safe to reuse.
+  GRT_CLOSE_STATE_CLOSED_UNCONFIRMED = 6,
+} grt_context_close_state_t;
+
+// Callback invoked exactly once outside the context lock when physical Device teardown
+// finishes for a retired borrowed host mapping (grt_host_unregister_v3).
+// `close_state` is always a terminal grt_context_close_state_t:
+//   - GRT_CLOSE_STATE_CLOSED_CLEAN / GRT_CLOSE_STATE_CLOSED_AFTER_FAULT : safe to reuse/free.
+//   - GRT_CLOSE_STATE_CLOSED_UNCONFIRMED                                : NOT safe to reuse/free.
+typedef void (*grt_teardown_done_fn_t)(void* opaque, uint32_t close_state);
+
+// Releases one handle, closes the shared context when the final handle drops, and
+// atomically reports the observed `grt_context_close_state_t` in `*out_close_state`
+// (if non-NULL). Passing NULL `ctx` is a safe no-op returning GRT_OK.
+// Return code mapping:
+//   - GRT_OK           : HANDLE_RELEASED_OPEN, DRAINED_CHILDREN_ALIVE, or CLOSED_CLEAN.
+//   - GRT_ERR_RUNTIME  : CLOSED_AFTER_FAULT (hardware confirmed stopped; safe to reuse).
+//   - GRT_ERR_INFLIGHT : HANDLE_RELEASED_FAULTED or CLOSED_UNCONFIRMED (NOT confirmed stopped).
+int32_t grt_context_close_v2(grt_context_t* ctx, uint32_t* out_close_state);
+
+// Convenience wrapper around grt_context_close_v2(ctx, NULL).
+// Note: when releasing a non-final handle of a faulted context, returns GRT_ERR_INFLIGHT
+// (never GRT_OK) so multi-holder callers cannot mistake handle release for stop proof.
+// Use grt_context_close_v2() and/or grt_host_unregister_v3() for exact stop attribution.
 int32_t grt_context_close(grt_context_t* ctx);
 
 // Convenience void wrapper around grt_context_close(); logs to stderr on GRT_ERR_INFLIGHT.
@@ -129,7 +160,13 @@ uint64_t grt_context_id(const grt_context_t* ctx);
 uint32_t grt_context_module_id(const grt_context_t* ctx);
 uint32_t grt_context_handle_count(const grt_context_t* ctx);
 
-// Reentrant per-context lock/unlock for grouping multi-op submissions + track_op atomically.
+// Reentrant per-context lock/unlock for grouping multi-op submissions atomically.
+// All ExternalPin release callbacks, zero-length direct release callbacks, and teardown
+// notifications generated while the context lock is held (at any nesting depth, including
+// calls made from C++ gaudirt::capi::ContextLock or inside grt_* functions) are queued
+// and delivered strictly after the OUTERMOST unlock releases the mutex (before that
+// outermost grt_context_unlock() or grt_* call returns). Callbacks may safely acquire the
+// context lock on the same thread or on another thread without deadlocking on ctx_mu.
 void grt_context_lock(grt_context_t* ctx);
 void grt_context_unlock(grt_context_t* ctx);
 
@@ -270,15 +307,29 @@ int32_t grt_host_register(grt_context_t* ctx,
                           grt_host_mapping_t** out_mapping);
 
 // Drains in-flight work on the owning context, unmaps caller-owned host memory, and frees
-// the `grt_host_mapping_t` handle (v20006+).
+// the `grt_host_mapping_t` handle (v20007+).
 // Returns:
-//   - GRT_OK           : mapping unmapped (or owning context already closed with confirmed
-//                        hardware stop); caller host memory is safe to free or reuse.
+//   - GRT_OK           : mapping unmapped immediately (or owning context already closed
+//                        with confirmed hardware stop). Caller host memory is safe to free
+//                        or reuse immediately; `on_done` is NOT invoked.
 //   - GRT_ERR_INFLIGHT : drain failed, context is faulted, PMMU unmap failed, or teardown
 //                        is unconfirmed; mapping was retired without unsafe unmap and caller
-//                        MUST NOT free or reuse the host memory until grt_context_close()
-//                        confirms hardware stopped (GRT_OK or GRT_ERR_RUNTIME).
-// Passing NULL is a safe no-op returning GRT_OK.
+//                        MUST NOT free or reuse host memory yet. If `on_done != NULL`, it is
+//                        guaranteed to be invoked exactly once outside the context lock
+//                        (at outermost unlock) with a terminal `grt_context_close_state_t`
+//                        once physical Device teardown completes (including
+//                        GRT_CLOSE_STATE_CLOSED_UNCONFIRMED so waiters never hang, and even
+//                        when the final context handle is closed by another thread or when
+//                        teardown had already ended as ClosedUnconfirmed).
+// Passing NULL `mapping` is a safe no-op returning GRT_OK (`on_done` not invoked).
+int32_t grt_host_unregister_v3(grt_host_mapping_t* mapping,
+                               void* done_opaque,
+                               grt_teardown_done_fn_t on_done);
+
+// Convenience wrapper around grt_host_unregister_v3(mapping, NULL, NULL) (v20006+).
+// Note: when multiple context handles exist (via grt_context_retain), prefer
+// grt_host_unregister_v3() or grt_context_close_v2() so a non-final handle release is
+// never mistaken for confirmed physical stop.
 int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping);
 
 // Legacy void wrapper around grt_host_unregister_v2(). On GRT_ERR_INFLIGHT, logs to stderr

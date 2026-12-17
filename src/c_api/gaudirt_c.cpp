@@ -76,6 +76,16 @@ void invoke_release_noexcept(grt_release_fn_t fn, void* opaque) noexcept {
   }
 }
 
+void invoke_teardown_done_noexcept(grt_teardown_done_fn_t fn,
+                                   void* opaque,
+                                   uint32_t close_state) noexcept {
+  if (!fn) return;
+  try {
+    fn(opaque, close_state);
+  } catch (...) {
+  }
+}
+
 struct HandleLink {
   HandleLink* prev = nullptr;
   HandleLink* next = nullptr;
@@ -100,6 +110,28 @@ struct HandleList {
     head.prev->next = &n;
     head.prev = &n;
     n.linked = true;
+  }
+
+  bool empty() const noexcept { return head.next == &head; }
+
+  void splice_from(HandleList& other) noexcept {
+    if (other.empty()) return;
+    HandleLink* first = other.head.next;
+    HandleLink* last = other.head.prev;
+    first->prev = head.prev;
+    last->next = &head;
+    head.prev->next = first;
+    head.prev = last;
+    other.head.prev = &other.head;
+    other.head.next = &other.head;
+  }
+
+  void* pop_front() noexcept {
+    if (empty()) return nullptr;
+    HandleLink* n = head.next;
+    void* p = n->payload;
+    unlink(*n);
+    return p;
   }
 
   static void unlink(HandleLink& n) noexcept {
@@ -251,7 +283,7 @@ struct FixedGraphRefs {
   std::vector<std::shared_ptr<GrtBufferImpl>> unique_bufs;
   std::vector<GrtBufferImpl*> read_only_ptrs;
   std::vector<GrtBufferImpl*> write_ptrs;
-  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::list<std::shared_ptr<ExternalPin>> fixed_exts;
 };
 
 struct InflightSubmission {
@@ -271,6 +303,8 @@ struct TrackedPatchSlot {
   size_t min_required_bytes = 0;
   std::shared_ptr<GrtBufferImpl> bound_buf;
   std::shared_ptr<ExternalPin> bound_ext;
+  // Pre-allocated 1-node list slot so retiring `bound_ext` into DeferredReleaseBag is O(1) noexcept.
+  std::list<std::shared_ptr<ExternalPin>> bound_ext_slot;
   bool is_write = false;
   bool touched = false;
 };
@@ -283,7 +317,7 @@ struct ActiveCaptureState {
   std::vector<std::shared_ptr<GrtBufferImpl>> fixed_write_bufs;
   std::unordered_set<const GrtBufferImpl*> fixed_read_set;
   std::unordered_set<const GrtBufferImpl*> fixed_write_set;
-  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::list<std::shared_ptr<ExternalPin>> fixed_exts;
   std::vector<RecordedLeaseDep> recorded_leases;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
   std::unordered_map<uint32_t, gaudirt::CommSliceArg> comm_slice_args;
@@ -349,77 +383,55 @@ struct PendingD2H {
   std::shared_ptr<GrtBufferImpl> keep_src_buf;
 };
 
-// Stack-scoped holder declared strictly OUTSIDE `ctx_mu` / `handles_mu` so completed,
-// aborted, or fault-retired ExternalPin callbacks and GrtBufferImpl destructors NEVER
-// execute while an internal mutex is held (eliminating std::list::clear() UB under
-// recursive ctx_mu and reentrant lock-inversion).
+struct DirectRelease {
+  void* opaque = nullptr;
+  grt_release_fn_t fn = nullptr;
+};
+
+struct TeardownWaiter {
+  void* opaque = nullptr;
+  grt_teardown_done_fn_t fn = nullptr;
+  uint32_t close_state = 0u;
+};
+
+void disarm_retired_graph(void* g) noexcept;
+void destroy_retired_graph(void* g) noexcept;
+
+// Strictly O(1), noexcept-spliceable release queue drained ONLY after the OUTERMOST
+// ctx_mu unlock (lock_depth 1 -> 0) so completed, aborted, direct, or fault-retired
+// callbacks and GrtBufferImpl destructors never run while ctx_mu is held (even under
+// nested grt_context_lock / ScopedContext / gaudirt::capi::ContextLock).
 struct DeferredReleaseBag {
   std::list<TxTicket> tx_tickets;
   std::list<PendingD2H> pending_d2h;
   std::list<InflightSubmission> inflight;
-  std::vector<std::shared_ptr<ExternalPin>> exts;
-  std::vector<std::shared_ptr<const FixedGraphRefs>> graph_refs;
-  std::vector<std::shared_ptr<GrtBufferImpl>> bufs;
+  std::list<std::shared_ptr<ExternalPin>> exts;
+  std::list<std::shared_ptr<const FixedGraphRefs>> graph_refs;
+  std::list<std::shared_ptr<GrtBufferImpl>> bufs;
+  std::list<DirectRelease> direct;
+  std::list<TeardownWaiter> teardown_waiters;
+  HandleList graphs;
 
   DeferredReleaseBag() noexcept = default;
-  DeferredReleaseBag(DeferredReleaseBag&&) noexcept = default;
-  DeferredReleaseBag& operator=(DeferredReleaseBag&&) noexcept = default;
   DeferredReleaseBag(const DeferredReleaseBag&) = delete;
   DeferredReleaseBag& operator=(const DeferredReleaseBag&) = delete;
+
+  bool empty() const noexcept {
+    return tx_tickets.empty() && pending_d2h.empty() && inflight.empty() &&
+           exts.empty() && graph_refs.empty() && bufs.empty() &&
+           direct.empty() && teardown_waiters.empty() && graphs.empty();
+  }
 
   void splice_from(DeferredReleaseBag& other) noexcept {
     tx_tickets.splice(tx_tickets.end(), other.tx_tickets);
     pending_d2h.splice(pending_d2h.end(), other.pending_d2h);
     inflight.splice(inflight.end(), other.inflight);
-    if (!other.exts.empty()) {
-      if (exts.empty()) {
-        exts.swap(other.exts);
-      } else {
-        try {
-          exts.reserve(exts.size() + other.exts.size());
-          for (auto& p : other.exts) exts.push_back(std::move(p));
-          other.exts.clear();
-        } catch (...) {
-          for (auto& p : other.exts) {
-            if (p) p->disarm();
-          }
-          other.exts.clear();
-        }
-      }
-    }
-    if (!other.graph_refs.empty()) {
-      if (graph_refs.empty()) {
-        graph_refs.swap(other.graph_refs);
-      } else {
-        try {
-          graph_refs.reserve(graph_refs.size() + other.graph_refs.size());
-          for (auto& g : other.graph_refs) graph_refs.push_back(std::move(g));
-          other.graph_refs.clear();
-        } catch (...) {
-          for (const auto& g : other.graph_refs) {
-            if (g) {
-              for (const auto& p : g->fixed_exts) {
-                if (p) p->disarm();
-              }
-            }
-          }
-          other.graph_refs.clear();
-        }
-      }
-    }
-    if (!other.bufs.empty()) {
-      if (bufs.empty()) {
-        bufs.swap(other.bufs);
-      } else {
-        try {
-          bufs.reserve(bufs.size() + other.bufs.size());
-          for (auto& b : other.bufs) bufs.push_back(std::move(b));
-          other.bufs.clear();
-        } catch (...) {
-          other.bufs.clear();
-        }
-      }
-    }
+    exts.splice(exts.end(), other.exts);
+    graph_refs.splice(graph_refs.end(), other.graph_refs);
+    bufs.splice(bufs.end(), other.bufs);
+    direct.splice(direct.end(), other.direct);
+    teardown_waiters.splice(teardown_waiters.end(), other.teardown_waiters);
+    graphs.splice_from(other.graphs);
   }
 
   void disarm_all_pins() noexcept {
@@ -451,6 +463,11 @@ struct DeferredReleaseBag {
         }
       }
     }
+    for (HandleLink* n = graphs.head.next; n != &graphs.head; n = n->next) {
+      disarm_retired_graph(n->payload);
+    }
+    // Note: teardown_waiters are NOT disarmed; they explicitly receive close_state
+    // (including GRT_CLOSE_STATE_CLOSED_UNCONFIRMED) so cross-thread waiters never hang.
   }
 
   void detach_all_buffers() noexcept {
@@ -483,35 +500,28 @@ struct DeferredReleaseBag {
   }
 
   void clear() noexcept {
+    while (void* g = graphs.pop_front()) {
+      destroy_retired_graph(g);
+    }
     tx_tickets.clear();
     pending_d2h.clear();
     inflight.clear();
     exts.clear();
     graph_refs.clear();
     bufs.clear();
+    while (!direct.empty()) {
+      const DirectRelease dr = direct.front();
+      direct.pop_front();
+      invoke_release_noexcept(dr.fn, dr.opaque);
+    }
+    while (!teardown_waiters.empty()) {
+      const TeardownWaiter tw = teardown_waiters.front();
+      teardown_waiters.pop_front();
+      invoke_teardown_done_noexcept(tw.fn, tw.opaque, tw.close_state);
+    }
   }
 
   ~DeferredReleaseBag() noexcept { clear(); }
-};
-
-// Zero-allocation stack guard for direct release_fn callbacks (e.g. bytes == 0 or idle pin)
-// invoked strictly after unlocking ctx_mu.
-struct PendingDirectRelease {
-  void* opaque = nullptr;
-  grt_release_fn_t fn = nullptr;
-  void set(void* opq, grt_release_fn_t f) noexcept {
-    opaque = opq;
-    fn = f;
-  }
-  ~PendingDirectRelease() noexcept {
-    invoke_release_noexcept(fn, opaque);
-  }
-};
-
-// Zero-allocation stack holder for a single replaced ExternalPin (e.g. set_addr_checked).
-struct PendingSinglePin {
-  std::shared_ptr<ExternalPin> pin;
-  ~PendingSinglePin() noexcept { pin.reset(); }
 };
 
 // Defined after grt_host_mapping_t / grt_graph_t / grt_comm_t.
@@ -519,22 +529,57 @@ bool teardown_context_device_locked(GrtContextImpl& c,
                                     bool faulted,
                                     DeferredReleaseBag& fault_bag) noexcept;
 
-struct GrtContextImpl {
+struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
   uint64_t context_id = 0;
   uint32_t module_id = 0;
   std::atomic<uint32_t> handle_refcount{1u};
-  // Per-context reentrant mutex serializing Stream, KernelCache, SramArena, pending DMA,
+  // Per-context reentrant mutex serializing Stream, KernelCache, SramArena, staged DMA,
   // buffer registry, and capture state across concurrent host threads.
   // Telemetry/state counters read by external caching allocators (`hbm_*`, `submit_seq`,
   // `completed_seq`, `active_capture_id`) are lock-free atomics to prevent lock inversions.
   mutable std::recursive_mutex ctx_mu;
+  // Owned exclusively by the thread currently holding `ctx_mu`. Callbacks queued into
+  // `pending_releases` are spliced out and delivered strictly when `lock_depth` drops 1 -> 0.
+  mutable uint32_t lock_depth = 0u;
+  mutable DeferredReleaseBag pending_releases;
   // Leaf mutex (below ctx_mu in canonical lock order; may wrap Device::close() during teardown)
   // guarding intrusive child-handle lists and grt_host_free_pinned vs faulted close.
   mutable std::mutex handles_mu;
   std::atomic<bool> closed{false};
   bool close_was_faulted = false;
   bool close_unconfirmed = false;
+  uint32_t terminal_close_state = 0u;
   bool any_dma_quarantined = false;
+  std::list<TeardownWaiter> teardown_waiters;
+
+  void lock_ctx() const {
+    ctx_mu.lock();
+    ++lock_depth;
+  }
+
+  void unlock_ctx_and_drain(std::shared_ptr<const GrtContextImpl> keep = {},
+                            DirectRelease extra_direct = {}) const noexcept {
+    DeferredReleaseBag to_run;
+    const bool outermost = (--lock_depth == 0u);
+    if (outermost && !pending_releases.empty()) {
+      if (!keep) keep = weak_from_this().lock();
+      to_run.splice_from(pending_releases);
+    }
+    ctx_mu.unlock();
+    if (outermost) {
+      to_run.clear();
+      if (extra_direct.fn) {
+        invoke_release_noexcept(extra_direct.fn, extra_direct.opaque);
+      }
+    }
+    // `keep` drops here after all callbacks finish.
+  }
+
+  bool is_faulted_locked() const noexcept {
+    return (dev && dev->is_faulted()) || any_dma_quarantined ||
+           !deferred_tx_tickets.empty() || !deferred_pending_d2h.empty() ||
+           !deferred_inflight.empty() || !teardown_waiters.empty();
+  }
 
   HandleList live_mappings;
   HandleList live_graphs;
@@ -592,27 +637,14 @@ struct GrtContextImpl {
   }
 
   void extract_capture_to(DeferredReleaseBag& bag) noexcept {
-    if (!capture.fixed_exts.empty()) {
-      if (bag.exts.empty()) {
-        bag.exts.swap(capture.fixed_exts);
-      } else {
-        try {
-          bag.exts.reserve(bag.exts.size() + capture.fixed_exts.size());
-          for (auto& p : capture.fixed_exts) bag.exts.push_back(std::move(p));
-          capture.fixed_exts.clear();
-        } catch (...) {
-          for (auto& p : capture.fixed_exts) {
-            if (p) p->disarm();
-          }
-          capture.fixed_exts.clear();
-        }
-      }
-    }
+    bag.exts.splice(bag.exts.end(), capture.fixed_exts);
     for (auto& kv : capture.patches) {
       if (kv.second.bound_ext) {
-        try {
-          bag.exts.push_back(std::move(kv.second.bound_ext));
-        } catch (...) {
+        if (!kv.second.bound_ext_slot.empty()) {
+          kv.second.bound_ext_slot.front() = std::move(kv.second.bound_ext);
+          bag.exts.splice(bag.exts.end(), kv.second.bound_ext_slot);
+        } else {
+          // Should never happen because bound_ext is always paired with bound_ext_slot.
           kv.second.bound_ext->disarm();
           kv.second.bound_ext.reset();
         }
@@ -641,9 +673,9 @@ struct GrtContextImpl {
 
   ~GrtContextImpl() {
     if (closed.load(std::memory_order_acquire) && !dev) {
+      pending_releases.clear();
       return;
     }
-    DeferredReleaseBag bag;
     bool sync_ok = dev && !dev->is_faulted();
     if (stream && stream->is_capturing()) {
       try {
@@ -652,27 +684,25 @@ struct GrtContextImpl {
         sync_ok = false;
       }
     }
-    extract_capture_to(bag);
+    extract_capture_to(pending_releases);
     active_capture_id.store(0ull, std::memory_order_release);
     if (sync_ok) {
       try {
-        sync(bag);
+        sync(pending_releases);
       } catch (...) {
         sync_ok = false;
       }
     }
-    const bool faulted =
-        !sync_ok || (dev && dev->is_faulted()) || any_dma_quarantined ||
-        !deferred_tx_tickets.empty() || !deferred_pending_d2h.empty() ||
-        !deferred_inflight.empty();
-    bag.tx_tickets.splice(bag.tx_tickets.end(), tx_tickets);
-    bag.pending_d2h.splice(bag.pending_d2h.end(), pending_d2h);
-    bag.inflight.splice(bag.inflight.end(), inflight);
-    bag.tx_tickets.splice(bag.tx_tickets.end(), deferred_tx_tickets);
-    bag.pending_d2h.splice(bag.pending_d2h.end(), deferred_pending_d2h);
-    bag.inflight.splice(bag.inflight.end(), deferred_inflight);
-    (void)teardown_context_device_locked(*this, faulted, bag);
-    // `bag` destructs here after `dev` is closed (and disarmed if ClosedUnconfirmed).
+    const bool faulted = !sync_ok || is_faulted_locked();
+    pending_releases.tx_tickets.splice(pending_releases.tx_tickets.end(), tx_tickets);
+    pending_releases.pending_d2h.splice(pending_releases.pending_d2h.end(), pending_d2h);
+    pending_releases.inflight.splice(pending_releases.inflight.end(), inflight);
+    pending_releases.tx_tickets.splice(pending_releases.tx_tickets.end(), deferred_tx_tickets);
+    pending_releases.pending_d2h.splice(pending_releases.pending_d2h.end(), deferred_pending_d2h);
+    pending_releases.inflight.splice(pending_releases.inflight.end(), deferred_inflight);
+    (void)teardown_context_device_locked(*this, faulted, pending_releases);
+    // Run any armed callbacks / teardown waiters now after `dev` is closed.
+    pending_releases.clear();
   }
 
   void ensure_h2d_stream() {
@@ -1214,9 +1244,47 @@ struct GrtContextImpl {
   }
 };
 
+// Canonical RAII guard for GrtContextImpl::ctx_mu. Tracks nesting depth so callbacks
+// queued into `pending_releases` (or via `defer_direct`) execute strictly after the
+// OUTERMOST unlock (lock_depth 1 -> 0) while holding a strong reference to GrtContextImpl.
+struct CtxLockGuard {
+  std::shared_ptr<const GrtContextImpl> sp;
+  const GrtContextImpl* raw = nullptr;
+  DirectRelease direct_stack{};
+
+  explicit CtxLockGuard(const std::shared_ptr<GrtContextImpl>& s)
+      : sp(s), raw(s.get()) {
+    raw->lock_ctx();
+  }
+  explicit CtxLockGuard(const std::shared_ptr<const GrtContextImpl>& s)
+      : sp(s), raw(s.get()) {
+    raw->lock_ctx();
+  }
+  explicit CtxLockGuard(const GrtContextImpl& c)
+      : sp(c.weak_from_this().lock()), raw(&c) {
+    raw->lock_ctx();
+  }
+  ~CtxLockGuard() noexcept {
+    if (raw) {
+      raw->unlock_ctx_and_drain(std::move(sp), direct_stack);
+    }
+  }
+  void defer_direct(void* opaque, grt_release_fn_t fn) {
+    if (!fn) return;
+    if (raw->lock_depth == 1u && !direct_stack.fn) {
+      direct_stack = DirectRelease{opaque, fn};
+    } else {
+      raw->pending_releases.direct.push_back(DirectRelease{opaque, fn});
+    }
+  }
+  DeferredReleaseBag& bag() const noexcept { return raw->pending_releases; }
+  CtxLockGuard(const CtxLockGuard&) = delete;
+  CtxLockGuard& operator=(const CtxLockGuard&) = delete;
+};
+
 GrtBufferImpl::~GrtBufferImpl() {
   if (auto sp = owner_weak.lock()) {
-    std::lock_guard<std::recursive_mutex> lk(sp->ctx_mu);
+    CtxLockGuard lk(sp);
     sp->unregister_buffer(base_addr, size, this);
     if (!sp->closed.load(std::memory_order_acquire) && sp->dev && sp->dev->is_faulted() && buf) {
       sp->dev->retire(std::move(buf));
@@ -1243,6 +1311,9 @@ struct grt_host_mapping_t {
   bool owned_buf = false;
   gaudirt::HostBuffer owned;
   gaudirt::HostMapping borrowed;
+  // Pre-allocated 1-node list slot (in grt_host_register) so arming a teardown waiter
+  // in grt_host_unregister_v3 on GRT_ERR_INFLIGHT is strictly O(1), zero-alloc, noexcept.
+  std::list<TeardownWaiter> waiter_node;
 };
 
 struct grt_lease_t {
@@ -1255,8 +1326,8 @@ struct grt_lease_t {
       state->alive.store(false, std::memory_order_release);
     }
     if (owner && state) {
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+      CtxLockGuard lk(owner);
+      auto& bag = lk.bag();
       if (!owner->closed.load(std::memory_order_acquire)) {
         if (state->addr != 0ull && state->bytes > 0u) {
           try {
@@ -1285,6 +1356,25 @@ struct grt_graph_t {
   bool uses_oob_flag = false;
 };
 
+namespace {
+void disarm_retired_graph(void* ptr) noexcept {
+  auto* g = static_cast<grt_graph_t*>(ptr);
+  if (!g) return;
+  if (g->fixed_refs) {
+    for (const auto& p : g->fixed_refs->fixed_exts) {
+      if (p) p->disarm();
+    }
+  }
+  for (auto& kv : g->patches) {
+    if (kv.second.bound_ext) kv.second.bound_ext->disarm();
+  }
+}
+
+void destroy_retired_graph(void* ptr) noexcept {
+  delete static_cast<grt_graph_t*>(ptr);
+}
+}  // namespace
+
 struct grt_event_t {
   std::shared_ptr<GrtContextImpl> owner;
   gaudirt::Event ev;
@@ -1309,8 +1399,8 @@ struct grt_comm_t {
     auto o = std::move(owner);
     std::shared_ptr<gaudirt::Comm> c_sp;
     if (o) {
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(o->ctx_mu);
+      CtxLockGuard lk(o);
+      auto& bag = lk.bag();
       if (!o->closed.load(std::memory_order_acquire)) {
         try {
           o->sync(bag);
@@ -1407,25 +1497,50 @@ bool teardown_context_device_locked(GrtContextImpl& c,
     c.dev.reset();
   }
   c.close_unconfirmed = !hw_stopped;
+  const uint32_t term_state =
+      hw_stopped ? (faulted ? static_cast<uint32_t>(GRT_CLOSE_STATE_CLOSED_AFTER_FAULT)
+                            : static_cast<uint32_t>(GRT_CLOSE_STATE_CLOSED_CLEAN))
+                 : static_cast<uint32_t>(GRT_CLOSE_STATE_CLOSED_UNCONFIRMED);
+  c.terminal_close_state = term_state;
+  for (auto& w : c.teardown_waiters) {
+    w.close_state = term_state;
+  }
+  fault_bag.teardown_waiters.splice(fault_bag.teardown_waiters.end(), c.teardown_waiters);
   if (!hw_stopped) {
     fault_bag.disarm_all_pins();
+    if (&fault_bag != &c.pending_releases) {
+      c.pending_releases.disarm_all_pins();
+    }
   }
   return hw_stopped;
 }
 
-int32_t close_context_impl(const std::shared_ptr<GrtContextImpl>& sp) noexcept {
-  DeferredReleaseBag bag;
-  DeferredReleaseBag fault_bag;
+int32_t close_state_to_status(uint32_t st) noexcept {
+  switch (st) {
+    case GRT_CLOSE_STATE_HANDLE_RELEASED_OPEN:
+    case GRT_CLOSE_STATE_DRAINED_CHILDREN_ALIVE:
+    case GRT_CLOSE_STATE_CLOSED_CLEAN:
+      return GRT_OK;
+    case GRT_CLOSE_STATE_CLOSED_AFTER_FAULT:
+      return GRT_ERR_RUNTIME;
+    case GRT_CLOSE_STATE_HANDLE_RELEASED_FAULTED:
+    case GRT_CLOSE_STATE_CLOSED_UNCONFIRMED:
+    default:
+      return GRT_ERR_INFLIGHT;
+  }
+}
+
+int32_t close_context_impl(const std::shared_ptr<GrtContextImpl>& sp,
+                           uint32_t* out_close_state) noexcept {
   bool need_fault_close = false;
   bool already_closed = false;
-  bool already_unconfirmed = false;
-  bool already_faulted = false;
+  uint32_t term_state = 0u;
   {
-    std::lock_guard<std::recursive_mutex> lk(sp->ctx_mu);
+    CtxLockGuard lk(sp);
+    auto& bag = lk.bag();
     if (sp->closed.load(std::memory_order_acquire)) {
       already_closed = true;
-      already_unconfirmed = sp->close_unconfirmed;
-      already_faulted = sp->close_was_faulted;
+      term_state = sp->terminal_close_state;
     } else {
       bool sync_ok = sp->dev && !sp->dev->is_faulted();
       if (sp->stream && sp->stream->is_capturing()) {
@@ -1448,55 +1563,57 @@ int32_t close_context_impl(const std::shared_ptr<GrtContextImpl>& sp) noexcept {
           sync_ok = false;
         }
       }
-      need_fault_close =
-          !sync_ok || (sp->dev && sp->dev->is_faulted()) || sp->any_dma_quarantined ||
-          !sp->deferred_tx_tickets.empty() || !sp->deferred_pending_d2h.empty() ||
-          !sp->deferred_inflight.empty();
+      need_fault_close = !sync_ok || sp->is_faulted_locked();
       if (need_fault_close) {
-        fault_bag.splice_from(bag);
-        fault_bag.tx_tickets.splice(fault_bag.tx_tickets.end(), sp->tx_tickets);
-        fault_bag.pending_d2h.splice(fault_bag.pending_d2h.end(), sp->pending_d2h);
-        fault_bag.inflight.splice(fault_bag.inflight.end(), sp->inflight);
-        fault_bag.tx_tickets.splice(fault_bag.tx_tickets.end(), sp->deferred_tx_tickets);
-        fault_bag.pending_d2h.splice(fault_bag.pending_d2h.end(), sp->deferred_pending_d2h);
-        fault_bag.inflight.splice(fault_bag.inflight.end(), sp->deferred_inflight);
-        const bool hw_ok = teardown_context_device_locked(*sp, /*faulted=*/true, fault_bag);
-        if (!hw_ok) {
-          set_last_error("grt_context_close: faulted teardown could not confirm hardware stopped; "
-                         "deferred callbacks suppressed and host memory is NOT safe to reuse");
-          return GRT_ERR_INFLIGHT;
-        }
-        if (g_last_error[0] == '\0') {
-          set_last_error("grt_context_close: context was faulted; hardware teardown confirmed stopped");
-        }
-        return GRT_ERR_RUNTIME;
+        bag.tx_tickets.splice(bag.tx_tickets.end(), sp->tx_tickets);
+        bag.pending_d2h.splice(bag.pending_d2h.end(), sp->pending_d2h);
+        bag.inflight.splice(bag.inflight.end(), sp->inflight);
+        bag.tx_tickets.splice(bag.tx_tickets.end(), sp->deferred_tx_tickets);
+        bag.pending_d2h.splice(bag.pending_d2h.end(), sp->deferred_pending_d2h);
+        bag.inflight.splice(bag.inflight.end(), sp->deferred_inflight);
+        (void)teardown_context_device_locked(*sp, /*faulted=*/true, bag);
+        term_state = sp->terminal_close_state;
       }
     }
+    // `lk` drops here: if outermost (lock_depth 1 -> 0), all armed callbacks and
+    // teardown_waiters run strictly outside ctx_mu!
   }
-  if (already_closed) {
-    if (already_unconfirmed) return GRT_ERR_INFLIGHT;
-    if (already_faulted) return GRT_ERR_RUNTIME;
-    return GRT_OK;
-  }
-  // Healthy path: run all completed ExternalPin callbacks strictly outside ctx_mu first so
-  // pins holding child handles (e.g. grt_host_mapping_t) drop their owner reference.
-  bag.clear();
-
-  // If no external child handles remain, close Device now so GRT_ERR_INFLIGHT is reported
-  // immediately if hlthunk_close/HblTransport teardown fails on a healthy context.
-  // If child handles remain (e.g. caller intentionally kept a buffer handle past destroy),
-  // Device closes when the last child handle drops in ~GrtContextImpl().
-  std::lock_guard<std::recursive_mutex> lk(sp->ctx_mu);
-  if (!sp->closed.load(std::memory_order_acquire) && sp.use_count() == 1 &&
-      sp->handle_refcount.load(std::memory_order_acquire) == 0u) {
-    DeferredReleaseBag empty_bag;
-    const bool hw_ok = teardown_context_device_locked(*sp, /*faulted=*/false, empty_bag);
-    if (!hw_ok) {
-      set_last_error("grt_context_close: device teardown could not confirm hardware stopped");
+  if (already_closed || need_fault_close) {
+    if (out_close_state) *out_close_state = term_state;
+    if (term_state == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED) {
+      set_last_error("grt_context_close: faulted teardown could not confirm hardware stopped; "
+                     "deferred callbacks suppressed and host memory is NOT safe to reuse");
       return GRT_ERR_INFLIGHT;
     }
+    if (term_state == GRT_CLOSE_STATE_CLOSED_AFTER_FAULT) {
+      if (g_last_error[0] == '\0') {
+        set_last_error("grt_context_close: context was faulted; hardware teardown confirmed stopped");
+      }
+      return GRT_ERR_RUNTIME;
+    }
+    return GRT_OK;
   }
-  return GRT_OK;
+
+  // Healthy path: completed ExternalPin callbacks have already executed if outermost.
+  // If no external child handles remain, close Device now so GRT_ERR_INFLIGHT is reported
+  // immediately if hlthunk_close/HblTransport teardown fails on a healthy context.
+  uint32_t final_state = GRT_CLOSE_STATE_DRAINED_CHILDREN_ALIVE;
+  {
+    CtxLockGuard lk(sp);
+    if (sp->closed.load(std::memory_order_acquire)) {
+      final_state = sp->terminal_close_state;
+    } else if (sp.use_count() == 2 &&  // local `sp` + `lk.sp`
+               sp->handle_refcount.load(std::memory_order_acquire) == 0u) {
+      (void)teardown_context_device_locked(*sp, /*faulted=*/false, lk.bag());
+      final_state = sp->terminal_close_state;
+    }
+  }
+  if (out_close_state) *out_close_state = final_state;
+  if (final_state == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED) {
+    set_last_error("grt_context_close: device teardown could not confirm hardware stopped");
+    return GRT_ERR_INFLIGHT;
+  }
+  return close_state_to_status(final_state);
 }
 
 }  // namespace
@@ -1518,14 +1635,15 @@ GrtContextImpl& require_ctx(grt_context_t* ctx, const char* fn) {
 
 ContextLock::ContextLock(grt_context_t* ctx) {
   auto& c = require_ctx(ctx, "gaudirt::capi::ContextLock");
-  c.ctx_mu.lock();
-  mu_ = &c.ctx_mu;
+  c.lock_ctx();
+  mu_ = &c;
 }
 
 ContextLock::~ContextLock() noexcept {
   if (mu_) {
-    static_cast<std::recursive_mutex*>(mu_)->unlock();
+    auto* c = static_cast<GrtContextImpl*>(mu_);
     mu_ = nullptr;
+    c->unlock_ctx_and_drain();
   }
 }
 
@@ -1535,7 +1653,9 @@ ContextLock::ContextLock(ContextLock&& other) noexcept
 ContextLock& ContextLock::operator=(ContextLock&& other) noexcept {
   if (this != &other) {
     if (mu_) {
-      static_cast<std::recursive_mutex*>(mu_)->unlock();
+      auto* c = static_cast<GrtContextImpl*>(mu_);
+      mu_ = nullptr;
+      c->unlock_ctx_and_drain();
     }
     mu_ = std::exchange(other.mu_, nullptr);
   }
@@ -1571,8 +1691,8 @@ Event record_submission(grt_context_t* ctx,
                         const std::vector<uint64_t>& write_addrs,
                         std::vector<Buffer> temp_bufs) {
   auto& c = require_ctx(ctx, "gaudirt::capi::record_submission");
-  DeferredReleaseBag bag;
-  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  CtxLockGuard lk(c);
+  auto& bag = lk.bag();
   c.require_open("gaudirt::capi::record_submission");
   return c.record_submission(read_addrs, write_addrs, bag, std::move(temp_bufs));
 }
@@ -1582,8 +1702,8 @@ void track_op(grt_context_t* ctx,
               const std::vector<grt_operand_span_t>& write_spans,
               size_t op_sram_bytes) {
   auto& c = require_ctx(ctx, "gaudirt::capi::track_op");
-  DeferredReleaseBag bag;
-  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  CtxLockGuard lk(c);
+  auto& bag = lk.bag();
   c.track_op_operands(read_spans.data(), read_spans.size(),
                       write_spans.data(), write_spans.size(),
                       op_sram_bytes, bag);
@@ -1591,16 +1711,16 @@ void track_op(grt_context_t* ctx,
 
 void wait_for_host_write(grt_context_t* ctx, uint64_t addr, size_t bytes) {
   auto& c = require_ctx(ctx, "gaudirt::capi::wait_for_host_write");
-  DeferredReleaseBag bag;
-  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  CtxLockGuard lk(c);
+  auto& bag = lk.bag();
   c.require_open("gaudirt::capi::wait_for_host_write");
   c.wait_for_host_write(addr, bytes, bag);
 }
 
 void wait_for_readback(grt_context_t* ctx, uint64_t addr, size_t bytes) {
   auto& c = require_ctx(ctx, "gaudirt::capi::wait_for_readback");
-  DeferredReleaseBag bag;
-  std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+  CtxLockGuard lk(c);
+  auto& bag = lk.bag();
   c.require_open("gaudirt::capi::wait_for_readback");
   c.wait_for_readback(addr, bytes, bag);
 }
@@ -1733,23 +1853,48 @@ int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx) {
   }
 }
 
-int32_t grt_context_close(grt_context_t* ctx) {
+int32_t grt_context_close_v2(grt_context_t* ctx, uint32_t* out_close_state) {
   clear_last_error();
+  if (out_close_state) *out_close_state = 0u;
   if (!ctx) return GRT_OK;
   auto sp = std::move(ctx->impl);
   delete ctx;
   if (!sp) return GRT_OK;
   const uint32_t prev = sp->handle_refcount.fetch_sub(1u, std::memory_order_acq_rel);
   if (prev != 1u) {
-    return GRT_OK;
+    uint32_t st = GRT_CLOSE_STATE_HANDLE_RELEASED_OPEN;
+    {
+      CtxLockGuard lk(sp);
+      if (sp->closed.load(std::memory_order_acquire)) {
+        st = sp->terminal_close_state;
+      } else if (sp->is_faulted_locked()) {
+        st = GRT_CLOSE_STATE_HANDLE_RELEASED_FAULTED;
+      }
+    }
+    if (out_close_state) *out_close_state = st;
+    if (st == GRT_CLOSE_STATE_HANDLE_RELEASED_FAULTED) {
+      set_last_error("grt_context_close: released non-final handle of a faulted context; "
+                     "hardware is NOT yet confirmed stopped");
+    } else if (st == GRT_CLOSE_STATE_CLOSED_UNCONFIRMED) {
+      set_last_error("grt_context_close: hardware teardown could not be confirmed stopped");
+    } else if (st == GRT_CLOSE_STATE_CLOSED_AFTER_FAULT) {
+      set_last_error("grt_context_close: context was faulted; hardware teardown confirmed stopped");
+    }
+    return close_state_to_status(st);
   }
-  const int32_t rc = close_context_impl(sp);
+  uint32_t st = 0u;
+  const int32_t rc = close_context_impl(sp, &st);
+  if (out_close_state) *out_close_state = st;
   if (rc == GRT_ERR_RUNTIME && g_last_error[0] == '\0') {
     set_last_error("grt_context_close: context was faulted; hardware teardown confirmed stopped");
   } else if (rc == GRT_ERR_INFLIGHT && g_last_error[0] == '\0') {
     set_last_error("grt_context_close: hardware teardown could not be confirmed stopped");
   }
   return rc;
+}
+
+int32_t grt_context_close(grt_context_t* ctx) {
+  return grt_context_close_v2(ctx, nullptr);
 }
 
 void grt_context_destroy(grt_context_t* ctx) {
@@ -1778,13 +1923,15 @@ uint32_t grt_context_handle_count(const grt_context_t* ctx) {
 
 void grt_context_lock(grt_context_t* ctx) {
   if (ctx && ctx->impl) {
-    ctx->impl->ctx_mu.lock();
+    ctx->impl->lock_ctx();
   }
 }
 
 void grt_context_unlock(grt_context_t* ctx) {
   if (ctx && ctx->impl) {
-    ctx->impl->ctx_mu.unlock();
+    // Keep GrtContextImpl alive across callbacks fired after the outermost unlock.
+    auto keep = ctx->impl;
+    keep->unlock_ctx_and_drain(keep);
   }
 }
 
@@ -1795,8 +1942,8 @@ int32_t grt_context_sync(grt_context_t* ctx) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     ctx->impl->sync(bag);
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -1816,7 +1963,7 @@ int32_t grt_context_check_and_clear_oob(grt_context_t* ctx) {
     return GRT_OK;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_context_check_and_clear_oob");
     if (c.stream->is_capturing()) {
       return GRT_OK;
@@ -1848,7 +1995,7 @@ int32_t grt_context_check_and_clear_oob(grt_context_t* ctx) {
 
 uint64_t grt_context_sram_base_addr(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   return ctx->impl->sram.base();
 }
 
@@ -1860,8 +2007,8 @@ uint64_t grt_context_poll_completed_seq(grt_context_t* ctx) {
   clear_last_error();
   if (!ctx || !ctx->impl) return 0ull;
   try {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     if (!ctx->impl->closed.load(std::memory_order_acquire)) {
       ctx->impl->reap_all_nonblocking(bag);
     }
@@ -1879,7 +2026,7 @@ uint64_t grt_context_sram_capacity(const grt_context_t* ctx) {
 
 uint64_t grt_context_sram_used(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   return static_cast<uint64_t>(ctx->impl->sram.used());
 }
 
@@ -1889,7 +2036,7 @@ int32_t grt_sram_mark(const grt_context_t* ctx, size_t* out_mark) {
     set_last_error("grt_sram_mark: null argument");
     return GRT_ERR_INVALID_ARG;
   }
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   *out_mark = ctx->impl->sram.mark();
   return GRT_OK;
 }
@@ -1901,7 +2048,7 @@ int32_t grt_sram_restore(grt_context_t* ctx, size_t mark) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     ctx->impl->sram.restore(mark);
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -1922,8 +2069,8 @@ int32_t grt_sram_prefetch(grt_context_t* ctx,
   *out_sram_addr = 0ull;
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_sram_prefetch");
     const size_t eff_align = (alignment == 0u) ? 256u : alignment;
     const gaudirt::AddrRef src_ref(
@@ -1964,8 +2111,8 @@ int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     ctx->impl->require_open("grt_context_hbm_mem_info");
     ctx->impl->reap_completed(bag);
     uint64_t free_b = 0ull, total_b = 0ull;
@@ -1987,7 +2134,7 @@ int32_t grt_context_is_capturing(const grt_context_t* ctx) {
 
 int32_t grt_context_is_eager_batching(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   return (ctx->impl->stream && ctx->impl->stream->is_eager_batching()) ? 1 : 0;
 }
 
@@ -1999,13 +2146,13 @@ uint64_t grt_context_capture_id(const grt_context_t* ctx) {
 
 uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   return ctx->impl->stream ? static_cast<uint64_t>(ctx->impl->stream->captured_tpc_ops()) : 0ull;
 }
 
 uint64_t grt_context_captured_mme_ops(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
   return ctx->impl->stream ? static_cast<uint64_t>(ctx->impl->stream->captured_mme_ops()) : 0ull;
 }
 
@@ -2020,8 +2167,7 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    PendingDirectRelease direct;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     c.require_open("grt_context_pin_external");
     if (expected_capture_id != 0ull) {
       if (!c.stream->is_capturing() || c.capture.capture_id != expected_capture_id) {
@@ -2038,7 +2184,7 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
           "grt_context_pin_external: context is capturing; pass active capture_id");
     }
     if (c.inflight.empty()) {
-      direct.set(opaque, release_fn);
+      lk.defer_direct(opaque, release_fn);
       return GRT_OK;
     }
     auto pin = std::make_shared<ExternalPin>(nullptr, nullptr);
@@ -2066,8 +2212,8 @@ int32_t grt_context_track_op(grt_context_t* ctx,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     ctx->impl->track_op_operands(
         read_spans, num_reads, write_spans, num_writes, op_sram_bytes, bag);
     return GRT_OK;
@@ -2088,8 +2234,8 @@ int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_bu
       throw std::invalid_argument("grt_buffer_alloc: bytes must be > 0");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_buffer_alloc");
     c.reap_completed(bag);
     auto bimpl = std::make_shared<GrtBufferImpl>(ctx->impl, c.dev->alloc_hbm(bytes));
@@ -2111,8 +2257,8 @@ void grt_buffer_free(grt_buffer_t* buf) {
   if (!buf) return;
   auto owner = buf->owner;
   if (owner) {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+    CtxLockGuard lk(owner);
+    auto& bag = lk.bag();
     delete buf;
     if (!owner->closed.load(std::memory_order_acquire)) {
       try {
@@ -2142,8 +2288,8 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+      CtxLockGuard lk(c);
+      auto& bag = lk.bag();
       c.require_open("grt_copy_h2d");
       if (c.stream->is_capturing()) {
         throw std::runtime_error(
@@ -2171,8 +2317,8 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+      CtxLockGuard lk(c);
+      auto& bag = lk.bag();
       c.require_open("grt_copy_d2h");
       if (c.stream->is_capturing()) {
         throw std::runtime_error(
@@ -2201,8 +2347,8 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
     if (bytes == 0u) return GRT_OK;
     const grt_h2d_copy_desc_t desc{dst_addr, src, bytes};
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.submit_staged_h2d_batch_locked(&desc, 1u, bag, "grt_copy_h2d_async");
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -2220,8 +2366,8 @@ int32_t grt_copy_h2d_batch_async(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.submit_staged_h2d_batch_locked(descs, count, bag, "grt_copy_h2d_batch_async");
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -2242,15 +2388,14 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    PendingDirectRelease direct;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     c.require_open("grt_copy_d2h_async");
     if (c.stream->is_capturing()) {
       throw std::runtime_error(
           "grt_copy_d2h_async: device-to-host PDMA readback is not allowed during active Stream Capture");
     }
     if (bytes == 0u) {
-      direct.set(dst_pin_opaque, dst_pin_release_fn);
+      lk.defer_direct(dst_pin_opaque, dst_pin_release_fn);
       return GRT_OK;
     }
     throw UnsupportedError(
@@ -2270,8 +2415,8 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
   try {
     if (bytes > 0u) {
       auto& c = *ctx->impl;
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+      CtxLockGuard lk(c);
+      auto& bag = lk.bag();
       c.require_open("grt_memset_u32");
       if (c.stream->is_capturing()) {
         throw std::runtime_error(
@@ -2306,8 +2451,8 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
           "grt_copy_d2d: overlapping distinct source and destination ranges are not supported");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_copy_d2d");
     if (c.has_active_lease_overlap(dst_addr, bytes)) {
       throw std::invalid_argument(
@@ -2371,6 +2516,7 @@ int32_t grt_host_register(grt_context_t* ctx,
     auto handle = std::make_unique<grt_host_mapping_t>();
     handle->owner = ctx->impl;
     handle->owned_buf = false;
+    handle->waiter_node.emplace_back();
     handle->borrowed = std::move(mapping);
     c.live_mappings.push_back(handle->link, handle.get());
     *out_dev_addr = dev_va;
@@ -2381,22 +2527,40 @@ int32_t grt_host_register(grt_context_t* ctx,
   }
 }
 
-int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
+int32_t grt_host_unregister_v3(grt_host_mapping_t* mapping,
+                               void* done_opaque,
+                               grt_teardown_done_fn_t on_done) {
   clear_last_error();
   if (!mapping) return GRT_OK;
   auto owner = std::move(mapping->owner);
   int32_t rc = GRT_OK;
   if (owner) {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+    CtxLockGuard lk(owner);
+    auto& bag = lk.bag();
+    auto arm_waiter = [&](std::list<TeardownWaiter>& dst, uint32_t st) noexcept {
+      if (!on_done) return;
+      if (mapping->waiter_node.empty()) {
+        // Fallback only for mappings created outside grt_host_register.
+        try {
+          dst.push_back(TeardownWaiter{done_opaque, on_done, st});
+        } catch (...) {
+          std::fprintf(stderr,
+                       "[GaudiRT ERROR] grt_host_unregister_v3: OOM arming teardown waiter\n");
+        }
+        return;
+      }
+      mapping->waiter_node.front() = TeardownWaiter{done_opaque, on_done, st};
+      dst.splice(dst.end(), mapping->waiter_node);
+    };
     if (owner->closed.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> hlk(owner->handles_mu);
       HandleList::unlink(mapping->link);
       mapping->borrowed.reset();
       mapping->owned.reset();
       if (owner->close_unconfirmed) {
-        set_last_error("grt_host_unregister_v2: owning context teardown was unconfirmed; "
+        set_last_error("grt_host_unregister_v3: owning context teardown was unconfirmed; "
                        "host memory is NOT safe to free or reuse");
+        arm_waiter(bag.teardown_waiters, GRT_CLOSE_STATE_CLOSED_UNCONFIRMED);
         rc = GRT_ERR_INFLIGHT;
       }
     } else {
@@ -2408,7 +2572,7 @@ int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
           set_last_error(e.what());
           sync_ok = false;
         } catch (...) {
-          set_last_error("grt_host_unregister_v2: context sync failed");
+          set_last_error("grt_host_unregister_v3: context sync failed");
           sync_ok = false;
         }
       }
@@ -2425,8 +2589,9 @@ int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
         }
         if (g_last_error[0] == '\0') {
           set_last_error(
-              "grt_host_unregister_v2: device is faulted; mapping retired until confirmed close");
+              "grt_host_unregister_v3: device is faulted; mapping retired until confirmed close");
         }
+        arm_waiter(owner->teardown_waiters, 0u);
         rc = GRT_ERR_INFLIGHT;
       } else {
         const bool had_dev = (owner->dev != nullptr);
@@ -2434,7 +2599,8 @@ int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
         mapping->owned.reset();
         if (had_dev && owner->dev->is_faulted()) {
           set_last_error(
-              "grt_host_unregister_v2: PMMU unmap failed; host memory is NOT safe to free or reuse");
+              "grt_host_unregister_v3: PMMU unmap failed; host memory is NOT safe to free or reuse");
+          arm_waiter(owner->teardown_waiters, 0u);
           rc = GRT_ERR_INFLIGHT;
         }
       }
@@ -2445,6 +2611,10 @@ int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
   }
   delete mapping;
   return rc;
+}
+
+int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
+  return grt_host_unregister_v3(mapping, nullptr, nullptr);
 }
 
 void grt_host_unregister(grt_host_mapping_t* mapping) {
@@ -2554,9 +2724,8 @@ int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    PendingDirectRelease direct;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     c.require_open(api_name);
     if (c.stream->is_capturing()) {
       throw std::runtime_error(
@@ -2573,7 +2742,7 @@ int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
       }
     }
     if (bytes == 0u) {
-      direct.set(src_pin_opaque, src_pin_release_fn);
+      lk.defer_direct(src_pin_opaque, src_pin_release_fn);
       return GRT_OK;
     }
 
@@ -2673,9 +2842,8 @@ int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    PendingDirectRelease direct;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(ctx->impl);
+    auto& bag = lk.bag();
     c.require_open(api_name);
     if (c.stream->is_capturing()) {
       throw std::runtime_error(
@@ -2687,7 +2855,7 @@ int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
       gaudirt::detail::validate_dma_range(src_addr, bytes, api_name);
     }
     if (bytes == 0u) {
-      direct.set(dst_pin_opaque, dst_pin_release_fn);
+      lk.defer_direct(dst_pin_opaque, dst_pin_release_fn);
       return GRT_OK;
     }
 
@@ -2826,7 +2994,7 @@ int32_t grt_lease_create(grt_context_t* ctx,
   *out_lease = nullptr;
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_lease_create");
     if (bytes > 0u && c.has_active_lease_overlap(addr, bytes)) {
       throw std::invalid_argument(
@@ -2859,7 +3027,7 @@ int32_t grt_lease_update(grt_lease_t* lease, size_t new_bytes, uint32_t bump_epo
   }
   try {
     auto& c = *lease->owner;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_lease_update");
     if (new_bytes > 0u &&
         c.has_active_lease_overlap(lease->state->addr, new_bytes, lease->state.get())) {
@@ -2892,8 +3060,8 @@ int32_t grt_lease_wait_and_copy_h2d(grt_lease_t* lease,
   }
   try {
     auto& c = *lease->owner;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_lease_wait_and_copy_h2d");
     const size_t to_drain = std::max(drain_bytes, std::max(copy_bytes, lease->state->bytes));
     if (to_drain > 0u) {
@@ -2920,7 +3088,7 @@ int32_t grt_lease_attach_to_capture(grt_context_t* ctx, grt_lease_t* lease) {
           "grt_lease_attach_to_capture: lease belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_lease_attach_to_capture");
     if (!c.stream->is_capturing()) {
       throw std::invalid_argument("grt_lease_attach_to_capture: context is not capturing");
@@ -2945,8 +3113,8 @@ int32_t grt_capture_begin(grt_context_t* ctx) {
   }
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_capture_begin");
     c.stream->begin_capture();
     c.extract_capture_to(bag);
@@ -2970,7 +3138,7 @@ int32_t grt_capture_param_addr(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_capture_param_addr");
     gaudirt::AddrRef ref = c.stream->param_addr(initial_addr);
     TrackedPatchSlot ps{};
@@ -3001,7 +3169,7 @@ int32_t grt_capture_param_srf(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_capture_param_srf");
     gaudirt::SrfArg ref = c.stream->param_srf(initial_val);
     out_slot->graph_id = ref.graph_id;
@@ -3023,7 +3191,7 @@ int32_t grt_capture_param_edma_bytes(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_capture_param_edma_bytes");
     gaudirt::EdmaBytesArg ref = c.stream->param_edma_bytes(max_bytes);
     out_slot->graph_id = ref.graph_id;
@@ -3047,8 +3215,8 @@ int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_capture_edma_copy_dynamic");
     auto to_ref = [](const grt_addr_t& a) {
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
@@ -3078,7 +3246,7 @@ int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_capture_param_comm_slices");
     gaudirt::CommSliceArg ref =
         c.stream->param_comm_slices(world_size, max_send_bytes, max_recv_bytes);
@@ -3104,7 +3272,7 @@ int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     auto it = c.capture.comm_slice_args.find(slot.patch_id);
     if (slot.patch_id == 0u || it == c.capture.comm_slice_args.end() ||
         it->second.graph_id != slot.graph_id) {
@@ -3132,7 +3300,7 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
   try {
     auto& c = *ctx->impl;
     ActiveCaptureState cap;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_capture_end");
     cap = std::move(c.capture);
     c.capture.reset();
@@ -3168,8 +3336,8 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
 
 void grt_capture_abort(grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return;
-  DeferredReleaseBag bag;
-  std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+  CtxLockGuard lk(ctx->impl);
+  auto& bag = lk.bag();
   if (ctx->impl->stream) {
     try {
       ctx->impl->stream->abort_capture();
@@ -3227,8 +3395,7 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    PendingSinglePin old_ext;
-    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    CtxLockGuard lk(graph->owner);
     graph->owner->require_open("grt_graph_set_addr_checked");
     if (param.patch_id == 0u || param.graph_id == 0ull) {
       throw std::invalid_argument("grt_graph_set_addr: param is not a valid PatchParam");
@@ -3266,8 +3433,10 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
     }
 
     std::shared_ptr<ExternalPin> new_ext;
+    std::list<std::shared_ptr<ExternalPin>> new_ext_slot;
     if (external_release_fn) {
       new_ext = std::make_shared<ExternalPin>(nullptr, nullptr);
+      new_ext_slot.emplace_back();
     }
     const gaudirt::PatchSlot slot{param.graph_id, param.patch_id};
     graph->exec.set_addr(slot, new_addr);
@@ -3275,8 +3444,12 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
     it->second.bound_bytes = buffer_bytes;
     it->second.bound_buf = std::move(managed);
     if (new_ext) new_ext->arm(external_opaque, external_release_fn);
-    old_ext.pin = std::move(it->second.bound_ext);
+    if (it->second.bound_ext) {
+      it->second.bound_ext_slot.front() = std::move(it->second.bound_ext);
+      lk.bag().exts.splice(lk.bag().exts.end(), it->second.bound_ext_slot);
+    }
     it->second.bound_ext = std::move(new_ext);
+    it->second.bound_ext_slot = std::move(new_ext_slot);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3294,7 +3467,7 @@ int32_t grt_graph_set_srf(grt_graph_t* graph, grt_patch_slot_t slot, uint32_t ne
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    CtxLockGuard lk(graph->owner);
     graph->owner->require_open("grt_graph_set_srf");
     graph->exec.set_srf(gaudirt::PatchSlot{slot.graph_id, slot.patch_id}, new_val);
     return GRT_OK;
@@ -3312,7 +3485,7 @@ int32_t grt_graph_set_edma_bytes(grt_graph_t* graph,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    CtxLockGuard lk(graph->owner);
     graph->owner->require_open("grt_graph_set_edma_bytes");
     graph->exec.set_edma_bytes(gaudirt::PatchSlot{slot.graph_id, slot.patch_id}, actual_bytes);
     return GRT_OK;
@@ -3331,7 +3504,7 @@ int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    CtxLockGuard lk(graph->owner);
     graph->owner->require_open("grt_graph_set_comm_slices");
     graph->exec.set_comm_slices(
         gaudirt::PatchSlot{slot.graph_id, slot.patch_id}, send_bytes, recv_bytes);
@@ -3343,7 +3516,7 @@ int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
 
 uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t param) {
   if (!graph || !graph->owner || param.patch_id == 0u) return 0ull;
-  std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+  CtxLockGuard lk(graph->owner);
   auto it = graph->patches.find(param.patch_id);
   if (it == graph->patches.end() || it->second.slot.graph_id != param.graph_id) return 0ull;
   return static_cast<uint64_t>(it->second.min_required_bytes);
@@ -3361,8 +3534,8 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
           "grt_graph_launch: graph belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_graph_launch");
     if (c.stream->is_capturing()) {
       throw std::runtime_error("grt_graph_launch: cannot launch GraphExec during active capture");
@@ -3443,7 +3616,7 @@ int32_t grt_stream_require_aligned(grt_context_t* ctx, grt_addr_t addr, size_t a
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     ctx->impl->require_open("grt_stream_require_aligned");
     ctx->impl->stream->require_aligned(gaudirt::capi_internal::to_addr_ref(addr), alignment);
     return GRT_OK;
@@ -3459,7 +3632,7 @@ int32_t grt_graph_set_addr_raw(grt_graph_t* graph, grt_addr_t param, uint64_t ne
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(graph->owner->ctx_mu);
+    CtxLockGuard lk(graph->owner);
     graph->owner->require_open("grt_graph_set_addr_raw");
     graph->exec.set_addr(gaudirt::PatchSlot{param.graph_id, param.patch_id}, new_addr);
     return GRT_OK;
@@ -3480,7 +3653,7 @@ int32_t grt_graph_launch_raw(grt_context_t* ctx, grt_graph_t* graph) {
           "grt_graph_launch_raw: graph belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_graph_launch_raw");
     if (c.stream->is_capturing()) {
       throw std::runtime_error(
@@ -3503,7 +3676,7 @@ int32_t grt_stream_gemm(grt_context_t* ctx, const grt_gemm_params_t* params) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     auto& st = gaudirt::capi_internal::stream_locked(ctx);
     gaudirt::GemmParams p{};
     p.addr_a = gaudirt::capi_internal::to_addr_ref(params->addr_a);
@@ -3543,7 +3716,7 @@ int32_t grt_stream_edma_copy(grt_context_t* ctx, grt_addr_t dst, grt_addr_t src,
   }
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_stream_edma_copy");
     c.stream->edma_copy(gaudirt::capi::to_addr_ref(dst), gaudirt::capi::to_addr_ref(src), bytes);
     return GRT_OK;
@@ -3559,7 +3732,7 @@ int32_t grt_stream_edma_copy_2d(grt_context_t* ctx, const grt_edma_copy_2d_param
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     auto& st = gaudirt::capi_internal::stream_locked(ctx);
     gaudirt::EdmaCopy2DParams p{};
     p.dst = gaudirt::capi_internal::to_addr_ref(params->dst);
@@ -3594,22 +3767,17 @@ int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats) 
 void grt_graph_destroy(grt_graph_t* graph) {
   if (!graph) return;
   auto owner = std::move(graph->owner);
-  DeferredReleaseBag bag;
-  std::shared_ptr<const FixedGraphRefs> fixed = std::move(graph->fixed_refs);
   if (owner) {
-    std::lock_guard<std::mutex> hlk(owner->handles_mu);
-    HandleList::unlink(graph->link);
-    graph->exec = {};
-    for (auto& kv : graph->patches) {
-      if (kv.second.bound_ext) {
-        try {
-          bag.exts.push_back(std::move(kv.second.bound_ext));
-        } catch (...) {
-          kv.second.bound_ext->disarm();
-          kv.second.bound_ext.reset();
-        }
-      }
+    CtxLockGuard lk(owner);
+    {
+      std::lock_guard<std::mutex> hlk(owner->handles_mu);
+      HandleList::unlink(graph->link);
+      graph->exec = {};
     }
+    // Defer destruction (and any fixed_refs / bound_ext release callbacks) until
+    // the outermost ctx_mu unlock via intrusive HandleLink (O(1), zero-alloc, noexcept).
+    lk.bag().graphs.push_back(graph->link, graph);
+    return;
   }
   delete graph;
 }
@@ -3669,7 +3837,7 @@ int32_t grt_comm_register_buffer(grt_comm_t* comm,
     auto owner = comm->owner;
     std::shared_ptr<gaudirt::Comm> comm_sp;
     {
-      std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+      CtxLockGuard lk(owner);
       owner->require_open("grt_comm_register_buffer");
       std::lock_guard<std::mutex> hlk(owner->handles_mu);
       comm_sp = comm->comm;
@@ -3681,7 +3849,7 @@ int32_t grt_comm_register_buffer(grt_comm_t* comm,
     // Execute OOB allgather strictly outside ctx_mu to prevent ctx_mu <-> GIL deadlock.
     comm_sp->register_buffer(dev_addr, bytes);
     {
-      std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+      CtxLockGuard lk(owner);
       owner->require_open("grt_comm_register_buffer");
       if (auto sp = owner->find_containing_buffer(dev_addr)) {
         comm->registered_bufs[dev_addr] = std::move(sp);
@@ -3701,8 +3869,8 @@ int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
+    CtxLockGuard lk(comm->owner);
+    auto& bag = lk.bag();
     comm->owner->require_open("grt_comm_unregister_buffer");
     if (!comm->comm) {
       throw std::runtime_error("grt_comm_unregister_buffer: comm is closed");
@@ -3721,7 +3889,7 @@ int32_t grt_comm_is_registered(const grt_comm_t* comm,
                                uint64_t dev_addr,
                                size_t bytes) {
   if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull || bytes == 0u) return 0;
-  std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
+  CtxLockGuard lk(comm->owner);
   return comm->comm->is_registered(dev_addr, bytes) ? 1 : 0;
 }
 
@@ -3748,8 +3916,8 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_comm_all_reduce_bf16_sum");
     comm->comm->all_reduce(*c.stream, to_ref(send_addr), to_ref(recv_addr),
                            count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
@@ -3773,7 +3941,7 @@ int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event) {
   *out_event = nullptr;
   try {
     auto& c = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_event_record_compute");
     if (c.stream->is_capturing()) {
       *out_event = new grt_event_t{ctx->impl, c.stream->record(), {}, {}};
@@ -3794,7 +3962,7 @@ int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
   }
   *out_event = nullptr;
   try {
-    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
+    CtxLockGuard lk(comm->owner);
     comm->owner->require_open("grt_event_record_comm");
     gaudirt::Event ev = comm->comm->stream().record();
     *out_event = new grt_event_t{comm->owner, std::move(ev), {}, {}};
@@ -3822,7 +3990,7 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
       if (event->d2h_ev.valid()) event->d2h_ev.sync();
       return GRT_OK;
     }
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
     c.require_open("grt_stream_wait_event");
     c.stream->wait(event->ev);
     if (!c.stream->is_capturing()) {
@@ -3842,7 +4010,7 @@ int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    std::lock_guard<std::recursive_mutex> lk(comm->owner->ctx_mu);
+    CtxLockGuard lk(comm->owner);
     comm->owner->require_open("grt_comm_wait_event");
     comm->comm->stream().wait(event->ev);
     return GRT_OK;
@@ -3862,8 +4030,8 @@ int32_t grt_event_sync(const grt_event_t* event) {
     if (event->h2d_ev.valid()) event->h2d_ev.sync();
     if (event->d2h_ev.valid()) event->d2h_ev.sync();
     if (event->owner) {
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(event->owner->ctx_mu);
+      CtxLockGuard lk(event->owner);
+      auto& bag = lk.bag();
       if (!event->owner->closed.load(std::memory_order_acquire)) {
         try {
           event->owner->reap_all_nonblocking(bag);
@@ -3888,8 +4056,8 @@ int32_t grt_event_query(const grt_event_t* event) {
     if (event->h2d_ev.valid() && !event->h2d_ev.is_complete()) return 0;
     if (event->d2h_ev.valid() && !event->d2h_ev.is_complete()) return 0;
     if (event->owner) {
-      DeferredReleaseBag bag;
-      std::lock_guard<std::recursive_mutex> lk(event->owner->ctx_mu);
+      CtxLockGuard lk(event->owner);
+      auto& bag = lk.bag();
       if (!event->owner->closed.load(std::memory_order_acquire)) {
         try {
           event->owner->reap_all_nonblocking(bag);
@@ -3927,8 +4095,8 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
           "grt_comm_all_reduce_bf16_sum_on_comm_stream: count overflows byte size");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_comm_all_reduce_bf16_sum_on_comm_stream");
     auto& comm_stream = comm->comm->stream();
     const bool ctx_cap = c.stream->is_capturing();
@@ -3999,8 +4167,8 @@ int32_t run_comm_collective(grt_comm_t* comm,
           std::string(what) + ": comm belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open(what);
     auto& target_stream = on_comm_stream ? comm->comm->stream() : *c.stream;
     const bool ctx_cap = c.stream->is_capturing();
@@ -4070,8 +4238,8 @@ int32_t run_comm_async_collective(grt_comm_t* comm,
           std::string(what) + ": comm belongs to a different native GaudiContext");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open(what);
     const bool ctx_cap = c.stream->is_capturing();
     auto to_ref = [](const grt_addr_t& a) {
@@ -4276,7 +4444,7 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = byte_counts;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4325,7 +4493,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = recv_bytes_arr;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4379,7 +4547,7 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
     const size_t* eff_send = send_bytes_arr;
     const size_t* eff_recv = recv_bytes_arr;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4478,7 +4646,7 @@ int32_t grt_comm_all_gather_v_async(grt_comm_t* comm,
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = byte_counts;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4526,7 +4694,7 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum_async(grt_comm_t* comm,
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = recv_bytes_arr;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4580,7 +4748,7 @@ int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
     const size_t* eff_send = send_bytes_arr;
     const size_t* eff_recv = recv_bytes_arr;
     if (use_slot) {
-      std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+      CtxLockGuard lk(ctx->impl);
       auto it = ctx->impl->capture.comm_slice_args.find(slice_slot.patch_id);
       if (it == ctx->impl->capture.comm_slice_args.end() ||
           it->second.graph_id != slice_slot.graph_id) {
@@ -4635,8 +4803,8 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
       throw std::invalid_argument("grt_comm_p2p_batch_async: null ops pointer");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_comm_p2p_batch_async");
     const uint32_t my_rank = comm->comm->rank();
     std::vector<gaudirt::P2pOp> cpp_ops;
@@ -4720,8 +4888,8 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
       throw std::invalid_argument("grt_comm_p2p_batch_submit: null ops pointer");
     }
     auto& c = *ctx->impl;
-    DeferredReleaseBag bag;
-    std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
+    CtxLockGuard lk(c);
+    auto& bag = lk.bag();
     c.require_open("grt_comm_p2p_batch_submit");
     const uint32_t my_rank = comm->comm->rank();
     std::vector<gaudirt::P2pOp> cpp_ops;
@@ -4836,7 +5004,7 @@ int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx) {
     // compute_stream.wait(ev_join), so lock ctx_mu only around the stream join if needed,
     // or wait on cv first, then acquire ctx_mu. Since P2pWork::wait_on waits then joins,
     // calling wait_on while holding ctx_mu is safe because p2p_progress_thread never locks ctx_mu.
-    std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
+    CtxLockGuard lk(ctx->impl);
     ctx->impl->require_open("grt_p2p_work_wait_compute");
     work->work.wait_on(*ctx->impl->stream);
     return GRT_OK;
@@ -4869,7 +5037,7 @@ int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
   }
   try {
     auto& impl = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    CtxLockGuard lk(impl);
     impl.require_open("grt_profiler_set_enabled");
     if (enabled != 0u) {
       if (!impl.profiler) {
@@ -4901,7 +5069,7 @@ int32_t grt_profiler_reset(grt_context_t* ctx) {
   }
   try {
     auto& impl = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    CtxLockGuard lk(impl);
     if (impl.profiler) {
       impl.profiler->reset();
     }
@@ -4922,7 +5090,7 @@ uint64_t grt_profiler_scope_begin(grt_context_t* ctx,
   }
   try {
     auto& impl = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    CtxLockGuard lk(impl);
     if (!impl.profiler) return 0ull;
     const auto cat = (category <= static_cast<uint32_t>(gaudirt::ProfCategory::Host))
                          ? static_cast<gaudirt::ProfCategory>(category)
@@ -4937,7 +5105,7 @@ void grt_profiler_scope_end(grt_context_t* ctx, uint64_t handle) {
   if (!ctx || !ctx->impl || handle == 0ull) return;
   try {
     auto& impl = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    CtxLockGuard lk(impl);
     if (impl.profiler) {
       impl.profiler->scope_end(handle);
     }
@@ -4953,7 +5121,7 @@ int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
   *out_json = nullptr;
   try {
     auto& impl = *ctx->impl;
-    std::lock_guard<std::recursive_mutex> lk(impl.ctx_mu);
+    CtxLockGuard lk(impl);
     std::string json;
     if (impl.profiler) {
       json = impl.profiler->export_json();

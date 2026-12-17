@@ -30,8 +30,9 @@ inline grt_addr_t from_addr_ref(const AddrRef& a) noexcept {
 }
 
 // Reentrant RAII lock serializing C++ peer-frontend accesses to `grt_context_t*`
-// (Stream, KernelCache, SramArena, pending DMA, capture/buffer registries) with
-// concurrent C API (`grt_*`) calls on the same context.
+// (Stream, KernelCache, SramArena, staged DMA, capture/buffer registries) with
+// concurrent C API (`grt_*`) calls on the same context. Deferred release callbacks
+// queued while locked execute strictly after the outermost unlock releases the mutex.
 class ContextLock {
  public:
   explicit ContextLock(grt_context_t* ctx);
