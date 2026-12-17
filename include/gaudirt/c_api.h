@@ -193,7 +193,10 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
 // ring (so caller may mutate or free `src` immediately upon return), orders the PDMA transfer
 // after prior Compute/Comm work on hardware via Sync Manager fences (zero host blocking),
 // and orders subsequent Compute/Graph/Comm operations after the transfer completes.
-// Consecutive small transfers are automatically coalesced into batched PDMA commands.
+// Consecutive small transfers (<= 4 MiB) are coalesced into batched PDMA commands and
+// flushed before the next Compute/Graph/Comm op, event record, or context sync.
+// Transfers > 4 MiB bypass the 8 MiB internal staging ring and execute synchronously
+// (use grt_copy_h2d_pinned_async for asynchronous large transfers).
 int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
 
 // Stream-ordered asynchronous device->host transfer: orders PDMA readback after prior
@@ -202,7 +205,9 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
 // completed `grt_event_query()`) for an event recorded after this call, or `grt_context_sync()`,
 // completes. If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers to GaudiRT
 // on GRT_OK and is released right after materialization (or context teardown); on error
-// ownership remains with the caller.
+// ownership remains with the caller. Small transfers (<= 2 MiB) are coalesced until the
+// next Compute/Graph/Comm op, event record, or context sync; transfers > 2 MiB execute
+// synchronously (use grt_copy_d2h_pinned_async for asynchronous large readbacks).
 int32_t grt_copy_d2h_async(grt_context_t* ctx,
                            void* dst,
                            uint64_t src_addr,
@@ -236,9 +241,11 @@ int32_t grt_host_alloc_pinned(grt_context_t* ctx,
                               uint64_t* out_dev_addr,
                               grt_host_mapping_t** out_mapping);
 
-// Releases GaudiRT-owned pinned host memory allocated by grt_host_alloc_pinned().
-// Storage pinned by grt_copy_*_pinned_async or grt_context_pin_external is kept alive
-// automatically until hardware completion, so freeing does not stall the Compute Stream.
+// Releases GaudiRT-owned pinned host memory allocated by grt_host_alloc_pinned()
+// immediately without waiting on the Compute Stream. The caller must ensure no in-flight
+// PDMA transfer still references the mapping (e.g. pass its release wrapper via
+// `src_pin_release_fn` / `dst_pin_release_fn` to grt_copy_*_pinned_async or
+// grt_context_pin_external, or synchronize the owning stream first).
 void grt_host_free_pinned(grt_host_mapping_t* mapping);
 
 // Returns 1 if the host mapping resides in Gaudi2's 2 MiB PMMU hugepage pool, else 0.

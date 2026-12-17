@@ -490,6 +490,9 @@ struct Device::Impl {
   // list on drain failure is strictly noexcept and allocation-free.
   mutable std::mutex quarantine_mu;
   mutable std::list<QuarantinedStream> quarantined_streams;
+  // Quarantined pinned staging HostBuffers whose raw host_ptr is freed ONLY after
+  // hlthunk_close(fd) in teardown_locked() (skipping hlthunk_memory_unmap, zero alloc).
+  mutable std::list<HostBuffer> quarantined_host_bufs;
 
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
@@ -529,6 +532,34 @@ struct Device::Impl {
   bool release_stream_slot(int slot, uint64_t token) const noexcept;
   void fault_stream_slot(int slot) const noexcept;
   void quarantine_stream(detail::QuarantineSlot<QuarantinedStream>& slot) const noexcept;
+  void quarantine_host_buffer(detail::QuarantineSlot<HostBuffer>& slot) const noexcept;
+
+  // Unified synchronous system-DMA staging helper (L0-05 / P0-A).
+  // Caller holds `dma_mu` and pre-allocated `qslot` before entering. On enqueue or
+  // sync() failure, faults and discards the internal sys_tx/sys_rx stream and splices
+  // `stage` (if non-empty) into `quarantined_host_bufs` with zero heap allocations.
+  template <typename Fn>
+  void run_sys_dma_staged_locked(const Device& dev, bool is_tx, HostBuffer& stage,
+                                 detail::QuarantineSlot<HostBuffer>& qslot,
+                                 Fn&& submit_fn) const {
+    Stream& ch = is_tx ? get_sys_tx(dev) : get_sys_rx(dev);
+    try {
+      submit_fn(ch);
+      ch.sync();
+    } catch (...) {
+      StreamInternalAccess::fault_and_quarantine(ch);
+      if (is_tx) {
+        sys_tx.reset();
+      } else {
+        sys_rx.reset();
+      }
+      if (stage) {
+        qslot.bundle() = std::move(stage);
+        quarantine_host_buffer(qslot);
+      }
+      throw;
+    }
+  }
 
   detail::SyncPool& sync_pool() const;
   detail::HblTransport& hbl_transport() const;

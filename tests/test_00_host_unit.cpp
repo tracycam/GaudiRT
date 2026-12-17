@@ -4226,9 +4226,48 @@ int main() {
           }
           t1.join();
           t2.join();
-          CHECK(obs_ok.load() && !saw_live_after_null);
+          CHECK(obs_ok.load() && !saw_live_after_null.load());
         }
       }
+    }
+
+    // 23. F5: run_external_pin_commit (P0-C) & QuarantineSlot post-close host-buffer release (P0-A).
+    {
+      // 23a. Fault-injection: enqueue throws -> pin unarmed, rollback called, rethrows original error.
+      int released = 0;
+      int rolled_back = 0;
+      bool armed = false;
+      bool caught_enqueue = false;
+      try {
+        detail::run_external_pin_commit(
+            armed,
+            []() { throw std::runtime_error("simulated enqueue failure"); },
+            [&]() noexcept { ++rolled_back; },
+            [](bool& p) noexcept { p = true; },
+            []() {});
+      } catch (const std::runtime_error& e) {
+        caught_enqueue = (std::string(e.what()) == "simulated enqueue failure");
+      }
+      CHECK(caught_enqueue && !armed && rolled_back == 1 && released == 0);
+
+      // 23b. Fault-injection: enqueue succeeds, post-commit reap throws -> returns normally & armed once.
+      detail::run_external_pin_commit(
+          armed,
+          []() {},
+          [&]() noexcept { ++rolled_back; },
+          [](bool& p) noexcept { p = true; },
+          []() { throw std::runtime_error("simulated reap failure"); });
+      CHECK(armed && rolled_back == 1);
+      if (armed) ++released;
+      CHECK(released == 1);
+
+      // 23c. QuarantineSlot<int> splices zero-alloc and supports deferred teardown ordering.
+      std::mutex qmu;
+      std::list<int> qlist;
+      detail::QuarantineSlot<int> slot;
+      slot.bundle() = 99;
+      slot.commit_into(qmu, qlist);
+      CHECK(qlist.size() == 1u && qlist.front() == 99);
     }
   }
 

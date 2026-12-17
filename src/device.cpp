@@ -428,6 +428,11 @@ void Device::Impl::quarantine_stream(
   slot.commit_into(quarantine_mu, quarantined_streams);
 }
 
+void Device::Impl::quarantine_host_buffer(
+    detail::QuarantineSlot<HostBuffer>& slot) const noexcept {
+  slot.commit_into(quarantine_mu, quarantined_host_bufs);
+}
+
 Stream& Device::Impl::get_sys_tx(const Device& dev) const {
   if (!sys_tx) {
     sys_tx = std::make_unique<Stream>(StreamInternalAccess::create_internal(
@@ -634,6 +639,17 @@ void Device::Impl::teardown_locked() noexcept {
     hlthunk_close(fd);
     fd = -1;
   }
+  // P0-A: Free quarantined pinned host buffers ONLY after hlthunk_close(fd) severs all
+  // device DMA/PMMU access (skipping hlthunk_memory_unmap; strictly noexcept, zero alloc).
+  {
+    std::lock_guard<std::mutex> lk(quarantine_mu);
+    for (auto& hb : quarantined_host_bufs) {
+      if (void* p = HostBufferAccess::release_raw_host_ptr_without_unmap(hb)) {
+        std::free(p);
+      }
+    }
+    quarantined_host_bufs.clear();
+  }
 }
 
 void Device::Impl::close() {
@@ -789,21 +805,22 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
   if (bytes == 0u) return;
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_h2d(dst)");
   detail::validate_host_ptr(src_host, bytes, "Device::copy_h2d(src)");
+  detail::QuarantineSlot<HostBuffer> qslot;
   if (bytes <= Impl::kPersistentDmaStageBytes) {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
     HostBuffer& stage = impl_->get_dma_stage(*this);
     std::memcpy(stage.host_ptr, src_host, bytes);
-    Stream& tx = impl_->get_sys_tx(*this);
-    tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
-    tx.sync();
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
+      tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+    });
     return;
   }
   auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
   std::memcpy(stage.host_ptr, src_host, bytes);
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  Stream& tx = impl_->get_sys_tx(*this);
-  tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
-  tx.sync();
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
+    tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+  });
 }
 
 void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
@@ -812,21 +829,22 @@ void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
   if (bytes == 0u) return;
   detail::validate_host_ptr(dst_host, bytes, "Device::copy_d2h(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2h(src)");
+  detail::QuarantineSlot<HostBuffer> qslot;
   if (bytes <= Impl::kPersistentDmaStageBytes) {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
     HostBuffer& stage = impl_->get_dma_stage(*this);
-    Stream& rx = impl_->get_sys_rx(*this);
-    rx.copy_d2h(stage.dev_addr, src_dev, bytes);
-    rx.sync();
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, qslot, [&](Stream& rx) {
+      rx.copy_d2h(stage.dev_addr, src_dev, bytes);
+    });
     std::memcpy(dst_host, stage.host_ptr, bytes);
     return;
   }
   auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
   {
     std::lock_guard<std::mutex> lk(impl_->dma_mu);
-    Stream& rx = impl_->get_sys_rx(*this);
-    rx.copy_d2h(stage.dev_addr, src_dev, bytes);
-    rx.sync();
+    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, qslot, [&](Stream& rx) {
+      rx.copy_d2h(stage.dev_addr, src_dev, bytes);
+    });
   }
   std::memcpy(dst_host, stage.host_ptr, bytes);
 }
@@ -837,10 +855,12 @@ void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {
   if (bytes == 0u) return;
   detail::validate_dma_range(dst_dev, bytes, "Device::copy_d2d(dst)");
   detail::validate_dma_range(src_dev, bytes, "Device::copy_d2d(src)");
+  HostBuffer no_stage;
+  detail::QuarantineSlot<HostBuffer> qslot;
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  Stream& tx = impl_->get_sys_tx(*this);
-  tx.copy_d2d(dst_dev, src_dev, bytes);
-  tx.sync();
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, qslot, [&](Stream& tx) {
+    tx.copy_d2d(dst_dev, src_dev, bytes);
+  });
 }
 
 void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
@@ -848,10 +868,12 @@ void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
       impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::memset_u32");
   if (bytes == 0u) return;
   validate_memset_u32_args(dst_dev, bytes, "Device::memset_u32");
+  HostBuffer no_stage;
+  detail::QuarantineSlot<HostBuffer> qslot;
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
-  Stream& tx = impl_->get_sys_tx(*this);
-  tx.memset_u32(dst_dev, value, bytes);
-  tx.sync();
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, no_stage, qslot, [&](Stream& tx) {
+    tx.memset_u32(dst_dev, value, bytes);
+  });
 }
 
 }  // namespace gaudirt

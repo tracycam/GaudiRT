@@ -1162,10 +1162,20 @@ struct Stream::Impl {
 
   void upload_hbm_ring_slice(size_t lo, size_t bytes) {
     std::atomic_thread_fence(std::memory_order_release);
-    std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
-    Stream& tx = dev.impl().get_sys_tx(dev);
-    tx.copy_h2d(hbm_ring_buf.dev_addr + lo, hbm_stage_buf.dev_addr + lo, bytes);
-    tx.sync();
+    detail::QuarantineSlot<HostBuffer> qslot;
+    try {
+      std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
+      dev.impl().run_sys_dma_staged_locked(dev, /*is_tx=*/true, hbm_stage_buf, qslot, [&](Stream& tx) {
+        tx.copy_h2d(hbm_ring_buf.dev_addr + lo, hbm_stage_buf.dev_addr + lo, bytes);
+      });
+    } catch (...) {
+      // `sys_tx` may still have an in-flight write targeting `hbm_ring_buf`; quarantine
+      // this stream after releasing `dma_mu` so `hbm_ring_buf` is never freed or replaced.
+      if (!hbm_stage_buf) {
+        quarantine_after_drain_failure();
+      }
+      throw;
+    }
   }
 
   uint64_t dispatch(const DispatchMeta& meta, bool do_submit = true,
@@ -3579,10 +3589,15 @@ void Stream::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) {
   detail::validate_dma_range(dst_dev, bytes, "Stream::copy_d2d(dst)");
   detail::validate_dma_range(src_dev, bytes, "Stream::copy_d2d(src)");
   // PDMA H2D/D2D transfers do not carry an intra-engine RAW barrier between
-  // consecutive PDMA_BATCH_TRANSFER commands; drain prior writes on this stream
-  // so chained H2D -> D2D -> D2D maintains strict CUDA-like FIFO semantics.
-  if (s.expected_target > s.completed_target) {
-    sync();
+  // consecutive PDMA_BATCH_TRANSFER commands; insert an on-device hardware Long SO
+  // self-wait (zero host blocking) so chained H2D -> D2D -> D2D stays strictly FIFO (L0-20).
+  if (s.expected_target > s.completed_target && !s.poll_target(s.expected_target)) {
+    s.require_healthy("Stream::copy_d2d");
+    s.drain_for_cg_cap(1u);
+    s.ensure_ccb_space(512u);
+    Stream::Impl::CcbTxGuard tx(s);
+    s.emit_wait_long_so(s.current_long_so(), s.hw_wait_fence_id, /*do_submit=*/false);
+    tx.commit();
   }
   detail::for_each_pdma_chunk(bytes, [&](size_t off, size_t chunk) {
     s.submit_pdma(src_dev + off, dst_dev + off, chunk,

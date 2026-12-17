@@ -8,6 +8,7 @@
 #include "gaudirt/comm.hpp"
 #include "gaudirt/profiler.hpp"
 #include "c_api/gaudirt_c_internal.hpp"
+#include "runtime_guards.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -320,6 +321,9 @@ struct GrtContextImpl {
   // `completed_seq`, `active_capture_id`) are lock-free atomics to prevent lock inversions.
   mutable std::recursive_mutex ctx_mu;
 
+  // Declared BEFORE `dev` so if any stream fails to drain in ~GrtContextImpl(), external
+  // host-buffer pin release callbacks run strictly AFTER ~Device() closes the device fd (P0-C).
+  std::vector<std::shared_ptr<ExternalPin>> deferred_pins_after_dev;
   std::unique_ptr<gaudirt::Device> dev;
   gaudirt::Stream stream;
   std::unique_ptr<gaudirt::StreamProfiler> profiler;
@@ -375,22 +379,60 @@ struct GrtContextImpl {
   }
 
   ~GrtContextImpl() {
-    try {
-      if (stream.is_capturing()) {
-        stream.abort_capture();
+    bool any_drain_failed = false;
+    auto run_drain = [&](auto&& fn) noexcept {
+      try {
+        fn();
+      } catch (...) {
+        any_drain_failed = true;
       }
-      capture.reset();
-      active_capture_id.store(0ull, std::memory_order_release);
-      flush_pending_dma();
-      stream.sync();
+    };
+    run_drain([&]() {
+      if (stream.is_capturing()) stream.abort_capture();
+    });
+    capture.reset();
+    active_capture_id.store(0ull, std::memory_order_release);
+    run_drain([&]() { flush_pending_dma(); });
+    run_drain([&]() { stream.sync(); });
+    run_drain([&]() {
       if (h2d_stream) h2d_stream->sync();
+    });
+    run_drain([&]() {
       if (d2h_stream) d2h_stream->sync();
-      flush_pending_d2h_up_to(d2h_submit_seq);
-      for (auto& sub : inflight) {
+    });
+    run_drain([&]() { flush_pending_d2h_up_to(d2h_submit_seq); });
+    for (auto& sub : inflight) {
+      run_drain([&]() {
         if (sub.ev.valid()) sub.ev.sync();
+      });
+    }
+    run_drain([&]() { GrtBufferImpl::drain_evs(last_comm_evs); });
+    if (any_drain_failed) {
+      // Retain external host-buffer pins until after `~Device()` closes the device fd.
+      try {
+        for (auto& t : tx_tickets) {
+          for (auto& p : t.keep_exts) {
+            if (p) deferred_pins_after_dev.push_back(std::move(p));
+          }
+        }
+        for (auto& p : pending_d2h) {
+          if (p.dst_pin) deferred_pins_after_dev.push_back(std::move(p.dst_pin));
+        }
+        for (auto& p : pending_d2h_batch) {
+          if (p.dst_pin) deferred_pins_after_dev.push_back(std::move(p.dst_pin));
+        }
+        for (auto& sub : inflight) {
+          for (auto& p : sub.keep_externals) {
+            if (p) deferred_pins_after_dev.push_back(std::move(p));
+          }
+          if (sub.keep_graph_refs) {
+            for (const auto& p : sub.keep_graph_refs->fixed_exts) {
+              if (p) deferred_pins_after_dev.push_back(p);
+            }
+          }
+        }
+      } catch (...) {
       }
-      GrtBufferImpl::drain_evs(last_comm_evs);
-    } catch (...) {
     }
     completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
     pending_h2d.clear();
@@ -1490,17 +1532,36 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
         throw std::invalid_argument(
             "grt_context_pin_external: expected_capture_id does not match active capture");
       }
-      c.capture.fixed_exts.push_back(std::make_shared<ExternalPin>(opaque, release_fn));
+      auto pin = std::make_shared<ExternalPin>(nullptr, nullptr);
+      gaudirt::detail::run_external_pin_commit(
+          pin,
+          [&]() { c.capture.fixed_exts.push_back(pin); },
+          []() noexcept {},
+          [&](std::shared_ptr<ExternalPin>& p) noexcept {
+            p->opaque = opaque;
+            p->release_fn = release_fn;
+          },
+          []() noexcept {});
       return GRT_OK;
     }
     if (c.stream.is_capturing()) {
       throw std::invalid_argument(
           "grt_context_pin_external: context is capturing; pass active capture_id");
     }
-    auto pin = std::make_shared<ExternalPin>(opaque, release_fn);
-    if (!c.inflight.empty()) {
-      c.inflight.back().keep_externals.push_back(std::move(pin));
+    if (c.inflight.empty()) {
+      release_fn(opaque);
+      return GRT_OK;
     }
+    auto pin = std::make_shared<ExternalPin>(nullptr, nullptr);
+    gaudirt::detail::run_external_pin_commit(
+        pin,
+        [&]() { c.inflight.back().keep_externals.push_back(pin); },
+        []() noexcept {},
+        [&](std::shared_ptr<ExternalPin>& p) noexcept {
+          p->opaque = opaque;
+          p->release_fn = release_fn;
+        },
+        []() noexcept {});
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1730,14 +1791,22 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
     const auto [lo, hi] = c.reserve_rx_ring_slice(bytes);
     auto keep_src = c.find_containing_buffer(src_addr);
     const uint64_t rseq = c.d2h_submit_seq + 1ull;
-    c.pending_d2h_batch.push_back(PendingD2HBatchEntry{
-        rseq, c.rx_ring.dev_addr + lo, src_addr, bytes, lo, hi, dst, pin_sp, std::move(keep_src)});
-    c.d2h_submit_seq = rseq;
-    if (pin_sp) {
-      pin_sp->opaque = dst_pin_opaque;
-      pin_sp->release_fn = dst_pin_release_fn;
-    }
-    c.reap_completed_d2h_nonblocking();
+    gaudirt::detail::run_external_pin_commit(
+        pin_sp,
+        [&]() {
+          c.pending_d2h_batch.push_back(PendingD2HBatchEntry{
+              rseq, c.rx_ring.dev_addr + lo, src_addr, bytes, lo, hi, dst,
+              pin_sp, std::move(keep_src)});
+        },
+        []() noexcept {},
+        [&](std::shared_ptr<ExternalPin>& p) noexcept {
+          c.d2h_submit_seq = rseq;
+          if (p) {
+            p->opaque = dst_pin_opaque;
+            p->release_fn = dst_pin_release_fn;
+          }
+        },
+        [&]() { c.reap_completed_d2h_nonblocking(); });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -1940,7 +2009,8 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
       return GRT_OK;
     }
 
-    // Pre-allocate unarmed pin so committing ownership after queuing is noexcept.
+    // Pre-allocate unarmed pin and placeholder TxTicket BEFORE issuing copy_h2d so the
+    // ownership commit point after queuing is strictly noexcept (P0-C: GRT_OK <=> committed).
     std::shared_ptr<ExternalPin> pin_sp;
     if (src_pin_release_fn) {
       pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
@@ -1948,6 +2018,26 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
 
     c.flush_pending_dma();
     c.ensure_h2d_stream();
+
+    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
+    if (auto sp = c.find_containing_buffer(dst_addr)) {
+      keep_bufs.push_back(std::move(sp));
+    }
+    std::vector<std::shared_ptr<ExternalPin>> keep_exts;
+    if (pin_sp) {
+      keep_exts.push_back(pin_sp);
+    }
+    c.tx_tickets.push_back(
+        TxTicket{0u, 0u, gaudirt::Event{}, std::move(keep_bufs), std::move(keep_exts)});
+    bool ticket_pushed = true;
+    struct TicketPopGuard {
+      std::deque<TxTicket>& q;
+      bool& armed;
+      ~TicketPopGuard() noexcept {
+        if (armed && !q.empty()) q.pop_back();
+      }
+    } pop_guard{c.tx_tickets, ticket_pushed};
+
     std::atomic_thread_fence(std::memory_order_release);
 
     // Hardware-order DmaH2D AFTER active Compute, Comm, and DmaD2H work (zero CPU blocking).
@@ -1961,26 +2051,34 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
       c.h2d_stream->wait(c.last_d2h_ev);
     }
 
-    c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes);
-    gaudirt::Event tx_ev = c.h2d_stream->record();
-    c.stream.wait(tx_ev);
-    c.last_h2d_ev = tx_ev;
-
-    std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
-    if (auto sp = c.find_containing_buffer(dst_addr)) {
-      keep_bufs.push_back(std::move(sp));
-    }
-    std::vector<std::shared_ptr<ExternalPin>> keep_exts;
-    if (pin_sp) {
-      keep_exts.push_back(pin_sp);
-    }
-    c.tx_tickets.push_back(
-        TxTicket{0u, 0u, tx_ev, std::move(keep_bufs), std::move(keep_exts)});
-    if (pin_sp) {
-      pin_sp->opaque = src_pin_opaque;
-      pin_sp->release_fn = src_pin_release_fn;
-    }
-    c.reap_tx_tickets();
+    gaudirt::Event tx_ev;
+    bool copy_enqueued = false;
+    gaudirt::detail::run_external_pin_commit(
+        pin_sp,
+        [&]() {
+          copy_enqueued = true;
+          c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes);
+          tx_ev = c.h2d_stream->record();
+          c.stream.wait(tx_ev);
+        },
+        [&]() noexcept {
+          if (copy_enqueued) {
+            try {
+              c.h2d_stream->sync();
+            } catch (...) {
+            }
+          }
+        },
+        [&](std::shared_ptr<ExternalPin>& p) noexcept {
+          c.last_h2d_ev = tx_ev;
+          c.tx_tickets.back().ev = std::move(tx_ev);
+          ticket_pushed = false;
+          if (p) {
+            p->opaque = src_pin_opaque;
+            p->release_fn = src_pin_release_fn;
+          }
+        },
+        [&]() { c.reap_tx_tickets(); });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2012,7 +2110,8 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
       return GRT_OK;
     }
 
-    // Pre-allocate unarmed pin so committing ownership after queuing is noexcept.
+    // Pre-allocate unarmed pin and placeholder PendingD2H BEFORE issuing copy_d2h so the
+    // ownership commit point after queuing is strictly noexcept (P0-C: GRT_OK <=> committed).
     std::shared_ptr<ExternalPin> pin_sp;
     if (dst_pin_release_fn) {
       pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
@@ -2020,6 +2119,19 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
 
     c.flush_pending_dma();
     c.ensure_d2h_stream();
+
+    auto keep_src = c.find_containing_buffer(src_addr);
+    const uint64_t rseq = c.d2h_submit_seq + 1ull;
+    c.pending_d2h.push_back(PendingD2H{
+        rseq, 0u, 0u, nullptr, 0u, gaudirt::Event{}, pin_sp, std::move(keep_src)});
+    bool ticket_pushed = true;
+    struct D2hPopGuard {
+      std::deque<PendingD2H>& q;
+      bool& armed;
+      ~D2hPopGuard() noexcept {
+        if (armed && !q.empty()) q.pop_back();
+      }
+    } pop_guard{c.pending_d2h, ticket_pushed};
 
     // Hardware-order DmaD2H AFTER active Compute, H2D, and Comm work (zero CPU blocking).
     c.d2h_stream->wait(c.stream.record());
@@ -2032,22 +2144,36 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
       }
     }
 
-    c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes);
-    gaudirt::Event rx_ev = c.d2h_stream->record();
-    // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_addr before RX completes.
-    c.stream.wait(rx_ev);
-    c.last_d2h_ev = rx_ev;
-
-    auto keep_src = c.find_containing_buffer(src_addr);
-    const uint64_t rseq = c.d2h_submit_seq + 1ull;
-    c.pending_d2h.push_back(PendingD2H{
-        rseq, 0u, 0u, nullptr, 0u, rx_ev, pin_sp, std::move(keep_src)});
-    c.d2h_submit_seq = rseq;
-    if (pin_sp) {
-      pin_sp->opaque = dst_pin_opaque;
-      pin_sp->release_fn = dst_pin_release_fn;
-    }
-    c.reap_completed_d2h_nonblocking();
+    gaudirt::Event rx_ev;
+    bool copy_enqueued = false;
+    gaudirt::detail::run_external_pin_commit(
+        pin_sp,
+        [&]() {
+          copy_enqueued = true;
+          c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes);
+          rx_ev = c.d2h_stream->record();
+          // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_addr before RX completes.
+          c.stream.wait(rx_ev);
+        },
+        [&]() noexcept {
+          if (copy_enqueued) {
+            try {
+              c.d2h_stream->sync();
+            } catch (...) {
+            }
+          }
+        },
+        [&](std::shared_ptr<ExternalPin>& p) noexcept {
+          c.last_d2h_ev = rx_ev;
+          c.pending_d2h.back().ev = std::move(rx_ev);
+          c.d2h_submit_seq = rseq;
+          ticket_pushed = false;
+          if (p) {
+            p->opaque = dst_pin_opaque;
+            p->release_fn = dst_pin_release_fn;
+          }
+        },
+        [&]() { c.reap_completed_d2h_nonblocking(); });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -2479,15 +2605,26 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
       }
     }
 
+    std::shared_ptr<ExternalPin> new_ext;
+    if (external_release_fn) {
+      new_ext = std::make_shared<ExternalPin>(nullptr, nullptr);
+    }
     const gaudirt::PatchSlot slot{param.graph_id, param.patch_id};
-    graph->exec.set_addr(slot, new_addr);
-
-    it->second.current_addr = new_addr;
-    it->second.bound_bytes = buffer_bytes;
-    it->second.bound_buf = std::move(managed);
-    it->second.bound_ext = external_release_fn
-                               ? std::make_shared<ExternalPin>(external_opaque, external_release_fn)
-                               : nullptr;
+    gaudirt::detail::run_external_pin_commit(
+        new_ext,
+        [&]() { graph->exec.set_addr(slot, new_addr); },
+        []() noexcept {},
+        [&](std::shared_ptr<ExternalPin>& p) noexcept {
+          it->second.current_addr = new_addr;
+          it->second.bound_bytes = buffer_bytes;
+          it->second.bound_buf = std::move(managed);
+          if (p) {
+            p->opaque = external_opaque;
+            p->release_fn = external_release_fn;
+          }
+          it->second.bound_ext = std::move(p);
+        },
+        []() noexcept {});
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);

@@ -1148,6 +1148,31 @@ class QuarantineSlot {
   std::list<Bundle> node_;
 };
 
+// Pure-host C-ABI external-pin commit helper (P0-C):
+// Enforces the exact biconditional `returns normally <=> ownership committed to pin`.
+// Any throw during `enqueue_fn` leaves `pin` unarmed, runs `rollback_fn`, and rethrows
+// the original exception so callers retain ownership and receive the exact error code;
+// any throw during post-commit `reap_fn` is swallowed so a committed call never fails.
+template <typename PinT, typename EnqueueFn, typename RollbackFn, typename CommitFn,
+          typename ReapFn>
+inline void run_external_pin_commit(PinT& pin,
+                                    EnqueueFn&& enqueue_fn,
+                                    RollbackFn&& rollback_fn,
+                                    CommitFn&& commit_noexcept_fn,
+                                    ReapFn&& reap_fn) {
+  try {
+    enqueue_fn();
+  } catch (...) {
+    rollback_fn();
+    throw;
+  }
+  commit_noexcept_fn(pin);
+  try {
+    reap_fn();
+  } catch (...) {
+  }
+}
+
 // Pure-host EDMA 1D/2D planning and checked 32-bit box_offset calculation
 // shared between src/graph.cpp and host unit tests (single source of truth).
 constexpr uint32_t kEdmaComputeEngines = 5u;
