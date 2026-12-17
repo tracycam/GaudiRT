@@ -20,6 +20,7 @@ class Event;
 class Stream;
 class Comm;
 struct StreamInternalAccess;
+struct EventCompletionState;
 
 // Unified CUDA-like Gaudi2 hardware stream:
 //   - StreamKind::Compute (index 0 or 1): direct zero-PDMA Eager execution AND
@@ -182,7 +183,7 @@ class Event {
   friend class Stream;
   friend struct StreamInternalAccess;
   Event(std::weak_ptr<Stream::Impl> impl,
-        std::shared_ptr<std::atomic<bool>> drain_failed,
+        std::shared_ptr<EventCompletionState> completion,
         uint64_t target,
         uint64_t device_uid,
         uint64_t long_so_sm_base,
@@ -192,7 +193,7 @@ class Event {
         uint64_t prof_comm_token = 0,
         uint64_t prof_comm_bytes = 0)
       : impl_(std::move(impl)),
-        drain_failed_(std::move(drain_failed)),
+        completion_(std::move(completion)),
         target_(target),
         device_uid_(device_uid),
         long_so_sm_base_(long_so_sm_base),
@@ -214,7 +215,7 @@ class Event {
         capture_origin_kind_(capture_origin_kind),
         capture_frontier_(std::move(capture_frontier)) {}
   std::weak_ptr<Stream::Impl> impl_;
-  std::shared_ptr<std::atomic<bool>> drain_failed_;
+  std::shared_ptr<EventCompletionState> completion_;
   uint64_t target_ = 0;
   uint64_t device_uid_ = 0;
   uint64_t long_so_sm_base_ = 0;

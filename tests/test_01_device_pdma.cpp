@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gaudirt/gaudirt.hpp"
@@ -341,6 +343,46 @@ int main(int argc, char** argv) {
       }
     }
     printf("  PASS: F3 oversized PDMA batch (%zu xfers > 128 KiB CCB) BIT-EXACT!\n", kNumXfers);
+  }
+
+  // Test 6c (F4 / L0-02 / P0-B): Cross-thread Event::is_complete()/sync() during Stream submit & destroy
+  {
+    constexpr size_t kSz = 1024u * 1024u;
+    auto h_src = dev->alloc_host_pinned(kSz);
+    auto d_dst = dev->alloc_hbm(kSz, 256);
+    std::memset(h_src.host_ptr, 0x5A, kSz);
+    for (int round = 0; round < 12; ++round) {
+      Event ev;
+      std::atomic<bool> ready{false};
+      std::atomic<bool> obs_ok{false};
+      std::thread obs([&]() {
+        while (!ready.load(std::memory_order_acquire)) {}
+        try {
+          (void)ev.is_complete();
+          ev.sync(5'000'000ULL);
+          if (ev.is_complete()) obs_ok.store(true);
+        } catch (...) {
+          obs_ok.store(false);
+        }
+      });
+      {
+        auto tx_tmp = dev->create_stream(StreamKind::DmaH2D, 0);
+        tx_tmp.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+        tx_tmp.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+        ev = tx_tmp.record();
+        ready.store(true, std::memory_order_release);
+        // Submit one more transfer on owning thread while observer polls/syncs `ev`,
+        // then destroy `tx_tmp` (exercising Draining -> Completed transition).
+        tx_tmp.copy_h2d(d_dst.dev_addr, h_src.dev_addr, kSz);
+      }
+      obs.join();
+      if (!obs_ok.load()) {
+        printf("  FAIL: F4 cross-thread Event poll/sync during Stream submit/destroy failed (round %d)\n",
+               round);
+        return 1;
+      }
+    }
+    printf("  PASS: F4 cross-thread Event::is_complete()/sync() during Stream submit/destroy (12 rounds)!\n");
   }
 
   // Test 7: F1/F1.1 — memset_u32 4-byte alignment, strict Device::close() refusal/recovery/idempotency

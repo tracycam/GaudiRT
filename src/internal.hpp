@@ -247,6 +247,9 @@ struct StreamInternalAccess {
   static uint32_t ccb_size(const Stream& s);
   static uint64_t bump_comm_target_and_signal(Stream& comm_stream, bool submit_now = true);
   static void record_pending_wait(Stream& s, Event ev);
+  // Records an eager Event without flushing dirty CCB commands (for callers that defer
+  // doorbell submission to a batched composite flush, e.g. Comm submit_now=false).
+  static Event record_no_flush(Stream& s);
   static void wait_target(Stream& s, uint64_t target, uint64_t timeout_us = 10'000'000ULL);
   static bool poll_target(Stream& s, uint64_t target);
   static detail::LongSoRef current_long_so(const Stream& s);

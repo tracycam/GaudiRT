@@ -140,8 +140,11 @@ struct Stream::Impl {
   uint64_t owned_slot_token = 0;
   bool compute_stream_counted = false;
   std::string queue_name;
-  std::shared_ptr<std::atomic<bool>> drain_failed =
-      std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<detail::EventCompletionState> completion =
+      std::make_shared<detail::EventCompletionState>();
+  // Published with release semantics after scal_stream_submit() so cross-thread Event
+  // observers never query SCAL for an unsubmitted target.
+  std::atomic<uint64_t> submitted_expected_atomic{0u};
 
   scal_stream_handle_t stream = nullptr;
   scal_comp_group_handle_t cg = nullptr;
@@ -315,8 +318,8 @@ struct Stream::Impl {
     if (quarantined_once) return;
     quarantined_once = true;
     stream_faulted = true;
-    if (drain_failed) {
-      drain_failed->store(true, std::memory_order_release);
+    if (completion) {
+      completion->mark_failed();
     }
     if (owned_slot >= 0) {
       invalidate_mon_caches();
@@ -347,10 +350,13 @@ struct Stream::Impl {
     capture_graph.reset();
     eager_batch_graph.reset();
     eager_batch_depth = 0u;
+    if (completion) {
+      completion->begin_drain();
+    }
     const bool dev_alive = !lifetime || lifetime->alive.load(std::memory_order_acquire);
     if (!dev_alive) {
-      if (drain_failed) {
-        drain_failed->store(true, std::memory_order_release);
+      if (completion) {
+        completion->mark_failed();
       }
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~Stream(queue='%s', uid=%llu) outlived owning Device; "
@@ -414,6 +420,9 @@ struct Stream::Impl {
             (void)dev.impl().release_stream_slot(owned_slot, owned_slot_token);
             owned_slot = -1;
             owned_slot_token = 0;
+          }
+          if (completion) {
+            completion->mark_completed_and_close(expected_target);
           }
         },
         [&]() noexcept {
@@ -624,16 +633,8 @@ struct Stream::Impl {
 
   uint64_t read_comm_long_so() const {
     const uint32_t so = comm_long_so.so_idx;
-    for (;;) {
-      const uint64_t h1a = scal_read_mapped_reg(&sm3_objs[so + 1u]) & 0x7FFFu;
-      const uint64_t h2  = scal_read_mapped_reg(&sm3_objs[so + 2u]) & 0x7FFFu;
-      const uint64_t h3  = scal_read_mapped_reg(&sm3_objs[so + 3u]) & 0x7FFFu;
-      const uint64_t l0  = scal_read_mapped_reg(&sm3_objs[so + 0u]) & 0x7FFFu;
-      const uint64_t h1b = scal_read_mapped_reg(&sm3_objs[so + 1u]) & 0x7FFFu;
-      if (h1a == h1b) {
-        return l0 | (h1a << 15) | (h2 << 30) | (h3 << 45);
-      }
-    }
+    return detail::read_60bit_long_so_checked(
+        [&](uint32_t k) -> uint32_t { return scal_read_mapped_reg(&sm3_objs[so + k]); });
   }
 
   bool submit_if_dirty() {
@@ -667,6 +668,9 @@ struct Stream::Impl {
       throw_rc("scal_stream_submit", rc);
     }
     submitted_pi = pi;
+    submitted_expected_atomic.store(
+        (kind == StreamKind::Comm) ? expected_target : submitted_expected_target,
+        std::memory_order_release);
     if (profiler != nullptr && kind == StreamKind::Compute) {
       profiler->flush_pending_timestamps(submitted_expected_target);
     }
@@ -756,6 +760,11 @@ struct Stream::Impl {
   }
 
   void mark_completed(uint64_t target) {
+    if (completion) {
+      completion->advance_completed(target);
+      const uint64_t obs = completion->completed_target.load(std::memory_order_acquire);
+      if (obs > target) target = obs;
+    }
     if (target <= completed_target) return;
     completed_target = target;
     pending_waits.prune_completed(completed_target);
@@ -777,7 +786,109 @@ struct Stream::Impl {
     }
   }
 
+  // Strictly thread-safe, read-only completion observers for Event::is_complete(),
+  // Event::sync(), and cross-stream Stream::wait(). Never mutate owning-thread state
+  // (inflight_tickets, pending_waits, pi, submitted_pi, or completed_target).
+  bool observe_poll_target(uint64_t target) const {
+    if (target == 0u) return true;
+    if (completion && completion->completed_target.load(std::memory_order_acquire) >= target) {
+      return true;
+    }
+    if (kind == StreamKind::Comm) {
+      const uint64_t cur = read_comm_long_so();
+      if (completion && cur > 0u) completion->advance_completed(cur);
+      return cur >= target;
+    }
+    if (target > submitted_expected_atomic.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const int rc = scal_completion_group_wait(cg, target, /*timeout=*/0);
+    if (rc == SCAL_SUCCESS) {
+      if (completion) completion->advance_completed(target);
+      return true;
+    }
+    if (rc == SCAL_TIMED_OUT) {
+      return false;
+    }
+    throw_rc("scal_completion_group_wait(poll)", rc);
+  }
+
+  void observe_wait_target(uint64_t target, uint64_t timeout_us) const {
+    if (target == 0u) return;
+    if (completion && completion->completed_target.load(std::memory_order_acquire) >= target) {
+      return;
+    }
+    if (kind == StreamKind::Comm) {
+      const auto t0 = std::chrono::steady_clock::now();
+      uint32_t spins = 0u;
+      for (;;) {
+        const uint64_t cur = read_comm_long_so();
+        if (cur >= target) {
+          if (completion) completion->advance_completed(cur);
+          return;
+        }
+        if (++spins < 1024u) {
+          cpu_relax();
+        } else {
+          if (completion &&
+              completion->current_phase() == detail::StreamLifecyclePhase::Failed) {
+            throw std::runtime_error(
+                "Event wait failed: originating Comm stream faulted or failed to drain");
+          }
+          const auto elapsed_us = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count());
+          if (elapsed_us >= timeout_us) {
+            throw std::runtime_error(
+                "Comm stream timed out waiting for target " + std::to_string(target) +
+                " (current=" + std::to_string(cur) + ")");
+          }
+          std::this_thread::yield();
+        }
+      }
+    }
+    // Wait briefly if the owning thread recorded/published the target immediately prior
+    // to storing submitted_expected_atomic.
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0u;
+    while (target > submitted_expected_atomic.load(std::memory_order_acquire)) {
+      if (completion) {
+        if (completion->completed_target.load(std::memory_order_acquire) >= target) return;
+        const auto ph = completion->current_phase();
+        if (ph == detail::StreamLifecyclePhase::Failed) {
+          throw std::runtime_error(
+              "Event wait failed: originating Stream faulted before submitting target");
+        }
+        if (ph == detail::StreamLifecyclePhase::Completed) return;
+      }
+      if (++spins < 1024u) {
+        cpu_relax();
+      } else {
+        const auto elapsed_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+        if (elapsed_us >= timeout_us) {
+          throw std::runtime_error(
+              "Event wait timed out waiting for target " + std::to_string(target) +
+              " to be submitted");
+        }
+        std::this_thread::yield();
+      }
+    }
+    const int rc = scal_completion_group_wait(cg, target, timeout_us);
+    if (rc != SCAL_SUCCESS) {
+      throw_rc("scal_completion_group_wait", rc);
+    }
+    if (completion) completion->advance_completed(target);
+  }
+
   void wait_target(uint64_t target, uint64_t timeout_us = 10'000'000ULL) {
+    if (completion) {
+      const uint64_t obs = completion->completed_target.load(std::memory_order_acquire);
+      if (obs > completed_target) mark_completed(obs);
+    }
     if (target <= completed_target) return;
     // Always flush buffered CCB commands before waiting so hardware sees `target`.
     (void)submit_if_dirty();
@@ -814,6 +925,10 @@ struct Stream::Impl {
   }
 
   bool poll_target(uint64_t target) {
+    if (completion) {
+      const uint64_t obs = completion->completed_target.load(std::memory_order_acquire);
+      if (obs > completed_target) mark_completed(obs);
+    }
     if (target <= completed_target) return true;
     if (kind == StreamKind::Comm) {
       const uint64_t cur = read_comm_long_so();
@@ -835,6 +950,10 @@ struct Stream::Impl {
   }
 
   void reap_completed_tickets_nonblocking() {
+    if (completion) {
+      const uint64_t obs = completion->completed_target.load(std::memory_order_acquire);
+      if (obs > completed_target) mark_completed(obs);
+    }
     if (inflight_tickets.empty()) return;
     if (kind == StreamKind::Comm) {
       mark_completed(read_comm_long_so());
@@ -2032,7 +2151,11 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
   impl->sub_align = pq.sub_align;
   impl->expected_target = pq.expected_target;
   impl->submitted_expected_target = pq.submitted_expected_target;
+  impl->submitted_expected_atomic.store(pq.submitted_expected_target, std::memory_order_release);
   impl->completed_target = pq.completed_target;
+  if (impl->completion) {
+    impl->completion->advance_completed(pq.completed_target);
+  }
   impl->dccm_msg_q_addr = pq.dccm_msg_q_addr;
   impl->nop_opcode = pq.nop_opcode;
   impl->hw_wait_fence_id = pq.hw_wait_fence_id;
@@ -2191,6 +2314,24 @@ uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream, 
 
 void StreamInternalAccess::record_pending_wait(Stream& s, Event ev) {
   require_live(s.impl_).merge_pending_wait_flattened(ev);
+}
+
+Event StreamInternalAccess::record_no_flush(Stream& s) {
+  auto& si = require_live(s.impl_);
+  si.require_healthy("Stream::record");
+  si.flush_eager_batch();
+  const detail::LongSoRef lso = si.current_long_so();
+  std::shared_ptr<std::vector<Event>> extra_deps;
+  auto uncovered = si.pending_waits.uncovered_events();
+  if (!uncovered.empty()) {
+    extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
+  }
+  const uint64_t prof_tok = (si.kind == StreamKind::Comm) ? si.eager_prof_fork_token : 0ull;
+  const uint64_t prof_bytes = (si.kind == StreamKind::Comm) ? si.eager_prof_comm_bytes : 0ull;
+  return Event(s.impl_, si.completion, si.expected_target,
+               si.dev.impl().device_uid,
+               lso.sm_base, lso.sm_idx, lso.so_idx,
+               std::move(extra_deps), prof_tok, prof_bytes);
 }
 
 void StreamInternalAccess::wait_target(Stream& s, uint64_t target, uint64_t timeout_us) {
@@ -2429,12 +2570,35 @@ bool Event::is_complete() const {
     throw std::logic_error(
         "Event::is_complete() cannot be called on a Stream Capture token Event");
   }
-  if (target_ != 0) {
-    if (auto s = impl_.lock()) {
-      if (!s->poll_target(target_)) return false;
-    } else if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
-      throw std::runtime_error(
-          "Event::is_complete() failed: originating Stream failed to drain during destruction");
+  if (target_ != 0u) {
+    if (completion_ &&
+        completion_->completed_target.load(std::memory_order_acquire) >= target_) {
+      // Already proven complete; proceed to check extra_deps_.
+    } else {
+      auto check_phase = [&]() -> int {
+        if (!completion_) return 1;  // Legacy/empty: treat as complete.
+        switch (completion_->current_phase()) {
+          case detail::StreamLifecyclePhase::Completed: return 1;
+          case detail::StreamLifecyclePhase::Draining:  return 0;
+          case detail::StreamLifecyclePhase::Failed:
+            throw std::runtime_error(
+                "Event::is_complete() failed: originating Stream faulted or failed to drain");
+          case detail::StreamLifecyclePhase::Live:      return -1;
+        }
+        return -1;
+      };
+      int st = check_phase();
+      if (st == 0) return false;
+      if (st < 0) {
+        if (auto s = impl_.lock()) {
+          if (!s->observe_poll_target(target_)) return false;
+        } else {
+          // ~Stream() always transitions Live -> Draining before dropping shared_ptr<Impl>.
+          st = check_phase();
+          if (st == 0) return false;
+          if (st < 0) return false;
+        }
+      }
     }
   }
   if (extra_deps_) {
@@ -2451,12 +2615,36 @@ void Event::sync(uint64_t timeout_us) const {
     throw std::logic_error(
         "Event::sync() cannot be called on a Stream Capture token Event");
   }
-  if (target_ != 0) {
-    if (auto sp = impl_.lock()) {
-      sp->wait_target(target_, timeout_us);
-    } else if (drain_failed_ && drain_failed_->load(std::memory_order_acquire)) {
-      throw std::runtime_error(
-          "Event::sync() failed: originating Stream failed to drain during destruction");
+  if (target_ != 0u) {
+    auto wait_non_live = [&](detail::StreamLifecyclePhase ph) {
+      if (ph == detail::StreamLifecyclePhase::Completed) return;
+      if (ph == detail::StreamLifecyclePhase::Failed) {
+        throw std::runtime_error(
+            "Event::sync() failed: originating Stream faulted or failed to drain");
+      }
+      if (ph == detail::StreamLifecyclePhase::Draining) {
+        const auto term = completion_->wait_terminal(timeout_us);
+        if (term == detail::StreamLifecyclePhase::Completed) return;
+        if (term == detail::StreamLifecyclePhase::Failed) {
+          throw std::runtime_error(
+              "Event::sync() failed: originating Stream failed to drain during destruction");
+        }
+        throw std::runtime_error(
+            "Event::sync() timed out waiting for originating Stream to finish draining");
+      }
+    };
+    if (!completion_ ||
+        completion_->completed_target.load(std::memory_order_acquire) < target_) {
+      const auto ph = completion_ ? completion_->current_phase()
+                                  : detail::StreamLifecyclePhase::Completed;
+      if (ph != detail::StreamLifecyclePhase::Live) {
+        wait_non_live(ph);
+      } else if (auto sp = impl_.lock()) {
+        sp->observe_wait_target(target_, timeout_us);
+      } else if (completion_) {
+        // ~Stream() always sets Draining/Completed/Failed before dropping shared_ptr<Impl>.
+        wait_non_live(completion_->current_phase());
+      }
     }
   }
   if (extra_deps_) {
@@ -2473,9 +2661,26 @@ Stream::Stream(const Device& dev, StreamKind kind, uint32_t index)
     : impl_(create_stream_impl(dev, kind, index, /*allow_internal=*/false)) {}
 
 Stream::Stream(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
-Stream::~Stream() = default;
+
+Stream::~Stream() {
+  if (impl_) {
+    if (impl_->completion) impl_->completion->begin_drain();
+    impl_.reset();
+  }
+}
+
 Stream::Stream(Stream&&) noexcept = default;
-Stream& Stream::operator=(Stream&&) noexcept = default;
+
+Stream& Stream::operator=(Stream&& other) noexcept {
+  if (this != &other) {
+    if (impl_) {
+      if (impl_->completion) impl_->completion->begin_drain();
+      impl_.reset();
+    }
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 StreamKind Stream::kind() const { return require_live(impl_).kind; }
 
@@ -3440,19 +3645,12 @@ Event Stream::record() {
                  impl_,
                  std::move(frontier));
   }
+  s.require_healthy("Stream::record");
   s.flush_eager_batch();
-  const detail::LongSoRef lso = s.current_long_so();
-  std::shared_ptr<std::vector<Event>> extra_deps;
-  auto uncovered = s.pending_waits.uncovered_events();
-  if (!uncovered.empty()) {
-    extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
-  }
-  const uint64_t prof_tok = (s.kind == StreamKind::Comm) ? s.eager_prof_fork_token : 0ull;
-  const uint64_t prof_bytes = (s.kind == StreamKind::Comm) ? s.eager_prof_comm_bytes : 0ull;
-  return Event(impl_, s.drain_failed, s.expected_target,
-               s.dev.impl().device_uid,
-               lso.sm_base, lso.sm_idx, lso.so_idx,
-               std::move(extra_deps), prof_tok, prof_bytes);
+  // Ensure every publicly recorded Event corresponds to commands already submitted to
+  // hardware so cross-thread Event::sync()/is_complete() never hangs on an unsubmitted tail.
+  (void)s.submit_if_dirty();
+  return StreamInternalAccess::record_no_flush(*this);
 }
 
 void Stream::wait(const Event& ev) {
@@ -3544,46 +3742,71 @@ void Stream::wait(const Event& ev) {
     throw std::logic_error("Cannot wait on an external Eager Event while capturing");
   }
   self.flush_eager_batch();
-  if (ev.target_ != 0) {
-    auto src = ev.impl_.lock();
-    if (!src) {
-      if (ev.drain_failed_ && ev.drain_failed_->load(std::memory_order_acquire)) {
+  if (ev.target_ != 0u) {
+    const bool already_done =
+        ev.completion_ &&
+        ev.completion_->completed_target.load(std::memory_order_acquire) >= ev.target_;
+    auto wait_producer_non_live = [&](detail::StreamLifecyclePhase ph) {
+      if (ph == detail::StreamLifecyclePhase::Completed) return;
+      if (ph == detail::StreamLifecyclePhase::Failed) {
         throw std::runtime_error(
-            "Stream::wait() failed: producer Stream failed to drain during destruction");
+            "Stream::wait() failed: producer Stream faulted or failed to drain");
       }
-    } else if (src.get() != &self) {
-      if (!src->poll_target(ev.target_)) {
-        if (ev.device_uid_ != self.dev.impl().device_uid) {
-          src->wait_target(ev.target_, 10'000'000ULL);
-        } else {
-          // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
-          self.require_healthy("Stream::wait");
-          self.ensure_ccb_space(512u);
-          const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
-                                      ev.long_so_idx_, ev.target_};
-          Stream::Impl::CcbTxGuard tx(self);
-          self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
-          tx.commit();
-          Event leaf = ev;
-          leaf.extra_deps_.reset();
-          self.pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
-                                        ev.long_so_idx_, ev.target_, std::move(leaf));
+      if (ph == detail::StreamLifecyclePhase::Draining) {
+        const auto term = ev.completion_->wait_terminal(10'000'000ULL);
+        if (term == detail::StreamLifecyclePhase::Completed) return;
+        if (term == detail::StreamLifecyclePhase::Failed) {
+          throw std::runtime_error(
+              "Stream::wait() failed: producer Stream failed to drain during destruction");
         }
+        throw std::runtime_error(
+            "Stream::wait() timed out waiting for producer Stream to finish draining");
       }
-      if (self.kind == StreamKind::Comm && src->kind == StreamKind::Compute &&
-          src->profiler != nullptr) {
-        const uint64_t tok =
-            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
-            (++self.eager_prof_fork_seq);
-        self.eager_prof_fork_token = tok ? tok : 1ull;
-        self.eager_prof_comm_bytes = 0ull;
-        src->profiler->on_comm_fork(self.eager_prof_fork_token, 0ull,
-                                    src->profiler->last_submit_idx());
-      } else if (self.kind == StreamKind::Compute && src->kind == StreamKind::Comm &&
-                 self.profiler != nullptr && ev.prof_comm_token_ != 0ull) {
-        const uint64_t comm_t = self.emit_empty_barrier(/*do_submit=*/true);
-        (void)self.profiler->on_comm_join(ev.prof_comm_token_, comm_t,
-                                          ev.prof_comm_bytes_, -1, /*submitted_now=*/true);
+    };
+    if (!already_done) {
+      const auto ph = ev.completion_ ? ev.completion_->current_phase()
+                                     : detail::StreamLifecyclePhase::Completed;
+      if (ph != detail::StreamLifecyclePhase::Live) {
+        wait_producer_non_live(ph);
+      } else {
+        auto src = ev.impl_.lock();
+        if (!src) {
+          if (ev.completion_) wait_producer_non_live(ev.completion_->current_phase());
+        } else if (src.get() != &self) {
+          if (!src->observe_poll_target(ev.target_)) {
+            if (ev.device_uid_ != self.dev.impl().device_uid) {
+              src->observe_wait_target(ev.target_, 10'000'000ULL);
+            } else {
+              // Same-device cross-stream: pure hardware 60-bit Long Monitor + SW-67146 WA + FENCE_WAIT.
+              self.require_healthy("Stream::wait");
+              self.ensure_ccb_space(512u);
+              const detail::LongSoRef ref{ev.long_so_sm_base_, ev.long_so_sm_idx_,
+                                          ev.long_so_idx_, ev.target_};
+              Stream::Impl::CcbTxGuard tx(self);
+              self.emit_wait_long_so(ref, self.hw_wait_fence_id, /*do_submit=*/true);
+              tx.commit();
+              Event leaf = ev;
+              leaf.extra_deps_.reset();
+              self.pending_waits.merge_leaf(ev.device_uid_, ev.long_so_sm_idx_,
+                                            ev.long_so_idx_, ev.target_, std::move(leaf));
+            }
+          }
+          if (self.kind == StreamKind::Comm && src->kind == StreamKind::Compute &&
+              src->profiler != nullptr) {
+            const uint64_t tok =
+                (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
+                (++self.eager_prof_fork_seq);
+            self.eager_prof_fork_token = tok ? tok : 1ull;
+            self.eager_prof_comm_bytes = 0ull;
+            src->profiler->on_comm_fork(self.eager_prof_fork_token, 0ull,
+                                        src->profiler->last_submit_idx());
+          } else if (self.kind == StreamKind::Compute && src->kind == StreamKind::Comm &&
+                     self.profiler != nullptr && ev.prof_comm_token_ != 0ull) {
+            const uint64_t comm_t = self.emit_empty_barrier(/*do_submit=*/true);
+            (void)self.profiler->on_comm_join(ev.prof_comm_token_, comm_t,
+                                              ev.prof_comm_bytes_, -1, /*submitted_now=*/true);
+          }
+        }
       }
     }
   }

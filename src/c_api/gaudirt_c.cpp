@@ -2956,6 +2956,16 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
   }
   try {
     auto& c = *ctx->impl;
+    // Cross-device waits block on the host; sync outside consumer ctx_mu to avoid
+    // holding ctx_mu across blocking hardware waits (L0-21c).
+    if (event->owner && event->owner.get() != &c &&
+        event->owner->dev && c.dev &&
+        event->owner->dev->uid() != c.dev->uid()) {
+      if (event->ev.valid()) event->ev.sync();
+      if (event->h2d_ev.valid()) event->h2d_ev.sync();
+      if (event->d2h_ev.valid()) event->d2h_ev.sync();
+      return GRT_OK;
+    }
     std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
       c.flush_pending_dma();

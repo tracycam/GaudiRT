@@ -4113,6 +4113,123 @@ int main() {
       CHECK(expect_throw_f3([] { (void)detail::compute_pdma_batch_max_descs(kCcb128K, 128u, 156u); }));
       CHECK(expect_throw_f3([] { (void)detail::compute_pdma_batch_max_descs(kCcb128K, 300u, 156u); }));
     }
+
+    // 22. F4: EventCompletionState destructor-window race (P0-B) & read_60bit_long_so_checked (L0-17).
+    {
+      auto expect_throw_f4 = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::exception&) {
+          return true;
+        }
+      };
+
+      // 22a. read_60bit_long_so_checked: clean read, multi-limb carry retry, 0xFFFFFFFF, retry bound.
+      {
+        const uint32_t limbs[4] = {0x1234u, 0x5678u, 0x2ABCu, 0x0001u};
+        const uint64_t val = detail::read_60bit_long_so_checked([&](uint32_t k) { return limbs[k]; });
+        CHECK(val == (0x1234ULL | (0x5678ULL << 15) | (0x2ABCULL << 30) | (0x0001ULL << 45)));
+
+        // Torn carry into h2/h3 on first pass (h1 unchanged on a->b!), stable on second pass.
+        int call = 0;
+        const uint32_t seq[] = {
+            0u, 0u, 0u, 0x7FFFu, 0u, 1u, 0u,  // h2 changed from 0 to 1 while h1 stayed 0!
+            0u, 1u, 0u, 0x0000u, 0u, 1u, 0u,  // stable second attempt
+        };
+        const uint64_t v_carry = detail::read_60bit_long_so_checked([&](uint32_t) {
+          return seq[call++];
+        });
+        CHECK(v_carry == (1ULL << 30) && call == 14);
+
+        // PCIe error sentinel 0xFFFFFFFF rejected immediately.
+        CHECK(expect_throw_f4([] {
+          (void)detail::read_60bit_long_so_checked([](uint32_t k) {
+            return (k == 2u) ? 0xFFFFFFFFu : 0u;
+          });
+        }));
+
+        // Bounded retry exhaustion.
+        uint32_t tick = 0u;
+        CHECK(expect_throw_f4([&] {
+          (void)detail::read_60bit_long_so_checked([&](uint32_t k) {
+            return (k == 3u) ? (++tick & 0x7FFFu) : 0u;
+          }, /*max_retries=*/8u);
+        }));
+      }
+
+      // 22b. EventCompletionState monotonic phase + multi-threaded destructor-window stress.
+      {
+        detail::EventCompletionState st;
+        st.advance_completed(5u);
+        st.advance_completed(3u);  // non-monotonic ignored
+        CHECK(st.completed_target.load() == 5u);
+        st.begin_drain();
+        CHECK(st.current_phase() == detail::StreamLifecyclePhase::Draining);
+        CHECK(st.wait_terminal(0u) == detail::StreamLifecyclePhase::Draining);
+        st.mark_failed();
+        CHECK(st.current_phase() == detail::StreamLifecyclePhase::Failed);
+        // Failed is terminal: mark_completed_and_close cannot overwrite it.
+        st.mark_completed_and_close(10u);
+        CHECK(st.current_phase() == detail::StreamLifecyclePhase::Failed);
+      }
+      {
+        // Repeatedly run producer dropping shared_ptr after begin_drain() while 2 observer
+        // threads race weak_ptr::lock() + wait_terminal() (200 iterations, clean & fault).
+        std::atomic<bool> saw_live_after_null{false};
+        for (int iter = 0; iter < 200; ++iter) {
+          auto st = std::make_shared<detail::EventCompletionState>();
+          auto sp = std::make_shared<int>(42);
+          std::weak_ptr<int> wp = sp;
+          const bool fail_iter = (iter & 1) != 0;
+          std::atomic<bool> go{false};
+          std::atomic<bool> obs_ok{true};
+          auto observer = [&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            for (;;) {
+              const auto ph = st->current_phase();
+              if (ph == detail::StreamLifecyclePhase::Completed) {
+                if (fail_iter) obs_ok.store(false);
+                break;
+              }
+              if (ph == detail::StreamLifecyclePhase::Failed) {
+                if (!fail_iter) obs_ok.store(false);
+                break;
+              }
+              if (ph == detail::StreamLifecyclePhase::Draining) {
+                const auto term = st->wait_terminal(1'000'000ULL);
+                if (term != (fail_iter ? detail::StreamLifecyclePhase::Failed
+                                       : detail::StreamLifecyclePhase::Completed)) {
+                  obs_ok.store(false);
+                }
+                break;
+              }
+              if (!wp.lock()) {
+                // Must NEVER observe Live after weak_ptr expired!
+                if (st->current_phase() == detail::StreamLifecyclePhase::Live) {
+                  saw_live_after_null.store(true, std::memory_order_relaxed);
+                  obs_ok.store(false);
+                  break;
+                }
+              }
+            }
+          };
+          std::thread t1(observer);
+          std::thread t2(observer);
+          go.store(true, std::memory_order_release);
+          st->begin_drain();
+          sp.reset();
+          if (fail_iter) {
+            st->mark_failed();
+          } else {
+            st->mark_completed_and_close(1u);
+          }
+          t1.join();
+          t2.join();
+          CHECK(obs_ok.load() && !saw_live_after_null);
+        }
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

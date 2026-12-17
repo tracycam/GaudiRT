@@ -4,6 +4,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -640,7 +642,128 @@ struct DeviceLifetimeState {
 
 }  // namespace gaudirt
 
+namespace gaudirt {
+
+// Cycle-free Event completion & Stream destructor-drain coordination state (F4).
+// State transitions: Live -> Draining -> Completed | Failed (monotonic).
+// Stream::~Stream() / move-assignment ALWAYS calls `begin_drain()` BEFORE dropping its
+// shared_ptr<Stream::Impl>, so weak_ptr::lock() in Event::is_complete()/sync() can never
+// observe null while phase is still Live (closes the destructor-window false-complete race).
+// Holds zero pointers back to Stream, Device, or SCAL handles.
+enum class StreamLifecyclePhase : uint8_t {
+  Live = 0,
+  Draining = 1,
+  Completed = 2,
+  Failed = 3,
+};
+
+struct EventCompletionState {
+  std::atomic<uint64_t> completed_target{0};
+  std::atomic<uint8_t> phase{static_cast<uint8_t>(StreamLifecyclePhase::Live)};
+  mutable std::mutex mu;
+  mutable std::condition_variable cv;
+
+  void advance_completed(uint64_t target) noexcept {
+    uint64_t cur = completed_target.load(std::memory_order_acquire);
+    while (target > cur) {
+      if (completed_target.compare_exchange_weak(
+              cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        break;
+      }
+    }
+  }
+
+  void begin_drain() noexcept {
+    std::lock_guard<std::mutex> lk(mu);
+    const auto p = static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_relaxed));
+    if (p == StreamLifecyclePhase::Live) {
+      phase.store(static_cast<uint8_t>(StreamLifecyclePhase::Draining),
+                  std::memory_order_release);
+    }
+  }
+
+  void mark_completed_and_close(uint64_t final_target) noexcept {
+    advance_completed(final_target);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      const auto p = static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_relaxed));
+      if (p != StreamLifecyclePhase::Failed) {
+        phase.store(static_cast<uint8_t>(StreamLifecyclePhase::Completed),
+                    std::memory_order_release);
+      }
+    }
+    cv.notify_all();
+  }
+
+  void mark_failed() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      phase.store(static_cast<uint8_t>(StreamLifecyclePhase::Failed),
+                  std::memory_order_release);
+    }
+    cv.notify_all();
+  }
+
+  StreamLifecyclePhase current_phase() const noexcept {
+    return static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_acquire));
+  }
+
+  StreamLifecyclePhase wait_terminal(uint64_t timeout_us) const {
+    std::unique_lock<std::mutex> lk(mu);
+    auto is_terminal = [&]() noexcept {
+      const auto p = static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_acquire));
+      return p == StreamLifecyclePhase::Completed || p == StreamLifecyclePhase::Failed;
+    };
+    if (is_terminal() || timeout_us == 0u) {
+      return static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_acquire));
+    }
+    const uint64_t capped_us =
+        std::min<uint64_t>(timeout_us, 3'600'000'000ULL);
+    (void)cv.wait_for(lk, std::chrono::microseconds(capped_us), is_terminal);
+    return static_cast<StreamLifecyclePhase>(phase.load(std::memory_order_acquire));
+  }
+};
+
+}  // namespace gaudirt
+
 namespace gaudirt::detail {
+
+using gaudirt::EventCompletionState;
+using gaudirt::StreamLifecyclePhase;
+
+// Torn-free, bounded-retry read of a 4-limb 60-bit Gaudi2 Long SO register (15 bits/limb).
+// Verifies upper limbs h3, h2, h1 before and after reading l0 (catching multi-limb carries),
+// rejects the raw 0xFFFFFFFF PCIe error sentinel, and bounds retry count (L0-17).
+template <typename ReadLimbFn>
+inline uint64_t read_60bit_long_so_checked(ReadLimbFn&& read_limb,
+                                           uint32_t max_retries = 1024u) {
+  auto read_checked = [&](uint32_t k) -> uint32_t {
+    const uint32_t raw = static_cast<uint32_t>(read_limb(k));
+    if (raw == 0xFFFFFFFFu) {
+      throw std::runtime_error(
+          "read_60bit_long_so_checked: PCIe error sentinel 0xFFFFFFFF on limb " +
+          std::to_string(k));
+    }
+    return raw & 0x7FFFu;
+  };
+  for (uint32_t attempt = 0u; attempt < max_retries; ++attempt) {
+    const uint32_t h3a = read_checked(3u);
+    const uint32_t h2a = read_checked(2u);
+    const uint32_t h1a = read_checked(1u);
+    const uint32_t l0  = read_checked(0u);
+    const uint32_t h1b = read_checked(1u);
+    const uint32_t h2b = read_checked(2u);
+    const uint32_t h3b = read_checked(3u);
+    if (h1a == h1b && h2a == h2b && h3a == h3b) {
+      return static_cast<uint64_t>(l0) |
+             (static_cast<uint64_t>(h1a) << 15) |
+             (static_cast<uint64_t>(h2a) << 30) |
+             (static_cast<uint64_t>(h3a) << 45);
+    }
+  }
+  throw std::runtime_error(
+      "read_60bit_long_so_checked: Long SO limbs failed to stabilize within retry bound");
+}
 
 using gaudirt::DeviceLifetimeState;
 using gaudirt::DeviceResourceKind;

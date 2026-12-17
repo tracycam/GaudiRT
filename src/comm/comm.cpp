@@ -1370,7 +1370,7 @@ struct Comm::Impl {
     inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_all_reduces += 1u;
     stats.num_collectives += 1u;
-    return comm_stream.record();
+    return StreamInternalAccess::record_no_flush(comm_stream);
   }
 
   // Unified 1-way Broadcast(root) engine for BOTH small Direct-Inbox (<= 64 KiB, zero
@@ -1386,7 +1386,7 @@ struct Comm::Impl {
                           bool submit_now = true,
                           void (*flush_cb)(void*) = nullptr,
                           void* flush_ctx = nullptr) {
-    if (count == 0u) return comm_stream.record();
+    if (count == 0u) return StreamInternalAccess::record_no_flush(comm_stream);
     if (StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
       throw std::logic_error(
           "Comm::broadcast: cannot execute collective while this Comm's stream() is attached to an active capture");
@@ -1520,7 +1520,7 @@ struct Comm::Impl {
     }
     inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
     stats.num_collectives += 1u;
-    return comm_stream.record();
+    return StreamInternalAccess::record_no_flush(comm_stream);
   }
 
   // Unified 1-phase (RS / AG / A2A) and 2-phase (AllReduce) direct full-mesh RDMA engine.
@@ -1708,7 +1708,7 @@ struct Comm::Impl {
     }
     stats.num_collectives += 1u;
 
-    return comm_stream.record();
+    return StreamInternalAccess::record_no_flush(comm_stream);
   }
 
   Event enqueue_collective(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
@@ -1723,7 +1723,7 @@ struct Comm::Impl {
                            void* flush_ctx = nullptr) {
     std::lock_guard<std::recursive_mutex> clk(comm_mu);
     if (count == 0u) {
-      return comm_stream.record();
+      return StreamInternalAccess::record_no_flush(comm_stream);
     }
     if (kind == CommOpKind::Broadcast) {
       return enqueue_broadcast(send_addr, count, dtype, root, wait_refs, num_wait_refs,
