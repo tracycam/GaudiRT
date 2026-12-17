@@ -909,6 +909,14 @@ struct Stream::Impl {
     }
   }
 
+  // Thread-safe fail-stop latch for read-only completion observers.
+  // Leaves owning-thread fields untouched; ~Impl() and subsequent owning-thread
+  // entry points observe lifetime->is_faulted() and quarantine locally.
+  void mark_observed_fault() const noexcept {
+    if (lifetime) lifetime->mark_faulted();
+    if (completion) completion->mark_failed();
+  }
+
   // Strictly thread-safe, read-only completion observers for Event::is_complete(),
   // Event::sync(), and cross-stream Stream::wait(). Never mutate owning-thread state
   // (inflight_tickets, pending_waits, pi, submitted_pi, or completed_target).
@@ -917,8 +925,18 @@ struct Stream::Impl {
     if (completion && completion->completed_target.load(std::memory_order_acquire) >= target) {
       return true;
     }
+    if (lifetime && lifetime->is_faulted()) {
+      throw std::runtime_error(
+          "Event::is_complete() failed: Device is permanently faulted (fail-stop)");
+    }
     if (kind == StreamKind::Comm) {
-      const uint64_t cur = read_comm_long_so();
+      uint64_t cur = 0u;
+      try {
+        cur = read_comm_long_so();
+      } catch (...) {
+        mark_observed_fault();
+        throw;
+      }
       if (completion && cur > 0u) completion->advance_completed(cur);
       return cur >= target;
     }
@@ -933,6 +951,7 @@ struct Stream::Impl {
     if (rc == SCAL_TIMED_OUT) {
       return false;
     }
+    mark_observed_fault();
     throw_rc("scal_completion_group_wait(poll)", rc);
   }
 
@@ -941,11 +960,21 @@ struct Stream::Impl {
     if (completion && completion->completed_target.load(std::memory_order_acquire) >= target) {
       return;
     }
+    if (lifetime && lifetime->is_faulted()) {
+      throw std::runtime_error(
+          "Event::sync() failed: Device is permanently faulted (fail-stop)");
+    }
     if (kind == StreamKind::Comm) {
       const auto t0 = std::chrono::steady_clock::now();
       uint32_t spins = 0u;
       for (;;) {
-        const uint64_t cur = read_comm_long_so();
+        uint64_t cur = 0u;
+        try {
+          cur = read_comm_long_so();
+        } catch (...) {
+          mark_observed_fault();
+          throw;
+        }
         if (cur >= target) {
           if (completion) completion->advance_completed(cur);
           return;
@@ -953,16 +982,18 @@ struct Stream::Impl {
         if (++spins < 1024u) {
           cpu_relax();
         } else {
-          if (completion &&
-              completion->current_phase() == detail::StreamLifecyclePhase::Failed) {
+          if ((lifetime && lifetime->is_faulted()) ||
+              (completion &&
+               completion->current_phase() == detail::StreamLifecyclePhase::Failed)) {
             throw std::runtime_error(
-                "Event wait failed: originating Comm stream faulted or failed to drain");
+                "Event wait failed: originating Comm stream or Device faulted");
           }
           const auto elapsed_us = static_cast<uint64_t>(
               std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count());
           if (elapsed_us >= timeout_us) {
+            mark_observed_fault();
             throw std::runtime_error(
                 "Comm stream timed out waiting for target " + std::to_string(target) +
                 " (current=" + std::to_string(cur) + ")");
@@ -988,11 +1019,16 @@ struct Stream::Impl {
       if (++spins < 1024u) {
         cpu_relax();
       } else {
+        if (lifetime && lifetime->is_faulted()) {
+          throw std::runtime_error(
+              "Event wait failed: Device faulted before target was submitted");
+        }
         const auto elapsed_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0)
                 .count());
         if (elapsed_us >= timeout_us) {
+          mark_observed_fault();
           throw std::runtime_error(
               "Event wait timed out waiting for target " + std::to_string(target) +
               " to be submitted");
@@ -1002,6 +1038,7 @@ struct Stream::Impl {
     }
     const int rc = scal_completion_group_wait(cg, target, timeout_us);
     if (rc != SCAL_SUCCESS) {
+      mark_observed_fault();
       throw_rc("scal_completion_group_wait", rc);
     }
     if (completion) completion->advance_completed(target);
@@ -4232,10 +4269,15 @@ void Stream::sync(uint64_t timeout_us) {
     (void)s.submit_if_dirty();
   }
   if (!s.pending_waits.empty()) {
-    for (const auto& entry : s.pending_waits.entries()) {
-      entry.ev.sync(timeout_us);
+    try {
+      for (const auto& entry : s.pending_waits.entries()) {
+        entry.ev.sync(timeout_us);
+      }
+      s.pending_waits.clear();
+    } catch (...) {
+      s.quarantine_after_drain_failure();
+      throw;
     }
-    s.pending_waits.clear();
   }
 }
 
