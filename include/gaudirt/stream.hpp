@@ -189,9 +189,9 @@ class Event {
         uint64_t long_so_sm_base,
         uint32_t long_so_sm_idx,
         uint32_t long_so_idx,
-        std::shared_ptr<std::vector<Event>> extra_deps = {},
-        uint64_t prof_comm_token = 0,
-        uint64_t prof_comm_bytes = 0)
+        std::shared_ptr<std::vector<Event>> extra_deps,
+        uint64_t prof_comm_token,
+        uint64_t prof_comm_bytes)
       : impl_(std::move(impl)),
         completion_(std::move(completion)),
         target_(target),

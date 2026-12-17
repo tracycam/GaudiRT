@@ -2691,6 +2691,7 @@ void StreamInternalAccess::prepare_wait_producer(Stream& consumer, const Stream&
         "prepare_wait_producer: producer and consumer Streams belong to different Devices");
   }
   cs.require_healthy("Stream::prepare_wait_producer");
+  ps.require_healthy("Stream::prepare_wait_producer");
   cs.flush_eager_batch();
   if (cs.dccm_msg_q_addr == 0) {
     throw std::runtime_error(
@@ -2719,6 +2720,7 @@ Event StreamInternalAccess::record_and_wait_prepared_noexcept(Stream& producer,
   auto& cs = *consumer.impl_;
   const detail::LongSoRef lso = ps.current_long_so();
   Event ev(producer.impl_, ps.completion, ps.expected_target,
+           ps.dev.impl().device_uid,
            lso.sm_base, lso.sm_idx, lso.so_idx, {}, 0ull, 0ull);
   if (&cs != &ps && lso.valid()) {
     const auto& pq = cs.dev.impl().physical_queues[static_cast<size_t>(cs.owned_slot)];
