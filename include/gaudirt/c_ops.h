@@ -227,6 +227,19 @@ int32_t grt_codegen_build(const char* name,
                           grt_codegen_spec_t** out_spec);
 
 const char* grt_codegen_spec_hash(const grt_codegen_spec_t* spec);
+#define GRT_CODEGEN_MAX_TENSORS       16u
+#define GRT_CODEGEN_MAX_SRFS          20u
+#define GRT_CODEGEN_MAX_REDUCE_STAGES 2u
+
+typedef struct grt_codegen_limits_t {
+  uint32_t max_tensors;
+  uint32_t max_srfs;
+  uint32_t max_reduce_stages;
+} grt_codegen_limits_t;
+
+// Authoritative hardware & direct-VLIW backend limits (single source of truth).
+void grt_codegen_get_limits(grt_codegen_limits_t* out_limits);
+
 size_t grt_codegen_spec_vliw_bytes(const grt_codegen_spec_t* spec);
 void grt_codegen_spec_destroy(grt_codegen_spec_t* spec);
 

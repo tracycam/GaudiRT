@@ -36,7 +36,7 @@ constexpr SReg kSC1{23};          // Tile 1 column index (c + 128) in 2x unrolle
 constexpr SReg kSColsF{22};       // RowReduce: (float)cols (when ColsF32/InvColsF32 needed)
 constexpr SReg kSwLoopR{21};      // Software loop outer counter (only if body > 64 KiB)
 constexpr SReg kSwLoopC{20};      // Software loop inner counter (only if body > 64 KiB)
-constexpr uint32_t kMaxDirectVliwSrfs = 20u;
+constexpr uint32_t kMaxDirectVliwSrfs = kCodegenMaxDirectVliwSrfs;
 
 // Fixed IRF assignments (I0 = index_space_offset, I1 = index_space_size).
 constexpr IReg kIEnd{2};          // start + size

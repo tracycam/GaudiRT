@@ -20,7 +20,7 @@ namespace {
 
 using namespace detail;
 
-constexpr uint32_t kMaxTpcTensors = 16u;
+constexpr uint32_t kMaxTpcTensors = kCodegenMaxTensors;
 constexpr uint32_t kMaxTpcSrfs = 32u;
 
 std::atomic<uint64_t> g_next_builder_id{1};
@@ -877,7 +877,7 @@ Val RowReduceBuilder::cast(Val a, DType target_dtype) {
 Val RowReduceBuilder::push_reduce(IrOp op, Val v) {
   check_val(v);
   const uint8_t src_stage = nodes_[v.id].stage;
-  if (src_stage >= 2u) {
+  if (src_stage >= kCodegenMaxReduceStages) {
     throw std::invalid_argument(
         "RowReduceBuilder supports at most 2 dependent reduction stages");
   }

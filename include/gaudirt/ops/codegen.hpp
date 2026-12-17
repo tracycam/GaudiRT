@@ -7,9 +7,15 @@
 #include <utility>
 #include <vector>
 
+#include "gaudirt/c_ops.h"
 #include "gaudirt/types.hpp"
 
 namespace gaudirt::ops {
+
+// Authoritative hardware & direct-VLIW backend limits (single source of truth from c_ops.h).
+inline constexpr uint32_t kCodegenMaxTensors = GRT_CODEGEN_MAX_TENSORS;
+inline constexpr uint32_t kCodegenMaxDirectVliwSrfs = GRT_CODEGEN_MAX_SRFS;
+inline constexpr uint32_t kCodegenMaxReduceStages = GRT_CODEGEN_MAX_REDUCE_STAGES;
 
 // Pure-host TPC-C Fusion Codegen for Gaudi2 24xTPC (zero Device / SCAL deps).
 // Supports two composable vector templates in FP32 VRF (128-wide bfloat128 / 2x float64):

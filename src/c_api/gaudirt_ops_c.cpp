@@ -282,6 +282,13 @@ const char* grt_codegen_spec_hash(const grt_codegen_spec_t* spec) {
   return spec ? spec->spec.canonical_hash.c_str() : "";
 }
 
+void grt_codegen_get_limits(grt_codegen_limits_t* out_limits) {
+  if (!out_limits) return;
+  out_limits->max_tensors = gaudirt::ops::kCodegenMaxTensors;
+  out_limits->max_srfs = gaudirt::ops::kCodegenMaxDirectVliwSrfs;
+  out_limits->max_reduce_stages = gaudirt::ops::kCodegenMaxReduceStages;
+}
+
 size_t grt_codegen_spec_vliw_bytes(const grt_codegen_spec_t* spec) {
   return spec ? spec->vliw_bytes : 0u;
 }
