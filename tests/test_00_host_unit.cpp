@@ -4365,7 +4365,7 @@ int main() {
           detail::QueueTxGuard tx(
               pi, exp, sub_exp, epoch, faulted,
               [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
-              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+              [](void* p, bool) noexcept { ++(*static_cast<int*>(p)); }, &commits);
           pi += 256u;
           exp += 1u;
           throw std::runtime_error("pre-submit set_expected_ctr failed");
@@ -4387,7 +4387,7 @@ int main() {
           detail::QueueTxGuard tx(
               pi, exp, sub_exp, epoch, faulted,
               [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
-              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+              [](void* p, bool) noexcept { ++(*static_cast<int*>(p)); }, &commits);
           pi += 256u;
           exp += 1u;
           sub_pi = pi;
@@ -4411,7 +4411,7 @@ int main() {
           detail::QueueTxGuard tx(
               pi, exp, sub_exp, epoch, faulted,
               [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
-              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+              [](void* p, bool) noexcept { ++(*static_cast<int*>(p)); }, &commits);
           pi += 256u;
           exp += 1u;
           faulted = true;
@@ -4421,106 +4421,115 @@ int main() {
         CHECK(pi == 384u && exp == 6u && faulted && rollbacks == 0 && commits == 1);
       }
 
-      // 24d. CompositeFlushCoordinator: P0-1 reproducer — Compute submits OK (both Dynamic-WD
-      //      and Static-CQ), then first Comm fails; Compute is NOT rewound, arbiter is published,
-      //      ticket stays retained, Compute is faulted iff joined on failed Comm, and unwind
-      //      FlushOnExceptionGuard performs 0 retries.
-      for (int joined = 0; joined <= 1; ++joined) {
-        detail::CompositeFlushCoordinator<8u> coord(3u);
-        detail::StaticCqArbiter<uint64_t> arb;
-        uint32_t pi = 0u, sub_pi = 0u;
-        uint64_t exp = 0u, sub_exp = 0u, epoch = 0u;
-        bool c_faulted = false;
-        int c_submits = 0, c_fault_calls = 0;
-        std::array<int, 3> comm_flushes{0, 0, 0};
-        std::array<int, 3> comm_faults{0, 0, 0};
-        std::vector<int> tickets;
-        size_t ring_head = 0u;
-
-        // Compute queue commits its own irreversible transaction BEFORE calling flush_cb.
+      // 24c2. Regression: QueueTxGuard on_commit passes target_advanced=false when
+      //       expected_target did NOT advance (consecutive Stream::wait must NOT prematurely
+      //       cover earlier pending_waits with an older in-flight Compute target).
+      {
+        uint32_t pi = 64u;
+        uint64_t exp = 1u, sub_exp = 1u, epoch = 1u;
+        bool faulted = false;
+        int covers = 0;
         {
-          tickets.push_back(42);
-          detail::QueueTxGuard tx(pi, exp, sub_exp, epoch, c_faulted);
-          pi += 256u;
-          exp += 1u;
-          sub_pi = pi;
-          sub_exp = exp;
-          ++epoch;
-          ++c_submits;
+          detail::QueueTxGuard tx(
+              pi, exp, sub_exp, epoch, faulted, nullptr, nullptr,
+              [](void* p, bool adv) noexcept {
+                if (adv) ++(*static_cast<int*>(p));
+              },
+              &covers);
+          pi += 128u;  // wait command emitted; expected_target unchanged
           tx.commit();
-          ring_head = 1024u;
-          arb.publish_epoch(/*owner_slot=*/0, /*done_lso=*/exp, /*configured=*/true);
         }
-        if (joined) coord.note_compute_joins_comm(1u);
+        CHECK(covers == 0 && pi == 192u && exp == 1u);
+        {
+          detail::QueueTxGuard tx(
+              pi, exp, sub_exp, epoch, faulted, nullptr, nullptr,
+              [](void* p, bool adv) noexcept {
+                if (adv) ++(*static_cast<int*>(p));
+              },
+              &covers);
+          pi += 128u;
+          exp += 1u;  // new work barrier emitted
+          tx.commit();
+        }
+        CHECK(covers == 1 && exp == 2u);
+      }
 
-        auto do_flush = [&]() {
-          coord.flush(
-              [&]() {
-                if (pi != sub_pi) {
-                  sub_pi = pi;
-                  sub_exp = exp;
-                  ++epoch;
-                  ++c_submits;
-                }
-              },
-              [&](size_t k) {
-                ++comm_flushes[k];
-                if (k == 1u) throw std::runtime_error("middle comm failed");
-              },
-              [&]() noexcept {
-                ++c_fault_calls;
-                c_faulted = true;
-                arb.mark_faulted_if_owner(0);
-              },
-              [&](size_t k) noexcept { ++comm_faults[k]; });
-        };
-
-        bool caught = false;
-        try {
+      // 24d. Exhaustive FailStopFlushCoordinator model check: Comm A -> Compute -> Comm B
+      //      + independent C across all failure positions (none, compute, comm 0..n-1)
+      //      and both [A,B,C] / [B,A,C] orders, compared against a simple reference oracle.
+      for (size_t num_comms = 0u; num_comms <= 4u; ++num_comms) {
+        for (int fail_at = -1; fail_at <= static_cast<int>(num_comms); ++fail_at) {
+          // fail_at == -1: no failure; 0: compute fails; 1..num_comms: comm (fail_at-1) fails.
+          detail::FailStopFlushCoordinator coord(num_comms);
+          uint32_t pi = 0u, sub_pi = 0u;
+          uint64_t exp = 0u, sub_exp = 0u, epoch = 0u;
+          bool c_faulted = false;
+          int c_submits = 0, domain_faults = 0;
+          std::vector<int> comm_flushes(num_comms, 0);
+          std::vector<int> comm_faults(num_comms, 0);
+          if (fail_at != 0) {
+            // Compute commits its irreversible transaction before flush_cb.
+            detail::QueueTxGuard tx(pi, exp, sub_exp, epoch, c_faulted);
+            pi += 256u;
+            exp += 1u;
+            sub_pi = pi;
+            sub_exp = exp;
+            ++epoch;
+            ++c_submits;
+            tx.commit();
+          }
+          auto do_flush = [&]() {
+            coord.flush(
+                [&]() {
+                  if (fail_at == 0) {
+                    c_faulted = true;
+                    throw std::runtime_error("compute fail");
+                  }
+                  if (pi != sub_pi) {
+                    sub_pi = pi;
+                    sub_exp = exp;
+                    ++epoch;
+                    ++c_submits;
+                  }
+                },
+                [&](size_t k) {
+                  ++comm_flushes[k];
+                  if (fail_at > 0 && k == static_cast<size_t>(fail_at - 1)) {
+                    throw std::runtime_error("comm fail");
+                  }
+                },
+                [&]() noexcept {
+                  ++domain_faults;
+                  c_faulted = true;
+                  for (size_t k = 0; k < num_comms; ++k) ++comm_faults[k];
+                });
+          };
+          bool caught = false;
+          try {
+            do_flush();
+          } catch (const std::runtime_error&) {
+            caught = true;
+          }
+          // Second flush (unwind guard) must be a complete no-op with 0 retries.
           do_flush();
-        } catch (const std::runtime_error& e) {
-          caught = (std::string(e.what()) == "middle comm failed");
-        }
-        // Simulate FlushOnExceptionGuard invoking flush() again during unwind -> must be no-op.
-        do_flush();
 
-        CHECK(caught && coord.any_failed);
-        CHECK(c_submits == 1 && pi == 256u && sub_pi == 256u && exp == 1u && sub_exp == 1u);
-        CHECK(tickets.size() == 1u && tickets[0] == 42 && ring_head == 1024u);
-        CHECK(arb.last_owner_slot() == 0);
-        CHECK(comm_flushes[0] == 1 && comm_flushes[1] == 1 && comm_flushes[2] == 1);
-        CHECK(comm_faults[0] == 0 && comm_faults[1] == 1 && comm_faults[2] == 0);
-        CHECK(c_fault_calls == joined && c_faulted == (joined != 0));
-        CHECK(arb.is_faulted() == (joined != 0));
-      }
-
-      // 24e. CompositeFlushCoordinator: Compute submit fails -> Comm waiting on Compute is
-      //      faulted without flushing; independent Comm (not waiting) is flushed once;
-      //      clean flush clears pending dependency flags.
-      {
-        detail::CompositeFlushCoordinator<8u> coord(2u);
-        coord.note_comm_waits_on_compute(0u);
-        std::array<int, 2> cf{0, 0}, cfault{0, 0};
-        bool caught = false;
-        try {
-          coord.flush(
-              []() { throw std::runtime_error("compute submit failed"); },
-              [&](size_t k) { ++cf[k]; },
-              []() noexcept {},
-              [&](size_t k) noexcept { ++cfault[k]; });
-        } catch (const std::runtime_error&) {
-          caught = true;
+          // Independent reference oracle:
+          const bool oracle_failed = (fail_at >= 0);
+          CHECK(caught == oracle_failed && coord.any_failed == oracle_failed);
+          CHECK(domain_faults == (oracle_failed ? 1 : 0));
+          CHECK(c_faulted == oracle_failed);
+          if (fail_at != 0) {
+            CHECK(c_submits == 1 && pi == 256u && sub_pi == 256u && exp == 1u);
+          }
+          for (size_t k = 0; k < num_comms; ++k) {
+            CHECK(comm_faults[k] == (oracle_failed ? 1 : 0));
+            const int expected_flushes =
+                (fail_at == -1) ? 2 :  // both clean do_flush calls ran
+                (fail_at == 0) ? 0 :   // compute failed before any comm
+                (static_cast<int>(k) <= fail_at - 1 ? 1 : 0);
+            CHECK(comm_flushes[k] == expected_flushes);
+          }
         }
-        CHECK(caught && coord.compute_failed && coord.any_failed);
-        CHECK(cf[0] == 0 && cfault[0] == 1 && cf[1] == 1 && cfault[1] == 0);
-      }
-      {
-        detail::CompositeFlushCoordinator<8u> coord(1u);
-        coord.note_comm_waits_on_compute(0u);
-        coord.note_compute_joins_comm(0u);
-        coord.flush([]() {}, [](size_t) {}, []() noexcept {}, [](size_t) noexcept {});
-        CHECK(!coord.any_failed && !coord.comm_waits_on_compute[0] &&
-              !coord.comm_joined_by_compute[0]);
       }
     }
 

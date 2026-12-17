@@ -1151,7 +1151,7 @@ class StaticCqArbiter {
     }
   }
 
-  void invalidate_pipe_mons_config() noexcept { pipe_mons_configured_ = false; }
+  // Fail-stop: if the owning stream is not already faulted, faults it.
   bool pipe_mons_configured() const noexcept { return pipe_mons_configured_; }
   bool is_faulted() const noexcept { return faulted_; }
   int last_owner_slot() const noexcept { return last_owner_slot_; }
@@ -1283,7 +1283,9 @@ struct QueueTxGuard {
   uint64_t saved_submit_epoch;
   void (*on_rollback_fn)(void*) noexcept = nullptr;
   void* on_rollback_ctx = nullptr;
-  void (*on_commit_fn)(void*) noexcept = nullptr;
+  // Notifies the caller on commit (or when unwinding after hardware visibility) whether
+  // `expected_target` strictly advanced past `saved_expected`.
+  void (*on_commit_fn)(void*, bool target_advanced) noexcept = nullptr;
   void* on_commit_ctx = nullptr;
   bool armed = true;
 
@@ -1294,7 +1296,7 @@ struct QueueTxGuard {
                const bool& faulted_ref,
                void (*rollback_fn)(void*) noexcept = nullptr,
                void* rollback_ctx = nullptr,
-               void (*commit_fn)(void*) noexcept = nullptr,
+               void (*commit_fn)(void*, bool) noexcept = nullptr,
                void* commit_ctx = nullptr) noexcept
       : pi(pi_ref),
         expected_target(exp_ref),
@@ -1321,7 +1323,7 @@ struct QueueTxGuard {
   void commit() noexcept {
     if (!armed) return;
     armed = false;
-    if (on_commit_fn) on_commit_fn(on_commit_ctx);
+    if (on_commit_fn) on_commit_fn(on_commit_ctx, expected_target > saved_expected);
   }
 
   ~QueueTxGuard() noexcept {
@@ -1331,82 +1333,47 @@ struct QueueTxGuard {
       expected_target = saved_expected;
       if (on_rollback_fn) on_rollback_fn(on_rollback_ctx);
     } else if (on_commit_fn) {
-      on_commit_fn(on_commit_ctx);
+      on_commit_fn(on_commit_ctx, expected_target > saved_expected);
     }
   }
 };
 
-// Multi-queue composite flush coordinator (F7 / P0-1).
-// Each physical queue is flushed independently and at most once per dirty batch.
-// Once any queue fails, `any_failed` latches true so subsequent calls (such as an
-// exception-unwind guard) return immediately with zero retries. Dependent queues
-// whose cross-queue wait would stall on a failed producer are faulted immediately.
-template <size_t MaxComms>
-struct CompositeFlushCoordinator {
+// Device-level fail-stop multi-queue composite flush coordinator.
+// Flushes Compute then each registered Comm queue at most once per dirty batch.
+// On ANY failure, latches `any_failed = true`, calls `fault_domain()` (which marks the
+// Device Faulted and faults Compute plus all registered Comm queues — including queues
+// already submitted earlier in the same batch), skips flushing all remaining queues,
+// and rethrows. Subsequent `flush()` calls (e.g. during unwind) are guaranteed no-ops.
+struct FailStopFlushCoordinator {
   size_t num_comms = 0;
-  std::array<bool, MaxComms> comm_failed{};
-  std::array<bool, MaxComms> comm_waits_on_compute{};
-  std::array<bool, MaxComms> comm_joined_by_compute{};
-  bool compute_failed = false;
   bool any_failed = false;
 
-  explicit CompositeFlushCoordinator(size_t n = 0) noexcept
-      : num_comms(n < MaxComms ? n : MaxComms) {}
+  explicit FailStopFlushCoordinator(size_t n = 0) noexcept : num_comms(n) {}
 
-  void note_comm_waits_on_compute(size_t k) noexcept {
-    if (k < num_comms) comm_waits_on_compute[k] = true;
-  }
-  void note_compute_joins_comm(size_t k) noexcept {
-    if (k < num_comms) comm_joined_by_compute[k] = true;
+  template <typename FaultDomainFn>
+  void abort_domain(FaultDomainFn&& fault_domain) noexcept {
+    if (any_failed) return;
+    any_failed = true;
+    fault_domain();
   }
 
-  template <typename SubmitComputeFn, typename FlushCommFn,
-            typename FaultComputeFn, typename FaultCommFn>
+  template <typename SubmitComputeFn, typename FlushCommFn, typename FaultDomainFn>
   void flush(SubmitComputeFn&& submit_compute,
              FlushCommFn&& flush_comm,
-             FaultComputeFn&& fault_compute,
-             FaultCommFn&& fault_comm) {
+             FaultDomainFn&& fault_domain) {
     if (any_failed) {
       return;
     }
-    std::exception_ptr first_err;
-    if (!compute_failed) {
-      try {
-        submit_compute();
-      } catch (...) {
-        first_err = std::current_exception();
-        compute_failed = true;
-        any_failed = true;
-        for (size_t k = 0; k < num_comms; ++k) {
-          if (comm_waits_on_compute[k] && !comm_failed[k]) {
-            comm_failed[k] = true;
-            fault_comm(k);
-          }
-        }
-      }
-    }
-    for (size_t k = 0; k < num_comms; ++k) {
-      if (comm_failed[k]) continue;
-      try {
+    try {
+      submit_compute();
+      for (size_t k = 0; k < num_comms; ++k) {
         flush_comm(k);
-      } catch (...) {
-        if (!first_err) first_err = std::current_exception();
-        comm_failed[k] = true;
-        any_failed = true;
-        fault_comm(k);
-        if (comm_joined_by_compute[k] && !compute_failed) {
-          compute_failed = true;
-          fault_compute();
-        }
       }
+    } catch (...) {
+      any_failed = true;
+      fault_domain();
+      throw;
     }
-    if (first_err) {
-      std::rethrow_exception(first_err);
-    }
-    // Both Compute and every registered Comm queue have now been submitted cleanly,
-    // so previously recorded unsubmitted cross-queue dependencies are satisfied.
-    comm_waits_on_compute.fill(false);
-    comm_joined_by_compute.fill(false);
   }
 };
 

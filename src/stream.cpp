@@ -48,6 +48,10 @@ size_t compute_static_pred_subseg_ring_need(const StaticPredSubSeg& sub) {
   return need;
 }
 
+size_t compute_static_pred_subseg_ccb_need(const StaticPredSubSeg& sub) noexcept {
+  return 4096u + static_cast<size_t>(sub.num_pipe_sobs_used) * 16u + sub.chunks.size() * 64u;
+}
+
 [[noreturn]] void throw_rc(const char* what, int rc) {
   throw std::runtime_error(std::string(what) + " failed (rc=" +
                            std::to_string(rc) + ")");
@@ -292,6 +296,11 @@ struct Stream::Impl {
           std::string(what) + ": Stream '" + queue_name +
           "' is permanently faulted after a prior submission or drain failure");
     }
+    if (lifetime && !lifetime->is_healthy()) {
+      throw std::runtime_error(
+          std::string(what) + ": Device is " +
+          (lifetime->is_faulted() ? "permanently faulted (fail-stop)" : "closed"));
+    }
   }
 
   void invalidate_mon_caches() noexcept {
@@ -315,7 +324,8 @@ struct Stream::Impl {
     static void on_rollback(void* p) noexcept {
       static_cast<Impl*>(p)->invalidate_mon_caches();
     }
-    static void on_commit(void* p) noexcept {
+    static void on_commit(void* p, bool target_advanced) noexcept {
+      if (!target_advanced) return;
       auto* self = static_cast<Impl*>(p);
       self->pending_waits.cover_uncovered(self->expected_target);
     }
@@ -457,9 +467,10 @@ struct Stream::Impl {
       pending_waits.clear();
       return;
     }
-    if (stream_faulted) {
+    if (stream_faulted || (lifetime && lifetime->is_faulted())) {
       quarantine_after_drain_failure();
       if (compute_stream_counted) {
+        std::lock_guard<std::mutex> scq_lk(dev.impl().static_cq.mu);
         dev.impl().static_cq.active_compute_streams.fetch_sub(1u, std::memory_order_acq_rel);
         compute_stream_counted = false;
       }
@@ -519,6 +530,7 @@ struct Stream::Impl {
           quarantine_after_drain_failure();
         });
     if (compute_stream_counted) {
+      std::lock_guard<std::mutex> scq_lk(dev.impl().static_cq.mu);
       dev.impl().static_cq.active_compute_streams.fetch_sub(1u, std::memory_order_acq_rel);
       compute_stream_counted = false;
     }
@@ -744,7 +756,6 @@ struct Stream::Impl {
         (kind == StreamKind::Comm || expected_target == submitted_expected_target)) {
       return false;
     }
-    const uint32_t saved_pi = pi;
     const uint32_t align = (kind == StreamKind::Comm)
                                ? std::max(cmd_align, sub_align)
                                : sub_align;
@@ -757,7 +768,8 @@ struct Stream::Impl {
     if (kind != StreamKind::Comm && expected_target > submitted_expected_target) {
       const int rc_ctr = scal_completion_group_set_expected_ctr(cg, expected_target);
       if (rc_ctr != SCAL_SUCCESS) {
-        pi = saved_pi;
+        // Closed-source libscal.so cannot prove CG/HW state stayed unmodified on error.
+        quarantine_after_drain_failure();
         throw_rc("scal_completion_group_set_expected_ctr", rc_ctr);
       }
       submitted_expected_target = expected_target;
@@ -998,13 +1010,20 @@ struct Stream::Impl {
       if (obs > completed_target) mark_completed(obs);
     }
     if (target <= completed_target) return;
+    require_healthy("Stream::wait_target");
     // Always flush buffered CCB commands before waiting so hardware sees `target`.
     (void)submit_if_dirty();
     if (kind == StreamKind::Comm) {
       const auto t0 = std::chrono::steady_clock::now();
       uint32_t spins = 0;
       for (;;) {
-        const uint64_t cur = read_comm_long_so();
+        uint64_t cur = 0u;
+        try {
+          cur = read_comm_long_so();
+        } catch (...) {
+          quarantine_after_drain_failure();
+          throw;
+        }
         if (cur >= target) {
           mark_completed(cur);
           return;
@@ -1017,6 +1036,7 @@ struct Stream::Impl {
                   std::chrono::steady_clock::now() - t0)
                   .count());
           if (elapsed_us >= timeout_us) {
+            quarantine_after_drain_failure();
             throw std::runtime_error(
                 "Comm stream timed out waiting for target " + std::to_string(target) +
                 " (current=" + std::to_string(cur) + ")");
@@ -1027,6 +1047,7 @@ struct Stream::Impl {
     }
     const int rc = scal_completion_group_wait(cg, target, timeout_us);
     if (rc != SCAL_SUCCESS) {
+      quarantine_after_drain_failure();
       throw_rc("scal_completion_group_wait", rc);
     }
     mark_completed(target);
@@ -1038,8 +1059,15 @@ struct Stream::Impl {
       if (obs > completed_target) mark_completed(obs);
     }
     if (target <= completed_target) return true;
+    require_healthy("Stream::poll_target");
     if (kind == StreamKind::Comm) {
-      const uint64_t cur = read_comm_long_so();
+      uint64_t cur = 0u;
+      try {
+        cur = read_comm_long_so();
+      } catch (...) {
+        quarantine_after_drain_failure();
+        throw;
+      }
       if (cur >= target) {
         mark_completed(cur);
         return true;
@@ -1054,6 +1082,7 @@ struct Stream::Impl {
     if (rc == SCAL_TIMED_OUT) {
       return false;
     }
+    quarantine_after_drain_failure();
     throw_rc("scal_completion_group_wait(poll)", rc);
   }
 
@@ -1120,7 +1149,7 @@ struct Stream::Impl {
     constexpr uint32_t kCcbMargin = detail::kCcbSafetyMarginBytes;
     for (;;) {
       const uint32_t used = static_cast<uint32_t>(pi - ccb_tail_pi);
-      if (used + need_bytes + kCcbMargin < ccb_size) break;
+      if (static_cast<uint64_t>(used) + need_bytes + kCcbMargin < ccb_size) break;
       if (!inflight_tickets.empty()) {
         const size_t before = inflight_tickets.size();
         reap_completed_tickets_nonblocking();
@@ -1132,7 +1161,8 @@ struct Stream::Impl {
       // Unticketed CCB commands (e.g. Comm collectives or Stream::wait() FENCE_WAITs).
       if (expected_target > completed_target) {
         if (poll_target(expected_target) &&
-            static_cast<uint32_t>(pi - ccb_tail_pi) + need_bytes + kCcbMargin < ccb_size) {
+            static_cast<uint64_t>(static_cast<uint32_t>(pi - ccb_tail_pi)) +
+                need_bytes + kCcbMargin < ccb_size) {
           break;
         }
         if (flush_cb) flush_cb(flush_ctx);
@@ -1200,6 +1230,7 @@ struct Stream::Impl {
     if (set_ctr_now) {
       const int rc = scal_completion_group_set_expected_ctr(cg, next_target);
       if (rc != SCAL_SUCCESS) {
+        quarantine_after_drain_failure();
         throw_rc("scal_completion_group_set_expected_ctr", rc);
       }
       submitted_expected_target = next_target;
@@ -1722,7 +1753,6 @@ struct Stream::Impl {
       const bool tpc_code_on_ring = sub.has_tpc && !sub.tpc_code_cpu.empty();
       const bool mme_code_on_ring = sub.has_mme && !sub.mme_code_cpu.empty();
 
-      const size_t ring_need_check = compute_static_pred_subseg_ring_need(sub);
       size_t ring_need = 0u;
       std::vector<size_t> tpc_meta_offs(sub.chunks.size(), 0u);
       std::vector<size_t> mme_meta_offs(sub.chunks.size(), 0u);
@@ -1745,8 +1775,6 @@ struct Stream::Impl {
         mme_code_off = ring_need;
         ring_need += align_up(std::max<size_t>(sub.mme_code_cpu.size(), 256u), 256u);
       }
-      (void)ring_need_check;
-
       // Reserve host ring & CCB strictly BEFORE acquiring `scq.mu` so no blocking
       // hardware wait can ever run while holding the cross-stream Static-CQ mutex.
       size_t host_lo = 0u, host_hi = 0u;
@@ -1793,8 +1821,7 @@ struct Stream::Impl {
 
       // Include headroom for optional 2048 B one-time monitor config + 512 B cross-stream
       // Long-SO wait + 512 B trailing empty barrier so encoding inside `scq.mu` never blocks.
-      const size_t need_ccb_sz =
-          4096u + static_cast<size_t>(sub.num_pipe_sobs_used) * 16u + sub.chunks.size() * 64u;
+      const size_t need_ccb_sz = compute_static_pred_subseg_ccb_need(sub);
       detail::validate_ccb_request_size(need_ccb_sz, ccb_size,
                                         "Stream::dispatch_static_pred_seg");
       ensure_ccb_space(static_cast<uint32_t>(need_ccb_sz), flush_cb, flush_ctx);
@@ -2205,6 +2232,7 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
     impl->owned_slot = slot;
   }
   if (kind == StreamKind::Compute) {
+    std::lock_guard<std::mutex> scq_lk(dev.impl().static_cq.mu);
     dev.impl().static_cq.active_compute_streams.fetch_add(1u, std::memory_order_acq_rel);
     impl->compute_stream_counted = true;
   }
@@ -2289,9 +2317,11 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
     pq.sub_align =
         pq.stream_info.submission_alignment ? pq.stream_info.submission_alignment : 2u;
     if (!detail::is_power_of_two_u64(pq.ccb_size) ||
-        !detail::is_power_of_two_u64(pq.cmd_align)) {
+        !detail::is_power_of_two_u64(pq.cmd_align) ||
+        !detail::is_power_of_two_u64(pq.sub_align) ||
+        pq.sub_align > pq.ccb_size) {
       throw std::runtime_error(
-          "create_stream_impl: CCB size and command alignment must be powers of two");
+          "create_stream_impl: CCB size, command alignment, and submission alignment must be valid powers of two");
     }
 
     if (kind == StreamKind::Comm) {
@@ -2410,10 +2440,11 @@ Stream StreamInternalAccess::create_comm_stream(const Device& dev) {
   const uint32_t comm_idx = static_cast<uint32_t>(slot - 6);
   // Single ownership transfer: if create_stream_impl throws before transfer(), `lease`
   // releases `slot` once; after transfer(), `~Stream::Impl()` releases (or faults) it once.
-  // Comm owns the external Device lease, so its internal comm_stream is untracked.
+  // Track comm_stream externally so Device::close() cannot tear down Device::Impl while
+  // a concurrent Event observer still holds `impl_.lock()` after Comm::Impl destructs.
   return Stream(create_stream_impl(dev, StreamKind::Comm, comm_idx,
                                    /*allow_internal=*/true, &lease,
-                                   /*track_external=*/false));
+                                   /*track_external=*/true));
 }
 
 const Device& StreamInternalAccess::device(const Stream& s) {
@@ -2424,13 +2455,11 @@ void StreamInternalAccess::emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_
   require_live(s.impl_).push_lbw_write(mmio_addr, data);
 }
 
-void StreamInternalAccess::emit_fence_wait(Stream& s, uint32_t fence_id, uint32_t target) {
-  require_live(s.impl_).push_fence_wait(fence_id, target);
-}
-
 void StreamInternalAccess::emit_wait_long_so(Stream& s, const detail::LongSoRef& ref,
                                              uint32_t fence_id, bool submit_now) {
-  require_live(s.impl_).emit_wait_long_so(ref, fence_id, submit_now);
+  auto& si = require_live(s.impl_);
+  si.require_healthy("Stream::emit_wait_long_so");
+  si.emit_wait_long_so(ref, fence_id, submit_now);
 }
 
 void StreamInternalAccess::emit_wait_gp_sob(Stream& s, const detail::SobRef& sob,
@@ -2438,13 +2467,6 @@ void StreamInternalAccess::emit_wait_gp_sob(Stream& s, const detail::SobRef& sob
                                             uint32_t fence_id, bool auto_dec,
                                             bool submit_now) {
   require_live(s.impl_).emit_wait_gp_sob(sob, mon, target, fence_id, auto_dec, submit_now);
-}
-
-void StreamInternalAccess::emit_signal_sob(Stream& s, const detail::SobRef& sob,
-                                           int16_t delta, bool submit_now) {
-  auto& si = require_live(s.impl_);
-  si.push_lbw_write(sob.mmio_addr(), detail::encode_sob_add(delta, false));
-  if (submit_now) si.submit();
 }
 
 void StreamInternalAccess::emit_reset_sob(Stream& s, const detail::SobRef& sob,
@@ -2902,7 +2924,12 @@ void Event::sync(uint64_t timeout_us) const {
         sp->observe_wait_target(target_, timeout_us);
       } else if (completion_) {
         // ~Stream() always sets Draining/Completed/Failed before dropping shared_ptr<Impl>.
-        wait_non_live(completion_->current_phase());
+        const auto cur_ph = completion_->current_phase();
+        if (cur_ph == detail::StreamLifecyclePhase::Live) {
+          throw std::runtime_error(
+              "Event::sync() failed: originating Stream expired without terminal phase");
+        }
+        wait_non_live(cur_ph);
       }
     }
   }
@@ -3518,6 +3545,9 @@ void Stream::launch(const GraphExec& exec) {
         if (compute_static_pred_subseg_ring_need(sub) > kStreamRingBytes) {
           throw std::runtime_error("Static-CQ payload exceeds 16 MiB Stream host_shared ring buffer");
         }
+        detail::validate_ccb_request_size(
+            compute_static_pred_subseg_ccb_need(sub), s.ccb_size,
+            "Stream::launch(StaticPredCompute)");
       }
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
       auto comm_sp = step.comm_step.comm_wp.lock();
@@ -3558,7 +3588,11 @@ void Stream::launch(const GraphExec& exec) {
           break;
         }
       }
-      if (!seen && num_unique_comms < unique_comms.size()) {
+      if (!seen) {
+        if (num_unique_comms >= unique_comms.size()) {
+          throw std::logic_error(
+              "Stream::launch: composite GraphExec exceeds maximum distinct Comm streams per Device");
+        }
         unique_comms[num_unique_comms++] = comm_sp;
       }
       resolved_comms[i] = GraphExec::Impl::CompositeLaunchScratch::ResolvedComm{
@@ -3569,13 +3603,16 @@ void Stream::launch(const GraphExec& exec) {
   struct CompositeFlushCtx {
     Stream::Impl* compute_impl;
     std::shared_ptr<Comm::Impl>* comms;
-    detail::CompositeFlushCoordinator<kMaxCommStreamsPerDevice> coord;
+    detail::FailStopFlushCoordinator coord;
 
-    size_t find_comm_idx(const Comm::Impl* ptr) const noexcept {
-      for (size_t k = 0; k < coord.num_comms; ++k) {
-        if (comms[k].get() == ptr) return k;
+    void fault_domain() noexcept {
+      if (compute_impl) {
+        compute_impl->dev.impl().mark_faulted();
+        compute_impl->quarantine_after_drain_failure();
       }
-      return coord.num_comms;
+      for (size_t k = 0; k < coord.num_comms; ++k) {
+        if (comms[k]) CommInternalAccess::fault_comm_stream(comms[k]);
+      }
     }
 
     void flush() {
@@ -3584,28 +3621,42 @@ void Stream::launch(const GraphExec& exec) {
           [&](size_t k) {
             if (comms[k]) CommInternalAccess::flush_comm_stream(comms[k]);
           },
-          [&]() noexcept { compute_impl->quarantine_after_drain_failure(); },
-          [&](size_t k) noexcept {
-            if (comms[k]) CommInternalAccess::fault_comm_stream(comms[k]);
-          });
+          [&]() noexcept { fault_domain(); });
     }
     static void callback(void* p) { static_cast<CompositeFlushCtx*>(p)->flush(); }
   };
   CompositeFlushCtx flush_ctx{
       &s, unique_comms.data(),
-      detail::CompositeFlushCoordinator<kMaxCommStreamsPerDevice>(num_unique_comms)};
+      detail::FailStopFlushCoordinator(num_unique_comms)};
+  const uint32_t pre_launch_pi = s.pi;
+  const uint64_t pre_launch_epoch = s.submit_epoch;
   struct FlushOnExceptionGuard {
     CompositeFlushCtx* ctx;
+    uint32_t pre_pi;
+    uint64_t pre_epoch;
     bool armed = true;
     ~FlushOnExceptionGuard() noexcept {
-      if (armed) {
-        try {
-          ctx->flush();
-        } catch (...) {
+      if (!armed) return;
+      const bool any_compute_touched =
+          ctx->compute_impl &&
+          (ctx->compute_impl->pi != pre_pi ||
+           ctx->compute_impl->submit_epoch != pre_epoch ||
+           ctx->compute_impl->stream_faulted);
+      bool any_comm_touched = false;
+      for (size_t k = 0; k < ctx->coord.num_comms; ++k) {
+        if (ctx->comms[k] && CommInternalAccess::comm_stream_dirty_or_faulted(ctx->comms[k])) {
+          any_comm_touched = true;
+          break;
         }
       }
+      if (ctx->coord.any_failed || any_compute_touched || any_comm_touched ||
+          (ctx->compute_impl && ctx->compute_impl->dev.is_faulted())) {
+        // Under Device-level fail-stop, never submit half-encoded cross-queue commands
+        // after an exception mid-launch; fault the domain so no consumer hangs silently.
+        ctx->coord.abort_domain([&]() noexcept { ctx->fault_domain(); });
+      }
     }
-  } flush_guard{&flush_ctx, /*armed=*/true};
+  } flush_guard{&flush_ctx, pre_launch_pi, pre_launch_epoch, /*armed=*/true};
 
   // Snapshot Compute stream's pre-launch bounded synchronization frontier (own Long SO +
   // all uncovered distinct producer Long SOs, <= kNumPhysicalQueueSlots = 15) so any
@@ -3748,10 +3799,6 @@ void Stream::launch(const GraphExec& exec) {
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
-      if (waits_on_in_graph_compute && s.pi != s.submitted_pi) {
-        flush_ctx.coord.note_comm_waits_on_compute(
-            flush_ctx.find_comm_idx(resolved_comms[i].comm_sp.get()));
-      }
       if (s.profiler != nullptr) {
         uint64_t prof_comm_bytes = step.comm_step.send_bytes;
         if (is_variable_comm_op(step.comm_step.kind) && step.comm_step.comm_slice_patch_id != 0u) {
@@ -3781,8 +3828,6 @@ void Stream::launch(const GraphExec& exec) {
         Stream::Impl::CcbTxGuard tx(s);
         s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/false);
         tx.commit();
-        flush_ctx.coord.note_compute_joins_comm(
-            flush_ctx.find_comm_idx(resolved_comms[w].comm_sp.get()));
       }
       if (s.profiler != nullptr) {
         const auto& cstep = ex.steps[w].comm_step;

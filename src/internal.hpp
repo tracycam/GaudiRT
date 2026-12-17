@@ -268,14 +268,11 @@ struct StreamInternalAccess {
   static Stream create_comm_stream(const Device& dev);
   static const Device& device(const Stream& s);
   static void emit_lbw_write(Stream& s, uint64_t mmio_addr, uint32_t data);
-  static void emit_fence_wait(Stream& s, uint32_t fence_id, uint32_t target);
   static void emit_wait_long_so(Stream& s, const detail::LongSoRef& ref,
                                 uint32_t fence_id, bool submit_now);
   static void emit_wait_gp_sob(Stream& s, const detail::SobRef& sob,
                                const detail::MonRef& mon, uint16_t target,
                                uint32_t fence_id, bool auto_dec, bool submit_now);
-  static void emit_signal_sob(Stream& s, const detail::SobRef& sob,
-                              int16_t delta, bool submit_now);
   static void emit_reset_sob(Stream& s, const detail::SobRef& sob,
                              uint16_t val, bool submit_now);
   static void submit_now(Stream& s);
@@ -377,10 +374,10 @@ struct CommInternalAccess {
                                              void (*flush_cb)(void*) = nullptr,
                                              void* flush_ctx = nullptr);
   static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
+  static bool comm_stream_dirty_or_faulted(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
-  static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);
   static void validate_comm_v_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
                                          CommOpKind kind,
                                          uint64_t send_addr, uint64_t recv_addr,
