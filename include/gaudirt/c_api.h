@@ -217,9 +217,41 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
                                  void* opaque,
                                  grt_release_fn_t release_fn);
 
-// Records operand read/write byte spans for an op just emitted on ctx's Compute Stream.
+// Pre-allocates in-flight buffer retention for an upcoming Eager Compute op emitted while
+// holding grt_context_lock(ctx) (v20007+). Call BEFORE emitting the hardware command, then
+// invoke grt_context_commit_op(ctx) (zero-alloc, noexcept in Eager mode) on success or
+// grt_context_abort_op(ctx) on failure. If grt_context_prepare_op() fails (e.g. OOM), no
+// command was emitted and the context remains Healthy. Nesting prepare_op calls is rejected
+// with GRT_ERR_INVALID_ARG. If the caller exits the outermost grt_context_unlock() without
+// committing or aborting, any pending prepared op is automatically aborted/published
+// according to whether the Compute stream's submit epoch advanced.
+int32_t grt_context_prepare_op(grt_context_t* ctx,
+                               const grt_operand_span_t* read_spans,
+                               size_t num_reads,
+                               const grt_operand_span_t* write_spans,
+                               size_t num_writes,
+                               size_t op_sram_bytes);
+
+// Publishes the currently prepared op (v20007+). Strictly zero-alloc and non-throwing in
+// Eager mode. Returns GRT_ERR_INVALID_ARG if no op is currently prepared.
+int32_t grt_context_commit_op(grt_context_t* ctx);
+
+// Resolves a prepared op when submission did not complete (v20007+, zero-alloc, noexcept):
+//   - If the Device faulted after prepare: quarantines retained buffers until close.
+//   - Else if the Compute stream's submit epoch advanced (partial multi-chunk submit):
+//     publishes retention onto the in-flight queue until completion.
+//   - Else (nothing submitted): discards retention cleanly; Device stays Healthy.
+void grt_context_abort_op(grt_context_t* ctx);
+
+// Legacy post-submit operand tracking for an op just emitted on ctx's Compute Stream.
 // In capture mode: records PatchSlot min_required_bytes, fixed buffer ownership, and peak SRAM.
 // In eager mode: records an async Event on the Compute Stream retaining all touched managed buffers.
+// Fail-closed contract: because this API is called AFTER the hardware command may already
+// have been submitted, any allocation or Event-record failure in Eager mode transitions the
+// owning Device to permanently Faulted (fail-stop) so subsequent grt_buffer_free() calls
+// retire buffers rather than freeing them while hardware may still access them.
+// Prefer grt_context_prepare_op() / grt_context_commit_op() / grt_context_abort_op() for
+// new callers so pre-submit OOM keeps the Device Healthy.
 int32_t grt_context_track_op(grt_context_t* ctx,
                              const grt_operand_span_t* read_spans,
                              size_t num_reads,

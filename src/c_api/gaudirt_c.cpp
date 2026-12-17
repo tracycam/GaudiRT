@@ -234,13 +234,28 @@ struct GrtBufferImpl {
         base_addr(buf.addr()),
         size(buf.size) {}
 
-  static void push_comm_ev(std::vector<gaudirt::Event>& evs, const gaudirt::Event& ev) {
+  static_assert(std::is_nothrow_copy_constructible_v<gaudirt::Event>,
+                "gaudirt::Event copy must be noexcept for zero-alloc post-submit publish");
+
+  static void prepare_comm_ev_slot(std::vector<gaudirt::Event>& evs) {
     evs.erase(std::remove_if(evs.begin(), evs.end(),
                              [](const gaudirt::Event& e) {
                                return !e.valid() || e.is_complete();
                              }),
               evs.end());
-    if (ev.valid()) evs.push_back(ev);
+    evs.reserve(evs.size() + 1u);
+  }
+
+  static void push_comm_ev_noexcept(std::vector<gaudirt::Event>& evs,
+                                    const gaudirt::Event& ev) noexcept {
+    if (ev.valid() && evs.size() < evs.capacity()) {
+      evs.push_back(ev);
+    }
+  }
+
+  static void push_comm_ev(std::vector<gaudirt::Event>& evs, const gaudirt::Event& ev) {
+    prepare_comm_ev_slot(evs);
+    push_comm_ev_noexcept(evs, ev);
   }
 
   static void drain_evs(std::vector<gaudirt::Event>& evs) {
@@ -552,6 +567,23 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
   bool any_dma_quarantined = false;
   std::list<TeardownWaiter> teardown_waiters;
 
+  // Unified Prepare -> Submit -> Publish staging handle shared by eager ops, graphs,
+  // collectives, P2P, and grt_context_{prepare,commit,abort}_op.
+  struct PreparedSubmission {
+    std::list<InflightSubmission> node;
+    std::vector<GrtBufferImpl*> write_ptrs;
+    std::vector<grt_operand_span_t> capture_reads;
+    std::vector<grt_operand_span_t> capture_writes;
+    size_t capture_sram_bytes = 0u;
+    uint64_t epoch_before = 0u;
+    bool was_faulted = false;
+    bool is_comm = false;
+    bool capturing = false;
+    bool active = false;
+  };
+
+  mutable PreparedSubmission staged_op;
+
   void lock_ctx() const {
     ctx_mu.lock();
     ++lock_depth;
@@ -561,9 +593,22 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
                             DirectRelease extra_direct = {}) const noexcept {
     DeferredReleaseBag to_run;
     const bool outermost = (--lock_depth == 0u);
-    if (outermost && !pending_releases.empty()) {
-      if (!keep) keep = weak_from_this().lock();
-      to_run.splice_from(pending_releases);
+    if (outermost) {
+      if (staged_op.active) {
+        auto* self = const_cast<GrtContextImpl*>(this);
+        if (staged_op.capturing || !self->stream) {
+          staged_op.active = false;
+          staged_op.node.clear();
+          staged_op.capture_reads.clear();
+          staged_op.capture_writes.clear();
+        } else {
+          self->resolve_aborted_prepared_noexcept(staged_op, *self->stream, /*as_comm=*/false);
+        }
+      }
+      if (!pending_releases.empty()) {
+        if (!keep) keep = weak_from_this().lock();
+        to_run.splice_from(pending_releases);
+      }
     }
     ctx_mu.unlock();
     if (outermost) {
@@ -673,8 +718,16 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
 
   ~GrtContextImpl() {
     if (closed.load(std::memory_order_acquire) && !dev) {
+      discard_prepared_noexcept(staged_op);
       pending_releases.clear();
       return;
+    }
+    if (staged_op.active) {
+      if (staged_op.capturing || !stream) {
+        discard_prepared_noexcept(staged_op);
+      } else {
+        resolve_aborted_prepared_noexcept(staged_op, *stream, /*as_comm=*/false);
+      }
     }
     bool sync_ok = dev && !dev->is_faulted();
     if (stream && stream->is_capturing()) {
@@ -1062,46 +1115,61 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     }
   }
 
+  // Legacy post-submit registration (used only by grt_context_track_op and
+  // gaudirt::capi::record_submission). Fails CLOSED into Device::Faulted if any
+  // allocation or Event record throws after hardware may have received a command.
   gaudirt::Event record_submission_on_stream(gaudirt::Stream& target_stream,
                                              bool is_comm_stream,
                                              const std::vector<uint64_t>& read_addrs,
                                              const std::vector<uint64_t>& write_addrs,
                                              DeferredReleaseBag& bag,
                                              std::vector<gaudirt::Buffer> temp_bufs = {}) {
-    gaudirt::Event ev = target_stream.record();
-    const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
-    submit_seq.store(seq, std::memory_order_release);
-    if (is_comm_stream) {
-      GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
-    } else {
-      last_compute_ev = ev;
-    }
-
-    std::vector<std::shared_ptr<GrtBufferImpl>> kept;
-    auto retain_addr = [&](uint64_t addr, bool is_write) {
-      if (addr == 0ull) return;
-      if (auto sp = find_containing_buffer(addr)) {
-        if (is_comm_stream) {
-          GrtBufferImpl::push_comm_ev(sp->comm_use_evs, ev);
-          if (is_write) GrtBufferImpl::push_comm_ev(sp->comm_write_evs, ev);
-        } else {
-          sp->last_compute_use_seq = seq;
-          if (is_write) sp->last_compute_write_seq = seq;
-        }
-        push_unique_buf(kept, std::move(sp));
+    try {
+      gaudirt::Event ev = target_stream.record();
+      const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
+      submit_seq.store(seq, std::memory_order_release);
+      if (is_comm_stream) {
+        GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
+      } else {
+        last_compute_ev = ev;
       }
-    };
-    for (uint64_t a : read_addrs) retain_addr(a, /*is_write=*/false);
-    for (uint64_t a : write_addrs) retain_addr(a, /*is_write=*/true);
 
-    inflight.push_back(InflightSubmission{
-        seq, is_comm_stream, ev, {}, std::move(kept), {}, std::move(temp_bufs)});
-    reap_completed(bag);
-    if (inflight.size() > kMaxInflightSubmissions) {
-      if (inflight.front().ev.valid()) inflight.front().ev.sync();
-      reap_completed(bag);
+      std::vector<std::shared_ptr<GrtBufferImpl>> kept;
+      auto retain_addr = [&](uint64_t addr, bool is_write) {
+        if (addr == 0ull) return;
+        if (auto sp = find_containing_buffer(addr)) {
+          if (is_comm_stream) {
+            GrtBufferImpl::push_comm_ev(sp->comm_use_evs, ev);
+            if (is_write) GrtBufferImpl::push_comm_ev(sp->comm_write_evs, ev);
+          } else {
+            sp->last_compute_use_seq = seq;
+            if (is_write) sp->last_compute_write_seq = seq;
+          }
+          push_unique_buf(kept, std::move(sp));
+        }
+      };
+      for (uint64_t a : read_addrs) retain_addr(a, /*is_write=*/false);
+      for (uint64_t a : write_addrs) retain_addr(a, /*is_write=*/true);
+
+      inflight.push_back(InflightSubmission{
+          seq, is_comm_stream, ev, {}, std::move(kept), {}, std::move(temp_bufs)});
+      try {
+        reap_completed(bag);
+        if (inflight.size() > kMaxInflightSubmissions) {
+          if (inflight.front().ev.valid()) inflight.front().ev.sync();
+          reap_completed(bag);
+        }
+      } catch (...) {
+        // Submission is already retained in `inflight`; do not lose retention on reap failure.
+      }
+      return ev;
+    } catch (...) {
+      if (dev) {
+        gaudirt::detail::device_mark_faulted(*dev);
+      }
+      any_dma_quarantined = true;
+      throw;
     }
-    return ev;
   }
 
   gaudirt::Event record_submission(const std::vector<uint64_t>& read_addrs,
@@ -1112,19 +1180,68 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
                                        read_addrs, write_addrs, bag, std::move(temp_bufs));
   }
 
-  struct StagedGraphSubmission {
-    std::list<InflightSubmission> node;
-    std::vector<GrtBufferImpl*> patched_write_ptrs;
-  };
+  void prepare_comm_slots_for(const std::vector<std::shared_ptr<GrtBufferImpl>>& kept,
+                              const std::vector<GrtBufferImpl*>& write_ptrs) {
+    GrtBufferImpl::prepare_comm_ev_slot(last_comm_evs);
+    for (const auto& sp : kept) {
+      if (sp) GrtBufferImpl::prepare_comm_ev_slot(sp->comm_use_evs);
+    }
+    for (GrtBufferImpl* wp : write_ptrs) {
+      if (wp) GrtBufferImpl::prepare_comm_ev_slot(wp->comm_write_evs);
+    }
+  }
 
-  // Pre-allocates the InflightSubmission list node and patched retention vectors BEFORE
-  // stream->launch() so post-launch retention is O(1), noexcept, and zero-alloc.
-  StagedGraphSubmission prepare_graph_submission(
+  // Pre-allocates the InflightSubmission list node, retained buffer list, write pointers,
+  // and (when is_comm || reserve_comm_slots) vector capacity for comm event lists BEFORE
+  // submitting any hardware command. Post-submit publish/quarantine is O(1), noexcept, 0-alloc.
+  PreparedSubmission prepare_spans_submission(gaudirt::Stream& target_stream,
+                                              bool is_comm_stream,
+                                              const grt_operand_span_t* read_spans,
+                                              size_t num_reads,
+                                              const grt_operand_span_t* write_spans,
+                                              size_t num_writes,
+                                              DeferredReleaseBag& bag,
+                                              bool reserve_comm_slots = false) {
+    enforce_inflight_backpressure(bag);
+    PreparedSubmission out;
+    std::vector<std::shared_ptr<GrtBufferImpl>> kept;
+    const size_t total = num_reads + num_writes;
+    if (total > 0u) kept.reserve(total);
+    if (num_writes > 0u) out.write_ptrs.reserve(num_writes);
+    auto collect_one = [&](const grt_operand_span_t& sp, bool is_write) {
+      if (sp.bytes == 0u || sp.addr.addr == 0ull || sp.addr.patch_id != 0u) return;
+      if (auto buf = find_containing_buffer(sp.addr.addr)) {
+        GrtBufferImpl* raw = buf.get();
+        push_unique_buf(kept, std::move(buf));
+        if (is_write) {
+          bool seen = false;
+          for (GrtBufferImpl* cur : out.write_ptrs) {
+            if (cur == raw) { seen = true; break; }
+          }
+          if (!seen) out.write_ptrs.push_back(raw);
+        }
+      }
+    };
+    for (size_t i = 0u; i < num_reads; ++i) collect_one(read_spans[i], /*is_write=*/false);
+    for (size_t i = 0u; i < num_writes; ++i) collect_one(write_spans[i], /*is_write=*/true);
+    if (is_comm_stream || reserve_comm_slots) {
+      prepare_comm_slots_for(kept, out.write_ptrs);
+    }
+    out.node.emplace_back(InflightSubmission{
+        0ull, is_comm_stream, gaudirt::Event{}, {}, std::move(kept), {}, {}});
+    out.epoch_before = gaudirt::detail::stream_submit_epoch(target_stream);
+    out.was_faulted = (dev && dev->is_faulted());
+    out.is_comm = is_comm_stream;
+    out.active = true;
+    return out;
+  }
+
+  PreparedSubmission prepare_graph_submission(
       const std::shared_ptr<const FixedGraphRefs>& fixed_refs,
       const std::unordered_map<uint32_t, TrackedPatchSlot>& patches,
       DeferredReleaseBag& bag) {
     enforce_inflight_backpressure(bag);
-    StagedGraphSubmission out;
+    PreparedSubmission out;
     std::vector<std::shared_ptr<GrtBufferImpl>> kept_patched;
     std::vector<std::shared_ptr<ExternalPin>> kept_patched_exts;
     if (!patches.empty()) {
@@ -1138,43 +1255,167 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
         if (sp) {
           GrtBufferImpl* raw = sp.get();
           push_unique_buf(kept_patched, std::move(sp));
-          if (ps.is_write) out.patched_write_ptrs.push_back(raw);
+          if (ps.is_write) out.write_ptrs.push_back(raw);
         }
         if (ps.bound_ext) {
           kept_patched_exts.push_back(ps.bound_ext);
         }
       }
     }
-    out.node.push_back(InflightSubmission{
+    out.node.emplace_back(InflightSubmission{
         0ull, /*is_comm=*/false, gaudirt::Event{}, fixed_refs,
         std::move(kept_patched), std::move(kept_patched_exts), {}});
+    out.epoch_before = gaudirt::detail::stream_submit_epoch(*stream);
+    out.was_faulted = (dev && dev->is_faulted());
+    out.is_comm = false;
+    out.active = true;
     return out;
   }
 
-  void commit_graph_submission_noexcept(StagedGraphSubmission& staged) noexcept {
-    gaudirt::Event ev = gaudirt::detail::stream_record_submitted_noexcept(*stream);
+  void publish_prepared_noexcept(PreparedSubmission& staged,
+                                 gaudirt::Stream& target_stream,
+                                 bool as_comm) noexcept {
+    if (!staged.active || staged.node.empty()) {
+      staged.active = false;
+      return;
+    }
+    gaudirt::Event ev = gaudirt::detail::stream_record_submitted_noexcept(target_stream);
     const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
     submit_seq.store(seq, std::memory_order_release);
-    last_compute_ev = ev;
     auto& sub = staged.node.front();
-    sub.seq = seq;
-    sub.ev = std::move(ev);
-    if (sub.keep_graph_refs) {
-      for (GrtBufferImpl* b : sub.keep_graph_refs->read_only_ptrs) {
-        b->last_compute_use_seq = seq;
+    if (as_comm) {
+      GrtBufferImpl::push_comm_ev_noexcept(last_comm_evs, ev);
+      for (const auto& sp : sub.keep_buffers) {
+        GrtBufferImpl::push_comm_ev_noexcept(sp->comm_use_evs, ev);
       }
-      for (GrtBufferImpl* b : sub.keep_graph_refs->write_ptrs) {
-        b->last_compute_use_seq = seq;
+      for (GrtBufferImpl* b : staged.write_ptrs) {
+        GrtBufferImpl::push_comm_ev_noexcept(b->comm_write_evs, ev);
+      }
+    } else {
+      last_compute_ev = ev;
+      if (sub.keep_graph_refs) {
+        for (GrtBufferImpl* b : sub.keep_graph_refs->read_only_ptrs) {
+          b->last_compute_use_seq = seq;
+        }
+        for (GrtBufferImpl* b : sub.keep_graph_refs->write_ptrs) {
+          b->last_compute_use_seq = seq;
+          b->last_compute_write_seq = seq;
+        }
+      }
+      for (const auto& sp : sub.keep_buffers) {
+        sp->last_compute_use_seq = seq;
+      }
+      for (GrtBufferImpl* b : staged.write_ptrs) {
         b->last_compute_write_seq = seq;
       }
     }
-    for (const auto& sp : sub.keep_buffers) {
-      sp->last_compute_use_seq = seq;
-    }
-    for (GrtBufferImpl* b : staged.patched_write_ptrs) {
-      b->last_compute_write_seq = seq;
-    }
+    sub.seq = seq;
+    sub.is_comm = as_comm;
+    sub.ev = std::move(ev);
     inflight.splice(inflight.end(), staged.node);
+    staged.active = false;
+  }
+
+  void discard_prepared_noexcept(PreparedSubmission& staged) noexcept {
+    if (!staged.node.empty()) {
+      pending_releases.inflight.splice(pending_releases.inflight.end(), staged.node);
+    }
+    staged.capture_reads.clear();
+    staged.capture_writes.clear();
+    staged.active = false;
+  }
+
+  void quarantine_prepared_noexcept(PreparedSubmission& staged) noexcept {
+    if (!staged.node.empty()) {
+      deferred_inflight.splice(deferred_inflight.end(), staged.node);
+      any_dma_quarantined = true;
+    }
+    staged.capture_reads.clear();
+    staged.capture_writes.clear();
+    staged.active = false;
+  }
+
+  void resolve_aborted_prepared_noexcept(PreparedSubmission& staged,
+                                         gaudirt::Stream& target_stream,
+                                         bool as_comm) noexcept {
+    if (!staged.active) return;
+    if (dev && dev->is_faulted() && !staged.was_faulted) {
+      quarantine_prepared_noexcept(staged);
+    } else if (gaudirt::detail::stream_submit_epoch(target_stream) != staged.epoch_before) {
+      // Partial multi-chunk submit completed at least one doorbell while Device stayed Healthy:
+      // retain buffers until the submitted chunk(s) complete.
+      publish_prepared_noexcept(staged, target_stream, as_comm);
+    } else {
+      discard_prepared_noexcept(staged);
+    }
+  }
+
+  void record_capture_operands(const grt_operand_span_t* read_spans, size_t num_reads,
+                               const grt_operand_span_t* write_spans, size_t num_writes,
+                               size_t op_sram_bytes) {
+    capture.peak_sram_bytes = std::max(capture.peak_sram_bytes, sram.used() + op_sram_bytes);
+    auto track_one = [&](const grt_operand_span_t& sp, bool is_write) {
+      const grt_addr_t& r = sp.addr;
+      if (r.patch_id != 0u) {
+        if (r.patch_offset < 0ll) {
+          throw std::invalid_argument("PatchParam byte offset must be >= 0");
+        }
+        auto it = capture.patches.find(r.patch_id);
+        if (it != capture.patches.end()) {
+          it->second.touched = true;
+          if (is_write) it->second.is_write = true;
+          const size_t need = checked_add_sz(
+              static_cast<size_t>(r.patch_offset), sp.bytes, "PatchParam span");
+          if (need > it->second.min_required_bytes) {
+            it->second.min_required_bytes = need;
+          }
+        }
+      } else if (r.addr != 0ull) {
+        if (auto buf = find_containing_buffer(r.addr)) {
+          if (is_write) {
+            capture.add_fixed_write(std::move(buf));
+          } else {
+            capture.add_fixed_read(std::move(buf));
+          }
+        }
+      }
+    };
+    for (size_t i = 0u; i < num_reads; ++i) track_one(read_spans[i], /*is_write=*/false);
+    for (size_t i = 0u; i < num_writes; ++i) track_one(write_spans[i], /*is_write=*/true);
+  }
+
+  template <typename SubmitFn>
+  void run_prepared_op(gaudirt::Stream& target_stream,
+                       bool is_comm_stream,
+                       const grt_operand_span_t* read_spans, size_t num_reads,
+                       const grt_operand_span_t* write_spans, size_t num_writes,
+                       size_t op_sram_bytes,
+                       DeferredReleaseBag& bag,
+                       SubmitFn&& submit_fn) {
+    if (stream->is_capturing()) {
+      submit_fn();
+      if (num_reads > 0u || num_writes > 0u || op_sram_bytes > 0u) {
+        record_capture_operands(read_spans, num_reads, write_spans, num_writes, op_sram_bytes);
+      }
+      return;
+    }
+    const bool eager_batched = (!is_comm_stream && target_stream.is_eager_batching());
+    if (num_reads == 0u && num_writes == 0u) {
+      submit_fn();
+      return;
+    }
+    PreparedSubmission staged = prepare_spans_submission(
+        target_stream, is_comm_stream, read_spans, num_reads, write_spans, num_writes, bag);
+    try {
+      submit_fn();
+      if (eager_batched) {
+        (void)target_stream.record();
+      }
+    } catch (...) {
+      resolve_aborted_prepared_noexcept(staged, target_stream, is_comm_stream);
+      throw;
+    }
+    publish_prepared_noexcept(staged, target_stream, is_comm_stream);
   }
 
   void track_op_operands(const grt_operand_span_t* read_spans, size_t num_reads,
@@ -1183,49 +1424,28 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
                          DeferredReleaseBag& bag) {
     require_open("grt_context_track_op");
     if (stream->is_capturing()) {
-      capture.peak_sram_bytes = std::max(capture.peak_sram_bytes, sram.used() + op_sram_bytes);
-      auto track_one = [&](const grt_operand_span_t& sp, bool is_write) {
-        const grt_addr_t& r = sp.addr;
-        if (r.patch_id != 0u) {
-          if (r.patch_offset < 0ll) {
-            throw std::invalid_argument("PatchParam byte offset must be >= 0");
-          }
-          auto it = capture.patches.find(r.patch_id);
-          if (it != capture.patches.end()) {
-            it->second.touched = true;
-            if (is_write) it->second.is_write = true;
-            const size_t need = checked_add_sz(
-                static_cast<size_t>(r.patch_offset), sp.bytes, "PatchParam span");
-            if (need > it->second.min_required_bytes) {
-              it->second.min_required_bytes = need;
-            }
-          }
-        } else if (r.addr != 0ull) {
-          if (auto buf = find_containing_buffer(r.addr)) {
-            if (is_write) {
-              capture.add_fixed_write(std::move(buf));
-            } else {
-              capture.add_fixed_read(std::move(buf));
-            }
-          }
-        }
-      };
-      for (size_t i = 0; i < num_reads; ++i) track_one(read_spans[i], /*is_write=*/false);
-      for (size_t i = 0; i < num_writes; ++i) track_one(write_spans[i], /*is_write=*/true);
+      record_capture_operands(read_spans, num_reads, write_spans, num_writes, op_sram_bytes);
       return;
     }
-
-    std::vector<uint64_t> reads;
-    std::vector<uint64_t> writes;
-    reads.reserve(num_reads);
-    writes.reserve(num_writes);
-    for (size_t i = 0; i < num_reads; ++i) {
-      if (read_spans[i].addr.addr != 0ull) reads.push_back(read_spans[i].addr.addr);
+    try {
+      std::vector<uint64_t> reads;
+      std::vector<uint64_t> writes;
+      reads.reserve(num_reads);
+      writes.reserve(num_writes);
+      for (size_t i = 0; i < num_reads; ++i) {
+        if (read_spans[i].addr.addr != 0ull) reads.push_back(read_spans[i].addr.addr);
+      }
+      for (size_t i = 0; i < num_writes; ++i) {
+        if (write_spans[i].addr.addr != 0ull) writes.push_back(write_spans[i].addr.addr);
+      }
+      record_submission(reads, writes, bag);
+    } catch (...) {
+      if (dev) {
+        gaudirt::detail::device_mark_faulted(*dev);
+      }
+      any_dma_quarantined = true;
+      throw;
     }
-    for (size_t i = 0; i < num_writes; ++i) {
-      if (write_spans[i].addr.addr != 0ull) writes.push_back(write_spans[i].addr.addr);
-    }
-    record_submission(reads, writes, bag);
   }
 
   void sync(DeferredReleaseBag& bag) {
@@ -1385,6 +1605,7 @@ struct grt_event_t {
 struct grt_p2p_work_t {
   std::shared_ptr<GrtContextImpl> owner;
   gaudirt::P2pWork work;
+  std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
 };
 
 struct grt_comm_t {
@@ -2075,14 +2296,17 @@ int32_t grt_sram_prefetch(grt_context_t* ctx,
     const size_t eff_align = (alignment == 0u) ? 256u : alignment;
     const gaudirt::AddrRef src_ref(
         hbm_src.addr, hbm_src.graph_id, hbm_src.patch_id, hbm_src.patch_offset);
-    const gaudirt::SramSlice sl =
-        c.stream->prefetch_to_sram(c.sram, src_ref, bytes, eff_align);
-    if (bytes > 0u) {
-      const grt_operand_span_t rd{hbm_src, bytes};
-      // prefetch_to_sram() already advanced c.sram.used(); pass 0 so track_op_operands
-      // does not double-count sram.used() when computing capture.peak_sram_bytes.
-      c.track_op_operands(&rd, 1u, nullptr, 0u, 0u, bag);
-    }
+    gaudirt::SramSlice sl{};
+    const grt_operand_span_t rd{hbm_src, bytes};
+    // prefetch_to_sram() advances c.sram.used(); pass op_sram_bytes=0 so capture does not
+    // double-count sram.used() when computing capture.peak_sram_bytes.
+    c.run_prepared_op(
+        *c.stream, /*is_comm_stream=*/false,
+        bytes > 0u ? &rd : nullptr, bytes > 0u ? 1u : 0u,
+        nullptr, 0u, 0u, bag,
+        [&]() {
+          sl = c.stream->prefetch_to_sram(c.sram, src_ref, bytes, eff_align);
+        });
     *out_sram_addr = sl.addr;
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -2194,6 +2418,95 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
+}
+
+int32_t grt_context_prepare_op(grt_context_t* ctx,
+                               const grt_operand_span_t* read_spans,
+                               size_t num_reads,
+                               const grt_operand_span_t* write_spans,
+                               size_t num_writes,
+                               size_t op_sram_bytes) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_context_prepare_op: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  if ((num_reads > 0u && !read_spans) || (num_writes > 0u && !write_spans)) {
+    set_last_error("grt_context_prepare_op: null span array with non-zero count");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    CtxLockGuard lk(ctx->impl);
+    c.require_open("grt_context_prepare_op");
+    if (c.staged_op.active) {
+      set_last_error("grt_context_prepare_op: nested prepared op is not supported");
+      return GRT_ERR_INVALID_ARG;
+    }
+    if (c.stream->is_capturing()) {
+      GrtContextImpl::PreparedSubmission ps;
+      ps.capture_reads.assign(read_spans, read_spans + num_reads);
+      ps.capture_writes.assign(write_spans, write_spans + num_writes);
+      ps.capture_sram_bytes = op_sram_bytes;
+      ps.capturing = true;
+      ps.active = true;
+      c.staged_op = std::move(ps);
+      return GRT_OK;
+    }
+    c.staged_op = c.prepare_spans_submission(
+        *c.stream, /*is_comm_stream=*/false,
+        read_spans, num_reads, write_spans, num_writes, lk.bag());
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_context_commit_op(grt_context_t* ctx) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_context_commit_op: ctx is null");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    CtxLockGuard lk(ctx->impl);
+    if (!c.staged_op.active) {
+      set_last_error("grt_context_commit_op: no prepared op is active");
+      return GRT_ERR_INVALID_ARG;
+    }
+    if (c.staged_op.capturing) {
+      auto ps = std::move(c.staged_op);
+      c.staged_op.active = false;
+      c.require_open("grt_context_commit_op");
+      c.record_capture_operands(
+          ps.capture_reads.empty() ? nullptr : ps.capture_reads.data(), ps.capture_reads.size(),
+          ps.capture_writes.empty() ? nullptr : ps.capture_writes.data(), ps.capture_writes.size(),
+          ps.capture_sram_bytes);
+      return GRT_OK;
+    }
+    if (!c.stream) {
+      c.quarantine_prepared_noexcept(c.staged_op);
+      set_last_error("grt_context_commit_op: context is closed");
+      return GRT_ERR_RUNTIME;
+    }
+    c.publish_prepared_noexcept(c.staged_op, *c.stream, /*as_comm=*/false);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+void grt_context_abort_op(grt_context_t* ctx) {
+  if (!ctx || !ctx->impl) return;
+  auto& c = *ctx->impl;
+  CtxLockGuard lk(ctx->impl);
+  if (!c.staged_op.active) return;
+  if (c.staged_op.capturing || !c.stream) {
+    c.discard_prepared_noexcept(c.staged_op);
+    return;
+  }
+  c.resolve_aborted_prepared_noexcept(c.staged_op, *c.stream, /*as_comm=*/false);
 }
 
 int32_t grt_context_track_op(grt_context_t* ctx,
@@ -2459,34 +2772,38 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
           "grt_copy_d2d: destination overlaps an active exclusive workspace lease");
     }
     // Chunk into <= 512 MiB 2D EDMA transfers (rows striped across all 5 EDMA engines).
-    constexpr size_t kMaxChunk = 512ull * 1024ull * 1024ull;
-    constexpr uint32_t kRowStripe = 4096u;
-    size_t off = 0u;
-    while (off < bytes) {
-      const size_t rem = bytes - off;
-      const size_t chunk = std::min(rem, kMaxChunk);
-      const size_t full_rows = chunk / kRowStripe;
-      if (full_rows > 0u) {
-        gaudirt::EdmaCopy2DParams ep{};
-        ep.dst = gaudirt::AddrRef(dst_addr + off);
-        ep.src = gaudirt::AddrRef(src_addr + off);
-        ep.row_bytes = kRowStripe;
-        ep.rows = static_cast<uint32_t>(full_rows);
-        c.stream->edma_copy_2d(ep);
-        off += full_rows * kRowStripe;
-      } else {
-        gaudirt::EdmaCopy2DParams ep{};
-        ep.dst = gaudirt::AddrRef(dst_addr + off);
-        ep.src = gaudirt::AddrRef(src_addr + off);
-        ep.row_bytes = static_cast<uint32_t>(chunk);
-        ep.rows = 1u;
-        c.stream->edma_copy_2d(ep);
-        off += chunk;
-      }
-    }
+    // Prepare buffer retention BEFORE the first EDMA command so post-submit publish is
+    // strictly zero-alloc and noexcept, and partial multi-chunk failures retain both buffers.
     const grt_operand_span_t rd{grt_addr_t{src_addr, 0ull, 0u, 0ll}, bytes};
     const grt_operand_span_t wr{grt_addr_t{dst_addr, 0ull, 0u, 0ll}, bytes};
-    c.track_op_operands(&rd, 1u, &wr, 1u, 0u, bag);
+    c.run_prepared_op(
+        *c.stream, /*is_comm_stream=*/false, &rd, 1u, &wr, 1u, 0u, bag, [&]() {
+          constexpr size_t kMaxChunk = 512ull * 1024ull * 1024ull;
+          constexpr uint32_t kRowStripe = 4096u;
+          size_t off = 0u;
+          while (off < bytes) {
+            const size_t rem = bytes - off;
+            const size_t chunk = std::min(rem, kMaxChunk);
+            const size_t full_rows = chunk / kRowStripe;
+            if (full_rows > 0u) {
+              gaudirt::EdmaCopy2DParams ep{};
+              ep.dst = gaudirt::AddrRef(dst_addr + off);
+              ep.src = gaudirt::AddrRef(src_addr + off);
+              ep.row_bytes = kRowStripe;
+              ep.rows = static_cast<uint32_t>(full_rows);
+              c.stream->edma_copy_2d(ep);
+              off += full_rows * kRowStripe;
+            } else {
+              gaudirt::EdmaCopy2DParams ep{};
+              ep.dst = gaudirt::AddrRef(dst_addr + off);
+              ep.src = gaudirt::AddrRef(src_addr + off);
+              ep.row_bytes = static_cast<uint32_t>(chunk);
+              ep.rows = 1u;
+              c.stream->edma_copy_2d(ep);
+              off += chunk;
+            }
+          }
+        });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3222,12 +3539,15 @@ int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
     const gaudirt::EdmaBytesArg arg(max_bytes, bytes_slot.graph_id, bytes_slot.patch_id);
-    c.stream->edma_copy(to_ref(dst_addr), to_ref(src_addr), arg);
-    if (max_bytes > 0u) {
-      const grt_operand_span_t rd{src_addr, max_bytes};
-      const grt_operand_span_t wr{dst_addr, max_bytes};
-      c.track_op_operands(&rd, 1u, &wr, 1u, 0u, bag);
-    }
+    const grt_operand_span_t rd{src_addr, max_bytes};
+    const grt_operand_span_t wr{dst_addr, max_bytes};
+    c.run_prepared_op(
+        *c.stream, /*is_comm_stream=*/false,
+        max_bytes > 0u ? &rd : nullptr, max_bytes > 0u ? 1u : 0u,
+        max_bytes > 0u ? &wr : nullptr, max_bytes > 0u ? 1u : 0u,
+        0u, bag, [&]() {
+          c.stream->edma_copy(to_ref(dst_addr), to_ref(src_addr), arg);
+        });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3586,23 +3906,20 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
     }
 
     auto staged = c.prepare_graph_submission(graph->fixed_refs, graph->patches, bag);
-    const bool was_faulted = c.dev->is_faulted();
     try {
       c.stream->launch(graph->exec);
     } catch (...) {
-      if (!was_faulted && c.dev->is_faulted() && !staged.node.empty()) {
-        // Hardware may have observed the launch before faulting; retain fixed/patched refs
-        // until Device::close() confirms stop (O(1), zero-alloc, noexcept).
-        c.deferred_inflight.splice(c.deferred_inflight.end(), staged.node);
-        c.any_dma_quarantined = true;
-      }
+      c.resolve_aborted_prepared_noexcept(staged, *c.stream, /*as_comm=*/false);
       throw;
     }
     if (graph->uses_oob_flag) {
       c.oob_armed.store(true, std::memory_order_release);
     }
-    c.commit_graph_submission_noexcept(staged);
-    c.reap_completed(bag);
+    c.publish_prepared_noexcept(staged, *c.stream, /*as_comm=*/false);
+    try {
+      c.reap_completed(bag);
+    } catch (...) {
+    }
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3919,12 +4236,37 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open("grt_comm_all_reduce_bf16_sum");
-    comm->comm->all_reduce(*c.stream, to_ref(send_addr), to_ref(recv_addr),
-                           count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+    auto& comm_stream = comm->comm->stream();
+    const grt_operand_span_t rd{send_addr, bytes};
+    const grt_operand_span_t wr{recv_addr, bytes};
+    if (c.stream->is_capturing()) {
+      comm->comm->all_reduce(*c.stream, to_ref(send_addr), to_ref(recv_addr),
+                             count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+      if (bytes > 0u) c.record_capture_operands(&rd, 1u, &wr, 1u, 0u);
+      return GRT_OK;
+    }
+    GrtContextImpl::PreparedSubmission staged_comm, staged_cmp;
     if (bytes > 0u) {
-      const grt_operand_span_t rd{send_addr, bytes};
-      const grt_operand_span_t wr{recv_addr, bytes};
-      c.track_op_operands(&rd, 1u, &wr, 1u, 0u, bag);
+      staged_comm = c.prepare_spans_submission(comm_stream, /*is_comm=*/true, &rd, 1u, &wr, 1u, bag);
+      staged_cmp = c.prepare_spans_submission(*c.stream, /*is_comm=*/false, &rd, 1u, &wr, 1u, bag);
+    }
+    try {
+      comm->comm->all_reduce(*c.stream, to_ref(send_addr), to_ref(recv_addr),
+                             count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+    } catch (...) {
+      c.resolve_aborted_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      c.resolve_aborted_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+      throw;
+    }
+    if (bytes > 0u) {
+      const bool comm_adv =
+          gaudirt::detail::stream_submit_epoch(comm_stream) != staged_comm.epoch_before;
+      const bool cmp_adv =
+          gaudirt::detail::stream_submit_epoch(*c.stream) != staged_cmp.epoch_before;
+      if (comm_adv) c.publish_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      else c.discard_prepared_noexcept(staged_comm);
+      if (cmp_adv) c.publish_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+      else c.discard_prepared_noexcept(staged_cmp);
     }
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -4114,21 +4456,16 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
     auto to_ref = [](const grt_addr_t& a) {
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
-    comm->comm->all_reduce(comm_stream, to_ref(send_addr), to_ref(recv_addr),
-                           count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
-    if (bytes > 0u) {
-      if (ctx_cap) {
-        const grt_operand_span_t rd{send_addr, bytes};
-        const grt_operand_span_t wr{recv_addr, bytes};
-        c.track_op_operands(&rd, 1u, &wr, 1u, 0u, bag);
-      } else {
-        std::vector<uint64_t> reads;
-        std::vector<uint64_t> writes;
-        if (send_addr.addr != 0ull) reads.push_back(send_addr.addr);
-        if (recv_addr.addr != 0ull) writes.push_back(recv_addr.addr);
-        c.record_submission_on_stream(comm_stream, /*is_comm_stream=*/true, reads, writes, bag);
-      }
-    }
+    const grt_operand_span_t rd{send_addr, bytes};
+    const grt_operand_span_t wr{recv_addr, bytes};
+    c.run_prepared_op(
+        comm_stream, /*is_comm_stream=*/true,
+        bytes > 0u ? &rd : nullptr, bytes > 0u ? 1u : 0u,
+        bytes > 0u ? &wr : nullptr, bytes > 0u ? 1u : 0u,
+        0u, bag, [&]() {
+          comm->comm->all_reduce(comm_stream, to_ref(send_addr), to_ref(recv_addr),
+                                 count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
+        });
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -4195,19 +4532,45 @@ int32_t run_comm_collective(grt_comm_t* comm,
     auto to_ref = [](const grt_addr_t& a) {
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
-    fn(target_stream, to_ref(send_addr), to_ref(recv_addr));
-    if (send_bytes > 0u || recv_bytes > 0u) {
-      if (!on_comm_stream || ctx_cap) {
-        const grt_operand_span_t rd{send_addr, send_bytes};
-        const grt_operand_span_t wr{recv_addr, recv_bytes};
-        c.track_op_operands(send_bytes > 0u ? &rd : nullptr, send_bytes > 0u ? 1u : 0u,
-                            recv_bytes > 0u ? &wr : nullptr, recv_bytes > 0u ? 1u : 0u, 0u, bag);
+    const bool has_bytes = (send_bytes > 0u || recv_bytes > 0u);
+    const grt_operand_span_t rd{send_addr, send_bytes};
+    const grt_operand_span_t wr{recv_addr, recv_bytes};
+    const grt_operand_span_t* rdp = (send_bytes > 0u) ? &rd : nullptr;
+    const grt_operand_span_t* wrp = (recv_bytes > 0u) ? &wr : nullptr;
+    const size_t rdn = (send_bytes > 0u) ? 1u : 0u;
+    const size_t wrn = (recv_bytes > 0u) ? 1u : 0u;
+    if (ctx_cap) {
+      fn(target_stream, to_ref(send_addr), to_ref(recv_addr));
+      if (has_bytes) c.record_capture_operands(rdp, rdn, wrp, wrn, 0u);
+      return GRT_OK;
+    }
+    auto& comm_stream = comm->comm->stream();
+    GrtContextImpl::PreparedSubmission staged_comm, staged_cmp;
+    if (has_bytes) {
+      staged_comm = c.prepare_spans_submission(comm_stream, /*is_comm=*/true, rdp, rdn, wrp, wrn, bag);
+      if (!on_comm_stream) {
+        staged_cmp = c.prepare_spans_submission(*c.stream, /*is_comm=*/false, rdp, rdn, wrp, wrn, bag);
+      }
+    }
+    try {
+      fn(target_stream, to_ref(send_addr), to_ref(recv_addr));
+    } catch (...) {
+      c.resolve_aborted_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      c.resolve_aborted_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+      throw;
+    }
+    if (has_bytes) {
+      if (gaudirt::detail::stream_submit_epoch(comm_stream) != staged_comm.epoch_before) {
+        c.publish_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
       } else {
-        std::vector<uint64_t> reads;
-        std::vector<uint64_t> writes;
-        if (send_bytes > 0u && send_addr.addr != 0ull) reads.push_back(send_addr.addr);
-        if (recv_bytes > 0u && recv_addr.addr != 0ull) writes.push_back(recv_addr.addr);
-        c.record_submission_on_stream(target_stream, /*is_comm_stream=*/true, reads, writes, bag);
+        c.discard_prepared_noexcept(staged_comm);
+      }
+      if (!on_comm_stream) {
+        if (gaudirt::detail::stream_submit_epoch(*c.stream) != staged_cmp.epoch_before) {
+          c.publish_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+        } else {
+          c.discard_prepared_noexcept(staged_cmp);
+        }
       }
     }
     return GRT_OK;
@@ -4245,25 +4608,58 @@ int32_t run_comm_async_collective(grt_comm_t* comm,
     auto to_ref = [](const grt_addr_t& a) {
       return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
     };
-    gaudirt::Event ev_join = fn(*c.stream, to_ref(send_addr), to_ref(recv_addr));
-    const bool ran_on_comm = ev_join.valid();
-    if (send_bytes > 0u || recv_bytes > 0u) {
-      if (!ran_on_comm || ctx_cap) {
-        const grt_operand_span_t rd{send_addr, send_bytes};
-        const grt_operand_span_t wr{recv_addr, recv_bytes};
-        c.track_op_operands(send_bytes > 0u ? &rd : nullptr, send_bytes > 0u ? 1u : 0u,
-                            recv_bytes > 0u ? &wr : nullptr, recv_bytes > 0u ? 1u : 0u, 0u, bag);
+    const bool has_bytes = (send_bytes > 0u || recv_bytes > 0u);
+    const grt_operand_span_t rd{send_addr, send_bytes};
+    const grt_operand_span_t wr{recv_addr, recv_bytes};
+    const grt_operand_span_t* rdp = (send_bytes > 0u) ? &rd : nullptr;
+    const grt_operand_span_t* wrp = (recv_bytes > 0u) ? &wr : nullptr;
+    const size_t rdn = (send_bytes > 0u) ? 1u : 0u;
+    const size_t wrn = (recv_bytes > 0u) ? 1u : 0u;
+    // Pre-allocate grt_event_t and retention BEFORE issuing fn() so post-submit is noexcept.
+    auto ev_handle = std::make_unique<grt_event_t>();
+    ev_handle->owner = ctx->impl;
+    if (ctx_cap) {
+      gaudirt::Event ev_join = fn(*c.stream, to_ref(send_addr), to_ref(recv_addr));
+      if (has_bytes) c.record_capture_operands(rdp, rdn, wrp, wrn, 0u);
+      if (ev_join.valid()) {
+        ev_handle->ev = std::move(ev_join);
+        *out_join_event = ev_handle.release();
+      }
+      return GRT_OK;
+    }
+    auto& comm_stream = comm->comm->stream();
+    GrtContextImpl::PreparedSubmission staged_comm, staged_cmp;
+    if (has_bytes) {
+      staged_comm = c.prepare_spans_submission(comm_stream, /*is_comm=*/true, rdp, rdn, wrp, wrn, bag);
+      staged_cmp = c.prepare_spans_submission(*c.stream, /*is_comm=*/false, rdp, rdn, wrp, wrn, bag);
+    }
+    gaudirt::Event ev_join;
+    try {
+      ev_join = fn(*c.stream, to_ref(send_addr), to_ref(recv_addr));
+    } catch (...) {
+      c.resolve_aborted_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      c.resolve_aborted_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+      throw;
+    }
+    if (has_bytes) {
+      const bool comm_adv =
+          gaudirt::detail::stream_submit_epoch(comm_stream) != staged_comm.epoch_before;
+      const bool cmp_adv =
+          gaudirt::detail::stream_submit_epoch(*c.stream) != staged_cmp.epoch_before;
+      if (comm_adv || ev_join.valid()) {
+        c.publish_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
       } else {
-        std::vector<uint64_t> reads;
-        std::vector<uint64_t> writes;
-        if (send_bytes > 0u && send_addr.addr != 0ull) reads.push_back(send_addr.addr);
-        if (recv_bytes > 0u && recv_addr.addr != 0ull) writes.push_back(recv_addr.addr);
-        c.record_submission_on_stream(
-            comm->comm->stream(), /*is_comm_stream=*/true, reads, writes, bag);
+        c.discard_prepared_noexcept(staged_comm);
+      }
+      if (cmp_adv) {
+        c.publish_prepared_noexcept(staged_cmp, *c.stream, /*as_comm=*/false);
+      } else {
+        c.discard_prepared_noexcept(staged_cmp);
       }
     }
-    if (ran_on_comm) {
-      *out_join_event = new grt_event_t{ctx->impl, std::move(ev_join), {}, {}};
+    if (ev_join.valid()) {
+      ev_handle->ev = std::move(ev_join);
+      *out_join_event = ev_handle.release();
     }
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -4809,8 +5205,8 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
     const uint32_t my_rank = comm->comm->rank();
     std::vector<gaudirt::P2pOp> cpp_ops;
     cpp_ops.reserve(count);
-    std::vector<uint64_t> comm_reads;
-    std::vector<uint64_t> comm_writes;
+    std::vector<grt_operand_span_t> comm_reads;
+    std::vector<grt_operand_span_t> comm_writes;
     std::vector<grt_operand_span_t> self_reads;
     std::vector<grt_operand_span_t> self_writes;
     for (size_t i = 0u; i < count; ++i) {
@@ -4827,37 +5223,49 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
           ops[i].tag,
       });
       if (ops[i].bytes > 0u && ops[i].addr.addr != 0ull) {
+        const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
         if (ops[i].peer == my_rank) {
-          const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
-          if (is_recv) {
-            self_writes.push_back(sp);
-          } else {
-            self_reads.push_back(sp);
-          }
+          (is_recv ? self_writes : self_reads).push_back(sp);
         } else {
-          if (is_recv) {
-            comm_writes.push_back(ops[i].addr.addr);
-          } else {
-            comm_reads.push_back(ops[i].addr.addr);
-          }
+          (is_recv ? comm_writes : comm_reads).push_back(sp);
         }
       }
     }
-    gaudirt::Event ev_join = comm->comm->p2p_batch_async(*c.stream, cpp_ops.data(), cpp_ops.size());
+    auto& comm_stream = comm->comm->stream();
+    GrtContextImpl::PreparedSubmission staged_self, staged_comm;
     if (!self_reads.empty() || !self_writes.empty()) {
-      c.track_op_operands(self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
-                          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(),
-                          0u, bag);
+      staged_self = c.prepare_spans_submission(
+          *c.stream, /*is_comm=*/false,
+          self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
+          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(), bag);
+    }
+    if (!comm_reads.empty() || !comm_writes.empty()) {
+      staged_comm = c.prepare_spans_submission(
+          comm_stream, /*is_comm=*/true,
+          comm_reads.empty() ? nullptr : comm_reads.data(), comm_reads.size(),
+          comm_writes.empty() ? nullptr : comm_writes.data(), comm_writes.size(), bag);
+    }
+    auto ev_handle = std::make_unique<grt_event_t>();
+    ev_handle->owner = ctx->impl;
+    gaudirt::Event ev_join;
+    try {
+      ev_join = comm->comm->p2p_batch_async(*c.stream, cpp_ops.data(), cpp_ops.size());
+    } catch (...) {
+      c.resolve_aborted_prepared_noexcept(staged_self, *c.stream, /*as_comm=*/false);
+      c.resolve_aborted_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      throw;
+    }
+    if (staged_self.active) {
+      c.publish_prepared_noexcept(staged_self, *c.stream, /*as_comm=*/false);
     }
     if (ev_join.valid()) {
-      if (!comm_reads.empty() || !comm_writes.empty()) {
-        c.record_submission_on_stream(comm->comm->stream(), /*is_comm_stream=*/true,
-                                      comm_reads, comm_writes, bag);
+      if (staged_comm.active) {
+        c.publish_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
       }
-      auto ev_handle = std::make_unique<grt_event_t>();
-      ev_handle->owner = ctx->impl;
       ev_handle->ev = std::move(ev_join);
       *out_join_event = ev_handle.release();
+    } else if (staged_comm.active) {
+      c.discard_prepared_noexcept(staged_comm);
     }
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -4894,8 +5302,8 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
     const uint32_t my_rank = comm->comm->rank();
     std::vector<gaudirt::P2pOp> cpp_ops;
     cpp_ops.reserve(count);
-    std::vector<uint64_t> comm_reads;
-    std::vector<uint64_t> comm_writes;
+    std::vector<grt_operand_span_t> comm_reads;
+    std::vector<grt_operand_span_t> comm_writes;
     std::vector<grt_operand_span_t> self_reads;
     std::vector<grt_operand_span_t> self_writes;
     for (size_t i = 0u; i < count; ++i) {
@@ -4912,37 +5320,54 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
           ops[i].tag,
       });
       if (ops[i].bytes > 0u && ops[i].addr.addr != 0ull) {
+        const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
         if (ops[i].peer == my_rank) {
-          const grt_operand_span_t sp{ops[i].addr, ops[i].bytes};
-          if (is_recv) {
-            self_writes.push_back(sp);
-          } else {
-            self_reads.push_back(sp);
-          }
+          (is_recv ? self_writes : self_reads).push_back(sp);
         } else {
-          if (is_recv) {
-            comm_writes.push_back(ops[i].addr.addr);
-          } else {
-            comm_reads.push_back(ops[i].addr.addr);
-          }
+          (is_recv ? comm_writes : comm_reads).push_back(sp);
         }
       }
     }
-    gaudirt::P2pWork pw = comm->comm->p2p_batch_submit(*c.stream, cpp_ops.data(), cpp_ops.size());
+    auto& comm_stream = comm->comm->stream();
+    GrtContextImpl::PreparedSubmission staged_self, staged_comm;
     if (!self_reads.empty() || !self_writes.empty()) {
-      c.track_op_operands(self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
-                          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(),
-                          0u, bag);
+      staged_self = c.prepare_spans_submission(
+          *c.stream, /*is_comm=*/false,
+          self_reads.empty() ? nullptr : self_reads.data(), self_reads.size(),
+          self_writes.empty() ? nullptr : self_writes.data(), self_writes.size(), bag);
+    }
+    auto handle = std::make_unique<grt_p2p_work_t>();
+    handle->owner = ctx->impl;
+    if (!comm_reads.empty() || !comm_writes.empty()) {
+      staged_comm = c.prepare_spans_submission(
+          comm_stream, /*is_comm=*/true,
+          comm_reads.empty() ? nullptr : comm_reads.data(), comm_reads.size(),
+          comm_writes.empty() ? nullptr : comm_writes.data(), comm_writes.size(), bag);
+      if (!staged_comm.node.empty()) {
+        // Also retain on the returned P2pWork handle because the background rendezvous thread
+        // may submit to comm_stream asynchronously after p2p_batch_submit returns.
+        handle->keep_bufs = staged_comm.node.front().keep_buffers;
+      }
+    }
+    gaudirt::P2pWork pw;
+    try {
+      pw = comm->comm->p2p_batch_submit(*c.stream, cpp_ops.data(), cpp_ops.size());
+    } catch (...) {
+      c.resolve_aborted_prepared_noexcept(staged_self, *c.stream, /*as_comm=*/false);
+      c.resolve_aborted_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
+      throw;
+    }
+    if (staged_self.active) {
+      c.publish_prepared_noexcept(staged_self, *c.stream, /*as_comm=*/false);
     }
     if (pw.valid()) {
-      if (!comm_reads.empty() || !comm_writes.empty()) {
-        c.record_submission_on_stream(comm->comm->stream(), /*is_comm_stream=*/true,
-                                      comm_reads, comm_writes, bag);
+      if (staged_comm.active) {
+        c.publish_prepared_noexcept(staged_comm, comm_stream, /*as_comm=*/true);
       }
-      auto handle = std::make_unique<grt_p2p_work_t>();
-      handle->owner = ctx->impl;
       handle->work = std::move(pw);
       *out_work = handle.release();
+    } else if (staged_comm.active) {
+      c.discard_prepared_noexcept(staged_comm);
     }
     return GRT_OK;
   } catch (const std::exception& e) {
