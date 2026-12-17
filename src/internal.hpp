@@ -275,6 +275,10 @@ struct StreamInternalAccess {
   static void record_forked_comm_step(Stream& comm_stream, CommStep step);
   static void flush_eager_batch(Stream& s);
   static void fault_and_quarantine(Stream& s) noexcept;
+  static uint64_t submit_epoch(const Stream& s) noexcept;
+  static bool is_faulted(const Stream& s) noexcept;
+  static void prepare_wait_producer(Stream& consumer, const Stream& producer);
+  static Event record_and_wait_prepared_noexcept(Stream& producer, Stream& consumer) noexcept;
   static void set_profiler(Stream& s, StreamProfiler* profiler) noexcept;
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
@@ -330,6 +334,7 @@ struct CommInternalAccess {
                                              void (*flush_cb)(void*) = nullptr,
                                              void* flush_ctx = nullptr);
   static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
+  static void fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
   static void record_trailing_compute_wait_submit(const std::shared_ptr<Comm::Impl>& impl);

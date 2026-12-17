@@ -3960,6 +3960,12 @@ void CommInternalAccess::flush_comm_stream(const std::shared_ptr<Comm::Impl>& im
   (void)impl->flush_comm_stream_with_profiler();
 }
 
+void CommInternalAccess::fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept {
+  if (impl) {
+    StreamInternalAccess::fault_and_quarantine(impl->comm_stream);
+  }
+}
+
 void CommInternalAccess::record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                                    const detail::LongSoRef& lso) {
   if (lso.valid()) {

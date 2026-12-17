@@ -19,6 +19,7 @@
 #endif
 
 #include "internal.hpp"
+#include "l0_internal_bridge.hpp"
 #include "static_pred_plan.hpp"
 
 namespace gaudirt {
@@ -161,7 +162,9 @@ struct Stream::Impl {
   uint32_t sub_align = 2;
   uint64_t expected_target = 0;
   uint64_t submitted_expected_target = 0;
+  uint64_t submit_epoch = 0;  // Incremented strictly after scal_stream_submit() succeeds.
   uint64_t completed_target = 0;
+  uint64_t cached_wa_sob_addr = 0;
   bool stream_faulted = false;
   bool quarantined_once = false;
   bool in_scq_lock = false;
@@ -282,22 +285,83 @@ struct Stream::Impl {
     pq.hw_gp_mon_last_fence = UINT32_MAX;
   }
 
-  // Rewinds unsubmitted CCB commands and expected_target on pre-submit failure (strong
-  // exception guarantee). Once `stream_faulted` is set (post-doorbell failure), leaves
-  // state untouched because hardware observation of the doorbell is indeterminate.
+  // Per-physical-queue irreversible commit-point guard (F7 / P0-1).
+  // Rewinds unsubmitted CCB commands and expected_target ONLY when hardware has not
+  // yet observed a doorbell or CG counter raise. Once submitted or faulted, state is
+  // never rewound even if a sibling-queue flush or profiler callback throws.
   struct CcbTxGuard {
-    Impl& s;
-    uint32_t saved_pi;
-    uint64_t saved_expected;
-    bool armed = true;
+    detail::QueueTxGuard inner;
+    static void on_rollback(void* p) noexcept {
+      static_cast<Impl*>(p)->invalidate_mon_caches();
+    }
+    static void on_commit(void* p) noexcept {
+      auto* self = static_cast<Impl*>(p);
+      self->pending_waits.cover_uncovered(self->expected_target);
+    }
     explicit CcbTxGuard(Impl& impl) noexcept
-        : s(impl), saved_pi(impl.pi), saved_expected(impl.expected_target) {}
-    void commit() noexcept { armed = false; }
-    ~CcbTxGuard() noexcept {
-      if (armed && !s.stream_faulted) {
-        s.pi = saved_pi;
-        s.expected_target = saved_expected;
-        s.invalidate_mon_caches();
+        : inner(impl.pi, impl.expected_target, impl.submitted_expected_target,
+                impl.submit_epoch, impl.stream_faulted,
+                &on_rollback, &impl, &on_commit, &impl) {}
+    void commit() noexcept { inner.commit(); }
+  };
+
+  // Pre-allocates and pushes a placeholder InflightTicket BEFORE CcbTxGuard so the
+  // current submission's GraphExec/kernel/ring slice is already inside inflight_tickets
+  // if scal_stream_submit() faults into quarantine_after_drain_failure(), and stays
+  // retained (with ring heads advanced) if a post-doorbell step throws.
+  struct PendingTicketGuard {
+    Impl& s;
+    uint64_t saved_submit_epoch;
+    uint64_t saved_submitted_expected;
+    size_t host_hi = 0;
+    size_t hbm_hi = 0;
+    bool advance_host = false;
+    bool advance_hbm = false;
+    bool active = true;
+
+    PendingTicketGuard(Impl& impl, InflightTicket initial)
+        : s(impl),
+          saved_submit_epoch(impl.submit_epoch),
+          saved_submitted_expected(impl.submitted_expected_target),
+          host_hi(initial.host_hi),
+          hbm_hi(initial.hbm_hi),
+          advance_host(initial.host_hi > initial.host_lo),
+          advance_hbm(initial.hbm_hi > initial.hbm_lo) {
+      s.inflight_tickets.push_back(std::move(initial));
+    }
+    PendingTicketGuard(const PendingTicketGuard&) = delete;
+    PendingTicketGuard& operator=(const PendingTicketGuard&) = delete;
+
+    void finalize_fields(uint64_t target, uint32_t ccb_pi_end) noexcept {
+      if (active && !s.inflight_tickets.empty()) {
+        auto& t = s.inflight_tickets.back();
+        t.target = target;
+        t.ccb_pi_end = ccb_pi_end;
+      }
+    }
+
+    void commit(uint64_t target, uint32_t ccb_pi_end) noexcept {
+      if (!active) return;
+      finalize_fields(target, ccb_pi_end);
+      if (advance_host) s.ring_head = host_hi;
+      if (advance_hbm) s.hbm_ring_head = hbm_hi;
+      active = false;
+    }
+
+    ~PendingTicketGuard() noexcept {
+      if (!active) return;
+      const bool hw_visible =
+          s.stream_faulted ||
+          s.submit_epoch != saved_submit_epoch ||
+          s.submitted_expected_target > saved_submitted_expected;
+      if (hw_visible) {
+        if (!s.inflight_tickets.empty()) {
+          s.inflight_tickets.back().ccb_pi_end = s.pi;
+        }
+        if (advance_host) s.ring_head = host_hi;
+        if (advance_hbm) s.hbm_ring_head = hbm_hi;
+      } else if (!s.inflight_tickets.empty()) {
+        s.inflight_tickets.pop_back();
       }
     }
   };
@@ -498,23 +562,16 @@ struct Stream::Impl {
     return pq.hw_gp_mon_d0;
   }
 
-  void emit_wait_long_so(const detail::LongSoRef& ref, uint32_t fence_id, bool do_submit) {
+  void emit_wait_long_so_prepared_noexcept(const detail::LongSoRef& ref,
+                                           uint32_t fence_id,
+                                           const detail::MonRef& lmon,
+                                           uint64_t wa_addr) noexcept {
     if (!ref.valid()) return;
-    if (ref.sm_idx != 3u || (ref.so_idx % 4u) != 0u) {
-      throw std::invalid_argument(
-          "emit_wait_long_so: producer Long SO must be 4/8-aligned in SM dcore 3");
-    }
-    if (dccm_msg_q_addr == 0) {
-      throw std::runtime_error(
-          "emit_wait_long_so: missing scheduler DCCM message queue address for " + queue_name);
-    }
     auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
-    const detail::MonRef lmon = ensure_long_mon();
     const uint64_t sm = ref.sm_base;
     const uint32_t m = lmon.mon_idx;
     const uint32_t so = ref.so_idx;
     const uint64_t tgt = ref.target;
-    const uint64_t wa_addr = dev.impl().sync_pool().wa_sob_addr();
     const uint32_t cfg = detail::encode_mon_config(so, /*wr_num_m1=*/1u, /*is_long=*/true);
 
     // Persistent SM Long Monitor register cache: MON_PAY_ADDRH/L/DATA and MON_CONFIG
@@ -561,6 +618,24 @@ struct Stream::Impl {
                    detail::encode_mon_arm_ge(so, static_cast<uint16_t>(tgt & 0x7FFFu)));
     // 6. Suspend consumer scheduler stream on fence_id until monitor fires.
     push_fence_wait(fence_id, 1u);
+  }
+
+  void emit_wait_long_so(const detail::LongSoRef& ref, uint32_t fence_id, bool do_submit) {
+    if (!ref.valid()) return;
+    if (ref.sm_idx != 3u || (ref.so_idx % 4u) != 0u) {
+      throw std::invalid_argument(
+          "emit_wait_long_so: producer Long SO must be 4/8-aligned in SM dcore 3");
+    }
+    if (dccm_msg_q_addr == 0) {
+      throw std::runtime_error(
+          "emit_wait_long_so: missing scheduler DCCM message queue address for " + queue_name);
+    }
+    if (cmd_align < sizeof(sched_arc_cmd_lbw_write_t)) {
+      throw std::logic_error("emit_wait_long_so: cmd_align smaller than LBW write packet");
+    }
+    const detail::MonRef lmon = ensure_long_mon();
+    const uint64_t wa_addr = dev.impl().sync_pool().wa_sob_addr();
+    emit_wait_long_so_prepared_noexcept(ref, fence_id, lmon, wa_addr);
     if (do_submit) {
       submit();
     }
@@ -670,6 +745,7 @@ struct Stream::Impl {
       throw_rc("scal_stream_submit", rc);
     }
     submitted_pi = pi;
+    ++submit_epoch;
     submitted_expected_atomic.store(
         (kind == StreamKind::Comm) ? expected_target : submitted_expected_target,
         std::memory_order_release);
@@ -717,12 +793,17 @@ struct Stream::Impl {
                               void* flush_ctx = nullptr) {
     ensure_ccb_space(512u, flush_cb, flush_ctx);
     const uint32_t ccb_pi_start = pi;
+    PendingTicketGuard tguard(
+        *this, InflightTicket{0u, 0u, 0u, 0u, 0u, ccb_pi_start, ccb_pi_start, {}, {}, {}});
     CcbTxGuard tx(*this);
     const uint64_t target =
-        emit_empty_barrier_prereserved(do_submit, /*set_ctr_now=*/do_submit);
+        emit_empty_barrier_prereserved(/*do_submit=*/false, /*set_ctr_now=*/false);
+    tguard.finalize_fields(target, pi);
+    if (do_submit) {
+      submit();
+    }
     tx.commit();
-    inflight_tickets.push_back(
-        InflightTicket{0u, 0u, 0u, 0u, target, ccb_pi_start, pi, {}, {}, {}});
+    tguard.commit(target, pi);
     return target;
   }
 
@@ -732,6 +813,8 @@ struct Stream::Impl {
     }
     require_healthy("Stream::emit_zero_engine_barrier");
     const uint32_t ccb_pi_start = pi;
+    PendingTicketGuard tguard(
+        *this, InflightTicket{0u, 0u, 0u, 0u, 0u, ccb_pi_start, ccb_pi_start, {}, {}, {}});
     CcbTxGuard tx(*this);
     sched_arc_cmd_alloc_barrier_v2_t ab{};
     ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
@@ -746,14 +829,13 @@ struct Stream::Impl {
     // Zero-engine scheduler barriers self-complete in-order on the scheduler ARC right
     // after any preceding FENCE_WAIT (no engine SO-set or PDMA engine slots consumed).
     expected_target += 1u;
-    pending_waits.cover_uncovered(expected_target);
     const uint64_t target = expected_target;
+    tguard.finalize_fields(target, pi);
     if (do_submit) {
       submit();
     }
     tx.commit();
-    inflight_tickets.push_back(
-        InflightTicket{0u, 0u, 0u, 0u, target, ccb_pi_start, pi, {}, {}, {}});
+    tguard.commit(target, pi);
     return target;
   }
 
@@ -1056,8 +1138,10 @@ struct Stream::Impl {
       if (kind != StreamKind::Comm && static_cast<uint32_t>(pi - ccb_tail_pi) != 0u) {
         // Retire any unticketed wait commands on hardware using the 8 KiB safety margin.
         if (kind == StreamKind::Compute) {
+          CcbTxGuard tx(*this);
           const uint64_t t =
-              emit_empty_barrier_prereserved(/*do_submit=*/true, /*set_ctr_now=*/true);
+              emit_empty_barrier_prereserved(/*do_submit=*/true, /*set_ctr_now=*/false);
+          tx.commit();
           wait_target(t);
         } else {
           // PDMA scheduler uses zero-engine barrier (MME/TPC/EDMA/RTR are on Compute ARC).
@@ -1097,7 +1181,6 @@ struct Stream::Impl {
       submitted_expected_target = next_target;
     }
     expected_target = next_target;
-    pending_waits.cover_uncovered(expected_target);
     return expected_target;
   }
 
@@ -1180,7 +1263,7 @@ struct Stream::Impl {
     }
   }
 
-  uint64_t dispatch(const DispatchMeta& meta, bool do_submit = true,
+  uint64_t dispatch(const DispatchMeta& meta, InflightTicket ticket, bool do_submit = true,
                     void (*flush_cb)(void*) = nullptr,
                     void* flush_ctx = nullptr) {
     if (!meta.has_mme && !meta.has_tpc && !meta.has_edma) {
@@ -1267,15 +1350,37 @@ struct Stream::Impl {
     const auto& scq = dev.impl().static_cq;
     if (scq.active_compute_streams.load(std::memory_order_acquire) > 1u) {
       (void)ensure_long_mon();
+      (void)dev.impl().sync_pool().wa_sob_addr();
     }
 
     // Serialize compute0 <-> compute1 dispatch epochs on-device (shared UPDATE_RECIPE_BASE_V2
     // bank and scheduler SO-set pool). Callers pre-reserve >= 1536 B CCB so no blocking
     // hardware wait occurs inside `scq.mu`.
-    ScqLockGuard scq_lk(*this);
-    detail::LongSoRef prev_lso{};
-    const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
-    CcbTxGuard tx(*this);
+    ticket.ccb_pi_start = pi;
+    ticket.ccb_pi_end = pi;
+    uint64_t target = 0u;
+    bool submit_via_cb = false;
+    {
+      PendingTicketGuard tguard(*this, std::move(ticket));
+      ScqLockGuard scq_lk(*this);
+      detail::LongSoRef prev_lso{};
+      const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
+      bool arbiter_published = false;
+      const uint64_t pre_arb_epoch = submit_epoch;
+      struct ArbiterPublishGuard {
+        Impl& s;
+        const decltype(scq)& res;
+        uint64_t saved_epoch;
+        bool& published;
+        ~ArbiterPublishGuard() noexcept {
+          if (!published && !s.stream_faulted && s.submit_epoch != saved_epoch) {
+            res.arbiter.publish_epoch(s.owned_slot, s.current_long_so(),
+                                      /*configured_pipe_mons=*/false);
+            published = true;
+          }
+        }
+      } arb_guard{*this, scq, pre_arb_epoch, arbiter_published};
+      CcbTxGuard tx(*this);
     if (switched) {
       emit_wait_long_so(prev_lso, hw_wait_fence_id, /*do_submit=*/false);
     }
@@ -1352,19 +1457,25 @@ struct Stream::Impl {
     db.engine_group_type[3] = SCAL_RTR_COMPUTE_GROUP;
     push_cmd(&db, sizeof(db));
 
-    const bool multi_compute =
-        switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
-    const bool must_submit = do_submit || multi_compute;
-    const uint64_t target = bump_target(1, /*set_ctr_now=*/must_submit);
-    if (must_submit) {
-      if (!do_submit && flush_cb) {
-        flush_cb(flush_ctx);
-      } else {
+      const bool multi_compute =
+          switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
+      const bool must_submit = do_submit || multi_compute;
+      submit_via_cb = must_submit && !do_submit && (flush_cb != nullptr);
+      target = bump_target(1, /*set_ctr_now=*/false);
+      tguard.finalize_fields(target, pi);
+      // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard so a sibling Comm
+      // flush failure can never roll back Compute or skip arbiter/ticket publication (P0-1).
+      if (must_submit) {
         submit();
       }
+      tx.commit();
+      tguard.commit(target, pi);
+      scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
+      arbiter_published = true;
     }
-    tx.commit();
-    scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
+    if (submit_via_cb) {
+      flush_cb(flush_ctx);
+    }
     return target;
   }
 
@@ -1466,23 +1577,17 @@ struct Stream::Impl {
     }
 
     ensure_ccb_space(1536u, flush_cb, flush_ctx);
-    const uint32_t ccb_pi_start = pi;
-    const uint64_t target = dispatch(meta, do_submit, flush_cb, flush_ctx);
+    InflightTicket ticket{
+        use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
+        use_hbm_ring ? lo : 0u, use_hbm_ring ? hi : 0u,
+        0u, pi, pi, {}, std::move(single_kernel_ref),
+        std::move(extra_kernel_refs)};
+    const uint64_t target = dispatch(meta, std::move(ticket), do_submit, flush_cb, flush_ctx);
     if (notify_profiler && profiler != nullptr) {
       (void)profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
                                    packed.num_edma_ops, /*is_comm=*/false, 0u,
                                    /*graph_step_idx=*/-1, /*submitted_now=*/do_submit,
                                    &packed.work);
-    }
-    inflight_tickets.push_back(InflightTicket{
-        use_hbm_ring ? 0u : lo, use_hbm_ring ? 0u : hi,
-        use_hbm_ring ? lo : 0u, use_hbm_ring ? hi : 0u,
-        target, ccb_pi_start, pi, {}, std::move(single_kernel_ref),
-        std::move(extra_kernel_refs)});
-    if (use_hbm_ring) {
-      hbm_ring_head = hi;
-    } else {
-      ring_head = hi;
     }
     (void)kMme; (void)kTpc; (void)kEdma;
   }
@@ -1539,7 +1644,9 @@ struct Stream::Impl {
     // before issuing Static-CQ programs (e.g. pred-line producer -> consumer).
     if (expected_target > completed_target) {
       ensure_ccb_space(512u, flush_cb, flush_ctx);
+      CcbTxGuard tx(*this);
       emit_wait_long_so(current_long_so(), hw_wait_fence_id, /*do_submit=*/false);
+      tx.commit();
     }
 
     struct alignas(4) UpdateBase1Cmd {
@@ -1668,17 +1775,43 @@ struct Stream::Impl {
       detail::validate_ccb_request_size(need_ccb_sz, ccb_size,
                                         "Stream::dispatch_static_pred_seg");
       ensure_ccb_space(static_cast<uint32_t>(need_ccb_sz), flush_cb, flush_ctx);
+      if (scq.active_compute_streams.load(std::memory_order_acquire) > 1u) {
+        (void)ensure_long_mon();
+        (void)dev.impl().sync_pool().wa_sob_addr();
+      }
 
       const bool need_snap = capture_preds && !sub.pred_snap_ranges.empty();
       uint64_t target = 0u;
       bool submitted_here = false;
-      uint32_t ccb_pi_start = 0u;
-      uint32_t ccb_pi_end = 0u;
+      bool submit_via_cb = false;
+      InflightTicket sub_ticket =
+          is_last
+              ? InflightTicket{host_lo, host_hi, 0u, 0u, 0u, pi, pi,
+                               std::move(keep_graph), std::move(single_kernel_ref),
+                               std::move(extra_kernel_refs)}
+              : InflightTicket{host_lo, host_hi, 0u, 0u, 0u, pi, pi,
+                               keep_graph, single_kernel_ref, extra_kernel_refs};
       {
+        PendingTicketGuard tguard(*this, std::move(sub_ticket));
         ScqLockGuard scq_lk(*this);
         detail::LongSoRef prev_lso{};
         const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
-        ccb_pi_start = pi;
+        bool arbiter_published = false;
+        bool configured_mons = false;
+        const uint64_t pre_arb_epoch = submit_epoch;
+        struct ArbiterPublishGuard {
+          Impl& s;
+          const decltype(scq)& res;
+          uint64_t saved_epoch;
+          bool& published;
+          bool& cfg_mons;
+          ~ArbiterPublishGuard() noexcept {
+            if (!published && !s.stream_faulted && s.submit_epoch != saved_epoch) {
+              res.arbiter.publish_epoch(s.owned_slot, s.current_long_so(), cfg_mons);
+              published = true;
+            }
+          }
+        } arb_guard{*this, scq, pre_arb_epoch, arbiter_published, configured_mons};
         CcbTxGuard tx(*this);
 
         // 0. If the previous Static-CQ epoch ran on a different Compute stream, order
@@ -1687,7 +1820,6 @@ struct Stream::Impl {
           emit_wait_long_so(prev_lso, hw_wait_fence_id, /*do_submit=*/false);
         }
 
-        bool configured_mons = false;
         if (sub.num_pipe_sobs_used > 0u && !scq.arbiter.pipe_mons_configured()) {
           emit_static_pipe_mons_config(*pipe_sync);
           configured_mons = true;
@@ -1748,29 +1880,22 @@ struct Stream::Impl {
             switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
         const bool want_direct_submit = is_last && do_submit && !need_snap;
         submitted_here = want_direct_submit || multi_compute;
-        const bool submit_via_cb = multi_compute && !want_direct_submit && (flush_cb != nullptr);
+        submit_via_cb = multi_compute && !want_direct_submit && (flush_cb != nullptr);
         // Structurally non-blocking: CCB space (including 512 B barrier) was reserved above.
-        target = emit_empty_barrier_prereserved(submitted_here && !submit_via_cb,
-                                                /*set_ctr_now=*/submitted_here);
-        if (submit_via_cb) {
-          flush_cb(flush_ctx);
+        // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard (P0-1).
+        target = emit_empty_barrier_prereserved(/*do_submit=*/false, /*set_ctr_now=*/false);
+        tguard.finalize_fields(target, pi);
+        if (submitted_here) {
+          submit();
         }
         tx.commit();
-        ccb_pi_end = pi;
+        tguard.commit(target, pi);
         scq.arbiter.publish_epoch(owned_slot, current_long_so(), configured_mons);
+        arbiter_published = true;
       }
-
-      if (is_last) {
-        inflight_tickets.push_back(InflightTicket{
-            host_lo, host_hi, 0u, 0u, target, ccb_pi_start, ccb_pi_end,
-            std::move(keep_graph), std::move(single_kernel_ref),
-            std::move(extra_kernel_refs)});
-      } else {
-        inflight_tickets.push_back(InflightTicket{
-            host_lo, host_hi, 0u, 0u, target, ccb_pi_start, ccb_pi_end,
-            keep_graph, single_kernel_ref, extra_kernel_refs});
+      if (submit_via_cb) {
+        flush_cb(flush_ctx);
       }
-      if (ring_need > 0u) ring_head = host_hi;
       if (is_last && profiler != nullptr) {
         last_sidx = profiler->on_hw_submit(
             target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
@@ -1925,13 +2050,15 @@ struct Stream::Impl {
     drain_for_cg_cap(1u);
     ensure_ccb_space(512u);
     const uint32_t ccb_pi_start = pi;
+    PendingTicketGuard tguard(
+        *this, InflightTicket{0u, 0u, 0u, 0u, 0u, ccb_pi_start, ccb_pi_start, {}, {}, {}});
     CcbTxGuard tx(*this);
     push_cmd(&cmd, sizeof(cmd));
-    const uint64_t target = bump_target(1);
+    const uint64_t target = bump_target(1, /*set_ctr_now=*/false);
+    tguard.finalize_fields(target, pi);
     submit();
     tx.commit();
-    inflight_tickets.push_back(
-        InflightTicket{0u, 0u, 0u, 0u, target, ccb_pi_start, pi, {}, {}, {}});
+    tguard.commit(target, pi);
     return target;
   }
 
@@ -1974,6 +2101,8 @@ struct Stream::Impl {
       drain_for_cg_cap(1u);
       ensure_ccb_space(need_ccb);
       const uint32_t ccb_pi_start = pi;
+      PendingTicketGuard tguard(
+          *this, InflightTicket{0u, 0u, 0u, 0u, 0u, ccb_pi_start, ccb_pi_start, {}, {}, {}});
       CcbTxGuard tx(*this);
       for (size_t off = chunk_off; off < chunk_end; off += kMaxBatchPerCmd) {
         const size_t n = std::min(kMaxBatchPerCmd, chunk_end - off);
@@ -1997,11 +2126,11 @@ struct Stream::Impl {
             n * sizeof(sched_arc_pdma_commands_params_t);
         push_cmd(&cmd, cmd_bytes);
       }
-      last_target = bump_target(1);
+      last_target = bump_target(1, /*set_ctr_now=*/false);
+      tguard.finalize_fields(last_target, pi);
       submit();
       tx.commit();
-      inflight_tickets.push_back(
-          InflightTicket{0u, 0u, 0u, 0u, last_target, ccb_pi_start, pi, {}, {}, {}});
+      tguard.commit(last_target, pi);
     }
     return last_target;
   }
@@ -2341,7 +2470,6 @@ uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream, 
   if (submit_now) {
     si.submit();
   }
-  si.pending_waits.cover_uncovered(si.expected_target);
   tx.commit();
   return si.expected_target;
 }
@@ -2534,6 +2662,62 @@ void StreamInternalAccess::fault_and_quarantine(Stream& s) noexcept {
   if (s.impl_) {
     s.impl_->quarantine_after_drain_failure();
   }
+}
+
+uint64_t StreamInternalAccess::submit_epoch(const Stream& s) noexcept {
+  return s.impl_ ? s.impl_->submit_epoch : 0ull;
+}
+
+bool StreamInternalAccess::is_faulted(const Stream& s) noexcept {
+  return s.impl_ ? s.impl_->stream_faulted : true;
+}
+
+void StreamInternalAccess::prepare_wait_producer(Stream& consumer, const Stream& producer) {
+  auto& cs = require_live(consumer.impl_);
+  const auto& ps = require_live(producer.impl_);
+  if (&cs == &ps) return;
+  if (cs.dev.impl().device_uid != ps.dev.impl().device_uid) {
+    throw std::invalid_argument(
+        "prepare_wait_producer: producer and consumer Streams belong to different Devices");
+  }
+  cs.require_healthy("Stream::prepare_wait_producer");
+  cs.flush_eager_batch();
+  if (cs.dccm_msg_q_addr == 0) {
+    throw std::runtime_error(
+        "prepare_wait_producer: missing scheduler DCCM message queue address for " + cs.queue_name);
+  }
+  if (cs.cmd_align < sizeof(sched_arc_cmd_lbw_write_t)) {
+    throw std::logic_error("prepare_wait_producer: cmd_align smaller than LBW write packet");
+  }
+  const detail::LongSoRef lso = ps.current_long_so();
+  if (lso.sm_idx != 3u || (lso.so_idx % 4u) != 0u) {
+    throw std::invalid_argument(
+        "prepare_wait_producer: producer Long SO must be 4/8-aligned in SM dcore 3");
+  }
+  if (!cs.pending_waits.has_capacity_for(ps.dev.impl().device_uid, lso.sm_idx, lso.so_idx)) {
+    throw std::logic_error(
+        "prepare_wait_producer: pending-wait frontier exceeded physical queue capacity");
+  }
+  (void)cs.ensure_long_mon();
+  cs.cached_wa_sob_addr = cs.dev.impl().sync_pool().wa_sob_addr();
+  cs.ensure_ccb_space(512u);
+}
+
+Event StreamInternalAccess::record_and_wait_prepared_noexcept(Stream& producer,
+                                                              Stream& consumer) noexcept {
+  auto& ps = *producer.impl_;
+  auto& cs = *consumer.impl_;
+  const detail::LongSoRef lso = ps.current_long_so();
+  Event ev(producer.impl_, ps.completion, ps.expected_target,
+           lso.sm_base, lso.sm_idx, lso.so_idx, {}, 0ull, 0ull);
+  if (&cs != &ps && lso.valid()) {
+    const auto& pq = cs.dev.impl().physical_queues[static_cast<size_t>(cs.owned_slot)];
+    cs.emit_wait_long_so_prepared_noexcept(lso, cs.hw_wait_fence_id,
+                                           pq.hw_long_mon, cs.cached_wa_sob_addr);
+    cs.pending_waits.merge_leaf_noexcept(ps.dev.impl().device_uid, lso.sm_idx,
+                                         lso.so_idx, ps.expected_target, ev);
+  }
+  return ev;
 }
 
 void StreamInternalAccess::set_profiler(Stream& s, StreamProfiler* profiler) noexcept {
@@ -3220,12 +3404,9 @@ void Stream::launch(const GraphExec& exec) {
     }
 
     s.ensure_ccb_space(1536u, flush_cb, flush_ctx);
-    const uint32_t ccb_pi_start = s.pi;
-    const uint64_t target = s.dispatch(meta, do_submit, flush_cb, flush_ctx);
-    s.inflight_tickets.push_back(InflightTicket{
-        host_lo, host_hi, hbm_lo, hbm_hi, target, ccb_pi_start, s.pi, std::move(keep_ref), {}, {}});
-    if (host_hi > host_lo) s.ring_head = host_hi;
-    if (hbm_hi > hbm_lo) s.hbm_ring_head = hbm_hi;
+    InflightTicket ticket{
+        host_lo, host_hi, hbm_lo, hbm_hi, 0u, s.pi, s.pi, std::move(keep_ref), {}, {}};
+    (void)s.dispatch(meta, std::move(ticket), do_submit, flush_cb, flush_ctx);
   };
 
   // 2. Validate the unified graph-wide non-aliasing contract (all Compute segments +
@@ -3347,16 +3528,31 @@ void Stream::launch(const GraphExec& exec) {
   struct CompositeFlushCtx {
     Stream::Impl* compute_impl;
     std::shared_ptr<Comm::Impl>* comms;
-    size_t num_comms;
-    void flush() {
-      compute_impl->submit();
-      for (size_t k = 0; k < num_comms; ++k) {
-        if (comms[k]) CommInternalAccess::flush_comm_stream(comms[k]);
+    detail::CompositeFlushCoordinator<kMaxCommStreamsPerDevice> coord;
+
+    size_t find_comm_idx(const Comm::Impl* ptr) const noexcept {
+      for (size_t k = 0; k < coord.num_comms; ++k) {
+        if (comms[k].get() == ptr) return k;
       }
+      return coord.num_comms;
+    }
+
+    void flush() {
+      coord.flush(
+          [&]() { compute_impl->submit(); },
+          [&](size_t k) {
+            if (comms[k]) CommInternalAccess::flush_comm_stream(comms[k]);
+          },
+          [&]() noexcept { compute_impl->quarantine_after_drain_failure(); },
+          [&](size_t k) noexcept {
+            if (comms[k]) CommInternalAccess::fault_comm_stream(comms[k]);
+          });
     }
     static void callback(void* p) { static_cast<CompositeFlushCtx*>(p)->flush(); }
   };
-  CompositeFlushCtx flush_ctx{&s, unique_comms.data(), num_unique_comms};
+  CompositeFlushCtx flush_ctx{
+      &s, unique_comms.data(),
+      detail::CompositeFlushCoordinator<kMaxCommStreamsPerDevice>(num_unique_comms)};
   struct FlushOnExceptionGuard {
     CompositeFlushCtx* ctx;
     bool armed = true;
@@ -3511,6 +3707,10 @@ void Stream::launch(const GraphExec& exec) {
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
+      if (waits_on_in_graph_compute && s.pi != s.submitted_pi) {
+        flush_ctx.coord.note_comm_waits_on_compute(
+            flush_ctx.find_comm_idx(resolved_comms[i].comm_sp.get()));
+      }
       if (s.profiler != nullptr) {
         uint64_t prof_comm_bytes = step.comm_step.send_bytes;
         if (is_variable_comm_op(step.comm_step.kind) && step.comm_step.comm_slice_patch_id != 0u) {
@@ -3537,7 +3737,11 @@ void Stream::launch(const GraphExec& exec) {
       const bool has_later_compute = (static_cast<int32_t>(i) < last_compute_idx);
       if (comm_ref.valid()) {
         s.ensure_ccb_space(512u, &CompositeFlushCtx::callback, &flush_ctx);
+        Stream::Impl::CcbTxGuard tx(s);
         s.emit_wait_long_so(comm_ref, s.hw_wait_fence_id, /*do_submit=*/false);
+        tx.commit();
+        flush_ctx.coord.note_compute_joins_comm(
+            flush_ctx.find_comm_idx(resolved_comms[w].comm_sp.get()));
       }
       if (s.profiler != nullptr) {
         const auto& cstep = ex.steps[w].comm_step;
@@ -3885,5 +4089,29 @@ void Stream::sync(uint64_t timeout_us) {
     s.pending_waits.clear();
   }
 }
+
+namespace detail {
+
+uint64_t stream_submit_epoch(const Stream& s) noexcept {
+  return StreamInternalAccess::submit_epoch(s);
+}
+uint64_t stream_expected_target(const Stream& s) noexcept {
+  return StreamInternalAccess::expected_target(s);
+}
+bool stream_is_faulted(const Stream& s) noexcept {
+  return StreamInternalAccess::is_faulted(s);
+}
+void stream_fault_and_quarantine(Stream& s) noexcept {
+  StreamInternalAccess::fault_and_quarantine(s);
+}
+void stream_prepare_wait_producer(Stream& consumer, const Stream& producer) {
+  StreamInternalAccess::prepare_wait_producer(consumer, producer);
+}
+Event stream_record_and_wait_prepared_noexcept(Stream& producer,
+                                               Stream& consumer) noexcept {
+  return StreamInternalAccess::record_and_wait_prepared_noexcept(producer, consumer);
+}
+
+}  // namespace detail
 
 }  // namespace gaudirt

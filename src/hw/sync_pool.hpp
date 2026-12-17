@@ -119,6 +119,36 @@ class PendingWaitFrontier {
 
   PendingWaitFrontier() { entries_.reserve(MaxProducers); }
 
+  bool has_capacity_for(uint64_t device_uid, uint32_t sm_idx,
+                        uint32_t so_idx) const noexcept {
+    if (entries_.size() < MaxProducers) return true;
+    for (const auto& e : entries_) {
+      if (e.device_uid == device_uid && e.sm_idx == sm_idx && e.so_idx == so_idx) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void merge_leaf_noexcept(uint64_t device_uid, uint32_t sm_idx, uint32_t so_idx,
+                           uint64_t target, LeafEventT leaf) noexcept {
+    if (target == 0u) return;
+    for (auto& e : entries_) {
+      if (e.device_uid == device_uid && e.sm_idx == sm_idx && e.so_idx == so_idx) {
+        if (target > e.target) {
+          e.target = target;
+          e.ev = std::move(leaf);
+          e.covered_target = 0u;
+        }
+        return;
+      }
+    }
+    if (entries_.size() < MaxProducers) {
+      entries_.push_back(
+          Entry{device_uid, sm_idx, so_idx, target, std::move(leaf), /*covered_target=*/0u});
+    }
+  }
+
   void merge_leaf(uint64_t device_uid, uint32_t sm_idx, uint32_t so_idx,
                   uint64_t target, LeafEventT leaf) {
     if (target == 0u) return;

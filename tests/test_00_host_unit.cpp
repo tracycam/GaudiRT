@@ -4269,6 +4269,178 @@ int main() {
       slot.commit_into(qmu, qlist);
       CHECK(qlist.size() == 1u && qlist.front() == 99);
     }
+
+    // 24. F7.1: Per-queue irreversible commit point (QueueTxGuard) & CompositeFlushCoordinator (P0-1).
+    {
+      // 24a. Pre-submit failure (set_expected_ctr throws before doorbell): rewinds cleanly.
+      {
+        uint32_t pi = 64u;
+        uint64_t exp = 2u, sub_exp = 2u, epoch = 1u;
+        bool faulted = false;
+        int rollbacks = 0, commits = 0;
+        bool threw = false;
+        try {
+          detail::QueueTxGuard tx(
+              pi, exp, sub_exp, epoch, faulted,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+          pi += 256u;
+          exp += 1u;
+          throw std::runtime_error("pre-submit set_expected_ctr failed");
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        CHECK(threw && pi == 64u && exp == 2u && !faulted && rollbacks == 1 && commits == 0);
+      }
+
+      // 24b. Post-doorbell throw (e.g. profiler or sibling flush throws after submit_epoch
+      //      advanced): NEVER rewinds pi/expected_target and runs commit hook instead.
+      {
+        uint32_t pi = 0u, sub_pi = 0u;
+        uint64_t exp = 0u, sub_exp = 0u, epoch = 0u;
+        bool faulted = false;
+        int rollbacks = 0, commits = 0;
+        bool threw = false;
+        try {
+          detail::QueueTxGuard tx(
+              pi, exp, sub_exp, epoch, faulted,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+          pi += 256u;
+          exp += 1u;
+          sub_pi = pi;
+          sub_exp = exp;
+          ++epoch;
+          throw std::runtime_error("post-doorbell callback failed");
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        CHECK(threw && pi == 256u && sub_pi == 256u && exp == 1u && sub_exp == 1u &&
+              rollbacks == 0 && commits == 1);
+      }
+
+      // 24c. Indeterminate doorbell failure (faulted=true): never rewinds even if epoch unchanged.
+      {
+        uint32_t pi = 128u;
+        uint64_t exp = 5u, sub_exp = 5u, epoch = 3u;
+        bool faulted = false;
+        int rollbacks = 0, commits = 0;
+        try {
+          detail::QueueTxGuard tx(
+              pi, exp, sub_exp, epoch, faulted,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &rollbacks,
+              [](void* p) noexcept { ++(*static_cast<int*>(p)); }, &commits);
+          pi += 256u;
+          exp += 1u;
+          faulted = true;
+          throw std::runtime_error("scal_stream_submit failed");
+        } catch (const std::runtime_error&) {
+        }
+        CHECK(pi == 384u && exp == 6u && faulted && rollbacks == 0 && commits == 1);
+      }
+
+      // 24d. CompositeFlushCoordinator: P0-1 reproducer — Compute submits OK (both Dynamic-WD
+      //      and Static-CQ), then first Comm fails; Compute is NOT rewound, arbiter is published,
+      //      ticket stays retained, Compute is faulted iff joined on failed Comm, and unwind
+      //      FlushOnExceptionGuard performs 0 retries.
+      for (int joined = 0; joined <= 1; ++joined) {
+        detail::CompositeFlushCoordinator<8u> coord(3u);
+        detail::StaticCqArbiter<uint64_t> arb;
+        uint32_t pi = 0u, sub_pi = 0u;
+        uint64_t exp = 0u, sub_exp = 0u, epoch = 0u;
+        bool c_faulted = false;
+        int c_submits = 0, c_fault_calls = 0;
+        std::array<int, 3> comm_flushes{0, 0, 0};
+        std::array<int, 3> comm_faults{0, 0, 0};
+        std::vector<int> tickets;
+        size_t ring_head = 0u;
+
+        // Compute queue commits its own irreversible transaction BEFORE calling flush_cb.
+        {
+          tickets.push_back(42);
+          detail::QueueTxGuard tx(pi, exp, sub_exp, epoch, c_faulted);
+          pi += 256u;
+          exp += 1u;
+          sub_pi = pi;
+          sub_exp = exp;
+          ++epoch;
+          ++c_submits;
+          tx.commit();
+          ring_head = 1024u;
+          arb.publish_epoch(/*owner_slot=*/0, /*done_lso=*/exp, /*configured=*/true);
+        }
+        if (joined) coord.note_compute_joins_comm(1u);
+
+        auto do_flush = [&]() {
+          coord.flush(
+              [&]() {
+                if (pi != sub_pi) {
+                  sub_pi = pi;
+                  sub_exp = exp;
+                  ++epoch;
+                  ++c_submits;
+                }
+              },
+              [&](size_t k) {
+                ++comm_flushes[k];
+                if (k == 1u) throw std::runtime_error("middle comm failed");
+              },
+              [&]() noexcept {
+                ++c_fault_calls;
+                c_faulted = true;
+                arb.mark_faulted_if_owner(0);
+              },
+              [&](size_t k) noexcept { ++comm_faults[k]; });
+        };
+
+        bool caught = false;
+        try {
+          do_flush();
+        } catch (const std::runtime_error& e) {
+          caught = (std::string(e.what()) == "middle comm failed");
+        }
+        // Simulate FlushOnExceptionGuard invoking flush() again during unwind -> must be no-op.
+        do_flush();
+
+        CHECK(caught && coord.any_failed);
+        CHECK(c_submits == 1 && pi == 256u && sub_pi == 256u && exp == 1u && sub_exp == 1u);
+        CHECK(tickets.size() == 1u && tickets[0] == 42 && ring_head == 1024u);
+        CHECK(arb.last_owner_slot() == 0);
+        CHECK(comm_flushes[0] == 1 && comm_flushes[1] == 1 && comm_flushes[2] == 1);
+        CHECK(comm_faults[0] == 0 && comm_faults[1] == 1 && comm_faults[2] == 0);
+        CHECK(c_fault_calls == joined && c_faulted == (joined != 0));
+        CHECK(arb.is_faulted() == (joined != 0));
+      }
+
+      // 24e. CompositeFlushCoordinator: Compute submit fails -> Comm waiting on Compute is
+      //      faulted without flushing; independent Comm (not waiting) is flushed once;
+      //      clean flush clears pending dependency flags.
+      {
+        detail::CompositeFlushCoordinator<8u> coord(2u);
+        coord.note_comm_waits_on_compute(0u);
+        std::array<int, 2> cf{0, 0}, cfault{0, 0};
+        bool caught = false;
+        try {
+          coord.flush(
+              []() { throw std::runtime_error("compute submit failed"); },
+              [&](size_t k) { ++cf[k]; },
+              []() noexcept {},
+              [&](size_t k) noexcept { ++cfault[k]; });
+        } catch (const std::runtime_error&) {
+          caught = true;
+        }
+        CHECK(caught && coord.compute_failed && coord.any_failed);
+        CHECK(cf[0] == 0 && cfault[0] == 1 && cf[1] == 1 && cfault[1] == 0);
+      }
+      {
+        detail::CompositeFlushCoordinator<8u> coord(1u);
+        coord.note_comm_waits_on_compute(0u);
+        coord.note_compute_joins_comm(0u);
+        coord.flush([]() {}, [](size_t) {}, []() noexcept {}, [](size_t) noexcept {});
+        CHECK(!coord.any_failed && !coord.comm_waits_on_compute[0] &&
+              !coord.comm_joined_by_compute[0]);
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

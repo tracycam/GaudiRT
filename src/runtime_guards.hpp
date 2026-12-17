@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <list>
@@ -1146,6 +1147,152 @@ class QuarantineSlot {
 
  private:
   std::list<Bundle> node_;
+};
+
+// Per-physical-queue irreversible commit-point guard (F7 / P0-1).
+// Rewinds unsubmitted `pi` and `expected_target` on scope exit ONLY when:
+//   1. `commit()` was not called, AND
+//   2. `stream_faulted` is false (no indeterminate doorbell failure), AND
+//   3. `submit_epoch` has not advanced (no doorbell succeeded on this queue), AND
+//   4. `submitted_expected_target <= saved_expected` (no CG counter was raised past saved).
+// Once a doorbell succeeds or becomes indeterminate, software state is never rewound
+// even if a subsequent sibling-queue flush or profiler callback throws.
+struct QueueTxGuard {
+  uint32_t& pi;
+  uint64_t& expected_target;
+  const uint64_t& submitted_expected_target;
+  const uint64_t& submit_epoch;
+  const bool& stream_faulted;
+  uint32_t saved_pi;
+  uint64_t saved_expected;
+  uint64_t saved_submit_epoch;
+  void (*on_rollback_fn)(void*) noexcept = nullptr;
+  void* on_rollback_ctx = nullptr;
+  void (*on_commit_fn)(void*) noexcept = nullptr;
+  void* on_commit_ctx = nullptr;
+  bool armed = true;
+
+  QueueTxGuard(uint32_t& pi_ref,
+               uint64_t& exp_ref,
+               const uint64_t& sub_exp_ref,
+               const uint64_t& epoch_ref,
+               const bool& faulted_ref,
+               void (*rollback_fn)(void*) noexcept = nullptr,
+               void* rollback_ctx = nullptr,
+               void (*commit_fn)(void*) noexcept = nullptr,
+               void* commit_ctx = nullptr) noexcept
+      : pi(pi_ref),
+        expected_target(exp_ref),
+        submitted_expected_target(sub_exp_ref),
+        submit_epoch(epoch_ref),
+        stream_faulted(faulted_ref),
+        saved_pi(pi_ref),
+        saved_expected(exp_ref),
+        saved_submit_epoch(epoch_ref),
+        on_rollback_fn(rollback_fn),
+        on_rollback_ctx(rollback_ctx),
+        on_commit_fn(commit_fn),
+        on_commit_ctx(commit_ctx) {}
+
+  QueueTxGuard(const QueueTxGuard&) = delete;
+  QueueTxGuard& operator=(const QueueTxGuard&) = delete;
+
+  bool hardware_visible() const noexcept {
+    return stream_faulted ||
+           submit_epoch != saved_submit_epoch ||
+           submitted_expected_target > saved_expected;
+  }
+
+  void commit() noexcept {
+    if (!armed) return;
+    armed = false;
+    if (on_commit_fn) on_commit_fn(on_commit_ctx);
+  }
+
+  ~QueueTxGuard() noexcept {
+    if (!armed) return;
+    if (!hardware_visible()) {
+      pi = saved_pi;
+      expected_target = saved_expected;
+      if (on_rollback_fn) on_rollback_fn(on_rollback_ctx);
+    } else if (on_commit_fn) {
+      on_commit_fn(on_commit_ctx);
+    }
+  }
+};
+
+// Multi-queue composite flush coordinator (F7 / P0-1).
+// Each physical queue is flushed independently and at most once per dirty batch.
+// Once any queue fails, `any_failed` latches true so subsequent calls (such as an
+// exception-unwind guard) return immediately with zero retries. Dependent queues
+// whose cross-queue wait would stall on a failed producer are faulted immediately.
+template <size_t MaxComms>
+struct CompositeFlushCoordinator {
+  size_t num_comms = 0;
+  std::array<bool, MaxComms> comm_failed{};
+  std::array<bool, MaxComms> comm_waits_on_compute{};
+  std::array<bool, MaxComms> comm_joined_by_compute{};
+  bool compute_failed = false;
+  bool any_failed = false;
+
+  explicit CompositeFlushCoordinator(size_t n = 0) noexcept
+      : num_comms(n < MaxComms ? n : MaxComms) {}
+
+  void note_comm_waits_on_compute(size_t k) noexcept {
+    if (k < num_comms) comm_waits_on_compute[k] = true;
+  }
+  void note_compute_joins_comm(size_t k) noexcept {
+    if (k < num_comms) comm_joined_by_compute[k] = true;
+  }
+
+  template <typename SubmitComputeFn, typename FlushCommFn,
+            typename FaultComputeFn, typename FaultCommFn>
+  void flush(SubmitComputeFn&& submit_compute,
+             FlushCommFn&& flush_comm,
+             FaultComputeFn&& fault_compute,
+             FaultCommFn&& fault_comm) {
+    if (any_failed) {
+      return;
+    }
+    std::exception_ptr first_err;
+    if (!compute_failed) {
+      try {
+        submit_compute();
+      } catch (...) {
+        first_err = std::current_exception();
+        compute_failed = true;
+        any_failed = true;
+        for (size_t k = 0; k < num_comms; ++k) {
+          if (comm_waits_on_compute[k] && !comm_failed[k]) {
+            comm_failed[k] = true;
+            fault_comm(k);
+          }
+        }
+      }
+    }
+    for (size_t k = 0; k < num_comms; ++k) {
+      if (comm_failed[k]) continue;
+      try {
+        flush_comm(k);
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+        comm_failed[k] = true;
+        any_failed = true;
+        fault_comm(k);
+        if (comm_joined_by_compute[k] && !compute_failed) {
+          compute_failed = true;
+          fault_compute();
+        }
+      }
+    }
+    if (first_err) {
+      std::rethrow_exception(first_err);
+    }
+    // Both Compute and every registered Comm queue have now been submitted cleanly,
+    // so previously recorded unsubmitted cross-queue dependencies are satisfied.
+    comm_waits_on_compute.fill(false);
+    comm_joined_by_compute.fill(false);
+  }
 };
 
 // Pure-host C-ABI external-pin commit helper (P0-C):
