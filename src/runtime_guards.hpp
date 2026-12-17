@@ -1372,6 +1372,63 @@ struct ProfilerForkState {
   }
 };
 
+// Explicit 3-state ownership outcome for asynchronous DMA submissions (F7.3 / P0-2).
+enum class DmaCommitOutcome : uint8_t {
+  NotSubmitted = 0,   // Proved zero hardware ops remain in flight; caller retains ownership.
+  Accepted = 1,       // Submitted cleanly; runtime owns pin/ticket until completion.
+  Indeterminate = 2,  // Hardware may still access source/dest; runtime retains pin/ticket
+                      // in quarantine until Device close — caller MUST NOT free.
+};
+
+// Pure-host 3-state asynchronous DMA commit coordinator shared by C-ABI pinned async
+// transfers and batched TX/RX ring flushes. All fallible pre-submit setup (ticket/pin
+// allocation, consumer-wait preparation) must complete before calling this helper.
+template <typename GetEpochFn, typename IsFaultedFn, typename SubmitFn,
+          typename TryDrainFn, typename CommitFn, typename QuarantineFn,
+          typename ReapFn>
+inline DmaCommitOutcome run_staged_dma_commit(
+    GetEpochFn&& get_epoch,
+    IsFaultedFn&& is_faulted,
+    SubmitFn&& submit_fn,
+    TryDrainFn&& try_drain_fn,
+    CommitFn&& commit_accepted_noexcept,
+    QuarantineFn&& quarantine_indeterminate_noexcept,
+    ReapFn&& reap_fn,
+    std::exception_ptr* out_error = nullptr) noexcept {
+  const uint64_t pre_epoch = get_epoch();
+  const bool pre_faulted = is_faulted();
+  std::exception_ptr err;
+  try {
+    submit_fn();
+  } catch (...) {
+    err = std::current_exception();
+  }
+  if (!err) {
+    commit_accepted_noexcept();
+    try {
+      reap_fn();
+    } catch (...) {
+    }
+    return DmaCommitOutcome::Accepted;
+  }
+  if (out_error) *out_error = err;
+  bool still_in_flight = (!pre_faulted && is_faulted());
+  if (!still_in_flight && get_epoch() != pre_epoch) {
+    // Earlier chunk(s) were accepted before a later chunk failed pre-doorbell; only
+    // report NotSubmitted if we can prove those accepted chunks drained cleanly.
+    try {
+      try_drain_fn();
+    } catch (...) {
+      still_in_flight = true;
+    }
+  }
+  if (still_in_flight) {
+    quarantine_indeterminate_noexcept();
+    return DmaCommitOutcome::Indeterminate;
+  }
+  return DmaCommitOutcome::NotSubmitted;
+}
+
 // Pure-host C-ABI external-pin commit helper (P0-C):
 // Enforces the exact biconditional `returns normally <=> ownership committed to pin`.
 // Any throw during `enqueue_fn` leaves `pin` unarmed, runs `rollback_fn`, and rethrows

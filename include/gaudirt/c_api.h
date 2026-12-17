@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 20004u
+#define GRT_C_API_VERSION 20005u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -25,6 +25,11 @@ typedef enum grt_status_t {
   GRT_ERR_RUNTIME = -2,
   GRT_ERR_UNSUPPORTED = -3,
   GRT_ERR_OUT_OF_RANGE = -4,
+  // v20005+: Operation failed after a hardware transfer may already have been accepted
+  // and could not be proved drained. Any supplied external pin ownership STILL transferred
+  // to GaudiRT (quarantined until Device teardown) — caller MUST NOT free opaque or
+  // invoke release_fn.
+  GRT_ERR_INFLIGHT = -5,
 } grt_status_t;
 
 typedef enum grt_dtype_t {
@@ -196,10 +201,11 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
 // ring (so caller may mutate or free `src` immediately upon return), orders the PDMA transfer
 // after prior Compute/Comm work on hardware via Sync Manager fences (zero host blocking),
 // and orders subsequent Compute/Graph/Comm operations after the transfer completes.
-// Consecutive small transfers (<= 4 MiB) are coalesced into batched PDMA commands and
-// flushed before the next Compute/Graph/Comm op, event record, or context sync.
-// Transfers > 4 MiB bypass the 8 MiB internal staging ring and execute synchronously
-// (use grt_copy_h2d_pinned_async for asynchronous large transfers).
+// Consecutive small transfers (<= 4 MiB) are deferred/coalesced into batched PDMA commands
+// (they do not begin independent hardware progression until flushed by the next
+// Compute/Graph/Comm op, event record, or context sync).
+// Transfers > 4 MiB bypass the 8 MiB internal staging ring and execute synchronously.
+// Use grt_copy_h2d_pinned_async_v2 for immediate asynchronous PDMA submission.
 int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
 
 // Stream-ordered asynchronous device->host transfer: orders PDMA readback after prior
@@ -208,9 +214,10 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
 // completed `grt_event_query()`) for an event recorded after this call, or `grt_context_sync()`,
 // completes. If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers to GaudiRT
 // on GRT_OK and is released right after materialization (or context teardown); on error
-// ownership remains with the caller. Small transfers (<= 2 MiB) are coalesced until the
-// next Compute/Graph/Comm op, event record, or context sync; transfers > 2 MiB execute
-// synchronously (use grt_copy_d2h_pinned_async for asynchronous large readbacks).
+// ownership remains with the caller. Small transfers (<= 2 MiB) are deferred/coalesced
+// until the next Compute/Graph/Comm op, event record/query, or context sync (and copied
+// out of the RX ring into `dst` upon completion query/sync); transfers > 2 MiB execute
+// synchronously. Use grt_copy_d2h_pinned_async_v2 for immediate zero-copy PDMA readbacks.
 int32_t grt_copy_d2h_async(grt_context_t* ctx,
                            void* dst,
                            uint64_t src_addr,
@@ -256,9 +263,39 @@ void grt_host_free_pinned(grt_host_mapping_t* mapping);
 int32_t grt_host_mapping_is_hugepage(const grt_host_mapping_t* mapping);
 
 // True zero-copy stream-ordered asynchronous H2D from a PMMU-mapped host address
-// (`src_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Works for any size
-// with zero staging-ring memcpy. If `src_pin_release_fn != NULL`, ownership of `src_pin_opaque`
-// transfers to GaudiRT on GRT_OK and is released after PDMA completion; on error, caller keeps it.
+// (`src_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Submits immediately
+// to PDMA for any size with zero staging-ring memcpy.
+// 3-state external pin ownership contract (v20005+):
+//   - GRT_OK: ownership transfers to GaudiRT; released once after PDMA completion (or
+//     strictly after Device close if drain fails).
+//   - GRT_ERR_INFLIGHT: transfer failed after a hardware command may have been accepted
+//     and could not be proved drained; ownership STILL transfers to GaudiRT (quarantined
+//     until Device close) — caller MUST NOT free `src_pin_opaque` or call `release_fn`.
+//   - Any other GRT_ERR_*: zero PDMA ops remain referencing the buffer (never submitted
+//     or drained cleanly); caller retains ownership and `release_fn` is NOT called.
+int32_t grt_copy_h2d_pinned_async_v2(grt_context_t* ctx,
+                                     uint64_t dst_addr,
+                                     uint64_t src_host_dev_va,
+                                     size_t bytes,
+                                     void* src_pin_opaque,
+                                     grt_release_fn_t src_pin_release_fn);
+
+// True zero-copy stream-ordered asynchronous D2H directly into a PMMU-mapped host address
+// (`dst_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Completion is tracked
+// via grt_event_sync() / grt_event_query() / grt_context_sync(). Uses the same 3-state
+// pin ownership contract (GRT_OK / GRT_ERR_INFLIGHT / other GRT_ERR_*) as
+// grt_copy_h2d_pinned_async_v2 (v20005+).
+int32_t grt_copy_d2h_pinned_async_v2(grt_context_t* ctx,
+                                     uint64_t dst_host_dev_va,
+                                     uint64_t src_addr,
+                                     size_t bytes,
+                                     void* dst_pin_opaque,
+                                     grt_release_fn_t dst_pin_release_fn);
+
+// Legacy v20004 pinned async entry points. Callers compiled against v20005+ should use
+// grt_copy_{h2d,d2h}_pinned_async_v2. Because the legacy 2-state contract allows callers
+// to free the pin on any non-GRT_OK return, an undrainable indeterminate PDMA fault
+// triggers a fail-safe abort rather than returning and risking DMA use-after-free.
 int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
                                   uint64_t dst_addr,
                                   uint64_t src_host_dev_va,
@@ -266,11 +303,6 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
                                   void* src_pin_opaque,
                                   grt_release_fn_t src_pin_release_fn);
 
-// True zero-copy stream-ordered asynchronous D2H directly into a PMMU-mapped host address
-// (`dst_host_dev_va` from grt_host_alloc_pinned / grt_host_register). Works for any size
-// with zero staging-ring memcpy. Completion is tracked via grt_event_sync() / grt_event_query() /
-// grt_context_sync(). If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers
-// to GaudiRT on GRT_OK and is released after PDMA completion; on error, caller keeps it.
 int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
                                   uint64_t dst_host_dev_va,
                                   uint64_t src_addr,

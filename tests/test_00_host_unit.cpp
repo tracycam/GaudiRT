@@ -65,6 +65,34 @@ using namespace gaudirt::test;
     }                                                                        \
   } while (0)
 
+namespace {
+struct OomGate {
+  bool forbid = false;
+  size_t allocs = 0;
+};
+OomGate g_oom_gate;
+
+template <typename T>
+struct OomCountingAlloc {
+  using value_type = T;
+  OomCountingAlloc() noexcept = default;
+  template <typename U>
+  OomCountingAlloc(const OomCountingAlloc<U>&) noexcept {}
+  T* allocate(size_t n) {
+    if (g_oom_gate.forbid) throw std::bad_alloc();
+    g_oom_gate.allocs += n;
+    return std::allocator<T>{}.allocate(n);
+  }
+  void deallocate(T* p, size_t n) noexcept {
+    std::allocator<T>{}.deallocate(p, n);
+  }
+  template <typename U>
+  bool operator==(const OomCountingAlloc<U>&) const noexcept { return true; }
+  template <typename U>
+  bool operator!=(const OomCountingAlloc<U>&) const noexcept { return false; }
+};
+}  // namespace
+
 int main() {
   // ---------------------------------------------------------------------------
   // 1. Numeric Checker Regressions (P1 #6)
@@ -4506,6 +4534,118 @@ int main() {
         fs.reset();
         stop.store(true, std::memory_order_release);
         comm_thr.join();
+      }
+    }
+
+    // 26. F7.3: 3-state run_staged_dma_commit (P0-2) & zero-alloc post-close release order.
+    {
+      struct FakePin {
+        bool armed = false;
+        int* releases = nullptr;
+        std::vector<int>* log = nullptr;
+        int tag = 0;
+        ~FakePin() noexcept {
+          if (armed) {
+            if (releases) ++(*releases);
+            if (log) log->push_back(tag);
+          }
+        }
+      };
+      struct FakeTicket {
+        std::shared_ptr<FakePin> pin;
+        int buf_id = 0;
+      };
+      auto run_case = [&](int mode, detail::DmaCommitOutcome* out_outcome) -> int {
+        std::vector<int> release_log;
+        int releases = 0;
+        uint64_t epoch = 0u;
+        bool faulted = false;
+        std::list<FakeTicket> active, deferred, staged;
+        auto pin = std::make_shared<FakePin>();
+        pin->releases = &releases;
+        pin->log = &release_log;
+        pin->tag = 40;
+        staged.push_back(FakeTicket{pin, 7});
+        pin.reset();
+        auto& pin_ref = staged.front().pin;
+
+        if (mode == 5) faulted = true;
+        std::exception_ptr err;
+        const auto outcome = detail::run_staged_dma_commit(
+            [&]() noexcept { return epoch; },
+            [&]() noexcept { return faulted; },
+            [&]() {
+              if (mode == 0) throw std::invalid_argument("pre-submit bad addr");
+              if (mode == 1) { ++epoch; throw std::runtime_error("chunk 1 pre-doorbell"); }
+              if (mode == 2) { ++epoch; throw std::runtime_error("chunk 1 pre-doorbell"); }
+              if (mode == 3) { faulted = true; throw std::runtime_error("doorbell error"); }
+              if (mode == 5) throw std::runtime_error("already faulted before submit");
+              ++epoch;
+            },
+            [&]() {
+              if (mode == 2) { faulted = true; throw std::runtime_error("drain timeout"); }
+            },
+            [&]() noexcept {
+              pin_ref->armed = true;
+              active.splice(active.end(), staged);
+            },
+            [&]() noexcept {
+              faulted = true;
+              pin_ref->armed = true;
+              deferred.splice(deferred.end(), staged);
+            },
+            [&]() {
+              if (mode == 4) throw std::runtime_error("post-commit reap error");
+            },
+            &err);
+
+        // Simulate caller following v2 3-state contract (GRT_OK / GRT_ERR_INFLIGHT / other).
+        if (outcome == detail::DmaCommitOutcome::NotSubmitted) {
+          staged.clear();  // unarmed
+          CHECK(releases == 0 && active.empty() && deferred.empty());
+          ++releases;      // caller deletes its own pin once
+          CHECK(releases == 1 && err != nullptr);
+        } else if (outcome == detail::DmaCommitOutcome::Indeterminate) {
+          CHECK(faulted && releases == 0 && active.empty() && deferred.size() == 1u);
+          CHECK(err != nullptr);
+          // Simulate Device teardown order: scal_destroy(10) -> hlthunk_close(20) ->
+          // free quarantined host buf(30) -> destroy deferred tickets/pins(40).
+          release_log.push_back(10);
+          release_log.push_back(20);
+          release_log.push_back(30);
+          deferred.clear();
+          CHECK(releases == 1);
+          CHECK(release_log.size() == 4u && release_log[0] == 10 && release_log[1] == 20 &&
+                release_log[2] == 30 && release_log[3] == 40);
+        } else {
+          CHECK(active.size() == 1u && deferred.empty() && releases == 0);
+          active.clear();
+          CHECK(releases == 1);
+        }
+        *out_outcome = outcome;
+        return 0;
+      };
+      detail::DmaCommitOutcome oc = detail::DmaCommitOutcome::NotSubmitted;
+      CHECK(run_case(0, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);
+      CHECK(run_case(1, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);   // partial chunk drained OK
+      CHECK(run_case(2, &oc) == 0 && oc == detail::DmaCommitOutcome::Indeterminate);  // partial chunk + drain timeout
+      CHECK(run_case(3, &oc) == 0 && oc == detail::DmaCommitOutcome::Indeterminate);  // single-chunk doorbell fault
+      CHECK(run_case(4, &oc) == 0 && oc == detail::DmaCommitOutcome::Accepted);       // post-commit reap throw swallowed
+      CHECK(run_case(5, &oc) == 0 && oc == detail::DmaCommitOutcome::NotSubmitted);   // pre-faulted stream rejects before doorbell
+
+      // 26b. Verify std::list::splice performs 0 allocations under hard OOM (throwing allocator).
+      {
+        g_oom_gate = OomGate{};
+        std::list<FakeTicket, OomCountingAlloc<FakeTicket>> src_l, dst_l;
+        static_assert(noexcept(dst_l.splice(dst_l.end(), src_l)),
+                      "std::list::splice must be noexcept for zero-alloc quarantine");
+        src_l.push_back(FakeTicket{nullptr, 1});
+        src_l.push_back(FakeTicket{nullptr, 2});
+        const size_t before = g_oom_gate.allocs;
+        g_oom_gate.forbid = true;
+        dst_l.splice(dst_l.end(), src_l);
+        g_oom_gate.forbid = false;
+        CHECK(src_l.empty() && dst_l.size() == 2u && g_oom_gate.allocs == before);
       }
     }
   }

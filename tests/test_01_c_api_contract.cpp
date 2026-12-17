@@ -46,6 +46,10 @@ int main(int argc, char** argv) {
   CHECK(pin_count == 2);
   CHECK(grt_copy_d2h_pinned_async(ctx, 0ull, 0ull, 0u, &pin_count, inc_release) == GRT_OK);
   CHECK(pin_count == 3);
+  CHECK(grt_copy_h2d_pinned_async_v2(ctx, 0ull, 0ull, 0u, &pin_count, inc_release) == GRT_OK);
+  CHECK(pin_count == 4);
+  CHECK(grt_copy_d2h_pinned_async_v2(ctx, 0ull, 0ull, 0u, &pin_count, inc_release) == GRT_OK);
+  CHECK(pin_count == 5);
   CHECK(grt_memset_u32(ctx, 0ull, 0x12345678u, 0u) == GRT_OK);
   CHECK(grt_copy_d2d(ctx, 0ull, 0ull, 0u) == GRT_OK);
 
@@ -56,7 +60,11 @@ int main(int argc, char** argv) {
   CHECK(grt_copy_h2d_async(ctx, 0ull, &word, sizeof(word)) == GRT_ERR_INVALID_ARG);
   CHECK(grt_copy_d2h_async(ctx, &word, 0ull, sizeof(word), &pin_count, inc_release) ==
         GRT_ERR_INVALID_ARG);
-  CHECK(pin_count == 3);  // error must NOT invoke pin release callback
+  CHECK(grt_copy_h2d_pinned_async_v2(ctx, 0ull, 0x1000ull, 4u, &pin_count, inc_release) ==
+        GRT_ERR_INVALID_ARG);
+  CHECK(grt_copy_d2h_pinned_async_v2(ctx, 0x1000ull, 0ull, 4u, &pin_count, inc_release) ==
+        GRT_ERR_INVALID_ARG);
+  CHECK(pin_count == 5);  // error must NOT invoke pin release callback
   CHECK(grt_memset_u32(ctx, 0ull, 0u, 4u) == GRT_ERR_INVALID_ARG);
 
   // 2. grt_context_poll_completed_seq() clears stale grt_last_error() on entry.
@@ -111,10 +119,33 @@ int main(int argc, char** argv) {
   CHECK(grt_context_sync(ctx) == GRT_OK);
   CHECK(grt_context_pin_external(ctx, 0ull, &pin_count, inc_release) == GRT_OK);
   CHECK(grt_context_sync(ctx) == GRT_OK);
-  CHECK(pin_count == 4);
+  CHECK(pin_count == 6);
   // Mismatched capture_id fails without invoking release callback.
   CHECK(grt_context_pin_external(ctx, 999ull, &pin_count, inc_release) == GRT_ERR_INVALID_ARG);
-  CHECK(pin_count == 4);
+  CHECK(pin_count == 6);
+
+  // 6. Real v2 pinned async H2D -> D2H round-trip with prepared no-throw wait & pin release.
+  void* hp_src = NULL;
+  void* hp_dst = NULL;
+  uint64_t va_src = 0ull;
+  uint64_t va_dst = 0ull;
+  grt_host_mapping_t* hm_src = NULL;
+  grt_host_mapping_t* hm_dst = NULL;
+  CHECK(grt_host_alloc_pinned(ctx, 4096u, &hp_src, &va_src, &hm_src) == GRT_OK);
+  CHECK(grt_host_alloc_pinned(ctx, 4096u, &hp_dst, &va_dst, &hm_dst) == GRT_OK);
+  uint32_t* ps = (uint32_t*)hp_src;
+  uint32_t* pd = (uint32_t*)hp_dst;
+  for (uint32_t i = 0; i < 1024u; ++i) {
+    ps[i] = 0x5A000000u ^ (i * 2654435761u);
+    pd[i] = 0u;
+  }
+  CHECK(grt_copy_h2d_pinned_async_v2(ctx, base, va_src, 4096u, &pin_count, inc_release) == GRT_OK);
+  CHECK(grt_copy_d2h_pinned_async_v2(ctx, va_dst, base, 4096u, &pin_count, inc_release) == GRT_OK);
+  CHECK(grt_context_sync(ctx) == GRT_OK);
+  CHECK(pin_count == 8);
+  CHECK(memcmp(ps, pd, 4096u) == 0);
+  grt_host_unregister(hm_src);
+  grt_host_free_pinned(hm_dst);
 
   grt_buffer_free(buf);
   grt_context_destroy(ctx);

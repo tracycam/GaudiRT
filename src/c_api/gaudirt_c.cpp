@@ -8,16 +8,20 @@
 #include "gaudirt/comm.hpp"
 #include "gaudirt/profiler.hpp"
 #include "c_api/gaudirt_c_internal.hpp"
+#include "l0_internal_bridge.hpp"
 #include "runtime_guards.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -124,6 +128,9 @@ struct GrtContextImpl;
 struct GrtBufferImpl {
   std::weak_ptr<GrtContextImpl> owner_weak;
   gaudirt::Buffer buf;
+  // Pre-allocated single-node quarantine slot so teardown drain failure can hand
+  // `buf` to Device quarantine with zero heap allocations.
+  gaudirt::detail::QuarantineSlot<gaudirt::Buffer> qslot;
   uint64_t base_addr = 0;
   size_t size = 0;
   uint64_t last_compute_write_seq = 0;
@@ -198,6 +205,7 @@ struct InflightSubmission {
   std::vector<std::shared_ptr<GrtBufferImpl>> keep_buffers;
   std::vector<std::shared_ptr<ExternalPin>> keep_externals;
   std::vector<gaudirt::Buffer> temp_buffers;
+  gaudirt::detail::QuarantineSlot<std::vector<gaudirt::Buffer>> temp_bufs_qslot{};
 };
 
 struct TrackedPatchSlot {
@@ -321,9 +329,15 @@ struct GrtContextImpl {
   // `completed_seq`, `active_capture_id`) are lock-free atomics to prevent lock inversions.
   mutable std::recursive_mutex ctx_mu;
 
-  // Declared BEFORE `dev` so if any stream fails to drain in ~GrtContextImpl(), external
-  // host-buffer pin release callbacks run strictly AFTER ~Device() closes the device fd (P0-C).
-  std::vector<std::shared_ptr<ExternalPin>> deferred_pins_after_dev;
+  // Declared BEFORE `dev` so if any stream fails to drain or an async PDMA enters
+  // `Indeterminate`, tickets/submissions splice in O(1) with ZERO heap allocations
+  // and their ExternalPin release callbacks run strictly AFTER `~Device()` closes fd.
+  std::list<TxTicket> deferred_tx_tickets;
+  std::list<PendingD2H> deferred_pending_d2h;
+  std::list<PendingD2HBatchEntry> deferred_pending_d2h_batch;
+  std::list<InflightSubmission> deferred_inflight;
+  bool any_dma_quarantined = false;
+
   std::unique_ptr<gaudirt::Device> dev;
   gaudirt::Stream stream;
   std::unique_ptr<gaudirt::StreamProfiler> profiler;
@@ -333,15 +347,19 @@ struct GrtContextImpl {
   // Per-context 8 KiB (32 x 256B cache lines) sticky OOB error buffer for public indexing ops.
   static constexpr size_t kOobFlagLines = 32u;
   static constexpr size_t kOobFlagBytes = kOobFlagLines * 256u;
+  gaudirt::detail::QuarantineSlot<gaudirt::Buffer> oob_flag_qslot;
   gaudirt::Buffer oob_flag_buf;
   std::atomic<bool> oob_armed{false};
-  // Lazy dedicated hardware PDMA streams & pinned rings (destroyed before `dev`).
-  std::unique_ptr<gaudirt::Stream> h2d_stream;
-  std::unique_ptr<gaudirt::Stream> d2h_stream;
+  // Pinned DMA rings declared BEFORE `h2d_stream`/`d2h_stream` so reverse-order
+  // C++ destruction tears down DMA streams strictly before rings.
+  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> tx_ring_qslot;
   gaudirt::HostBuffer tx_ring;
   size_t tx_ring_head = 0;
+  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> rx_ring_qslot;
   gaudirt::HostBuffer rx_ring;
   size_t rx_ring_head = 0;
+  std::unique_ptr<gaudirt::Stream> h2d_stream;
+  std::unique_ptr<gaudirt::Stream> d2h_stream;
 
   std::map<uint64_t, LiveBufEntry> live_buffers;
   std::atomic<size_t> hbm_allocated_bytes{0u};
@@ -351,21 +369,28 @@ struct GrtContextImpl {
   ActiveCaptureState capture;
   std::atomic<uint64_t> active_capture_id{0ull};
 
-  std::deque<InflightSubmission> inflight;
+  std::list<InflightSubmission> inflight;
   std::atomic<uint64_t> submit_seq{0ull};
   std::atomic<uint64_t> completed_seq{0ull};
   gaudirt::Event last_compute_ev;
   std::vector<gaudirt::Event> last_comm_evs;
 
   std::vector<PendingH2DEntry> pending_h2d;
-  std::deque<TxTicket> tx_tickets;
+  std::list<TxTicket> tx_tickets;
   gaudirt::Event last_h2d_ev;
 
-  std::vector<PendingD2HBatchEntry> pending_d2h_batch;
-  std::deque<PendingD2H> pending_d2h;
+  std::list<PendingD2HBatchEntry> pending_d2h_batch;
+  std::list<PendingD2H> pending_d2h;
   uint64_t d2h_submit_seq = 0;
   uint64_t d2h_flushed_seq = 0;
   gaudirt::Event last_d2h_ev;
+
+  void quarantine_grt_buf(const std::shared_ptr<GrtBufferImpl>& b) noexcept {
+    if (dev && b && b->buf) {
+      b->qslot.bundle() = std::move(b->buf);
+      gaudirt::detail::device_quarantine_buffer(*dev, b->qslot);
+    }
+  }
 
   GrtContextImpl(uint32_t mod_id, gaudirt::ops::KernelCacheOptions opts)
       : context_id(g_next_context_id.fetch_add(1ull, std::memory_order_relaxed)),
@@ -375,7 +400,15 @@ struct GrtContextImpl {
         cache(*dev, std::move(opts)),
         sram(dev->sram_arena()),
         oob_flag_buf(dev->alloc_hbm(kOobFlagBytes, 256u)) {
-    dev->memset_u32(oob_flag_buf.addr(), 0u, kOobFlagBytes);
+    try {
+      dev->memset_u32(oob_flag_buf.addr(), 0u, kOobFlagBytes);
+    } catch (...) {
+      if (oob_flag_buf) {
+        oob_flag_qslot.bundle() = std::move(oob_flag_buf);
+        gaudirt::detail::device_quarantine_buffer(*dev, oob_flag_qslot);
+      }
+      throw;
+    }
   }
 
   ~GrtContextImpl() {
@@ -407,39 +440,78 @@ struct GrtContextImpl {
       });
     }
     run_drain([&]() { GrtBufferImpl::drain_evs(last_comm_evs); });
+
+    const bool h2d_faulted =
+        h2d_stream && gaudirt::detail::stream_is_faulted(*h2d_stream);
+    const bool d2h_faulted =
+        d2h_stream && gaudirt::detail::stream_is_faulted(*d2h_stream);
+    // Destroy DMA streams strictly BEFORE touching tx_ring / rx_ring (F7.3).
+    h2d_stream.reset();
+    d2h_stream.reset();
+
     if (any_drain_failed) {
-      // Retain external host-buffer pins until after `~Device()` closes the device fd.
-      try {
-        for (auto& t : tx_tickets) {
-          for (auto& p : t.keep_exts) {
-            if (p) deferred_pins_after_dev.push_back(std::move(p));
-          }
-        }
-        for (auto& p : pending_d2h) {
-          if (p.dst_pin) deferred_pins_after_dev.push_back(std::move(p.dst_pin));
-        }
-        for (auto& p : pending_d2h_batch) {
-          if (p.dst_pin) deferred_pins_after_dev.push_back(std::move(p.dst_pin));
-        }
-        for (auto& sub : inflight) {
-          for (auto& p : sub.keep_externals) {
-            if (p) deferred_pins_after_dev.push_back(std::move(p));
-          }
-          if (sub.keep_graph_refs) {
-            for (const auto& p : sub.keep_graph_refs->fixed_exts) {
-              if (p) deferred_pins_after_dev.push_back(p);
-            }
-          }
-        }
-      } catch (...) {
+      // Zero-alloc O(1) splices keep all ExternalPins alive until after ~Device().
+      deferred_tx_tickets.splice(deferred_tx_tickets.end(), tx_tickets);
+      deferred_pending_d2h.splice(deferred_pending_d2h.end(), pending_d2h);
+      deferred_pending_d2h_batch.splice(deferred_pending_d2h_batch.end(), pending_d2h_batch);
+      deferred_inflight.splice(deferred_inflight.end(), inflight);
+      for (const auto& e : pending_h2d) {
+        quarantine_grt_buf(e.dst_buf);
+      }
+      if (dev && oob_flag_buf) {
+        oob_flag_qslot.bundle() = std::move(oob_flag_buf);
+        gaudirt::detail::device_quarantine_buffer(*dev, oob_flag_qslot);
+      }
+    } else {
+      completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
+      tx_tickets.clear();
+      pending_d2h_batch.clear();
+      pending_d2h.clear();
+      inflight.clear();
+    }
+    pending_h2d.clear();
+
+    // Transfer all SCAL device Buffers referenced by deferred entries into Device
+    // quarantine (zero-alloc, detaching external leases) so ~Device() closes cleanly
+    // while keeping both device Buffers and ExternalPins pinned past hlthunk_close().
+    for (const auto& t : deferred_tx_tickets) {
+      for (const auto& b : t.keep_bufs) quarantine_grt_buf(b);
+    }
+    for (const auto& p : deferred_pending_d2h) {
+      quarantine_grt_buf(p.keep_src_buf);
+    }
+    for (const auto& p : deferred_pending_d2h_batch) {
+      quarantine_grt_buf(p.keep_src_buf);
+    }
+    for (auto& sub : deferred_inflight) {
+      for (const auto& b : sub.keep_buffers) quarantine_grt_buf(b);
+      if (sub.keep_graph_refs) {
+        for (const auto& b : sub.keep_graph_refs->unique_bufs) quarantine_grt_buf(b);
+      }
+      if (dev && !sub.temp_buffers.empty()) {
+        sub.temp_bufs_qslot.bundle() = std::move(sub.temp_buffers);
+        gaudirt::detail::device_quarantine_buffers(*dev, sub.temp_bufs_qslot);
       }
     }
-    completed_seq.store(submit_seq.load(std::memory_order_relaxed), std::memory_order_release);
-    pending_h2d.clear();
-    tx_tickets.clear();
-    pending_d2h_batch.clear();
-    pending_d2h.clear();
-    inflight.clear();
+
+    const bool keep_tx_ring =
+        any_drain_failed || h2d_faulted || any_dma_quarantined || !deferred_tx_tickets.empty();
+    const bool keep_rx_ring =
+        any_drain_failed || d2h_faulted || any_dma_quarantined ||
+        !deferred_pending_d2h.empty() || !deferred_pending_d2h_batch.empty();
+    if (dev && tx_ring && keep_tx_ring) {
+      tx_ring_qslot.bundle() = std::move(tx_ring);
+      gaudirt::detail::device_quarantine_host_buffer(*dev, tx_ring_qslot);
+    } else {
+      tx_ring.reset();
+    }
+    if (dev && rx_ring && keep_rx_ring) {
+      rx_ring_qslot.bundle() = std::move(rx_ring);
+      gaudirt::detail::device_quarantine_host_buffer(*dev, rx_ring_qslot);
+    } else {
+      rx_ring.reset();
+    }
+
     last_h2d_ev = {};
     last_d2h_ev = {};
     last_compute_ev = {};
@@ -447,10 +519,6 @@ struct GrtContextImpl {
     profiler.reset();
     oob_flag_buf.reset();
     oob_armed.store(false, std::memory_order_release);
-    tx_ring.reset();
-    rx_ring.reset();
-    h2d_stream.reset();
-    d2h_stream.reset();
     live_buffers.clear();
     hbm_allocated_bytes.store(0u, std::memory_order_release);
   }
@@ -542,23 +610,49 @@ struct GrtContextImpl {
 
     std::vector<gaudirt::Stream::PdmaCopyDesc> descs;
     descs.reserve(pending_d2h_batch.size());
+    std::list<PendingD2H> staged;
     for (const auto& e : pending_d2h_batch) {
       descs.push_back(gaudirt::Stream::PdmaCopyDesc{
           e.src_dev_addr, e.dst_host_dev_va, static_cast<uint32_t>(e.bytes)});
+      staged.emplace_back();
     }
+    gaudirt::detail::stream_prepare_wait_producer(stream, *d2h_stream);
 
-    d2h_stream->copy_d2h_batch(descs.data(), descs.size());
-    gaudirt::Event rx_ev = d2h_stream->record();
-    // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_dev_addr before RX completes.
-    stream.wait(rx_ev);
-    last_d2h_ev = rx_ev;
-    for (auto& e : pending_d2h_batch) {
-      pending_d2h.push_back(PendingD2H{
-          e.seq, e.ring_lo, e.ring_hi, e.dst_ptr, e.bytes, rx_ev,
-          std::move(e.dst_pin), std::move(e.keep_src_buf)});
+    auto populate_staged = [&](const gaudirt::Event& ev) noexcept {
+      auto dst_it = staged.begin();
+      for (auto& e : pending_d2h_batch) {
+        *dst_it = PendingD2H{
+            e.seq, e.ring_lo, e.ring_hi, e.dst_ptr, e.bytes, ev,
+            std::move(e.dst_pin), std::move(e.keep_src_buf)};
+        ++dst_it;
+      }
+      pending_d2h_batch.clear();
+    };
+    std::exception_ptr err;
+    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+        [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*d2h_stream); },
+        [&]() noexcept { return gaudirt::detail::stream_is_faulted(*d2h_stream); },
+        [&]() { d2h_stream->copy_d2h_batch(descs.data(), descs.size()); },
+        [&]() { d2h_stream->sync(); },
+        [&]() noexcept {
+          // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_dev_addr.
+          gaudirt::Event rx_ev =
+              gaudirt::detail::stream_record_and_wait_prepared_noexcept(*d2h_stream, stream);
+          last_d2h_ev = rx_ev;
+          populate_staged(rx_ev);
+          pending_d2h.splice(pending_d2h.end(), staged);
+        },
+        [&]() noexcept {
+          gaudirt::detail::stream_fault_and_quarantine(*d2h_stream);
+          populate_staged(gaudirt::Event{});
+          deferred_pending_d2h.splice(deferred_pending_d2h.end(), staged);
+          any_dma_quarantined = true;
+        },
+        [&]() { reap_completed_d2h_nonblocking(); },
+        &err);
+    if (outcome != gaudirt::detail::DmaCommitOutcome::Accepted && err) {
+      std::rethrow_exception(err);
     }
-    pending_d2h_batch.clear();
-    reap_completed_d2h_nonblocking();
   }
 
   void flush_pending_h2d() {
@@ -587,21 +681,44 @@ struct GrtContextImpl {
     std::vector<std::shared_ptr<GrtBufferImpl>> keep_bufs;
     const size_t batch_lo = pending_h2d.front().ring_lo;
     size_t batch_hi = batch_lo;
-    for (auto& e : pending_h2d) {
+    for (const auto& e : pending_h2d) {
       descs.push_back(gaudirt::Stream::PdmaCopyDesc{
           e.src_host_dev_va, e.dst_dev_addr, static_cast<uint32_t>(e.bytes)});
       if (e.ring_hi > batch_hi) batch_hi = e.ring_hi;
-      if (e.dst_buf) push_unique_buf(keep_bufs, std::move(e.dst_buf));
+      if (e.dst_buf) push_unique_buf(keep_bufs, e.dst_buf);
     }
+    std::list<TxTicket> staged;
+    staged.emplace_back();
+    gaudirt::detail::stream_prepare_wait_producer(stream, *h2d_stream);
 
-    h2d_stream->copy_h2d_batch(descs.data(), descs.size());
-    gaudirt::Event tx_ev = h2d_stream->record();
-    // Hardware-order subsequent Compute / Graph / Comm ops AFTER this H2D batch completes.
-    stream.wait(tx_ev);
-    last_h2d_ev = tx_ev;
-    tx_tickets.push_back(TxTicket{batch_lo, batch_hi, tx_ev, std::move(keep_bufs), {}});
-    pending_h2d.clear();
-    reap_tx_tickets();
+    std::exception_ptr err;
+    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+        [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*h2d_stream); },
+        [&]() noexcept { return gaudirt::detail::stream_is_faulted(*h2d_stream); },
+        [&]() { h2d_stream->copy_h2d_batch(descs.data(), descs.size()); },
+        [&]() { h2d_stream->sync(); },
+        [&]() noexcept {
+          // Hardware-order subsequent Compute / Graph / Comm ops AFTER this H2D batch completes.
+          gaudirt::Event tx_ev =
+              gaudirt::detail::stream_record_and_wait_prepared_noexcept(*h2d_stream, stream);
+          last_h2d_ev = tx_ev;
+          staged.front() = TxTicket{batch_lo, batch_hi, std::move(tx_ev), std::move(keep_bufs), {}};
+          tx_tickets.splice(tx_tickets.end(), staged);
+          pending_h2d.clear();
+        },
+        [&]() noexcept {
+          gaudirt::detail::stream_fault_and_quarantine(*h2d_stream);
+          staged.front() =
+              TxTicket{batch_lo, batch_hi, gaudirt::Event{}, std::move(keep_bufs), {}};
+          deferred_tx_tickets.splice(deferred_tx_tickets.end(), staged);
+          pending_h2d.clear();
+          any_dma_quarantined = true;
+        },
+        [&]() { reap_tx_tickets(); },
+        &err);
+    if (outcome != gaudirt::detail::DmaCommitOutcome::Accepted && err) {
+      std::rethrow_exception(err);
+    }
   }
 
   // `pending_h2d` and `pending_d2h_batch` are mutually exclusive (each enqueue flushes the opposite
@@ -613,6 +730,10 @@ struct GrtContextImpl {
 
   std::pair<size_t, size_t> reserve_tx_ring_slice(size_t bytes) {
     ensure_h2d_resources();
+    if (gaudirt::detail::stream_is_faulted(*h2d_stream)) {
+      throw std::runtime_error(
+          "grt_copy_h2d_async: H2D DMA stream is permanently faulted; TX ring is quarantined");
+    }
     const size_t snap = align_up_64(bytes);
     if (tx_ring_head + snap > tx_ring.size) {
       // Flush active batch before wrapping so every TxTicket owns one contiguous slice.
@@ -643,6 +764,10 @@ struct GrtContextImpl {
 
   std::pair<size_t, size_t> reserve_rx_ring_slice(size_t bytes) {
     ensure_d2h_resources();
+    if (gaudirt::detail::stream_is_faulted(*d2h_stream)) {
+      throw std::runtime_error(
+          "grt_copy_d2h_async: D2H DMA stream is permanently faulted; RX ring is quarantined");
+    }
     const size_t snap = align_up_64(bytes);
     if (rx_ring_head + snap > rx_ring.size) {
       if (!pending_d2h_batch.empty()) {
@@ -978,6 +1103,8 @@ struct grt_host_mapping_t {
   bool owned_buf = false;
   gaudirt::HostBuffer owned;
   gaudirt::HostMapping borrowed;
+  gaudirt::detail::QuarantineSlot<gaudirt::HostBuffer> owned_qslot;
+  gaudirt::detail::QuarantineSlot<gaudirt::HostMapping> borrowed_qslot;
 };
 
 struct grt_lease_t {
@@ -1935,11 +2062,25 @@ int32_t grt_host_register(grt_context_t* ctx,
 
 void grt_host_unregister(grt_host_mapping_t* mapping) {
   if (!mapping) return;
-  if (mapping->owner) {
+  auto owner = std::move(mapping->owner);
+  if (owner) {
+    std::lock_guard<std::recursive_mutex> lk(owner->ctx_mu);
+    bool sync_ok = true;
     try {
-      std::lock_guard<std::recursive_mutex> lk(mapping->owner->ctx_mu);
-      mapping->owner->sync();
+      owner->sync();
     } catch (...) {
+      sync_ok = false;
+    }
+    if (!sync_ok && owner->dev) {
+      // Do NOT unmap PMMU while PDMA may still reference this host mapping (F7.3).
+      if (mapping->borrowed) {
+        mapping->borrowed_qslot.bundle() = std::move(mapping->borrowed);
+        gaudirt::detail::device_quarantine_host_mapping(*owner->dev, mapping->borrowed_qslot);
+      }
+      if (mapping->owned) {
+        mapping->owned_qslot.bundle() = std::move(mapping->owned);
+        gaudirt::detail::device_quarantine_host_buffer(*owner->dev, mapping->owned_qslot);
+      }
     }
   }
   mapping->borrowed.reset();
@@ -1993,15 +2134,35 @@ int32_t grt_host_mapping_is_hugepage(const grt_host_mapping_t* mapping) {
              : 0;
 }
 
-int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
-                                  uint64_t dst_addr,
-                                  uint64_t src_host_dev_va,
-                                  size_t bytes,
-                                  void* src_pin_opaque,
-                                  grt_release_fn_t src_pin_release_fn) {
+}  // extern "C"
+
+namespace {
+
+void set_last_error_from_eptr(const std::exception_ptr& err, const char* fallback) noexcept {
+  if (!err) {
+    set_last_error(fallback);
+    return;
+  }
+  try {
+    std::rethrow_exception(err);
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
+  } catch (...) {
+    set_last_error(fallback);
+  }
+}
+
+int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
+                                   uint64_t dst_addr,
+                                   uint64_t src_host_dev_va,
+                                   size_t bytes,
+                                   void* src_pin_opaque,
+                                   grt_release_fn_t src_pin_release_fn,
+                                   bool allow_inflight_error,
+                                   const char* api_name) {
   clear_last_error();
   if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || src_host_dev_va == 0ull))) {
-    set_last_error("grt_copy_h2d_pinned_async: null argument");
+    set_last_error((std::string(api_name) + ": null argument").c_str());
     return GRT_ERR_INVALID_ARG;
   }
   try {
@@ -2009,11 +2170,13 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
     std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
-          "grt_copy_h2d_pinned_async: host-to-device PDMA copy is not allowed during active Stream Capture");
+          std::string(api_name) +
+          ": host-to-device PDMA copy is not allowed during active Stream Capture");
     }
     if (bytes > 0u && c.has_active_lease_overlap(dst_addr, bytes)) {
       throw std::invalid_argument(
-          "grt_copy_h2d_pinned_async: destination overlaps an active exclusive workspace lease");
+          std::string(api_name) +
+          ": destination overlaps an active exclusive workspace lease");
     }
     if (bytes == 0u) {
       if (src_pin_release_fn) {
@@ -2022,8 +2185,8 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
       return GRT_OK;
     }
 
-    // Pre-allocate unarmed pin and placeholder TxTicket BEFORE issuing copy_h2d so the
-    // ownership commit point after queuing is strictly noexcept (P0-C: GRT_OK <=> committed).
+    // Pre-allocate unarmed pin and single-node staged TxTicket list BEFORE issuing
+    // copy_h2d so both commit and fault quarantine are O(1), noexcept, and zero-alloc.
     std::shared_ptr<ExternalPin> pin_sp;
     if (src_pin_release_fn) {
       pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
@@ -2040,16 +2203,9 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
     if (pin_sp) {
       keep_exts.push_back(pin_sp);
     }
-    c.tx_tickets.push_back(
+    std::list<TxTicket> staged;
+    staged.push_back(
         TxTicket{0u, 0u, gaudirt::Event{}, std::move(keep_bufs), std::move(keep_exts)});
-    bool ticket_pushed = true;
-    struct TicketPopGuard {
-      std::deque<TxTicket>& q;
-      bool& armed;
-      ~TicketPopGuard() noexcept {
-        if (armed && !q.empty()) q.pop_back();
-      }
-    } pop_guard{c.tx_tickets, ticket_pushed};
 
     std::atomic_thread_fence(std::memory_order_release);
 
@@ -2063,50 +2219,70 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
     if (c.last_d2h_ev.valid() && !c.last_d2h_ev.is_complete()) {
       c.h2d_stream->wait(c.last_d2h_ev);
     }
+    // Pre-reserve Compute consumer wait so post-submit record+wait is strictly noexcept.
+    gaudirt::detail::stream_prepare_wait_producer(c.stream, *c.h2d_stream);
 
-    gaudirt::Event tx_ev;
-    bool copy_enqueued = false;
-    gaudirt::detail::run_external_pin_commit(
-        pin_sp,
-        [&]() {
-          copy_enqueued = true;
-          c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes);
-          tx_ev = c.h2d_stream->record();
-          c.stream.wait(tx_ev);
+    std::exception_ptr err;
+    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+        [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*c.h2d_stream); },
+        [&]() noexcept { return gaudirt::detail::stream_is_faulted(*c.h2d_stream); },
+        [&]() { c.h2d_stream->copy_h2d(dst_addr, src_host_dev_va, bytes); },
+        [&]() { c.h2d_stream->sync(); },
+        [&]() noexcept {
+          gaudirt::Event tx_ev =
+              gaudirt::detail::stream_record_and_wait_prepared_noexcept(*c.h2d_stream, c.stream);
+          c.last_h2d_ev = tx_ev;
+          staged.front().ev = std::move(tx_ev);
+          if (pin_sp) {
+            pin_sp->opaque = src_pin_opaque;
+            pin_sp->release_fn = src_pin_release_fn;
+          }
+          c.tx_tickets.splice(c.tx_tickets.end(), staged);
         },
         [&]() noexcept {
-          if (copy_enqueued) {
-            try {
-              c.h2d_stream->sync();
-            } catch (...) {
-            }
+          gaudirt::detail::stream_fault_and_quarantine(*c.h2d_stream);
+          if (pin_sp) {
+            pin_sp->opaque = src_pin_opaque;
+            pin_sp->release_fn = src_pin_release_fn;
           }
+          c.deferred_tx_tickets.splice(c.deferred_tx_tickets.end(), staged);
+          c.any_dma_quarantined = true;
         },
-        [&](std::shared_ptr<ExternalPin>& p) noexcept {
-          c.last_h2d_ev = tx_ev;
-          c.tx_tickets.back().ev = std::move(tx_ev);
-          ticket_pushed = false;
-          if (p) {
-            p->opaque = src_pin_opaque;
-            p->release_fn = src_pin_release_fn;
-          }
-        },
-        [&]() { c.reap_tx_tickets(); });
-    return GRT_OK;
+        [&]() { c.reap_tx_tickets(); },
+        &err);
+    if (outcome == gaudirt::detail::DmaCommitOutcome::Accepted) {
+      return GRT_OK;
+    }
+    if (outcome == gaudirt::detail::DmaCommitOutcome::Indeterminate) {
+      set_last_error_from_eptr(err, "pinned H2D PDMA faulted while possibly in flight");
+      if (!allow_inflight_error && src_pin_release_fn != nullptr) {
+        std::fprintf(stderr,
+                     "[GaudiRT FATAL] %s: undrainable indeterminate H2D PDMA fault; "
+                     "legacy 2-state API cannot return safely without risking caller "
+                     "use-after-free (use grt_copy_h2d_pinned_async_v2 + GRT_ERR_INFLIGHT)\n",
+                     api_name);
+        std::abort();
+      }
+      return allow_inflight_error ? GRT_ERR_INFLIGHT : GRT_ERR_RUNTIME;
+    }
+    if (err) std::rethrow_exception(err);
+    return GRT_ERR_RUNTIME;
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
 }
 
-int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
-                                  uint64_t dst_host_dev_va,
-                                  uint64_t src_addr,
-                                  size_t bytes,
-                                  void* dst_pin_opaque,
-                                  grt_release_fn_t dst_pin_release_fn) {
+int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
+                                   uint64_t dst_host_dev_va,
+                                   uint64_t src_addr,
+                                   size_t bytes,
+                                   void* dst_pin_opaque,
+                                   grt_release_fn_t dst_pin_release_fn,
+                                   bool allow_inflight_error,
+                                   const char* api_name) {
   clear_last_error();
   if (!ctx || !ctx->impl || (bytes > 0u && (src_addr == 0ull || dst_host_dev_va == 0ull))) {
-    set_last_error("grt_copy_d2h_pinned_async: null argument");
+    set_last_error((std::string(api_name) + ": null argument").c_str());
     return GRT_ERR_INVALID_ARG;
   }
   try {
@@ -2114,7 +2290,8 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
     std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (c.stream.is_capturing()) {
       throw std::runtime_error(
-          "grt_copy_d2h_pinned_async: device-to-host PDMA readback is not allowed during active Stream Capture");
+          std::string(api_name) +
+          ": device-to-host PDMA readback is not allowed during active Stream Capture");
     }
     if (bytes == 0u) {
       if (dst_pin_release_fn) {
@@ -2123,8 +2300,8 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
       return GRT_OK;
     }
 
-    // Pre-allocate unarmed pin and placeholder PendingD2H BEFORE issuing copy_d2h so the
-    // ownership commit point after queuing is strictly noexcept (P0-C: GRT_OK <=> committed).
+    // Pre-allocate unarmed pin and single-node staged PendingD2H list BEFORE issuing
+    // copy_d2h so both commit and fault quarantine are O(1), noexcept, and zero-alloc.
     std::shared_ptr<ExternalPin> pin_sp;
     if (dst_pin_release_fn) {
       pin_sp = std::make_shared<ExternalPin>(nullptr, nullptr);
@@ -2135,16 +2312,9 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
 
     auto keep_src = c.find_containing_buffer(src_addr);
     const uint64_t rseq = c.d2h_submit_seq + 1ull;
-    c.pending_d2h.push_back(PendingD2H{
+    std::list<PendingD2H> staged;
+    staged.push_back(PendingD2H{
         rseq, 0u, 0u, nullptr, 0u, gaudirt::Event{}, pin_sp, std::move(keep_src)});
-    bool ticket_pushed = true;
-    struct D2hPopGuard {
-      std::deque<PendingD2H>& q;
-      bool& armed;
-      ~D2hPopGuard() noexcept {
-        if (armed && !q.empty()) q.pop_back();
-      }
-    } pop_guard{c.pending_d2h, ticket_pushed};
 
     // Hardware-order DmaD2H AFTER active Compute, H2D, and Comm work (zero CPU blocking).
     c.d2h_stream->wait(c.stream.record());
@@ -2156,41 +2326,110 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
         c.d2h_stream->wait(ce);
       }
     }
+    // Pre-reserve Compute WAR consumer wait so post-submit record+wait is strictly noexcept.
+    gaudirt::detail::stream_prepare_wait_producer(c.stream, *c.d2h_stream);
 
-    gaudirt::Event rx_ev;
-    bool copy_enqueued = false;
-    gaudirt::detail::run_external_pin_commit(
-        pin_sp,
-        [&]() {
-          copy_enqueued = true;
-          c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes);
-          rx_ev = c.d2h_stream->record();
-          // Hardware WAR fence on Compute so subsequent ops cannot overwrite src_addr before RX completes.
-          c.stream.wait(rx_ev);
+    std::exception_ptr err;
+    const auto outcome = gaudirt::detail::run_staged_dma_commit(
+        [&]() noexcept { return gaudirt::detail::stream_submit_epoch(*c.d2h_stream); },
+        [&]() noexcept { return gaudirt::detail::stream_is_faulted(*c.d2h_stream); },
+        [&]() { c.d2h_stream->copy_d2h(dst_host_dev_va, src_addr, bytes); },
+        [&]() { c.d2h_stream->sync(); },
+        [&]() noexcept {
+          gaudirt::Event rx_ev =
+              gaudirt::detail::stream_record_and_wait_prepared_noexcept(*c.d2h_stream, c.stream);
+          c.last_d2h_ev = rx_ev;
+          staged.front().ev = std::move(rx_ev);
+          c.d2h_submit_seq = rseq;
+          if (pin_sp) {
+            pin_sp->opaque = dst_pin_opaque;
+            pin_sp->release_fn = dst_pin_release_fn;
+          }
+          c.pending_d2h.splice(c.pending_d2h.end(), staged);
         },
         [&]() noexcept {
-          if (copy_enqueued) {
-            try {
-              c.d2h_stream->sync();
-            } catch (...) {
-            }
+          gaudirt::detail::stream_fault_and_quarantine(*c.d2h_stream);
+          if (pin_sp) {
+            pin_sp->opaque = dst_pin_opaque;
+            pin_sp->release_fn = dst_pin_release_fn;
           }
+          c.deferred_pending_d2h.splice(c.deferred_pending_d2h.end(), staged);
+          c.any_dma_quarantined = true;
         },
-        [&](std::shared_ptr<ExternalPin>& p) noexcept {
-          c.last_d2h_ev = rx_ev;
-          c.pending_d2h.back().ev = std::move(rx_ev);
-          c.d2h_submit_seq = rseq;
-          ticket_pushed = false;
-          if (p) {
-            p->opaque = dst_pin_opaque;
-            p->release_fn = dst_pin_release_fn;
-          }
-        },
-        [&]() { c.reap_completed_d2h_nonblocking(); });
-    return GRT_OK;
+        [&]() { c.reap_completed_d2h_nonblocking(); },
+        &err);
+    if (outcome == gaudirt::detail::DmaCommitOutcome::Accepted) {
+      return GRT_OK;
+    }
+    if (outcome == gaudirt::detail::DmaCommitOutcome::Indeterminate) {
+      set_last_error_from_eptr(err, "pinned D2H PDMA faulted while possibly in flight");
+      if (!allow_inflight_error && dst_pin_release_fn != nullptr) {
+        std::fprintf(stderr,
+                     "[GaudiRT FATAL] %s: undrainable indeterminate D2H PDMA fault; "
+                     "legacy 2-state API cannot return safely without risking caller "
+                     "use-after-free (use grt_copy_d2h_pinned_async_v2 + GRT_ERR_INFLIGHT)\n",
+                     api_name);
+        std::abort();
+      }
+      return allow_inflight_error ? GRT_ERR_INFLIGHT : GRT_ERR_RUNTIME;
+    }
+    if (err) std::rethrow_exception(err);
+    return GRT_ERR_RUNTIME;
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t grt_copy_h2d_pinned_async_v2(grt_context_t* ctx,
+                                     uint64_t dst_addr,
+                                     uint64_t src_host_dev_va,
+                                     size_t bytes,
+                                     void* src_pin_opaque,
+                                     grt_release_fn_t src_pin_release_fn) {
+  return copy_h2d_pinned_async_impl(ctx, dst_addr, src_host_dev_va, bytes,
+                                    src_pin_opaque, src_pin_release_fn,
+                                    /*allow_inflight_error=*/true,
+                                    "grt_copy_h2d_pinned_async_v2");
+}
+
+int32_t grt_copy_d2h_pinned_async_v2(grt_context_t* ctx,
+                                     uint64_t dst_host_dev_va,
+                                     uint64_t src_addr,
+                                     size_t bytes,
+                                     void* dst_pin_opaque,
+                                     grt_release_fn_t dst_pin_release_fn) {
+  return copy_d2h_pinned_async_impl(ctx, dst_host_dev_va, src_addr, bytes,
+                                    dst_pin_opaque, dst_pin_release_fn,
+                                    /*allow_inflight_error=*/true,
+                                    "grt_copy_d2h_pinned_async_v2");
+}
+
+int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_addr,
+                                  uint64_t src_host_dev_va,
+                                  size_t bytes,
+                                  void* src_pin_opaque,
+                                  grt_release_fn_t src_pin_release_fn) {
+  return copy_h2d_pinned_async_impl(ctx, dst_addr, src_host_dev_va, bytes,
+                                    src_pin_opaque, src_pin_release_fn,
+                                    /*allow_inflight_error=*/false,
+                                    "grt_copy_h2d_pinned_async");
+}
+
+int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
+                                  uint64_t dst_host_dev_va,
+                                  uint64_t src_addr,
+                                  size_t bytes,
+                                  void* dst_pin_opaque,
+                                  grt_release_fn_t dst_pin_release_fn) {
+  return copy_d2h_pinned_async_impl(ctx, dst_host_dev_va, src_addr, bytes,
+                                    dst_pin_opaque, dst_pin_release_fn,
+                                    /*allow_inflight_error=*/false,
+                                    "grt_copy_d2h_pinned_async");
 }
 
 int32_t grt_lease_create(grt_context_t* ctx,
