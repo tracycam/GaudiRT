@@ -127,7 +127,8 @@ class Stream {
   void copy_h2d(uint64_t dst_dev, uint64_t src_host_dev_va, size_t bytes);
   void copy_d2h(uint64_t dst_host_dev_va, uint64_t src_dev, size_t bytes);
   // Batches arbitrary transfers into hardware PDMA_BATCH_TRANSFER chunks (<= 7 per
-  // command) consuming a single completion-group barrier and SCAL submission.
+  // command), chunking transparently across completion-group barriers when a batch
+  // exceeds one CCB's usable capacity.
   void copy_h2d_batch(const PdmaCopyDesc* descs, size_t count);
   void copy_d2h_batch(const PdmaCopyDesc* descs, size_t count);
   void copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes);

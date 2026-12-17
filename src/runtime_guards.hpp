@@ -883,6 +883,8 @@ class StaticCqArbiter {
     }
   }
 
+  void mark_faulted() noexcept { faulted_ = true; }
+
   void mark_faulted_if_owner(int owner_slot) noexcept {
     if (owner_slot >= 0 && last_owner_slot_ == owner_slot) {
       faulted_ = true;
@@ -906,6 +908,47 @@ class StaticCqArbiter {
   bool pipe_mons_configured_ = false;
   bool faulted_ = false;
 };
+
+// Unified CCB capacity and PDMA batch-chunking constants & pure-host helpers (F3).
+inline constexpr uint32_t kCcbSafetyMarginBytes = 8192u;
+inline constexpr size_t kPdmaMaxDescsPerPacket = 7u;
+
+inline void validate_ccb_request_size(size_t need_bytes, uint32_t ccb_size, const char* what) {
+  if (!is_power_of_two_u64(ccb_size)) {
+    throw std::logic_error(std::string(what) + ": CCB size must be a power of two");
+  }
+  const size_t usable = (ccb_size > kCcbSafetyMarginBytes)
+                            ? static_cast<size_t>(ccb_size - kCcbSafetyMarginBytes)
+                            : 0u;
+  if (need_bytes >= usable) {
+    throw std::runtime_error(
+        std::string(what) + ": requested CCB reservation (" + std::to_string(need_bytes) +
+        " B) exceeds usable CCB capacity (" + std::to_string(usable) +
+        " B of " + std::to_string(ccb_size) + " B)");
+  }
+}
+
+// Maximum PDMA descriptors packed into one `submit_pdma_batch` command sequence so the
+// encoded packets (each 156 B, aligned inside `cmd_align` chunks) strictly fit within
+// `ccb_size - kCcbSafetyMarginBytes - 1024`.
+inline size_t compute_pdma_batch_max_descs(uint32_t ccb_size, uint32_t cmd_align,
+                                           size_t max_packet_bytes = 156u) {
+  if (!is_power_of_two_u64(ccb_size) || !is_power_of_two_u64(cmd_align) ||
+      max_packet_bytes > cmd_align) {
+    throw std::invalid_argument("compute_pdma_batch_max_descs: invalid CCB/alignment geometry");
+  }
+  constexpr uint32_t kOverhead = 1024u;
+  if (ccb_size <= kCcbSafetyMarginBytes + kOverhead) {
+    throw std::invalid_argument("compute_pdma_batch_max_descs: CCB too small");
+  }
+  const uint32_t budget = ccb_size - kCcbSafetyMarginBytes - kOverhead;
+  const size_t packets_per_chunk = std::max<size_t>(1u, cmd_align / max_packet_bytes);
+  const size_t chunks = budget / cmd_align;
+  if (chunks == 0u) {
+    throw std::invalid_argument("compute_pdma_batch_max_descs: CCB budget < cmd_align");
+  }
+  return chunks * packets_per_chunk * kPdmaMaxDescsPerPacket;
+}
 
 // Destructor drain coordinator shared by Stream::Impl::~Impl() and host tests:
 //   - Only calls `on_clean_release()` if `drain_fn()` completes without error.

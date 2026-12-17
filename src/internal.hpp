@@ -401,6 +401,7 @@ struct InflightTicket {
   size_t hbm_hi = 0;
   uint64_t target = 0;
   uint32_t ccb_pi_start = 0;  // Stream CCB PI right before this submission's commands
+  uint32_t ccb_pi_end = 0;    // Stream CCB PI right after this submission's commands
   std::shared_ptr<GraphExec::Impl> graph_ref;
   std::shared_ptr<Buffer> kernel_ref;
   std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;

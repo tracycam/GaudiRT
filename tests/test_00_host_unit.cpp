@@ -4077,6 +4077,42 @@ int main() {
         CHECK(expect_throw_f2([&] { (void)arb.begin_epoch(1, wait_ref); }));
       }
     }
+
+    // 21. F3: CCB reservation bounds (L0-04) & PDMA batch chunk sizing (L0-03).
+    {
+      auto expect_throw_f3 = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::exception&) {
+          return true;
+        }
+      };
+      constexpr uint32_t kCcb128K = 128u * 1024u;
+      constexpr uint32_t kCcb1M = 1024u * 1024u;
+      detail::validate_ccb_request_size(0u, kCcb128K, "ok");
+      detail::validate_ccb_request_size(kCcb128K - detail::kCcbSafetyMarginBytes - 1u, kCcb128K, "edge");
+      CHECK(expect_throw_f3([&] {
+        detail::validate_ccb_request_size(kCcb128K - detail::kCcbSafetyMarginBytes, kCcb128K, "exact");
+      }));
+      CHECK(expect_throw_f3([&] {
+        detail::validate_ccb_request_size(kCcb1M, kCcb1M, "full");
+      }));
+      CHECK(expect_throw_f3([&] {
+        detail::validate_ccb_request_size(64u, 100000u, "non-pow2");
+      }));
+      // PDMA batch max descriptors for 128 KiB CCB with 256 B cmd_align must fit below 3584.
+      const size_t max_d = detail::compute_pdma_batch_max_descs(kCcb128K, 256u, 156u);
+      CHECK(max_d > 0u && max_d < 3584u);
+      const size_t pkts = (max_d + 6u) / 7u;
+      detail::validate_ccb_request_size(pkts * 256u + 512u, kCcb128K, "pdma-batch");
+      // 1 MiB CCB yields proportionally larger batch.
+      const size_t max_d_1m = detail::compute_pdma_batch_max_descs(kCcb1M, 256u, 156u);
+      CHECK(max_d_1m > max_d * 4u);
+      CHECK(expect_throw_f3([] { (void)detail::compute_pdma_batch_max_descs(4096u, 256u, 156u); }));
+      CHECK(expect_throw_f3([] { (void)detail::compute_pdma_batch_max_descs(kCcb128K, 128u, 156u); }));
+      CHECK(expect_throw_f3([] { (void)detail::compute_pdma_batch_max_descs(kCcb128K, 300u, 156u); }));
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
