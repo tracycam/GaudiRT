@@ -172,7 +172,7 @@ struct Stream::Impl {
   volatile uint32_t* sm3_objs = nullptr;
 
   // Bounded flat-leaf cross-stream wait frontier (at most one latest target per
-  // distinct physical producer queue on this Device, <= kNumPhysicalQueueSlots = 14).
+  // distinct physical producer queue on this Device, <= kNumPhysicalQueueSlots = 15).
   // Each entry tracks its own `covered_target` once subsequent work on this Stream
   // orders after it, and is pruned automatically when `completed_target >= covered_target`.
   detail::PendingWaitFrontier<Event, detail::kNumPhysicalQueueSlots> pending_waits;
@@ -201,7 +201,7 @@ struct Stream::Impl {
     return out;
   }
 
-  // Lazy zero-PDMA 8 MiB host_shared ring buffer for MME/TPC eager & hot-patched ops.
+  // Lazy zero-PDMA 16 MiB host_shared ring buffer for MME/TPC eager & hot-patched ops.
   Buffer ring_buf;
   size_t ring_head = 0;
 
@@ -228,6 +228,7 @@ struct Stream::Impl {
   std::unique_ptr<Graph> capture_graph;
   // Scoped Eager micro-batching state (active iff eager_batch_depth > 0 && !capture_graph).
   uint32_t eager_batch_depth = 0;
+  bool eager_batch_aborted = false;
   std::unique_ptr<Graph> eager_batch_graph;
   // Weak handles to Comm::stream()s currently attached to this Compute stream's
   // active Fork-Join capture (detached unconditionally on end/abort/~Impl).
@@ -350,6 +351,7 @@ struct Stream::Impl {
     capture_graph.reset();
     eager_batch_graph.reset();
     eager_batch_depth = 0u;
+    eager_batch_aborted = false;
     if (completion) {
       completion->begin_drain();
     }
@@ -1831,12 +1833,34 @@ struct Stream::Impl {
     }
   }
 
+  Graph& require_eager_batch_graph() {
+    if (eager_batch_aborted) {
+      throw std::logic_error(
+          "Cannot enqueue op into an eager batch aborted by an inner abort_eager_batch()");
+    }
+    if (!eager_batch_graph) eager_batch_graph = std::make_unique<Graph>();
+    return *eager_batch_graph;
+  }
+
   void flush_eager_batch() {
+    if (eager_batch_aborted) {
+      eager_batch_graph.reset();
+      throw std::runtime_error(
+          "Eager batch was aborted by an inner abort_eager_batch() and cannot be flushed");
+    }
     if (!eager_batch_graph || !GraphInternalAccess::has_ops(*eager_batch_graph)) {
       return;
     }
+    struct ResetOnThrow {
+      std::unique_ptr<Graph>& g;
+      bool ok = false;
+      ~ResetOnThrow() noexcept {
+        if (!ok) g.reset();
+      }
+    } reset_guard{eager_batch_graph};
     PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(
         *eager_batch_graph, dev);
+    reset_guard.ok = true;
     // Pre-validate Static-CQ ring footprints (including eager upload_to_device=false metadata)
     // before dispatching segment 0 so oversized batches fail atomically.
     for (const auto& seg : batch.segments) {
@@ -2729,6 +2753,10 @@ void Stream::begin_eager_batch() {
   if (s.capture_graph) {
     return;  // Transparent no-op during Stream capture.
   }
+  if (s.eager_batch_aborted) {
+    throw std::logic_error(
+        "begin_eager_batch(): enclosing eager batch was aborted; unwind with end/abort first");
+  }
   ++s.eager_batch_depth;
 }
 
@@ -2744,6 +2772,14 @@ void Stream::end_eager_batch() {
     throw std::logic_error("end_eager_batch() called without matching begin_eager_batch()");
   }
   --s.eager_batch_depth;
+  if (s.eager_batch_aborted) {
+    s.eager_batch_graph.reset();
+    if (s.eager_batch_depth == 0u) {
+      s.eager_batch_aborted = false;
+    }
+    throw std::runtime_error(
+        "end_eager_batch(): enclosing eager batch was aborted by an inner abort_eager_batch()");
+  }
   if (s.eager_batch_depth == 0u) {
     s.flush_eager_batch();
   }
@@ -2755,6 +2791,7 @@ void Stream::abort_eager_batch() noexcept {
     --impl_->eager_batch_depth;
   }
   impl_->eager_batch_graph.reset();
+  impl_->eager_batch_aborted = (impl_->eager_batch_depth > 0u);
 }
 
 bool Stream::is_eager_batching() const {
@@ -2850,8 +2887,7 @@ void Stream::gemm(const GemmParams& params) {
         (params.predicate.active() && params.predicate.line.is_patched())) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
-    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
-    s.eager_batch_graph->add_gemm(params);
+    s.require_eager_batch_graph().add_gemm(params);
     return;
   }
   if (params.predicate.active()) {
@@ -2894,8 +2930,7 @@ void Stream::tpc(const TpcKernel& kernel,
         throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
       }
     }
-    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
-    s.eager_batch_graph->add_tpc(kernel, tensors, params);
+    s.require_eager_batch_graph().add_tpc(kernel, tensors, params);
     return;
   }
   if (params.predicate.active() || !params.core_range.is_full()) {
@@ -2921,8 +2956,7 @@ void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
     if (dst.is_patched() || src.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
-    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
-    s.eager_batch_graph->add_edma_copy(dst, src, bytes);
+    s.require_eager_batch_graph().add_edma_copy(dst, src, bytes);
     return;
   }
   s.dispatch_eager(pack_single_edma_copy(dst, src, bytes,
@@ -2957,8 +2991,7 @@ void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
     if (params.dst.is_patched() || params.src.is_patched()) {
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
-    if (!s.eager_batch_graph) s.eager_batch_graph = std::make_unique<Graph>();
-    s.eager_batch_graph->add_edma_copy_2d(params);
+    s.require_eager_batch_graph().add_edma_copy_2d(params);
     return;
   }
   s.dispatch_eager(pack_single_edma_copy_2d(params,
@@ -3021,6 +3054,10 @@ void Stream::barrier() {
     return;
   }
   if (s.eager_batch_depth > 0u) {
+    if (s.eager_batch_aborted) {
+      throw std::logic_error(
+          "Cannot enqueue barrier into an eager batch aborted by an inner abort_eager_batch()");
+    }
     if (s.eager_batch_graph) s.eager_batch_graph->barrier();
     return;
   }
@@ -3334,7 +3371,7 @@ void Stream::launch(const GraphExec& exec) {
   } flush_guard{&flush_ctx, /*armed=*/true};
 
   // Snapshot Compute stream's pre-launch bounded synchronization frontier (own Long SO +
-  // all uncovered distinct producer Long SOs, <= kNumPhysicalQueueSlots = 14) so any
+  // all uncovered distinct producer Long SOs, <= kNumPhysicalQueueSlots = 15) so any
   // entry-forked CommLaunch remains strictly ordered after all prior work on this stream.
   const auto entry_frontier = s.collect_frontier();
 

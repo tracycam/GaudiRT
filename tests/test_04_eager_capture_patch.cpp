@@ -764,6 +764,69 @@ int main(int argc, char** argv) {
       if (!verify_bf16(d_mid.dev_addr, a0_f32, 1.0f, 0.0f, "G2-disjoint")) return 1;
 
       printf("  Test G (Graph-wide require_disjoint after record() + standalone PatchSlots) PASS!\n");
+
+    // ------------------------------------------------------------------
+    // Test H (F6 / L0-15): Nested eager-batch abort poisons enclosing batch
+    // ------------------------------------------------------------------
+    {
+      auto expect_throw = [](auto&& fn) -> bool {
+        try {
+          fn();
+          return false;
+        } catch (const std::exception&) {
+          return true;
+        }
+      };
+
+      // H1: Outer begin -> op -> inner begin -> inner abort -> post-abort op/begin/end throw,
+      //     and the discarded op never executes (sentinel remains untouched).
+      dev->memset_u32(d_mid.dev_addr, kBf16NaN32, kOutBytes);
+      stream.begin_eager_batch();
+      stream.gemm({d_a0.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                   DType::BF16, DType::BF16, /*trans_b=*/true});
+      stream.begin_eager_batch();
+      stream.abort_eager_batch();
+      if (!expect_throw([&] { stream.begin_eager_batch(); }) ||
+          !expect_throw([&] {
+            stream.gemm({d_a0.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                         DType::BF16, DType::BF16, /*trans_b=*/true});
+          }) ||
+          !expect_throw([&] { stream.barrier(); }) ||
+          !expect_throw([&] { stream.end_eager_batch(); })) {
+        printf("  Test H1 FAIL: poisoned enclosing eager batch did not reject post-abort op/end!\n");
+        return 1;
+      }
+      stream.sync();
+      if (stream.is_eager_batching() ||
+          !check_all_nan(d_mid.dev_addr, kOutBytes, "H1-aborted-sentinel")) {
+        printf("  Test H1 FAIL: aborted eager batch executed or leaked batch state!\n");
+        return 1;
+      }
+
+      // H2: 3-level nesting — L3 abort poisons L2 (end throws) and L1 (abort clears cleanly).
+      stream.begin_eager_batch();
+      stream.begin_eager_batch();
+      stream.begin_eager_batch();
+      stream.abort_eager_batch();  // depth 3 -> 2, aborted=true
+      if (!expect_throw([&] { stream.end_eager_batch(); })) {  // depth 2 -> 1, still aborted
+        printf("  Test H2 FAIL: middle end_eager_batch() did not throw after L3 abort!\n");
+        return 1;
+      }
+      stream.abort_eager_batch();  // depth 1 -> 0, aborted=false
+      if (stream.is_eager_batching()) {
+        printf("  Test H2 FAIL: stream stayed in eager batch after outer abort!\n");
+        return 1;
+      }
+
+      // H3: Subsequent clean eager batch succeeds with bit-exact output.
+      stream.run_batched([&] {
+        stream.gemm({d_a0.dev_addr, d_b.dev_addr, d_mid.dev_addr, M, N, K,
+                     DType::BF16, DType::BF16, /*trans_b=*/true});
+      });
+      stream.sync();
+      if (!verify_bf16(d_mid.dev_addr, a0_f32, 1.0f, 0.0f, "H3-recovery")) return 1;
+      printf("  Test H (F6 nested eager-batch abort propagation + clean recovery) PASS!\n");
+    }
     }
   }
 

@@ -1373,11 +1373,15 @@ uint64_t grt_context_last_submit_seq(const grt_context_t* ctx) {
 }
 
 uint64_t grt_context_poll_completed_seq(grt_context_t* ctx) {
+  clear_last_error();
   if (!ctx || !ctx->impl) return 0ull;
   try {
     std::lock_guard<std::recursive_mutex> lk(ctx->impl->ctx_mu);
     ctx->impl->reap_completed();
+  } catch (const std::exception& e) {
+    set_last_error(e.what());
   } catch (...) {
+    set_last_error("grt_context_poll_completed_seq: unknown error");
   }
   return ctx->impl->completed_seq.load(std::memory_order_acquire);
 }
@@ -1442,7 +1446,9 @@ int32_t grt_sram_prefetch(grt_context_t* ctx,
         c.stream.prefetch_to_sram(c.sram, src_ref, bytes, eff_align);
     if (bytes > 0u) {
       const grt_operand_span_t rd{hbm_src, bytes};
-      c.track_op_operands(&rd, 1u, nullptr, 0u, c.sram.used());
+      // prefetch_to_sram() already advanced c.sram.used(); pass 0 so track_op_operands
+      // does not double-count sram.used() when computing capture.peak_sram_bytes.
+      c.track_op_operands(&rd, 1u, nullptr, 0u, 0u);
     }
     *out_sram_addr = sl.addr;
     return GRT_OK;
@@ -1646,7 +1652,7 @@ size_t grt_buffer_size(const grt_buffer_t* buf) {
 
 int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes) {
   clear_last_error();
-  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && !src)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || !src))) {
     set_last_error("grt_copy_h2d: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -1673,7 +1679,7 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
 
 int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes) {
   clear_last_error();
-  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && !dst)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (src_addr == 0ull || !dst))) {
     set_last_error("grt_copy_d2h: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -1696,7 +1702,7 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
 
 int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes) {
   clear_last_error();
-  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && !src)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || !src))) {
     set_last_error("grt_copy_h2d_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -1750,7 +1756,7 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
                            void* dst_pin_opaque,
                            grt_release_fn_t dst_pin_release_fn) {
   clear_last_error();
-  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && !dst)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (src_addr == 0ull || !dst))) {
     set_last_error("grt_copy_d2h_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -1815,7 +1821,7 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
 
 int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes) {
   clear_last_error();
-  if (!ctx || !ctx->impl || dst_addr == 0ull) {
+  if (!ctx || !ctx->impl || (bytes > 0u && dst_addr == 0ull)) {
     set_last_error("grt_memset_u32: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -1847,7 +1853,14 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    if (bytes == 0u || dst_addr == src_addr) return GRT_OK;
+    if (bytes == 0u) return GRT_OK;
+    gaudirt::detail::validate_dma_range(dst_addr, bytes, "grt_copy_d2d(dst)");
+    gaudirt::detail::validate_dma_range(src_addr, bytes, "grt_copy_d2d(src)");
+    if (dst_addr == src_addr) return GRT_OK;
+    if (intervals_overlap_u64(dst_addr, bytes, src_addr, bytes)) {
+      throw std::invalid_argument(
+          "grt_copy_d2d: overlapping distinct source and destination ranges are not supported");
+    }
     auto& c = *ctx->impl;
     std::lock_guard<std::recursive_mutex> lk(c.ctx_mu);
     if (!c.stream.is_capturing()) {
@@ -1987,7 +2000,7 @@ int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
                                   void* src_pin_opaque,
                                   grt_release_fn_t src_pin_release_fn) {
   clear_last_error();
-  if (!ctx || !ctx->impl || dst_addr == 0ull || (bytes > 0u && src_host_dev_va == 0ull)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (dst_addr == 0ull || src_host_dev_va == 0ull))) {
     set_last_error("grt_copy_h2d_pinned_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -2092,7 +2105,7 @@ int32_t grt_copy_d2h_pinned_async(grt_context_t* ctx,
                                   void* dst_pin_opaque,
                                   grt_release_fn_t dst_pin_release_fn) {
   clear_last_error();
-  if (!ctx || !ctx->impl || src_addr == 0ull || (bytes > 0u && dst_host_dev_va == 0ull)) {
+  if (!ctx || !ctx->impl || (bytes > 0u && (src_addr == 0ull || dst_host_dev_va == 0ull))) {
     set_last_error("grt_copy_d2h_pinned_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }

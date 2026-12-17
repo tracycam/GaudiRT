@@ -98,6 +98,8 @@ struct AddrRef {
     if (byte_off < 0 && patch_offset < std::numeric_limits<int64_t>::min() - byte_off) {
       throw std::invalid_argument("AddrRef PatchSlot offset underflows int64_t");
     }
+    // For patched AddrRefs, `addr` is an unsigned-wrapping preview field; runtime
+    // resolution always computes `patch_base + patch_offset` via apply_signed_offset().
     return AddrRef(addr + static_cast<uint64_t>(byte_off),
                    graph_id, patch_id, patch_offset + byte_off);
   }

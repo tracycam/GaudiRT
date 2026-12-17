@@ -223,6 +223,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_compile_options(test_01_device_pdma PRIVATE -Wall -Wextra)
   add_test(NAME test_01_device_pdma COMMAND test_01_device_pdma ${GAUDIRT_TEST_MODULE_ID})
 
+  add_executable(test_01_c_api_contract tests/test_01_c_api_contract.cpp)
+  target_link_libraries(test_01_c_api_contract PRIVATE gaudirt_c)
+  target_compile_options(test_01_c_api_contract PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_01_c_api_contract COMMAND test_01_c_api_contract ${GAUDIRT_TEST_MODULE_ID})
+
   # Compile bare-metal TPC-C kernels with tpc-clang when available
   find_program(TPC_CLANG_BIN NAMES tpc-clang PATHS /opt/habanalabs/bin)
 

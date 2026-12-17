@@ -125,6 +125,7 @@ int32_t grt_context_check_and_clear_oob(grt_context_t* ctx);
 uint64_t grt_context_sram_base_addr(const grt_context_t* ctx);
 
 // Monotonic submission sequence counter and non-blocking completion poll (also reaps retired buffers).
+// Clears grt_last_error() on entry and records any internal reaping error in grt_last_error().
 uint64_t grt_context_last_submit_seq(const grt_context_t* ctx);
 uint64_t grt_context_poll_completed_seq(grt_context_t* ctx);
 
@@ -185,6 +186,8 @@ size_t grt_buffer_size(const grt_buffer_t* buf);
 
 // Synchronous host<->device transfers; automatically wait for in-flight Compute dependencies
 // on the target address range before overwriting (H2D/memset) or reading back (D2H).
+// All grt_copy_* and grt_memset_u32 functions treat bytes == 0 as a no-op accepting null
+// addresses/pointers (and releasing any supplied pin callback immediately when allowed).
 int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
 int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes);
 int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
@@ -216,6 +219,7 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
                            grt_release_fn_t dst_pin_release_fn);
 
 // Asynchronous device-to-device copy on ctx's Compute Stream via 5xEDMA (works in Eager & Capture).
+// Identical dst_addr == src_addr is a no-op; distinct overlapping ranges return GRT_ERR_INVALID_ARG.
 int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, size_t bytes);
 
 // =============================================================================

@@ -470,3 +470,18 @@ All five audited TPC kernels had zero lookup or vector local-memory instructions
   1. Never share a NIC `hbldv_usr_fifo` across multiple QPs or across distinct `Comm` streams. Each physical Gaudi2 NIC port provides `30` independent hardware doorbell FIFOs (`GAUDI2_MIN_DB_FIFO_ID=1 .. GAUDI2_MAX_DB_FIFO_ID=30`, mapped to UMR blocks via `nic_db_lbu(hw_port, usr_fifo_num, regs_offset)`) while `HblTransport` configures `max_num_of_wqs = 16` QPs per port.
   2. Allocate one dedicated `HBLDV_USR_FIFO_TYPE_DB` `hbldv_usr_fifo` per `QpLink` in `HblTransport::create_init_qp()` and destroy it alongside the QP in `HblTransport::destroy_qp()`, guaranteeing strict hardware doorbell isolation across all concurrent `Comm` streams.
 - **Verification**: [src/comm/hbl_transport.hpp](../src/comm/hbl_transport.hpp), [src/comm/hbl_transport.cpp](../src/comm/hbl_transport.cpp), and [tests/test_10_stage3_comm_multicard.cpp](../tests/test_10_stage3_comm_multicard.cpp) (20-round concurrent `world_4 + tp_2 + ep_2` overlap stress on both `{0,1,2,3}` and `{4,5,6,7}`: `0` bit diffs, `0` timeouts).
+
+---
+
+## 38. Concurrent `compute0` / `compute1` Dynamic-WD and Static-CQ Dispatch Shares Engine ARC Recipe-Base State
+
+- **Symptom**:
+  1. Launching two independent `Stream(StreamKind::Compute)` queues (`compute0` and `compute1`) concurrently on the same Gaudi2 device without an inter-stream dependency—even for two unconditional Dynamic-WD `GraphExec`s with completely disjoint buffers and zero predicates (`gd0.launch(compute0); gd1.launch(compute1); compute0.sync();`)—deadlocks deterministically in `scal_completion_group_wait` with `rc=-2` and zero kernel `dmesg` faults.
+  2. The same two graphs pass `100%` of rounds when executed sequentially or when handed off via an explicit on-device Long SO wait.
+- **Root Cause**:
+  1. Although `compute0` and `compute1` own distinct SCAL scheduler CCBs and completion groups, both target the same physical MME/TPC/EDMA Engine ARC `UPDATE_RECIPE_BASE_V2` register bank and shared scheduler SO-set pool (and Static-CQ predicated epochs additionally share `static_cq` physical stream `compute3` / QMAN fence `3`).
+  2. Interleaving `UPDATE_RECIPE_BASE_V2` / `DISPATCH_COMPUTE_ECB_LIST_V3` or `DISPATCH_BARRIER` sequences from two concurrent logical compute streams without epoch-level serialization allows one stream to overwrite the other's live recipe base pointers or stall on a shared SO-set slot.
+- **Hard Rule**:
+  1. Model compute dispatch as a single `Device`-owned physical resource (`Device::Impl::StaticCqResource` + `StaticCqArbiter`) shared by both `Stream::Impl::dispatch()` (Dynamic-WD) and `Stream::Impl::dispatch_static_pred_seg()` (Static-CQ).
+  2. When only one `Compute` stream is active (`active_compute_streams <= 1`), emit zero extra CCB commands or doorbells and acquire no cross-stream wait. When multiple `Compute` streams are active, validate all engine groups and pre-allocate the Long Monitor outside `static_cq.mu`, then insert a non-blocking on-device Long SO handoff (`emit_wait_long_so`) from the previous compute epoch before updating recipe bases (never stalling the host).
+- **Verification**: [src/internal.hpp](../src/internal.hpp), [src/stream.cpp](../src/stream.cpp), and [tests/test_11_static_pred_corerange.cpp](../tests/test_11_static_pred_corerange.cpp) (Test 6: `Static||Static`, `Dyn||Dyn`, and `Dyn||Static` concurrent dual-stream `compute0`/`compute1` dispatch, 12 rounds each, 3/3 runs passed on HL-225 `Mod 4` with `0` kernel faults).
