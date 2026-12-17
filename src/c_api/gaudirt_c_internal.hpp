@@ -16,7 +16,7 @@ void clear_error() noexcept;
 void set_error(const char* msg) noexcept;
 int32_t translate_exc(const std::exception& e) noexcept;
 
-// Caller must hold grt_context_lock(ctx). Flushes pending async DMA in Eager mode.
+// Caller must hold grt_context_lock(ctx). Throws if context is closed.
 gaudirt::Stream& stream_locked(grt_context_t* ctx);
 gaudirt::ops::KernelCache& cache_locked(grt_context_t* ctx);
 gaudirt::SramArena& sram_locked(grt_context_t* ctx);

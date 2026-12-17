@@ -124,7 +124,49 @@ int main(int argc, char** argv) {
   CHECK(grt_context_pin_external(ctx, 999ull, &pin_count, inc_release) == GRT_ERR_INVALID_ARG);
   CHECK(pin_count == 6);
 
-  // 6. Real v2 pinned async H2D -> D2H round-trip with prepared no-throw wait & pin release.
+  // 6. Staged async H2D (immediate submit, >4 MiB rejected), explicit batch H2D,
+  //    and unpinned async D2H (>0 rejected without calling release_fn).
+  CHECK(grt_copy_h2d_async_max_bytes() == 4u * 1024u * 1024u);
+  CHECK(grt_copy_d2h_async(ctx, dst_host, base, sizeof(dst_host), &pin_count, inc_release) ==
+        GRT_ERR_UNSUPPORTED);
+  CHECK(pin_count == 6);  // GRT_ERR_UNSUPPORTED must NOT invoke release_fn
+  CHECK(grt_copy_h2d_async(ctx, base, src_host, 4u * 1024u * 1024u + 64u) ==
+        GRT_ERR_UNSUPPORTED);
+  // Overflow & overlapping destinations in explicit batch rejected atomically.
+  CHECK(grt_copy_h2d_batch_async(ctx, NULL, 1u) == GRT_ERR_INVALID_ARG);
+  CHECK(grt_copy_h2d_batch_async(ctx, NULL, 0u) == GRT_OK);
+  uint32_t batch_a[16], batch_b[16], batch_out[32];
+  for (uint32_t i = 0; i < 16u; ++i) {
+    batch_a[i] = 0x11000000u + i;
+    batch_b[i] = 0x22000000u + i;
+  }
+  memset(batch_out, 0, sizeof(batch_out));
+  grt_h2d_copy_desc_t bad_overlap[2] = {
+      {base + 256u, batch_a, sizeof(batch_a)},
+      {base + 256u + 16u, batch_b, sizeof(batch_b)},
+  };
+  CHECK(grt_copy_h2d_batch_async(ctx, bad_overlap, 2u) == GRT_ERR_INVALID_ARG);
+  grt_h2d_copy_desc_t good_batch[3] = {
+      {base + 256u, batch_a, sizeof(batch_a)},
+      {0ull, NULL, 0u},  // zero-length skipped
+      {base + 256u + sizeof(batch_a), batch_b, sizeof(batch_b)},
+  };
+  CHECK(grt_copy_h2d_batch_async(ctx, good_batch, 3u) == GRT_OK);
+  // Single staged async H2D immediately submits; mutate caller buffer right after return.
+  uint32_t staged_src[16];
+  for (uint32_t i = 0; i < 16u; ++i) staged_src[i] = 0x77000000u + i;
+  CHECK(grt_copy_h2d_async(ctx, base + 512u, staged_src, sizeof(staged_src)) == GRT_OK);
+  memset(staged_src, 0xEE, sizeof(staged_src));
+  CHECK(grt_copy_d2h(ctx, batch_out, base + 256u, sizeof(batch_out)) == GRT_OK);
+  CHECK(memcmp(batch_out, batch_a, sizeof(batch_a)) == 0);
+  CHECK(memcmp(batch_out + 16, batch_b, sizeof(batch_b)) == 0);
+  uint32_t staged_out[16];
+  memset(staged_out, 0, sizeof(staged_out));
+  CHECK(grt_copy_d2h(ctx, staged_out, base + 512u, sizeof(staged_out)) == GRT_OK);
+  for (uint32_t i = 0; i < 16u; ++i) CHECK(staged_out[i] == 0x77000000u + i);
+
+  // 7. Real v2 pinned async H2D -> D2H round-trip with prepared no-throw wait & pin release,
+  //    plus grt_host_unregister_v2 and grt_context_close.
   void* hp_src = NULL;
   void* hp_dst = NULL;
   uint64_t va_src = 0ull;
@@ -144,11 +186,13 @@ int main(int argc, char** argv) {
   CHECK(grt_context_sync(ctx) == GRT_OK);
   CHECK(pin_count == 8);
   CHECK(memcmp(ps, pd, 4096u) == 0);
-  grt_host_unregister(hm_src);
+  CHECK(grt_host_unregister_v2(hm_src) == GRT_OK);
+  CHECK(grt_host_unregister_v2(NULL) == GRT_OK);
   grt_host_free_pinned(hm_dst);
 
   grt_buffer_free(buf);
-  grt_context_destroy(ctx);
+  CHECK(grt_context_close(NULL) == GRT_OK);
+  CHECK(grt_context_close(ctx) == GRT_OK);
   printf("=== TEST 01 C-ABI CONTRACT PASSED ===\n");
   return 0;
 }

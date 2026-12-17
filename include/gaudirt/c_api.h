@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 20005u
+#define GRT_C_API_VERSION 20006u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -109,7 +109,20 @@ int32_t grt_context_create(uint32_t module_id,
 // KernelCache, SramArena, and buffer lifetime registry (for zero-copy peer frontend interop).
 int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx);
 
-// Releases one handle; drains the Compute Stream only when the final context handle closes.
+// Releases one handle and closes the shared context when the final context handle drops.
+// Returns:
+//   - GRT_OK           : non-final handle released, or final handle drained cleanly (and
+//                        closed cleanly if no child handles remain).
+//   - GRT_ERR_RUNTIME  : context was faulted or drain failed, but hardware teardown was
+//                        confirmed stopped (all deferred pin callbacks ran once outside
+//                        internal locks; borrowed host memory is safe to reuse).
+//   - GRT_ERR_INFLIGHT : hardware teardown could NOT be confirmed stopped
+//                        (ClosedUnconfirmed); deferred pin callbacks were NOT invoked and
+//                        host/borrowed memory is NOT safe to free or reuse.
+// Passing NULL is a safe no-op returning GRT_OK.
+int32_t grt_context_close(grt_context_t* ctx);
+
+// Convenience void wrapper around grt_context_close(); logs to stderr on GRT_ERR_INFLIGHT.
 void grt_context_destroy(grt_context_t* ctx);
 
 uint64_t grt_context_id(const grt_context_t* ctx);
@@ -197,27 +210,42 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
 int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes);
 int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
 
-// Stream-ordered asynchronous host->device transfer: copies `src` into an internal pinned TX
-// ring (so caller may mutate or free `src` immediately upon return), orders the PDMA transfer
-// after prior Compute/Comm work on hardware via Sync Manager fences (zero host blocking),
-// and orders subsequent Compute/Graph/Comm operations after the transfer completes.
-// Consecutive small transfers (<= 4 MiB) are deferred/coalesced into batched PDMA commands
-// (they do not begin independent hardware progression until flushed by the next
-// Compute/Graph/Comm op, event record, or context sync).
-// Transfers > 4 MiB bypass the 8 MiB internal staging ring and execute synchronously.
-// Use grt_copy_h2d_pinned_async_v2 for immediate asynchronous PDMA submission.
+// Stream-ordered asynchronous host->device transfer for bytes <= grt_copy_h2d_async_max_bytes()
+// (4 MiB): copies `src` into an internal pinned TX ring (so caller may mutate or free `src`
+// immediately upon return), orders PDMA after prior Compute/Comm/D2H work via Sync Manager
+// fences (zero host blocking), and IMMEDIATELY submits the PDMA doorbell for independent
+// hardware progression (no deferred flush on wait/query/sync).
+// Transfers exceeding grt_copy_h2d_async_max_bytes() are rejected with GRT_ERR_UNSUPPORTED
+// (no silent synchronous fallback); use grt_copy_h2d() or grt_copy_h2d_pinned_async_v2().
 int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
 
-// Stream-ordered asynchronous device->host transfer: orders PDMA readback after prior
-// Compute/Comm/H2D writers on hardware (zero host blocking) and stages into an internal pinned
-// RX ring. Bytes are materialized into `dst` when any subsequent `grt_event_sync()` (or
-// completed `grt_event_query()`) for an event recorded after this call, or `grt_context_sync()`,
-// completes. If `dst_pin_release_fn != NULL`, ownership of `dst_pin_opaque` transfers to GaudiRT
-// on GRT_OK and is released right after materialization (or context teardown); on error
-// ownership remains with the caller. Small transfers (<= 2 MiB) are deferred/coalesced
-// until the next Compute/Graph/Comm op, event record/query, or context sync (and copied
-// out of the RX ring into `dst` upon completion query/sync); transfers > 2 MiB execute
-// synchronously. Use grt_copy_d2h_pinned_async_v2 for immediate zero-copy PDMA readbacks.
+// Maximum byte size accepted by grt_copy_h2d_async() and maximum total 64-byte-aligned
+// staged payload accepted by grt_copy_h2d_batch_async() (4 MiB).
+size_t grt_copy_h2d_async_max_bytes(void);
+
+// Descriptor for explicit single-doorbell batched staged H2D submission (v20006+).
+typedef struct grt_h2d_copy_desc_t {
+  uint64_t dst_addr;
+  const void* src;
+  size_t bytes;
+} grt_h2d_copy_desc_t;
+
+// Atomically validates `count` staged H2D descriptors, copies all non-zero payloads into the
+// internal pinned TX ring, and submits them together in one explicit PDMA batch doorbell.
+// Rejects overlapping non-zero destination ranges within the same batch with
+// GRT_ERR_INVALID_ARG, and total 64-byte-aligned payload > grt_copy_h2d_async_max_bytes()
+// with GRT_ERR_UNSUPPORTED.
+int32_t grt_copy_h2d_batch_async(grt_context_t* ctx,
+                                 const grt_h2d_copy_desc_t* descs,
+                                 size_t count);
+
+// Unpinned asynchronous device->host transfer is NOT supported on Gaudi2 without deferred
+// host-side copying during wait/query (PDMA requires PMMU-mapped destination memory).
+// For bytes == 0 (when not capturing), validates arguments, invokes `dst_pin_release_fn`
+// once (outside internal locks), and returns GRT_OK.
+// For bytes > 0, returns GRT_ERR_UNSUPPORTED without invoking `dst_pin_release_fn`;
+// use grt_copy_d2h() for synchronous unpinned readback or grt_copy_d2h_pinned_async_v2()
+// for true zero-copy asynchronous PDMA readback.
 int32_t grt_copy_d2h_async(grt_context_t* ctx,
                            void* dst,
                            uint64_t src_addr,
@@ -241,7 +269,20 @@ int32_t grt_host_register(grt_context_t* ctx,
                           uint64_t* out_dev_addr,
                           grt_host_mapping_t** out_mapping);
 
-// Drains in-flight work on the owning context and unmaps caller-owned host memory.
+// Drains in-flight work on the owning context, unmaps caller-owned host memory, and frees
+// the `grt_host_mapping_t` handle (v20006+).
+// Returns:
+//   - GRT_OK           : mapping unmapped (or owning context already closed with confirmed
+//                        hardware stop); caller host memory is safe to free or reuse.
+//   - GRT_ERR_INFLIGHT : drain failed, context is faulted, PMMU unmap failed, or teardown
+//                        is unconfirmed; mapping was retired without unsafe unmap and caller
+//                        MUST NOT free or reuse the host memory until grt_context_close()
+//                        confirms hardware stopped (GRT_OK or GRT_ERR_RUNTIME).
+// Passing NULL is a safe no-op returning GRT_OK.
+int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping);
+
+// Legacy void wrapper around grt_host_unregister_v2(). On GRT_ERR_INFLIGHT, logs to stderr
+// and retains the error in grt_last_error().
 void grt_host_unregister(grt_host_mapping_t* mapping);
 
 // Allocates GaudiRT-owned page-locked, NUMA-local, PMMU-mapped host memory
@@ -294,8 +335,9 @@ int32_t grt_copy_d2h_pinned_async_v2(grt_context_t* ctx,
 
 // Legacy v20004 pinned async entry points. Callers compiled against v20005+ should use
 // grt_copy_{h2d,d2h}_pinned_async_v2. Because the legacy 2-state contract allows callers
-// to free the pin on any non-GRT_OK return, an undrainable indeterminate PDMA fault
-// triggers a fail-safe abort rather than returning and risking DMA use-after-free.
+// to free or reuse the buffer on any non-GRT_OK return, an undrainable indeterminate PDMA
+// fault triggers a fail-safe abort (regardless of whether `release_fn` is NULL or non-NULL)
+// rather than returning and risking DMA use-after-free.
 int32_t grt_copy_h2d_pinned_async(grt_context_t* ctx,
                                   uint64_t dst_addr,
                                   uint64_t src_host_dev_va,
