@@ -2380,27 +2380,41 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
       {
         detail::QuarantineSlot<HostBuffer> qslot;
+        detail::QuarantineSlot<std::vector<Buffer>> dst_qslot;
+        dst_qslot.bundle().reserve(sub.chunks.size() * 2u + 2u);
         std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
-        dev.impl().run_sys_dma_staged_locked(dev, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
-          for (size_t c = 0u; c < sub.chunks.size(); ++c) {
-            if (sub.chunks[c].has_tpc) {
-              tx.copy_h2d(sub.chunks[c].tpc_meta_buf.dev_addr, stage.dev_addr + tpc_meta_offs[c],
-                          sub.chunks[c].tpc_meta_cpu.size());
-            }
-            if (sub.chunks[c].has_mme) {
-              tx.copy_h2d(sub.chunks[c].mme_meta_buf.dev_addr, stage.dev_addr + mme_meta_offs[c],
-                          sub.chunks[c].mme_meta_cpu.size());
-            }
-          }
-          if (sub.has_tpc && !tpc_patched) {
-            tx.copy_h2d(sub.tpc_code_buf.dev_addr, stage.dev_addr + tpc_code_off,
-                        sub.tpc_code_cpu.size());
-          }
-          if (sub.has_mme && !mme_patched) {
-            tx.copy_h2d(sub.mme_code_buf.dev_addr, stage.dev_addr + mme_code_off,
-                        sub.mme_code_cpu.size());
-          }
-        });
+        dev.impl().run_sys_dma_staged_locked(
+            dev, /*is_tx=*/true, stage, qslot,
+            [&](Stream& tx) {
+              for (size_t c = 0u; c < sub.chunks.size(); ++c) {
+                if (sub.chunks[c].has_tpc) {
+                  tx.copy_h2d(sub.chunks[c].tpc_meta_buf.dev_addr, stage.dev_addr + tpc_meta_offs[c],
+                              sub.chunks[c].tpc_meta_cpu.size());
+                }
+                if (sub.chunks[c].has_mme) {
+                  tx.copy_h2d(sub.chunks[c].mme_meta_buf.dev_addr, stage.dev_addr + mme_meta_offs[c],
+                              sub.chunks[c].mme_meta_cpu.size());
+                }
+              }
+              if (sub.has_tpc && !tpc_patched) {
+                tx.copy_h2d(sub.tpc_code_buf.dev_addr, stage.dev_addr + tpc_code_off,
+                            sub.tpc_code_cpu.size());
+              }
+              if (sub.has_mme && !mme_patched) {
+                tx.copy_h2d(sub.mme_code_buf.dev_addr, stage.dev_addr + mme_code_off,
+                            sub.mme_code_cpu.size());
+              }
+            },
+            [&]() noexcept {
+              auto& dsts = dst_qslot.bundle();
+              for (auto& ch : sub.chunks) {
+                if (ch.tpc_meta_buf) dsts.push_back(std::move(ch.tpc_meta_buf));
+                if (ch.mme_meta_buf) dsts.push_back(std::move(ch.mme_meta_buf));
+              }
+              if (sub.tpc_code_buf && !tpc_patched) dsts.push_back(std::move(sub.tpc_code_buf));
+              if (sub.mme_code_buf && !mme_patched) dsts.push_back(std::move(sub.mme_code_buf));
+              dev.impl().quarantine_buffers(dst_qslot);
+            });
       }
       if (sub.has_tpc && !tpc_patched) sub.tpc_code_cpu.clear();
       if (sub.has_mme && !mme_patched) sub.mme_code_cpu.clear();
@@ -3696,18 +3710,30 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
 
   {
     detail::QuarantineSlot<HostBuffer> qslot;
+    detail::QuarantineSlot<std::vector<Buffer>> dst_qslot;
+    dst_qslot.bundle().reserve(4u);
     std::lock_guard<std::mutex> lk(dev.impl().dma_mu);
-    dev.impl().run_sys_dma_staged_locked(dev, /*is_tx=*/true, stage, qslot, [&](Stream& tx) {
-      if (hbm_imm_total > 0u) {
-        tx.copy_h2d(ex->hbm_immutable_buf.dev_addr, stage.dev_addr, hbm_imm_total);
-      }
-      if (edma_shared_sz > 0u) {
-        tx.copy_h2d(ex->edma_hbm_shared_imm_buf.dev_addr,
-                    stage.dev_addr + edma_shared_stage_off, edma_shared_sz);
-      }
-      tx.copy_h2d(ex->dynamic_wd_buf.dev_addr, stage.dev_addr + wd_off, wd_sz);
-      tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + ecb_off, ecb_sz);
-    });
+    dev.impl().run_sys_dma_staged_locked(
+        dev, /*is_tx=*/true, stage, qslot,
+        [&](Stream& tx) {
+          if (hbm_imm_total > 0u) {
+            tx.copy_h2d(ex->hbm_immutable_buf.dev_addr, stage.dev_addr, hbm_imm_total);
+          }
+          if (edma_shared_sz > 0u) {
+            tx.copy_h2d(ex->edma_hbm_shared_imm_buf.dev_addr,
+                        stage.dev_addr + edma_shared_stage_off, edma_shared_sz);
+          }
+          tx.copy_h2d(ex->dynamic_wd_buf.dev_addr, stage.dev_addr + wd_off, wd_sz);
+          tx.copy_h2d(ex->ecb_buf.dev_addr, stage.dev_addr + ecb_off, ecb_sz);
+        },
+        [&]() noexcept {
+          auto& dsts = dst_qslot.bundle();
+          if (ex->hbm_immutable_buf) dsts.push_back(std::move(ex->hbm_immutable_buf));
+          if (ex->edma_hbm_shared_imm_buf) dsts.push_back(std::move(ex->edma_hbm_shared_imm_buf));
+          if (ex->dynamic_wd_buf) dsts.push_back(std::move(ex->dynamic_wd_buf));
+          if (ex->ecb_buf) dsts.push_back(std::move(ex->ecb_buf));
+          dev.impl().quarantine_buffers(dst_qslot);
+        });
   }
 
   const uint32_t ecb_base_256 = ex->ecb_buf.core_addr >> 8;

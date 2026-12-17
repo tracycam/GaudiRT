@@ -34,6 +34,14 @@ enum class ProfCategory : uint32_t {
 // When enabled, every hardware submission (Eager op/batch, Comm barrier, and per-step
 // composite GraphExec Compute/Comm segment) registers a non-blocking kernel completion
 // timestamp so wall time decomposes cleanly into exact device active time + host bubble.
+// Threading contract:
+//   - set_enabled(), reset(), scope_begin()/scope_end(), export_json(), and ~StreamProfiler()
+//     must be serialized with submissions on the attached Compute Stream.
+//   - Cross-thread Comm-stream `Stream::wait(compute_ev)` observes eager fork attribution
+//     through a cycle-free, mutex-protected fork table (safe against concurrent submissions,
+//     reset(), set_enabled(), and ~StreamProfiler()).
+//   - Disable (set_enabled(false)) before destroying while independent Comm streams flush
+//     hardware interval records via the device-wide active profiler pointer.
 class StreamProfiler {
  public:
   StreamProfiler(const Device& dev, Stream& compute_stream,

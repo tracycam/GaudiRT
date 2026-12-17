@@ -72,12 +72,6 @@ struct SubmitRec {
   std::vector<detail::PredMmeSnapRef> pred_mme_refs;
 };
 
-struct PendingCommFork {
-  int32_t fork_submit_idx = -1;
-  uint64_t fork_host_ns = 0;
-  uint64_t comm_bytes = 0;
-};
-
 struct StagedCommHwInterval {
   uint64_t sm_base = 0;
   uint32_t sm_idx = 0;
@@ -116,7 +110,8 @@ struct StreamProfiler::Impl {
   std::vector<ScopeRec> scopes;
   std::vector<int32_t> scope_stack;
   std::vector<SubmitRec> submits;
-  std::unordered_map<uint64_t, PendingCommFork> pending_comm_forks;
+  std::shared_ptr<detail::ProfilerForkState> fork_state =
+      std::make_shared<detail::ProfilerForkState>();
   std::mutex comm_obs_mu;
   std::unique_ptr<Stream> comm_obs_stream;
   std::vector<StagedCommHwInterval> staged_comm_hw;
@@ -147,7 +142,11 @@ struct StreamProfiler::Impl {
       StreamProfiler* expected = owner;
       dev.impl().active_profiler.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
       if (enabled.load(std::memory_order_relaxed)) {
-        StreamInternalAccess::set_profiler(stream, nullptr);
+        if (fork_state) {
+          fork_state->set_active(false);
+          fork_state->clear();
+        }
+        StreamInternalAccess::set_profiler(stream, nullptr, nullptr);
         enabled.store(false, std::memory_order_relaxed);
       }
       // Drain observer stream before unmapping the shared timestamp pool.
@@ -158,6 +157,9 @@ struct StreamProfiler::Impl {
                    "skipping active_profiler/stream detach to prevent use-after-free\n",
                    static_cast<unsigned long long>(lt->device_uid));
       enabled.store(false, std::memory_order_relaxed);
+      if (fork_state) {
+        fork_state->set_active(false);
+      }
     }
     if (ts_buf != nullptr && ts_mmap_bytes > 0u) {
       ::munmap(const_cast<uint64_t*>(ts_buf), ts_mmap_bytes);
@@ -226,14 +228,18 @@ void StreamProfiler::set_enabled(bool enabled) {
   if (enabled == was) return;
   if (enabled) {
     p.ensure_ts_pool();
+    p.fork_state->set_last_submit_idx(
+        p.submits.empty() ? -1 : static_cast<int32_t>(p.submits.size() - 1u));
+    p.fork_state->set_active(true);
     p.enabled.store(true, std::memory_order_release);
-    StreamInternalAccess::set_profiler(p.stream, this);
+    StreamInternalAccess::set_profiler(p.stream, this, p.fork_state);
     p.dev.impl().active_profiler.store(this, std::memory_order_release);
   } else {
     StreamProfiler* expected = this;
     p.dev.impl().active_profiler.compare_exchange_strong(
         expected, nullptr, std::memory_order_acq_rel);
-    StreamInternalAccess::set_profiler(p.stream, nullptr);
+    p.fork_state->set_active(false);
+    StreamInternalAccess::set_profiler(p.stream, nullptr, nullptr);
     p.enabled.store(false, std::memory_order_release);
   }
 }
@@ -264,7 +270,7 @@ void StreamProfiler::reset() {
   p.scopes.clear();
   p.scope_stack.clear();
   p.submits.clear();
-  p.pending_comm_forks.clear();
+  p.fork_state->clear();
   p.pred_snap_next = 0;
   p.next_ts_reg_idx = 0;
   p.ts_next.store(0u, std::memory_order_relaxed);
@@ -340,17 +346,16 @@ void StreamProfiler::on_graph_replay_end() {
 }
 
 int32_t StreamProfiler::last_submit_idx() const noexcept {
-  if (!impl_ || impl_->submits.empty()) return -1;
-  return static_cast<int32_t>(impl_->submits.size() - 1u);
+  if (!impl_) return -1;
+  return impl_->fork_state->last_submit_idx.load(std::memory_order_acquire);
 }
 
 void StreamProfiler::on_comm_fork(uint64_t comm_token,
                                   uint64_t comm_bytes,
                                   int32_t fork_submit_idx) {
   auto& p = *impl_;
-  if (!p.enabled.load(std::memory_order_relaxed)) return;
-  p.pending_comm_forks[comm_token] = PendingCommFork{
-      fork_submit_idx, monotonic_now_ns(), comm_bytes};
+  if (!p.enabled.load(std::memory_order_acquire)) return;
+  p.fork_state->record_fork(comm_token, comm_bytes, monotonic_now_ns(), fork_submit_idx);
 }
 
 int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
@@ -359,18 +364,17 @@ int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
                                      int32_t graph_step_idx,
                                      bool submitted_now) {
   auto& p = *impl_;
-  if (!p.enabled.load(std::memory_order_relaxed)) return -1;
+  if (!p.enabled.load(std::memory_order_acquire)) return -1;
   bool has_fork = false;
   int32_t fork_idx = -1;
   uint64_t fork_host_ns = 0ull;
   uint64_t bytes = comm_bytes;
-  auto it = p.pending_comm_forks.find(comm_token);
-  if (it != p.pending_comm_forks.end()) {
+  detail::ProfilerForkState::Entry entry{};
+  if (p.fork_state->take_fork(comm_token, entry)) {
     has_fork = true;
-    fork_idx = it->second.fork_submit_idx;
-    fork_host_ns = it->second.fork_host_ns;
-    if (bytes == 0ull) bytes = it->second.comm_bytes;
-    p.pending_comm_forks.erase(it);
+    fork_idx = entry.fork_submit_idx;
+    fork_host_ns = entry.host_ns;
+    if (bytes == 0ull) bytes = entry.comm_bytes;
   }
   return on_hw_submit(join_target, 0u, 0u, 0u, /*is_comm=*/true, bytes,
                       graph_step_idx, submitted_now,
@@ -411,6 +415,7 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
   }
   const int32_t idx = static_cast<int32_t>(p.submits.size());
   p.submits.push_back(std::move(rec));
+  p.fork_state->set_last_submit_idx(idx);
   if (submitted_now) {
     flush_pending_timestamps(target);
   }

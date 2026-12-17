@@ -19,6 +19,7 @@
 
 #include "comm/hbl_transport.hpp"
 #include "internal.hpp"
+#include "l0_internal_bridge.hpp"
 
 namespace gaudirt {
 
@@ -87,7 +88,7 @@ void Buffer::reset() noexcept {
     const bool dev_alive = !lifetime_ || lifetime_->alive.load(std::memory_order_acquire);
     if (dev_alive) {
       scal_free_buffer(static_cast<scal_buffer_handle_t>(handle_));
-    } else {
+    } else if (!lifetime_ || !lifetime_->teardown_complete.load(std::memory_order_acquire)) {
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~Buffer(uid=%llu, addr=0x%llx, size=%zu) outlived "
                    "owning Device; skipping scal_free_buffer to prevent UAF\n",
@@ -241,7 +242,7 @@ uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
   if (!static_cq.zero_pred_line_buf) {
     Buffer buf = alloc_from_pool(pool_hbm, 256u, 256u, /*track_external=*/false);
     std::array<uint8_t, 256u> zeros{};
-    dev.copy_h2d(buf.dev_addr, zeros.data(), zeros.size());
+    copy_h2d_with_dst_quarantine(dev, buf, zeros.data(), zeros.size());
     static_cq.zero_pred_line_buf = std::move(buf);
   }
   return static_cq.zero_pred_line_buf.dev_addr;
@@ -318,13 +319,13 @@ void Device::Impl::static_cq_mark_faulted_if_owner(int owner_slot) const noexcep
 }
 
 void Device::Impl::require_open(const char* what) const {
-  if (!lifetime || !lifetime->accepting_new.load(std::memory_order_acquire) || fd < 0) {
+  if (!is_open()) {
     throw std::logic_error(std::string(what) + ": Device is closed");
   }
 }
 
 bool Device::Impl::is_open() const noexcept {
-  return lifetime && lifetime->alive.load(std::memory_order_acquire) && fd >= 0;
+  return lifetime && lifetime->is_open();
 }
 
 Buffer Device::Impl::alloc_from_pool(scal_pool_handle_t pool, size_t bytes,
@@ -430,7 +431,60 @@ void Device::Impl::quarantine_stream(
 
 void Device::Impl::quarantine_host_buffer(
     detail::QuarantineSlot<HostBuffer>& slot) const noexcept {
+  HostBufferAccess::detach_external(slot.bundle());
   slot.commit_into(quarantine_mu, quarantined_host_bufs);
+}
+
+void Device::Impl::quarantine_host_mapping(
+    detail::QuarantineSlot<HostMapping>& slot) const noexcept {
+  HostMappingAccess::detach_external(slot.bundle());
+  slot.commit_into(quarantine_mu, quarantined_host_mappings);
+}
+
+void Device::Impl::quarantine_buffer(
+    detail::QuarantineSlot<Buffer>& slot) const noexcept {
+  BufferAccess::detach_external(slot.bundle());
+  slot.commit_into(quarantine_mu, quarantined_bufs);
+}
+
+void Device::Impl::quarantine_buffers(
+    detail::QuarantineSlot<std::vector<Buffer>>& slot) const noexcept {
+  for (auto& b : slot.bundle()) {
+    BufferAccess::detach_external(b);
+  }
+  slot.commit_into(quarantine_mu, quarantined_buf_vecs);
+}
+
+void Device::Impl::copy_h2d_with_dst_quarantine(const Device& dev, Buffer& dst,
+                                                const void* src_host,
+                                                size_t bytes) const {
+  detail::QuarantineSlot<Buffer> dst_qslot;
+  const uint64_t pre_gen = sys_dma_fault_gen.load(std::memory_order_acquire);
+  try {
+    dev.copy_h2d(dst.dev_addr, src_host, bytes);
+  } catch (...) {
+    if (dst && sys_dma_fault_gen.load(std::memory_order_acquire) != pre_gen) {
+      dst_qslot.bundle() = std::move(dst);
+      quarantine_buffer(dst_qslot);
+    }
+    throw;
+  }
+}
+
+void Device::Impl::memset_u32_with_dst_quarantine(const Device& dev, Buffer& dst,
+                                                  uint32_t value,
+                                                  size_t bytes) const {
+  detail::QuarantineSlot<Buffer> dst_qslot;
+  const uint64_t pre_gen = sys_dma_fault_gen.load(std::memory_order_acquire);
+  try {
+    dev.memset_u32(dst.dev_addr, value, bytes);
+  } catch (...) {
+    if (dst && sys_dma_fault_gen.load(std::memory_order_acquire) != pre_gen) {
+      dst_qslot.bundle() = std::move(dst);
+      quarantine_buffer(dst_qslot);
+    }
+    throw;
+  }
 }
 
 Stream& Device::Impl::get_sys_tx(const Device& dev) const {
@@ -573,16 +627,16 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
 }
 
 void Device::Impl::teardown_locked() noexcept {
-  // Destroy internal DMA streams before tearing down SCAL.
+  // Destroy internal DMA streams before tearing down SCAL (drain or quarantine).
   sys_tx.reset();
   sys_rx.reset();
-  // Release any quarantined in-flight resources & persistent queue CCBs right
-  // before destroying SCAL (no new allocations can occur during teardown).
-  {
-    std::lock_guard<std::mutex> lk(quarantine_mu);
-    quarantined_streams.clear();
-  }
-  for (auto& pq : physical_queues) {
+  // Release sync objects and non-faulted persistent queue CCBs before scal_destroy().
+  // Faulted queue CCBs, quarantined_streams, quarantined_bufs, quarantined_buf_vecs,
+  // quarantined_host_bufs, and quarantined_host_mappings are ALL held until strictly
+  // after scal_destroy() and hlthunk_close(fd) so no quarantined SCAL buffer or PMMU
+  // mapping is unmapped/freed while ARC cores or the kernel fd remain active (F7.2).
+  for (size_t qi = 0; qi < physical_queues.size(); ++qi) {
+    auto& pq = physical_queues[qi];
     if (sync_pool_ptr) {
       try {
         if (pq.hw_long_mon.valid()) {
@@ -600,7 +654,11 @@ void Device::Impl::teardown_locked() noexcept {
       } catch (...) {
       }
     }
-    pq.ccb_buf.reset();
+    const bool is_faulted =
+        (queue_slots.state(static_cast<int>(qi)) == detail::QueueSlotState::Faulted);
+    if (!is_faulted) {
+      pq.ccb_buf.reset();
+    }
     pq.ccb_host = nullptr;
     pq.initialized = false;
   }
@@ -639,16 +697,33 @@ void Device::Impl::teardown_locked() noexcept {
     hlthunk_close(fd);
     fd = -1;
   }
-  // P0-A: Free quarantined pinned host buffers ONLY after hlthunk_close(fd) severs all
-  // device DMA/PMMU access (skipping hlthunk_memory_unmap; strictly noexcept, zero alloc).
+  // P0-A / F7.2: Only AFTER scal_destroy() and hlthunk_close(fd) sever all device
+  // DMA/PMMU access, mark teardown_complete so quarantined Buffer handles (including
+  // nested Buffers inside GraphExec/TpcKernel in quarantined_streams) silently skip
+  // scal_free_buffer, free quarantined HostBuffer raw host_ptrs without unmap, and
+  // drop quarantined HostMappings without unmap (strictly noexcept, zero allocation).
+  if (lifetime) {
+    lifetime->teardown_complete.store(true, std::memory_order_release);
+    lifetime->alive.store(false, std::memory_order_release);
+  }
+  for (auto& pq : physical_queues) {
+    pq.ccb_buf.reset();
+  }
   {
     std::lock_guard<std::mutex> lk(quarantine_mu);
+    quarantined_streams.clear();
+    quarantined_bufs.clear();
+    quarantined_buf_vecs.clear();
     for (auto& hb : quarantined_host_bufs) {
       if (void* p = HostBufferAccess::release_raw_host_ptr_without_unmap(hb)) {
         std::free(p);
       }
     }
     quarantined_host_bufs.clear();
+    for (auto& hm : quarantined_host_mappings) {
+      HostMappingAccess::release_without_unmap(hm);
+    }
+    quarantined_host_mappings.clear();
   }
 }
 
@@ -875,5 +950,26 @@ void Device::memset_u32(uint64_t dst_dev, uint32_t value, size_t bytes) const {
     tx.memset_u32(dst_dev, value, bytes);
   });
 }
+
+namespace detail {
+
+void device_quarantine_host_buffer(const Device& dev,
+                                   QuarantineSlot<HostBuffer>& slot) noexcept {
+  dev.impl().quarantine_host_buffer(slot);
+}
+void device_quarantine_host_mapping(const Device& dev,
+                                    QuarantineSlot<HostMapping>& slot) noexcept {
+  dev.impl().quarantine_host_mapping(slot);
+}
+void device_quarantine_buffer(const Device& dev,
+                              QuarantineSlot<Buffer>& slot) noexcept {
+  dev.impl().quarantine_buffer(slot);
+}
+void device_quarantine_buffers(const Device& dev,
+                               QuarantineSlot<std::vector<Buffer>>& slot) noexcept {
+  dev.impl().quarantine_buffers(slot);
+}
+
+}  // namespace detail
 
 }  // namespace gaudirt

@@ -4073,11 +4073,11 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   impl->gp_mon = sp.alloc_mon(detail::SyncDomain::NetworkDcore1, 1u);
   impl->rtr_dummy_buf = dev.impl().alloc_from_pool(
       dev.impl().pool_hbm, 64u, 256u, /*track_external=*/false);
-  dev.memset_u32(impl->rtr_dummy_buf.dev_addr, 0u, 64u);
+  dev.impl().memset_u32_with_dst_quarantine(dev, impl->rtr_dummy_buf, 0u, 64u);
   const size_t inbox_bytes = kNumSyncSlots * (cfg.world_size - 1u) * kSmallArMaxBytes;
   impl->inbox_buf = dev.impl().alloc_from_pool(
       dev.impl().pool_hbm, inbox_bytes, 256u, /*track_external=*/false);
-  dev.memset_u32(impl->inbox_buf.dev_addr, 0u, inbox_bytes);
+  dev.impl().memset_u32_with_dst_quarantine(dev, impl->inbox_buf, 0u, inbox_bytes);
   {
     const auto code_ip = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, true);
     const auto code_oop = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, false);

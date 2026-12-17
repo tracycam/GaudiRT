@@ -90,7 +90,7 @@ TpcKernel TpcKernelAccess::load_raw_text_internal(const Device& dev,
   kern.small_vlm_ = small_vlm;
   kern.code_buf_ = std::make_shared<Buffer>(
       dev.impl().alloc_hbm_within_4g(padded_size, 256u, /*track_external=*/false));
-  dev.copy_h2d(kern.code_buf_->dev_addr, padded.data(), padded_size);
+  dev.impl().copy_h2d_with_dst_quarantine(dev, *kern.code_buf_, padded.data(), padded_size);
   return kern;
 }
 

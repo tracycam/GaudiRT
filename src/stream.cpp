@@ -219,6 +219,16 @@ struct Stream::Impl {
 
   // Optional attached hardware timestamp profiler (null when profiling is disabled).
   StreamProfiler* profiler = nullptr;
+  // Cycle-free, lock-protected fork attribution state for cross-thread Stream::wait()
+  // (zero-lock fast path via `prof_fork_active` when profiling is disabled).
+  std::atomic<bool> prof_fork_active{false};
+  mutable std::mutex prof_fork_mu;
+  std::shared_ptr<detail::ProfilerForkState> prof_fork_state;
+  std::shared_ptr<detail::ProfilerForkState> get_prof_fork_state() const noexcept {
+    if (!prof_fork_active.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(prof_fork_mu);
+    return prof_fork_state;
+  }
   // Lightweight eager Fork-Join profiler attribution state on Comm streams (0 when unused).
   uint64_t eager_prof_fork_seq = 0;
   uint64_t eager_prof_fork_token = 0;
@@ -2720,9 +2730,17 @@ Event StreamInternalAccess::record_and_wait_prepared_noexcept(Stream& producer,
   return ev;
 }
 
-void StreamInternalAccess::set_profiler(Stream& s, StreamProfiler* profiler) noexcept {
+void StreamInternalAccess::set_profiler(
+    Stream& s, StreamProfiler* profiler,
+    std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
   if (!s.impl_) return;
   s.impl_->profiler = profiler;
+  {
+    std::lock_guard<std::mutex> lk(s.impl_->prof_fork_mu);
+    s.impl_->prof_fork_state = std::move(fork_state);
+    s.impl_->prof_fork_active.store(s.impl_->prof_fork_state != nullptr,
+                                    std::memory_order_release);
+  }
 }
 
 uint64_t StreamInternalAccess::expected_target(const Stream& s) noexcept {
@@ -4047,15 +4065,15 @@ void Stream::wait(const Event& ev) {
                                             ev.long_so_idx_, ev.target_, std::move(leaf));
             }
           }
-          if (self.kind == StreamKind::Comm && src->kind == StreamKind::Compute &&
-              src->profiler != nullptr) {
-            const uint64_t tok =
-                (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
-                (++self.eager_prof_fork_seq);
-            self.eager_prof_fork_token = tok ? tok : 1ull;
-            self.eager_prof_comm_bytes = 0ull;
-            src->profiler->on_comm_fork(self.eager_prof_fork_token, 0ull,
-                                        src->profiler->last_submit_idx());
+          if (self.kind == StreamKind::Comm && src->kind == StreamKind::Compute) {
+            if (auto fs = src->get_prof_fork_state()) {
+              const uint64_t tok =
+                  (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
+                  (++self.eager_prof_fork_seq);
+              self.eager_prof_fork_token = tok ? tok : 1ull;
+              self.eager_prof_comm_bytes = 0ull;
+              fs->record_fork_latest(self.eager_prof_fork_token, 0ull);
+            }
           } else if (self.kind == StreamKind::Compute && src->kind == StreamKind::Comm &&
                      self.profiler != nullptr && ev.prof_comm_token_ != 0ull) {
             const uint64_t comm_t = self.emit_empty_barrier(/*do_submit=*/true);

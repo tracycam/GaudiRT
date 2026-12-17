@@ -19,6 +19,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -582,8 +583,19 @@ struct DeviceLifetimeState {
   uint64_t device_uid = 0;
   std::atomic<bool> accepting_new{true};
   std::atomic<bool> alive{true};
+  // Set strictly after scal_destroy() and hlthunk_close(fd) finish inside
+  // Device::Impl::teardown_locked(), so quarantined Buffer handles cleared
+  // post-close silently skip scal_free_buffer while leaked external handles
+  // (where teardown was skipped) still emit a fatal diagnostic.
+  std::atomic<bool> teardown_complete{false};
   std::array<std::atomic<size_t>, kDeviceResourceKindCount> counts{};
   mutable std::mutex close_mu;
+
+  // Lock-free atomic state check (true iff alive and currently accepting new work).
+  bool is_open() const noexcept {
+    return alive.load(std::memory_order_acquire) &&
+           accepting_new.load(std::memory_order_acquire);
+  }
 
   explicit DeviceLifetimeState(uint64_t uid) noexcept : device_uid(uid) {
     for (auto& c : counts) c.store(0u, std::memory_order_relaxed);
@@ -1292,6 +1304,71 @@ struct CompositeFlushCoordinator {
     // so previously recorded unsubmitted cross-queue dependencies are satisfied.
     comm_waits_on_compute.fill(false);
     comm_joined_by_compute.fill(false);
+  }
+};
+
+// Cycle-free, thread-safe eager Comm fork attribution table shared between
+// StreamProfiler::Impl and its attached Compute Stream::Impl (F7.2).
+// Holds zero pointers back to Stream, Device, StreamProfiler, or SCAL handles, so
+// concurrent Comm-stream `Stream::wait(compute_ev)` can safely record a fork even
+// while the Compute thread concurrently submits, resets, or destroys StreamProfiler.
+struct ProfilerForkState {
+  struct Entry {
+    int32_t fork_submit_idx = -1;
+    uint64_t host_ns = 0;
+    uint64_t comm_bytes = 0;
+  };
+
+  mutable std::mutex mu;
+  std::atomic<bool> active{false};
+  std::atomic<int32_t> last_submit_idx{-1};
+  std::unordered_map<uint64_t, Entry> pending;
+
+  static uint64_t monotonic_now_ns() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+  }
+
+  void set_active(bool on) noexcept {
+    active.store(on, std::memory_order_release);
+  }
+
+  void set_last_submit_idx(int32_t idx) noexcept {
+    last_submit_idx.store(idx, std::memory_order_release);
+  }
+
+  void record_fork(uint64_t token, uint64_t comm_bytes, uint64_t host_ns,
+                   int32_t fork_idx) {
+    if (!active.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!active.load(std::memory_order_acquire)) return;
+    pending[token] = Entry{fork_idx, host_ns, comm_bytes};
+  }
+
+  void record_fork_latest(uint64_t token, uint64_t comm_bytes,
+                          uint64_t host_ns = 0ull) {
+    if (!active.load(std::memory_order_acquire)) return;
+    const uint64_t ts = (host_ns != 0ull) ? host_ns : monotonic_now_ns();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!active.load(std::memory_order_acquire)) return;
+    const int32_t idx = last_submit_idx.load(std::memory_order_acquire);
+    pending[token] = Entry{idx, ts, comm_bytes};
+  }
+
+  bool take_fork(uint64_t token, Entry& out) noexcept {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = pending.find(token);
+    if (it == pending.end()) return false;
+    out = it->second;
+    pending.erase(it);
+    return true;
+  }
+
+  void clear() noexcept {
+    std::lock_guard<std::mutex> lk(mu);
+    pending.clear();
+    last_submit_idx.store(-1, std::memory_order_release);
   }
 };
 

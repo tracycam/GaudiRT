@@ -4441,6 +4441,73 @@ int main() {
               !coord.comm_joined_by_compute[0]);
       }
     }
+
+    // 25. F7.2: Atomic DeviceLifetimeState::is_open() & ProfilerForkState cross-thread safety.
+    {
+      // 25a. is_open() stays true after rejected close, false during teardown and after close.
+      auto lt = std::make_shared<detail::DeviceLifetimeState>(77ull);
+      CHECK(lt->is_open() && !lt->teardown_complete.load());
+      {
+        detail::DeviceLease lease(lt, detail::DeviceResourceKind::Buffer, "test");
+        bool threw = false;
+        try {
+          detail::finalize_device_close(*lt, []() {});
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        CHECK(threw && lt->is_open());
+      }
+      bool saw_closed_in_teardown = false;
+      detail::finalize_device_close(*lt, [&]() {
+        saw_closed_in_teardown = !lt->is_open();
+        lt->teardown_complete.store(true, std::memory_order_release);
+        lt->alive.store(false, std::memory_order_release);
+      });
+      CHECK(saw_closed_in_teardown && !lt->is_open() && lt->teardown_complete.load());
+
+      // 25b. Concurrent 2-thread is_open() polling vs finalize_device_close (zero race).
+      for (int iter = 0; iter < 50; ++iter) {
+        auto st = std::make_shared<detail::DeviceLifetimeState>(100ull + static_cast<uint64_t>(iter));
+        std::atomic<bool> done{false};
+        std::atomic<bool> ok{true};
+        std::thread reader([&]() {
+          while (!done.load(std::memory_order_acquire)) {
+            (void)st->is_open();
+          }
+          if (st->is_open()) ok.store(false, std::memory_order_relaxed);
+        });
+        detail::finalize_device_close(*st, [&]() {
+          st->teardown_complete.store(true, std::memory_order_release);
+        });
+        done.store(true, std::memory_order_release);
+        reader.join();
+        CHECK(ok.load());
+      }
+
+      // 25c. ProfilerForkState 2-thread concurrent record/take/clear/deactivate (zero race/UAF).
+      for (int iter = 0; iter < 200; ++iter) {
+        auto fs = std::make_shared<detail::ProfilerForkState>();
+        fs->set_active(true);
+        std::atomic<bool> stop{false};
+        std::thread comm_thr([fs, &stop]() {
+          uint64_t tok = 1ull;
+          while (!stop.load(std::memory_order_acquire)) {
+            fs->record_fork_latest(tok++, 64ull);
+          }
+        });
+        for (int s = 0; s < 32; ++s) {
+          fs->set_last_submit_idx(s);
+          detail::ProfilerForkState::Entry e{};
+          (void)fs->take_fork(static_cast<uint64_t>(s + 1), e);
+          if ((s & 7) == 7) fs->clear();
+        }
+        fs->set_active(false);
+        fs->clear();
+        fs.reset();
+        stop.store(true, std::memory_order_release);
+        comm_thr.join();
+      }
+    }
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

@@ -193,6 +193,8 @@ class Device {
   Device& operator=(const Device&) = delete;
 
   void close();
+  // Lock-free atomic state query: returns true iff the Device is alive and currently
+  // accepting new operations (returns false while close() is tearing down or after close).
   bool is_open() const noexcept;
   uint64_t uid() const noexcept;
   const DeviceProps& props() const;
@@ -213,6 +215,10 @@ class Device {
                        uint32_t index = 0) const;
 
   // Convenience synchronous host <-> device transfers via internal system DMA streams.
+  // On DMA fault/timeout, Device automatically quarantines its internal pinned staging
+  // host buffer until Device::close(); because Device does not own raw caller addresses,
+  // callers must keep any referenced device Buffer alive until Device::close() if a call
+  // throws after hardware submission.
   void copy_h2d(uint64_t dst_dev, const void* src_host, size_t bytes) const;
   void copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const;
   void copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const;
