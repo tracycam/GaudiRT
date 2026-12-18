@@ -3048,17 +3048,28 @@ bool StreamInternalAccess::is_capturing_by_token(const std::shared_ptr<void>& to
 
 void StreamInternalAccess::sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us) {
   if (!token) return;
-  auto si = std::static_pointer_cast<Stream::Impl>(token);
-  si->require_healthy("Stream::sync");
-  if (si->capture_graph != nullptr || si->attached_capture_graph_id != 0u) {
+  auto& s = *std::static_pointer_cast<Stream::Impl>(token);
+  s.require_healthy("Stream::sync");
+  if (s.capture_graph != nullptr || s.attached_capture_graph_id != 0u) {
     throw std::logic_error(
         "Stream::sync(): cannot synchronize a stream while capture is active");
   }
-  si->flush_eager_batch();
-  if (si->expected_target > si->completed_target) {
-    si->wait_target(si->expected_target, timeout_us);
-  } else {
-    si->reclaim_completed_tickets();
+  s.flush_eager_batch();
+  if (s.expected_target > s.completed_target) {
+    s.wait_target(s.expected_target, timeout_us);
+  } else if (s.pi != s.submitted_pi) {
+    (void)s.submit_if_dirty();
+  }
+  if (!s.pending_waits.empty()) {
+    try {
+      for (const auto& entry : s.pending_waits.entries()) {
+        entry.ev.sync(timeout_us);
+      }
+      s.pending_waits.clear();
+    } catch (...) {
+      s.quarantine_after_drain_failure();
+      throw;
+    }
   }
 }
 
@@ -4530,29 +4541,8 @@ void Stream::wait(const Event& ev) {
 }
 
 void Stream::sync(uint64_t timeout_us) {
-  auto& s = require_live(impl_);
-  s.require_healthy("Stream::sync");
-  if (s.capture_graph != nullptr || s.attached_capture_graph_id != 0u) {
-    throw std::logic_error(
-        "Stream::sync(): cannot synchronize a stream while capture is active");
-  }
-  s.flush_eager_batch();
-  if (s.expected_target > s.completed_target) {
-    s.wait_target(s.expected_target, timeout_us);
-  } else if (s.pi != s.submitted_pi) {
-    (void)s.submit_if_dirty();
-  }
-  if (!s.pending_waits.empty()) {
-    try {
-      for (const auto& entry : s.pending_waits.entries()) {
-        entry.ev.sync(timeout_us);
-      }
-      s.pending_waits.clear();
-    } catch (...) {
-      s.quarantine_after_drain_failure();
-      throw;
-    }
-  }
+  (void)require_live(impl_);
+  StreamInternalAccess::sync_by_token(impl_, timeout_us);
 }
 
 namespace detail {
