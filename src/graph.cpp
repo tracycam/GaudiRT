@@ -1647,12 +1647,11 @@ bool static_pred_ops_have_hazard(const StaticPredOpRec& a,
 StaticPredSegment pack_static_pred_ops(const Device& dev,
                                        const std::vector<StaticPredOpRec>& ops,
                                        size_t num_patch_slots,
-                                       bool upload_to_device) {
+                                       bool upload_to_device,
+                                       size_t max_epochs = std::numeric_limits<size_t>::max()) {
   StaticPredSegment out{};
   if (ops.empty()) return out;
 
-  const uint64_t wa_sob_addr = dev.impl().sync_pool().wa_sob_addr();
-  const uint64_t seg_done_sob_mmio = dev.impl().static_seg_done_sob().mmio_addr();
   const uint64_t sram_base = dev.props().sram_base;
   const uint64_t sram_size = dev.props().sram_size;
 
@@ -1663,8 +1662,6 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       break;
     }
   }
-  const uint64_t zero_pred_va =
-      any_pred_active ? dev.impl().zero_pred_line_addr(dev) : 0ull;
 
   // Pass 1: Precompute TPC core boxes, exact pairwise hazard edges, and inline SOB/Fence DAG.
   const size_t n_ops = ops.size();
@@ -1722,9 +1719,21 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   }
 
   const detail::StaticPredDagPlan dag = detail::plan_static_pred_inline_dag(summaries);
+  if (dag.epochs.size() > max_epochs) {
+    throw std::invalid_argument(
+        "Graph::compile(): Fork-Join window exceeds " +
+        std::to_string(kMaxConcurrentForkComputeSegs) +
+        " concurrent Compute epochs before joining Comm (StaticPredCompute split into " +
+        std::to_string(dag.epochs.size()) + " epochs, remaining headroom " +
+        std::to_string(max_epochs) + ")");
+  }
   if (num_patch_slots > 0u) {
     out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, summaries, dag);
   }
+  const uint64_t wa_sob_addr = dev.impl().sync_pool().wa_sob_addr();
+  const uint64_t seg_done_sob_mmio = dev.impl().static_seg_done_sob().mmio_addr();
+  const uint64_t zero_pred_va =
+      any_pred_active ? dev.impl().zero_pred_line_addr(dev) : 0ull;
   bool any_pipe_sobs = false;
   for (const auto& ep : dag.epochs) {
     if (ep.num_pipe_sobs_used > 0u) {
@@ -1917,6 +1926,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         hoist_runs(tpc_cur.progs[cid], kTpcQmDescOff, d_st[cid].data(), d_val[cid].data(),
                    kSrfWord0, tpc_shadows[cid].desc_val.data(),
                    tpc_shadows[cid].desc_valid.data());
+        if (!tpc_cur.progs[cid].empty()) {
+          tpc_cur.has_ops = true;
+        }
       }
 
       // State-machine MME descriptor initialization (Gaudi2 Pitfall #36):
@@ -1960,6 +1972,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           mme_cur.progs[core].reserve(4096u);
           emit_static_mme_desc(mme_cur.progs[core], /*addr_patches=*/nullptr, mop, raw, seed,
                                /*wreg_pred=*/0u, /*emit_patches=*/false, &mme_shadows[core]);
+          if (!mme_cur.progs[core].empty()) {
+            mme_cur.has_ops = true;
+          }
         }
       }
     }
@@ -3953,14 +3968,56 @@ GraphExec Graph::compile(const Device& dev) const {
   const size_t total_steps = impl_->sealed_segments.size() +
                              (has_trailing_compute ? 1u : 0u) +
                              (has_trailing_static_pred ? 1u : 0u);
-  {
+  struct ForkJoinBudgetTracker {
     struct OpenComm {
       size_t step_idx = 0;
       const void* comm_id = nullptr;
       size_t fork_compute_segs = 0;
     };
+    const std::vector<Impl::RecordedSegment>& segs;
     std::vector<OpenComm> open_comms;
-    auto close_reachable = [&](size_t root_idx) {
+
+    void on_comm_launch(size_t step_idx, const void* comm_id) {
+      open_comms.push_back(OpenComm{step_idx, comm_id, 0u});
+      size_t same_comm_open = 0u;
+      for (const auto& oc : open_comms) {
+        if (oc.comm_id == comm_id) ++same_comm_open;
+      }
+      if (same_comm_open > kMaxConcurrentUnjoinedComms) {
+        throw std::invalid_argument(
+            "Graph::compile(): composite graph has " + std::to_string(same_comm_open) +
+            " concurrent unjoined collective steps on one Comm (max " +
+            std::to_string(kMaxConcurrentUnjoinedComms) +
+            "); join earlier forked collectives before forking more");
+      }
+    }
+
+    size_t remaining_compute_headroom() const noexcept {
+      if (open_comms.empty()) return std::numeric_limits<size_t>::max();
+      size_t min_rem = kMaxConcurrentForkComputeSegs;
+      for (const auto& oc : open_comms) {
+        const size_t rem = (oc.fork_compute_segs < kMaxConcurrentForkComputeSegs)
+                               ? (kMaxConcurrentForkComputeSegs - oc.fork_compute_segs)
+                               : 0u;
+        min_rem = std::min(min_rem, rem);
+      }
+      return min_rem;
+    }
+
+    void on_compute_epochs(size_t epochs) {
+      for (auto& oc : open_comms) {
+        if (epochs > kMaxConcurrentForkComputeSegs ||
+            oc.fork_compute_segs > kMaxConcurrentForkComputeSegs - epochs) {
+          throw std::invalid_argument(
+              "Graph::compile(): Fork-Join window exceeds " +
+              std::to_string(kMaxConcurrentForkComputeSegs) +
+              " concurrent Compute epochs before joining Comm");
+        }
+        oc.fork_compute_segs += epochs;
+      }
+    }
+
+    void close_reachable(size_t root_idx) {
       std::vector<size_t> stack{root_idx};
       while (!stack.empty()) {
         const size_t cur = stack.back();
@@ -3979,43 +4036,28 @@ GraphExec Graph::compile(const Device& dev) const {
             }
           }
         }
-        for (int32_t w : impl_->sealed_segments[cur].comm_step.wait_steps) {
-          if (w >= 0 && static_cast<size_t>(w) < impl_->sealed_segments.size() &&
-              impl_->sealed_segments[static_cast<size_t>(w)].kind ==
-                  Impl::RecordedSegment::Kind::CommLaunch) {
+        for (int32_t w : segs[cur].comm_step.wait_steps) {
+          if (w >= 0 && static_cast<size_t>(w) < segs.size() &&
+              segs[static_cast<size_t>(w)].kind == Impl::RecordedSegment::Kind::CommLaunch) {
             stack.push_back(static_cast<size_t>(w));
           }
         }
       }
-    };
+    }
+  };
+  {
+    // Lower-bound fail-fast check (1 epoch per segment) before allocating any device memory.
+    ForkJoinBudgetTracker pre_fj{impl_->sealed_segments, {}};
     for (size_t i = 0u; i < impl_->sealed_segments.size(); ++i) {
       const auto& seg = impl_->sealed_segments[i];
       if (seg.kind == Impl::RecordedSegment::Kind::Compute ||
           seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
-        for (auto& oc : open_comms) {
-          if (++oc.fork_compute_segs > kMaxConcurrentForkComputeSegs) {
-            throw std::invalid_argument(
-                "Graph::compile(): Fork-Join window exceeds " +
-                std::to_string(kMaxConcurrentForkComputeSegs) +
-                " concurrent Compute segments before joining Comm");
-          }
-        }
+        pre_fj.on_compute_epochs(1u);
       } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
-        open_comms.push_back(OpenComm{i, seg.comm_step.comm_identity, 0u});
-        size_t same_comm_open = 0u;
-        for (const auto& oc : open_comms) {
-          if (oc.comm_id == seg.comm_step.comm_identity) ++same_comm_open;
-        }
-        if (same_comm_open > kMaxConcurrentUnjoinedComms) {
-          throw std::invalid_argument(
-              "Graph::compile(): composite graph has " + std::to_string(same_comm_open) +
-              " concurrent unjoined collective steps on one Comm (max " +
-              std::to_string(kMaxConcurrentUnjoinedComms) +
-              "); join earlier forked collectives before forking more");
-        }
+        pre_fj.on_comm_launch(i, seg.comm_step.comm_identity);
       } else if (seg.wait_comm_step >= 0 &&
                  static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size()) {
-        close_reachable(static_cast<size_t>(seg.wait_comm_step));
+        pre_fj.close_reachable(static_cast<size_t>(seg.wait_comm_step));
       }
     }
   }
@@ -4103,9 +4145,12 @@ GraphExec Graph::compile(const Device& dev) const {
     top->steps.push_back(std::move(st));
   };
 
-  auto append_static_pred = [&](const std::vector<StaticPredOpRec>& ops) {
+  ForkJoinBudgetTracker exact_fj{impl_->sealed_segments, {}};
+  auto append_static_pred = [&](const std::vector<StaticPredOpRec>& ops, size_t max_epochs) {
     auto sp = std::make_shared<StaticPredSegment>(
-        pack_static_pred_ops(dev, ops, impl_->slot_kinds.size(), /*upload_to_device=*/true));
+        pack_static_pred_ops(dev, ops, impl_->slot_kinds.size(), /*upload_to_device=*/true,
+                             max_epochs));
+    const size_t n_epochs = sp->sub_segs.size();
     top->num_mme_ops += sp->num_mme_ops;
     top->num_tpc_ops += sp->num_tpc_ops;
     top->immutable_blob_bytes += sp->immutable_blob_bytes;
@@ -4122,13 +4167,18 @@ GraphExec Graph::compile(const Device& dev) const {
     st.kind = GraphStep::Kind::StaticPredCompute;
     st.static_pred_seg = std::move(sp);
     top->steps.push_back(std::move(st));
+    return n_epochs;
   };
 
-  for (const auto& seg : impl_->sealed_segments) {
+  for (size_t i = 0u; i < impl_->sealed_segments.size(); ++i) {
+    const auto& seg = impl_->sealed_segments[i];
     if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
       append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
+      exact_fj.on_compute_epochs(1u);
     } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
-      append_static_pred(seg.static_pred_ops);
+      const size_t n_epochs =
+          append_static_pred(seg.static_pred_ops, exact_fj.remaining_compute_headroom());
+      exact_fj.on_compute_epochs(n_epochs);
     } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
       if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched() ||
           seg.comm_step.comm_slice_patch_id != 0u) {
@@ -4138,18 +4188,23 @@ GraphExec Graph::compile(const Device& dev) const {
       st.kind = GraphStep::Kind::CommLaunch;
       st.comm_step = seg.comm_step;
       top->steps.push_back(std::move(st));
+      exact_fj.on_comm_launch(i, seg.comm_step.comm_identity);
     } else {
       GraphStep st{};
       st.kind = GraphStep::Kind::ComputeWaitComm;
       st.wait_comm_step = seg.wait_comm_step;
       top->steps.push_back(std::move(st));
+      if (seg.wait_comm_step >= 0 &&
+          static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size()) {
+        exact_fj.close_reachable(static_cast<size_t>(seg.wait_comm_step));
+      }
     }
   }
   if (has_trailing_compute) {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
   if (has_trailing_static_pred) {
-    append_static_pred(impl_->static_pred_ops);
+    (void)append_static_pred(impl_->static_pred_ops, exact_fj.remaining_compute_headroom());
   }
   for (size_t pid = 1; pid < top->addr_slot_aligns.size(); ++pid) {
     if (top->patch_bound[pid]) {
