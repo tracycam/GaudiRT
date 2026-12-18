@@ -95,7 +95,7 @@ At the same time, Gaudi2 differs from an NVIDIA SM-unified GPU in **one irreduci
    - `stream.barrier()` provides an explicit escape hatch for indirect/aliased indexing (e.g. gather/scatter, MoE).
 6. **Race-Free Zero-Recompile Parameter Patching (`PatchSlot`)**:
    - `PatchSlot`s carry monotonic `graph_id` + kind (`Addr`/`Srf`) validated at both op recording and `set_addr()`/`set_srf()`. Unused unbound slots do not block `launch()`.
-   - Immutable op descriptors stay resident in static `base[0]` (HBM for pure-static graphs; write-once `host_shared` for mixed graphs to match Gaudi2's `CQ_PTR_HI` window), while ONLY ops referencing `PatchSlot`s are snapshotted per `launch()` into the `Stream`'s 8 MiB `host_shared` ring (`base[1]` or `base[0]`). Back-to-back unsynced `set_addr()` + `launch()` calls never race in-flight hardware (applying ring/CG backpressure automatically when resources fill).
+   - Immutable op descriptors stay resident in static `base[0]` (HBM for pure-static graphs; write-once `host_shared` for mixed graphs to match Gaudi2's `CQ_PTR_HI` window), while ONLY ops referencing `PatchSlot`s are snapshotted per `launch()` into the `Stream`'s 16 MiB `host_shared` ring (`base[1]` or `base[0]`). Back-to-back unsynced `set_addr()` + `launch()` calls never race in-flight hardware (applying ring/CG backpressure automatically when resources fill).
 7. **Zero Dead Code**: Every file in `runtimes/GaudiRT` is part of the active CMake build and covered by CTest. Legacy v1.2 code stays strictly in git history (`archive/v1.2-synapse`).
 
 ### L1 — Fixed-Function Silicon Primitives

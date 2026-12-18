@@ -5044,6 +5044,67 @@ int main() {
     std::printf("  PASS [27]: Step 2 G1 StaticPredCompute alias-pair & same_eff_pred_ops soundness\n");
   }
 
+  // =========================================================================
+  // 28. Step 2 G4: checked signed/unsigned offset arithmetic & record_slot_target_bounds.
+  // =========================================================================
+  {
+    // S10: checked_add_u64_to_i64
+    CHECK(detail::checked_add_u64_to_i64(0, 128ull, "t") == 128);
+    CHECK(detail::checked_add_u64_to_i64(std::numeric_limits<int64_t>::min(),
+                                         static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) +
+                                             (static_cast<uint64_t>(1ull) << 63),
+                                         "t") == std::numeric_limits<int64_t>::max());
+    bool threw = false;
+    try {
+      (void)detail::checked_add_u64_to_i64(std::numeric_limits<int64_t>::max() - 3, 4ull, "t");
+    } catch (const std::overflow_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    // S10: checked_diff_i64_u64 across full INT64_MIN..INT64_MAX range (zero UB)
+    uint64_t d = 0ull;
+    CHECK(!detail::checked_diff_i64_u64(-5, 5, d));
+    CHECK(detail::checked_diff_i64_u64(std::numeric_limits<int64_t>::max(),
+                                       std::numeric_limits<int64_t>::min(), d));
+    CHECK(d == std::numeric_limits<uint64_t>::max());
+
+    // S10: checked_add_u64_offset
+    CHECK(detail::checked_add_u64_offset(0x1000ull, 0x200ull, "t") == 0x1200ull);
+    threw = false;
+    try {
+      (void)detail::checked_add_u64_offset(std::numeric_limits<uint64_t>::max() - 4ull, 5ull, "t");
+    } catch (const std::overflow_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    // S10: checked_narrow_u32
+    CHECK(detail::checked_narrow_u32(0xFFFFFFFFu, "t") == 0xFFFFFFFFu);
+    threw = false;
+    try {
+      (void)detail::checked_narrow_u32(static_cast<size_t>(0x100000000ull), "t");
+    } catch (const std::overflow_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+
+    // N4: record_slot_target_bounds populates max_end_i64/max_end_extra -> catches wraparound
+    detail::SlotOffsetBounds b{};
+    detail::record_slot_target_bounds(b, 0, 64u);
+    CHECK(b.has_targets && b.max_end_i64 == 63 && b.max_end_extra == 0u);
+    threw = false;
+    try {
+      detail::validate_addr_slot_bounds(std::numeric_limits<uint64_t>::max() - 8ull, b);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    // Exact fit at UINT64_MAX - 63 succeeds.
+    detail::validate_addr_slot_bounds(std::numeric_limits<uint64_t>::max() - 63ull, b);
+    std::printf("  PASS [28]: Step 2 G4 checked offset arithmetic & slot target bounds\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
   return 0;
 }

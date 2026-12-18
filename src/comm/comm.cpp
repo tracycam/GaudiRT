@@ -2677,7 +2677,7 @@ struct Comm::Impl {
       if (comm_att_gid != 0u) {
         if (is_dynamic_slice) {
           StreamInternalAccess::validate_forked_comm_slice_arg(
-              stream, *slice_arg, world_size, required_unit_bytes);
+              stream, *slice_arg, world_size, required_unit_bytes, /*commit=*/false);
         }
         CommStep step{};
         step.comm_wp = self_sp;
@@ -2691,6 +2691,7 @@ struct Comm::Impl {
         step.dtype = dtype;
         step.op = op;
         step.comm_slice_patch_id = is_dynamic_slice ? slice_arg->patch_id : 0u;
+        step.required_unit_bytes = is_dynamic_slice ? required_unit_bytes : 1u;
         for (uint32_t r = 0u; r < world_size; ++r) {
           step.var_send_bytes[r] = eff_send[r];
           step.var_recv_bytes[r] = eff_recv[r];
@@ -2726,7 +2727,7 @@ struct Comm::Impl {
       StreamInternalAccess::validate_capture_addr_ref(stream, recv);
       if (is_dynamic_slice) {
         StreamInternalAccess::validate_capture_comm_slice_arg(
-            stream, *slice_arg, world_size, required_unit_bytes);
+            stream, *slice_arg, world_size, required_unit_bytes, /*commit=*/false);
       }
 
       if (!is_canonical_inplace && send_bytes > 0u && recv_bytes > 0u) {
@@ -2779,6 +2780,7 @@ struct Comm::Impl {
       step.dtype = dtype;
       step.op = op;
       step.comm_slice_patch_id = is_dynamic_slice ? slice_arg->patch_id : 0u;
+      step.required_unit_bytes = is_dynamic_slice ? required_unit_bytes : 1u;
       for (uint32_t r = 0u; r < world_size; ++r) {
         step.var_send_bytes[r] = eff_send[r];
         step.var_recv_bytes[r] = eff_recv[r];
@@ -3071,7 +3073,7 @@ struct Comm::Impl {
       StreamInternalAccess::validate_capture_addr_ref(compute_stream, recv);
       if (is_dynamic_slice) {
         StreamInternalAccess::validate_capture_comm_slice_arg(
-            compute_stream, *slice_arg, world_size, required_unit_bytes);
+            compute_stream, *slice_arg, world_size, required_unit_bytes, /*commit=*/false);
       }
       if (!is_canonical_inplace && send_bytes > 0u && recv_bytes > 0u) {
         const detail::Interval iv_s = detail::Interval::make(send, send_bytes);
@@ -3093,6 +3095,10 @@ struct Comm::Impl {
             std::string(name) + ": dynamic self-copy exceeds single 1 GiB EDMA WD limit");
       }
 
+      if (is_dynamic_slice) {
+        StreamInternalAccess::validate_capture_comm_slice_arg(
+            compute_stream, *slice_arg, world_size, required_unit_bytes, /*commit=*/true);
+      }
       if (!is_canonical_inplace) {
         const bool need_self = is_dynamic_slice ? (self_copy_bytes > 0u) : sc.needed;
         if (need_self && comm_att_gid == comp_gid) {

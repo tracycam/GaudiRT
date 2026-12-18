@@ -30,28 +30,6 @@ size_t align_up(size_t v, size_t align) {
   return detail::checked_align_up_sz(v, align);
 }
 
-// Single source of truth for the host_shared ring bytes consumed by one StaticPredSubSeg
-// (covers both un-uploaded metadata chunks on eager upload_to_device=false paths and
-// ring-resident patched/eager TPC/MME descriptor blobs).
-size_t compute_static_pred_subseg_ring_need(const StaticPredSubSeg& sub) {
-  size_t need = 0u;
-  for (const auto& ch : sub.chunks) {
-    if (ch.has_tpc && !ch.tpc_meta_buf) need += ch.tpc_meta_cpu.size();
-    if (ch.has_mme && !ch.mme_meta_buf) need += ch.mme_meta_cpu.size();
-  }
-  if (sub.has_tpc && !sub.tpc_code_cpu.empty()) {
-    need += align_up(std::max<size_t>(sub.tpc_code_cpu.size(), 256u), 256u);
-  }
-  if (sub.has_mme && !sub.mme_code_cpu.empty()) {
-    need += align_up(std::max<size_t>(sub.mme_code_cpu.size(), 256u), 256u);
-  }
-  return need;
-}
-
-size_t compute_static_pred_subseg_ccb_need(const StaticPredSubSeg& sub) noexcept {
-  return 4096u + static_cast<size_t>(sub.num_pipe_sobs_used) * 16u + sub.chunks.size() * 64u;
-}
-
 [[noreturn]] void throw_rc(const char* what, int rc) {
   throw std::runtime_error(std::string(what) + " failed (rc=" +
                            std::to_string(rc) + ")");
@@ -122,9 +100,6 @@ inline uint64_t resolve_patched_addr(const AddrRef& ref,
   if (!ref.is_patched()) return ref.addr;
   return detail::apply_signed_offset(patch_bases[ref.patch_id], ref.patch_offset);
 }
-
-constexpr size_t kStreamRingBytes = 16u * 1024u * 1024u;    // 16 MiB host_shared ring (MME/TPC)
-constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
 
 static_assert(std::is_nothrow_move_assignable_v<std::vector<InflightTicket>>,
               "Moving in-flight tickets into StreamRetireNode must be noexcept");
@@ -1952,6 +1927,13 @@ struct Stream::Impl {
                        detail::encode_fence_update_payload(hw_wait_fence_id));
         push_lbw_write(detail::sm_mon_arm(sm, m),
                        detail::encode_mon_arm_ge(done_sob.so_idx, sub.expected_signals));
+        if (owned_slot >= 0) {
+          auto& pq = dev.impl().physical_queues[static_cast<size_t>(owned_slot)];
+          if (pq.hw_gp_mon_last_sm == done_mon.sm_idx && pq.hw_gp_mon_last_idx == m) {
+            pq.hw_gp_mon_last_sm = UINT32_MAX;
+            pq.hw_gp_mon_last_idx = UINT32_MAX;
+          }
+        }
 
         // 2. Program base[0] ONCE per group for this epoch, then queue all pipelined chunks
         //    back-to-back into Static-CQ with ZERO Scheduler ARC stalls between chunks.
@@ -2120,14 +2102,36 @@ struct Stream::Impl {
     PackedEagerBatch batch = GraphInternalAccess::pack_for_eager_dispatch(
         *eager_batch_graph, dev);
     reset_guard.ok = true;
-    // Pre-validate Static-CQ ring footprints (including eager upload_to_device=false metadata)
-    // before dispatching segment 0 so oversized batches fail atomically.
+    // Pre-validate ALL ring and CCB footprints (Static-CQ AND Dynamic-WD eager segments)
+    // before dispatching segment 0 so oversized batches fail atomically (S9).
     for (const auto& seg : batch.segments) {
-      if (!seg.is_static_pred) continue;
-      for (const auto& sub : seg.static_pred.sub_segs) {
-        if (compute_static_pred_subseg_ring_need(sub) > kStreamRingBytes) {
+      if (seg.is_static_pred) {
+        for (const auto& sub : seg.static_pred.sub_segs) {
+          if (compute_static_pred_subseg_ring_need(sub) > kStreamRingBytes) {
+            throw std::runtime_error(
+                "Static-CQ payload exceeds 16 MiB Stream host_shared ring buffer");
+          }
+          detail::validate_ccb_request_size(
+              compute_static_pred_subseg_ccb_need(sub), ccb_size,
+              "Stream::flush_eager_batch(StaticPredCompute)");
+        }
+      } else {
+        const auto& packed = seg.compute;
+        const std::array<bool, detail::kNumEngineBlobDomains> active = {
+            packed.has_mme, packed.has_tpc, packed.has_edma};
+        size_t total = 0u;
+        for (size_t e = 0u; e < detail::kNumEngineBlobDomains; ++e) {
+          if (!active[e]) continue;
+          total += align_up(std::max<size_t>(packed.blobs[e].immutable.size(), 256u), 256u);
+        }
+        total += align_up(std::max<size_t>(packed.dynamic_wds.size(), 256u), 256u);
+        total += align_up(packed.ecb.size(), 256u);
+        const size_t limit = packed.has_edma ? kStreamHbmRingBytes : kStreamRingBytes;
+        if (total > limit) {
           throw std::runtime_error(
-              "Static-CQ payload exceeds 16 MiB Stream host_shared ring buffer");
+              packed.has_edma
+                  ? "Eager payload exceeds 4 MiB Stream hbm_shared ring buffer"
+                  : "Eager payload exceeds 16 MiB Stream host_shared ring buffer");
         }
       }
     }
@@ -2685,19 +2689,21 @@ void StreamInternalAccess::validate_capture_addr_ref(const Stream& compute_strea
 void StreamInternalAccess::validate_capture_comm_slice_arg(Stream& compute_stream,
                                                            const CommSliceArg& slices,
                                                            uint32_t expected_world_size,
-                                                           size_t required_unit_bytes) {
+                                                           size_t required_unit_bytes,
+                                                           bool commit) {
   auto& si = require_live(compute_stream.impl_);
   if (si.kind != StreamKind::Compute || !si.capture_graph) {
     throw std::logic_error("validate_capture_comm_slice_arg requires active Compute capture");
   }
   GraphInternalAccess::validate_comm_slice_arg(*si.capture_graph, slices, expected_world_size,
-                                               required_unit_bytes);
+                                               required_unit_bytes, commit);
 }
 
 void StreamInternalAccess::validate_forked_comm_slice_arg(Stream& comm_stream,
                                                           const CommSliceArg& slices,
                                                           uint32_t expected_world_size,
-                                                          size_t required_unit_bytes) {
+                                                          size_t required_unit_bytes,
+                                                          bool commit) {
   auto& si = require_live(comm_stream.impl_);
   if (si.kind != StreamKind::Comm || si.attached_capture_graph_id == 0u) {
     throw std::logic_error("validate_forked_comm_slice_arg requires capture-attached Comm stream");
@@ -2708,7 +2714,7 @@ void StreamInternalAccess::validate_forked_comm_slice_arg(Stream& comm_stream,
     throw std::logic_error("Comm stream capture attachment expired");
   }
   GraphInternalAccess::validate_comm_slice_arg(*origin->capture_graph, slices, expected_world_size,
-                                               required_unit_bytes);
+                                               required_unit_bytes, commit);
 }
 
 void StreamInternalAccess::add_linked_comm_self_copy(Stream& compute_stream,
@@ -3556,9 +3562,18 @@ void Stream::launch(const GraphExec& exec) {
     const auto& mme_pat = seg.patched_blobs_cpu[kMme];
     const auto& tpc_pat = seg.patched_blobs_cpu[kTpc];
     const auto& edma_pat = seg.patched_blobs_cpu[kEdma];
-    const size_t mme_snap = aligned_snap(mme_pat);
-    const size_t tpc_snap = aligned_snap(tpc_pat);
+    const size_t mme_snap = aligned_ring_snap_bytes(mme_pat.size());
+    const size_t tpc_snap = aligned_ring_snap_bytes(tpc_pat.size());
     const size_t host_snap = mme_snap + tpc_snap;
+    const size_t edma_pat_snap = aligned_ring_snap_bytes(edma_pat.size());
+    const size_t dyn_wd_snap = aligned_ring_snap_bytes(seg.dynamic_wds_cpu.size());
+    const size_t total_hbm_snap = edma_pat_snap + dyn_wd_snap;
+    if (host_snap > kStreamRingBytes) {
+      throw std::runtime_error("Payload exceeds 16 MiB Stream host_shared ring buffer");
+    }
+    if (total_hbm_snap > kStreamHbmRingBytes) {
+      throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
+    }
 
     if (host_snap > 0u) {
       std::tie(host_lo, host_hi) = s.reserve_ring_slice(host_snap, flush_cb, flush_ctx);
@@ -3577,9 +3592,6 @@ void Stream::launch(const GraphExec& exec) {
       std::atomic_thread_fence(std::memory_order_release);
     }
 
-    const size_t edma_pat_snap = aligned_snap(edma_pat);
-    const size_t dyn_wd_snap = aligned_snap(seg.dynamic_wds_cpu);
-    const size_t total_hbm_snap = edma_pat_snap + dyn_wd_snap;
     if (total_hbm_snap > 0u) {
       std::tie(hbm_lo, hbm_hi) = s.reserve_hbm_ring_slice(total_hbm_snap, flush_cb, flush_ctx);
       auto* dst = static_cast<uint8_t*>(s.hbm_stage_buf.host_ptr) + hbm_lo;

@@ -40,6 +40,9 @@ inline constexpr uint32_t kMaxCommStreamsPerDevice = 8u;
 // concurrency window == 1 and are completely unbounded in total step count.
 inline constexpr size_t kMaxConcurrentUnjoinedComms = 8u;
 inline constexpr size_t kMaxConcurrentForkComputeSegs = 16u;
+// Single source of truth for per-Stream patch/eager ring capacities (shared by compile/launch/eager).
+inline constexpr size_t kStreamRingBytes = 16u * 1024u * 1024u;    // 16 MiB host_shared ring (MME/TPC)
+inline constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
 
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) noexcept {
@@ -176,6 +179,7 @@ struct CommStep {
   ReduceOp op = ReduceOp::Sum;
   uint32_t root = 0;      // Root rank when kind == CommOpKind::Broadcast
   uint32_t comm_slice_patch_id = 0;       // >0 iff bound to a hot-patchable CommSlices PatchSlot
+  size_t required_unit_bytes = 1u;        // Element byte width alignment committed in add_comm_launch_step
   std::array<size_t, 8> var_send_bytes{};  // Static or max per-rank send bytes (*_v ops)
   std::array<size_t, 8> var_recv_bytes{};  // Static or max per-rank recv bytes (*_v ops)
   bool use_small_inbox = false;
@@ -254,6 +258,35 @@ struct StaticPredSegment {
   detail::HwWorkMetrics work{};
 };
 
+inline size_t aligned_ring_snap_bytes(size_t n) {
+  return (n == 0u) ? 0u : detail::checked_align_up_sz(std::max<size_t>(n, 256u), 256u);
+}
+
+// Single source of truth for the host_shared ring bytes consumed by one StaticPredSubSeg
+// (covers both un-uploaded metadata chunks on eager upload_to_device=false paths and
+// ring-resident patched/eager TPC/MME descriptor blobs).
+inline size_t compute_static_pred_subseg_ring_need(const StaticPredSubSeg& sub,
+                                                   bool include_meta_cpu = true) {
+  size_t need = 0u;
+  if (include_meta_cpu) {
+    for (const auto& ch : sub.chunks) {
+      if (ch.has_tpc && !ch.tpc_meta_buf) need += ch.tpc_meta_cpu.size();
+      if (ch.has_mme && !ch.mme_meta_buf) need += ch.mme_meta_cpu.size();
+    }
+  }
+  if (sub.has_tpc && !sub.tpc_code_cpu.empty()) {
+    need += aligned_ring_snap_bytes(sub.tpc_code_cpu.size());
+  }
+  if (sub.has_mme && !sub.mme_code_cpu.empty()) {
+    need += aligned_ring_snap_bytes(sub.mme_code_cpu.size());
+  }
+  return need;
+}
+
+inline size_t compute_static_pred_subseg_ccb_need(const StaticPredSubSeg& sub) noexcept {
+  return 4096u + static_cast<size_t>(sub.num_pipe_sobs_used) * 16u + sub.chunks.size() * 64u;
+}
+
 struct GraphStep {
   enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2, StaticPredCompute = 3 };
   Kind kind = Kind::Compute;
@@ -301,11 +334,13 @@ struct StreamInternalAccess {
   static void validate_capture_comm_slice_arg(Stream& compute_stream,
                                               const CommSliceArg& slices,
                                               uint32_t expected_world_size,
-                                              size_t required_unit_bytes = 1u);
+                                              size_t required_unit_bytes = 1u,
+                                              bool commit = true);
   static void validate_forked_comm_slice_arg(Stream& comm_stream,
                                              const CommSliceArg& slices,
                                              uint32_t expected_world_size,
-                                             size_t required_unit_bytes = 1u);
+                                             size_t required_unit_bytes = 1u,
+                                             bool commit = true);
   static void add_linked_comm_self_copy(Stream& compute_stream, LinkedCommSelfCopy link);
   static void join_comm_frontier_into_compute(Stream& compute_stream, Stream& comm_stream);
   static uint32_t next_comm_inbox_slot(Stream& compute_stream, const void* comm_identity);
@@ -431,7 +466,8 @@ struct GraphInternalAccess {
   static void validate_addr_ref(const Graph& g, const AddrRef& ref);
   static void validate_comm_slice_arg(Graph& g, const CommSliceArg& slices,
                                       uint32_t expected_world_size,
-                                      size_t required_unit_bytes = 1u);
+                                      size_t required_unit_bytes = 1u,
+                                      bool commit = true);
   static void add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link);
   static int32_t seal_compute_segment(Graph& g);
   static std::vector<int32_t> compute_frontier(const Graph& g);

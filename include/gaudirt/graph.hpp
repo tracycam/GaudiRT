@@ -95,6 +95,7 @@ struct TpcLaunchParams {
   std::array<uint32_t, 5> base{0, 0, 0, 0, 0};
   std::vector<SrfArg> srfs;  // up to 32 scalar registers (fixed or patchable)
   bool small_vlm = false;
+  // Invalidates TPC caches once at the start of each segment/core epoch on the first op with true.
   bool invalidate_caches = true;
   // Optional Gaudi2 TPC ARC two-box load balancing: cores [0..two_box_tpc_idx-1]
   // get box[two_box_dim], and cores [two_box_tpc_idx..23] get box[two_box_dim] - 1.

@@ -133,6 +133,9 @@ class EcbWriter {
     nop.yield = yield ? 1u : 0u;
     nop.dma_completion = dma_comp;
     nop.switch_cq = switch_cq ? 1u : 0u;
+    if (pad_dwords > 0x7FFFFFu) {
+      throw std::overflow_error("EcbWriter::push_nop: padding exceeds 23-bit hardware bitfield");
+    }
     nop.padding = pad_dwords;
     push(&nop, sizeof(nop));
     if (pad_dwords > 0) {
@@ -142,6 +145,9 @@ class EcbWriter {
 
   std::vector<uint8_t> finalize() {
     pad_to_chunk();
+    if (buf_.size() > 0xFFFFFFu) {
+      throw std::overflow_error("EcbWriter::finalize: list_size exceeds 24-bit hardware bitfield");
+    }
     eng_arc_cmd_list_size_t hdr{};
     std::memcpy(&hdr, buf_.data(), sizeof(hdr));
     hdr.list_size = static_cast<uint32_t>(buf_.size());
@@ -565,17 +571,19 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
           auto record_mme_patch = [&](const AddrRef& ref, size_t word_idx, size_t span_bytes) {
             if (!ref.is_patched()) return;
             const uint64_t core_addr = read_desc_u64(op.pair.mme[core], word_idx);
-            const int64_t strip_delta =
-                static_cast<int64_t>(core_addr - ref.addr);
-            size_t eff_span = span_bytes;
-            if (strip_delta > 0 && static_cast<size_t>(strip_delta) < span_bytes) {
-              eff_span = span_bytes - static_cast<size_t>(strip_delta);
-            } else if (strip_delta > 0) {
-              eff_span = 0u;
+            if (core_addr < ref.addr) {
+              throw std::overflow_error(
+                  "pack_ops: MME per-core strip address underflowed base address");
             }
+            const uint64_t strip_delta = core_addr - ref.addr;
+            const int64_t eff_off = detail::checked_add_u64_to_i64(
+                ref.patch_offset, strip_delta, "pack_ops::record_mme_patch");
+            const size_t eff_span = (strip_delta < static_cast<uint64_t>(span_bytes))
+                                        ? (span_bytes - static_cast<size_t>(strip_delta))
+                                        : 0u;
             out.addr_patches.push_back(AddrPatchTarget{
                 ref.patch_id,
-                ref.patch_offset + strip_delta,
+                eff_off,
                 base + word_idx * 4u,
                 base + (word_idx + 1u) * 4u,
                 detail::PatchBlobKind::Mme,
@@ -674,6 +682,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
     tpc_dyn.push_nop(/*switch_cq=*/true, /*yield=*/false);
 
     detail::OpStamp tpc_prev_wait{};
+    bool tpc_caches_invalidated = false;
     std::vector<uint8_t> op_qman;
     op_qman.reserve(2048u);
     for (size_t idx = 0; idx < tpc_ops.size(); ++idx) {
@@ -727,7 +736,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
         }
       }
 
-      if (idx == 0 && op.params.invalidate_caches) {
+      if (!tpc_caches_invalidated && op.params.invalidate_caches) {
         gaudi2::tpc::reg_tpc_cmd tcmd{};
         tcmd._raw = 0;
         tcmd.icache_invalidate = 1u;
@@ -735,6 +744,7 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
         tcmd.lcache_invalidate = 1u;
         tcmd.tcache_invalidate = 1u;
         emit_wreg32(op_qman, kTpcCmdOff, tcmd._raw);
+        tpc_caches_invalidated = true;
       }
       emit_nop(op_qman, /*swtc=*/true, /*mb=*/true);
 
@@ -1191,6 +1201,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            uint64_t wa_sob_addr,
                            bool need_pred_load,
                            bool has_prior_on_core,
+                           bool need_invalidate_caches,
                            bool prev_drained_on_core,
                            const detail::MonRef* engine_mon,
                            const detail::SobRef* pipe_sobs,
@@ -1344,7 +1355,7 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   // 4. Epoch-start cache invalidation (matches Dynamic-WD idx==0: never thrash ICACHE/L1D
   //    between back-to-back Static-CQ ops; aso_evict_l0=1 evicts L0 on every ASO completion)
   //    + predicated TPC execute.
-  if (!has_prior_on_core && op.tpc_params.invalidate_caches) {
+  if (need_invalidate_caches) {
     gaudi2::tpc::reg_tpc_cmd tcmd{};
     tcmd._raw = 0u;
     tcmd.icache_invalidate = 1u;
@@ -1422,19 +1433,22 @@ void emit_static_mme_desc(std::vector<uint8_t>& prog,
       shadow->valid[w0 + 1u] = false;
     }
     const uint64_t core_addr = read_desc_u64(raw_desc, w0);
-    const int64_t strip_delta = static_cast<int64_t>(core_addr - ref.addr);
+    if (core_addr < ref.addr) {
+      throw std::overflow_error(
+          "emit_static_mme_desc: MME per-core strip address underflowed base address");
+    }
+    const uint64_t strip_delta = core_addr - ref.addr;
+    const int64_t eff_off = detail::checked_add_u64_to_i64(
+        ref.patch_offset, strip_delta, "emit_static_mme_desc");
     const GemmResolvedLayout mlay = resolve_gemm_layout(op.gemm_params);
     const size_t raw_span =
         (w0 == 2u) ? mlay.c_span_bytes : ((w0 == 4u) ? mlay.a_span_bytes : mlay.b_span_bytes);
-    size_t eff_span = raw_span;
-    if (strip_delta > 0 && static_cast<size_t>(strip_delta) < raw_span) {
-      eff_span = raw_span - static_cast<size_t>(strip_delta);
-    } else if (strip_delta > 0) {
-      eff_span = 0u;
-    }
+    const size_t eff_span = (strip_delta < static_cast<uint64_t>(raw_span))
+                                ? (raw_span - static_cast<size_t>(strip_delta))
+                                : 0u;
     addr_patches->push_back(AddrPatchTarget{
         ref.patch_id,
-        ref.patch_offset + strip_delta,
+        eff_off,
         lo_off,
         hi_off,
         detail::PatchBlobKind::Mme,
@@ -1571,7 +1585,7 @@ void append_static_group_chunk_into_blob(
     }
     const size_t off = align_up(out_code.size(), 64u);
     out_code.resize(off, 0u);
-    offsets[i] = static_cast<uint32_t>(off);
+    offsets[i] = detail::checked_narrow_u32(off, "append_static_group_chunk_into_blob");
     sizes[i] = static_cast<uint32_t>(progs[i].size());
     out_code.insert(out_code.end(), progs[i].begin(), progs[i].end());
 
@@ -1768,6 +1782,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
     std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
+    std::array<bool, detail::kStaticNumTpcCores> tpc_caches_invalidated{};
     std::array<bool, detail::kStaticNumTpcCores> tpc_prev_drained{};
     std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
     std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
@@ -2050,9 +2065,11 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                  !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
             const bool wreg_uncond =
                 !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
+            const bool need_inv = !tpc_caches_invalidated[cid] && op.tpc_params.invalidate_caches;
             build_static_tpc_qman(
                 cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
-                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
+                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], need_inv,
+                tpc_prev_drained[cid],
                 pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
                 pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
                 sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
@@ -2089,9 +2106,11 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                  !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
             const bool wreg_uncond =
                 !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
+            const bool need_inv = !tpc_caches_invalidated[cid] && op.tpc_params.invalidate_caches;
             build_static_tpc_qman(
                 cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
-                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], tpc_prev_drained[cid],
+                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], need_inv,
+                tpc_prev_drained[cid],
                 pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
                 pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
                 sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
@@ -2115,6 +2134,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             tpc_pred_loaded[cid] = true;
             tpc_loaded_pred[cid] = op.predicate.line;
             epoch_tpc_used_pred = true;
+          }
+          if (op.tpc_params.invalidate_caches) {
+            tpc_caches_invalidated[cid] = true;
           }
           tpc_has_op[cid] = true;
           tpc_prev_drained[cid] = (!op.predicate.active() && sp.signal_sob_slot >= 0);
@@ -2328,14 +2350,18 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                (last.base_line.graph_id == cur_line.graph_id &&
                 last.base_line.patch_id == cur_line.patch_id));
           if (same_slot) {
-            const int64_t diff = cur_line.is_patched()
-                                     ? (cur_line.patch_offset - last.base_line.patch_offset)
-                                     : static_cast<int64_t>(cur_line.addr - last.base_line.addr);
-            const int64_t span = static_cast<int64_t>(last.num_lines) * 256;
-            if (diff >= 0 && (diff % 256) == 0) {
+            uint64_t diff = 0ull;
+            const bool non_neg = cur_line.is_patched()
+                                     ? detail::checked_diff_i64_u64(
+                                           cur_line.patch_offset, last.base_line.patch_offset, diff)
+                                     : (cur_line.addr >= last.base_line.addr
+                                            ? ((diff = cur_line.addr - last.base_line.addr), true)
+                                            : false);
+            const uint64_t span = static_cast<uint64_t>(last.num_lines) * 256ull;
+            if (non_neg && (diff % 256ull) == 0ull) {
               if (diff < span) {
                 rec.range_idx = static_cast<uint32_t>(sub.pred_snap_ranges.size() - 1u);
-                rec.line_off = static_cast<uint32_t>(diff / 256);
+                rec.line_off = static_cast<uint32_t>(diff / 256ull);
                 continue;
               }
               if (diff == span) {
@@ -2418,6 +2444,13 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     }
 
     if (upload_to_device) {
+      const size_t runtime_ring =
+          (sub.has_tpc && tpc_patched ? aligned_ring_snap_bytes(sub.tpc_code_cpu.size()) : 0u) +
+          (sub.has_mme && mme_patched ? aligned_ring_snap_bytes(sub.mme_code_cpu.size()) : 0u);
+      if (runtime_ring > kStreamRingBytes) {
+        throw std::runtime_error(
+            "Static-CQ payload exceeds 16 MiB Stream host_shared ring buffer");
+      }
       size_t stage_sz = 0u;
       std::vector<size_t> tpc_meta_offs(sub.chunks.size(), 0u);
       std::vector<size_t> mme_meta_offs(sub.chunks.size(), 0u);
@@ -2608,6 +2641,9 @@ StaticPredSegment pack_single_static_gemm(const Device& dev, const GemmParams& p
   rec.predicate = params.predicate;
   rec.gemm_params = params;
   rec.mme_acts = build_gemm_activations(params);
+  if (rec.mme_acts.size() > kMaxGraphMmeOps) {
+    throw std::runtime_error("Single GEMM exceeds 8191 MME virtual SOB limit");
+  }
   return pack_static_pred_ops(dev, {std::move(rec)}, /*num_patch_slots=*/0u,
                               /*upload_to_device=*/false);
 }
@@ -2782,7 +2818,8 @@ struct Graph::Impl {
 
   void validate_comm_slice_arg(const CommSliceArg& arg,
                                uint32_t expected_world_size,
-                               size_t required_unit_bytes = 1u) {
+                               size_t required_unit_bytes = 1u,
+                               bool commit = true) {
     if (!arg.is_patched()) return;
     if (arg.graph_id != graph_id || arg.patch_id >= slot_kinds.size()) {
       throw std::invalid_argument(
@@ -2824,24 +2861,39 @@ struct Graph::Impl {
       a = b;
       b = t;
     }
-    sd.unit_bytes = (sd.unit_bytes / a) * required_unit_bytes;
+    const size_t q = sd.unit_bytes / a;
+    if (required_unit_bytes > std::numeric_limits<size_t>::max() / q) {
+      throw std::overflow_error("CommSliceArg required_unit_bytes LCM overflow");
+    }
+    if (commit) {
+      sd.unit_bytes = q * required_unit_bytes;
+    }
+  }
+
+  void commit_comm_slice_unit_bytes(uint32_t patch_id, size_t required_unit_bytes) {
+    if (patch_id == 0u || required_unit_bytes <= 1u) return;
+    auto& sd = comm_slice_slots[patch_id];
+    size_t a = sd.unit_bytes, b = required_unit_bytes;
+    while (b != 0u) {
+      const size_t t = a % b;
+      a = b;
+      b = t;
+    }
+    const size_t q = sd.unit_bytes / a;
+    if (required_unit_bytes > std::numeric_limits<size_t>::max() / q) {
+      throw std::overflow_error("CommSliceArg required_unit_bytes LCM overflow");
+    }
+    sd.unit_bytes = q * required_unit_bytes;
   }
 
   void mark_addr_used(const AddrRef& ref) {
     if (ref.is_patched()) patch_required[ref.patch_id] = 1u;
   }
 
-  void mark_extra_addr_bounds(const AddrRef& ref) {
+  void mark_extra_addr_bounds(const AddrRef& ref, size_t access_bytes = 0u) {
     if (!ref.is_patched()) return;
-    auto& b = extra_addr_bounds[ref.patch_id];
-    if (!b.has_targets) {
-      b.min_offset = ref.patch_offset;
-      b.max_offset = ref.patch_offset;
-      b.has_targets = true;
-    } else {
-      b.min_offset = std::min(b.min_offset, ref.patch_offset);
-      b.max_offset = std::max(b.max_offset, ref.patch_offset);
-    }
+    detail::record_slot_target_bounds(
+        extra_addr_bounds[ref.patch_id], ref.patch_offset, access_bytes);
   }
 
   void mark_srf_used(const SrfArg& srf) {
@@ -2907,9 +2959,6 @@ struct Graph::Impl {
 
   void ensure_segment_capacity(size_t need_mme, size_t need_tpc, size_t need_edma,
                                const char* where) {
-    if (!static_pred_ops.empty()) {
-      (void)seal_compute_segment();
-    }
     if (need_mme > kMaxGraphMmeOps || need_tpc > kMaxGraphTpcOps ||
         need_edma > kMaxGraphEdmaOps) {
       throw std::runtime_error(
@@ -2917,6 +2966,9 @@ struct Graph::Impl {
           std::to_string(need_mme) + "/" + std::to_string(kMaxGraphMmeOps) +
           ", tpc=" + std::to_string(need_tpc) + "/" + std::to_string(kMaxGraphTpcOps) +
           ", edma=" + std::to_string(need_edma) + "/" + std::to_string(kMaxGraphEdmaOps) + ")");
+    }
+    if (!static_pred_ops.empty()) {
+      (void)seal_compute_segment();
     }
     if (mme_ops.size() + need_mme > kMaxGraphMmeOps ||
         tpc_ops.size() + need_tpc > kMaxGraphTpcOps ||
@@ -2956,8 +3008,10 @@ struct Graph::Impl {
   }
 
   int32_t add_comm_launch_step(CommStep step) {
-    bind_or_check_device(step.device_uid,
-                         "Graph: Comm belongs to a different Device than previously recorded ops");
+    if (step.device_uid != 0u && bound_device_uid != 0u && bound_device_uid != step.device_uid) {
+      throw std::invalid_argument(
+          "Graph: Comm belongs to a different Device than previously recorded ops");
+    }
     validate_addr_ref(step.send);
     validate_addr_ref(step.recv);
     if (step.comm_slice_patch_id != 0u) {
@@ -2965,6 +3019,10 @@ struct Graph::Impl {
           slot_kinds[step.comm_slice_patch_id] != PatchSlotKind::CommSlices) {
         throw std::invalid_argument(
             "Graph: CommStep references invalid CommSlices PatchSlot");
+      }
+      if (step.required_unit_bytes == 0u) {
+        throw std::invalid_argument(
+            "Graph: CommStep required_unit_bytes must be non-zero");
       }
     }
 
@@ -2980,11 +3038,14 @@ struct Graph::Impl {
     }
     step.wait_steps = std::move(clean_waits);
 
+    bind_or_check_device(step.device_uid,
+                         "Graph: Comm belongs to a different Device than previously recorded ops");
     mark_addr_used(step.send);
     mark_addr_used(step.recv);
-    mark_extra_addr_bounds(step.send);
-    mark_extra_addr_bounds(step.recv);
+    mark_extra_addr_bounds(step.send, step.send_bytes);
+    mark_extra_addr_bounds(step.recv, step.recv_bytes);
     if (step.comm_slice_patch_id != 0u) {
+      commit_comm_slice_unit_bytes(step.comm_slice_patch_id, step.required_unit_bytes);
       patch_required[step.comm_slice_patch_id] = 1u;
     }
 
@@ -3023,6 +3084,18 @@ struct Graph::Impl {
     }
     validate_addr_ref(step.send);
     validate_addr_ref(step.recv);
+    if (step.comm_slice_patch_id != 0u) {
+      if (step.comm_slice_patch_id >= slot_kinds.size() ||
+          slot_kinds[step.comm_slice_patch_id] != PatchSlotKind::CommSlices) {
+        throw std::invalid_argument(
+            "Graph: CommStep references invalid CommSlices PatchSlot");
+      }
+    }
+    for (int32_t w : step.wait_steps) {
+      if (w < 0 || static_cast<size_t>(w) >= sealed_segments.size()) {
+        throw std::logic_error("Graph: invalid Fork predecessor step index on CommLaunch");
+      }
+    }
     (void)seal_compute_segment();
     // Preserve any pre-populated wait_steps (e.g. same-graph mixed Fork/Sequential
     // pending Comm waits on comm.stream()) AND merge compute_frontier().
@@ -3092,8 +3165,9 @@ void GraphInternalAccess::validate_addr_ref(const Graph& g, const AddrRef& ref) 
 
 void GraphInternalAccess::validate_comm_slice_arg(Graph& g, const CommSliceArg& slices,
                                                   uint32_t expected_world_size,
-                                                  size_t required_unit_bytes) {
-  g.impl_->validate_comm_slice_arg(slices, expected_world_size, required_unit_bytes);
+                                                  size_t required_unit_bytes,
+                                                  bool commit) {
+  g.impl_->validate_comm_slice_arg(slices, expected_world_size, required_unit_bytes, commit);
 }
 
 void GraphInternalAccess::add_linked_comm_self_copy(Graph& g, LinkedCommSelfCopy link) {
@@ -3315,8 +3389,8 @@ void Graph::require_disjoint(AddrRef a, size_t a_bytes, AddrRef b, size_t b_byte
     // PatchSlots required and track their offset bounds atomically in set_addr().
     impl_->mark_addr_used(a);
     impl_->mark_addr_used(b);
-    impl_->mark_extra_addr_bounds(a);
-    impl_->mark_extra_addr_bounds(b);
+    impl_->mark_extra_addr_bounds(a, a_bytes);
+    impl_->mark_extra_addr_bounds(b, b_bytes);
   }
 }
 
@@ -3393,7 +3467,6 @@ void Graph::add_gemm(const GemmParams& params) {
   impl_->validate_addr_ref(params.addr_c);
   if (params.predicate.active()) {
     impl_->validate_addr_ref(params.predicate.line);
-    require_aligned(params.predicate.line, detail::kPredicateLineMinAlign);
   }
 
   auto is_ref_128b_aligned = [&](const AddrRef& ref) -> bool {
@@ -3427,6 +3500,8 @@ void Graph::add_gemm(const GemmParams& params) {
   }
 
   if (params.predicate.active()) {
+    // Commit alignment constraint only after layout, activation count, and Interval validation.
+    require_aligned(params.predicate.line, detail::kPredicateLineMinAlign);
     if (!impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty() ||
         static_cast<size_t>(impl_->static_mme_seq) + acts.size() > 65535u) {
       (void)impl_->seal_compute_segment();
@@ -3507,7 +3582,6 @@ void Graph::add_tpc(const TpcKernel& kernel,
   for (const auto& s : params.srfs) impl_->validate_srf_arg(s);
   if (params.predicate.active()) {
     impl_->validate_addr_ref(params.predicate.line);
-    require_aligned(params.predicate.line, detail::kPredicateLineMinAlign);
   }
 
   std::array<detail::Interval, 17> reads{};
@@ -3527,6 +3601,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
   if (params.predicate.active()) {
     reads[n_reads++] =
         detail::Interval::make(params.predicate.line, detail::kPredicateLineBytes);
+    // Commit alignment constraint only after tensor descriptors and Intervals are validated.
+    require_aligned(params.predicate.line, detail::kPredicateLineMinAlign);
   }
 
   if (needs_static) {
@@ -3732,6 +3808,20 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
       detail::validate_addr_slot_bounds(ex->patch_bases[pid], ex->addr_slot_bounds[pid]);
     }
   }
+  {
+    const size_t host_snap =
+        aligned_ring_snap_bytes(ex->patched_blobs_cpu[kMme].size()) +
+        aligned_ring_snap_bytes(ex->patched_blobs_cpu[kTpc].size());
+    if (host_snap > kStreamRingBytes) {
+      throw std::runtime_error("Payload exceeds 16 MiB Stream host_shared ring buffer");
+    }
+    const size_t hbm_snap =
+        aligned_ring_snap_bytes(ex->patched_blobs_cpu[kEdma].size()) +
+        aligned_ring_snap_bytes(ex->dynamic_wds_cpu.size());
+    if (hbm_snap > kStreamHbmRingBytes) {
+      throw std::runtime_error("Payload exceeds 4 MiB Stream hbm_shared ring buffer");
+    }
+  }
   ex->alias_pairs = std::move(finalized.alias_pairs);
   ex->addr_dirty = !ex->alias_pairs.empty();
 
@@ -3896,6 +3986,20 @@ GraphExec Graph::compile(const Device& dev) const {
   }
 
   impl_->verify_fork_join_closed();
+
+  // Validate initially-bound extra_addr_bounds & addr_slot_aligns fail-fast BEFORE allocating
+  // or uploading any segment HBM or initializing lazy SyncPool slots (S6).
+  for (size_t pid = 1u; pid < impl_->slot_kinds.size(); ++pid) {
+    if (!impl_->patch_initially_bound[pid]) continue;
+    if (pid < impl_->extra_addr_bounds.size() && impl_->extra_addr_bounds[pid].has_targets) {
+      detail::validate_addr_slot_bounds(impl_->patch_initial_bases[pid],
+                                        impl_->extra_addr_bounds[pid]);
+    }
+    if (pid < impl_->addr_slot_aligns.size()) {
+      detail::validate_addr_slot_alignment(impl_->patch_initial_bases[pid],
+                                           impl_->addr_slot_aligns[pid]);
+    }
+  }
 
   const bool has_trailing_compute =
       !impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty();
@@ -4444,13 +4548,15 @@ void GraphExec::set_addr(PatchSlot slot, uint64_t new_base_addr) {
                                   self_bytes, self_src_off, self_dst_off);
     if (touches_send) {
       const uint64_t base = detail::apply_signed_offset(new_base_addr, lc.orig_send.patch_offset);
-      const uint64_t eff = detail::apply_signed_offset(base, static_cast<int64_t>(self_src_off));
+      const uint64_t eff = detail::checked_add_u64_offset(
+          base, static_cast<uint64_t>(self_src_off), "GraphExec::set_addr(linked_src)");
       validate_addr_slot_update(*impl_, lc.src_addr_patch_id, eff);
       linked_updates.push_back(StagedLinkedAddr{lc.src_addr_patch_id, eff});
     }
     if (touches_recv) {
       const uint64_t base = detail::apply_signed_offset(new_base_addr, lc.orig_recv.patch_offset);
-      const uint64_t eff = detail::apply_signed_offset(base, static_cast<int64_t>(self_dst_off));
+      const uint64_t eff = detail::checked_add_u64_offset(
+          base, static_cast<uint64_t>(self_dst_off), "GraphExec::set_addr(linked_dst)");
       validate_addr_slot_update(*impl_, lc.dst_addr_patch_id, eff);
       linked_updates.push_back(StagedLinkedAddr{lc.dst_addr_patch_id, eff});
     }
@@ -4576,13 +4682,15 @@ void GraphExec::set_comm_slices(PatchSlot slot,
     st.self_bytes = self_bytes;
     if (lc.src_addr_patch_id != 0u && addr_ref_is_bound(lc.orig_send, impl_->patch_bound)) {
       const uint64_t base = resolve_addr_ref_current(lc.orig_send, impl_->patch_bases);
-      st.src_addr = detail::apply_signed_offset(base, static_cast<int64_t>(self_src_off));
+      st.src_addr = detail::checked_add_u64_offset(
+          base, static_cast<uint64_t>(self_src_off), "GraphExec::set_comm_slices(linked_src)");
       validate_addr_slot_update(*impl_, lc.src_addr_patch_id, st.src_addr);
       st.src_addr_pid = lc.src_addr_patch_id;
     }
     if (lc.dst_addr_patch_id != 0u && addr_ref_is_bound(lc.orig_recv, impl_->patch_bound)) {
       const uint64_t base = resolve_addr_ref_current(lc.orig_recv, impl_->patch_bases);
-      st.dst_addr = detail::apply_signed_offset(base, static_cast<int64_t>(self_dst_off));
+      st.dst_addr = detail::checked_add_u64_offset(
+          base, static_cast<uint64_t>(self_dst_off), "GraphExec::set_comm_slices(linked_dst)");
       validate_addr_slot_update(*impl_, lc.dst_addr_patch_id, st.dst_addr);
       st.dst_addr_pid = lc.dst_addr_patch_id;
     }

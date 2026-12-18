@@ -249,6 +249,40 @@ inline uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
   return base + pos;
 }
 
+inline uint64_t checked_add_u64_offset(uint64_t base, uint64_t delta, const char* what) {
+  if (base > std::numeric_limits<uint64_t>::max() - delta) {
+    throw std::overflow_error(std::string(what ? what : "checked_add_u64_offset") +
+                              ": unsigned 64-bit address offset overflow");
+  }
+  return base + delta;
+}
+
+inline int64_t checked_add_u64_to_i64(int64_t base_off, uint64_t delta, const char* what) {
+  const uint64_t room = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+                        static_cast<uint64_t>(base_off);
+  if (delta > room) {
+    throw std::overflow_error(std::string(what ? what : "checked_add_u64_to_i64") +
+                              ": signed 64-bit patch offset overflow");
+  }
+  return static_cast<int64_t>(static_cast<uint64_t>(base_off) + delta);
+}
+
+// Returns true iff `hi >= lo`, storing the exact unsigned distance `hi - lo` with zero UB
+// even when `lo == INT64_MIN` and `hi == INT64_MAX`.
+inline bool checked_diff_i64_u64(int64_t hi, int64_t lo, uint64_t& diff_out) noexcept {
+  if (hi < lo) return false;
+  diff_out = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  return true;
+}
+
+inline uint32_t checked_narrow_u32(size_t v, const char* what) {
+  if (v > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::overflow_error(std::string(what ? what : "checked_narrow_u32") +
+                              ": value exceeds 32-bit unsigned range");
+  }
+  return static_cast<uint32_t>(v);
+}
+
 inline void normalize_signed_plus_span(int64_t offset, uint64_t extra,
                                        int64_t& out_i64, uint64_t& out_extra) noexcept {
   const uint64_t room = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
@@ -265,6 +299,29 @@ inline void normalize_signed_plus_span(int64_t offset, uint64_t extra,
 inline bool normalized_end_greater(int64_t a_i64, uint64_t a_extra,
                                    int64_t b_i64, uint64_t b_extra) noexcept {
   return (a_i64 != b_i64) ? (a_i64 > b_i64) : (a_extra > b_extra);
+}
+
+inline void record_slot_target_bounds(SlotOffsetBounds& b,
+                                      int64_t offset,
+                                      size_t access_bytes) noexcept {
+  const uint64_t tail = (access_bytes > 0u) ? static_cast<uint64_t>(access_bytes - 1u) : 0ull;
+  int64_t end_i64 = 0;
+  uint64_t end_extra = 0;
+  normalize_signed_plus_span(offset, tail, end_i64, end_extra);
+  if (!b.has_targets) {
+    b.has_targets = true;
+    b.min_offset = offset;
+    b.max_offset = offset;
+    b.max_end_i64 = end_i64;
+    b.max_end_extra = end_extra;
+  } else {
+    if (offset < b.min_offset) b.min_offset = offset;
+    if (offset > b.max_offset) b.max_offset = offset;
+    if (normalized_end_greater(end_i64, end_extra, b.max_end_i64, b.max_end_extra)) {
+      b.max_end_i64 = end_i64;
+      b.max_end_extra = end_extra;
+    }
+  }
 }
 
 inline void record_edma_span(SlotOffsetBounds& b, int64_t offset, size_t access_bytes) noexcept {
