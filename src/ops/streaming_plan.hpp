@@ -315,12 +315,15 @@ struct PagedScorePlan {
   size_t sram_bytes = 0;
 };
 
+// Geometric factor-4 active-row MME bucket ladder (shared with paged_score_pred_prep.c):
+// {1, 4, 16, 64, ..., bc} bounds active-row padding <= 4x (keeping bucket 1 exact for
+// single-long-row tails) while cutting predicated MME ops ~40% vs factor-2 at high batch.
 inline uint32_t fill_paged_score_buckets(uint32_t bc, uint32_t out_buckets[10]) noexcept {
   uint32_t nb = 0u;
   uint32_t b = 1u;
   while (b < bc && nb < 9u) {
     out_buckets[nb++] = b;
-    b <<= 1u;
+    b <<= 2u;
   }
   out_buckets[nb++] = bc;
   return nb;
@@ -414,7 +417,7 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     const uint32_t tk = units * unit_cols;
     const uint32_t num_tiles = streaming_div_ceil(max_cols, tk);
     const uint32_t num_slots = (num_tiles >= 2u) ? req_slots : 1u;
-    // Active-row compaction + mutually exclusive power-of-2 MME buckets activate whenever
+    // Active-row compaction + mutually exclusive factor-4 MME buckets activate whenever
     // dynamic row lengths are present with multi-row chunks (bc in [2, 256]).
     const bool use_compact = has_row_lens && (bc > 1u) && (bc <= 256u);
     uint32_t buckets[10]{};
@@ -507,26 +510,55 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     return false;
   };
 
-  // Start with full batch; halve `batch_chunk` only if 1-slot minimal tile exceeds SRAM.
+  // Start with full batch; return immediately for 2-slot plans with <= 24 tiles (or any
+  // static-length plan). When dynamic-length capture exceeds 24 predicated tiles, search
+  // batch_chunk halvings to minimize total emitted predicated ops (preventing small-tile,
+  // high-bucket QMAN skip & compile-time explosions at large batch x max_cols, e.g. 128 x 1M).
+  auto total_pred_ops = [&](const PagedScorePlan& cand) -> uint64_t {
+    const uint64_t n_chk = streaming_div_ceil(batch, cand.batch_chunk);
+    const uint64_t mme_pt = cand.use_compact ? cand.num_buckets : 1u;
+    const uint64_t tpc_pt = (cand.max_compact_merge_rows > 0u || cand.num_splits > 1u) ? 3u : 2u;
+    return n_chk * (3ull + static_cast<uint64_t>(cand.num_tiles) * (mme_pt + tpc_pt));
+  };
+  bool have_best = false;
+  PagedScorePlan best_dyn{};
+  uint64_t best_ops = UINT64_MAX;
   for (uint32_t bc = batch; bc >= 1u;) {
     PagedScorePlan plan2{};
     const bool ok2 = best_units_for(bc, 2u, plan2);
-    if (ok2 && (!has_row_lens || plan2.num_tiles <= 24u)) {
+    if (ok2 && (!has_row_lens || (!have_best && plan2.num_tiles <= 24u))) {
       return plan2;
     }
     PagedScorePlan plan1{};
     const bool ok1 = best_units_for(bc, 1u, plan1);
-    if (ok1) {
-      // For dynamic-length single-graph capture, prefer 1-slot larger tile_k when 2-slot
-      // would exceed 24 predicated tiles (halving QMAN skip overhead on short contexts).
-      if (ok2 && plan2.num_tiles <= plan1.num_tiles) return plan2;
-      return plan1;
+    if (!has_row_lens) {
+      if (ok1) return plan1;
+    } else {
+      PagedScorePlan pick{};
+      bool ok = false;
+      if (ok1 && ok2 && plan2.num_tiles <= plan1.num_tiles) {
+        pick = plan2;
+        ok = true;
+      } else if (ok1) {
+        pick = plan1;
+        ok = true;
+      } else if (ok2) {
+        pick = plan2;
+        ok = true;
+      }
+      if (ok) {
+        const uint64_t ops = total_pred_ops(pick);
+        if (!have_best || ops < best_ops) {
+          have_best = true;
+          best_dyn = pick;
+          best_ops = ops;
+        }
+      }
     }
-    if (ok2) return plan2;
     if (bc == 1u) break;
     bc = std::max<uint32_t>(1u, bc / 2u);
   }
-  return p;
+  return have_best ? best_dyn : p;
 }
 
 }  // namespace gaudirt::ops::detail

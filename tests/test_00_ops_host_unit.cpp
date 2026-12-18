@@ -2266,13 +2266,24 @@ void test_streaming_plans() {
           "B=1 128K picks 32K double-buffered tiles (4 tiles, 24 splits, 1 pred line)");
 
     // B=16 128K dynamic: switches to 1-slot larger tile_k (<= 20 tiles) with active-row
-    // compaction + 5 mutually exclusive MME buckets {1,2,4,8,16} and O(batch * k) online Top-K SRAM.
+    // compaction + 3 factor-4 mutually exclusive MME buckets {1,4,16}.
     const auto m16 = plan_paged_score_topk(
         16u, 32u, 128u, 131072u, 512u, 0u, 0u, true, true, 48u * mib);
     CHECK(m16.supported && m16.use_compact && m16.batch_chunk == 16u && m16.num_tiles <= 20u &&
-              m16.num_buckets == 5u && m16.b_buckets[0] == 1u && m16.b_buckets[4] == 16u &&
+              m16.num_buckets == 3u && m16.b_buckets[0] == 1u && m16.b_buckets[1] == 4u &&
+              m16.b_buckets[2] == 16u &&
               m16.num_splits == 1u && m16.num_pred_lines <= 12u && m16.sram_bytes <= 48u * mib,
-          "B=16 128K dynamic uses compacted 5-bucket MME plan <= 20 tiles in 48 MiB SRAM");
+          "B=16 128K dynamic uses compacted 3-bucket MME plan <= 20 tiles in 48 MiB SRAM");
+
+    // B=128 1M dynamic (block_size=8): micro-batches to minimize predicated MME/TPC ops
+    // instead of emitting 2048 tiles x 8 buckets = 16384 predicated MME ops.
+    const auto m128 = plan_paged_score_topk(
+        128u, 32u, 128u, 1048576u, 512u, 8u, 131072u, true, true, 48u * mib);
+    const uint32_t m128_chunks = (128u + m128.batch_chunk - 1u) / m128.batch_chunk;
+    CHECK(m128.supported && m128.use_compact && m128.batch_chunk < 128u &&
+              m128_chunks * m128.num_tiles * m128.num_buckets <= 3500u &&
+              m128.sram_bytes <= 48u * mib,
+          "B=128 1M dynamic micro-batches to keep total predicated MME ops <= 3500");
 
     // B=16 16K bounded: 2-slot double-buffered (<= 6 tiles).
     const auto m16k = plan_paged_score_topk(

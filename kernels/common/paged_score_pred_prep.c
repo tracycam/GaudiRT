@@ -65,9 +65,10 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
   if (use_compact != 0) {
     int nb = 0;
     int bv = 1;
+    // Must match streaming_plan.hpp::fill_paged_score_buckets() (factor-4 ladder).
     while (bv < batch && nb < 9) {
       b_buckets[nb++] = bv;
-      bv <<= 1;
+      bv <<= 2;
     }
     b_buckets[nb++] = batch;
 

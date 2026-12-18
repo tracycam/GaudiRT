@@ -1700,7 +1700,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
           stream.gemm(gp);
           return;
         }
-        // Mutually exclusive power-of-2 MME geometry buckets: only the smallest bucket
+        // Mutually exclusive factor-4 MME geometry buckets: only the smallest bucket
         // >= active_b(t) executes on hardware; inactive buckets drop in ~2 QMAN cycles.
         for (uint32_t bi = 0u; bi < cur_num_buckets; ++bi) {
           GemmParams gp{};
