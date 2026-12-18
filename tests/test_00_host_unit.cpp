@@ -5105,6 +5105,195 @@ int main() {
     std::printf("  PASS [28]: Step 2 G4 checked offset arithmetic & slot target bounds\n");
   }
 
+  // [29] Step 3 M1-M4 profiler accounting, honesty, PatchedWorkPlan, FP16, RTR, null gating.
+  {
+    using namespace detail;
+    auto near_eq = [](double a, double b, double tol = 1e-2) {
+      return std::fabs(a - b) <= tol;
+    };
+    constexpr uint64_t kSb = 0x10000000ull;
+    constexpr uint64_t kSs = 48ull * 1024ull * 1024ull;
+    constexpr uint64_t kHb = 0x1000000000ull;
+
+    // N3-12: dtype_size_or_zero & noexcept compute_gemm_work on unknown dtype / overflow.
+    CHECK(dtype_size_or_zero(static_cast<DType>(99)) == 0u);
+    {
+      GemmParams g_bad{};
+      g_bad.M = 16; g_bad.N = 16; g_bad.K = 16;
+      g_bad.dtype_in = DType::FP32; g_bad.dtype_out = DType::FP32;
+      const HwWorkMetrics wb = compute_gemm_work(g_bad, kSb, kSs);
+      CHECK(wb.unknown_dtype_mme_ops == 1u && wb.bf16_flops == 0ull);
+      GemmParams g_ovf{};
+      g_ovf.M = UINT32_MAX; g_ovf.N = UINT32_MAX; g_ovf.K = UINT32_MAX;
+      g_ovf.dtype_in = DType::BF16; g_ovf.dtype_out = DType::BF16;
+      const HwWorkMetrics wo = compute_gemm_work(g_ovf, kSb, kSs);
+      CHECK(wo.unknown_dtype_mme_ops == 1u && wo.bf16_flops == 0ull);
+    }
+
+    // S3-07: FP16 split from BF16.
+    {
+      GemmParams g_f16{};
+      g_f16.M = 64; g_f16.N = 64; g_f16.K = 64;
+      g_f16.dtype_in = DType::FP16; g_f16.dtype_out = DType::FP16;
+      g_f16.addr_a = AddrRef(kHb); g_f16.addr_b = AddrRef(kHb + 0x10000ull); g_f16.addr_c = AddrRef(kHb + 0x20000ull);
+      const HwWorkMetrics wf = compute_gemm_work(g_f16, kSb, kSs);
+      CHECK(wf.fp16_flops == 2ull * 64ull * 64ull * 64ull);
+      CHECK(wf.bf16_flops == 0ull && wf.fp8_flops == 0ull);
+    }
+
+    // S3-08: stride-0 broadcast does not multiply HBM bytes or wrap uint64_t.
+    {
+      const TensorDesc td_bc = make_strided_tensor_desc(
+          AddrRef(kHb), DType::FP32, Access::Read, {64u, 1000000u}, {1u, 0u});
+      CHECK(compute_tpc_hbm_bytes({td_bc}, kSb, kSs) == 256ull);
+      const TensorDesc td_huge = make_strided_tensor_desc(
+          AddrRef(kHb), DType::FP32, Access::Read,
+          {1u << 24, 1u << 24, 1u << 24}, {0u, 0u, 0u});
+      CHECK(compute_tpc_hbm_bytes({td_huge}, kSb, kSs) == 4ull);
+    }
+
+    // N3-06: in-place Read + ReadWrite deduplication (2x instead of 3x).
+    {
+      const std::vector<TensorDesc> inp = {
+          make_contiguous_tensor_desc(AddrRef(kHb), DType::BF16, Access::Read, {1024u}),
+          make_contiguous_tensor_desc(AddrRef(kHb), DType::BF16, Access::ReadWrite, {1024u}),
+      };
+      CHECK(compute_tpc_hbm_bytes(inp, kSb, kSs) == 4096ull);
+      const std::vector<TensorDesc> oop = {
+          make_contiguous_tensor_desc(AddrRef(kHb), DType::BF16, Access::Read, {1024u}),
+          make_contiguous_tensor_desc(AddrRef(kHb + 8192ull), DType::BF16, Access::ReadWrite, {1024u}),
+      };
+      CHECK(compute_tpc_hbm_bytes(oop, kSb, kSs) == 6144ull);
+    }
+
+    // S3-01: PatchedWorkPlan launch-time SRAM/HBM resolution (incl. DynamicUnknown -> known).
+    {
+      HwWorkMetrics base{};
+      PatchedWorkPlan plan{};
+      base.mme_hbm_bytes = 3000ull;
+      base.known_hbm_ops = 1u;
+      plan.flat_terms.push_back(PatchedHbmTerm{1u, 0, 1000ull, HbmEngine::Mme, false});
+      plan.flat_terms.push_back(PatchedHbmTerm{2u, 0, 2000ull, HbmEngine::Mme, false});
+      const std::vector<TensorDesc> pt_tds = {
+          make_contiguous_tensor_desc(AddrRef(0ull, 1u, 3u, 0ll), DType::FP32, Access::Read, {1024u})
+              .with_dynamic_unknown_bytes(),
+          make_contiguous_tensor_desc(AddrRef(kHb), DType::FP32, Access::Write, {64u}),
+      };
+      record_tpc_hbm_work(pt_tds, kSb, kSs, base, &plan);
+      const std::vector<uint64_t> pb_hbm{0ull, kHb, kHb + 4096ull, kHb + 8192ull};
+      const HwWorkMetrics r_hbm = resolve_graph_work(base, plan, pb_hbm, kSb, kSs);
+      CHECK(r_hbm.mme_hbm_bytes == 3000ull && r_hbm.unknown_hbm_ops == 1u && r_hbm.known_hbm_ops == 1u);
+      const std::vector<uint64_t> pb_sram{0ull, kSb, kHb + 4096ull, kSb + 8192ull};
+      const HwWorkMetrics r_sram = resolve_graph_work(base, plan, pb_sram, kSb, kSs);
+      CHECK(r_sram.mme_hbm_bytes == 2000ull && r_sram.unknown_hbm_ops == 0u &&
+            r_sram.known_hbm_ops == 2u && r_sram.tpc_hbm_bytes == 256ull);
+    }
+
+    // S3-09, S3-10, S3-11, S3-12, S3-13, N3-07, N3-08, N3-09, N3-11, N3-13, N3-15, N3-16.
+    {
+      // Empty report JSON null gating & no active_pct.
+      const std::string je = format_prof_report_json(ProfReport{});
+      CHECK(je.find("\"bubble_pct\": null") != std::string::npos);
+      CHECK(je.find("\"achieved_tflops\": null") != std::string::npos);
+      CHECK(je.find("\"effective_hbm_gbps\": null") != std::string::npos);
+      CHECK(je.find("\"physical_overlap_pct\": null") != std::string::npos);
+      CHECK(je.find("\"nic_physical_tx_gbs\": null") != std::string::npos);
+      CHECK(je.find("\"active_pct\"") == std::string::npos);
+
+      // S3-12 union span + N3-11 comm_fork_host_ns==0 + mid-submit clip.
+      std::vector<ProfSubmitInput> subs(3);
+      subs[0].host_submit_ns = 1'000'000ull; subs[0].hw_end_ns = 3'000'000ull; subs[0].hw_ts_resolved = true;
+      subs[0].tpc_ops = 1u; subs[0].work.known_hbm_ops = 1u; subs[0].work.tpc_hbm_bytes = 1024ull;
+      subs[1].host_submit_ns = 2'000'000ull; subs[1].hw_end_ns = 4'000'000ull; subs[1].hw_ts_resolved = true;
+      subs[1].is_comm = true; subs[1].comm_bytes = 1000ull; subs[1].comm_has_fork = true;
+      subs[1].comm_fork_submit_idx = -1; subs[1].comm_fork_host_ns = 2'500'000ull;  // clips [2.5, 3.0] = 0.5 ms
+      subs[2].host_submit_ns = 3'000'000ull; subs[2].hw_end_ns = 5'000'000ull; subs[2].hw_ts_resolved = true;
+      subs[2].is_comm = true; subs[2].comm_bytes = 2000ull; subs[2].comm_has_fork = true;
+      subs[2].comm_fork_submit_idx = -1; subs[2].comm_fork_host_ns = 0ull;  // invalid -> serial [4, 5] = 1 ms
+      const ProfReport rs = analyze_prof_timeline({}, subs, 0u, 0u);
+      CHECK(near_eq(rs.roofline.overlap_compute_window_ms, 0.5));
+      CHECK(near_eq(rs.roofline.fork_to_join_span_ms, 2.5));  // [2.5, 4.0] U [4.0, 5.0] = 2.5 ms
+      CHECK(rs.roofline.overlapped_comm_count == 1u && rs.roofline.serial_comm_count == 1u);
+
+      // S3-13 RTR split + N3-15 RX-only excluded from TX BW denominator.
+      ProfCommHwIntervalInput iv_tx{};
+      iv_tx.hw_start_ns = 1'000'000ull; iv_tx.hw_rtr_end_ns = 3'000'000ull; iv_tx.hw_end_ns = 4'000'000ull;
+      iv_tx.tx_bytes = 10'000'000ull; iv_tx.has_rtr = true; iv_tx.resolved = true;
+      ProfCommHwIntervalInput iv_rx{};
+      iv_rx.hw_start_ns = 5'000'000ull; iv_rx.hw_end_ns = 7'000'000ull;
+      iv_rx.tx_bytes = 0ull; iv_rx.has_rtr = false; iv_rx.resolved = true;
+      const ProfReport rr = analyze_prof_timeline({}, {}, 0u, 0u, {iv_tx, iv_rx});
+      CHECK(near_eq(rr.roofline.comm_rtr_wait_ms, 2.0));
+      CHECK(near_eq(rr.roofline.nic_physical_active_ms, 3.0));     // 1 ms TX + 2 ms RX
+      CHECK(near_eq(rr.roofline.nic_physical_tx_active_ms, 1.0));  // 1 ms TX only
+      CHECK(near_eq(rr.roofline.nic_physical_tx_gbs, 10.0));       // 10 MB / 1 ms
+
+      // S3-11 inverted NIC & backward Compute TS -> timing_complete == false.
+      ProfCommHwIntervalInput iv_inv{};
+      iv_inv.hw_start_ns = 2'000'000ull; iv_inv.hw_end_ns = 1'000'000ull;
+      iv_inv.tx_bytes = 1000ull; iv_inv.resolved = true;
+      const ProfReport ri = analyze_prof_timeline({}, {}, 0u, 0u, {iv_inv});
+      CHECK(!ri.timing_complete && ri.non_monotonic_hw_ts == 1u && ri.unresolved_hw_ts == 1u);
+
+      // N3-08 distinct graph_id + N3-09 overhead isolation + S3-09/N3-13 scope comm & incl work.
+      std::vector<ProfScopeInput> scs(2);
+      scs[0].name = "outer"; scs[0].category = ProfCategory::Graph; scs[0].parent_idx = -1;
+      scs[1].name = "inner"; scs[1].category = ProfCategory::Comm; scs[1].parent_idx = 0;
+      std::vector<ProfSubmitInput> s2(3);
+      s2[0].host_submit_ns = 1'000'000ull; s2[0].hw_end_ns = 2'000'000ull; s2[0].hw_ts_resolved = true;
+      s2[0].leaf_scope_idx = 1; s2[0].mme_ops = 1u; s2[0].graph_id = 10u; s2[0].graph_step_idx = 1;
+      s2[0].work.bf16_flops = 432'000'000'000ull; s2[0].work.known_mme_ops = 1u; s2[0].work.known_hbm_ops = 1u;
+      s2[1].host_submit_ns = 1'500'000ull; s2[1].hw_end_ns = 2'500'000ull; s2[1].hw_ts_resolved = true;
+      s2[1].is_profiler_overhead = true;  // 0.5 ms overhead -> NOT charged to s2[2]!
+      s2[2].host_submit_ns = 2'000'000ull; s2[2].hw_end_ns = 3'500'000ull; s2[2].hw_ts_resolved = true;
+      s2[2].leaf_scope_idx = 1; s2[2].is_comm = true; s2[2].comm_bytes = 8192ull;
+      s2[2].graph_id = 20u; s2[2].graph_step_idx = 1;
+      const ProfReport rm = analyze_prof_timeline(scs, s2, 0u, 2u);
+      CHECK(rm.total_dispatches == 2u && rm.profiler_overhead_dispatches == 1u);
+      CHECK(rm.profiler_overhead_ns == 500'000ull && rm.total_active_ns == 2'000'000ull);
+      CHECK(rm.graph_steps.size() == 2u && rm.graph_steps[0].graph_id == 10u && rm.graph_steps[1].graph_id == 20u);
+      CHECK(!rm.graph_steps[0].is_comm && rm.graph_steps[1].is_comm);
+      bool saw_outer = false, saw_inner = false;
+      for (const auto& sc : rm.scopes) {
+        if (sc.name == "inner") { saw_inner = true; CHECK(sc.comm_bytes == 8192ull); }
+        if (sc.name == "outer") { saw_outer = true; CHECK(sc.incl_comm_bytes == 8192ull && sc.incl_flops == 432'000'000'000ull); }
+      }
+      CHECK(saw_outer && saw_inner);
+
+      // S3-10 pure-TPC in Graph scope + DynamicUnknown TPC -> effective_hbm_gbps null.
+      ProfSubmitInput st1{};
+      st1.host_submit_ns = 1'000'000ull; st1.hw_end_ns = 2'000'000ull; st1.hw_ts_resolved = true;
+      st1.leaf_scope_idx = 0; st1.tpc_ops = 1u; st1.work.tpc_hbm_bytes = 1'000'000'000ull; st1.work.known_hbm_ops = 1u;
+      ProfSubmitInput st2{};
+      st2.host_submit_ns = 2'000'000ull; st2.hw_end_ns = 5'000'000ull; st2.hw_ts_resolved = true;
+      st2.tpc_ops = 1u; st2.work.unknown_hbm_ops = 1u;
+      const ProfReport rt = analyze_prof_timeline(scs, {st1, st2}, 0u, 0u);
+      CHECK(near_eq(rt.roofline.pure_tpc_known_hw_ms, 1.0));
+      CHECK(rt.roofline.pure_tpc_known_hbm_bytes == 1'000'000'000ull);
+      CHECK(format_prof_report_json(rt).find("\"effective_hbm_gbps\": null") != std::string::npos);
+
+      // N3-16 unaccounted MME dispatch (has_work == false).
+      ProfSubmitInput su{};
+      su.host_submit_ns = 1'000'000ull; su.hw_end_ns = 2'000'000ull; su.hw_ts_resolved = true;
+      su.mme_ops = 1u; su.has_work = false;
+      const ProfReport ru = analyze_prof_timeline({}, {su}, 0u, 0u);
+      CHECK(ru.unaccounted_mme_dispatches == 1u && !ru.roofline.mme_flops_accounting_complete);
+    }
+
+    // N3-14: locale-independent JSON formatting.
+    try {
+      const std::locale prev = std::locale::global(std::locale("de_DE.UTF-8"));
+      ProfSubmitInput sl{};
+      sl.host_submit_ns = 1'000'000ull; sl.hw_end_ns = 2'500'000ull; sl.hw_ts_resolved = true;
+      const std::string jl = format_prof_report_json(analyze_prof_timeline({}, {sl}, 0u, 0u));
+      std::locale::global(prev);
+      CHECK(jl.find("\"device_active_ms\": 1.5000") != std::string::npos);
+    } catch (const std::runtime_error&) {
+      // Locale not installed in container; std::locale::classic() still enforced.
+    }
+    std::printf("  PASS [29]: Step 3 M1-M4 profiler math, PatchedWorkPlan, FP16, RTR, scope & null-gating\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
   return 0;
 }

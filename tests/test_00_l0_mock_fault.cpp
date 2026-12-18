@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real-production LD_PRELOAD fault-injection suite covering L0 & C-ABI contract
-// counterexamples CE1-CE11 against the UNMODIFIED libgaudirt.so and libgaudirt_c.so
+// counterexamples CE1-CE16 against the UNMODIFIED libgaudirt.so and libgaudirt_c.so
 // (zero test-only production branches).
 // Run via CTest with LD_PRELOAD=$<TARGET_FILE:gaudirt_test_mock_scal>.
 #include "gaudirt/c_api.h"
@@ -1337,6 +1337,166 @@ int main() {
     std::printf("  PASS [CE11]: Step 2 G4/G5 (S4, S6 0-alloc, N4 wraparound, S11 sync-in-capture)\n");
   }
 
-  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 11 COUNTEREXAMPLES) ===\n");
+  // =========================================================================
+  // CE12: Step 3 M1 ctor validation, single-active-profiler, ts_pool fail-fast & mmap handle retain.
+  // =========================================================================
+  {
+    api.reset();
+    auto dev = Device::open(kFakeMod);
+    auto dev2 = Device::open(kFakeMod);
+    auto st = dev->create_stream(StreamKind::Compute, 0u);
+    auto tx = dev->create_stream(StreamKind::DmaH2D, 0u);
+    auto st2 = dev2->create_stream(StreamKind::Compute, 0u);
+
+    CHECK(throws_any([&] { StreamProfiler bad(*dev, tx); }));
+    CHECK(throws_any([&] { StreamProfiler bad(*dev, st2); }));
+    CHECK(throws_any([&] { StreamProfiler bad(*dev, st, 17u * 1024u * 1024u); }));
+
+    // alloc failure throws & leaves enabled=false.
+    StreamProfiler prof(*dev, st, 128u);
+    ctrl->fail_ts_alloc_after = 0;
+    CHECK(throws_any([&] { prof.set_enabled(true); }));
+    CHECK(!prof.is_enabled());
+    const uint32_t allocs_after_fail = ctrl->ts_alloc_calls;
+    CHECK(allocs_after_fail == 1u);
+
+    // mmap failure retains handle so retry does NOT re-call hlthunk_allocate_timestamp_elements.
+    ctrl->fail_ts_mmap_once = 1;
+    CHECK(throws_any([&] { prof.set_enabled(true); }));
+    CHECK(!prof.is_enabled());
+    CHECK(ctrl->ts_alloc_calls == allocs_after_fail + 1u);
+    CHECK(throws_any([&] { prof.set_enabled(true); }));
+    CHECK(ctrl->ts_alloc_calls == allocs_after_fail + 1u);  // Handle retained, zero second alloc!
+
+    // Fresh device: single-active-profiler guard.
+    { Stream drop = std::move(st2); }
+    dev2->close();
+    dev2.reset();
+    { Stream drop = std::move(tx); }
+    { Stream drop = std::move(st); }
+    prof.reset();
+    // Wait: destroy prof & dev in nested scope.
+    dev2 = Device::open(kFakeMod);
+    auto c0 = dev2->create_stream(StreamKind::Compute, 0u);
+    auto c1 = dev2->create_stream(StreamKind::Compute, 1u);
+    StreamProfiler p0(*dev2, c0, 128u);
+    StreamProfiler p1(*dev2, c1, 128u);
+    p0.set_enabled(true);
+    CHECK(p0.is_enabled());
+    CHECK(throws_any([&] { p1.set_enabled(true); }));
+    CHECK(!p1.is_enabled());
+    p0.set_enabled(false);
+    p1.set_enabled(true);
+    CHECK(p1.is_enabled());
+    p1.set_enabled(false);
+    std::printf("  PASS [CE12]: Step 3 M1 ctor guards, fail-fast ts_pool, mmap retain & single-active profiler\n");
+  }
+
+  // =========================================================================
+  // CE13: Step 3 M1 post-Stream-destroy UAF guard (N3-01) & 8x cached ts_pool reuse (S3-02).
+  // =========================================================================
+  {
+    api.reset();
+    auto dev = Device::open(kFakeMod);
+    auto ba = dev->alloc_hbm(4096u, 256u);
+    auto bb = dev->alloc_hbm(4096u, 256u);
+    {
+      auto st = std::make_unique<Stream>(dev->create_stream(StreamKind::Compute, 0u));
+      for (int iter = 0; iter < 8; ++iter) {
+        StreamProfiler p(*dev, *st, 128u);
+        p.set_enabled(true);
+        st->edma_copy(bb.addr(), ba.addr(), 256u);
+        const std::string js = p.export_json();
+        CHECK(js.find("\"total_dispatches\": 1") != std::string::npos);
+      }
+      CHECK(ctrl->ts_alloc_calls == 1u);  // Single cached ts_pool reused across all 8 cycles!
+
+      auto prof = std::make_unique<StreamProfiler>(*dev, *st, 128u);
+      prof->set_enabled(true);
+      const uint64_t h = prof->scope_begin("live_scope");
+      CHECK(h != 0ull);
+      st->edma_copy(bb.addr(), ba.addr(), 256u);
+      st->sync();
+      st.reset();  // Destroy Stream while StreamProfiler is alive and enabled!
+      prof->scope_end(h);
+      CHECK(prof->scope_begin("after_destroy") == 0ull);
+      const std::string js = prof->export_json();
+      CHECK(js.find("\"total_dispatches\": 1") != std::string::npos);
+      prof->reset();
+      prof->set_enabled(false);
+      prof->set_enabled(true);
+      CHECK(!prof->is_enabled());
+      prof.reset();
+    }
+    ba = Buffer{};
+    bb = Buffer{};
+    dev->close();
+    std::printf("  PASS [CE13]: Step 3 M1 post-Stream-destroy UAF guard & 8x cached ts_pool reuse\n");
+  }
+
+  // =========================================================================
+  // CE14: Step 3 M4 inverted Compute HW TS (S3-11) & empty/duplicate Comm scope (N3-03).
+  // =========================================================================
+  {
+    api.reset();
+    auto dev = Device::open(kFakeMod);
+    auto ba = dev->alloc_hbm(4096u, 256u);
+    auto bb = dev->alloc_hbm(4096u, 256u);
+    {
+      auto st = dev->create_stream(StreamKind::Compute, 0u);
+      StreamProfiler p(*dev, st, 128u);
+      p.set_enabled(true);
+      // Empty Comm scope + duplicate scope_end must emit 0 spurious dispatches (N3-03).
+      const uint64_t hc = p.scope_begin("fake_comm", ProfCategory::Comm, 0u, 0u, 4096u);
+      p.scope_end(hc);
+      p.scope_end(hc);
+      const std::string jc = p.export_json();
+      CHECK(jc.find("\"total_dispatches\": 0") != std::string::npos);
+      CHECK(jc.find("\"total_comm_bytes\": 0") != std::string::npos);
+
+      // Inverted Compute HW timestamps -> timing_complete: false & non_monotonic >= 1.
+      p.reset();
+      ctrl->ts_override_vals[0] = 9'000'000'000'000'000ULL;
+      ctrl->ts_override_vals[1] = 8'000'000'000'000'000ULL;
+      ctrl->ts_override_count = 2u;
+      ctrl->ts_override_next = 0u;
+      st.edma_copy(bb.addr(), ba.addr(), 256u);
+      st.edma_copy(bb.addr(), ba.addr(), 256u);
+      const std::string ji = p.export_json();
+      CHECK(ji.find("\"timing_complete\": false") != std::string::npos);
+      CHECK(ji.find("\"hw_timestamps_non_monotonic\": 1") != std::string::npos);
+      CHECK(ji.find("\"device_active_ms\": null") != std::string::npos);
+    }
+    ba = Buffer{};
+    bb = Buffer{};
+    dev->close();
+    std::printf("  PASS [CE14]: Step 3 M4 inverted Compute TS & zero spurious Comm scope barrier\n");
+  }
+
+  // =========================================================================
+  // CE15 & CE16: C-ABI empty JSON schema parity (N3-07) & set_enabled fail-fast mirror (N3-16).
+  // =========================================================================
+  {
+    api.reset();
+    grt_context_t* ctx = nullptr;
+    CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+    char* raw = nullptr;
+    CHECK(grt_profiler_export_json(ctx, &raw) == GRT_OK && raw != nullptr);
+    const std::string js(raw);
+    grt_profiler_free_string(raw);
+    CHECK(js == StreamProfiler::empty_report_json());
+    CHECK(js.find("\"roofline\":") != std::string::npos);
+    CHECK(js.find("\"bubble_pct\": null") != std::string::npos);
+
+    ctrl->fail_ts_alloc_after = 0;
+    CHECK(grt_profiler_set_enabled(ctx, 1u) == GRT_ERR_RUNTIME);
+    CHECK(grt_profiler_is_enabled(ctx) == 0);
+    uint32_t cs = 0u;
+    CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+    CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    std::printf("  PASS [CE15-16]: C-ABI empty JSON schema parity & set_enabled fail-fast mirror\n");
+  }
+
+  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 16 COUNTEREXAMPLES) ===\n");
   return 0;
 }

@@ -908,6 +908,102 @@ int main(int argc, char** argv) {
     std::printf("[Test 6] Dual-stream compute0 || compute1 (Static||Static, Dyn||Dyn, Dyn||Static, 2-thread) PASS\n");
   }
 
+  // =========================================================================
+  // Test 7: Step 2 S1/N1 silicon regression — same-core T0(uncond)->T1(pred=0,signaled)->T2(uncond)
+  //         and cross-domain alias rejection for predicate line at launch().
+  // =========================================================================
+  {
+    constexpr uint32_t kElems = 64u * 12u;
+    constexpr size_t kBytes = kElems * sizeof(float);
+    Buffer in = dev->alloc_hbm(kBytes, 256u);
+    Buffer mid = dev->alloc_hbm(kBytes, 256u);
+    Buffer tmp = dev->alloc_hbm(kBytes, 256u);
+    Buffer out = dev->alloc_hbm(kBytes, 256u);
+    Buffer pred = dev->alloc_hbm(256u, 256u);
+    std::vector<float> hin(kElems, 3.0f);
+    dev->copy_h2d(in.dev_addr, hin.data(), kBytes);
+    write_pred_line(pred, {{3u, 0}, {4u, 1}});
+
+    // Use a non-full CoreRange(0, 12) so all three ops share one StaticPredCompute segment
+    // (full-grid unconditional ops go to Dynamic-WD and would seal separate segments).
+    const CoreRange kSub = CoreRange(0u, 12u);
+    Graph g;
+    // T0 (uncond, cores [0,12)): mid = in * 2 (= 6.0)
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 12u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = kSub;
+      lp.srfs = {SrfArg::f32(2.0f)};
+      g.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 12u}),
+                          TensorDesc::write(mid.dev_addr, DType::FP32, {64u, 12u})}, lp);
+    }
+    // T1 (pred=0 with comp_pred=4=1, signaled to T2 via tmp): tmp = in * 5 (skipped!)
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 12u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = kSub;
+      lp.srfs = {SrfArg::f32(5.0f)};
+      lp.predicate = PredicateRef(pred.dev_addr, 3u, 4u);
+      g.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 12u}),
+                          TensorDesc::write(tmp.dev_addr, DType::FP32, {64u, 12u})}, lp);
+    }
+    // T2 (uncond, same cores [0,12)): out = mid + tmp (depends on T0 and T1)
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 12u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = kSub;
+      g.add_tpc(k_add, {TensorDesc::read(mid.dev_addr, DType::FP32, {64u, 12u}),
+                        TensorDesc::read(tmp.dev_addr, DType::FP32, {64u, 12u}),
+                        TensorDesc::write(out.dev_addr, DType::FP32, {64u, 12u})}, lp);
+    }
+    GraphExec ex = g.compile(*dev);
+    std::vector<float> htmp(kElems, 10.0f);
+    dev->copy_h2d(tmp.dev_addr, htmp.data(), kBytes);
+    for (int r = 0; r < 10; ++r) {
+      ex.launch(s);
+      s.sync();
+      std::vector<float> hout(kElems, 0.0f);
+      dev->copy_d2h(hout.data(), out.dev_addr, kBytes);
+      for (float v : hout) REQUIRE(std::fabs(v - 16.0f) < 1e-3f);
+    }
+
+    // N1: distinct PatchSlot write buffer overlapping predicate line in the SAME
+    // StaticPredCompute segment must be rejected at launch().
+    Graph ga;
+    AddrRef p_w = ga.param_addr(out.dev_addr);
+    AddrRef p_pl = ga.param_addr(pred.dev_addr);
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.core_range = CoreRange(0u, 1u);  // keep in the same StaticPredCompute segment
+      lp.srfs = {SrfArg::f32(1.0f)};
+      ga.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 1u}),
+                           TensorDesc::write(p_w, DType::FP32, {64u, 1u})}, lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {1u, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg::f32(1.0f)};
+      lp.predicate = PredicateRef(p_pl, 3u, 4u);
+      ga.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 1u}),
+                           TensorDesc::write(tmp.dev_addr, DType::FP32, {64u, 1u})}, lp);
+    }
+    GraphExec exa = ga.compile(*dev);
+    exa.set_addr(p_w, pred.dev_addr);  // overlap with p_pl!
+    bool threw = false;
+    try { exa.launch(s); } catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE(threw);
+    exa.set_addr(p_w, out.dev_addr);
+    exa.launch(s);
+    s.sync();
+    std::printf("[Test 7] Step 2 S1/N1 same-core predicated drain & cross-domain predicate alias PASS\n");
+  }
+
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");
   return 0;
 }

@@ -336,6 +336,11 @@ if(GAUDIRT_BUILD_DEVICE)
   target_include_directories(test_11_static_pred_corerange PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_options(test_11_static_pred_corerange PRIVATE -Wall -Wextra)
 
+  add_executable(test_12_profiler_json tests/test_12_profiler_json.cpp)
+  target_link_libraries(test_12_profiler_json PRIVATE gaudirt_ops)
+  target_include_directories(test_12_profiler_json PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(test_12_profiler_json PRIVATE -Wall -Wextra)
+
   if(TPC_CLANG_BIN)
     # L0/L1 test kernels
     gaudirt_add_tpc_kernel(VEC_ADD_OBJ tests/kernels/vec_add_f32.c vec_add_f32.o)
@@ -565,6 +570,9 @@ if(GAUDIRT_BUILD_DEVICE)
     )
     add_test(NAME test_11_static_pred_corerange
       COMMAND test_11_static_pred_corerange "${VEC_ADD_OBJ}" "${VEC_SCALE_OBJ}" ${GAUDIRT_TEST_MODULE_ID}
+    )
+    add_test(NAME test_12_profiler_json
+      COMMAND test_12_profiler_json ${GAUDIRT_TEST_MODULE_ID}
     )
   endif()
 endif()
