@@ -504,3 +504,21 @@ All five audited TPC kernels had zero lookup or vector local-memory instructions
   2. In `Device::Impl::teardown_locked()`, execute strictly `scal_destroy()` -> `HblTransport::close()` -> `hlthunk_close(fd)`. Only publish `DeviceLifeState::Closed` (and free retired `HostBuffer` pointers / fire deferred C-ABI pin callbacks) when both `HblTransport::close()` and `hlthunk_close(fd)` succeed; otherwise publish `ClosedUnconfirmed` and suppress host frees/callbacks.
   3. Advance `pending_waits.cover_uncovered(expected_target)` strictly when `expected_target` actually increased during the `QueueTxGuard` scope.
 - **Verification**: [src/device.cpp](../src/device.cpp), [src/stream.cpp](../src/stream.cpp), [src/runtime_guards.hpp](../src/runtime_guards.hpp), [tests/test_00_host_unit.cpp](../tests/test_00_host_unit.cpp), and [tests/test_00_l0_mock_fault.cpp](../tests/test_00_l0_mock_fault.cpp).
+
+---
+
+## 40. `habanalabs` Timestamp Pool Handles, Clock Domain & IRQ Delivery Lag
+
+- **Symptom**:
+  1. Immediately after `scal_completion_group_wait()` returns `SCAL_SUCCESS` for a freshly submitted short op (e.g., 4 KiB EDMA), reading the `mmap`'d timestamp slot registered via `scal_completion_group_register_timestamp()` intermittently sees `0` (`hw_timestamps_unresolved: 1`, ~60–80% on cold single-op `test_12_profiler_json`), even though device work is already complete.
+  2. Repeated `StreamProfiler` create/destroy cycles leak kernel timestamp buffers if each instance calls `hlthunk_allocate_timestamp_elements()` without caching.
+  3. Rejecting timestamp handles with bit 63 set fails every allocation on real HL-225 drivers.
+- **Root Cause**:
+  1. `scal_completion_group_wait()` observes the device-updated completion-group counter (LongSO), whereas `scal_completion_group_register_timestamp()` delegates to `hlthunk_register_timestamp_interrupt()`. The `habanalabs` kernel user-interrupt handler stores `CLOCK_MONOTONIC` (`ktime_get_ns()`) asynchronously into the `mmap`'d timestamp buffer after the CQ counter reaches `target` (measured `233 ns` to `64,975 ns` lag after `scal_completion_group_wait()` returned on HL-225). Per `hlthunk.h`, callers must observe the entry leaving `TS_NOT_EXP_VAL` (`0` / `UINT64_MAX`) to confirm the driver write has landed.
+  2. Per `hlthunk.h`, `hlthunk_allocate_timestamp_elements()` has no explicit free call; kernel timestamp pool memory is released only when `hlthunk_close(fd)` runs.
+  3. `habanalabs` intentionally sets bit 63 (`HL_MMAP_TYPE_TS_BUFF`, e.g., `0x8000000000002000`) on returned `mmap` offset handles.
+- **Hard Rule**:
+  1. After synchronizing the owning completion group (`sync_by_token` / `observe_wait_target`), always drain every registered timestamp slot until it leaves `TS_NOT_EXP_VAL` (with a bounded host-IRQ delivery timeout and `dev.is_faulted()` exit, strictly outside `comm_obs_mu`) before reading timestamps in `export_json()`, rewinding `ts_next` in `reset()`, or returning/unmapping `ts_buf` in `~StreamProfiler()`. If a slot does not resolve within the bound, report it unresolved (never fabricate) and do not recycle or unmap the pool.
+  2. Cache a single reusable timestamp pool on `Device::Impl`, retain its handle before `mmap()`, and `munmap()` it in `Device::Impl::teardown_locked()` before `hlthunk_close(fd)`. Accept bit-63 handles.
+  3. Sample all host-side profiler timestamps (`host_submit_ns`, `scope_begin`/`scope_end`, fork timestamps) from `CLOCK_MONOTONIC` (`detail::monotonic_now_ns()`) to match the kernel driver's clock domain (verified on HL-225: `CLOCK_MONOTONIC` within `+5.7 µs`, vs `CLOCK_MONOTONIC_RAW` offset by `~17.5 s`).
+- **Verification**: [src/profiler.cpp](../src/profiler.cpp), [src/device.cpp](../src/device.cpp), [tests/test_00_l0_mock_fault.cpp](../tests/test_00_l0_mock_fault.cpp), and [tests/test_12_profiler_json.cpp](../tests/test_12_profiler_json.cpp).

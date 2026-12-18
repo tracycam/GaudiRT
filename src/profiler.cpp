@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -139,6 +140,62 @@ struct StreamProfiler::Impl {
     fd = d.impl().fd;
   }
 
+  // Bounded host MSI-X user-interrupt delivery drain timeout after the device CQ counter
+  // has already reached `target` (Pitfall #40). Distinct from device `wait_target` timeout.
+  static constexpr uint64_t kTsIrqDrainTimeoutNs = 50'000'000ull;
+
+  static bool ts_value_ready(uint64_t v) noexcept {
+    // hlthunk_register_timestamp_interrupt initializes pending slots to TS_NOT_EXP_VAL
+    // (0 on this kernel; also guard UINT64_MAX sentinel).
+    return v != 0ull && v != UINT64_MAX;
+  }
+
+  bool wait_ts_slot_ready(uint32_t idx, uint64_t& deadline_ns, uint64_t timeout_ns) const noexcept {
+    if (ts_buf == nullptr || idx >= ts_capacity) return true;
+    if (ts_value_ready(ts_buf[idx])) return true;
+    if (timeout_ns == 0ull || dev.is_faulted()) return false;
+    if (deadline_ns == 0ull) {
+      const uint64_t now = detail::monotonic_now_ns();
+      deadline_ns = (now > UINT64_MAX - timeout_ns) ? UINT64_MAX : (now + timeout_ns);
+    }
+    uint32_t spins = 0u;
+    while (!ts_value_ready(ts_buf[idx])) {
+      if (dev.is_faulted() || detail::monotonic_now_ns() >= deadline_ns) return false;
+      if (++spins >= 64u) {
+        std::this_thread::yield();
+      }
+    }
+    return true;
+  }
+
+  // O(N), zero-allocation drain for registered timestamp slots whose owning CQ target has
+  // already been waited on. Must be called without holding `comm_obs_mu`.
+  bool drain_registered_ts(bool include_submits,
+                           const std::vector<CommHwIntervalRec>* comm_ivs,
+                           uint64_t timeout_ns = kTsIrqDrainTimeoutNs) const noexcept {
+    if (ts_buf == nullptr) return true;
+    uint64_t deadline_ns = 0ull;
+    if (include_submits) {
+      for (const auto& s : submits) {
+        if (s.ts_registered && !wait_ts_slot_ready(s.ts_idx, deadline_ns, timeout_ns)) {
+          return false;
+        }
+      }
+    }
+    if (comm_ivs != nullptr) {
+      for (const auto& iv : *comm_ivs) {
+        if (!iv.registered) continue;
+        if (!wait_ts_slot_ready(iv.start_ts_idx, deadline_ns, timeout_ns) ||
+            (iv.has_rtr && !wait_ts_slot_ready(iv.rtr_ts_idx, deadline_ns, timeout_ns)) ||
+            !wait_ts_slot_ready(iv.end_ts_idx, deadline_ns, timeout_ns)) {
+          return false;
+        }
+      }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return true;
+  }
+
   bool dev_alive() const noexcept {
     const auto& lt = external_lease.state();
     return !lt || lt->is_alive_for_teardown();
@@ -198,9 +255,11 @@ struct StreamProfiler::Impl {
       // hardware-mediated deadlock against concurrent Comm submissions.
       bool obs_drained = !dev.is_faulted();
       std::shared_ptr<Stream> obs_drop;
+      std::vector<CommHwIntervalRec> obs_ivs_drop;
       {
         std::lock_guard<std::mutex> lk(comm_obs_mu);
         obs_drop = std::move(comm_obs_stream);
+        obs_ivs_drop = std::move(comm_hw_intervals);
       }
       if (obs_drop) {
         if (obs_drained) {
@@ -212,7 +271,11 @@ struct StreamProfiler::Impl {
         }
         obs_drop.reset();
       }
-      const bool safe_to_release = main_drained && obs_drained && !dev.is_faulted();
+      bool safe_to_release = main_drained && obs_drained && !dev.is_faulted();
+      if (safe_to_release && ts_next.load(std::memory_order_relaxed) > 0u) {
+        // Ensure pending kernel IRQ timestamp stores have landed before recycling/unmapping ts_buf.
+        safe_to_release = drain_registered_ts(/*include_submits=*/true, &obs_ivs_drop);
+      }
       if (uses_cached_ts_pool) {
         if (safe_to_release) {
           std::lock_guard<std::mutex> plk(dev.impl().active_profiler_mu);
@@ -466,14 +529,37 @@ void StreamProfiler::reset() {
       obs_synced = false;
     }
   }
+  std::vector<CommHwIntervalRec> obs_snap;
+  size_t snap_iv_count = 0u;
+  bool can_check_ts = main_synced && obs_synced && alive && !p.dev.is_faulted();
+  if (can_check_ts) {
+    try {
+      std::lock_guard<std::mutex> lk(p.comm_obs_mu);
+      const bool no_new_obs_yet =
+          (!p.comm_obs_stream ||
+           StreamInternalAccess::expected_target(*p.comm_obs_stream) == obs_target) &&
+          (p.comm_obs_stream == obs_sp);
+      if (no_new_obs_yet) {
+        snap_iv_count = p.comm_hw_intervals.size();
+        obs_snap = p.comm_hw_intervals;
+      } else {
+        can_check_ts = false;
+      }
+    } catch (...) {
+      can_check_ts = false;
+    }
+  }
+  const bool ts_drained =
+      can_check_ts && p.drain_registered_ts(/*include_submits=*/true, &obs_snap);
   {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);
     const bool no_new_obs =
+        (p.comm_hw_intervals.size() == snap_iv_count) &&
         (!p.comm_obs_stream || StreamInternalAccess::expected_target(*p.comm_obs_stream) == obs_target) &&
         (p.comm_obs_stream == obs_sp);
     p.staged_comm_hw.clear();
     p.comm_hw_intervals.clear();
-    if (main_synced && obs_synced && no_new_obs && alive && !p.dev.is_faulted()) {
+    if (ts_drained && no_new_obs && alive && !p.dev.is_faulted()) {
       p.ts_next.store(0u, std::memory_order_relaxed);
       p.pred_snap_next = 0;
     }
@@ -931,8 +1017,10 @@ std::string StreamProfiler::export_json() {
   if (!p.dev_alive()) {
     throw std::logic_error("StreamProfiler::export_json: owning Device is closed");
   }
+  bool main_synced = false;
   if (auto sp = p.try_lock_live_stream()) {
     StreamInternalAccess::sync_by_token(sp);
+    main_synced = true;
   }
   std::shared_ptr<Stream> obs_sp;
   uint64_t obs_target = 0ull;
@@ -943,42 +1031,54 @@ std::string StreamProfiler::export_json() {
     obs_target = obs_sp ? StreamInternalAccess::expected_target(*obs_sp) : 0ull;
     snap_iv_count = p.comm_hw_intervals.size();
   }
+  bool obs_synced = false;
   if (obs_sp && obs_target > 0ull) {
     StreamInternalAccess::observe_wait_target(*obs_sp, obs_target);
+    obs_synced = true;
   }
-  std::vector<detail::ProfCommHwIntervalInput> comm_hw_in;
+  // Snapshot observer interval metadata under lock, then drain host IRQ timestamp stores
+  // outside comm_obs_mu so `scal_completion_group_wait` returning on LongSO never races the
+  // habanalabs user-interrupt handler writing `ts_buf` (Pitfall #40).
+  std::vector<CommHwIntervalRec> obs_snap;
+  std::vector<uint64_t> staged_tx_bytes;
   {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);
-    std::atomic_thread_fence(std::memory_order_acquire);
     const size_t n_iv = std::min(snap_iv_count, p.comm_hw_intervals.size());
-    comm_hw_in.reserve(n_iv + p.staged_comm_hw.size());
-    for (size_t i = 0u; i < n_iv; ++i) {
-      const auto& iv = p.comm_hw_intervals[i];
-      detail::ProfCommHwIntervalInput in{};
-      in.tx_bytes = iv.tx_bytes;
-      in.has_rtr = iv.has_rtr;
-      const bool rtr_idx_ok = !iv.has_rtr || (iv.rtr_ts_idx < p.ts_capacity);
-      if (iv.registered && p.ts_buf != nullptr && rtr_idx_ok &&
-          iv.start_ts_idx < p.ts_capacity && iv.end_ts_idx < p.ts_capacity) {
-        const uint64_t t0 = p.ts_buf[iv.start_ts_idx];
-        const uint64_t tr = iv.has_rtr ? p.ts_buf[iv.rtr_ts_idx] : 0ull;
-        const uint64_t t1 = p.ts_buf[iv.end_ts_idx];
-        const bool tr_ok = !iv.has_rtr || (tr != 0ull && tr != UINT64_MAX);
-        if (t0 != 0ull && t0 != UINT64_MAX && tr_ok && t1 != 0ull && t1 != UINT64_MAX) {
-          in.hw_start_ns = t0;
-          in.hw_rtr_end_ns = tr;
-          in.hw_end_ns = t1;  // Preserve raw order so profiler_math rejects inversions honestly.
-          in.resolved = true;
-        }
-      }
-      comm_hw_in.push_back(in);
-    }
+    obs_snap.assign(p.comm_hw_intervals.begin(),
+                    p.comm_hw_intervals.begin() + static_cast<ptrdiff_t>(n_iv));
+    staged_tx_bytes.reserve(p.staged_comm_hw.size());
     for (const auto& st : p.staged_comm_hw) {
-      detail::ProfCommHwIntervalInput in{};
-      in.tx_bytes = st.tx_bytes;
-      in.resolved = false;
-      comm_hw_in.push_back(in);
+      staged_tx_bytes.push_back(st.tx_bytes);
     }
+  }
+  (void)p.drain_registered_ts(main_synced, obs_synced ? &obs_snap : nullptr);
+  std::vector<detail::ProfCommHwIntervalInput> comm_hw_in;
+  comm_hw_in.reserve(obs_snap.size() + staged_tx_bytes.size());
+  for (const auto& iv : obs_snap) {
+    detail::ProfCommHwIntervalInput in{};
+    in.tx_bytes = iv.tx_bytes;
+    in.has_rtr = iv.has_rtr;
+    const bool rtr_idx_ok = !iv.has_rtr || (iv.rtr_ts_idx < p.ts_capacity);
+    if (iv.registered && p.ts_buf != nullptr && rtr_idx_ok &&
+        iv.start_ts_idx < p.ts_capacity && iv.end_ts_idx < p.ts_capacity) {
+      const uint64_t t0 = p.ts_buf[iv.start_ts_idx];
+      const uint64_t tr = iv.has_rtr ? p.ts_buf[iv.rtr_ts_idx] : 0ull;
+      const uint64_t t1 = p.ts_buf[iv.end_ts_idx];
+      const bool tr_ok = !iv.has_rtr || Impl::ts_value_ready(tr);
+      if (Impl::ts_value_ready(t0) && tr_ok && Impl::ts_value_ready(t1)) {
+        in.hw_start_ns = t0;
+        in.hw_rtr_end_ns = tr;
+        in.hw_end_ns = t1;  // Preserve raw order so profiler_math rejects inversions honestly.
+        in.resolved = true;
+      }
+    }
+    comm_hw_in.push_back(in);
+  }
+  for (uint64_t tx_bytes : staged_tx_bytes) {
+    detail::ProfCommHwIntervalInput in{};
+    in.tx_bytes = tx_bytes;
+    in.resolved = false;
+    comm_hw_in.push_back(in);
   }
   std::atomic_thread_fence(std::memory_order_acquire);
 
@@ -1004,7 +1104,7 @@ std::string StreamProfiler::export_json() {
     in.host_submit_ns = s.host_submit_ns;
     if (s.ts_registered && p.ts_buf != nullptr && s.ts_idx < p.ts_capacity) {
       const uint64_t v = p.ts_buf[s.ts_idx];
-      if (v != 0ull && v != UINT64_MAX) {
+      if (Impl::ts_value_ready(v)) {
         in.hw_end_ns = v;
         in.hw_ts_resolved = true;
       }
