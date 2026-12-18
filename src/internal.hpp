@@ -246,6 +246,7 @@ struct StaticPredSubSeg {
 
 struct StaticPredSegment {
   std::vector<StaticPredSubSeg> sub_segs;
+  std::vector<detail::UnorderedAliasPair> alias_pairs;
   size_t num_mme_ops = 0;
   size_t num_tpc_ops = 0;
   size_t immutable_blob_bytes = 0;

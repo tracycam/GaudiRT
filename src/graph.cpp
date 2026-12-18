@@ -1722,6 +1722,9 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   }
 
   const detail::StaticPredDagPlan dag = detail::plan_static_pred_inline_dag(summaries);
+  if (num_patch_slots > 0u) {
+    out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, summaries, dag);
+  }
   bool any_pipe_sobs = false;
   for (const auto& ep : dag.epochs) {
     if (ep.num_pipe_sobs_used > 0u) {
@@ -2099,7 +2102,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
             epoch_tpc_used_pred = true;
           }
           tpc_has_op[cid] = true;
-          tpc_prev_drained[cid] = (sp.signal_sob_slot >= 0);
+          tpc_prev_drained[cid] = (!op.predicate.active() && sp.signal_sob_slot >= 0);
         }
         cur.has_ops = true;
         sub.has_tpc = true;
@@ -4100,9 +4103,7 @@ GraphExec Graph::compile(const Device& dev) const {
     top->steps.push_back(std::move(st));
   };
 
-  auto append_static_pred = [&](const std::vector<StaticPredOpRec>& ops,
-                                const detail::HazardEngine& hz) {
-    detail::FinalizedGraph fin = hz.finalize_graph();
+  auto append_static_pred = [&](const std::vector<StaticPredOpRec>& ops) {
     auto sp = std::make_shared<StaticPredSegment>(
         pack_static_pred_ops(dev, ops, impl_->slot_kinds.size(), /*upload_to_device=*/true));
     top->num_mme_ops += sp->num_mme_ops;
@@ -4115,7 +4116,8 @@ GraphExec Graph::compile(const Device& dev) const {
       merge_slot_bounds(top->addr_slot_bounds, sub.addr_slot_bounds);
     }
     top->alias_pairs.insert(top->alias_pairs.end(),
-                            fin.alias_pairs.begin(), fin.alias_pairs.end());
+                            sp->alias_pairs.begin(), sp->alias_pairs.end());
+    sp->alias_pairs.clear();
     GraphStep st{};
     st.kind = GraphStep::Kind::StaticPredCompute;
     st.static_pred_seg = std::move(sp);
@@ -4126,7 +4128,7 @@ GraphExec Graph::compile(const Device& dev) const {
     if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
       append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
     } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
-      append_static_pred(seg.static_pred_ops, seg.hazard);
+      append_static_pred(seg.static_pred_ops);
     } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
       if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched() ||
           seg.comm_step.comm_slice_patch_id != 0u) {
@@ -4147,7 +4149,7 @@ GraphExec Graph::compile(const Device& dev) const {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
   if (has_trailing_static_pred) {
-    append_static_pred(impl_->static_pred_ops, impl_->hazard);
+    append_static_pred(impl_->static_pred_ops);
   }
   for (size_t pid = 1; pid < top->addr_slot_aligns.size(); ++pid) {
     if (top->patch_bound[pid]) {

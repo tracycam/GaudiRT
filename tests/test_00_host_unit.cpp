@@ -4881,6 +4881,169 @@ int main() {
     }
   }
 
+  // =========================================================================
+  // 27. Step 2 G1: StaticPredCompute exact happens-before alias pruning (N1, S2, N6).
+  // =========================================================================
+  {
+    struct FakeSpOp {
+      PredicateRef predicate{};
+      std::vector<detail::Interval> reads;
+      std::vector<detail::Interval> writes;
+    };
+    auto make_patch = [](uint32_t pid, int64_t off = 0) {
+      AddrRef r{};
+      r.graph_id = 77ull;
+      r.patch_id = pid;
+      r.patch_offset = off;
+      return r;
+    };
+    auto make_fixed = [](uint64_t addr) { return AddrRef(addr); };
+
+    // 27a. N1 Counterexample A (Pitfall #16 ghost edge): T1(core 0) writes X & P1,
+    //      M1 reads X, T2(core 1) writes P2. Static-CQ has no TPC_0 -> TPC_1 barrier,
+    //      so (P1, P2) MUST stay in alias_pairs (unlike HazardEngine::finalize_graph).
+    {
+      const AddrRef x = make_fixed(0x10000);
+      const AddrRef p1 = make_patch(1u);
+      const AddrRef p2 = make_patch(2u);
+      std::vector<FakeSpOp> recs(3);
+      recs[0].writes = {detail::Interval::make(x, 64), detail::Interval::make(p1, 64)};
+      recs[1].reads = {detail::Interval::make(x, 64)};
+      recs[1].writes = {detail::Interval::make(make_fixed(0x20000), 64)};
+      recs[2].writes = {detail::Interval::make(p2, 64)};
+      std::vector<detail::StaticPredOpSummary> sums(3);
+      sums[0] = {true, 1u << 0, 1u, {}, {}, {}};
+      sums[1] = {false, 0x3u, 2u, {}, {0u}, {}};
+      sums[2] = {true, 1u << 1, 1u, {}, {}, {}};
+      auto dag = detail::plan_static_pred_inline_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      bool found_p1_p2 = false;
+      for (const auto& pr : pairs) {
+        if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
+            (pr.a.domain == 2u && pr.b.domain == 1u)) {
+          found_p1_p2 = true;
+        }
+      }
+      CHECK(found_p1_p2);
+    }
+
+    // 27b. N1 Counterexample B (mutex-group skipped bridge):
+    //      Op0 writes P1 & S; Op1(grp G, pred=3) reads S, writes T;
+    //      Op2(grp G, pred=4) writes T; Op3 reads T & P2.
+    //      When pred=4 fires, Op1 skips, so Op0 -> Op3 is NOT guaranteed; (P1, P2) MUST remain.
+    {
+      const AddrRef pl = make_fixed(0x30000);
+      const AddrRef s = make_fixed(0x40000);
+      const AddrRef t = make_fixed(0x50000);
+      const AddrRef p1 = make_patch(1u);
+      const AddrRef p2 = make_patch(2u);
+      const PredicateRef pg1(pl, 3u, 0u, 10u, 11u);
+      const PredicateRef pg2(pl, 4u, 0u, 10u, 11u);
+      std::vector<FakeSpOp> recs(4);
+      recs[0].writes = {detail::Interval::make(p1, 64), detail::Interval::make(s, 64)};
+      recs[1].predicate = pg1;
+      recs[1].reads = {detail::Interval::make(s, 64), detail::Interval::make(pl, 256)};
+      recs[1].writes = {detail::Interval::make(t, 64)};
+      recs[2].predicate = pg2;
+      recs[2].reads = {detail::Interval::make(pl, 256)};
+      recs[2].writes = {detail::Interval::make(t, 64)};
+      recs[3].reads = {detail::Interval::make(t, 64), detail::Interval::make(p2, 64)};
+      recs[3].writes = {detail::Interval::make(make_fixed(0x60000), 64)};
+      std::vector<detail::StaticPredOpSummary> sums(4);
+      sums[0] = {true, 1u << 0, 1u, {}, {}, {}};
+      sums[1] = {true, 1u << 1, 1u, pg1, {0u}, {}};
+      sums[2] = {true, 1u << 2, 1u, pg2, {}, {}};
+      sums[3] = {true, 1u << 3, 1u, {}, {1u, 2u}, {}};
+      auto dag = detail::plan_static_pred_inline_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      bool found_p1_p2 = false;
+      for (const auto& pr : pairs) {
+        if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
+            (pr.a.domain == 2u && pr.b.domain == 1u)) {
+          found_p1_p2 = true;
+        }
+      }
+      CHECK(found_p1_p2);
+    }
+
+    // 27c. S2: Cross-domain transitively-ordered predicate-line write MUST stay in alias_pairs.
+    //      Op0(pred D2) writes S -> Op1(uncond) reads S, writes T & D1 -> Op2(pred D2) reads T.
+    {
+      const AddrRef s = make_fixed(0x10000);
+      const AddrRef t = make_fixed(0x20000);
+      const AddrRef d1 = make_patch(1u);
+      const AddrRef d2 = make_patch(2u);
+      const PredicateRef p_d2(d2, 3u, 4u);
+      std::vector<FakeSpOp> recs(3);
+      recs[0].predicate = p_d2;
+      recs[0].reads = {detail::Interval::make(d2, 256)};
+      recs[0].writes = {detail::Interval::make(s, 64)};
+      recs[1].reads = {detail::Interval::make(s, 64)};
+      recs[1].writes = {detail::Interval::make(t, 64), detail::Interval::make(d1, 256)};
+      recs[2].predicate = p_d2;
+      recs[2].reads = {detail::Interval::make(t, 64), detail::Interval::make(d2, 256)};
+      recs[2].writes = {detail::Interval::make(make_fixed(0x30000), 64)};
+      std::vector<detail::StaticPredOpSummary> sums(3);
+      sums[0] = {true, 1u << 0, 1u, p_d2, {}, {}};
+      sums[1] = {true, 1u << 1, 1u, {}, {0u}, {}};
+      sums[2] = {true, 1u << 2, 1u, p_d2, {1u}, {}};
+      auto dag = detail::plan_static_pred_inline_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      bool found_d1_d2 = false;
+      for (const auto& pr : pairs) {
+        if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
+            (pr.a.domain == 2u && pr.b.domain == 1u)) {
+          found_d1_d2 = true;
+        }
+      }
+      CHECK(found_d1_d2);
+    }
+
+    // 27d. Soundness positive check: truly transitively ordered unconditional chain
+    //      (Op0 writes P1 & S -> Op1 reads S, writes T -> Op2 reads T & P2) DOES prune (P1, P2).
+    {
+      const AddrRef s = make_fixed(0x10000);
+      const AddrRef t = make_fixed(0x20000);
+      const AddrRef p1 = make_patch(1u);
+      const AddrRef p2 = make_patch(2u);
+      std::vector<FakeSpOp> recs(3);
+      recs[0].writes = {detail::Interval::make(p1, 64), detail::Interval::make(s, 64)};
+      recs[1].reads = {detail::Interval::make(s, 64)};
+      recs[1].writes = {detail::Interval::make(t, 64)};
+      recs[2].reads = {detail::Interval::make(t, 64), detail::Interval::make(p2, 64)};
+      std::vector<detail::StaticPredOpSummary> sums(3);
+      sums[0] = {true, 1u << 0, 1u, {}, {}, {}};
+      sums[1] = {true, 1u << 1, 1u, {}, {0u}, {}};
+      sums[2] = {true, 1u << 2, 1u, {}, {1u}, {}};
+      auto dag = detail::plan_static_pred_inline_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      bool found_p1_p2 = false;
+      for (const auto& pr : pairs) {
+        if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
+            (pr.a.domain == 2u && pr.b.domain == 1u)) {
+          found_p1_p2 = true;
+        }
+      }
+      CHECK(!found_p1_p2);
+    }
+
+    // 27e. N6: same (line, pred_id) with differing pred_line_preds (no complement, no WAR)
+    //      MUST NOT be treated as the same runtime predicate (must split epoch or emit comp).
+    {
+      const AddrRef pl = make_fixed(0x80000);
+      const PredicateRef p_nocomp(pl, 3u, 0u);
+      std::vector<detail::StaticPredOpSummary> sums(3);
+      sums[0] = {true, 1u << 0, 1u, p_nocomp, {}, {}};
+      sums[1] = {true, 1u << 1, 1u, {}, {}, {}};  // rewrites pl, no WAR edge recorded on 0->1
+      sums[2] = {true, 1u << 2, 1u, p_nocomp, {0u, 1u}, {1u}};
+      auto dag = detail::plan_static_pred_inline_dag(sums);
+      // Because sums[0] and sums[2] have different pred_line_preds and sums[0] lacks a
+      // complement predicate, they MUST be placed in separate epochs.
+      CHECK(dag.ops[0].epoch_id < dag.ops[2].epoch_id);
+    }
+    std::printf("  PASS [27]: Step 2 G1 StaticPredCompute alias-pair & same_eff_pred_ops soundness\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
   return 0;
 }

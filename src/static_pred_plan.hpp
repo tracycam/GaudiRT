@@ -13,6 +13,7 @@
 
 #include "gaudirt/graph.hpp"
 #include "gaudirt/types.hpp"
+#include "hazard_engine.hpp"
 #include "tpc_launch_validate.hpp"
 
 namespace gaudirt::detail {
@@ -371,7 +372,11 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
     return PredicateRef(p.line, p.pred_id, p.comp_pred_id);
   };
   auto same_eff_pred_ops = [&](size_t a, size_t b) noexcept -> bool {
-    return same_predicate_ref(eff_pred_of(a), eff_pred_of(b));
+    const PredicateRef pa = eff_pred_of(a);
+    const PredicateRef pb = eff_pred_of(b);
+    if (!same_predicate_ref(pa, pb)) return false;
+    if (!pa.active()) return true;
+    return ops[a].pred_line_preds == ops[b].pred_line_preds;
   };
 
   uint32_t epoch_id = 0u;
@@ -774,9 +779,8 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
         if (j < epoch_start) return;
         if (!force_invariant && static_ops_same_single_tpc_core(ops[j], ops[i])) return;
         const PredicateRef eff_pj = eff_pred_of(j);
-        const PredicateRef eff_pi = eff_pred_of(i);
         const bool j_invariant = !eff_pj.active() || eff_pj.has_complement();
-        if ((force_invariant || !same_predicate_ref(eff_pj, eff_pi)) && !j_invariant) {
+        if ((force_invariant || !same_eff_pred_ops(j, i)) && !j_invariant) {
           must_split = true;
           return;
         }
@@ -859,6 +863,179 @@ inline StaticPredDagPlan plan_static_pred_inline_dag(
   for (const auto& [eb, ee] : epoch_ranges) {
     finalize_epoch_range(eb, ee);
   }
+  return out;
+}
+
+// Pure-host exact must-happen-before reachability for `StaticPredCompute` alias-pair pruning.
+// Returns a row-major bitset (stride `(ops.size() + 63) / 64`) where bit `x` in row `i`
+// (`x < i`) is 1 iff, whenever BOTH ops `x` and `i` execute at runtime, `x` is guaranteed
+// to complete before `i` begins executing (across hard-barrier epochs, unconditional
+// same-single-TPC-core QMAN ordering with eb=true, and actual emitted inline pipe_sob waits,
+// without transitively propagating through shared mutex-group SOBs or skipped predicated bridges).
+inline std::vector<uint64_t> compute_static_pred_must_before(
+    const std::vector<StaticPredOpSummary>& ops,
+    const StaticPredDagPlan& dag) {
+  const size_t n = ops.size();
+  const size_t words = (n + 63u) / 64u;
+  std::vector<uint64_t> exec_hb(n * words, 0ull);
+  if (n == 0u || dag.ops.size() != n) return exec_hb;
+
+  // `uncond_sig_hb[j]` holds ops guaranteed to have completed (if executed) before `j`
+  // signals its pipe_sob under ANY runtime predicate outcome (including `comp_pred`).
+  std::vector<uint64_t> uncond_sig_hb(n * words, 0ull);
+  auto or_rows = [&](uint64_t* dst, const uint64_t* src) noexcept {
+    for (size_t w = 0u; w < words; ++w) dst[w] |= src[w];
+  };
+  auto set_bit = [](uint64_t* row, size_t idx) noexcept {
+    row[idx >> 6] |= (1ull << (idx & 63u));
+  };
+  auto same_runtime_pred = [&](size_t a, size_t b) noexcept -> bool {
+    if (!ops[a].predicate.active() || !ops[b].predicate.active()) return false;
+    return same_predicate_ref(ops[a].predicate, ops[b].predicate) &&
+           ops[a].pred_line_preds == ops[b].pred_line_preds;
+  };
+
+  for (const auto& ep : dag.epochs) {
+    if (ep.op_begin >= ep.op_end || ep.op_end > n) continue;
+    std::array<uint32_t, kStaticNumPipeSobs> slot_owners{};
+    for (size_t k = ep.op_begin; k < ep.op_end; ++k) {
+      const int16_t slot = dag.ops[k].signal_sob_slot;
+      if (slot >= 0 && static_cast<size_t>(slot) < kStaticNumPipeSobs) {
+        slot_owners[static_cast<size_t>(slot)] += 1u;
+      }
+    }
+    for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
+      uint64_t* erow = exec_hb.data() + i * words;
+      uint64_t* urow = uncond_sig_hb.data() + i * words;
+      // 1. All earlier hard-barrier epochs strictly complete before this epoch starts.
+      for (size_t x = 0u; x < ep.op_begin; ++x) {
+        set_bit(erow, x);
+      }
+      // 2. Unconditional same-single-TPC-core FIFO ordering (requires eb=true on non-drained ops).
+      for (size_t k = ep.op_begin; k < i; ++k) {
+        if (static_ops_same_single_tpc_core(ops[k], ops[i])) {
+          set_bit(erow, k);
+          or_rows(erow, uncond_sig_hb.data() + k * words);
+        }
+      }
+      // 3. Explicit inline pipe_sob waits emitted in `dag.ops[i].waits`.
+      for (const auto& w : dag.ops[i].waits) {
+        if (w.sob_slot >= kStaticNumPipeSobs) continue;
+        const bool exclusive_slot = (slot_owners[w.sob_slot] == 1u);
+        for (size_t k = ep.op_begin; k < i; ++k) {
+          if (dag.ops[k].signal_sob_slot != static_cast<int16_t>(w.sob_slot)) continue;
+          if (w.target < ops[k].signal_delta) continue;
+          set_bit(erow, k);
+          or_rows(erow, uncond_sig_hb.data() + k * words);
+          if (exclusive_slot && same_runtime_pred(k, i)) {
+            // Whenever `i` executes, `k` also executed under the identical runtime predicate.
+            or_rows(erow, exec_hb.data() + k * words);
+          }
+          if (w.unconditional || w.before_pred_load) {
+            set_bit(urow, k);
+            or_rows(urow, uncond_sig_hb.data() + k * words);
+          }
+        }
+      }
+      // Shared mutex-group SOBs never propagate predecessor completion transitively because
+      // a sibling member (or `group_comp_pred_id`) can signal the shared SOB without running
+      // member `i`'s waits.
+      const int16_t my_slot = dag.ops[i].signal_sob_slot;
+      const bool in_shared_group =
+          (my_slot >= 0 && static_cast<size_t>(my_slot) < kStaticNumPipeSobs &&
+           slot_owners[static_cast<size_t>(my_slot)] > 1u);
+      if (in_shared_group) {
+        std::fill(urow, urow + words, 0ull);
+      } else if (!ops[i].predicate.active()) {
+        std::copy(erow, erow + words, urow);
+      } else {
+        for (size_t x = 0u; x < ep.op_begin; ++x) set_bit(urow, x);
+      }
+    }
+  }
+  return exec_hb;
+}
+
+// Compute canonical, deduplicated cross-domain `UnorderedAliasPair`s for a `StaticPredCompute`
+// segment directly from `dag` (never Dynamic-WD `HazardEngine::finalize_graph()`).
+// Also marks every cross-domain `(write, predicate.line)` pair in the segment unconditionally
+// so transitively-ordered writes in another domain can never bypass same-domain `pred_line`
+// hazard checks, predicate-register cache invalidation, or mutex-group rewrite detection.
+template <typename OpRec>
+inline std::vector<UnorderedAliasPair> compute_static_pred_alias_pairs(
+    const std::vector<OpRec>& op_recs,
+    const std::vector<StaticPredOpSummary>& summaries,
+    const StaticPredDagPlan& dag) {
+  std::vector<UnorderedAliasPair> out;
+  const size_t n = op_recs.size();
+  if (n == 0u) return out;
+
+  bool any_patched = false;
+  for (size_t i = 0u; i < n && !any_patched; ++i) {
+    if (op_recs[i].predicate.active() && op_recs[i].predicate.line.is_patched()) {
+      any_patched = true;
+      break;
+    }
+    for (const auto& r : op_recs[i].reads) {
+      if (r.domain != 0u) { any_patched = true; break; }
+    }
+    for (const auto& w : op_recs[i].writes) {
+      if (w.domain != 0u) { any_patched = true; break; }
+    }
+  }
+  if (!any_patched) return out;
+
+  const size_t words = (n + 63u) / 64u;
+  const std::vector<uint64_t> exec_hb = compute_static_pred_must_before(summaries, dag);
+  auto must_before = [&](size_t j, size_t i) noexcept -> bool {
+    return ((exec_hb[i * words + (j >> 6)] >> (j & 63u)) & 1ull) != 0ull;
+  };
+  auto push_pair = [&](const Interval& a, const Interval& b) {
+    if (a.empty() || b.empty() || a.domain == b.domain) return;
+    if (b.key() < a.key()) {
+      out.push_back(UnorderedAliasPair{b, a});
+    } else {
+      out.push_back(UnorderedAliasPair{a, b});
+    }
+  };
+  auto push_cross_lists = [&](const std::vector<Interval>& xs,
+                              const std::vector<Interval>& ys) {
+    for (const auto& x : xs) {
+      if (x.empty()) continue;
+      for (const auto& y : ys) {
+        if (y.empty() || x.domain == y.domain) continue;
+        push_pair(x, y);
+      }
+    }
+  };
+
+  for (size_t i = 0u; i < n; ++i) {
+    // Intra-op cross-domain RW and WW pairs (same invariant as HazardEngine::add_op).
+    push_cross_lists(op_recs[i].writes, op_recs[i].reads);
+    for (size_t wi = 0u; wi < op_recs[i].writes.size(); ++wi) {
+      for (size_t wj = wi + 1u; wj < op_recs[i].writes.size(); ++wj) {
+        push_pair(op_recs[i].writes[wi], op_recs[i].writes[wj]);
+      }
+    }
+    // Cross-op pairs not strictly ordered by Static-CQ's actual happens-before graph.
+    for (size_t j = 0u; j < i; ++j) {
+      if (must_before(j, i)) continue;
+      push_cross_lists(op_recs[j].writes, op_recs[i].reads);
+      push_cross_lists(op_recs[j].writes, op_recs[i].writes);
+      push_cross_lists(op_recs[j].reads, op_recs[i].writes);
+    }
+    // Unconditional cross-domain (write, predicate.line) protection (never pruned transitively).
+    if (op_recs[i].predicate.active()) {
+      const Interval pl_iv = Interval::make(op_recs[i].predicate.line, kPredicateLineBytes);
+      for (size_t j = 0u; j < n; ++j) {
+        for (const auto& w : op_recs[j].writes) {
+          push_pair(w, pl_iv);
+        }
+      }
+    }
+  }
+
+  dedup_alias_pairs(out);
   return out;
 }
 
