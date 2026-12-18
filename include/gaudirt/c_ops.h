@@ -935,6 +935,33 @@ int32_t grt_op_fp4_fake_quant(grt_context_t* ctx,
                               uint32_t num_elems, uint32_t dtype,
                               uint32_t scale_mode);
 
+// Fused 2D checked index flatten:
+//   out[r, c] = (valid0 && valid1) ? (w0 * size1 + w1) : -1  (INT32).
+//   mode0/mode1: 0=full [rows, cols], 1=col-bcast [rows, 1], 2=row-bcast [1, cols], 3=scalar [1, 1].
+int32_t grt_op_flatten_2d_checked(grt_context_t* ctx,
+                                  grt_addr_t idx0, grt_addr_t idx1, grt_addr_t out,
+                                  uint32_t rows, uint32_t cols,
+                                  uint32_t size0, uint32_t size1,
+                                  uint32_t i0_wide, uint32_t i1_wide,
+                                  uint32_t mode0, uint32_t mode1);
+
+// Fused logits + optional bias + optional Philox4x32-10 Gumbel-max / argmax partial & finish.
+int32_t grt_op_logits_bias_sample_partial(grt_context_t* ctx,
+                                          grt_addr_t base_logits, grt_addr_t bias,
+                                          grt_addr_t temperatures, grt_addr_t offset_buf,
+                                          grt_addr_t logits_out, grt_addr_t partials,
+                                          uint32_t rows, uint32_t width, uint32_t padded,
+                                          uint32_t vocab_start, uint32_t parts,
+                                          uint64_t key, uint32_t step,
+                                          uint32_t base_dtype, uint32_t bias_dtype,
+                                          uint32_t step_dtype,
+                                          uint32_t has_bias, uint32_t store_logits,
+                                          uint32_t do_select, uint32_t sample_enabled);
+
+int32_t grt_op_logits_bias_sample_finish(grt_context_t* ctx,
+                                         grt_addr_t gathered, grt_addr_t result,
+                                         uint32_t rows, uint32_t parts, uint32_t world);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

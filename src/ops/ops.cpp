@@ -5690,4 +5690,164 @@ void fp4_fake_quant(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {src_desc, dst_desc}, lp);
 }
 
+void logits_bias_sample_partial(Stream& stream, KernelCache& cache,
+                                AddrRef base_logits, AddrRef bias,
+                                AddrRef temperatures, AddrRef offset_buf,
+                                AddrRef logits_out, AddrRef partials,
+                                uint32_t rows, uint32_t width, uint32_t padded,
+                                uint32_t vocab_start, uint32_t parts,
+                                uint64_t key, uint32_t step,
+                                DType base_dtype, DType bias_dtype, DType step_dtype,
+                                bool has_bias, bool store_logits,
+                                bool do_select, bool sample_enabled) {
+  const char* where = "logits_bias_sample_partial";
+  if (rows == 0u || padded == 0u) return;
+  if (width > padded) {
+    throw std::invalid_argument("logits_bias_sample_partial: width > padded");
+  }
+  if ((vocab_start % 4u) != 0u) {
+    throw std::invalid_argument("logits_bias_sample_partial: vocab_start must be multiple of 4");
+  }
+  if (parts == 0u) {
+    throw std::invalid_argument("logits_bias_sample_partial: parts must be >= 1");
+  }
+  if ((base_dtype != DType::BF16 && base_dtype != DType::FP32) ||
+      (bias_dtype != DType::BF16 && bias_dtype != DType::FP32) ||
+      (step_dtype != DType::BF16 && step_dtype != DType::FP32)) {
+    throw std::invalid_argument("logits_bias_sample_partial: dtypes must be BF16 or FP32");
+  }
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(padded, where, "padded");
+  check_tpc_dim_i32(parts, where, "parts");
+  if (!has_addr(base_logits)) {
+    throw std::invalid_argument("logits_bias_sample_partial: null base_logits");
+  }
+  if (has_bias && width > 0u && !has_addr(bias)) {
+    throw std::invalid_argument("logits_bias_sample_partial: null bias");
+  }
+  if (sample_enabled && (!has_addr(temperatures) || !has_addr(offset_buf))) {
+    throw std::invalid_argument("logits_bias_sample_partial: null temperatures or offset_buf");
+  }
+  if (store_logits && !has_addr(logits_out)) {
+    throw std::invalid_argument("logits_bias_sample_partial: null logits_out");
+  }
+  if (do_select && !has_addr(partials)) {
+    throw std::invalid_argument("logits_bias_sample_partial: null partials");
+  }
+  if (!store_logits && !do_select) return;
+
+  const size_t base_bytes = static_cast<size_t>(rows) * padded * dtype_size(base_dtype);
+  const size_t bias_bytes =
+      (has_bias && width > 0u) ? static_cast<size_t>(rows) * width * dtype_size(bias_dtype) : 0u;
+  const size_t out_bytes =
+      store_logits ? static_cast<size_t>(rows) * padded * dtype_size(step_dtype) : 0u;
+  const size_t part_bytes =
+      do_select ? static_cast<size_t>(rows) * parts * 64u * sizeof(float) : 0u;
+  if (store_logits && !same_addr(logits_out, base_logits)) {
+    stream.require_disjoint(logits_out, out_bytes, base_logits, base_bytes);
+  }
+  if (store_logits && has_bias && width > 0u) {
+    stream.require_disjoint(logits_out, out_bytes, bias, bias_bytes);
+  }
+  if (do_select) {
+    stream.require_disjoint(partials, part_bytes, base_logits, base_bytes);
+    if (has_bias && width > 0u) stream.require_disjoint(partials, part_bytes, bias, bias_bytes);
+    if (store_logits) stream.require_disjoint(partials, part_bytes, logits_out, out_bytes);
+  }
+
+  const TensorDesc base_d = TensorDesc::read(base_logits, base_dtype, {padded, rows});
+  const TensorDesc bias_d = (has_bias && width > 0u)
+      ? TensorDesc::read(bias, bias_dtype, {width, rows})
+      : TensorDesc::read(base_logits, bias_dtype, {1u, 1u}).with_accessed_bytes(0ull);
+  const TensorDesc temp_d = sample_enabled
+      ? TensorDesc::read(temperatures, DType::FP32, {rows})
+      : TensorDesc::read(base_logits, DType::FP32, {1u}).with_accessed_bytes(0ull);
+  const TensorDesc off_d = sample_enabled
+      ? TensorDesc::read(offset_buf, DType::INT32, {2u})
+      : TensorDesc::read(base_logits, DType::INT32, {1u}).with_accessed_bytes(0ull);
+  const TensorDesc out_d = store_logits
+      ? TensorDesc::contiguous(
+            logits_out, step_dtype,
+            same_addr(logits_out, base_logits) ? Access::ReadWrite : Access::Write,
+            {padded, rows})
+      : TensorDesc::read(base_logits, step_dtype, {1u, 1u}).with_accessed_bytes(0ull);
+  const TensorDesc part_d = do_select
+      ? TensorDesc::write(partials, DType::FP32, {64u, parts, rows})
+      : TensorDesc::read(base_logits, DType::FP32, {1u, 1u, 1u}).with_accessed_bytes(0ull);
+
+  const uint32_t total_blocks = div_ceil(padded, 256u);
+  const uint32_t blocks_per_part = std::max(1u, div_ceil(total_blocks, parts));
+  TpcLaunchParams lp{};
+  if (store_logits) {
+    const bool aligned = stream.try_require_aligned(logits_out, 256u);
+    const size_t row_bytes = static_cast<size_t>(padded) * dtype_size(step_dtype);
+    if (rows == 1u) {
+      lp.grid = {parts, 1u, 1u, 1u, 1u};
+      lp.box = {aligned ? std::max(1u, div_ceil(parts, kNumTpcCores)) : parts, 1u, 1u, 1u, 1u};
+    } else if (aligned && (row_bytes % 256u) == 0u) {
+      lp = make_2d_tile_launch(parts, rows);
+    } else if (aligned) {
+      lp.grid = {parts, rows, 1u, 1u, 1u};
+      lp.box = {parts, make_cacheline_row_launch(rows, {out_d}).box[0], 1u, 1u, 1u};
+    } else {
+      lp.grid = {parts, rows, 1u, 1u, 1u};
+      lp.box = {parts, rows, 1u, 1u, 1u};
+    }
+  } else {
+    lp = make_2d_tile_launch(parts, rows);
+  }
+
+  const uint32_t flags =
+      ((has_bias && width > 0u) ? 1u : 0u) |
+      ((bias_dtype == DType::BF16) ? 2u : 0u) |
+      ((step_dtype == DType::BF16) ? 4u : 0u) |
+      (store_logits ? 8u : 0u) |
+      (do_select ? 16u : 0u) |
+      (sample_enabled ? 32u : 0u);
+  lp.srfs = {
+      SrfArg(rows), SrfArg(width), SrfArg(padded), SrfArg(vocab_start),
+      SrfArg(blocks_per_part),
+      SrfArg(static_cast<uint32_t>(key & 0xFFFFFFFFull)),
+      SrfArg(static_cast<uint32_t>((key >> 32u) & 0xFFFFFFFFull)),
+      SrfArg(step), SrfArg(flags),
+  };
+  const TpcKernel& kern = cache.load_aot(
+      base_dtype == DType::BF16 ? "sampling/philox_gumbel_partial_bf16"
+                                : "sampling/philox_gumbel_partial_f32");
+  stream.tpc(kern, {base_d, bias_d, temp_d, off_d, out_d, part_d}, lp);
+}
+
+void logits_bias_sample_finish(Stream& stream, KernelCache& cache,
+                               AddrRef gathered, AddrRef result,
+                               uint32_t rows, uint32_t parts, uint32_t world) {
+  const char* where = "logits_bias_sample_finish";
+  if (rows == 0u) return;
+  if (parts == 0u || world == 0u) {
+    throw std::invalid_argument("logits_bias_sample_finish: parts and world must be >= 1");
+  }
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(parts, where, "parts");
+  check_tpc_dim_i32(world, where, "world");
+  if (!has_addr(gathered) || !has_addr(result)) {
+    throw std::invalid_argument("logits_bias_sample_finish: null device address");
+  }
+  const size_t in_bytes = static_cast<size_t>(world) * rows * parts * 64u * sizeof(float);
+  const size_t out_bytes = static_cast<size_t>(rows) * sizeof(int64_t);
+  stream.require_disjoint(result, out_bytes, gathered, in_bytes);
+
+  const TpcKernel& kern = cache.load_aot("sampling/philox_gumbel_finish");
+  const TensorDesc g_d = TensorDesc::read(gathered, DType::FP32, {64u, parts, rows, world});
+  const TensorDesc r_d = TensorDesc::write(result, DType::INT32, {2u, rows});
+  TpcLaunchParams lp{};
+  lp.grid = {rows, 1u, 1u, 1u, 1u};
+  if (rows > 32u && stream.try_require_aligned(result, 256u)) {
+    const uint32_t slabs = div_ceil(rows, 32u);
+    lp.box = {std::max(1u, div_ceil(slabs, kNumTpcCores)) * 32u, 1u, 1u, 1u, 1u};
+  } else {
+    lp.box = {rows, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(rows), SrfArg(parts), SrfArg(world)};
+  stream.tpc(kern, {g_d, r_d}, lp);
+}
+
 }  // namespace gaudirt::ops

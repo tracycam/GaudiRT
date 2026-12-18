@@ -1633,4 +1633,53 @@ int32_t grt_op_fp4_fake_quant(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_flatten_2d_checked(grt_context_t* ctx,
+                                  grt_addr_t idx0, grt_addr_t idx1, grt_addr_t out,
+                                  uint32_t rows, uint32_t cols,
+                                  uint32_t size0, uint32_t size1,
+                                  uint32_t i0_wide, uint32_t i1_wide,
+                                  uint32_t mode0, uint32_t mode1) {
+  GRT_OP_TRY(ctx, "grt_op_flatten_2d_checked")
+  gaudirt::ops::flatten_2d_checked(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(idx0), to_addr_ref(idx1), to_addr_ref(out),
+      rows, cols, size0, size1,
+      i0_wide != 0u, i1_wide != 0u, mode0, mode1);
+  GRT_OP_CATCH()
+}
+
+int32_t grt_op_logits_bias_sample_partial(grt_context_t* ctx,
+                                          grt_addr_t base_logits, grt_addr_t bias,
+                                          grt_addr_t temperatures, grt_addr_t offset_buf,
+                                          grt_addr_t logits_out, grt_addr_t partials,
+                                          uint32_t rows, uint32_t width, uint32_t padded,
+                                          uint32_t vocab_start, uint32_t parts,
+                                          uint64_t key, uint32_t step,
+                                          uint32_t base_dtype, uint32_t bias_dtype,
+                                          uint32_t step_dtype,
+                                          uint32_t has_bias, uint32_t store_logits,
+                                          uint32_t do_select, uint32_t sample_enabled) {
+  GRT_OP_TRY(ctx, "grt_op_logits_bias_sample_partial")
+  gaudirt::ops::logits_bias_sample_partial(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(base_logits), to_addr_ref(bias),
+      to_addr_ref(temperatures), to_addr_ref(offset_buf),
+      to_addr_ref(logits_out), to_addr_ref(partials),
+      rows, width, padded, vocab_start, parts, key, step,
+      to_dtype(base_dtype), to_dtype(bias_dtype), to_dtype(step_dtype),
+      has_bias != 0u, store_logits != 0u, do_select != 0u, sample_enabled != 0u);
+  GRT_OP_CATCH()
+}
+
+int32_t grt_op_logits_bias_sample_finish(grt_context_t* ctx,
+                                         grt_addr_t gathered, grt_addr_t result,
+                                         uint32_t rows, uint32_t parts, uint32_t world) {
+  GRT_OP_TRY(ctx, "grt_op_logits_bias_sample_finish")
+  gaudirt::ops::logits_bias_sample_finish(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(gathered), to_addr_ref(result),
+      rows, parts, world);
+  GRT_OP_CATCH()
+}
+
 }  // extern "C"

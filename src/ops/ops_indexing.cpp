@@ -1876,4 +1876,71 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
   return workspace.bytes();
 }
 
+void flatten_2d_checked(Stream& stream, KernelCache& cache,
+                        AddrRef idx0, AddrRef idx1, AddrRef out,
+                        uint32_t rows, uint32_t cols,
+                        uint32_t size0, uint32_t size1,
+                        bool i0_wide, bool i1_wide,
+                        uint32_t mode0, uint32_t mode1) {
+  const char* where = "flatten_2d_checked";
+  if (rows == 0u || cols == 0u) return;
+  if (mode0 > 3u || mode1 > 3u) {
+    throw std::invalid_argument("flatten_2d_checked: mode must be in [0, 3]");
+  }
+  check_tpc_dim_i32(rows, where, "rows");
+  check_tpc_dim_i32(cols, where, "cols");
+  check_tpc_dim_i32(size0, where, "size0");
+  check_tpc_dim_i32(size1, where, "size1");
+  if (static_cast<uint64_t>(size0) * static_cast<uint64_t>(size1) >
+      static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("flatten_2d_checked: size0 * size1 exceeds INT32_MAX");
+  }
+  if (!has_addr(idx0) || !has_addr(idx1) || !has_addr(out)) {
+    throw std::invalid_argument("flatten_2d_checked: null device address");
+  }
+
+  auto make_idx_desc = [&](AddrRef addr, bool wide, uint32_t mode) -> TensorDesc {
+    const uint32_t w = wide ? 2u : 1u;
+    const uint32_t d0 = (mode == 0u || mode == 2u) ? (cols * w) : w;
+    const uint32_t d1 = (mode == 0u || mode == 1u) ? rows : 1u;
+    check_tpc_dim_i32(d0, where, "idx_dim0");
+    return TensorDesc::read(addr, DType::INT32, {d0, d1});
+  };
+  auto idx_bytes = [&](bool wide, uint32_t mode) -> size_t {
+    const size_t esz = wide ? 8u : 4u;
+    const size_t c = (mode == 0u || mode == 2u) ? cols : 1u;
+    const size_t r = (mode == 0u || mode == 1u) ? rows : 1u;
+    return r * c * esz;
+  };
+  const size_t out_bytes = static_cast<size_t>(rows) * cols * sizeof(int32_t);
+  stream.require_disjoint(out, out_bytes, idx0, idx_bytes(i0_wide, mode0));
+  stream.require_disjoint(out, out_bytes, idx1, idx_bytes(i1_wide, mode1));
+
+  const char* aot_name = i0_wide
+      ? (i1_wide ? "common/flatten_2d_checked_i64_i64" : "common/flatten_2d_checked_i64_i32")
+      : (i1_wide ? "common/flatten_2d_checked_i32_i64" : "common/flatten_2d_checked_i32_i32");
+  const TpcKernel& kern = cache.load_aot(aot_name);
+  const TensorDesc d0 = make_idx_desc(idx0, i0_wide, mode0);
+  const TensorDesc d1 = make_idx_desc(idx1, i1_wide, mode1);
+  const TensorDesc out_desc = TensorDesc::write(out, DType::INT32, {cols, rows});
+
+  const uint32_t c_chunks = div_ceil(cols, 64u);
+  const bool aligned = stream.try_require_aligned(out, 256u);
+  TpcLaunchParams lp{};
+  lp.grid = {c_chunks, rows, 1u, 1u, 1u};
+  if (rows == 1u) {
+    lp.box = {aligned ? std::max(1u, div_ceil(c_chunks, kNumTpcCores)) : c_chunks,
+              1u, 1u, 1u, 1u};
+  } else if (aligned && (cols % 64u) == 0u) {
+    lp = make_2d_tile_launch(c_chunks, rows);
+  } else {
+    lp.box = {c_chunks,
+              aligned ? make_cacheline_row_launch(rows, {out_desc}).box[0] : rows,
+              1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(rows), SrfArg(cols), SrfArg(size0), SrfArg(size1),
+             SrfArg(mode0), SrfArg(mode1)};
+  stream.tpc(kern, {d0, d1, out_desc}, lp);
+}
+
 }  // namespace gaudirt::ops

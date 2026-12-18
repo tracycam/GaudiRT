@@ -1432,4 +1432,32 @@ void fp4_fake_quant(Stream& stream, KernelCache& cache,
                     AddrRef src, AddrRef dst,
                     uint32_t num_elems, DType dtype, uint32_t scale_mode);
 
+// Fused 2D checked index flatten (replaces wrap_neg + bounds checks + mul + add + where):
+//   out[r, c] = (valid0 && valid1) ? (w0 * size1 + w1) : -1  (INT32, shape [rows, cols]).
+//   mode0/mode1: 0=full [rows, cols], 1=col-bcast [rows, 1], 2=row-bcast [1, cols], 3=scalar [1, 1].
+void flatten_2d_checked(Stream& stream, KernelCache& cache,
+                        AddrRef idx0, AddrRef idx1, AddrRef out,
+                        uint32_t rows, uint32_t cols,
+                        uint32_t size0, uint32_t size1,
+                        bool i0_wide, bool i1_wide,
+                        uint32_t mode0, uint32_t mode1);
+
+// Fused logits + optional bias + optional logits_out store + optional Philox4x32-10
+// Gumbel-max / argmax partial reduction into cacheline-isolated [rows, parts * 64] FP32.
+void logits_bias_sample_partial(Stream& stream, KernelCache& cache,
+                                AddrRef base_logits, AddrRef bias,
+                                AddrRef temperatures, AddrRef offset_buf,
+                                AddrRef logits_out, AddrRef partials,
+                                uint32_t rows, uint32_t width, uint32_t padded,
+                                uint32_t vocab_start, uint32_t parts,
+                                uint64_t key, uint32_t step,
+                                DType base_dtype, DType bias_dtype, DType step_dtype,
+                                bool has_bias, bool store_logits,
+                                bool do_select, bool sample_enabled);
+
+// Reduce gathered [world * rows, parts * 64] FP32 partials -> [rows] INT64 token IDs.
+void logits_bias_sample_finish(Stream& stream, KernelCache& cache,
+                               AddrRef gathered, AddrRef result,
+                               uint32_t rows, uint32_t parts, uint32_t world);
+
 }  // namespace gaudirt::ops
