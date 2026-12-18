@@ -27,6 +27,8 @@ void main(tensor table, tensor row_ids, tensor col_ids, tensor row_lens, tensor 
   const int cb_beg = beg[0];
   const int cb_end = s_i32_min(end[0], n_cb);
   const int full_col_lim = table_cols / col_stride;
+  const int64 lid = (int64)read_lane_id_4b_b();
+  const int64 neg1 = (int64)(-1);
 
   for (int b = beg[1]; b < b_end; ++b) {
     const int r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_ids));
@@ -37,40 +39,82 @@ void main(tensor table, tensor row_ids, tensor col_ids, tensor row_lens, tensor 
       rlen = s_i32_min(rlen, s_i32_max(0, rl));
     }
     if (!r_ok) rlen = 0;
+    const unsigned u_rlen = (unsigned)rlen;
 
     for (int cb = cb_beg; cb < cb_end; ++cb) {
       const int j0 = cb << 6;
       const int j_end = s_i32_min(j0 + 64, out_cols);
-      int j = j0;
-      #pragma clang loop unroll(disable)
-      for (; j + 4 <= j_end; j += 4) {
-        const int c0 = s_i32_ld_g(gen_addr((int5){j + 0, b, 0, 0, 0}, col_ids));
-        const int c1 = s_i32_ld_g(gen_addr((int5){j + 1, b, 0, 0, 0}, col_ids));
-        const int c2 = s_i32_ld_g(gen_addr((int5){j + 2, b, 0, 0, 0}, col_ids));
-        const int c3 = s_i32_ld_g(gen_addr((int5){j + 3, b, 0, 0, 0}, col_ids));
-        int v0 = -1, v1 = -1, v2 = -1, v3 = -1;
-        if (c0 >= 0 && c0 < rlen) {
-          const int raw = s_i32_ld_g(gen_addr((int5){c0 * col_stride, r, 0, 0, 0}, table));
-          v0 = (raw < 0) ? -1 : (raw >> val_shift);
+      if (j0 + 64 <= out_cols) {
+        if (rlen == 0) {
+          v_i32_st_tnsr((int5){j0, b, 0, 0, 0}, out, neg1);
+          continue;
         }
-        if (c1 >= 0 && c1 < rlen) {
-          const int raw = s_i32_ld_g(gen_addr((int5){c1 * col_stride, r, 0, 0, 0}, table));
-          v1 = (raw < 0) ? -1 : (raw >> val_shift);
+        if (cb + 2 < cb_end) {
+          prefetch(gen_addr((int5){(cb + 2) << 6, b, 0, 0, 0}, col_ids));
         }
-        if (c2 >= 0 && c2 < rlen) {
-          const int raw = s_i32_ld_g(gen_addr((int5){c2 * col_stride, r, 0, 0, 0}, table));
-          v2 = (raw < 0) ? -1 : (raw >> val_shift);
+        int64 out_v = neg1;
+        const unsigned base_c = (unsigned)s_i32_ld_g(gen_addr((int5){j0, b, 0, 0, 0}, col_ids));
+        unsigned contig_diff = (col_stride == 1 && base_c < u_rlen && (u_rlen - base_c) >= 64u)
+                                   ? 0u
+                                   : 1u;
+        if (contig_diff == 0u) {
+          #pragma clang loop unroll(disable)
+          for (int o = 0; o < 64; o += 4) {
+            const unsigned c0 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 0, b, 0, 0, 0}, col_ids));
+            const unsigned c1 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 1, b, 0, 0, 0}, col_ids));
+            const unsigned c2 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 2, b, 0, 0, 0}, col_ids));
+            const unsigned c3 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 3, b, 0, 0, 0}, col_ids));
+            contig_diff |= (c0 ^ (base_c + (unsigned)(o + 0))) |
+                           (c1 ^ (base_c + (unsigned)(o + 1))) |
+                           (c2 ^ (base_c + (unsigned)(o + 2))) |
+                           (c3 ^ (base_c + (unsigned)(o + 3)));
+          }
+          if (contig_diff == 0u) {
+            const int64 raw = v_i32_ld_tnsr_b((int5){(int)base_c, r, 0, 0, 0}, table);
+            out_v = v_i32_sel_less_i32_b(raw, 0, -1, raw >> val_shift);
+            v_i32_st_tnsr((int5){j0, b, 0, 0, 0}, out, out_v);
+            continue;
+          }
         }
-        if (c3 >= 0 && c3 < rlen) {
-          const int raw = s_i32_ld_g(gen_addr((int5){c3 * col_stride, r, 0, 0, 0}, table));
-          v3 = (raw < 0) ? -1 : (raw >> val_shift);
+        // Single-pass 4-way scan + non-blocking table prefetch + single 256B vector store.
+        #pragma clang loop unroll(disable)
+        for (int o = 0; o < 64; o += 4) {
+          const unsigned c0 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 0, b, 0, 0, 0}, col_ids));
+          const unsigned c1 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 1, b, 0, 0, 0}, col_ids));
+          const unsigned c2 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 2, b, 0, 0, 0}, col_ids));
+          const unsigned c3 = (unsigned)s_i32_ld_g(gen_addr((int5){j0 + o + 3, b, 0, 0, 0}, col_ids));
+          const unsigned m01 = (c0 < c1) ? c0 : c1;
+          const unsigned m23 = (c2 < c3) ? c2 : c3;
+          const unsigned mn = (m01 < m23) ? m01 : m23;
+          if (mn < u_rlen) {
+            if (col_stride >= 4) {
+              if (c0 < u_rlen) prefetch(gen_addr((int5){(int)c0 * col_stride, r, 0, 0, 0}, table));
+              if (c1 < u_rlen) prefetch(gen_addr((int5){(int)c1 * col_stride, r, 0, 0, 0}, table));
+              if (c2 < u_rlen) prefetch(gen_addr((int5){(int)c2 * col_stride, r, 0, 0, 0}, table));
+              if (c3 < u_rlen) prefetch(gen_addr((int5){(int)c3 * col_stride, r, 0, 0, 0}, table));
+            }
+            if (c0 < u_rlen) {
+              const int raw = s_i32_ld_g(gen_addr((int5){(int)c0 * col_stride, r, 0, 0, 0}, table));
+              if (raw >= 0) out_v = v_i32_sel_eq_i32_b(lid, (int64)(o + 0), (int64)(raw >> val_shift), out_v);
+            }
+            if (c1 < u_rlen) {
+              const int raw = s_i32_ld_g(gen_addr((int5){(int)c1 * col_stride, r, 0, 0, 0}, table));
+              if (raw >= 0) out_v = v_i32_sel_eq_i32_b(lid, (int64)(o + 1), (int64)(raw >> val_shift), out_v);
+            }
+            if (c2 < u_rlen) {
+              const int raw = s_i32_ld_g(gen_addr((int5){(int)c2 * col_stride, r, 0, 0, 0}, table));
+              if (raw >= 0) out_v = v_i32_sel_eq_i32_b(lid, (int64)(o + 2), (int64)(raw >> val_shift), out_v);
+            }
+            if (c3 < u_rlen) {
+              const int raw = s_i32_ld_g(gen_addr((int5){(int)c3 * col_stride, r, 0, 0, 0}, table));
+              if (raw >= 0) out_v = v_i32_sel_eq_i32_b(lid, (int64)(o + 3), (int64)(raw >> val_shift), out_v);
+            }
+          }
         }
-        s_i32_st_g(gen_addr((int5){j + 0, b, 0, 0, 0}, out), v0);
-        s_i32_st_g(gen_addr((int5){j + 1, b, 0, 0, 0}, out), v1);
-        s_i32_st_g(gen_addr((int5){j + 2, b, 0, 0, 0}, out), v2);
-        s_i32_st_g(gen_addr((int5){j + 3, b, 0, 0, 0}, out), v3);
+        v_i32_st_tnsr((int5){j0, b, 0, 0, 0}, out, out_v);
+        continue;
       }
-      for (; j < j_end; ++j) {
+      for (int j = j0; j < j_end; ++j) {
         const int c0 = s_i32_ld_g(gen_addr((int5){j, b, 0, 0, 0}, col_ids));
         int v0 = -1;
         if (c0 >= 0 && c0 < rlen) {
