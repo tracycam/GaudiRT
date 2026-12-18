@@ -839,11 +839,34 @@ void test_attention_and_argmax_plan() {
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
             "MXFP4 T=16 Auto stays VpuStreaming under physical roofline model");
       mx.num_tokens = 32;
-      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 T=32 (mu=2) Auto stays VpuStreaming (silicon ABBA: VPU 1.81ms < MME 1.90ms)");
+      CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
+            "MXFP4 T=32 (mu=2) Auto switches to HybridMme (silicon: MME 0.663ms < VPU 0.845ms)");
       mx.num_tokens = 64;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 T=64 (mu=4) Auto switches to HybridMme (silicon ABBA: MME 2.24ms < VPU 3.07ms)");
+            "MXFP4 T=64 (mu=4) Auto uses HybridMme (silicon: MME 0.748ms < VPU 1.337ms)");
+
+      // Large-expert EP8 MXFP4 (H=5120, I=2304, E=384, E_loc=48, K=6):
+      //   T=64 stays VpuStreaming; T=128 activates Split-SRAM HybridMme (48M) but stays
+      //   VpuStreaming under pure-HBM (0M); T=256 switches to HybridMme even under pure-HBM.
+      MoeConfig mxl{};
+      mxl.hidden_dim = 5120u; mxl.inter_dim = 2304u; mxl.num_experts = 384u;
+      mxl.local_experts = 48u; mxl.top_k = 6u; mxl.quant_mode = MoeQuantMode::MXFP4;
+      mxl.exec_mode = MoeExecMode::Auto;
+      mxl.num_tokens = 64u;
+      CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::VpuStreaming,
+            "MXFP4 large-expert T=64 (mu=1) stays VpuStreaming (silicon: 0.838ms < 0.995ms)");
+      mxl.num_tokens = 128u;
+      const auto mxl128 = MoePlan::plan(mxl);
+      CHECK(mxl128.resolved_mode == MoeExecMode::HybridMme && mxl128.uses_split_sram &&
+                !mxl128.fits_in_sram && mxl128.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+                mxl128.layout.mme_mx4_ce13_off > mxl128.layout.mme_mx4_flags2_off &&
+                mxl128.layout.mme_mx4_ce2_off > mxl128.layout.mme_mx4_ce13_off,
+            "MXFP4 large-expert T=128 (mu=2) selects Split-SRAM HybridMme with pre-scanned col_exp");
+      CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::VpuStreaming,
+            "MXFP4 large-expert T=128 (0M SRAM) stays VpuStreaming under pure-HBM roofline");
+      mxl.num_tokens = 256u;
+      CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::HybridMme,
+            "MXFP4 large-expert T=256 (0M SRAM) selects HybridMme even under pure-HBM roofline");
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);

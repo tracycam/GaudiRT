@@ -212,7 +212,7 @@ static inline void tpc_mxfp4_decode_exact_4d_kg(
 }
 
 void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
-          tensor w_fp8, tensor col_scale_out,
+          tensor tile_col_exp, tensor w_fp8, tensor col_scale_out,
           int v_start, int v_count, int use_tile_flags) {
   const int N = get_dim_size(w_fp8, 0);
   const int K = get_dim_size(w_fp8, 1);
@@ -278,11 +278,18 @@ void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
       const int kg_end = s_i32_min(k_groups, kg_beg + kg_per);
       if (kg_beg >= kg_end) continue;
 
-      // Pass 1: 2-way pipelined smax -> col_exp for both halves (only ks == 0 writes col_scale_out).
-      const uchar256 smax0 = tpc_mxfp4_scan_smax_256(w_scale, n0, le, k_groups, f0 == 1);
-      const uchar256 smax1 = tpc_mxfp4_scan_smax_256(w_scale, n1, le, k_groups, f1 == 1);
-      const uchar256 col_exp0 = v_u8_sel_less_u8_b(smax0, (uchar256)6, (uchar256)1, smax0 - (uchar256)5);
-      const uchar256 col_exp1 = v_u8_sel_less_u8_b(smax1, (uchar256)6, (uchar256)1, smax1 - (uchar256)5);
+      // Load pre-scanned col_exp (1x 256B SRAM hit) when use_tile_flags != 0, skipping the
+      // redundant Pass-1 w_scale scan across all k_groups and k_splits.
+      uchar256 col_exp0, col_exp1;
+      if (use_tile_flags != 0) {
+        col_exp0 = v_u8_ld_tnsr_b((int5){n0, le, 0, 0, 0}, tile_col_exp);
+        col_exp1 = v_u8_ld_tnsr_b((int5){n1, le, 0, 0, 0}, tile_col_exp);
+      } else {
+        const uchar256 smax0 = tpc_mxfp4_scan_smax_256(w_scale, n0, le, k_groups, 1);
+        const uchar256 smax1 = tpc_mxfp4_scan_smax_256(w_scale, n1, le, k_groups, 1);
+        col_exp0 = v_u8_sel_less_u8_b(smax0, (uchar256)6, (uchar256)1, smax0 - (uchar256)5);
+        col_exp1 = v_u8_sel_less_u8_b(smax1, (uchar256)6, (uchar256)1, smax1 - (uchar256)5);
+      }
       if (ks == 0) {
         tpc_mxfp4_store_col_scale(col_scale_out, n0, e_off, col_exp0);
         tpc_mxfp4_store_col_scale(col_scale_out, n1, e_off, col_exp1);
@@ -298,9 +305,10 @@ void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
 
       if (f0 == 2 && f1 == 2) {
         // Tier 0 (2-VPU-op dual-plane lut2) + lockstep L1D-coalesced 512-col Ping-Pong!
+        // Tier 0 guarantees smax >= 6, so col_exp == smax - 5 and smax - 1 == col_exp + 4.
         const uchar256 lut2 = tpc_mxfp4_make_fp8_lut2();
-        const uchar256 smax0_m1 = smax0 - (uchar256)1;
-        const uchar256 smax1_m1 = smax1 - (uchar256)1;
+        const uchar256 smax0_m1 = col_exp0 + (uchar256)4;
+        const uchar256 smax1_m1 = col_exp1 + (uchar256)4;
         #pragma clang loop unroll(disable)
         for (int kg = kg_beg; kg < kg_end; ++kg) {
           const uchar256 s0 = v_u8_ld_tnsr_b(sp0, w_scale); sp0[1] += 1;
@@ -411,9 +419,13 @@ void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
         ? s_i32_ld_g(gen_addr((int5){nb, le, 0, 0, 0}, tile_flags))
         : 1;
 
-    const uchar256 smax = tpc_mxfp4_scan_smax_256(w_scale, n0, le, k_groups, flag == 1);
-    const uchar256 col_exp = v_u8_sel_less_u8_b(
-        smax, (uchar256)6, (uchar256)1, smax - (uchar256)5);
+    uchar256 col_exp;
+    if (use_tile_flags != 0) {
+      col_exp = v_u8_ld_tnsr_b((int5){n0, le, 0, 0, 0}, tile_col_exp);
+    } else {
+      const uchar256 smax = tpc_mxfp4_scan_smax_256(w_scale, n0, le, k_groups, 1);
+      col_exp = v_u8_sel_less_u8_b(smax, (uchar256)6, (uchar256)1, smax - (uchar256)5);
+    }
     tpc_mxfp4_store_col_scale(col_scale_out, n0, e_off, col_exp);
 
     int5 sp = {n0, 0, le, 0, 0};
@@ -422,7 +434,7 @@ void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
     if (is_4d) {
       int5 wp = {0, nb, 0, le, 0};
       if (flag == 2) {
-        const uchar256 smax_m1 = smax - (uchar256)1;
+        const uchar256 smax_m1 = col_exp + (uchar256)4;
         #pragma clang loop unroll(disable)
         for (int kg = 0; kg < k_groups; ++kg) {
           const uchar256 s = v_u8_ld_tnsr_b(sp, w_scale); sp[1] += 1;
@@ -496,7 +508,7 @@ void main(tensor w_mxfp4, tensor w_scale, tensor tile_exp, tensor tile_flags,
       // 3D fallback {N/2, K, E}: mask UNPCK_4_TO_8 bits[3:0] cleanly.
       int5 wp = {n0 >> 1, 0, le, 0, 0};
       if (flag == 2) {
-        const uchar256 smax_m1 = smax - (uchar256)1;
+        const uchar256 smax_m1 = col_exp + (uchar256)4;
         #pragma clang loop unroll(disable)
         for (int kg = 0; kg < k_groups; ++kg) {
           const uchar256 s = v_u8_ld_tnsr_b(sp, w_scale); sp[1] += 1;

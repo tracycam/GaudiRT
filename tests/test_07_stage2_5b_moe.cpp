@@ -2440,6 +2440,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                   TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
                   TensorDesc::read(dt.addr(), DType::INT32, {E}),
                   TensorDesc::read(dt.addr(), DType::INT32, {1u, E}),
+                  TensorDesc::read(ds.addr(), DType::UINT8, {1u, E}),
                   TensorDesc::write(do_fp8.addr(), DType::FP8_143, {N, K, 1u}),
                   TensorDesc::write(do_cs.addr(), DType::FP32, {N, 1u})},
                  lp);
@@ -2495,12 +2496,15 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       auto dt = dev.alloc_hbm(tmap.size() * 4u);
       auto dflags = dev.alloc_hbm(static_cast<size_t>(E) * FSTR * 4u);
       auto dflags2 = dev.alloc_hbm(static_cast<size_t>(E) * FSTR * 4u);
+      auto dce = dev.alloc_hbm(static_cast<size_t>(E) * N);
+      auto dce2 = dev.alloc_hbm(static_cast<size_t>(E) * N);
       auto do_fp8 = dev.alloc_hbm(static_cast<size_t>(E) * K * N);
       auto do_cs = dev.alloc_hbm(static_cast<size_t>(E) * N * 4u);
       dev.copy_h2d(dw.addr(), hw.data(), hw.size());
       dev.copy_h2d(ds.addr(), hsc.data(), hsc.size());
       dev.copy_h2d(dt.addr(), tmap.data(), tmap.size() * 4u);
       dev.memset_u32(dflags.addr(), 0xFFFFFFFFu, static_cast<size_t>(E) * FSTR * 4u);
+      dev.memset_u32(dce.addr(), 0x00000000u, static_cast<size_t>(E) * N);
       dev.memset_u32(do_fp8.addr(), 0x00000000u, static_cast<size_t>(E) * K * N);
 
       {
@@ -2511,7 +2515,9 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                    {TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
                     TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
                     TensorDesc::write(dflags.addr(), DType::INT32, {FSTR, E}),
-                    TensorDesc::write(dflags2.addr(), DType::INT32, {FSTR, E})},
+                    TensorDesc::write(dflags2.addr(), DType::INT32, {FSTR, E}),
+                    TensorDesc::write(dce.addr(), DType::UINT8, {N, E}),
+                    TensorDesc::write(dce2.addr(), DType::UINT8, {N, E})},
                    lps);
       }
       {
@@ -2524,6 +2530,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                     TensorDesc::read(ds.addr(), DType::UINT8, {N, K / 32u, E}),
                     TensorDesc::read(dt.addr(), DType::INT32, {E}),
                     TensorDesc::read(dflags.addr(), DType::INT32, {FSTR, E}),
+                    TensorDesc::read(dce.addr(), DType::UINT8, {N, E}),
                     TensorDesc::write(do_fp8.addr(), DType::FP8_143, {N, K, E}),
                     TensorDesc::write(do_cs.addr(), DType::FP32, {N, E})},
                    lp);

@@ -8,7 +8,8 @@
 // Dispatched with contiguous experts [beg[0]..end[0]) + 256B vector stores -> 0 false sharing!
 #include "tpc_math_safe.h"
 
-static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out, int le) {
+static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out,
+                                               tensor ce_out, int le) {
   const int N = get_dim_size(w_sc, 0);
   const int k_groups = get_dim_size(w_sc, 1);
   const int n_nb = (N + 255) >> 8;
@@ -43,6 +44,8 @@ static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out, in
       }
       const uchar256 col_exp = v_u8_sel_less_u8_b(
           smax, (uchar256)6, (uchar256)1, smax - (uchar256)5);
+      // Persist col_exp so moe_dequant_mxfp4_to_fp8 skips redundant Pass-1 scale scans.
+      v_u8_st_tnsr((int5){n0, le, 0, 0, 0}, ce_out, col_exp);
       const uchar256 max_depth = v_u8_sel_less_u8_b(smin, col_exp, col_exp - smin, (uchar256)0);
       const uchar256 slow_lane = v_u8_max_b(
           any_nan, v_u8_sel_grt_u8_b(max_depth, (uchar256)5, (uchar256)1, (uchar256)0));
@@ -63,13 +66,14 @@ static inline void tpc_scan_mxfp4_scale_expert(tensor w_sc, tensor flags_out, in
   }
 }
 
-void main(tensor w13_scale, tensor w2_scale, tensor flags13, tensor flags2) {
+void main(tensor w13_scale, tensor w2_scale, tensor flags13, tensor flags2,
+          tensor ce13, tensor ce2) {
   const int E = get_dim_size(w13_scale, 2);
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   for (int le = beg[0]; le < end[0]; ++le) {
     if (le >= E) break;
-    tpc_scan_mxfp4_scale_expert(w13_scale, flags13, le);
-    tpc_scan_mxfp4_scale_expert(w2_scale, flags2, le);
+    tpc_scan_mxfp4_scale_expert(w13_scale, flags13, ce13, le);
+    tpc_scan_mxfp4_scale_expert(w2_scale, flags2, ce2, le);
   }
 }

@@ -88,6 +88,8 @@ struct MoeWorkspaceLayout {
   size_t mme_tile_exp_off = 0;
   size_t mme_mx4_flags13_off = 0;  // {align_up(ceil(2*I/256),64), E_local} INT32 (MXFP4 fast/exact tile flags)
   size_t mme_mx4_flags2_off = 0;   // {align_up(ceil(H/256),64),   E_local} INT32 (MXFP4 fast/exact tile flags)
+  size_t mme_mx4_ce13_off = 0;     // {align_up(2*I,256), E_local} UINT8 (pre-scanned col_exp = max(smax-5,1))
+  size_t mme_mx4_ce2_off = 0;      // {align_up(H,256),   E_local} UINT8 (pre-scanned col_exp = max(smax-5,1))
   size_t mme_pred_lines_off = 0;   // 256B-aligned QMAN hardware predicate lines (hot_base SRAM)
   size_t mme_x_fp8_off = 0;    // Pre-quantized FP8_143 x (cold_base in split-SRAM mode; shared with x_buf_off on MXFP4)
 
@@ -129,13 +131,17 @@ struct MoeKernelEfficiency {
   double hbm_stream_eff = 0.65;                 // Achieved VPU streaming HBM BW / hbm_peak
   double sram_stream_eff = 0.60;                // Achieved TPC SRAM gather/scatter BW / sram_peak
   double vpu_fp32_acc_eff = 0.19;               // Achieved BF16/FP8->FP32 VPU FLOP/s / vpu_fp32_peak
-  double vpu_mxfp4_acc_eff = 0.29;              // Achieved MXFP4->FP8 VPU FLOP/s / vpu_fp32_peak
+  // Measured HL-225 Mod 4 silicon: VPU MXFP4 uses FP8->FP32 MACs (4.51 TF/s = 0.74x vpu_fp32_peak
+  // at T=256); HybridMme MXFP4 SRAM ping-pong after Pass-1 col_exp reuse achieves 1.14e12 elems/s
+  // = 23.8 elems/core-cycle (H=5120, I=2304, E_loc=48, 1.485 ms end-to-end).
+  double vpu_mxfp4_acc_eff = 0.75;              // Achieved MXFP4 VPU FLOP/s / vpu_fp32_peak
   double mme_bf16_weight_hbm_eff = 0.33;        // Achieved BF16 MME weight staging BW / hbm_peak
   double mme_fp8_deq_elems_per_core_cycle = 3.75;   // FP8 weight dequant throughput / TPC core-cycle
-  double mme_mxfp4_deq_elems_per_core_cycle = 5.625;// MXFP4 weight dequant throughput / TPC core-cycle
+  double mme_mxfp4_deq_elems_per_core_cycle = 24.0; // MXFP4 weight dequant+MME throughput / TPC core-cycle
   double vpu_overlap_penalty = 0.35;            // Non-overlapped fraction of min(mem, compute)
   double vpu_launch_overhead_sec = 25.0e-6;
-  double mme_base_overhead_sec = 35.0e-6;
+  // Empty-route HybridMme dispatch overhead excluding MXFP4 scale pre-scan (129 us - 52 us = 77 us).
+  double mme_base_overhead_sec = 75.0e-6;
   double mme_per_chunk_overhead_sec = 4.0e-6;
 };
 

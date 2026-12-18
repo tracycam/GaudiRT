@@ -85,7 +85,8 @@ struct MoeEffectiveHardware {
 MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
                                                bool uses_fp8_mme,
                                                const HardwareSpec& hw,
-                                               const MoeKernelEfficiency& eff) noexcept {
+                                               const MoeKernelEfficiency& eff,
+                                               bool weights_in_sram) noexcept {
   MoeEffectiveHardware e{};
   e.hbm_eff_bytes_per_sec = std::max(1.0, hw.hbm_peak_bytes_per_sec * eff.hbm_stream_eff);
   e.sram_eff_bytes_per_sec = std::max(1.0, hw.sram_peak_bytes_per_sec * eff.sram_stream_eff);
@@ -97,11 +98,16 @@ MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
       1.0, uses_fp8_mme ? hw.mme_fp8_peak_flops_per_sec : hw.mme_bf16_peak_flops_per_sec);
   e.mme_native_m = std::max(1.0, static_cast<double>(hw.mme_native_m));
   if (cfg.quant_mode == MoeQuantMode::MXFP4) {
-    e.mme_weight_elems_per_sec =
+    const double deq_rate =
         std::max(1.0, hw.tpc_core_cycles_per_sec() * eff.mme_mxfp4_deq_elems_per_core_cycle);
-  } else if (cfg.quant_mode == MoeQuantMode::BlockFP8_128) {
+    // Pure-HBM fallback pays 1B dequant write + 1B MME read per staged FP8 element.
     e.mme_weight_elems_per_sec =
+        weights_in_sram ? deq_rate : std::min(deq_rate, e.hbm_eff_bytes_per_sec / 2.0);
+  } else if (cfg.quant_mode == MoeQuantMode::BlockFP8_128) {
+    const double deq_rate =
         std::max(1.0, hw.tpc_core_cycles_per_sec() * eff.mme_fp8_deq_elems_per_core_cycle);
+    e.mme_weight_elems_per_sec =
+        weights_in_sram ? deq_rate : std::min(deq_rate, e.hbm_eff_bytes_per_sec / 2.0);
   } else {
     e.mme_weight_elems_per_sec =
         std::max(1.0, (hw.hbm_peak_bytes_per_sec * eff.mme_bf16_weight_hbm_eff) / 2.0);
@@ -155,10 +161,12 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
                                         bool uses_fp8_mme,
                                         bool mme_dims_aligned,
                                         const HardwareSpec& hw,
-                                        const MoeKernelEfficiency& eff) noexcept {
+                                        const MoeKernelEfficiency& eff,
+                                        bool weights_in_sram = true) noexcept {
   MoeRooflineChoice res{};
   const MoeAlgorithmWork work = compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
-  const MoeEffectiveHardware eh = derive_effective_hardware(cfg, uses_fp8_mme, hw, eff);
+  const MoeEffectiveHardware eh =
+      derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, weights_in_sram);
   const double e_loc = static_cast<double>(local_e);
 
   // 1. VPU streaming physical cost: active experts stream weights once + exact-pair VPU MACs.
@@ -177,8 +185,13 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
     if (ext_m > 512u) cands[n_cands++] = ext_m;
   }
 
+  // MXFP4 HybridMme pre-scans all local E8M0 scale tables once regardless of active_experts.
+  const double scan_overhead = (cfg.quant_mode == MoeQuantMode::MXFP4)
+                                   ? ((e_loc * (work.expert_weight_elems / 32.0)) /
+                                      eh.hbm_eff_bytes_per_sec)
+                                   : 0.0;
   const double chunk_overhead =
-      eff.mme_base_overhead_sec +
+      eff.mme_base_overhead_sec + scan_overhead +
       eff.mme_per_chunk_overhead_sec * static_cast<double>(div_ceil_u32(local_e, 16u));
 
   double best_t = std::numeric_limits<double>::infinity();
@@ -397,10 +410,16 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
       sc.layout.x_buf_off = sc.layout.mme_x_fp8_off;
       const uint32_t f13_stride = align_up_u32(div_ceil_u32(2u * cfg.inter_dim, 256u), 64u);
       const uint32_t f2_stride  = align_up_u32(div_ceil_u32(cfg.hidden_dim, 256u), 64u);
+      const uint32_t ce13_stride = align_up_u32(2u * cfg.inter_dim, 256u);
+      const uint32_t ce2_stride  = align_up_u32(cfg.hidden_dim, 256u);
       sc.layout.mme_mx4_flags13_off =
           place_hot(static_cast<size_t>(local_e) * f13_stride * sizeof(int32_t));
       sc.layout.mme_mx4_flags2_off =
           place_hot(static_cast<size_t>(local_e) * f2_stride * sizeof(int32_t));
+      sc.layout.mme_mx4_ce13_off =
+          place_hot(static_cast<size_t>(local_e) * ce13_stride);
+      sc.layout.mme_mx4_ce2_off =
+          place_hot(static_cast<size_t>(local_e) * ce2_stride);
     }
   }
   sc.layout.mme_pred_lines_off = place_hot(static_cast<size_t>(num_pred_lines) * 256u);
@@ -749,18 +768,20 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
     if (found_sram) {
       // Selected highest-throughput schedule whose complete workspace fits in SRAM!
     } else if (cfg.exec_mode == MoeExecMode::Auto) {
-      // If VpuStreaming fits completely in SRAM (0 HBM workspace) while HybridMme does not,
-      // keep Auto on-chip in SRAM; otherwise prefer Split-SRAM HybridMme, then Pure-HBM HybridMme.
-      const auto vpu_probe = build_vpu_layout(cfg, local_e, max_pairs, max_groups, i_pad, h_pad);
-      if ((!found_split_sram && !found_budget) ||
-          vpu_probe.layout.total_bytes <= sram_capacity_bytes) {
-        resolved = MoeExecMode::VpuStreaming;
-        mme_cap = 0u;
-      } else if (found_split_sram) {
+      // Trust the physical roofline: Split-SRAM HybridMme keeps the 2-slot FP8 weight ping-pong
+      // in SRAM (same dequant throughput as full-SRAM), whereas Pure-HBM must be re-evaluated
+      // with HBM weight-staging bandwidth before committing over VpuStreaming.
+      if (found_split_sram) {
         hsched = split_sched;
         uses_split_sram = true;
-      } else {
+      } else if (found_budget &&
+                 evaluate_moe_roofline(cfg, local_e, max_pairs, uses_fp8_mme,
+                                       mme_dims_aligned, hw, eff,
+                                       /*weights_in_sram=*/false).mode == MoeExecMode::HybridMme) {
         hsched = best_budget;
+      } else {
+        resolved = MoeExecMode::VpuStreaming;
+        mme_cap = 0u;
       }
     } else if (found_split_sram) {
       hsched = split_sched;
