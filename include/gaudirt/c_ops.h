@@ -928,6 +928,13 @@ int32_t grt_op_verify_tree_sample_v2(grt_context_t* ctx,
                                      float threshold_single, float threshold_acc,
                                      uint32_t use_rejection);
 
+// Block-wise FP4 (E2M1, RTNE) fake quantization:
+//   scale_mode: 0 = UE8M0 per-32 (num_elems % 32 == 0), 1 = E4M3FN per-16 (num_elems % 16 == 0).
+int32_t grt_op_fp4_fake_quant(grt_context_t* ctx,
+                              grt_addr_t src, grt_addr_t dst,
+                              uint32_t num_elems, uint32_t dtype,
+                              uint32_t scale_mode);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

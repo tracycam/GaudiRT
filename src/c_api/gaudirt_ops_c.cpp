@@ -1621,4 +1621,16 @@ int32_t grt_op_verify_tree_sample_v2(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_fp4_fake_quant(grt_context_t* ctx,
+                              grt_addr_t src, grt_addr_t dst,
+                              uint32_t num_elems, uint32_t dtype,
+                              uint32_t scale_mode) {
+  GRT_OP_TRY(ctx, "grt_op_fp4_fake_quant")
+  gaudirt::ops::fp4_fake_quant(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(src), to_addr_ref(dst),
+      num_elems, to_dtype(dtype), scale_mode);
+  GRT_OP_CATCH()
+}
+
 }  // extern "C"

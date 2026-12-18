@@ -5647,4 +5647,47 @@ void row_reduce_small_k(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {in_desc, out_desc}, lp);
 }
 
+void fp4_fake_quant(Stream& stream, KernelCache& cache,
+                    AddrRef src, AddrRef dst,
+                    uint32_t num_elems, DType dtype, uint32_t scale_mode) {
+  const char* where = "fp4_fake_quant";
+  if (num_elems == 0u) return;
+  if (dtype != DType::BF16 && dtype != DType::FP32) {
+    throw std::invalid_argument("fp4_fake_quant: dtype must be BF16 or FP32");
+  }
+  if (scale_mode > 1u) {
+    throw std::invalid_argument("fp4_fake_quant: scale_mode must be 0 (UE8M0-32) or 1 (E4M3FN-16)");
+  }
+  const uint32_t block_size = (scale_mode == 0u) ? 32u : 16u;
+  if ((num_elems % block_size) != 0u) {
+    throw std::invalid_argument("fp4_fake_quant: num_elems must be a multiple of block_size");
+  }
+  check_tpc_dim_i32(num_elems, where, "num_elems");
+  if (!has_addr(src) || !has_addr(dst)) {
+    throw std::invalid_argument("fp4_fake_quant: null device address");
+  }
+  const size_t nbytes = static_cast<size_t>(num_elems) * dtype_size(dtype);
+  const bool inplace = same_addr(src, dst);
+  if (!inplace) {
+    stream.require_disjoint(dst, nbytes, src, nbytes);
+  }
+  const bool is_bf16 = (dtype == DType::BF16);
+  const TpcKernel& kern = cache.load_aot(
+      is_bf16 ? "quant/fp4_fake_quant_bf16" : "quant/fp4_fake_quant_f32");
+  const TensorDesc src_desc = TensorDesc::read(src, dtype, {num_elems});
+  const TensorDesc dst_desc = TensorDesc::contiguous(
+      dst, dtype, inplace ? Access::ReadWrite : Access::Write, {num_elems});
+  const uint32_t elems_per_chunk = is_bf16 ? 128u : 64u;
+  const uint32_t num_chunks = div_ceil(num_elems, elems_per_chunk);
+  TpcLaunchParams lp{};
+  lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
+  if (num_chunks > 1u && stream.try_require_aligned(dst, 256u)) {
+    lp.box = {std::max(1u, div_ceil(num_chunks, kNumTpcCores)), 1u, 1u, 1u, 1u};
+  } else {
+    lp.box = {num_chunks, 1u, 1u, 1u, 1u};
+  }
+  lp.srfs = {SrfArg(num_elems), SrfArg(scale_mode)};
+  stream.tpc(kern, {src_desc, dst_desc}, lp);
+}
+
 }  // namespace gaudirt::ops

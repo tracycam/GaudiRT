@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 30000u
+#define GRT_C_API_VERSION 30001u
 
 typedef enum grt_status_t {
   GRT_OK = 0,

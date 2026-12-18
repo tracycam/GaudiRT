@@ -1424,4 +1424,12 @@ void state_pool_spec_commit(Stream& stream, KernelCache& cache,
                             uint32_t state_bytes, uint32_t batch_size,
                             int32_t pad_slot_id = -1);
 
+// Block-wise FP4 (E2M1, round-to-nearest-even) fake quantization (0 SFU LUTs, 256B SIMD):
+//   src, dst   : contiguous 1D [num_elems] BF16 or FP32 (`dtype`)
+//   scale_mode : 0 = OCP UE8M0 per-32 power-of-two scale (num_elems % 32 == 0)
+//                1 = E4M3FN per-16 scale clamped to [2^-9, 448] (num_elems % 16 == 0)
+void fp4_fake_quant(Stream& stream, KernelCache& cache,
+                    AddrRef src, AddrRef dst,
+                    uint32_t num_elems, DType dtype, uint32_t scale_mode);
+
 }  // namespace gaudirt::ops
