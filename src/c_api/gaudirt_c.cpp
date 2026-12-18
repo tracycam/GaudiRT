@@ -5637,7 +5637,7 @@ int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
     if (impl.profiler) {
       json = impl.profiler->export_json();
     } else {
-      json = "{\"summary\":{\"total_wall_ms\":0,\"device_active_ms\":0,\"host_bubble_ms\":0,\"bubble_pct\":0,\"total_dispatches\":0},\"categories\":[],\"scopes\":[],\"graph_replays\":{\"replays\":0,\"steps\":[]}}\n";
+      json = gaudirt::StreamProfiler::empty_report_json();
     }
     auto* buf = static_cast<char*>(std::malloc(json.size() + 1u));
     if (!buf) {

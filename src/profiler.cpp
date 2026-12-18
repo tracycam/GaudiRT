@@ -62,6 +62,9 @@ struct SubmitRec {
   uint64_t comm_fork_host_ns = 0;
   int32_t graph_step_idx = -1;
   uint32_t graph_replay_id = 0;
+  uint64_t graph_id = 0;
+  bool has_work = false;
+  bool is_profiler_overhead = false;
   detail::HwWorkMetrics work{};
   std::vector<detail::PredMmeSnapRef> pred_mme_refs;
 };
@@ -71,14 +74,17 @@ struct StagedCommHwInterval {
   uint32_t sm_idx = 0;
   uint32_t so_idx = 0;
   uint64_t start_target = 0;
+  uint64_t rtr_end_target = 0;
   uint64_t end_target = 0;
   uint64_t tx_bytes = 0;
 };
 
 struct CommHwIntervalRec {
   uint32_t start_ts_idx = UINT32_MAX;
+  uint32_t rtr_ts_idx = UINT32_MAX;
   uint32_t end_ts_idx = UINT32_MAX;
   uint64_t tx_bytes = 0;
+  bool has_rtr = false;
   bool registered = false;
 };
 
@@ -120,6 +126,7 @@ struct StreamProfiler::Impl {
   uint32_t pred_snap_next = 0;
   size_t next_ts_reg_idx = 0;
   uint32_t active_graph_replay_id = 0;
+  uint64_t active_graph_id = 0;
   uint32_t total_graph_replays = 0;
 
   Impl(const Device& d, Stream& s, StreamProfiler* self, uint32_t max_ts)
@@ -478,6 +485,7 @@ void StreamProfiler::reset() {
   p.next_ts_reg_idx = 0;
   p.ts_overflow.store(0ull, std::memory_order_relaxed);
   p.active_graph_replay_id = 0;
+  p.active_graph_id = 0;
   p.total_graph_replays = 0;
 }
 
@@ -517,21 +525,6 @@ void StreamProfiler::scope_end(uint64_t handle) {
   auto& rec = p.scopes[static_cast<size_t>(idx)];
   if (rec.closed) return;
 
-  if (p.enabled.load(std::memory_order_relaxed) &&
-      rec.category == ProfCategory::Comm) {
-    if (auto sp = p.try_lock_live_stream()) {
-      if (!StreamInternalAccess::is_capturing_by_token(sp) &&
-          StreamInternalAccess::expected_target_by_token(sp) == rec.target_before) {
-        const int32_t prev_idx = last_submit_idx();
-        const uint64_t t = StreamInternalAccess::emit_empty_barrier_by_token(sp, /*do_submit=*/true);
-        (void)on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
-                           /*graph_step_idx=*/-1, /*submitted_now=*/true,
-                           nullptr,
-                           /*comm_has_fork=*/true, prev_idx, rec.host_begin_ns);
-      }
-    }
-  }
-
   rec.host_end_ns = detail::monotonic_now_ns();
   rec.closed = true;
 
@@ -545,13 +538,15 @@ void StreamProfiler::scope_end(uint64_t handle) {
   }
 }
 
-void StreamProfiler::on_graph_replay_begin() {
+void StreamProfiler::on_graph_replay_begin(uint64_t graph_id) {
   auto& p = *impl_;
   p.active_graph_replay_id = ++p.total_graph_replays;
+  p.active_graph_id = graph_id;
 }
 
 void StreamProfiler::on_graph_replay_end() {
   impl_->active_graph_replay_id = 0;
+  impl_->active_graph_id = 0;
 }
 
 int32_t StreamProfiler::last_submit_idx() const noexcept {
@@ -571,11 +566,18 @@ void StreamProfiler::on_comm_fork(uint64_t comm_token,
   }
 }
 
+bool StreamProfiler::has_pending_fork(uint64_t comm_token) const noexcept {
+  if (!impl_ || !impl_->fork_state || comm_token == 0ull) return false;
+  return impl_->fork_state->has_fork(comm_token);
+}
+
 int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
                                      uint64_t join_target,
                                      uint64_t comm_bytes,
                                      int32_t graph_step_idx,
-                                     bool submitted_now) {
+                                     bool submitted_now,
+                                     bool require_pending_fork,
+                                     uint64_t host_submit_ns_override) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_acquire)) return -1;
   try {
@@ -589,11 +591,15 @@ int32_t StreamProfiler::on_comm_join(uint64_t comm_token,
       fork_idx = entry.fork_submit_idx;
       fork_host_ns = entry.host_ns;
       if (bytes == 0ull) bytes = entry.comm_bytes;
+    } else if (require_pending_fork) {
+      return -1;
     }
     return on_hw_submit(join_target, 0u, 0u, 0u, /*is_comm=*/true, bytes,
                         graph_step_idx, submitted_now,
                         nullptr,
-                        has_fork, fork_idx, fork_host_ns);
+                        has_fork, fork_idx, fork_host_ns,
+                        /*is_profiler_overhead=*/false,
+                        host_submit_ns_override);
   } catch (...) {
     p.ts_overflow.fetch_add(1ull, std::memory_order_relaxed);
     return -1;
@@ -611,7 +617,9 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
                                      const detail::HwWorkMetrics* work,
                                      bool comm_has_fork,
                                      int32_t comm_fork_submit_idx,
-                                     uint64_t comm_fork_host_ns) {
+                                     uint64_t comm_fork_host_ns,
+                                     bool is_profiler_overhead,
+                                     uint64_t host_submit_ns_override) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return -1;
   try {
@@ -621,7 +629,8 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
     }
     SubmitRec rec{};
     rec.target = target;
-    rec.host_submit_ns = detail::monotonic_now_ns();
+    rec.host_submit_ns = (host_submit_ns_override != 0ull) ? host_submit_ns_override
+                                                           : detail::monotonic_now_ns();
     rec.leaf_scope_idx = p.scope_stack.empty() ? -1 : p.scope_stack.back();
     rec.mme_ops = mme_ops;
     rec.tpc_ops = tpc_ops;
@@ -633,12 +642,17 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
     rec.comm_fork_host_ns = comm_fork_host_ns;
     rec.graph_step_idx = graph_step_idx;
     rec.graph_replay_id = p.active_graph_replay_id;
+    rec.graph_id = p.active_graph_id;
+    rec.has_work = (work != nullptr);
+    rec.is_profiler_overhead = is_profiler_overhead;
     if (work != nullptr) {
       rec.work = *work;
     }
     const int32_t idx = static_cast<int32_t>(p.submits.size());
     p.submits.push_back(std::move(rec));
-    p.fork_state->set_last_submit_idx(idx);
+    if (!is_profiler_overhead) {
+      p.fork_state->set_last_submit_idx(idx);
+    }
     if (submitted_now) {
       flush_pending_timestamps(target);
     }
@@ -689,41 +703,51 @@ void stage_comm_hw_interval_impl(StreamProfiler::Impl& p,
                                  uint32_t sm_idx,
                                  uint32_t so_idx,
                                  uint64_t start_target,
+                                 uint64_t rtr_end_target,
                                  uint64_t end_target,
                                  uint64_t tx_bytes) noexcept {
   if (!p.enabled.load(std::memory_order_acquire)) return;
   if (sm_base == 0ull || start_target == 0ull || end_target < start_target) return;
+  if (rtr_end_target != 0ull && (rtr_end_target < start_target || end_target < rtr_end_target)) {
+    rtr_end_target = 0ull;
+  }
   try {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);
-    p.staged_comm_hw.push_back(
-        StagedCommHwInterval{sm_base, sm_idx, so_idx, start_target, end_target, tx_bytes});
+    p.staged_comm_hw.push_back(StagedCommHwInterval{
+        sm_base, sm_idx, so_idx, start_target, rtr_end_target, end_target, tx_bytes});
   } catch (...) {
-    p.ts_overflow.fetch_add(2ull, std::memory_order_relaxed);
+    p.ts_overflow.fetch_add((rtr_end_target != 0ull) ? 3ull : 2ull, std::memory_order_relaxed);
   }
 }
 
 void flush_comm_hw_intervals_impl(StreamProfiler::Impl& p, uint32_t so_idx) noexcept {
   size_t match_count = 0u;
+  size_t total_refs_needed = 0u;
   try {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);
     if (p.staged_comm_hw.empty()) return;
 
     for (const auto& iv : p.staged_comm_hw) {
-      if (iv.so_idx == so_idx) ++match_count;
+      if (iv.so_idx == so_idx) {
+        ++match_count;
+        total_refs_needed += (iv.rtr_end_target != 0ull) ? 3u : 2u;
+      }
     }
     if (match_count == 0u) return;
 
     // Pre-reserve ALL output & scratch containers BEFORE popping staged_comm_hw so
-    // any std::bad_alloc leaves staged_comm_hw intact and drop_all() is strictly noexcept.
+    // any std::bad_alloc leaves staged_comm_hw intact and drop_range() is strictly noexcept.
     p.comm_hw_intervals.reserve(p.comm_hw_intervals.size() + match_count);
     std::vector<StagedCommHwInterval> batch;
     std::vector<StagedCommHwInterval> remain;
     batch.reserve(match_count);
     remain.reserve(p.staged_comm_hw.size() - match_count);
     std::vector<detail::LongSoRef> obs_refs;
-    obs_refs.reserve(match_count * 2u);
+    obs_refs.reserve(total_refs_needed);
     std::vector<uint64_t> obs_targets;
-    obs_targets.resize(match_count * 2u, 0ull);
+    obs_targets.resize(total_refs_needed, 0ull);
+    std::vector<size_t> ref_offsets;
+    ref_offsets.reserve(match_count);
 
     for (const auto& iv : p.staged_comm_hw) {
       if (iv.so_idx == so_idx) {
@@ -735,12 +759,11 @@ void flush_comm_hw_intervals_impl(StreamProfiler::Impl& p, uint32_t so_idx) noex
     p.staged_comm_hw = std::move(remain);
 
     auto drop_range = [&](size_t from) noexcept {
-      const size_t n = batch.size() - from;
-      if (n == 0u) return;
-      p.ts_overflow.fetch_add(static_cast<uint64_t>(n) * 2ull, std::memory_order_relaxed);
       for (size_t i = from; i < batch.size(); ++i) {
-        p.comm_hw_intervals.push_back(
-            CommHwIntervalRec{UINT32_MAX, UINT32_MAX, batch[i].tx_bytes, false});
+        const bool has_rtr = (batch[i].rtr_end_target != 0ull);
+        p.ts_overflow.fetch_add(has_rtr ? 3ull : 2ull, std::memory_order_relaxed);
+        p.comm_hw_intervals.push_back(CommHwIntervalRec{
+            UINT32_MAX, UINT32_MAX, UINT32_MAX, batch[i].tx_bytes, has_rtr, false});
       }
     };
 
@@ -767,25 +790,39 @@ void flush_comm_hw_intervals_impl(StreamProfiler::Impl& p, uint32_t so_idx) noex
       return;
     }
 
-    // Each interval consumes ~420 bytes of CCB (2 Long-SO waits + 2 zero-engine barriers).
+    // Each timestamp reference consumes ~210 bytes of CCB (1 Long-SO wait + 1 zero-engine barrier).
     // Check CCB space WITHOUT blocking so pdma_tx2 can never deadlock a cross-Comm flush
     // waiting on another Comm stream's Long-SO.
     const uint32_t ccb_sz = StreamInternalAccess::ccb_size(obs);
-    const size_t max_ccb_batch = (ccb_sz > 8192u) ? static_cast<size_t>((ccb_sz / 2u) / 512u) : 1u;
+    const size_t max_ccb_refs = (ccb_sz > 8192u) ? static_cast<size_t>((ccb_sz / 2u) / 256u) : 3u;
     const uint32_t cur_ts = p.ts_next.load(std::memory_order_relaxed);
-    const size_t ts_avail_pairs =
-        (cur_ts < p.ts_capacity) ? static_cast<size_t>((p.ts_capacity - cur_ts) / 2u) : 0u;
-    size_t n_emit = std::min({batch.size(), max_ccb_batch, ts_avail_pairs});
+    const size_t ts_avail =
+        (cur_ts < p.ts_capacity) ? static_cast<size_t>(p.ts_capacity - cur_ts) : 0u;
+    const size_t ref_budget = std::min(max_ccb_refs, ts_avail);
+
+    size_t n_emit = 0u;
+    size_t emit_refs = 0u;
+    while (n_emit < batch.size()) {
+      const size_t need = (batch[n_emit].rtr_end_target != 0ull) ? 3u : 2u;
+      if (emit_refs + need > ref_budget) break;
+      emit_refs += need;
+      ++n_emit;
+    }
     while (n_emit > 0u &&
            !StreamInternalAccess::try_ensure_ccb_space_noblock(
-               obs, static_cast<uint32_t>(n_emit * 512u + 512u))) {
-      n_emit /= 2u;
+               obs, static_cast<uint32_t>(emit_refs * 256u + 512u))) {
+      --n_emit;
+      emit_refs -= (batch[n_emit].rtr_end_target != 0ull) ? 3u : 2u;
     }
 
     if (n_emit > 0u) {
       for (size_t i = 0u; i < n_emit; ++i) {
         const auto& iv = batch[i];
+        ref_offsets.push_back(obs_refs.size());
         obs_refs.push_back(detail::LongSoRef{iv.sm_base, iv.sm_idx, iv.so_idx, iv.start_target});
+        if (iv.rtr_end_target != 0ull) {
+          obs_refs.push_back(detail::LongSoRef{iv.sm_base, iv.sm_idx, iv.so_idx, iv.rtr_end_target});
+        }
         obs_refs.push_back(detail::LongSoRef{iv.sm_base, iv.sm_idx, iv.so_idx, iv.end_target});
       }
       // Submit observer atomically (single CcbTxGuard + single ticket) BEFORE the caller
@@ -800,28 +837,37 @@ void flush_comm_hw_intervals_impl(StreamProfiler::Impl& p, uint32_t so_idx) noex
 
       auto cg = static_cast<scal_comp_group_handle_t>(raw_cg);
       for (size_t i = 0u; i < n_emit; ++i) {
+        const bool has_rtr = (batch[i].rtr_end_target != 0ull);
+        const uint32_t n_slots = has_rtr ? 3u : 2u;
+        const size_t ro = ref_offsets[i];
         uint32_t base_idx = 0u;
-        if (!p.try_alloc_ts_slots(2u, base_idx)) {
-          p.comm_hw_intervals.push_back(
-              CommHwIntervalRec{UINT32_MAX, UINT32_MAX, batch[i].tx_bytes, false});
+        if (!p.try_alloc_ts_slots(n_slots, base_idx)) {
+          p.comm_hw_intervals.push_back(CommHwIntervalRec{
+              UINT32_MAX, UINT32_MAX, UINT32_MAX, batch[i].tx_bytes, has_rtr, false});
           continue;
         }
         const uint32_t idx0 = base_idx;
-        const uint32_t idx1 = base_idx + 1u;
+        const uint32_t idx_r = has_rtr ? (base_idx + 1u) : UINT32_MAX;
+        const uint32_t idx1 = has_rtr ? (base_idx + 2u) : (base_idx + 1u);
         p.ts_buf[idx0] = 0ull;
+        if (has_rtr) p.ts_buf[idx_r] = 0ull;
         p.ts_buf[idx1] = 0ull;
         const int rc0 = scal_completion_group_register_timestamp(
-            cg, obs_targets[i * 2u], p.ts_handle, idx0);
+            cg, obs_targets[ro], p.ts_handle, idx0);
+        const int rcr = has_rtr
+            ? scal_completion_group_register_timestamp(cg, obs_targets[ro + 1u], p.ts_handle, idx_r)
+            : SCAL_SUCCESS;
         const int rc1 = scal_completion_group_register_timestamp(
-            cg, obs_targets[i * 2u + 1u], p.ts_handle, idx1);
+            cg, obs_targets[ro + (has_rtr ? 2u : 1u)], p.ts_handle, idx1);
         p.comm_hw_intervals.push_back(CommHwIntervalRec{
-            idx0, idx1, batch[i].tx_bytes, (rc0 == SCAL_SUCCESS && rc1 == SCAL_SUCCESS)});
+            idx0, idx_r, idx1, batch[i].tx_bytes, has_rtr,
+            (rc0 == SCAL_SUCCESS && rcr == SCAL_SUCCESS && rc1 == SCAL_SUCCESS)});
       }
     }
 
     drop_range(n_emit);
   } catch (...) {
-    const uint64_t lost = (match_count > 0u) ? (static_cast<uint64_t>(match_count) * 2ull) : 2ull;
+    const uint64_t lost = (total_refs_needed > 0u) ? static_cast<uint64_t>(total_refs_needed) : 2ull;
     p.ts_overflow.fetch_add(lost, std::memory_order_relaxed);
   }
 }
@@ -833,10 +879,14 @@ namespace detail {
 void profiler_stage_comm_hw_interval(const std::shared_ptr<StreamProfiler::Impl>& prof,
                                      const LongSoRef& start_ref,
                                      const LongSoRef& end_ref,
-                                     uint64_t tx_bytes) noexcept {
+                                     uint64_t tx_bytes,
+                                     const LongSoRef& rtr_end_ref) noexcept {
   if (!prof || !start_ref.valid() || !end_ref.valid()) return;
+  const uint64_t rtr_t = (rtr_end_ref.valid() && rtr_end_ref.so_idx == start_ref.so_idx)
+                             ? rtr_end_ref.target
+                             : 0ull;
   stage_comm_hw_interval_impl(*prof, start_ref.sm_base, start_ref.sm_idx, start_ref.so_idx,
-                              start_ref.target, end_ref.target, tx_bytes);
+                              start_ref.target, rtr_t, end_ref.target, tx_bytes);
 }
 
 void profiler_flush_comm_hw_intervals(const std::shared_ptr<StreamProfiler::Impl>& prof,
@@ -852,8 +902,10 @@ void StreamProfiler::stage_comm_hw_interval(uint64_t sm_base,
                                             uint32_t so_idx,
                                             uint64_t start_target,
                                             uint64_t end_target,
-                                            uint64_t tx_bytes) {
-  stage_comm_hw_interval_impl(*impl_, sm_base, sm_idx, so_idx, start_target, end_target, tx_bytes);
+                                            uint64_t tx_bytes,
+                                            uint64_t rtr_end_target) {
+  stage_comm_hw_interval_impl(*impl_, sm_base, sm_idx, so_idx, start_target, rtr_end_target,
+                              end_target, tx_bytes);
 }
 
 void StreamProfiler::flush_comm_hw_intervals(uint32_t so_idx) {
@@ -904,13 +956,18 @@ std::string StreamProfiler::export_json() {
       const auto& iv = p.comm_hw_intervals[i];
       detail::ProfCommHwIntervalInput in{};
       in.tx_bytes = iv.tx_bytes;
-      if (iv.registered && p.ts_buf != nullptr &&
+      in.has_rtr = iv.has_rtr;
+      const bool rtr_idx_ok = !iv.has_rtr || (iv.rtr_ts_idx < p.ts_capacity);
+      if (iv.registered && p.ts_buf != nullptr && rtr_idx_ok &&
           iv.start_ts_idx < p.ts_capacity && iv.end_ts_idx < p.ts_capacity) {
         const uint64_t t0 = p.ts_buf[iv.start_ts_idx];
+        const uint64_t tr = iv.has_rtr ? p.ts_buf[iv.rtr_ts_idx] : 0ull;
         const uint64_t t1 = p.ts_buf[iv.end_ts_idx];
-        if (t0 != 0ull && t0 != UINT64_MAX && t1 != 0ull && t1 != UINT64_MAX) {
+        const bool tr_ok = !iv.has_rtr || (tr != 0ull && tr != UINT64_MAX);
+        if (t0 != 0ull && t0 != UINT64_MAX && tr_ok && t1 != 0ull && t1 != UINT64_MAX) {
           in.hw_start_ns = t0;
-          in.hw_end_ns = std::max(t0, t1);
+          in.hw_rtr_end_ns = tr;
+          in.hw_end_ns = t1;  // Preserve raw order so profiler_math rejects inversions honestly.
           in.resolved = true;
         }
       }
@@ -963,6 +1020,9 @@ std::string StreamProfiler::export_json() {
     in.comm_fork_host_ns = s.comm_fork_host_ns;
     in.graph_step_idx = s.graph_step_idx;
     in.graph_replay_id = s.graph_replay_id;
+    in.graph_id = s.graph_id;
+    in.has_work = s.has_work;
+    in.is_profiler_overhead = s.is_profiler_overhead;
     in.work = s.work;
     if (!s.pred_mme_refs.empty() && !pred_snap_host.empty()) {
       for (const auto& ref : s.pred_mme_refs) {
@@ -1010,6 +1070,10 @@ std::string StreamProfiler::export_json() {
       scopes_in, submits_in, p.ts_overflow.load(std::memory_order_relaxed),
       p.total_graph_replays, comm_hw_in);
   return detail::format_prof_report_json(report);
+}
+
+std::string StreamProfiler::empty_report_json() {
+  return detail::format_prof_report_json(detail::ProfReport{});
 }
 
 }  // namespace gaudirt

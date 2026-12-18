@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -538,6 +539,8 @@ struct ProfCommHwIntervalInput {
   uint64_t hw_end_ns = 0;
   uint64_t tx_bytes = 0;
   bool resolved = false;
+  uint64_t hw_rtr_end_ns = 0;
+  bool has_rtr = false;
 };
 
 inline std::vector<std::pair<uint64_t, uint64_t>> merge_time_intervals(
@@ -606,6 +609,9 @@ struct ProfSubmitInput {
   uint64_t comm_fork_host_ns = 0;
   int32_t graph_step_idx = -1;
   uint32_t graph_replay_id = 0;
+  uint64_t graph_id = 0;
+  bool has_work = true;
+  bool is_profiler_overhead = false;
   HwWorkMetrics work{};
 };
 
@@ -626,9 +632,17 @@ struct ProfAggScope {
   uint64_t fp8_flops = 0;
   uint64_t hbm_bytes = 0;
   uint64_t comm_bytes = 0;
+  uint64_t incl_flops = 0;
+  uint64_t incl_hbm_bytes = 0;
+  uint64_t incl_comm_bytes = 0;
+  bool has_unknown_flops = false;
+  bool has_unknown_hbm = false;
+  bool incl_unknown_flops = false;
+  bool incl_unknown_hbm = false;
 };
 
 struct ProfAggGraphStep {
+  uint64_t graph_id = 0;
   int32_t step_idx = 0;
   bool is_comm = false;
   bool overlapped = false;
@@ -671,6 +685,8 @@ struct ProfRoofline {
   double mme_kernel_util_pct = 0.0;     // (bf16/432T + fp8/865T) / mme_time_s * 100
 
   double tpc_time_ms = 0.0;
+  double pure_tpc_known_hw_ms = 0.0;
+  uint64_t pure_tpc_known_hbm_bytes = 0;
   uint64_t tpc_hbm_bytes = 0;
   uint64_t tpc_unknown_dispatches = 0;
   double tpc_effective_hbm_gbps = 0.0;
@@ -704,7 +720,9 @@ struct ProfRoofline {
   uint64_t comm_hw_intervals_total = 0;
   uint64_t comm_hw_intervals_resolved = 0;
   uint64_t nic_physical_tx_bytes = 0;
+  double comm_rtr_wait_ms = 0.0;
   double nic_physical_active_ms = 0.0;
+  double nic_physical_tx_active_ms = 0.0;
   double physical_overlap_ms = 0.0;
   double physical_overlap_pct = 0.0;
   double nic_physical_tx_gbs = 0.0;
@@ -717,9 +735,13 @@ struct ProfReport {
   uint64_t compute_active_ns = 0;
   uint64_t exposed_comm_ns = 0;
   uint64_t total_bubble_ns = 0;
+  uint64_t profiler_overhead_ns = 0;
   uint64_t total_dispatches = 0;
+  uint64_t profiler_overhead_dispatches = 0;
   uint64_t resolved_hw_ts = 0;
   uint64_t unresolved_hw_ts = 0;
+  uint64_t non_monotonic_hw_ts = 0;
+  uint64_t unaccounted_mme_dispatches = 0;
   uint64_t ts_overflow = 0;
   bool timing_complete = true;
   uint64_t total_mme_ops = 0;
@@ -753,7 +775,7 @@ inline ProfReport analyze_prof_timeline(
   r.ts_overflow = ts_overflow;
   r.total_graph_replays = total_graph_replays;
   const size_t n_sub = submits.size();
-  r.total_dispatches = n_sub;
+  r.total_dispatches = 0u;
 
   std::vector<uint64_t> hw_start(n_sub, 0ull);
   std::vector<uint64_t> hw_end(n_sub, 0ull);
@@ -764,11 +786,19 @@ inline ProfReport analyze_prof_timeline(
   uint64_t prev_end = 0ull;
   for (size_t i = 0; i < n_sub; ++i) {
     const auto& s = submits[i];
+    if (s.is_profiler_overhead) {
+      ++r.profiler_overhead_dispatches;
+    } else {
+      ++r.total_dispatches;
+    }
     uint64_t t_end = s.host_submit_ns;
     if (s.hw_ts_resolved && s.hw_end_ns != 0ull && s.hw_end_ns != UINT64_MAX) {
       t_end = s.hw_end_ns;
       ts_ok[i] = 1u;
       ++r.resolved_hw_ts;
+      if ((i > 0 && t_end < prev_end) || t_end < s.host_submit_ns) {
+        ++r.non_monotonic_hw_ts;
+      }
     } else {
       ++r.unresolved_hw_ts;
     }
@@ -799,7 +829,8 @@ inline ProfReport analyze_prof_timeline(
     r.categories[c].cat = static_cast<ProfCategory>(c);
   }
 
-  for (const auto& sc : scopes_in) {
+  for (size_t si = 0u; si < scopes_in.size(); ++si) {
+    const auto& sc = scopes_in[si];
     auto& a = agg_scopes[sc.name];
     if (a.name.empty()) {
       a.name = sc.name;
@@ -812,17 +843,55 @@ inline ProfReport analyze_prof_timeline(
     a.flops += sc.flops;
     a.hbm_bytes += sc.hbm_bytes;
     a.comm_bytes += sc.comm_bytes;
+    if (sc.flops != 0ull || sc.hbm_bytes != 0ull || sc.comm_bytes != 0ull) {
+      std::vector<const std::string*> seen;
+      int32_t cur = static_cast<int32_t>(si);
+      while (cur >= 0 && static_cast<size_t>(cur) < scopes_in.size() &&
+             seen.size() <= scopes_in.size()) {
+        const auto& anc = scopes_in[static_cast<size_t>(cur)];
+        bool dup = false;
+        for (const auto* sn : seen) {
+          if (*sn == anc.name) { dup = true; break; }
+        }
+        if (!dup) {
+          auto& aa = agg_scopes[anc.name];
+          if (aa.name.empty()) {
+            aa.name = anc.name;
+            aa.cat = anc.category;
+          }
+          if (anc.flops == 0ull || cur == static_cast<int32_t>(si)) aa.incl_flops += sc.flops;
+          if (anc.hbm_bytes == 0ull || cur == static_cast<int32_t>(si)) aa.incl_hbm_bytes += sc.hbm_bytes;
+          if (anc.comm_bytes == 0ull || cur == static_cast<int32_t>(si)) aa.incl_comm_bytes += sc.comm_bytes;
+          seen.push_back(&anc.name);
+        }
+        cur = anc.parent_idx;
+      }
+    }
   }
 
-  // Track exact union of Compute submissions executing while >=1 Comm is in flight
-  // (guarantees zero double-counting even with multiple concurrent Fork-Join comms).
-  std::vector<uint8_t> compute_overlapped(n_sub, 0u);
-  std::vector<uint8_t> graph_compute_overlapped(n_sub, 0u);
+  // Exact interval unions for overlapped compute and Fork-Join spans (handles both
+  // multiple concurrent Fork-Join comms and partial mid-submit fork timestamps).
+  std::vector<std::pair<uint64_t, uint64_t>> overlap_compute_ivs;
+  std::vector<std::pair<uint64_t, uint64_t>> graph_overlap_compute_ivs;
+  std::vector<std::pair<uint64_t, uint64_t>> comm_span_ivs;
 
-  std::unordered_map<int32_t, ProfAggGraphStep> graph_steps;
+  struct GraphStepKey {
+    uint64_t graph_id = 0;
+    int32_t step_idx = 0;
+    bool operator==(const GraphStepKey& o) const noexcept {
+      return graph_id == o.graph_id && step_idx == o.step_idx;
+    }
+  };
+  struct GraphStepKeyHash {
+    size_t operator()(const GraphStepKey& k) const noexcept {
+      const uint64_t h1 = std::hash<uint64_t>{}(k.graph_id);
+      const uint64_t h2 = std::hash<int32_t>{}(k.step_idx);
+      return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2)));
+    }
+  };
+  std::unordered_map<GraphStepKey, ProfAggGraphStep, GraphStepKeyHash> graph_steps;
   uint64_t serial_comm_ns = 0ull;
   uint64_t overlapped_exposed_comm_ns = 0ull;
-  uint64_t fork_to_join_span_ns = 0ull;
   uint64_t total_bf16_flops = 0ull;
   uint64_t total_fp16_flops = 0ull;
   uint64_t total_fp8_flops = 0ull;
@@ -855,6 +924,10 @@ inline ProfReport analyze_prof_timeline(
   for (size_t i = 0; i < n_sub; ++i) {
     const auto& s = submits[i];
     const uint64_t dur = hw_dur[i];
+    if (s.is_profiler_overhead) {
+      r.profiler_overhead_ns += dur;
+      continue;
+    }
     r.total_active_ns += dur;
     r.total_bubble_ns += bubble_before[i];
     r.total_mme_ops += s.mme_ops;
@@ -879,14 +952,23 @@ inline ProfReport analyze_prof_timeline(
     hbm_known_ops += s.work.known_hbm_ops;
     hbm_unknown_ops += s.work.unknown_hbm_ops;
 
+    bool sub_unk_flops = (s.work.predicated_unknown_mme_ops > 0ull ||
+                          s.work.unknown_dtype_mme_ops > 0ull);
+    bool sub_unk_hbm = (s.work.unknown_hbm_ops > 0ull);
     if (!s.is_comm) {
       const bool has_compute_work = (s.mme_ops > 0u || s.tpc_ops > 0u || s.edma_ops > 0u);
+      const bool unaccounted_mme = (s.mme_ops > 0u && !s.has_work);
+      if (unaccounted_mme) {
+        ++r.unaccounted_mme_dispatches;
+        sub_unk_flops = true;
+        sub_unk_hbm = true;
+      }
       const bool start_trusted =
           (i == 0u) || (s.host_submit_ns > hw_end[i - 1u]) || (ts_ok[i - 1u] != 0u);
       if (ts_ok[i] != 0u && start_trusted && has_compute_work && hw_end[i] > hw_start[i]) {
         compute_intervals.emplace_back(hw_start[i], hw_end[i]);
       }
-      if (s.work.unknown_hbm_ops > 0ull) {
+      if (s.work.unknown_hbm_ops > 0ull || unaccounted_mme) {
         ++hbm_unknown_dispatches;
       } else if (s.mme_ops > 0u || s.tpc_ops > 0u || s.edma_ops > 0u ||
                  s.work.total_hbm_bytes() > 0ull || s.work.known_hbm_ops > 0ull) {
@@ -897,7 +979,9 @@ inline ProfReport analyze_prof_timeline(
         pure_mme_bf16_flops += s.work.bf16_flops;
         pure_mme_fp16_flops += s.work.fp16_flops;
         pure_mme_fp8_flops += s.work.fp8_flops;
-        pure_mme_pred_unknown_ops += s.work.predicated_unknown_mme_ops + s.work.unknown_dtype_mme_ops;
+        pure_mme_pred_unknown_ops += s.work.predicated_unknown_mme_ops +
+                                     s.work.unknown_dtype_mme_ops +
+                                     (unaccounted_mme ? s.mme_ops : 0u);
       } else if (s.mme_ops == 0u && s.tpc_ops > 0u && s.edma_ops == 0u) {
         if (s.work.unknown_hbm_ops > 0ull) {
           ++pure_tpc_unknown_dispatches;
@@ -912,28 +996,37 @@ inline ProfReport analyze_prof_timeline(
     uint64_t this_comm_overlap_ns = 0ull;
     if (s.is_comm) {
       r.exposed_comm_ns += dur;
-      if (s.comm_has_fork) {
-        size_t scan_begin = 0u;
-        uint64_t t_fork = std::min(s.comm_fork_host_ns, hw_start[i]);
+      bool valid_fork = s.comm_has_fork;
+      size_t scan_begin = 0u;
+      uint64_t t_fork = hw_start[i];
+      if (valid_fork) {
         if (s.comm_fork_submit_idx >= 0 &&
             static_cast<size_t>(s.comm_fork_submit_idx) < i) {
           scan_begin = static_cast<size_t>(s.comm_fork_submit_idx) + 1u;
           t_fork = hw_end[static_cast<size_t>(s.comm_fork_submit_idx)];
+        } else if (s.comm_fork_host_ns == 0ull) {
+          // Missing host fork timestamp: never anchor t_fork to 0 (boot epoch).
+          valid_fork = false;
         } else {
-          // Forked prior to first submission in this replay or by host timestamp.
+          t_fork = std::min(s.comm_fork_host_ns, hw_start[i]);
           scan_begin = i;
           for (size_t k = i; k-- > 0;) {
             if (hw_end[k] <= t_fork) break;
             scan_begin = k;
           }
         }
+      }
+      if (valid_fork) {
         for (size_t k = scan_begin; k < i; ++k) {
-          if (!submits[k].is_comm && hw_dur[k] > 0ull) {
-            this_comm_overlap_ns += hw_dur[k];
-            compute_overlapped[k] = 1u;
+          if (submits[k].is_comm || submits[k].is_profiler_overhead || hw_dur[k] == 0ull) continue;
+          const uint64_t lo = std::max(hw_start[k], t_fork);
+          const uint64_t hi = hw_end[k];
+          if (hi > lo) {
+            this_comm_overlap_ns += (hi - lo);
+            overlap_compute_ivs.emplace_back(lo, hi);
             if (s.graph_step_idx >= 0 && submits[k].graph_step_idx >= 0 &&
                 submits[k].graph_replay_id == s.graph_replay_id) {
-              graph_compute_overlapped[k] = 1u;
+              graph_overlap_compute_ivs.emplace_back(lo, hi);
             }
           }
         }
@@ -941,17 +1034,20 @@ inline ProfReport analyze_prof_timeline(
           this_comm_overlapped = true;
           ++r.roofline.overlapped_comm_count;
           overlapped_exposed_comm_ns += dur;
-          const uint64_t span = (hw_end[i] > t_fork) ? (hw_end[i] - t_fork) : dur;
-          fork_to_join_span_ns += span;
+          if (hw_end[i] > t_fork) {
+            comm_span_ivs.emplace_back(t_fork, hw_end[i]);
+          } else if (hw_end[i] > hw_start[i]) {
+            comm_span_ivs.emplace_back(hw_start[i], hw_end[i]);
+          }
         } else {
           ++r.roofline.serial_comm_count;
           serial_comm_ns += dur;
-          fork_to_join_span_ns += dur;
+          if (hw_end[i] > hw_start[i]) comm_span_ivs.emplace_back(hw_start[i], hw_end[i]);
         }
       } else {
         ++r.roofline.serial_comm_count;
         serial_comm_ns += dur;
-        fork_to_join_span_ns += dur;
+        if (hw_end[i] > hw_start[i]) comm_span_ivs.emplace_back(hw_start[i], hw_end[i]);
       }
     } else {
       r.compute_active_ns += dur;
@@ -985,6 +1081,8 @@ inline ProfReport analyze_prof_timeline(
     ca.flops += s.work.total_flops();
     ca.hbm_bytes += s.work.total_hbm_bytes();
     ca.comm_bytes += s.comm_bytes;
+    ca.has_unknown_flops = ca.has_unknown_flops || sub_unk_flops;
+    ca.has_unknown_hbm = ca.has_unknown_hbm || sub_unk_hbm;
 
     if (s.leaf_scope_idx < 0 || static_cast<size_t>(s.leaf_scope_idx) >= scopes_in.size()) {
       auto& a = agg_scopes["unscoped"];
@@ -1004,6 +1102,13 @@ inline ProfReport analyze_prof_timeline(
       a.flops += s.work.total_flops();
       a.hbm_bytes += s.work.total_hbm_bytes();
       a.comm_bytes += s.comm_bytes;
+      a.incl_flops += s.work.total_flops();
+      a.incl_hbm_bytes += s.work.total_hbm_bytes();
+      a.incl_comm_bytes += s.comm_bytes;
+      a.has_unknown_flops = a.has_unknown_flops || sub_unk_flops;
+      a.has_unknown_hbm = a.has_unknown_hbm || sub_unk_hbm;
+      a.incl_unknown_flops = a.incl_unknown_flops || sub_unk_flops;
+      a.incl_unknown_hbm = a.incl_unknown_hbm || sub_unk_hbm;
     } else {
       const auto& leaf = scopes_in[static_cast<size_t>(s.leaf_scope_idx)];
       auto& la = agg_scopes[leaf.name];
@@ -1012,22 +1117,39 @@ inline ProfReport analyze_prof_timeline(
       la.tpc_ops += s.tpc_ops;
       la.edma_ops += s.edma_ops;
       la.dispatches += 1u;
-      la.bf16_flops += s.work.bf16_flops;
-      la.fp16_flops += s.work.fp16_flops;
-      la.fp8_flops += s.work.fp8_flops;
-      if (leaf.flops == 0ull) la.flops += s.work.total_flops();
-      if (leaf.hbm_bytes == 0ull) la.hbm_bytes += s.work.total_hbm_bytes();
+      const uint64_t add_flops = (leaf.flops == 0ull) ? s.work.total_flops() : 0ull;
+      const uint64_t add_hbm = (leaf.hbm_bytes == 0ull) ? s.work.total_hbm_bytes() : 0ull;
+      const uint64_t add_comm = (leaf.comm_bytes == 0ull) ? s.comm_bytes : 0ull;
+      if (leaf.flops == 0ull) {
+        la.bf16_flops += s.work.bf16_flops;
+        la.fp16_flops += s.work.fp16_flops;
+        la.fp8_flops += s.work.fp8_flops;
+        la.flops += add_flops;
+      }
+      if (leaf.hbm_bytes == 0ull) la.hbm_bytes += add_hbm;
+      if (leaf.comm_bytes == 0ull) la.comm_bytes += add_comm;
+      const bool leaf_unk_flops = (leaf.flops == 0ull && sub_unk_flops);
+      const bool leaf_unk_hbm = (leaf.hbm_bytes == 0ull && sub_unk_hbm);
+      la.has_unknown_flops = la.has_unknown_flops || leaf_unk_flops;
+      la.has_unknown_hbm = la.has_unknown_hbm || leaf_unk_hbm;
 
       std::vector<const std::string*> seen_names;
       int32_t cur = s.leaf_scope_idx;
-      while (cur >= 0 && static_cast<size_t>(cur) < scopes_in.size()) {
+      while (cur >= 0 && static_cast<size_t>(cur) < scopes_in.size() &&
+             seen_names.size() <= scopes_in.size()) {
         const auto& sc = scopes_in[static_cast<size_t>(cur)];
         bool dup = false;
         for (const auto* sn : seen_names) {
           if (*sn == sc.name) { dup = true; break; }
         }
         if (!dup) {
-          agg_scopes[sc.name].incl_hw_ns += dur;
+          auto& anc = agg_scopes[sc.name];
+          anc.incl_hw_ns += dur;
+          anc.incl_flops += add_flops;
+          anc.incl_hbm_bytes += add_hbm;
+          anc.incl_comm_bytes += add_comm;
+          anc.incl_unknown_flops = anc.incl_unknown_flops || leaf_unk_flops;
+          anc.incl_unknown_hbm = anc.incl_unknown_hbm || leaf_unk_hbm;
           seen_names.push_back(&sc.name);
         }
         cur = sc.parent_idx;
@@ -1047,7 +1169,8 @@ inline ProfReport analyze_prof_timeline(
         r.graph_compute_ns += dur;
         ++r.graph_compute_segs;
       }
-      auto& gs = graph_steps[s.graph_step_idx];
+      auto& gs = graph_steps[GraphStepKey{s.graph_id, s.graph_step_idx}];
+      gs.graph_id = s.graph_id;
       gs.step_idx = s.graph_step_idx;
       gs.is_comm = s.is_comm;
       gs.overlapped = gs.overlapped || this_comm_overlapped;
@@ -1065,12 +1188,12 @@ inline ProfReport analyze_prof_timeline(
     }
   }
 
-  uint64_t total_overlap_window_ns = 0ull;
-  uint64_t graph_overlap_window_ns = 0ull;
-  for (size_t k = 0; k < n_sub; ++k) {
-    if (compute_overlapped[k]) total_overlap_window_ns += hw_dur[k];
-    if (graph_compute_overlapped[k]) graph_overlap_window_ns += hw_dur[k];
-  }
+  const uint64_t total_overlap_window_ns =
+      intervals_total_ns(merge_time_intervals(std::move(overlap_compute_ivs)));
+  const uint64_t graph_overlap_window_ns =
+      intervals_total_ns(merge_time_intervals(std::move(graph_overlap_compute_ivs)));
+  const uint64_t fork_to_join_span_ns =
+      intervals_total_ns(merge_time_intervals(std::move(comm_span_ivs)));
   r.graph_overlap_window_ns = graph_overlap_window_ns;
   r.total_wall_ns = r.total_active_ns + r.total_bubble_ns;
 
@@ -1111,22 +1234,41 @@ inline ProfReport analyze_prof_timeline(
   // Scan independent NIC HW timestamp intervals BEFORE computing timing_complete so
   // unresolved NIC intervals contribute to unresolved_hw_ts and gate derived rates.
   rf.comm_hw_intervals_total = comm_hw_intervals.size();
+  std::vector<std::pair<uint64_t, uint64_t>> rtr_intervals;
   std::vector<std::pair<uint64_t, uint64_t>> nic_intervals;
+  std::vector<std::pair<uint64_t, uint64_t>> nic_tx_intervals;
   nic_intervals.reserve(comm_hw_intervals.size());
   for (const auto& iv : comm_hw_intervals) {
-    if (!iv.resolved || iv.hw_end_ns < iv.hw_start_ns) {
+    if (!iv.resolved) {
       ++r.unresolved_hw_ts;
+      continue;
+    }
+    const bool inverted =
+        iv.has_rtr ? (iv.hw_rtr_end_ns < iv.hw_start_ns || iv.hw_end_ns < iv.hw_rtr_end_ns)
+                   : (iv.hw_end_ns < iv.hw_start_ns);
+    if (inverted) {
+      ++r.unresolved_hw_ts;
+      ++r.non_monotonic_hw_ts;
       continue;
     }
     ++rf.comm_hw_intervals_resolved;
     rf.nic_physical_tx_bytes += iv.tx_bytes;
-    if (iv.hw_end_ns > iv.hw_start_ns) {
-      nic_intervals.emplace_back(iv.hw_start_ns, iv.hw_end_ns);
+    if (iv.has_rtr && iv.hw_rtr_end_ns > iv.hw_start_ns) {
+      rtr_intervals.emplace_back(iv.hw_start_ns, iv.hw_rtr_end_ns);
+    }
+    const uint64_t data_start = iv.has_rtr ? iv.hw_rtr_end_ns : iv.hw_start_ns;
+    if (iv.hw_end_ns > data_start) {
+      nic_intervals.emplace_back(data_start, iv.hw_end_ns);
+      if (iv.tx_bytes > 0ull) {
+        nic_tx_intervals.emplace_back(data_start, iv.hw_end_ns);
+      }
     }
   }
-  r.timing_complete = (r.ts_overflow == 0ull && r.unresolved_hw_ts == 0ull);
+  r.timing_complete = (r.ts_overflow == 0ull && r.unresolved_hw_ts == 0ull &&
+                       r.non_monotonic_hw_ts == 0ull);
   const uint64_t total_unknown_mme_ops = total_pred_unknown_mme_ops + total_unknown_dtype_mme_ops;
-  rf.mme_flops_accounting_complete = (total_unknown_mme_ops == 0ull && r.timing_complete);
+  rf.mme_flops_accounting_complete =
+      (total_unknown_mme_ops == 0ull && r.unaccounted_mme_dispatches == 0ull && r.timing_complete);
   rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull && r.timing_complete);
   if (total_known_mme_ops + total_unknown_mme_ops > 0ull) {
     rf.mme_coverage_pct =
@@ -1154,9 +1296,11 @@ inline ProfReport analyze_prof_timeline(
   }
 
   rf.tpc_time_ms = static_cast<double>(tpc_cat_ns) * 1e-6;
+  rf.pure_tpc_known_hw_ms = static_cast<double>(pure_tpc_known_hw_ns) * 1e-6;
+  rf.pure_tpc_known_hbm_bytes = pure_tpc_known_hbm_bytes;
   rf.tpc_hbm_bytes = total_tpc_hbm;
   rf.tpc_unknown_dispatches = pure_tpc_unknown_dispatches;
-  if (pure_tpc_known_s > 0.0 && r.timing_complete) {
+  if (pure_tpc_known_s > 0.0 && pure_tpc_unknown_dispatches == 0ull && r.timing_complete) {
     rf.tpc_effective_hbm_gbps =
         static_cast<double>(pure_tpc_known_hbm_bytes) / (pure_tpc_known_s * 1e9);
   }
@@ -1212,23 +1356,33 @@ inline ProfReport analyze_prof_timeline(
     }
   }
 
-  // Exact interval-union physical Compute || NIC concurrency from independent HW timestamps.
+  // Exact interval-union physical Compute || NIC concurrency from independent HW timestamps
+  // (Phase 0 RTR rendezvous waits separated into comm_rtr_wait_ms; RX-only intervals excluded
+  // from nic_physical_tx_active_ms).
   const auto merged_compute = merge_time_intervals(std::move(compute_intervals));
+  const auto merged_rtr = merge_time_intervals(std::move(rtr_intervals));
   const auto merged_nic = merge_time_intervals(std::move(nic_intervals));
+  const auto merged_nic_tx = merge_time_intervals(std::move(nic_tx_intervals));
+  const uint64_t rtr_wait_ns = intervals_total_ns(merged_rtr);
   const uint64_t nic_phys_ns = intervals_total_ns(merged_nic);
+  const uint64_t nic_tx_phys_ns = intervals_total_ns(merged_nic_tx);
   const uint64_t phys_overlap_ns = intervals_intersection_ns(merged_compute, merged_nic);
+  rf.comm_rtr_wait_ms = static_cast<double>(rtr_wait_ns) * 1e-6;
   rf.nic_physical_active_ms = static_cast<double>(nic_phys_ns) * 1e-6;
+  rf.nic_physical_tx_active_ms = static_cast<double>(nic_tx_phys_ns) * 1e-6;
   rf.physical_overlap_ms = static_cast<double>(phys_overlap_ns) * 1e-6;
-  if (r.timing_complete &&
-      rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total &&
-      nic_phys_ns > 0ull) {
+  const bool all_nic_resolved =
+      (rf.comm_hw_intervals_total > 0ull &&
+       rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total);
+  if (r.timing_complete && all_nic_resolved && nic_phys_ns > 0ull) {
     rf.physical_overlap_pct =
         100.0 * static_cast<double>(phys_overlap_ns) / static_cast<double>(nic_phys_ns);
-    if (rf.nic_physical_tx_bytes > 0ull) {
-      rf.nic_physical_tx_gbs =
-          static_cast<double>(rf.nic_physical_tx_bytes) / static_cast<double>(nic_phys_ns);
-      rf.nic_physical_tx_gbps = rf.nic_physical_tx_gbs * 8.0;
-    }
+  }
+  if (r.timing_complete && all_nic_resolved && nic_tx_phys_ns > 0ull &&
+      rf.nic_physical_tx_bytes > 0ull) {
+    rf.nic_physical_tx_gbs =
+        static_cast<double>(rf.nic_physical_tx_bytes) / static_cast<double>(nic_tx_phys_ns);
+    rf.nic_physical_tx_gbps = rf.nic_physical_tx_gbs * 8.0;
   }
 
   r.scopes.reserve(agg_scopes.size());
@@ -1242,6 +1396,7 @@ inline ProfReport analyze_prof_timeline(
   for (auto& kv : graph_steps) r.graph_steps.push_back(kv.second);
   std::sort(r.graph_steps.begin(), r.graph_steps.end(),
             [](const ProfAggGraphStep& a, const ProfAggGraphStep& b) {
+              if (a.graph_id != b.graph_id) return a.graph_id < b.graph_id;
               return a.step_idx < b.step_idx;
             });
 
@@ -1259,29 +1414,44 @@ inline std::string format_prof_report_json(const ProfReport& r) {
           ? (100.0 * static_cast<double>(r.total_bubble_ns) / static_cast<double>(r.total_wall_ns))
           : 0.0;
 
+  const double overhead_ms = static_cast<double>(r.profiler_overhead_ns) * 1e-6;
   std::ostringstream os;
+  os.imbue(std::locale::classic());
   os << std::fixed << std::setprecision(4);
+  auto emit_opt_double = [&](double v, bool valid) {
+    if (valid) {
+      os << v;
+    } else {
+      os << "null";
+    }
+  };
+  const bool tc = r.timing_complete;
+  const bool has_active = (r.total_active_ns > 0ull);
+  const auto& rf = r.roofline;
   os << "{\n";
   os << "  \"summary\": {\n";
-  os << "    \"total_wall_ms\": " << wall_ms << ",\n";
-  os << "    \"device_active_ms\": " << active_ms << ",\n";
-  os << "    \"compute_active_ms\": " << compute_ms << ",\n";
-  os << "    \"exposed_comm_ms\": " << exposed_comm_ms << ",\n";
-  os << "    \"overlap_compute_window_ms\": " << r.roofline.overlap_compute_window_ms << ",\n";
-  os << "    \"host_bubble_ms\": " << bubble_ms << ",\n";
-  os << "    \"bubble_pct\": " << bubble_pct << ",\n";
+  os << "    \"total_wall_ms\": "; emit_opt_double(wall_ms, tc); os << ",\n";
+  os << "    \"device_active_ms\": "; emit_opt_double(active_ms, tc); os << ",\n";
+  os << "    \"compute_active_ms\": "; emit_opt_double(compute_ms, tc); os << ",\n";
+  os << "    \"exposed_comm_ms\": "; emit_opt_double(exposed_comm_ms, tc); os << ",\n";
+  os << "    \"overlap_compute_window_ms\": "; emit_opt_double(rf.overlap_compute_window_ms, tc); os << ",\n";
+  os << "    \"host_bubble_ms\": "; emit_opt_double(bubble_ms, tc); os << ",\n";
+  os << "    \"bubble_pct\": "; emit_opt_double(bubble_pct, tc && r.total_wall_ns > 0ull); os << ",\n";
+  os << "    \"profiler_overhead_ms\": "; emit_opt_double(overhead_ms, tc); os << ",\n";
+  os << "    \"profiler_overhead_dispatches\": " << r.profiler_overhead_dispatches << ",\n";
   os << "    \"total_dispatches\": " << r.total_dispatches << ",\n";
   os << "    \"hw_timestamps_resolved\": " << r.resolved_hw_ts << ",\n";
   os << "    \"hw_timestamps_unresolved\": " << r.unresolved_hw_ts << ",\n";
+  os << "    \"hw_timestamps_non_monotonic\": " << r.non_monotonic_hw_ts << ",\n";
   os << "    \"hw_timestamps_overflow\": " << r.ts_overflow << ",\n";
-  os << "    \"timing_complete\": " << (r.timing_complete ? "true" : "false") << ",\n";
+  os << "    \"unaccounted_mme_dispatches\": " << r.unaccounted_mme_dispatches << ",\n";
+  os << "    \"timing_complete\": " << (tc ? "true" : "false") << ",\n";
   os << "    \"total_mme_ops\": " << r.total_mme_ops << ",\n";
   os << "    \"total_tpc_ops\": " << r.total_tpc_ops << ",\n";
   os << "    \"total_edma_ops\": " << r.total_edma_ops << ",\n";
   os << "    \"total_comm_bytes\": " << r.total_comm_bytes << "\n";
   os << "  },\n";
 
-  const auto& rf = r.roofline;
   os << "  \"roofline\": {\n";
   os << "    \"peaks\": {\"bf16_tflops\": " << kGaudi2PeakBf16Tflops
      << ", \"fp8_tflops\": " << kGaudi2PeakFp8Tflops
@@ -1302,40 +1472,23 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"predicated_max_bf16_flops\": " << rf.mme_predicated_max_bf16_flops << ",\n";
   os << "      \"predicated_max_fp16_flops\": " << rf.mme_predicated_max_fp16_flops << ",\n";
   os << "      \"predicated_max_fp8_flops\": " << rf.mme_predicated_max_fp8_flops << ",\n";
-  if (r.timing_complete) {
-    os << "      \"known_lower_bound_tflops\": " << rf.mme_known_lower_bound_tflops << ",\n";
-    os << "      \"known_lower_bound_peak_util_pct\": " << rf.mme_known_lower_bound_peak_util_pct << ",\n";
-    os << "      \"upper_bound_tflops\": " << rf.mme_upper_bound_tflops << ",\n";
-    os << "      \"upper_bound_peak_util_pct\": " << rf.mme_upper_bound_peak_util_pct << ",\n";
-  } else {
-    os << "      \"known_lower_bound_tflops\": null,\n";
-    os << "      \"known_lower_bound_peak_util_pct\": null,\n";
-    os << "      \"upper_bound_tflops\": null,\n";
-    os << "      \"upper_bound_peak_util_pct\": null,\n";
-  }
-  if (rf.mme_flops_accounting_complete) {
-    os << "      \"achieved_tflops\": " << rf.mme_achieved_tflops << ",\n";
-    os << "      \"peak_util_pct\": " << rf.mme_peak_util_pct << ",\n";
-  } else {
-    os << "      \"achieved_tflops\": null,\n";
-    os << "      \"peak_util_pct\": null,\n";
-  }
+  os << "      \"known_lower_bound_tflops\": "; emit_opt_double(rf.mme_known_lower_bound_tflops, tc && has_active); os << ",\n";
+  os << "      \"known_lower_bound_peak_util_pct\": "; emit_opt_double(rf.mme_known_lower_bound_peak_util_pct, tc && has_active); os << ",\n";
+  os << "      \"upper_bound_tflops\": "; emit_opt_double(rf.mme_upper_bound_tflops, tc && has_active); os << ",\n";
+  os << "      \"upper_bound_peak_util_pct\": "; emit_opt_double(rf.mme_upper_bound_peak_util_pct, tc && has_active); os << ",\n";
+  os << "      \"achieved_tflops\": "; emit_opt_double(rf.mme_achieved_tflops, rf.mme_flops_accounting_complete && has_active); os << ",\n";
+  os << "      \"peak_util_pct\": "; emit_opt_double(rf.mme_peak_util_pct, rf.mme_flops_accounting_complete && has_active); os << ",\n";
+  os << "      \"pure_mme_hw_ms\": " << rf.mme_time_ms << ",\n";
   os << "      \"mme_category_hw_ms\": " << rf.mme_time_ms << ",\n";
-  if (rf.mme_flops_accounting_complete && rf.mme_kernel_accounting_complete) {
-    os << "      \"mme_kernel_util_pct\": " << rf.mme_kernel_util_pct << "\n";
-  } else {
-    os << "      \"mme_kernel_util_pct\": null\n";
-  }
+  os << "      \"mme_kernel_util_pct\": "; emit_opt_double(rf.mme_kernel_util_pct, rf.mme_kernel_accounting_complete && rf.mme_time_ms > 0.0); os << "\n";
   os << "    },\n";
   os << "    \"tpc\": {\n";
   os << "      \"tpc_category_hw_ms\": " << rf.tpc_time_ms << ",\n";
+  os << "      \"pure_tpc_known_hw_ms\": " << rf.pure_tpc_known_hw_ms << ",\n";
+  os << "      \"pure_tpc_known_hbm_bytes\": " << rf.pure_tpc_known_hbm_bytes << ",\n";
   os << "      \"hbm_bytes\": " << rf.tpc_hbm_bytes << ",\n";
   os << "      \"unknown_dispatches\": " << rf.tpc_unknown_dispatches << ",\n";
-  if (r.timing_complete) {
-    os << "      \"effective_hbm_gbps\": " << rf.tpc_effective_hbm_gbps << "\n";
-  } else {
-    os << "      \"effective_hbm_gbps\": null\n";
-  }
+  os << "      \"effective_hbm_gbps\": "; emit_opt_double(rf.tpc_effective_hbm_gbps, tc && rf.tpc_unknown_dispatches == 0ull && rf.pure_tpc_known_hw_ms > 0.0); os << "\n";
   os << "    },\n";
   os << "    \"hbm\": {\n";
   os << "      \"accounting_complete\": " << (rf.hbm_accounting_complete ? "true" : "false") << ",\n";
@@ -1345,20 +1498,10 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"unknown_ops\": " << rf.hbm_unknown_ops << ",\n";
   os << "      \"coverage_pct\": " << rf.hbm_coverage_pct << ",\n";
   os << "      \"necessary_bytes\": " << rf.hbm_necessary_bytes << ",\n";
-  if (r.timing_complete) {
-    os << "      \"known_lower_bound_gbps\": " << rf.hbm_known_lower_bound_gbps << ",\n";
-    os << "      \"known_lower_bound_util_pct\": " << rf.hbm_known_lower_bound_util_pct << ",\n";
-  } else {
-    os << "      \"known_lower_bound_gbps\": null,\n";
-    os << "      \"known_lower_bound_util_pct\": null,\n";
-  }
-  if (rf.hbm_accounting_complete) {
-    os << "      \"achieved_gbps\": " << rf.hbm_achieved_gbps << ",\n";
-    os << "      \"peak_util_pct\": " << rf.hbm_peak_util_pct << "\n";
-  } else {
-    os << "      \"achieved_gbps\": null,\n";
-    os << "      \"peak_util_pct\": null\n";
-  }
+  os << "      \"known_lower_bound_gbps\": "; emit_opt_double(rf.hbm_known_lower_bound_gbps, tc && has_active); os << ",\n";
+  os << "      \"known_lower_bound_util_pct\": "; emit_opt_double(rf.hbm_known_lower_bound_util_pct, tc && has_active); os << ",\n";
+  os << "      \"achieved_gbps\": "; emit_opt_double(rf.hbm_achieved_gbps, rf.hbm_accounting_complete && has_active); os << ",\n";
+  os << "      \"peak_util_pct\": "; emit_opt_double(rf.hbm_peak_util_pct, rf.hbm_accounting_complete && has_active); os << "\n";
   os << "    },\n";
   os << "    \"comm\": {\n";
   os << "      \"total_bytes\": " << rf.comm_total_bytes << ",\n";
@@ -1367,30 +1510,26 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"serial_comm_ms\": " << rf.serial_comm_ms << ",\n";
   os << "      \"overlapped_exposed_comm_ms\": " << rf.overlapped_exposed_comm_ms << ",\n";
   os << "      \"exposed_comm_ms\": " << rf.exposed_comm_ms << ",\n";
-  auto emit_opt_double = [&](double v, bool valid) {
-    if (valid) {
-      os << v;
-    } else {
-      os << "null";
-    }
-  };
-  const bool tc = r.timing_complete;
   const bool nic_complete =
-      tc && (rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total);
-  os << "      \"exposed_comm_pct\": "; emit_opt_double(rf.exposed_comm_pct, tc); os << ",\n";
+      tc && (rf.comm_hw_intervals_total > 0ull) &&
+      (rf.comm_hw_intervals_resolved == rf.comm_hw_intervals_total);
+  os << "      \"exposed_comm_pct\": "; emit_opt_double(rf.exposed_comm_pct, tc && has_active); os << ",\n";
   os << "      \"overlap_compute_window_ms\": " << rf.overlap_compute_window_ms << ",\n";
   os << "      \"fork_to_join_span_ms\": " << rf.fork_to_join_span_ms << ",\n";
-  os << "      \"effective_exposed_gbs\": "; emit_opt_double(rf.nic_effective_exposed_gbs, tc); os << ",\n";
-  os << "      \"effective_exposed_gbps\": "; emit_opt_double(rf.nic_effective_exposed_gbps, tc); os << ",\n";
-  os << "      \"effective_span_gbs\": "; emit_opt_double(rf.nic_effective_span_gbs, tc); os << ",\n";
+  os << "      \"effective_exposed_gbs\": "; emit_opt_double(rf.nic_effective_exposed_gbs, tc && r.exposed_comm_ns > 0ull); os << ",\n";
+  os << "      \"effective_exposed_gbps\": "; emit_opt_double(rf.nic_effective_exposed_gbps, tc && r.exposed_comm_ns > 0ull); os << ",\n";
+  os << "      \"effective_span_gbs\": "; emit_opt_double(rf.nic_effective_span_gbs, tc && rf.fork_to_join_span_ms > 0.0); os << ",\n";
   os << "      \"hw_intervals_total\": " << rf.comm_hw_intervals_total << ",\n";
   os << "      \"hw_intervals_resolved\": " << rf.comm_hw_intervals_resolved << ",\n";
+  os << "      \"comm_rtr_wait_ms\": " << rf.comm_rtr_wait_ms << ",\n";
   os << "      \"nic_physical_tx_bytes\": " << rf.nic_physical_tx_bytes << ",\n";
   os << "      \"nic_physical_active_ms\": " << rf.nic_physical_active_ms << ",\n";
+  os << "      \"nic_physical_data_ms\": " << rf.nic_physical_active_ms << ",\n";
+  os << "      \"nic_physical_tx_active_ms\": " << rf.nic_physical_tx_active_ms << ",\n";
   os << "      \"physical_overlap_ms\": " << rf.physical_overlap_ms << ",\n";
-  os << "      \"physical_overlap_pct\": "; emit_opt_double(rf.physical_overlap_pct, nic_complete); os << ",\n";
-  os << "      \"nic_physical_tx_gbs\": "; emit_opt_double(rf.nic_physical_tx_gbs, nic_complete); os << ",\n";
-  os << "      \"nic_physical_tx_gbps\": "; emit_opt_double(rf.nic_physical_tx_gbps, nic_complete); os << "\n";
+  os << "      \"physical_overlap_pct\": "; emit_opt_double(rf.physical_overlap_pct, nic_complete && rf.nic_physical_active_ms > 0.0); os << ",\n";
+  os << "      \"nic_physical_tx_gbs\": "; emit_opt_double(rf.nic_physical_tx_gbs, nic_complete && rf.nic_physical_tx_active_ms > 0.0); os << ",\n";
+  os << "      \"nic_physical_tx_gbps\": "; emit_opt_double(rf.nic_physical_tx_gbps, nic_complete && rf.nic_physical_tx_active_ms > 0.0); os << "\n";
   os << "    }\n";
   os << "  },\n";
 
@@ -1413,8 +1552,7 @@ inline std::string format_prof_report_json(const ProfReport& r) {
             ? (static_cast<double>(c.hbm_bytes) / (cat_s * 1e9))
             : 0.0;
     os << "    {\"category\": \"" << c.name << "\", \"hw_ms\": " << ms
-       << ", \"time_share_pct\": "; emit_opt_double(pct, tc);
-    os << ", \"active_pct\": "; emit_opt_double(pct, tc);
+       << ", \"time_share_pct\": "; emit_opt_double(pct, tc && has_active);
     os << ", \"dispatches\": " << c.dispatches
        << ", \"mme_ops\": " << c.mme_ops
        << ", \"tpc_ops\": " << c.tpc_ops
@@ -1423,8 +1561,8 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"fp16_flops\": " << c.fp16_flops
        << ", \"fp8_flops\": " << c.fp8_flops
        << ", \"hbm_bytes\": " << c.hbm_bytes
-       << ", \"effective_tflops\": "; emit_opt_double(eff_tflops, tc);
-    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc);
+       << ", \"effective_tflops\": "; emit_opt_double(eff_tflops, tc && !c.has_unknown_flops && cat_s > 0.0);
+    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc && !c.has_unknown_hbm && cat_s > 0.0);
     os << ", \"comm_bytes\": " << c.comm_bytes << "}";
   }
   os << "\n  ],\n";
@@ -1441,21 +1579,21 @@ inline std::string format_prof_report_json(const ProfReport& r) {
             : 0.0;
     const double ref_s = (s.incl_hw_ns > 0ull) ? (static_cast<double>(s.incl_hw_ns) * 1e-9) : 0.0;
     const double tflops =
-        (ref_s > 0.0 && s.flops > 0ull) ? (static_cast<double>(s.flops) / (ref_s * 1e12)) : 0.0;
+        (ref_s > 0.0 && s.incl_flops > 0ull) ? (static_cast<double>(s.incl_flops) / (ref_s * 1e12)) : 0.0;
     const double hbm_gbps =
-        (ref_s > 0.0 && s.hbm_bytes > 0ull)
-            ? (static_cast<double>(s.hbm_bytes) / (ref_s * 1e9))
+        (ref_s > 0.0 && s.incl_hbm_bytes > 0ull)
+            ? (static_cast<double>(s.incl_hbm_bytes) / (ref_s * 1e9))
             : 0.0;
     const double comm_gbps =
-        (ref_s > 0.0 && s.comm_bytes > 0ull)
-            ? (static_cast<double>(s.comm_bytes) * 8.0 / (ref_s * 1e9))
+        (ref_s > 0.0 && s.incl_comm_bytes > 0ull)
+            ? (static_cast<double>(s.incl_comm_bytes) * 8.0 / (ref_s * 1e9))
             : 0.0;
     if (i > 0) os << ",\n";
     os << "    {\"name\": \"" << prof_json_escape(s.name) << "\""
        << ", \"category\": \"" << prof_category_name(s.cat) << "\""
        << ", \"calls\": " << s.calls
        << ", \"self_hw_ms\": " << self_ms
-       << ", \"self_pct\": "; emit_opt_double(self_pct, tc);
+       << ", \"self_pct\": "; emit_opt_double(self_pct, tc && has_active);
     os << ", \"incl_hw_ms\": " << incl_ms
        << ", \"host_ms\": " << host_ms
        << ", \"dispatches\": " << s.dispatches
@@ -1463,14 +1601,17 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"tpc_ops\": " << s.tpc_ops
        << ", \"edma_ops\": " << s.edma_ops
        << ", \"flops\": " << s.flops
+       << ", \"incl_flops\": " << s.incl_flops
        << ", \"bf16_flops\": " << s.bf16_flops
        << ", \"fp16_flops\": " << s.fp16_flops
        << ", \"fp8_flops\": " << s.fp8_flops
        << ", \"hbm_bytes\": " << s.hbm_bytes
+       << ", \"incl_hbm_bytes\": " << s.incl_hbm_bytes
        << ", \"comm_bytes\": " << s.comm_bytes
-       << ", \"tflops\": "; emit_opt_double(tflops, tc);
-    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc);
-    os << ", \"comm_gbps\": "; emit_opt_double(comm_gbps, tc);
+       << ", \"incl_comm_bytes\": " << s.incl_comm_bytes
+       << ", \"tflops\": "; emit_opt_double(tflops, tc && !s.incl_unknown_flops && ref_s > 0.0);
+    os << ", \"hbm_gbps\": "; emit_opt_double(hbm_gbps, tc && !s.incl_unknown_hbm && ref_s > 0.0);
+    os << ", \"comm_gbps\": "; emit_opt_double(comm_gbps, tc && ref_s > 0.0);
     os << "}";
   }
   os << "\n  ],\n";
@@ -1492,15 +1633,15 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "    \"exposed_comm_hw_ms\": " << gm_ms << ",\n";
   os << "    \"comm_hw_ms\": " << gm_ms << ",\n";
   os << "    \"overlap_compute_window_ms\": " << gov_ms << ",\n";
-  os << "    \"compute_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gc_ms / g_tot : 0.0, tc); os << ",\n";
-  os << "    \"exposed_comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc); os << ",\n";
-  os << "    \"comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc); os << ",\n";
+  os << "    \"compute_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gc_ms / g_tot : 0.0, tc && g_tot > 0.0); os << ",\n";
+  os << "    \"exposed_comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc && g_tot > 0.0); os << ",\n";
+  os << "    \"comm_pct\": "; emit_opt_double(g_tot > 0.0 ? 100.0 * gm_ms / g_tot : 0.0, tc && g_tot > 0.0); os << ",\n";
   os << "    \"compute_segments\": " << r.graph_compute_segs << ",\n";
   os << "    \"comm_steps\": " << g_comm_steps << ",\n";
   os << "    \"serial_comm_steps\": " << r.graph_serial_comm_steps << ",\n";
   os << "    \"overlapped_comm_steps\": " << r.graph_overlapped_comm_steps << ",\n";
   os << "    \"comm_bytes\": " << r.graph_comm_bytes << ",\n";
-  os << "    \"rdma_gbps\": "; emit_opt_double(g_rdma_gbps, tc); os << ",\n";
+  os << "    \"rdma_gbps\": "; emit_opt_double(g_rdma_gbps, tc && r.graph_exposed_comm_ns > 0ull); os << ",\n";
   os << "    \"steps\": [\n";
   for (size_t i = 0; i < r.graph_steps.size(); ++i) {
     const auto& gs = r.graph_steps[i];
@@ -1512,7 +1653,8 @@ inline std::string format_prof_report_json(const ProfReport& r) {
             ? (static_cast<double>(gs.overlap_window_ns) * 1e-6 / static_cast<double>(gs.count))
             : 0.0;
     if (i > 0) os << ",\n";
-    os << "      {\"step\": " << gs.step_idx
+    os << "      {\"graph_id\": " << gs.graph_id
+       << ", \"step\": " << gs.step_idx
        << ", \"kind\": \"" << (gs.is_comm ? "comm" : "compute") << "\""
        << ", \"overlapped\": " << (gs.overlapped ? "true" : "false")
        << ", \"count\": " << gs.count

@@ -69,6 +69,9 @@ class StreamProfiler {
   // hierarchical scopes, and composite GraphExec Compute-vs-Comm segment averages).
   std::string export_json();
 
+  // Returns the canonical schema-complete JSON for an empty profiling session.
+  static std::string empty_report_json();
+
   struct Impl;
 
  private:
@@ -85,7 +88,9 @@ class StreamProfiler {
                        const detail::HwWorkMetrics* work = nullptr,
                        bool comm_has_fork = false,
                        int32_t comm_fork_submit_idx = -1,
-                       uint64_t comm_fork_host_ns = 0);
+                       uint64_t comm_fork_host_ns = 0,
+                       bool is_profiler_overhead = false,
+                       uint64_t host_submit_ns_override = 0);
   bool alloc_pred_snap_lines(uint32_t num_lines,
                              uint64_t& dev_addr_out,
                              uint32_t& base_line_idx_out);
@@ -96,17 +101,21 @@ class StreamProfiler {
                               uint32_t so_idx,
                               uint64_t start_target,
                               uint64_t end_target,
-                              uint64_t tx_bytes);
+                              uint64_t tx_bytes,
+                              uint64_t rtr_end_target = 0);
   void flush_comm_hw_intervals(uint32_t so_idx);
   void on_comm_fork(uint64_t comm_token, uint64_t comm_bytes, int32_t fork_submit_idx);
+  bool has_pending_fork(uint64_t comm_token) const noexcept;
   int32_t on_comm_join(uint64_t comm_token,
                        uint64_t join_target,
                        uint64_t comm_bytes,
                        int32_t graph_step_idx,
-                       bool submitted_now);
+                       bool submitted_now,
+                       bool require_pending_fork = false,
+                       uint64_t host_submit_ns_override = 0);
   int32_t last_submit_idx() const noexcept;
   void flush_pending_timestamps(uint64_t submitted_target);
-  void on_graph_replay_begin();
+  void on_graph_replay_begin(uint64_t graph_id = 0);
   void on_graph_replay_end();
 
   std::shared_ptr<Impl> impl_;

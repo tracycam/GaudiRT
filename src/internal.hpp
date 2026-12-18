@@ -383,7 +383,7 @@ struct StreamInternalAccess {
   static uint64_t expected_target_by_token(const std::shared_ptr<void>& token) noexcept;
   static bool is_capturing_by_token(const std::shared_ptr<void>& token) noexcept;
   static void sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us = 10'000'000ULL);
-  static uint64_t emit_empty_barrier_by_token(const std::shared_ptr<void>& token, bool do_submit);
+  static bool has_profiler(const Stream& s) noexcept;
   static bool try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept;
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
@@ -399,7 +399,8 @@ namespace detail {
 void profiler_stage_comm_hw_interval(const std::shared_ptr<StreamProfiler::Impl>& prof,
                                      const LongSoRef& start_ref,
                                      const LongSoRef& end_ref,
-                                     uint64_t tx_bytes) noexcept;
+                                     uint64_t tx_bytes,
+                                     const LongSoRef& rtr_end_ref = {}) noexcept;
 void profiler_flush_comm_hw_intervals(const std::shared_ptr<StreamProfiler::Impl>& prof,
                                       uint32_t so_idx) noexcept;
 }  // namespace detail

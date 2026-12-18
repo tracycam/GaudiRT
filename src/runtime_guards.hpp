@@ -1534,6 +1534,11 @@ struct ProfilerForkState {
     pending[token] = Entry{idx, ts, comm_bytes};
   }
 
+  bool has_fork(uint64_t token) const noexcept {
+    std::lock_guard<std::mutex> lk(mu);
+    return pending.find(token) != pending.end();
+  }
+
   bool take_fork(uint64_t token, Entry& out) noexcept {
     std::lock_guard<std::mutex> lk(mu);
     auto it = pending.find(token);
