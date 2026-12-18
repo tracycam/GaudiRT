@@ -8,11 +8,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <ctime>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -25,15 +28,6 @@
 namespace gaudirt {
 
 namespace {
-
-uint64_t monotonic_now_ns() noexcept {
-  struct timespec ts{};
-  if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
-           static_cast<uint64_t>(ts.tv_nsec);
-  }
-  return 0ull;
-}
 
 size_t align_up_sz(size_t v, size_t a) noexcept {
   return (v + a - 1u) & ~(a - 1u);
@@ -91,10 +85,10 @@ struct CommHwIntervalRec {
 }  // namespace
 
 struct StreamProfiler::Impl {
+  static constexpr uint32_t kMaxHwTimestampsCap = 16u * 1024u * 1024u;
   // Declared first so the external Profiler lease is released last.
   detail::DeviceLease external_lease;
   const Device& dev;
-  Stream& stream;
   std::weak_ptr<void> stream_wp;
   StreamProfiler* owner = nullptr;
   uint32_t max_hw_timestamps = 65536u;
@@ -105,6 +99,8 @@ struct StreamProfiler::Impl {
   volatile uint64_t* ts_buf = nullptr;
   size_t ts_mmap_bytes = 0;
   uint32_t ts_capacity = 0;
+  bool uses_cached_ts_pool = false;
+  std::string ts_pool_error;
   std::atomic<uint32_t> ts_next{0};
   std::atomic<uint64_t> ts_overflow{0};
 
@@ -130,11 +126,19 @@ struct StreamProfiler::Impl {
       : external_lease(d.impl().lifetime, detail::DeviceResourceKind::Profiler,
                        "StreamProfiler::create"),
         dev(d),
-        stream(s),
         stream_wp(StreamInternalAccess::weak_impl_token(s)),
         owner(self),
         max_hw_timestamps(std::max<uint32_t>(max_ts, 64u)) {
     fd = d.impl().fd;
+  }
+
+  bool dev_alive() const noexcept {
+    const auto& lt = external_lease.state();
+    return !lt || lt->is_alive_for_teardown();
+  }
+
+  std::shared_ptr<void> try_lock_live_stream() const noexcept {
+    return dev_alive() ? stream_wp.lock() : nullptr;
   }
 
   void detach_from_device_and_stream() noexcept {
@@ -166,51 +170,167 @@ struct StreamProfiler::Impl {
 
   ~Impl() {
     const auto& lt = external_lease.state();
-    const bool dev_alive = !lt || lt->is_alive_for_teardown();
-    if (dev_alive) {
+    const bool alive = !lt || lt->is_alive_for_teardown();
+    if (alive) {
       detach_from_device_and_stream();
-      // Drain observer stream before unmapping the shared timestamp pool.
-      std::lock_guard<std::mutex> lk(comm_obs_mu);
-      comm_obs_stream.reset();
+      bool main_drained = !dev.is_faulted();
+      if (main_drained && ts_next.load(std::memory_order_relaxed) > 0u) {
+        if (auto sp = stream_wp.lock()) {
+          if (StreamInternalAccess::is_capturing_by_token(sp)) {
+            main_drained = false;
+          } else {
+            try {
+              StreamInternalAccess::sync_by_token(sp);
+            } catch (...) {
+              main_drained = false;
+            }
+          }
+        }
+      }
+      // Drain observer stream before returning/unmapping the shared timestamp pool.
+      bool obs_drained = !dev.is_faulted();
+      {
+        std::lock_guard<std::mutex> lk(comm_obs_mu);
+        if (obs_drained && comm_obs_stream) {
+          try {
+            comm_obs_stream->sync();
+          } catch (...) {
+            obs_drained = false;
+          }
+        }
+        comm_obs_stream.reset();
+      }
+      const bool safe_to_release = main_drained && obs_drained && !dev.is_faulted();
+      if (uses_cached_ts_pool) {
+        if (safe_to_release) {
+          std::lock_guard<std::mutex> plk(dev.impl().active_profiler_mu);
+          auto& cp = dev.impl().ts_pool;
+          if (cp.handle == ts_handle && cp.buf == ts_buf) {
+            cp.leased = false;
+          }
+        }
+        uses_cached_ts_pool = false;
+        ts_buf = nullptr;
+        ts_mmap_bytes = 0u;
+      } else if (ts_buf != nullptr && ts_mmap_bytes > 0u) {
+        if (safe_to_release) {
+          ::munmap(const_cast<uint64_t*>(ts_buf), ts_mmap_bytes);
+        }
+        ts_buf = nullptr;
+        ts_mmap_bytes = 0u;
+      }
     } else {
       std::fprintf(stderr,
                    "[GaudiRT FATAL] ~StreamProfiler(uid=%llu) outlived owning Device; "
-                   "skipping active_profiler/stream detach to prevent use-after-free\n",
+                   "skipping active_profiler/stream detach and ts_pool release to prevent UAF\n",
                    static_cast<unsigned long long>(lt->device_uid));
       enabled.store(false, std::memory_order_relaxed);
       if (fork_state) {
         fork_state->set_active(false);
       }
-    }
-    if (ts_buf != nullptr && ts_mmap_bytes > 0u) {
-      ::munmap(const_cast<uint64_t*>(ts_buf), ts_mmap_bytes);
       ts_buf = nullptr;
       ts_mmap_bytes = 0u;
     }
   }
 
-  void ensure_ts_pool() {
-    if (ts_buf != nullptr || fd < 0) return;
-    uint64_t handle = 0ull;
-    const int rc = hlthunk_allocate_timestamp_elements(fd, max_hw_timestamps, &handle);
-    if (rc != 0 || handle == 0ull) return;
+  // Caller MUST hold dev.impl().active_profiler_mu and have verified dev_alive().
+  bool ensure_ts_pool_locked() {
+    if (ts_buf != nullptr) return true;
+    if (fd < 0 || dev.is_faulted()) {
+      ts_pool_error = (fd < 0) ? "invalid device fd" : "device is faulted";
+      return false;
+    }
     const long pg = ::sysconf(_SC_PAGESIZE);
     const size_t page_size = (pg > 0) ? static_cast<size_t>(pg) : 4096u;
     const size_t raw_bytes = static_cast<size_t>(max_hw_timestamps) * sizeof(uint64_t);
     const size_t mmap_bytes = align_up_sz(raw_bytes, page_size);
-    void* mapped = ::mmap(nullptr, mmap_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                          fd, static_cast<off_t>(handle));
-    if (mapped != MAP_FAILED && mapped != nullptr) {
+
+    auto& cp = dev.impl().ts_pool;
+    auto do_mmap = [&](uint64_t h, size_t len) -> volatile uint64_t* {
+      // Note: habanalabs intentionally sets bit 63 on timestamp mmap handles.
+      void* mapped = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED,
+                            fd, static_cast<off_t>(h));
+      if (mapped == MAP_FAILED || mapped == nullptr) {
+        ts_pool_error = std::string("mmap failed (errno=") + std::to_string(errno) + ")";
+        return nullptr;
+      }
+      return static_cast<volatile uint64_t*>(mapped);
+    };
+
+    if (!cp.leased && cp.buf != nullptr && cp.capacity >= max_hw_timestamps) {
+      cp.leased = true;
+      ts_handle = cp.handle;
+      ts_buf = cp.buf;
+      ts_mmap_bytes = cp.mmap_bytes;
+      ts_capacity = max_hw_timestamps;
+      uses_cached_ts_pool = true;
+      ts_pool_error.clear();
+      return true;
+    }
+    if (!cp.leased && cp.buf == nullptr && cp.handle != 0ull && cp.capacity >= max_hw_timestamps) {
+      const size_t cached_mb =
+          align_up_sz(static_cast<size_t>(cp.capacity) * sizeof(uint64_t), page_size);
+      if (auto* mapped = do_mmap(cp.handle, cached_mb)) {
+        cp.buf = mapped;
+        cp.mmap_bytes = cached_mb;
+        cp.leased = true;
+        ts_handle = cp.handle;
+        ts_buf = cp.buf;
+        ts_mmap_bytes = cached_mb;
+        ts_capacity = max_hw_timestamps;
+        uses_cached_ts_pool = true;
+        ts_pool_error.clear();
+        return true;
+      }
+      return false;
+    }
+
+    uint64_t handle = 0ull;
+    const int rc = hlthunk_allocate_timestamp_elements(fd, max_hw_timestamps, &handle);
+    if (rc != 0 || handle == 0ull) {
+      ts_pool_error = "hlthunk_allocate_timestamp_elements failed (rc=" + std::to_string(rc) + ")";
+      return false;
+    }
+    if (!cp.leased) {
+      if (cp.buf != nullptr && cp.mmap_bytes > 0u) {
+        ::munmap(const_cast<uint64_t*>(cp.buf), cp.mmap_bytes);
+      }
+      // Retain handle BEFORE mmap so a failed mmap never leaks the handle.
+      cp.handle = handle;
+      cp.buf = nullptr;
+      cp.mmap_bytes = 0u;
+      cp.capacity = max_hw_timestamps;
+      auto* mapped = do_mmap(handle, mmap_bytes);
+      if (!mapped) return false;
+      cp.buf = mapped;
+      cp.mmap_bytes = mmap_bytes;
+      cp.leased = true;
       ts_handle = handle;
-      ts_buf = static_cast<volatile uint64_t*>(mapped);
+      ts_buf = mapped;
       ts_mmap_bytes = mmap_bytes;
       ts_capacity = max_hw_timestamps;
+      uses_cached_ts_pool = true;
+      ts_pool_error.clear();
+      return true;
     }
+    auto* mapped = do_mmap(handle, mmap_bytes);
+    if (!mapped) return false;
+    ts_handle = handle;
+    ts_buf = mapped;
+    ts_mmap_bytes = mmap_bytes;
+    ts_capacity = max_hw_timestamps;
+    uses_cached_ts_pool = false;
+    ts_pool_error.clear();
+    return true;
   }
 
   bool try_alloc_ts_slots(uint32_t count, uint32_t& base_out) noexcept {
+    if (count == 0u) {
+      base_out = ts_next.load(std::memory_order_relaxed);
+      return true;
+    }
     uint32_t cur = ts_next.load(std::memory_order_relaxed);
-    while (cur + count <= ts_capacity) {
+    while (cur <= ts_capacity && count <= ts_capacity - cur) {
       if (ts_next.compare_exchange_weak(cur, cur + count, std::memory_order_relaxed)) {
         base_out = cur;
         return true;
@@ -223,7 +343,9 @@ struct StreamProfiler::Impl {
   void register_ts_for(SubmitRec& rec) {
     if (rec.ts_registered || rec.target == 0ull) return;
     if (ts_buf == nullptr) return;
-    void* raw_cg = StreamInternalAccess::raw_cg_handle(stream);
+    auto sp = try_lock_live_stream();
+    if (!sp) return;
+    void* raw_cg = StreamInternalAccess::raw_cg_by_token(sp);
     if (!raw_cg) return;
     uint32_t idx = 0u;
     if (!try_alloc_ts_slots(1u, idx)) return;
@@ -238,8 +360,19 @@ struct StreamProfiler::Impl {
 };
 
 StreamProfiler::StreamProfiler(const Device& dev, Stream& compute_stream,
-                               uint32_t max_hw_timestamps)
-    : impl_(std::make_shared<Impl>(dev, compute_stream, this, max_hw_timestamps)) {}
+                               uint32_t max_hw_timestamps) {
+  if (compute_stream.kind() != StreamKind::Compute) {
+    throw std::invalid_argument("StreamProfiler requires a StreamKind::Compute stream");
+  }
+  if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
+    throw std::invalid_argument("StreamProfiler: compute_stream belongs to a different Device");
+  }
+  if (max_hw_timestamps > Impl::kMaxHwTimestampsCap) {
+    throw std::invalid_argument(
+        "StreamProfiler: max_hw_timestamps exceeds maximum supported capacity (16777216)");
+  }
+  impl_ = std::make_shared<Impl>(dev, compute_stream, this, max_hw_timestamps);
+}
 
 StreamProfiler::~StreamProfiler() {
   if (impl_) {
@@ -253,20 +386,29 @@ void StreamProfiler::set_enabled(bool enabled) {
   const bool was = p.enabled.load(std::memory_order_relaxed);
   if (enabled == was) return;
   if (enabled) {
-    if (p.stream_wp.expired()) return;
-    p.ensure_ts_pool();
-    p.fork_state->set_last_submit_idx(
-        p.submits.empty() ? -1 : static_cast<int32_t>(p.submits.size() - 1u));
-    p.fork_state->set_active(true);
-    p.enabled.store(true, std::memory_order_release);
-    StreamInternalAccess::set_profiler(p.stream, this, p.fork_state);
+    auto sp = p.try_lock_live_stream();
+    if (!sp) return;
     {
       std::lock_guard<std::mutex> plk(p.dev.impl().active_profiler_mu);
+      if (auto cur = p.dev.impl().active_profiler_wp.lock();
+          cur && cur.get() != impl_.get() && cur->enabled.load(std::memory_order_acquire)) {
+        throw std::logic_error(
+            "StreamProfiler: another profiler is already enabled on this Device");
+      }
+      if (!p.ensure_ts_pool_locked()) {
+        throw std::runtime_error(
+            "StreamProfiler: failed to initialize hardware timestamp pool: " + p.ts_pool_error);
+      }
+      p.fork_state->set_last_submit_idx(
+          p.submits.empty() ? -1 : static_cast<int32_t>(p.submits.size() - 1u));
+      p.fork_state->set_active(true);
+      StreamInternalAccess::set_profiler_by_token(sp, this, p.fork_state);
       p.dev.impl().active_profiler_wp = impl_;
       p.dev.impl().active_profiler_enabled.store(true, std::memory_order_release);
+      p.enabled.store(true, std::memory_order_release);
     }
   } else {
-    {
+    if (p.dev_alive()) {
       std::lock_guard<std::mutex> plk(p.dev.impl().active_profiler_mu);
       auto cur = p.dev.impl().active_profiler_wp.lock();
       if (!cur || cur.get() == impl_.get()) {
@@ -286,15 +428,18 @@ bool StreamProfiler::is_enabled() const noexcept {
 
 void StreamProfiler::reset() {
   auto& p = *impl_;
-  bool main_synced = !p.dev.is_faulted();
-  if (main_synced && !p.submits.empty() && !p.stream_wp.expired()) {
-    try {
-      p.stream.sync();
-    } catch (...) {
-      main_synced = false;
+  const bool alive = p.dev_alive();
+  bool main_synced = alive && !p.dev.is_faulted();
+  if (main_synced && !p.submits.empty()) {
+    if (auto sp = p.try_lock_live_stream()) {
+      try {
+        StreamInternalAccess::sync_by_token(sp);
+      } catch (...) {
+        main_synced = false;
+      }
     }
   }
-  bool obs_synced = !p.dev.is_faulted();
+  bool obs_synced = alive && !p.dev.is_faulted();
   {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);
     if (obs_synced && p.comm_obs_stream) {
@@ -328,13 +473,19 @@ uint64_t StreamProfiler::scope_begin(const char* name,
                                      uint64_t comm_bytes) {
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return 0ull;
+  auto sp = p.try_lock_live_stream();
+  if (!sp) return 0ull;
+  if (p.scopes.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    p.ts_overflow.fetch_add(1ull, std::memory_order_relaxed);
+    return 0ull;
+  }
   ScopeRec rec{};
   rec.name = (name && name[0] != '\0') ? name : "unnamed";
   rec.category = category;
   rec.parent_idx = p.scope_stack.empty() ? -1 : p.scope_stack.back();
-  rec.host_begin_ns = monotonic_now_ns();
+  rec.host_begin_ns = detail::monotonic_now_ns();
   rec.host_end_ns = rec.host_begin_ns;
-  rec.target_before = StreamInternalAccess::expected_target(p.stream);
+  rec.target_before = StreamInternalAccess::expected_target_by_token(sp);
   rec.flops = flops;
   rec.hbm_bytes = hbm_bytes;
   rec.comm_bytes = comm_bytes;
@@ -349,23 +500,24 @@ void StreamProfiler::scope_end(uint64_t handle) {
   if (handle == 0ull || handle > p.scopes.size()) return;
   const int32_t idx = static_cast<int32_t>(handle - 1ull);
   auto& rec = p.scopes[static_cast<size_t>(idx)];
+  if (rec.closed) return;
 
-  // Synchronous eager RDMA collectives wait on Comm's Long-SO on Compute without
-  // bumping Compute's completion-group target. Emit one zero-op barrier when profiling
-  // is active so the collective gets its own exact hardware completion timestamp.
   if (p.enabled.load(std::memory_order_relaxed) &&
-      rec.category == ProfCategory::Comm &&
-      !p.stream.is_capturing() &&
-      StreamInternalAccess::expected_target(p.stream) == rec.target_before) {
-    const int32_t prev_idx = last_submit_idx();
-    const uint64_t t = StreamInternalAccess::emit_empty_barrier(p.stream, /*do_submit=*/true);
-    (void)on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
-                       /*graph_step_idx=*/-1, /*submitted_now=*/true,
-                       nullptr,
-                       /*comm_has_fork=*/true, prev_idx, rec.host_begin_ns);
+      rec.category == ProfCategory::Comm) {
+    if (auto sp = p.try_lock_live_stream()) {
+      if (!StreamInternalAccess::is_capturing_by_token(sp) &&
+          StreamInternalAccess::expected_target_by_token(sp) == rec.target_before) {
+        const int32_t prev_idx = last_submit_idx();
+        const uint64_t t = StreamInternalAccess::emit_empty_barrier_by_token(sp, /*do_submit=*/true);
+        (void)on_hw_submit(t, 0u, 0u, 0u, /*is_comm=*/true, rec.comm_bytes,
+                           /*graph_step_idx=*/-1, /*submitted_now=*/true,
+                           nullptr,
+                           /*comm_has_fork=*/true, prev_idx, rec.host_begin_ns);
+      }
+    }
   }
 
-  rec.host_end_ns = monotonic_now_ns();
+  rec.host_end_ns = detail::monotonic_now_ns();
   rec.closed = true;
 
   if (!p.scope_stack.empty() && p.scope_stack.back() == idx) {
@@ -398,7 +550,7 @@ void StreamProfiler::on_comm_fork(uint64_t comm_token,
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_acquire)) return;
   try {
-    p.fork_state->record_fork(comm_token, comm_bytes, monotonic_now_ns(), fork_submit_idx);
+    p.fork_state->record_fork(comm_token, comm_bytes, detail::monotonic_now_ns(), fork_submit_idx);
   } catch (...) {
     p.ts_overflow.fetch_add(1ull, std::memory_order_relaxed);
   }
@@ -448,9 +600,13 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
   auto& p = *impl_;
   if (!p.enabled.load(std::memory_order_relaxed)) return -1;
   try {
+    if (p.submits.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      p.ts_overflow.fetch_add(1ull, std::memory_order_relaxed);
+      return -1;
+    }
     SubmitRec rec{};
     rec.target = target;
-    rec.host_submit_ns = monotonic_now_ns();
+    rec.host_submit_ns = detail::monotonic_now_ns();
     rec.leaf_scope_idx = p.scope_stack.empty() ? -1 : p.scope_stack.back();
     rec.mme_ops = mme_ops;
     rec.tpc_ops = tpc_ops;
@@ -482,8 +638,11 @@ bool StreamProfiler::alloc_pred_snap_lines(uint32_t num_lines,
                                            uint64_t& dev_addr_out,
                                            uint32_t& base_line_idx_out) {
   auto& p = *impl_;
-  if (!p.enabled.load(std::memory_order_relaxed) || num_lines == 0u) return false;
-  if (p.pred_snap_next + num_lines > Impl::kMaxPredSnapLines) return false;
+  if (!p.enabled.load(std::memory_order_relaxed) || num_lines == 0u || !p.dev_alive()) return false;
+  if (p.pred_snap_next > Impl::kMaxPredSnapLines ||
+      num_lines > Impl::kMaxPredSnapLines - p.pred_snap_next) {
+    return false;
+  }
   if (!p.pred_snap_buf) {
     try {
       p.pred_snap_buf = p.dev.impl().alloc_from_pool(
@@ -553,7 +712,7 @@ void flush_comm_hw_intervals_impl(StreamProfiler::Impl& p, uint32_t so_idx) noex
       }
     };
 
-    if (p.ts_buf == nullptr || p.dev.is_faulted()) {
+    if (p.ts_buf == nullptr || !p.dev_alive() || p.dev.is_faulted()) {
       drop_all();
       return;
     }
@@ -697,7 +856,12 @@ void StreamProfiler::flush_pending_timestamps(uint64_t submitted_target) {
 
 std::string StreamProfiler::export_json() {
   auto& p = *impl_;
-  p.stream.sync();
+  if (!p.dev_alive()) {
+    throw std::logic_error("StreamProfiler::export_json: owning Device is closed");
+  }
+  if (auto sp = p.try_lock_live_stream()) {
+    StreamInternalAccess::sync_by_token(sp);
+  }
   std::vector<detail::ProfCommHwIntervalInput> comm_hw_in;
   {
     std::lock_guard<std::mutex> lk(p.comm_obs_mu);

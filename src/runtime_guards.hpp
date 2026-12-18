@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <fstream>
 #include <limits>
@@ -247,6 +248,31 @@ inline uint64_t apply_signed_offset(uint64_t base, int64_t offset) {
         "PatchSlot offset overflows 64-bit address space");
   }
   return base + pos;
+}
+
+inline bool checked_mul_u64_val(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (a != 0ull && b > std::numeric_limits<uint64_t>::max() / a) return false;
+  out = a * b;
+  return true;
+}
+
+inline bool checked_add_u64_val(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+  out = a + b;
+  return true;
+}
+
+inline uint64_t monotonic_now_ns() noexcept {
+#ifdef __linux__
+  struct timespec ts{};
+  if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+  }
+#endif
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
 inline uint64_t checked_add_u64_offset(uint64_t base, uint64_t delta, const char* what) {
@@ -1479,9 +1505,7 @@ struct ProfilerForkState {
   std::unordered_map<uint64_t, Entry> pending;
 
   static uint64_t monotonic_now_ns() noexcept {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    return ::gaudirt::detail::monotonic_now_ns();
   }
 
   void set_active(bool on) noexcept {

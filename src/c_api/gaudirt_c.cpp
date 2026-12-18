@@ -5549,12 +5549,18 @@ int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
         impl.profiler = std::make_unique<gaudirt::StreamProfiler>(*impl.dev, *impl.stream);
       }
       impl.profiler->set_enabled(true);
-      impl.profiler_enabled.store(true, std::memory_order_release);
+      const bool now_on = impl.profiler->is_enabled();
+      impl.profiler_enabled.store(now_on, std::memory_order_release);
+      if (!now_on) {
+        set_last_error("grt_profiler_set_enabled: profiler could not be enabled");
+        return GRT_ERR_RUNTIME;
+      }
     } else {
       if (impl.profiler) {
         impl.profiler->set_enabled(false);
       }
-      impl.profiler_enabled.store(false, std::memory_order_release);
+      const bool now_on = impl.profiler && impl.profiler->is_enabled();
+      impl.profiler_enabled.store(now_on, std::memory_order_release);
     }
     return GRT_OK;
   } catch (const std::exception& e) {

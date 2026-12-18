@@ -64,6 +64,21 @@ typedef struct grt_mock_scal_ctrl_t {
   // Tracks if free_buf_calls changed while close was active or after a fault.
   uint32_t last_close_fd;
   int32_t double_close_detected;
+
+  // Hardware timestamp pool mock (memfd_create-backed, supports fault & value injection).
+  uint32_t ts_alloc_calls;
+  uint32_t ts_reg_calls;
+  int32_t fail_ts_alloc_after;  // -1 = disabled
+  int32_t fail_ts_alloc_rc;
+  int32_t fail_ts_mmap_once;    // if non-zero, next alloc returns unaligned non-zero handle (mmap EINVAL)
+  int32_t fail_ts_reg_after;    // -1 = disabled
+  uint32_t ts_override_count;   // if > 0, register_timestamp pops from ts_override_vals[]
+  uint32_t ts_override_next;
+  uint64_t ts_override_vals[64];
+
+  // Optional blocking gate for scal_completion_group_wait matching wait_filter (timeout > 0).
+  int32_t block_wait_gate;
+  uint32_t block_wait_entered;
 } grt_mock_scal_ctrl_t;
 
 grt_mock_scal_ctrl_t* grt_mock_scal_control(void);

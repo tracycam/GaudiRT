@@ -6,12 +6,17 @@
 #include "test_mock_scal.h"
 
 #include <hlthunk.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -113,8 +118,23 @@ constexpr uint64_t kSmBases[4] = {
     0x10001FFE000000ull,
 };
 
-std::unordered_map<int, bool> g_open_fds;
+struct MockTsRegion {
+  uint64_t handle = 0;
+  uint32_t elems = 0;
+  uint64_t* mapped = nullptr;
+  size_t mmap_bytes = 0;
+};
+
+struct MockFdState {
+  bool open = false;
+  bool is_memfd = false;
+  uint64_t next_off = 4096ull;
+  std::vector<MockTsRegion> ts_regions;
+};
+
+std::unordered_map<int, MockFdState> g_open_fds;
 int g_next_fd = 1000;
+std::condition_variable g_wait_cv;
 uint64_t g_next_host_va_4k = 0xfff0000100000000ull;
 uint64_t g_next_host_va_2m = 0xfff0800000000000ull;
 
@@ -157,6 +177,9 @@ void init_ctrl_defaults() noexcept {
   g_ctrl.fail_unmap_once = 1;
   g_ctrl.fail_close_rc = 0;
   g_ctrl.fail_alloc_buf_after = -1;
+  g_ctrl.fail_ts_alloc_after = -1;
+  g_ctrl.fail_ts_alloc_rc = -1;
+  g_ctrl.fail_ts_reg_after = -1;
 }
 
 struct CtrlInit {
@@ -182,8 +205,23 @@ void grt_mock_scal_reset(void) {
 
 int hlthunk_open_by_module_id(uint32_t /*module_id*/) {
   std::lock_guard<std::mutex> lk(g_mu);
-  const int fd = g_next_fd++;
-  g_open_fds[fd] = true;
+  int fd = -1;
+  bool is_memfd = false;
+#ifdef MFD_CLOEXEC
+  fd = ::memfd_create("grt_mock_fd", MFD_CLOEXEC);
+  if (fd >= 0) is_memfd = true;
+#endif
+  if (fd < 0) {
+    fd = g_next_fd++;
+  }
+  MockFdState& st = g_open_fds[fd];
+  for (auto& r : st.ts_regions) {
+    if (r.mapped && r.mmap_bytes > 0u) ::munmap(r.mapped, r.mmap_bytes);
+  }
+  st.ts_regions.clear();
+  st.open = true;
+  st.is_memfd = is_memfd;
+  st.next_off = 4096ull;
   ++g_ctrl.open_calls;
   log_ev_locked(1u);
   return fd;
@@ -195,16 +233,23 @@ int hlthunk_close(int fd) {
   g_ctrl.destroy_calls_at_close = g_ctrl.destroy_calls;
   g_ctrl.last_close_fd = static_cast<uint32_t>(fd);
   auto it = g_open_fds.find(fd);
-  if (it == g_open_fds.end() || !it->second) {
+  if (it == g_open_fds.end() || !it->second.open) {
     g_ctrl.double_close_detected = 1;
     return -1;
   }
+  for (auto& r : it->second.ts_regions) {
+    if (r.mapped && r.mmap_bytes > 0u) ::munmap(r.mapped, r.mmap_bytes);
+  }
+  it->second.ts_regions.clear();
+  const bool was_memfd = it->second.is_memfd;
+  it->second.open = false;
+  it->second.is_memfd = false;
   if (g_ctrl.fail_close_rc != 0) {
-    it->second = false;
+    if (was_memfd) ::close(fd);
     log_ev_locked(4u);
     return g_ctrl.fail_close_rc;
   }
-  it->second = false;
+  if (was_memfd) ::close(fd);
   ++g_ctrl.close_ok_calls;
   log_ev_locked(3u);
   return 0;
@@ -254,9 +299,36 @@ int hlthunk_memory_unmap(int /*fd*/, uint64_t /*device_virt_addr*/) {
   return 0;
 }
 
-int hlthunk_allocate_timestamp_elements(int /*fd*/, uint32_t /*size*/, uint64_t* handle) {
+int hlthunk_allocate_timestamp_elements(int fd, uint32_t size, uint64_t* handle) {
+  std::lock_guard<std::mutex> lk(g_mu);
   if (handle) *handle = 0ull;
-  return -1;
+  ++g_ctrl.ts_alloc_calls;
+  if (consume_countdown(g_ctrl.fail_ts_alloc_after)) {
+    return g_ctrl.fail_ts_alloc_rc != 0 ? g_ctrl.fail_ts_alloc_rc : -1;
+  }
+  if (!handle || size == 0u) return -1;
+  auto it = g_open_fds.find(fd);
+  if (it == g_open_fds.end() || !it->second.open || !it->second.is_memfd) return -1;
+  if (g_ctrl.fail_ts_mmap_once != 0) {
+    g_ctrl.fail_ts_mmap_once = 0;
+    // Non-page-aligned offset guarantees ::mmap returns MAP_FAILED (EINVAL).
+    *handle = 1234ull;
+    return 0;
+  }
+  const long pg = ::sysconf(_SC_PAGESIZE);
+  const size_t page_size = (pg > 0) ? static_cast<size_t>(pg) : 4096u;
+  const size_t raw_bytes = static_cast<size_t>(size) * sizeof(uint64_t);
+  const size_t map_bytes = static_cast<size_t>(align_up(raw_bytes, page_size));
+  const uint64_t off = it->second.next_off;
+  if (::ftruncate(fd, static_cast<off_t>(off + map_bytes)) != 0) return -1;
+  void* m = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                   static_cast<off_t>(off));
+  if (m == MAP_FAILED || !m) return -1;
+  std::memset(m, 0, map_bytes);
+  it->second.next_off = off + map_bytes;
+  it->second.ts_regions.push_back(MockTsRegion{off, size, static_cast<uint64_t*>(m), map_bytes});
+  *handle = off;
+  return 0;
 }
 
 // =============================================================================
@@ -559,10 +631,18 @@ int scal_completion_group_get_expected_ctr(const scal_comp_group_handle_t comp_g
 int scal_completion_group_wait(const scal_comp_group_handle_t comp_grp, const uint64_t target,
                                const uint64_t timeout) {
   if (!comp_grp) return SCAL_INVALID_PARAM;
-  std::lock_guard<std::mutex> lk(g_mu);
+  std::unique_lock<std::mutex> lk(g_mu);
   auto* cg = reinterpret_cast<MockCg*>(comp_grp);
   ++g_ctrl.wait_calls;
   if (timeout > 0u) ++g_ctrl.wait_blocking_calls;
+  if (timeout > 0u && g_ctrl.block_wait_gate != 0 &&
+      match_filter(g_ctrl.wait_filter, cg->name)) {
+    ++g_ctrl.block_wait_entered;
+    g_wait_cv.notify_all();
+    while (g_ctrl.block_wait_gate != 0) {
+      g_wait_cv.wait_for(lk, std::chrono::milliseconds(1));
+    }
+  }
   if (match_filter(g_ctrl.wait_filter, cg->name) &&
       consume_countdown(g_ctrl.fail_wait_after)) {
     return g_ctrl.fail_wait_rc;
@@ -575,9 +655,32 @@ int scal_completion_group_wait(const scal_comp_group_handle_t comp_grp, const ui
 
 int scal_completion_group_register_timestamp(const scal_comp_group_handle_t /*comp_grp*/,
                                              const uint64_t /*target*/,
-                                             uint64_t /*timestamps_handle*/,
-                                             uint32_t /*timestamps_offset*/) {
-  return SCAL_SUCCESS;
+                                             uint64_t timestamps_handle,
+                                             uint32_t timestamps_offset) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  ++g_ctrl.ts_reg_calls;
+  if (consume_countdown(g_ctrl.fail_ts_reg_after)) {
+    return SCAL_FAILURE;
+  }
+  uint64_t val = 0ull;
+  if (g_ctrl.ts_override_count > 0u && g_ctrl.ts_override_next < g_ctrl.ts_override_count &&
+      g_ctrl.ts_override_next < 64u) {
+    val = g_ctrl.ts_override_vals[g_ctrl.ts_override_next++];
+  } else {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    val = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
+  }
+  for (auto& kv : g_open_fds) {
+    if (!kv.second.open) continue;
+    for (auto& r : kv.second.ts_regions) {
+      if (r.handle == timestamps_handle && timestamps_offset < r.elems && r.mapped) {
+        r.mapped[timestamps_offset] = val;
+        return SCAL_SUCCESS;
+      }
+    }
+  }
+  return SCAL_FAILURE;
 }
 
 int scal_get_sm_info(const scal_handle_t /*scal*/, unsigned sm_idx, scal_sm_info_t* info) {

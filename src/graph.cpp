@@ -419,22 +419,17 @@ struct MmeOpRec {
 
 void populate_mme_work_fields(MmeOpRec& rec, const GemmParams& params) noexcept {
   rec.is_gemm_head = true;
-  const uint64_t b = std::max<uint64_t>(params.batch, 1ull);
-  const uint64_t flops = 2ull * b * params.M * params.N * params.K;
-  const bool is_fp8 =
-      (params.dtype_in == DType::FP8_143 || params.dtype_in == DType::FP8_152);
-  if (is_fp8) {
-    rec.fp8_flops = flops;
+  const detail::HwWorkMetrics w = detail::compute_gemm_work(params, 0ull, 0ull);
+  rec.bf16_flops = w.bf16_flops;
+  rec.fp8_flops = w.fp8_flops;
+  uint64_t a = 0ull, b = 0ull, c = 0ull;
+  if (detail::compute_gemm_operand_bytes(params, a, b, c)) {
+    rec.a_bytes = a;
+    rec.b_bytes = b;
+    rec.c_bytes = c;
   } else {
-    rec.bf16_flops = flops;
+    rec.a_bytes = rec.b_bytes = rec.c_bytes = 0ull;
   }
-  const uint64_t in_esz = dtype_size(params.dtype_in);
-  const uint64_t out_esz = dtype_size(params.dtype_out);
-  const uint64_t a_batches = (b > 1ull && params.stride_a == 0) ? 1ull : b;
-  const uint64_t b_batches = (b > 1ull && params.stride_b == 0) ? 1ull : b;
-  rec.a_bytes = a_batches * params.M * params.K * in_esz;
-  rec.b_bytes = b_batches * params.K * params.N * in_esz;
-  rec.c_bytes = b * params.M * params.N * out_esz * (params.accumulate ? 2ull : 1ull);
 }
 
 struct TpcOpRec {

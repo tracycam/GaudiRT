@@ -2905,6 +2905,20 @@ std::weak_ptr<void> StreamInternalAccess::weak_impl_token(const Stream& s) noexc
   return s.impl_;
 }
 
+void StreamInternalAccess::set_profiler_by_token(
+    const std::shared_ptr<void>& token, StreamProfiler* profiler,
+    std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
+  if (!token) return;
+  auto si = std::static_pointer_cast<Stream::Impl>(token);
+  si->profiler = profiler;
+  {
+    std::lock_guard<std::mutex> lk(si->prof_fork_mu);
+    si->prof_fork_state = std::move(fork_state);
+    si->prof_fork_active.store(si->prof_fork_state != nullptr,
+                               std::memory_order_release);
+  }
+}
+
 void StreamInternalAccess::clear_profiler_by_token(const std::weak_ptr<void>& token,
                                                    const StreamProfiler* expected) noexcept {
   auto sp = token.lock();
@@ -2916,6 +2930,44 @@ void StreamInternalAccess::clear_profiler_by_token(const std::weak_ptr<void>& to
     si->prof_fork_state.reset();
     si->prof_fork_active.store(false, std::memory_order_release);
   }
+}
+
+void* StreamInternalAccess::raw_cg_by_token(const std::shared_ptr<void>& token) noexcept {
+  if (!token) return nullptr;
+  return static_cast<void*>(std::static_pointer_cast<Stream::Impl>(token)->cg);
+}
+
+uint64_t StreamInternalAccess::expected_target_by_token(const std::shared_ptr<void>& token) noexcept {
+  if (!token) return 0ull;
+  return std::static_pointer_cast<Stream::Impl>(token)->expected_target;
+}
+
+bool StreamInternalAccess::is_capturing_by_token(const std::shared_ptr<void>& token) noexcept {
+  if (!token) return false;
+  auto si = std::static_pointer_cast<Stream::Impl>(token);
+  return si->capture_graph != nullptr || si->attached_capture_graph_id != 0u;
+}
+
+void StreamInternalAccess::sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us) {
+  if (!token) return;
+  auto si = std::static_pointer_cast<Stream::Impl>(token);
+  si->require_healthy("Stream::sync");
+  if (si->capture_graph != nullptr || si->attached_capture_graph_id != 0u) {
+    throw std::logic_error(
+        "Stream::sync(): cannot synchronize a stream while capture is active");
+  }
+  si->flush_eager_batch();
+  if (si->expected_target > si->completed_target) {
+    si->wait_target(si->expected_target, timeout_us);
+  } else {
+    si->reclaim_completed_tickets();
+  }
+}
+
+uint64_t StreamInternalAccess::emit_empty_barrier_by_token(const std::shared_ptr<void>& token,
+                                                           bool do_submit) {
+  auto si = std::static_pointer_cast<Stream::Impl>(token);
+  return si->emit_empty_barrier(do_submit);
 }
 
 bool StreamInternalAccess::try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept {

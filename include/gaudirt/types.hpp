@@ -24,7 +24,7 @@ enum class DType : uint8_t {
   FP8_152 = 11,  // Gaudi2 IEEE E5M2 (bias 15)
 };
 
-inline size_t dtype_size(DType dt) {
+inline constexpr size_t dtype_size_or_zero(DType dt) noexcept {
   switch (dt) {
     case DType::INT8:
     case DType::UINT8:
@@ -41,7 +41,13 @@ inline size_t dtype_size(DType dt) {
     case DType::FP32:
       return 4u;
   }
-  throw std::invalid_argument("Unknown DType");
+  return 0u;
+}
+
+inline size_t dtype_size(DType dt) {
+  const size_t sz = dtype_size_or_zero(dt);
+  if (sz == 0u) throw std::invalid_argument("Unknown DType");
+  return sz;
 }
 
 enum class Access : uint8_t {

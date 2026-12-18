@@ -37,6 +37,7 @@ struct HwWorkMetrics {
   uint64_t known_hbm_ops = 0;
   uint64_t unknown_hbm_ops = 0;
   uint64_t known_mme_ops = 0;
+  uint64_t unknown_dtype_mme_ops = 0;
   uint64_t predicated_executed_mme_ops = 0;
   uint64_t predicated_skipped_mme_ops = 0;
   uint64_t predicated_unknown_mme_ops = 0;
@@ -52,6 +53,7 @@ struct HwWorkMetrics {
     known_hbm_ops += o.known_hbm_ops;
     unknown_hbm_ops += o.unknown_hbm_ops;
     known_mme_ops += o.known_mme_ops;
+    unknown_dtype_mme_ops += o.unknown_dtype_mme_ops;
     predicated_executed_mme_ops += o.predicated_executed_mme_ops;
     predicated_skipped_mme_ops += o.predicated_skipped_mme_ops;
     predicated_unknown_mme_ops += o.predicated_unknown_mme_ops;
@@ -72,6 +74,37 @@ inline bool is_sram_ref(const AddrRef& ref, uint64_t sram_base,
   return ref.addr >= sram_base && (ref.addr - sram_base) < sram_size;
 }
 
+inline bool compute_gemm_operand_bytes(const GemmParams& params,
+                                       uint64_t& a_bytes,
+                                       uint64_t& b_bytes,
+                                       uint64_t& c_bytes) noexcept {
+  const uint64_t in_esz = static_cast<uint64_t>(dtype_size_or_zero(params.dtype_in));
+  const uint64_t out_esz = static_cast<uint64_t>(dtype_size_or_zero(params.dtype_out));
+  if (in_esz == 0ull || out_esz == 0ull) return false;
+  const uint64_t b = std::max<uint64_t>(params.batch, 1ull);
+  const uint64_t m = params.M;
+  const uint64_t n = params.N;
+  const uint64_t k = params.K;
+  const uint64_t a_batches = (b > 1ull && params.stride_a == 0) ? 1ull : b;
+  const uint64_t b_batches = (b > 1ull && params.stride_b == 0) ? 1ull : b;
+  uint64_t mk = 0ull, kn = 0ull, mn = 0ull;
+  uint64_t ab = 0ull, bb = 0ull, cb = 0ull, cb2 = 0ull;
+  if (!checked_mul_u64_val(m, k, mk) || !checked_mul_u64_val(a_batches, mk, ab) ||
+      !checked_mul_u64_val(ab, in_esz, a_bytes)) {
+    return false;
+  }
+  if (!checked_mul_u64_val(k, n, kn) || !checked_mul_u64_val(b_batches, kn, bb) ||
+      !checked_mul_u64_val(bb, in_esz, b_bytes)) {
+    return false;
+  }
+  if (!checked_mul_u64_val(m, n, mn) || !checked_mul_u64_val(b, mn, cb) ||
+      !checked_mul_u64_val(cb, out_esz, cb2) ||
+      !checked_mul_u64_val(cb2, params.accumulate ? 2ull : 1ull, c_bytes)) {
+    return false;
+  }
+  return true;
+}
+
 inline HwWorkMetrics compute_gemm_work(const GemmParams& params,
                                        uint64_t sram_base,
                                        uint64_t sram_size) noexcept {
@@ -80,26 +113,48 @@ inline HwWorkMetrics compute_gemm_work(const GemmParams& params,
   const uint64_t m = params.M;
   const uint64_t n = params.N;
   const uint64_t k = params.K;
-  const uint64_t flops = 2ull * b * m * n * k;
+  uint64_t t1 = 0ull, t2 = 0ull, t3 = 0ull, flops = 0ull;
+  const bool flops_ok =
+      checked_mul_u64_val(2ull, b, t1) && checked_mul_u64_val(t1, m, t2) &&
+      checked_mul_u64_val(t2, n, t3) && checked_mul_u64_val(t3, k, flops);
   const bool is_fp8 =
       (params.dtype_in == DType::FP8_143 || params.dtype_in == DType::FP8_152);
+  const bool is_bf16_or_fp16 =
+      (params.dtype_in == DType::BF16 || params.dtype_in == DType::FP16);
+  if (!flops_ok || (!is_fp8 && !is_bf16_or_fp16)) {
+    w.unknown_dtype_mme_ops = 1u;
+    w.unknown_hbm_ops = 1u;
+    return w;
+  }
   if (is_fp8) {
     w.fp8_flops = flops;
   } else {
     w.bf16_flops = flops;
   }
 
-  const uint64_t in_esz = dtype_size(params.dtype_in);
-  const uint64_t out_esz = dtype_size(params.dtype_out);
-  const uint64_t a_batches = (b > 1ull && params.stride_a == 0) ? 1ull : b;
-  const uint64_t b_batches = (b > 1ull && params.stride_b == 0) ? 1ull : b;
-  const uint64_t a_bytes = a_batches * m * k * in_esz;
-  const uint64_t b_bytes = b_batches * k * n * in_esz;
-  const uint64_t c_bytes = b * m * n * out_esz * (params.accumulate ? 2ull : 1ull);
-
-  if (!is_sram_ref(params.addr_a, sram_base, sram_size)) w.mme_hbm_bytes += a_bytes;
-  if (!is_sram_ref(params.addr_b, sram_base, sram_size)) w.mme_hbm_bytes += b_bytes;
-  if (!is_sram_ref(params.addr_c, sram_base, sram_size)) w.mme_hbm_bytes += c_bytes;
+  uint64_t a_bytes = 0ull, b_bytes = 0ull, c_bytes = 0ull;
+  if (!compute_gemm_operand_bytes(params, a_bytes, b_bytes, c_bytes)) {
+    w.unknown_hbm_ops = 1u;
+    w.known_mme_ops = 1u;
+    return w;
+  }
+  uint64_t hbm = 0ull;
+  if (!is_sram_ref(params.addr_a, sram_base, sram_size) && !checked_add_u64_val(hbm, a_bytes, hbm)) {
+    w.unknown_hbm_ops = 1u;
+    w.known_mme_ops = 1u;
+    return w;
+  }
+  if (!is_sram_ref(params.addr_b, sram_base, sram_size) && !checked_add_u64_val(hbm, b_bytes, hbm)) {
+    w.unknown_hbm_ops = 1u;
+    w.known_mme_ops = 1u;
+    return w;
+  }
+  if (!is_sram_ref(params.addr_c, sram_base, sram_size) && !checked_add_u64_val(hbm, c_bytes, hbm)) {
+    w.unknown_hbm_ops = 1u;
+    w.known_mme_ops = 1u;
+    return w;
+  }
+  w.mme_hbm_bytes = hbm;
   w.known_hbm_ops = 1u;
   w.known_mme_ops = 1u;
   return w;
@@ -127,13 +182,22 @@ inline TpcHbmWork compute_tpc_hbm_work(const std::vector<TensorDesc>& tensors,
       bytes += t.accessed_bytes_hint;
       continue;
     }
+    const uint64_t esz = static_cast<uint64_t>(dtype_size_or_zero(t.dtype));
+    if (esz == 0ull) return TpcHbmWork{0ull, true};
     uint64_t elems = 1ull;
     const uint32_t nd = std::min<uint32_t>(t.ndims, 5u);
     for (uint32_t i = 0u; i < nd; ++i) {
-      elems *= static_cast<uint64_t>(t.dims[i]);
+      if (!checked_mul_u64_val(elems, static_cast<uint64_t>(t.dims[i]), elems)) {
+        return TpcHbmWork{0ull, true};
+      }
     }
-    const uint64_t logical = elems * static_cast<uint64_t>(dtype_size(t.dtype));
-    bytes += (t.access == Access::ReadWrite) ? (2ull * logical) : logical;
+    uint64_t logical = 0ull;
+    if (!checked_mul_u64_val(elems, esz, logical)) return TpcHbmWork{0ull, true};
+    uint64_t term = logical;
+    if (t.access == Access::ReadWrite && !checked_mul_u64_val(logical, 2ull, term)) {
+      return TpcHbmWork{0ull, true};
+    }
+    if (!checked_add_u64_val(bytes, term, bytes)) return TpcHbmWork{0ull, true};
   }
   return TpcHbmWork{bytes, false};
 }

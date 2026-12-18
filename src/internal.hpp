@@ -360,8 +360,16 @@ struct StreamInternalAccess {
       Stream& s, StreamProfiler* profiler,
       std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
   static std::weak_ptr<void> weak_impl_token(const Stream& s) noexcept;
+  static void set_profiler_by_token(
+      const std::shared_ptr<void>& token, StreamProfiler* profiler,
+      std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
   static void clear_profiler_by_token(const std::weak_ptr<void>& token,
                                       const StreamProfiler* expected) noexcept;
+  static void* raw_cg_by_token(const std::shared_ptr<void>& token) noexcept;
+  static uint64_t expected_target_by_token(const std::shared_ptr<void>& token) noexcept;
+  static bool is_capturing_by_token(const std::shared_ptr<void>& token) noexcept;
+  static void sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us = 10'000'000ULL);
+  static uint64_t emit_empty_barrier_by_token(const std::shared_ptr<void>& token, bool do_submit);
   static bool try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept;
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
@@ -566,6 +574,20 @@ struct Device::Impl {
   mutable std::atomic<bool> active_profiler_enabled{false};
   mutable std::mutex active_profiler_mu;
   mutable std::weak_ptr<StreamProfiler::Impl> active_profiler_wp;
+
+  // Device-cached hlthunk hardware timestamp pool (protected by active_profiler_mu).
+  // hlthunk_allocate_timestamp_elements() frees kernel backing memory only when `fd` closes
+  // (there is no hlthunk free symbol); caching avoids leaking on repeated StreamProfiler
+  // create/destroy cycles and retains `handle` if ::mmap fails. Unmapped in teardown_locked()
+  // strictly before hlthunk_close(fd).
+  struct CachedTsPool {
+    uint64_t handle = 0;
+    volatile uint64_t* buf = nullptr;
+    size_t mmap_bytes = 0;
+    uint32_t capacity = 0;
+    bool leased = false;
+  };
+  mutable CachedTsPool ts_pool;
 
   std::shared_ptr<StreamProfiler::Impl> acquire_active_profiler() const noexcept {
     if (!active_profiler_enabled.load(std::memory_order_acquire)) return nullptr;

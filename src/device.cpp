@@ -804,6 +804,17 @@ bool Device::Impl::teardown_locked() noexcept {
       retire_host_buffer_unchecked(dma_stage);
     }
   }
+  {
+    std::lock_guard<std::mutex> plk(active_profiler_mu);
+    if (ts_pool.buf != nullptr && ts_pool.mmap_bytes > 0u) {
+#ifdef __linux__
+      ::munmap(const_cast<uint64_t*>(ts_pool.buf), ts_pool.mmap_bytes);
+#endif
+    }
+    ts_pool = CachedTsPool{};
+    active_profiler_wp.reset();
+    active_profiler_enabled.store(false, std::memory_order_release);
+  }
   bool fd_ok = true;
   if (fd >= 0) {
     fd_ok = (hlthunk_close(fd) == 0);
