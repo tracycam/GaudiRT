@@ -422,16 +422,17 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   };
 
   // Region A: persistent metadata & scales live across Phase 1 & Phase 2 (and Phase 3 when !prune_p3).
-  // In split_sram mode, all small latency/scalar-load-sensitive metadata & scales stay in Hot SRAM,
-  // while large T*H streaming input mme_x_fp8 stays in Cold HBM!
+  // In split_sram mode, latency/scalar-load-sensitive metadata & scales stay in Hot SRAM,
+  // while T-scaling linear-streaming / Phase-3-only buffers live in Cold HBM so large T
+  // (e.g. T=8192..32768 under EP=8) keeps the 2-slot FP8 weight ping-pong inside 48 MiB SRAM.
   if (!prune_p3) {
-    sc.layout.group_meta_off  = place_hot(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-    sc.layout.pair_map_off    = place_hot(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+    sc.layout.group_meta_off  = place_cold(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
+    sc.layout.pair_map_off    = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   }
-  sc.layout.topk_weights_off  = place_hot(static_cast<size_t>(max_pairs) * sizeof(float));
-  sc.layout.topk_ids_off      = place_hot(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  sc.layout.topk_weights_off  = place_cold(static_cast<size_t>(max_pairs) * sizeof(float));
+  sc.layout.topk_ids_off      = place_cold(static_cast<size_t>(max_pairs) * sizeof(int32_t));
   sc.layout.mme_tok_off       = place_hot(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
-  sc.layout.mme_pair_slot_off = place_hot(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  sc.layout.mme_pair_slot_off = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   if (uses_fp8_mme) {
     // [0..V_max-1] = virtual tile -> local expert id (-1 unused), [V_max] = any_ovf, [V_max+1] = v_used
     sc.layout.mme_tile_exp_off = place_hot(static_cast<size_t>(num_tiles + 2u) * sizeof(int32_t));
@@ -460,15 +461,25 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const size_t hot_shared_base  = align_up(hot_cur, kAlign);
   const size_t cold_shared_base = split_sram ? align_up(cold_cur, kAlign) : hot_shared_base;
 
-  // Phase 0/1: logits + hybrid routing scratch (in Hot SRAM, dead before Phase 2 starts!)
-  size_t hot_p01 = hot_shared_base;
+  // Phase 0/1: logits + hybrid routing scratch (dead before Phase 2 starts!).
+  // In split_sram mode, T*E_total logits live in Cold HBM (disjoint from Region A and
+  // overlaid with Cold Phase 2/3) so large T (e.g. 32K) never spills Hot SRAM.
+  size_t hot_p01  = hot_shared_base;
+  size_t cold_p01 = cold_shared_base;
   auto place_p01 = [&](size_t bytes) -> size_t {
     hot_p01 = align_up(hot_p01, kAlign);
     const size_t off = hot_p01;
     hot_p01 += bytes;
     return off;
   };
-  sc.layout.logits_off        = place_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
+  auto place_cold_p01 = [&](size_t bytes) -> size_t {
+    if (!split_sram) return place_p01(bytes);
+    cold_p01 = align_up(cold_p01, kAlign);
+    const size_t off = cold_p01;
+    cold_p01 += bytes;
+    return off;
+  };
+  sc.layout.logits_off        = place_cold_p01(static_cast<size_t>(cfg.num_tokens) * cfg.num_experts * sizeof(float));
   sc.layout.group_scratch_off = place_p01(static_cast<size_t>(sc.scratch_elems) * sizeof(int32_t));
 
   // Phase 2:
@@ -558,7 +569,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
 
   if (split_sram) {
     sc.layout.sram_bytes  = align_up(std::max(hot_p01, hot_p2_end), kAlign);
-    sc.layout.total_bytes = align_up(std::max(cold_p2_end, p3_end), kAlign);
+    sc.layout.total_bytes = align_up(std::max({cold_p01, cold_p2_end, p3_end}), kAlign);
   } else {
     sc.layout.total_bytes = align_up(std::max({hot_p01, cold_p2_end, p3_end}), kAlign);
     sc.layout.sram_bytes  = sc.layout.total_bytes;
@@ -713,8 +724,31 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       };
       // Multi-tile virtual-tile splitting runs in SLM for local_e <= 512; for local_e > 512
       // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
-      const uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
+      // Under EP sharding (local_e < num_experts), sizing V_max for 100% of global T*K pairs
+      // landing on a single rank wastes 60%-86% of emitted Static-CQ tiles on empty skipped slots.
+      // Size V_max to cover max(2*E[P_local], E[P_local] + 6*sigma) local pairs (handles 2x
+      // rank skew with zero overflow) while retaining the hardware-predicated Phase 3 VPU
+      // fallback (`mme_zero_overflow = false`) for mathematically exact zero-drop under arbitrary
+      // adversarial skew.
+      uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
+      bool ep_tightened = false;
+      if (local_e <= 512u && local_e < cfg.num_experts) {
+        const double p_loc =
+            static_cast<double>(local_e) / static_cast<double>(cfg.num_experts);
+        const double mu_p = static_cast<double>(max_pairs) * p_loc;
+        const double sigma_p = std::sqrt(mu_p * (1.0 - p_loc));
+        const double p_budget_d = std::ceil(std::max(2.0 * mu_p, mu_p + 6.0 * sigma_p));
+        const uint32_t p_budget = static_cast<uint32_t>(
+            std::min<double>(static_cast<double>(max_pairs), std::max(1.0, p_budget_d)));
+        const uint32_t k_loc = std::min(local_e, p_budget);
+        const uint32_t v_ep = k_loc + (p_budget - k_loc) / mme_cap;
+        if (v_ep < v_worst) {
+          v_need = v_ep;
+          ep_tightened = true;
+        }
+      }
       const bool can_be_zero =
+          !ep_tightened &&
           (local_e <= 512u || max_pairs <= mme_cap) && (v_need <= calc_max_v(base_ops_zero));
       if (can_be_zero) {
         mme_num_tiles = std::max(1u, v_need);

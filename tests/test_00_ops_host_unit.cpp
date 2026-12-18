@@ -881,8 +881,22 @@ void test_attention_and_argmax_plan() {
       CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::VpuStreaming,
             "MXFP4 large-expert T=128 (0M SRAM) stays VpuStreaming under pure-HBM roofline");
       mxl.num_tokens = 256u;
+      const auto mxl256 = MoePlan::plan(mxl);
+      CHECK(mxl256.resolved_mode == MoeExecMode::HybridMme && mxl256.uses_split_sram &&
+                !mxl256.mme_zero_overflow && mxl256.mme_num_tiles < 80u &&
+                mxl256.sram_workspace_bytes <= 48ull * 1024 * 1024,
+            "MXFP4 large-expert EP8 T=256 uses tight local V_max (<80 vs 141 global) + Phase 3 safety");
       CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::HybridMme,
             "MXFP4 large-expert T=256 (0M SRAM) selects HybridMme even under pure-HBM roofline");
+      for (uint32_t t_pf : {4096u, 8192u, 32768u}) {
+        mxl.num_tokens = t_pf;
+        const auto p_pf = MoePlan::plan(mxl);
+        CHECK(p_pf.resolved_mode == MoeExecMode::HybridMme && p_pf.uses_split_sram &&
+                  !p_pf.mme_zero_overflow &&
+                  p_pf.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+                  p_pf.mme_num_tiles <= (t_pf >= 32768u ? 220u : 120u),
+              "MXFP4 large-expert EP8 prefill T=4K/8K/32K stays in 48M Split-SRAM with tight local V_max");
+      }
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);

@@ -382,11 +382,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const DType mme_dt = uses_fp8_mme ? DType::FP8_143 : DType::BF16;
   const int64_t mme_elem_sz = uses_fp8_mme ? 1ll : 2ll;
 
-  // Hot SRAM buffers (Region A metadata/scales, Phase 1 scratch, Phase 2 weight slots & chunk scales)
-  const AddrRef ws_group_meta      = hot_base + static_cast<int64_t>(lay.group_meta_off);
-  const AddrRef ws_pair_map        = hot_base + static_cast<int64_t>(lay.pair_map_off);
+  // Hot SRAM buffers (latency-sensitive routing tables, scales, Phase 1 scratch, Phase 2 weight slots)
   const AddrRef ws_mme_tok         = hot_base + static_cast<int64_t>(lay.mme_tok_off);
-  const AddrRef ws_mme_pair_slot   = hot_base + static_cast<int64_t>(lay.mme_pair_slot_off);
   const AddrRef ws_mme_tile_exp    = hot_base + static_cast<int64_t>(lay.mme_tile_exp_off);
   const AddrRef ws_mx4_flags13     = hot_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
   const AddrRef ws_mx4_flags2      = hot_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
@@ -402,8 +399,11 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_chunk_ce13      = hot_base + static_cast<int64_t>(lay.mme_chunk_ce13_off);
   const AddrRef ws_chunk_ce2       = hot_base + static_cast<int64_t>(lay.mme_chunk_ce2_off);
 
-  // Cold HBM linear-streaming buffers (equals hot_base in single-domain SRAM or pure-HBM mode)
-  const AddrRef ws_mme_x_fp8   = cold_base + static_cast<int64_t>(lay.mme_x_fp8_off);
+  // Cold HBM linear-streaming & Phase-3-only buffers (equals hot_base in single-domain SRAM or pure-HBM mode)
+  const AddrRef ws_group_meta    = cold_base + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map      = cold_base + static_cast<int64_t>(lay.pair_map_off);
+  const AddrRef ws_mme_pair_slot = cold_base + static_cast<int64_t>(lay.mme_pair_slot_off);
+  const AddrRef ws_mme_x_fp8     = cold_base + static_cast<int64_t>(lay.mme_x_fp8_off);
   const AddrRef ws_out_acc     = cold_base + static_cast<int64_t>(lay.mme_out_acc_off);
   const AddrRef ws_chunk_act   = cold_base + static_cast<int64_t>(lay.mme_chunk_act_off);
   const AddrRef ws_chunk_x     = cold_base + static_cast<int64_t>(lay.mme_chunk_x_off);
@@ -1176,13 +1176,13 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
-  const AddrRef ws_logits     = ws.hot + static_cast<int64_t>(lay.logits_off);
+  const AddrRef ws_logits     = ws.cold + static_cast<int64_t>(lay.logits_off);
   const AddrRef ws_x_buf      = ws.cold + static_cast<int64_t>(lay.x_buf_off);
   const AddrRef ws_x_scale    = ws.hot + static_cast<int64_t>(lay.x_scale_off);
-  const AddrRef ws_topk_w     = ws.hot + static_cast<int64_t>(lay.topk_weights_off);
-  const AddrRef ws_topk_ids   = ws.hot + static_cast<int64_t>(lay.topk_ids_off);
-  const AddrRef ws_group_meta = ws.hot + static_cast<int64_t>(lay.group_meta_off);
-  const AddrRef ws_pair_map   = ws.hot + static_cast<int64_t>(lay.pair_map_off);
+  const AddrRef ws_topk_w     = ws.cold + static_cast<int64_t>(lay.topk_weights_off);
+  const AddrRef ws_topk_ids   = ws.cold + static_cast<int64_t>(lay.topk_ids_off);
+  const AddrRef ws_group_meta = ws.cold + static_cast<int64_t>(lay.group_meta_off);
+  const AddrRef ws_pair_map   = ws.cold + static_cast<int64_t>(lay.pair_map_off);
 
   // T == 1 VpuStreaming fused decode fast path:
   //   1. 24-core TPC Router GEMV + fused x_bf16 SRAM staging (FP8_143+scale or FP32)

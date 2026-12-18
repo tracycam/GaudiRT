@@ -45,7 +45,7 @@ using CommHwRec = PHw::CommHwRec;
 
 constexpr uint32_t kMinHwTimestamps = 64u;
 constexpr uint32_t kMaxHwTimestampsCap = 16u * 1024u * 1024u;  // 128 MiB kernel pool cap
-constexpr uint32_t kMaxPredSnapLines = 16384u;                 // 4 MiB lazy HBM pool
+constexpr uint32_t kMaxPredSnapLines = 65536u;                 // 16 MiB lazy HBM pool
 constexpr uint64_t kTsIrqDrainTimeoutNs = 50'000'000ull;       // 50 ms host MSI-X IRQ drain bound
 constexpr uint64_t kSpinYieldThresholdNs = 1'000'000ull;       // backoff to sleep after 1 ms
 
