@@ -968,6 +968,10 @@ inline std::vector<UnorderedAliasPair> compute_static_pred_alias_pairs(
     const StaticPredDagPlan& dag) {
   std::vector<UnorderedAliasPair> out;
   const size_t n = op_recs.size();
+  if (summaries.size() != n || dag.ops.size() != n) {
+    throw std::invalid_argument(
+        "compute_static_pred_alias_pairs: summaries/dag size mismatch");
+  }
   if (n == 0u) return out;
 
   bool any_patched = false;
@@ -1009,10 +1013,15 @@ inline std::vector<UnorderedAliasPair> compute_static_pred_alias_pairs(
     }
   };
 
+  std::vector<Interval> unique_pred_lines;
+  std::vector<Interval> unique_writes;
   for (size_t i = 0u; i < n; ++i) {
     // Intra-op cross-domain RW and WW pairs (same invariant as HazardEngine::add_op).
     push_cross_lists(op_recs[i].writes, op_recs[i].reads);
     for (size_t wi = 0u; wi < op_recs[i].writes.size(); ++wi) {
+      if (!op_recs[i].writes[wi].empty()) {
+        unique_writes.push_back(op_recs[i].writes[wi]);
+      }
       for (size_t wj = wi + 1u; wj < op_recs[i].writes.size(); ++wj) {
         push_pair(op_recs[i].writes[wi], op_recs[i].writes[wj]);
       }
@@ -1024,15 +1033,24 @@ inline std::vector<UnorderedAliasPair> compute_static_pred_alias_pairs(
       push_cross_lists(op_recs[j].writes, op_recs[i].writes);
       push_cross_lists(op_recs[j].reads, op_recs[i].writes);
     }
-    // Unconditional cross-domain (write, predicate.line) protection (never pruned transitively).
     if (op_recs[i].predicate.active()) {
-      const Interval pl_iv = Interval::make(op_recs[i].predicate.line, kPredicateLineBytes);
-      for (size_t j = 0u; j < n; ++j) {
-        for (const auto& w : op_recs[j].writes) {
-          push_pair(w, pl_iv);
-        }
-      }
+      unique_pred_lines.push_back(
+          Interval::make(op_recs[i].predicate.line, kPredicateLineBytes));
     }
+  }
+  // Unconditional cross-domain (write, predicate.line) protection (never pruned transitively),
+  // deduplicated before taking the Cartesian product to avoid quadratic blow-up on shared lines.
+  if (!unique_pred_lines.empty() && !unique_writes.empty()) {
+    auto dedup_ivs = [](std::vector<Interval>& v) {
+      std::sort(v.begin(), v.end(),
+                [](const Interval& a, const Interval& b) { return a.key() < b.key(); });
+      v.erase(std::unique(v.begin(), v.end(),
+                          [](const Interval& a, const Interval& b) { return a.key() == b.key(); }),
+              v.end());
+    };
+    dedup_ivs(unique_pred_lines);
+    dedup_ivs(unique_writes);
+    push_cross_lists(unique_writes, unique_pred_lines);
   }
 
   dedup_alias_pairs(out);

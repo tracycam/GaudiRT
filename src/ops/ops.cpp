@@ -2847,15 +2847,20 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
     const TensorDesc blk_slots_desc = has_slots
         ? slots_desc.with_accessed_bytes(static_cast<uint64_t>(blk.k_len) * 4ull)
         : slots_desc;
+    // When `has_slots` is true, `banded_swa_gather_bf16.c` skips out-of-range slots
+    // (`slot < 0 || slot >= num_slots`) and zero-fills, so actual HBM reads depend on
+    // device-side slot values and must be marked DynamicUnknown (P1-M4).
+    const TensorDesc blk_k_desc = has_slots
+        ? k_desc.with_dynamic_unknown_bytes()
+        : k_desc.with_accessed_bytes(k_blk_bytes);
     if (!quant_kv) {
-      stream.tpc(k_gather, {k_desc.with_accessed_bytes(k_blk_bytes), blk_slots_desc, kv_out}, lp);
+      stream.tpc(k_gather, {blk_k_desc, blk_slots_desc, kv_out}, lp);
     } else {
       const uint64_t sc_blk_bytes = static_cast<uint64_t>(blk.k_len) * sc_row_bytes;
-      stream.tpc(k_gather,
-                 {k_desc.with_accessed_bytes(k_blk_bytes),
-                  k_scale_desc.with_accessed_bytes(sc_blk_bytes),
-                  blk_slots_desc, kv_out},
-                 lp);
+      const TensorDesc blk_sc_desc = has_slots
+          ? k_scale_desc.with_dynamic_unknown_bytes()
+          : k_scale_desc.with_accessed_bytes(sc_blk_bytes);
+      stream.tpc(k_gather, {blk_k_desc, blk_sc_desc, blk_slots_desc, kv_out}, lp);
     }
   };
 
