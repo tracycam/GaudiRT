@@ -4105,7 +4105,9 @@ void Stream::launch(const GraphExec& exec) {
   const auto entry_frontier = s.collect_frontier();
 
   // Execute all Compute, CommLaunch, and ComputeWaitComm steps into hardware CCBs with
-  // zero per-segment doorbells and zero artificial host blocking (submitted once at exit!).
+  // symmetric prefix-closed visibility: Compute flushes before CommLaunch, and CommLaunch
+  // flushes immediately (coalescing only adjacent CommLaunch steps on the same Comm) so
+  // hardware never stalls on WAIT(unsubmitted comm) while the host encodes later steps.
   auto& step_long_so = sc.step_long_so;
   auto& step_comm_ev = sc.step_comm_ev;
   auto& inbox_consumer_head = sc.inbox_consumer_head;
@@ -4191,6 +4193,14 @@ void Stream::launch(const GraphExec& exec) {
       if (s.pi != s.submitted_pi) {
         s.submit();
       }
+      // Symmetric prefix-closed visibility: submit Comm immediately unless the very next
+      // step is another CommLaunch on the same Comm (coalescing back-to-back launches),
+      // so the NIC starts immediately and Compute never stalls at WAIT(unsubmitted comm)
+      // while the host encodes remaining segments of a large composite graph.
+      const bool submit_comm =
+          !(i + 1u < nsteps &&
+            ex.steps[i + 1u].kind == GraphStep::Kind::CommLaunch &&
+            resolved_comms[i + 1u].comm_sp.get() == resolved_comms[i].comm_sp.get());
       Event ev_comm;
       if (step.comm_step.use_small_inbox) {
         ev_comm = CommInternalAccess::enqueue_small_inbox_async(
@@ -4199,7 +4209,7 @@ void Stream::launch(const GraphExec& exec) {
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
-            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
         attach_inbox_consumer(i);
       } else if (step.comm_step.use_small_broadcast) {
         ev_comm = CommInternalAccess::enqueue_small_broadcast_async(
@@ -4208,7 +4218,7 @@ void Stream::launch(const GraphExec& exec) {
             step.comm_step.count, step.comm_step.dtype, step.comm_step.root,
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
-            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
         if (CommInternalAccess::comm_rank(resolved_comms[i].comm_sp) != step.comm_step.root) {
           attach_inbox_consumer(i);
         }
@@ -4236,7 +4246,7 @@ void Stream::launch(const GraphExec& exec) {
             can_cache_vas ? &step.comm_step.has_cached_peer_vas : nullptr,
             can_cache_vas ? step.comm_step.cached_peer_recv_vas.data() : nullptr,
             allow_dyn_va,
-            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
       } else {
         const bool is_patched_comm =
             step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
@@ -4249,7 +4259,7 @@ void Stream::launch(const GraphExec& exec) {
             is_patched_comm ? nullptr : &step.comm_step.has_cached_peer_vas,
             is_patched_comm ? nullptr : step.comm_step.cached_peer_recv_vas.data(),
             /*allow_dynamic_va_exchange=*/!is_patched_comm,
-            /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);
