@@ -592,7 +592,8 @@ struct Comm::Impl {
       void* flush_ctx = nullptr,
       uint32_t need_ccb_bytes = kMaxRoundCcbBytes) {
     const uint32_t ccb_sz = StreamInternalAccess::ccb_size(comm_stream);
-    if (need_ccb_bytes >= ccb_sz) {
+    const uint32_t margin = detail::kCcbSafetyMarginBytes;
+    if (static_cast<uint64_t>(need_ccb_bytes) + margin >= ccb_sz) {
       throw std::invalid_argument("Comm: single operation exceeds Comm stream CCB capacity");
     }
     // Avoid 5x PCIe MMIO reads per collective on the fast path: check the conservative
@@ -616,21 +617,41 @@ struct Comm::Impl {
         }
       }
       const uint32_t cur_pi = StreamInternalAccess::ccb_pi(comm_stream);
-      const bool ccb_full = !inflight_rounds.empty() &&
-          (static_cast<uint32_t>(cur_pi - inflight_rounds.front().ccb_pi_start) +
-               need_ccb_bytes >= ccb_sz);
-      if (!wqe_full && !ccb_full) break;
+      const bool round_ccb_full = !inflight_rounds.empty() &&
+          (static_cast<uint64_t>(static_cast<uint32_t>(cur_pi - inflight_rounds.front().ccb_pi_start)) +
+               need_ccb_bytes + margin >= ccb_sz);
+      const bool tail_ccb_full =
+          (static_cast<uint64_t>(StreamInternalAccess::ccb_used_from_tail(comm_stream)) +
+               need_ccb_bytes + margin >= ccb_sz);
+      if (!wqe_full && !round_ccb_full && !tail_ccb_full) break;
       if (!reaped_once) {
         reap_completed_rounds();
+        StreamInternalAccess::prune_and_advance_comm_ccb_tail(comm_stream);
         reaped_once = true;
         continue;
       }
-      if (inflight_rounds.empty()) {
+      if (wqe_full && inflight_rounds.empty()) {
         throw std::runtime_error(
             "Comm: single collective requires more WQEs than QP depth (" +
             std::to_string(kQpWqSize) + ")");
       }
-      const uint64_t wait_t = inflight_rounds.front().target;
+      // StreamKind::Comm has no inflight_tickets and only advances ccb_tail_pi once
+      // expected_target is reached and pending_waits is empty. When tail_ccb_full triggers,
+      // drain to the latest target + pending_waits outside comm_mu so Stream::wait()'s
+      // ensure_ccb_space() can never block while holding comm_mu.
+      uint64_t wait_t = 0ull;
+      if (tail_ccb_full) {
+        wait_t = StreamInternalAccess::expected_target(comm_stream);
+        if (!inflight_rounds.empty() && inflight_rounds.back().target > wait_t) {
+          wait_t = inflight_rounds.back().target;
+        }
+      } else {
+        wait_t = inflight_rounds.front().target;
+      }
+      std::vector<Event> pending_ev;
+      if (tail_ccb_full) {
+        pending_ev = StreamInternalAccess::snapshot_pending_waits(comm_stream);
+      }
       // Ensure any deferred Compute + Comm CCB commands are submitted before blocking.
       // Strictly drop `comm_mu` across `flush_cb` (may lock other Comms) and blocking wait!
       if (!flush_cb) {
@@ -641,17 +662,26 @@ struct Comm::Impl {
         if (flush_cb) {
           flush_cb(flush_ctx);
         }
-        StreamInternalAccess::observe_wait_target(comm_stream, wait_t);
+        if (wait_t > 0ull) {
+          StreamInternalAccess::observe_wait_target(comm_stream, wait_t);
+        }
+        for (const auto& ev : pending_ev) {
+          ev.sync();
+        }
       } catch (...) {
         lk.lock();
         throw;
       }
       lk.lock();
-      while (!inflight_rounds.empty() && inflight_rounds.front().target <= wait_t) {
-        retired_wqes = inflight_rounds.front().posted_end;
-        inflight_rounds.pop_front();
+      if (wait_t > 0ull) {
+        while (!inflight_rounds.empty() && inflight_rounds.front().target <= wait_t) {
+          retired_wqes = inflight_rounds.front().posted_end;
+          inflight_rounds.pop_front();
+        }
+        (void)StreamInternalAccess::poll_target(comm_stream, wait_t);
       }
       reap_completed_rounds();
+      StreamInternalAccess::prune_and_advance_comm_ccb_tail(comm_stream);
       reaped_once = true;
     }
   }
@@ -1099,16 +1129,20 @@ struct Comm::Impl {
   }
 
   uint64_t ensure_reduce_scratch(size_t need_bytes) {
-    if (!reduce_scratch_bufs.empty() && reduce_scratch_bufs.back().size >= need_bytes) {
-      return reduce_scratch_bufs.back().dev_addr;
+    size_t prev_size = 0u;
+    {
+      std::lock_guard<std::mutex> rlk(comm_mu);
+      if (!reduce_scratch_bufs.empty()) {
+        prev_size = reduce_scratch_bufs.back().size;
+        if (prev_size >= need_bytes) {
+          return reduce_scratch_bufs.back().dev_addr;
+        }
+      }
     }
     const size_t aligned_need = std::max<size_t>(65536u, (need_bytes + 255u) & ~size_t(255u));
     size_t alloc_bytes = aligned_need;
-    if (!reduce_scratch_bufs.empty()) {
-      const size_t prev = reduce_scratch_bufs.back().size;
-      if (prev <= std::numeric_limits<size_t>::max() / 2u) {
-        alloc_bytes = std::max(alloc_bytes, prev * 2u);
-      }
+    if (prev_size > 0u && prev_size <= std::numeric_limits<size_t>::max() / 2u) {
+      alloc_bytes = std::max(alloc_bytes, prev_size * 2u);
     }
     Buffer buf = dev.impl().alloc_from_pool(
         dev.impl().pool_hbm, alloc_bytes, 256u, /*track_external=*/false);
@@ -1126,12 +1160,14 @@ struct Comm::Impl {
       }
       peer_vas[r] = all_ex[r].dev_addr;
     }
+    const uint64_t va = buf.dev_addr;
     {
       std::lock_guard<std::mutex> rlk(comm_mu);
-      reg_table.register_entry(buf.dev_addr, alloc_bytes, std::move(peer_vas));
+      // Reserve BEFORE registering so push_back cannot throw and leave a dangling reg_table entry.
+      reduce_scratch_bufs.reserve(reduce_scratch_bufs.size() + 1u);
+      reg_table.register_entry(va, alloc_bytes, std::move(peer_vas));
+      reduce_scratch_bufs.push_back(std::move(buf));
     }
-    const uint64_t va = buf.dev_addr;
-    reduce_scratch_bufs.push_back(std::move(buf));
     return va;
   }
 
@@ -1306,6 +1342,7 @@ struct Comm::Impl {
                                    out_shard, recv, len, len, nullptr,
                                    DType::UINT8, ReduceOp::Sum);
       if (!stream.is_capturing()) {
+        std::lock_guard<std::mutex> clk(comm_mu);
         stats.num_all_reduces += 1u;
       }
     }
@@ -2481,9 +2518,11 @@ struct Comm::Impl {
             }
             if ((!sc.src.is_patched() &&
                  (sc.src.addr == 0u ||
+                  sc.src.addr > UINT64_MAX - (sc.bytes - 1u) ||
                   detail::range_touches_host_pmmu(sc.src.addr, sc.src.addr + sc.bytes - 1u))) ||
                 (!sc.dst.is_patched() &&
                  (sc.dst.addr == 0u ||
+                  sc.dst.addr > UINT64_MAX - (sc.bytes - 1u) ||
                   detail::range_touches_host_pmmu(sc.dst.addr, sc.dst.addr + sc.bytes - 1u)))) {
               throw std::invalid_argument(
                   std::string(name) + ": Compute EDMA self-copy requires non-null device HBM/SRAM addresses");
@@ -2491,8 +2530,9 @@ struct Comm::Impl {
           }
         }
       }
-      if (use_small_broadcast && rank != root && !recv.is_patched() &&
+      if (use_small_broadcast && rank != root && !recv.is_patched() && send_bytes > 0u &&
           (recv.addr == 0u ||
+           recv.addr > UINT64_MAX - (send_bytes - 1u) ||
            detail::range_touches_host_pmmu(recv.addr, recv.addr + send_bytes - 1u))) {
         throw std::invalid_argument(
             "Comm::broadcast: Compute EDMA recv requires non-null device HBM/SRAM address");
@@ -2566,9 +2606,9 @@ struct Comm::Impl {
                               /*require_registered=*/false);
     StreamInternalAccess::flush_eager_batch(stream);
     const bool prof_on = StreamInternalAccess::has_profiler(stream);
-    const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
 
     if (use_small_inbox) {
+      const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
       const auto frontier = StreamInternalAccess::collect_frontier(stream);
       uint32_t slot_base = 0u;
       Event ev_comm = enqueue_small_inbox(
@@ -2598,6 +2638,7 @@ struct Comm::Impl {
     }
 
     if (use_small_broadcast) {
+      const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
       const auto frontier = StreamInternalAccess::collect_frontier(stream);
       uint64_t row_off = 0u;
       Event ev_comm = enqueue_broadcast(
@@ -2664,7 +2705,9 @@ struct Comm::Impl {
       }
       stream.wait(ev_c);
       stream.edma_copy(sc.dst, sc.src, sc.bytes);
+      StreamInternalAccess::flush_eager_batch(stream);
     }
+    const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
     Event ev_comm = CommInternalAccess::launch_comm_step(
         self_sp, stream, kind, send.addr, recv.addr, count, dtype, op, root,
         /*defer_compute_wait_submit=*/prof_on);
@@ -2997,6 +3040,23 @@ struct Comm::Impl {
     StreamInternalAccess::record_pending_wait(stream, std::move(ev_comm));
   }
 
+  void wait_fork_event_on_comm_stream(const Event& ev_fork, bool is_capturing) {
+    // Resolve any Draining or cross-device producer Events strictly outside comm_mu.
+    if (!is_capturing && !StreamInternalAccess::event_is_capture(ev_fork)) {
+      StreamInternalAccess::resolve_event_for_comm_wait(ev_fork, dev.impl().device_uid);
+    }
+    std::unique_lock<std::mutex> clk(comm_mu);
+    if (!is_capturing && !StreamInternalAccess::is_comm_capture_attached(comm_stream) &&
+        !StreamInternalAccess::event_is_capture(ev_fork)) {
+      const size_t n_waits = std::max<size_t>(1u, StreamInternalAccess::event_wait_count(ev_fork));
+      const uint32_t need_ccb = static_cast<uint32_t>(
+          std::min<size_t>(n_waits, 256u) * 512u);
+      const std::array<std::array<uint32_t, 3>, kMaxWorldSize> zero_wqes{};
+      ensure_wqe_and_ccb_capacity_locked(clk, zero_wqes, nullptr, nullptr, need_ccb);
+    }
+    comm_stream.wait(ev_fork);
+  }
+
   Event dispatch_async_all_reduce(const std::shared_ptr<Impl>& self_sp,
                                   Stream& compute_stream,
                                   AddrRef send,
@@ -3076,21 +3136,19 @@ struct Comm::Impl {
           throw std::runtime_error("Single edma_copy exceeds 1023 EDMA virtual SOB limit");
         }
         if (sc.needed) {
-          compute_stream.wait(comm_stream.record());
+          Event ev_c;
+          {
+            std::lock_guard<std::mutex> clk(comm_mu);
+            ev_c = comm_stream.record();
+          }
+          compute_stream.wait(ev_c);
           compute_stream.edma_copy(sc.dst, sc.src, sc.bytes);
         }
       }
     }
 
     Event ev_fork = compute_stream.record();
-    {
-      std::unique_lock<std::mutex> clk(comm_mu);
-      if (StreamInternalAccess::comm_attached_graph_id(comm_stream) == 0u && !compute_stream.is_capturing()) {
-        const std::array<std::array<uint32_t, 3>, kMaxWorldSize> zero_wqes{};
-        ensure_wqe_and_ccb_capacity_locked(clk, zero_wqes, nullptr, nullptr, 512u);
-      }
-      comm_stream.wait(ev_fork);
-    }
+    wait_fork_event_on_comm_stream(ev_fork, compute_stream.is_capturing());
     dispatch_public_collective(self_sp, comm_stream, CommOpKind::AllReduce,
                                recv, recv, count, dtype, op);
     std::lock_guard<std::mutex> clk(comm_mu);
@@ -3143,14 +3201,7 @@ struct Comm::Impl {
     }
 
     Event ev_fork = compute_stream.record();
-    {
-      std::unique_lock<std::mutex> clk(comm_mu);
-      if (StreamInternalAccess::comm_attached_graph_id(comm_stream) == 0u && !compute_stream.is_capturing()) {
-        const std::array<std::array<uint32_t, 3>, kMaxWorldSize> zero_wqes{};
-        ensure_wqe_and_ccb_capacity_locked(clk, zero_wqes, nullptr, nullptr, 512u);
-      }
-      comm_stream.wait(ev_fork);
-    }
+    wait_fork_event_on_comm_stream(ev_fork, compute_stream.is_capturing());
     dispatch_public_collective(self_sp, comm_stream, CommOpKind::Broadcast,
                                buf, buf, total_bytes, DType::UINT8, ReduceOp::Sum, root);
     std::lock_guard<std::mutex> clk(comm_mu);
@@ -3322,14 +3373,7 @@ struct Comm::Impl {
     }
 
     Event ev_fork = compute_stream.record();
-    {
-      std::unique_lock<std::mutex> clk(comm_mu);
-      if (StreamInternalAccess::comm_attached_graph_id(comm_stream) == 0u && !compute_stream.is_capturing()) {
-        const std::array<std::array<uint32_t, 3>, kMaxWorldSize> zero_wqes{};
-        ensure_wqe_and_ccb_capacity_locked(clk, zero_wqes, nullptr, nullptr, 512u);
-      }
-      comm_stream.wait(ev_fork);
-    }
+    wait_fork_event_on_comm_stream(ev_fork, compute_stream.is_capturing());
     dispatch_public_collective_v(self_sp, comm_stream, kind, send, recv,
                                  send_bytes_in, recv_bytes_in, slice_arg, dtype, op);
     std::lock_guard<std::mutex> clk(comm_mu);
@@ -3730,7 +3774,7 @@ struct Comm::Impl {
         }
         stats.num_collectives += 1u;
         StreamInternalAccess::note_comm_stream_bytes(comm_stream, b->total_tx_bytes);
-        ev_join = comm_stream.record();
+        ev_join = StreamInternalAccess::record_no_flush(comm_stream);
       }
       // Signal peer receiver AFTER sender's RDMA-WRITE doorbells are flushed to NIC.
       if (!b->rem_sends.empty()) {
@@ -4566,21 +4610,25 @@ void Comm::unregister_buffer(uint64_t dev_addr) {
   // Snapshot and flush all rounds enqueued up to entry, then drop `comm_mu` across
   // the blocking `observe_wait_target()` so concurrent Compute/P2P paths never stall.
   std::unique_lock<std::mutex> lk(impl_->comm_mu);
-  if (StreamInternalAccess::comm_attached_graph_id(impl_->comm_stream) != 0u) {
-    throw std::logic_error(
-        "Comm::unregister_buffer: cannot unregister while Comm::stream() is attached to an active capture");
-  }
-  if (impl_->dev.is_faulted()) {
-    throw std::runtime_error(
-        "Comm::unregister_buffer: Device is permanently faulted (fail-stop)");
-  }
-  (void)impl_->flush_comm_stream_with_profiler_locked();
-  impl_->reap_completed_rounds();
-  uint64_t drain_target = StreamInternalAccess::current_long_so(impl_->comm_stream).target;
-  if (!impl_->inflight_rounds.empty() && impl_->inflight_rounds.back().target > drain_target) {
-    drain_target = impl_->inflight_rounds.back().target;
-  }
-  if (drain_target > 0u && !StreamInternalAccess::poll_target(impl_->comm_stream, drain_target)) {
+  for (;;) {
+    if (StreamInternalAccess::comm_attached_graph_id(impl_->comm_stream) != 0u) {
+      throw std::logic_error(
+          "Comm::unregister_buffer: cannot unregister while Comm::stream() is attached to an active capture");
+    }
+    if (impl_->dev.is_faulted()) {
+      throw std::runtime_error(
+          "Comm::unregister_buffer: Device is permanently faulted (fail-stop)");
+    }
+    (void)impl_->flush_comm_stream_with_profiler_locked();
+    impl_->reap_completed_rounds();
+    uint64_t drain_target = StreamInternalAccess::current_long_so(impl_->comm_stream).target;
+    if (!impl_->inflight_rounds.empty() && impl_->inflight_rounds.back().target > drain_target) {
+      drain_target = impl_->inflight_rounds.back().target;
+    }
+    if (drain_target == 0u ||
+        StreamInternalAccess::poll_target(impl_->comm_stream, drain_target)) {
+      break;
+    }
     lk.unlock();
     try {
       StreamInternalAccess::observe_wait_target(impl_->comm_stream, drain_target);
@@ -4589,11 +4637,6 @@ void Comm::unregister_buffer(uint64_t dev_addr) {
       throw;
     }
     lk.lock();
-    if (StreamInternalAccess::comm_attached_graph_id(impl_->comm_stream) != 0u) {
-      throw std::logic_error(
-          "Comm::unregister_buffer: cannot unregister while Comm::stream() is attached to an active capture");
-    }
-    impl_->reap_completed_rounds();
   }
   impl_->reg_table.unregister_entry(dev_addr);
 }

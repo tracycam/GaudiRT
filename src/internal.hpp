@@ -343,6 +343,12 @@ struct StreamInternalAccess {
   static void ensure_ccb_space(Stream& s, uint32_t need_bytes);
   static uint32_t ccb_pi(const Stream& s);
   static uint32_t ccb_size(const Stream& s);
+  static uint32_t ccb_used_from_tail(const Stream& s) noexcept;
+  static std::vector<Event> snapshot_pending_waits(const Stream& s);
+  static void prune_and_advance_comm_ccb_tail(Stream& comm_stream) noexcept;
+  static bool event_is_capture(const Event& ev) noexcept;
+  static size_t event_wait_count(const Event& ev) noexcept;
+  static void resolve_event_for_comm_wait(const Event& ev, uint64_t comm_dev_uid);
   static uint64_t bump_comm_target_and_signal(Stream& comm_stream, bool submit_now = true);
   static void record_pending_wait(Stream& s, Event ev);
   // Records an eager Event without flushing dirty CCB commands (for callers that defer
@@ -355,7 +361,7 @@ struct StreamInternalAccess {
   static bool poll_target(Stream& s, uint64_t target);
   static detail::LongSoRef current_long_so(const Stream& s);
   static detail::LongSoRef event_long_so(const Event& ev);
-  static detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> collect_frontier(const Stream& s);
+  static detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> collect_frontier(Stream& s);
   static uint32_t hw_wait_fence_id(const Stream& s);
   static uint64_t capture_graph_id(const Stream& s);
   static uint64_t comm_attached_graph_id(const Stream& comm_stream);
@@ -655,8 +661,15 @@ struct Device::Impl {
 
     // Single source of truth for registered kernel IRQ slots not yet confirmed != TS_NOT_EXP_VAL.
     // Never cleared by session reset() or ~StreamProfiler(); compacted in-place on resolution.
+    struct PendingIrqSlot {
+      SlotRef slot{};
+      uint64_t seq = 0;
+      uint64_t session_id = 0;
+      bool is_obs = false;
+    };
     std::mutex pending_mu;
-    std::vector<SlotRef> pending_irq_slots;
+    std::vector<PendingIrqSlot> pending_irq_slots;
+    uint64_t next_pending_seq = 1;
     bool any_permanently_stuck = false;
 
     // Protected by obs_mu (never held across sync/observe_wait_target/drain).
@@ -664,8 +677,7 @@ struct Device::Impl {
     std::unique_ptr<Stream> comm_obs_stream;
     std::vector<StagedCommHw> staged_comm_hw;
     std::vector<CommHwRec> comm_hw_recs;
-    uint64_t comm_overflow_count = 0;
-    uint64_t comm_overflow_session_id = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> comm_overflow_by_session;
   };
   mutable ProfilerHw profiler_hw;
 

@@ -38,6 +38,7 @@ namespace {
 
 using PHw = Device::Impl::ProfilerHw;
 using SlotRef = PHw::SlotRef;
+using PendingIrqSlot = PHw::PendingIrqSlot;
 using TsChunk = PHw::TsChunk;
 using StagedCommHw = PHw::StagedCommHw;
 using CommHwRec = PHw::CommHwRec;
@@ -96,31 +97,48 @@ bool read_slot(const std::vector<TsChunk>& chunks, SlotRef ref, uint64_t& val_ou
   return ts_value_ready(val_out);
 }
 
+bool epoch_in_list(const std::vector<uint64_t>& epochs, uint64_t ep) noexcept {
+  for (uint64_t e : epochs) {
+    if (e == ep) return true;
+  }
+  return false;
+}
+
+uint64_t next_nonzero_session_id(PHw& hw) noexcept {
+  uint64_t id = hw.next_session_seq.fetch_add(1ull, std::memory_order_relaxed);
+  if (id == 0ull) {
+    id = hw.next_session_seq.fetch_add(1ull, std::memory_order_relaxed);
+  }
+  return id;
+}
+
 // Caller holds hw.pool_mu. Compacts pending_irq_slots non-blockingly and returns whether
 // zero slots remain pending (and none were previously marked permanently stuck).
 bool compact_pending_nonblocking_locked(PHw& hw) noexcept {
   std::lock_guard<std::mutex> plk(hw.pending_mu);
   size_t write = 0u;
   for (size_t i = 0u; i < hw.pending_irq_slots.size(); ++i) {
-    const SlotRef ref = hw.pending_irq_slots[i];
+    const PendingIrqSlot entry = hw.pending_irq_slots[i];
+    const SlotRef ref = entry.slot;
     if (ref.valid() && ref.chunk_idx < hw.chunks.size() &&
         hw.chunks[ref.chunk_idx].buf != nullptr &&
         ref.offset < hw.chunks[ref.chunk_idx].capacity) {
       if (ts_value_ready(ts_load_acquire(hw.chunks[ref.chunk_idx], ref.offset))) {
         continue;
       }
-      hw.pending_irq_slots[write++] = ref;
+      hw.pending_irq_slots[write++] = entry;
     }
   }
   hw.pending_irq_slots.resize(write);
   return hw.pending_irq_slots.empty() && !hw.any_permanently_stuck;
 }
 
-void push_pending_slot(PHw& hw, SlotRef ref) noexcept {
+void push_pending_slot(PHw& hw, SlotRef ref, uint64_t session_id, bool is_obs) noexcept {
   if (!ref.valid()) return;
   try {
     std::lock_guard<std::mutex> plk(hw.pending_mu);
-    hw.pending_irq_slots.push_back(ref);
+    const uint64_t seq = hw.next_pending_seq++;
+    hw.pending_irq_slots.push_back(PendingIrqSlot{ref, seq, session_id, is_obs});
   } catch (...) {
     // OOM while recording pending IRQ slot: conservatively block future ts_next rewind.
     std::lock_guard<std::mutex> plk(hw.pending_mu);
@@ -128,26 +146,43 @@ void push_pending_slot(PHw& hw, SlotRef ref) noexcept {
   }
 }
 
-// Drain all currently registered kernel IRQ timestamp slots until they leave TS_NOT_EXP_VAL,
-// or until faulted or kTsIrqDrainTimeoutNs expires. Called strictly outside obs_mu/pool_mu.
-// When `mark_stuck_on_timeout` is true (all owning completion groups have been waited on),
-// any slot still unresolved after the timeout is marked permanently stuck and dropped from
-// pending_irq_slots so subsequent calls never pay repeated 50 ms stalls and never rewind ts_next.
+// Drain registered kernel IRQ timestamp slots belonging to `owned_epochs` (and for observer
+// slots, with `seq <= max_obs_seq`) until they leave TS_NOT_EXP_VAL, or until faulted or
+// `timeout_ns` expires. Called strictly outside obs_mu/pool_mu.
+// Un-owned sibling-session slots and observer slots flushed after `max_obs_seq` are never
+// waited on or blamed for `any_permanently_stuck`.
 bool drain_pending_irq_slots(Device::Impl& dev_impl,
-                             bool mark_stuck_on_timeout,
-                             uint64_t timeout_ns = kTsIrqDrainTimeoutNs) noexcept {
+                             const std::vector<uint64_t>& owned_epochs,
+                             bool mark_main_stuck,
+                             bool mark_obs_stuck,
+                             uint64_t timeout_ns = kTsIrqDrainTimeoutNs,
+                             uint64_t max_obs_seq = UINT64_MAX) noexcept {
   PHw& hw = dev_impl.profiler_hw;
-  std::vector<SlotRef> snapshot;
+  if (owned_epochs.empty()) {
+    std::lock_guard<std::mutex> lk(hw.pool_mu);
+    return compact_pending_nonblocking_locked(hw);
+  }
+  std::vector<PendingIrqSlot> snapshot;
+  uint64_t snap_max_seq = 0ull;
   {
     std::lock_guard<std::mutex> plk(hw.pending_mu);
     if (hw.pending_irq_slots.empty()) {
       return !hw.any_permanently_stuck;
     }
     try {
-      snapshot = hw.pending_irq_slots;
+      for (const auto& entry : hw.pending_irq_slots) {
+        if (!epoch_in_list(owned_epochs, entry.session_id)) continue;
+        if (entry.is_obs && entry.seq > max_obs_seq) continue;
+        snapshot.push_back(entry);
+        if (entry.seq > snap_max_seq) snap_max_seq = entry.seq;
+      }
     } catch (...) {
       return false;
     }
+  }
+  if (snapshot.empty()) {
+    std::lock_guard<std::mutex> lk(hw.pool_mu);
+    return compact_pending_nonblocking_locked(hw);
   }
   const std::vector<TsChunk> chunks = snapshot_chunks(hw);
   if (chunks.empty()) return false;
@@ -156,7 +191,7 @@ bool drain_pending_irq_slots(Device::Impl& dev_impl,
   uint64_t deadline = 0ull;
   bool timed_out = false;
   for (size_t i = 0u; i < snapshot.size(); ++i) {
-    const SlotRef ref = snapshot[i];
+    const SlotRef ref = snapshot[i].slot;
     if (!ref.valid() || ref.chunk_idx >= chunks.size()) continue;
     const TsChunk& c = chunks[ref.chunk_idx];
     if (c.buf == nullptr || ref.offset >= c.capacity) continue;
@@ -197,19 +232,19 @@ bool drain_pending_irq_slots(Device::Impl& dev_impl,
   std::lock_guard<std::mutex> plk(hw.pending_mu);
   size_t write = 0u;
   for (size_t i = 0u; i < hw.pending_irq_slots.size(); ++i) {
-    const SlotRef ref = hw.pending_irq_slots[i];
+    const PendingIrqSlot entry = hw.pending_irq_slots[i];
+    const SlotRef ref = entry.slot;
     if (!ref.valid() || ref.chunk_idx >= hw.chunks.size()) continue;
     const TsChunk& c = hw.chunks[ref.chunk_idx];
     if (c.buf == nullptr || ref.offset >= c.capacity) continue;
     if (ts_value_ready(ts_load_acquire(c, ref.offset))) continue;
-    if (timed_out && mark_stuck_on_timeout &&
-        std::any_of(snapshot.begin(), snapshot.end(), [&](const SlotRef& s) {
-          return s.chunk_idx == ref.chunk_idx && s.offset == ref.offset;
-        })) {
+    if (timed_out && entry.seq <= snap_max_seq &&
+        epoch_in_list(owned_epochs, entry.session_id) &&
+        (entry.is_obs ? (mark_obs_stuck && entry.seq <= max_obs_seq) : mark_main_stuck)) {
       hw.any_permanently_stuck = true;
       continue;
     }
-    hw.pending_irq_slots[write++] = ref;
+    hw.pending_irq_slots[write++] = entry;
   }
   hw.pending_irq_slots.resize(write);
   return hw.pending_irq_slots.empty() && !hw.any_permanently_stuck;
@@ -222,7 +257,9 @@ bool ensure_ts_pool_locked(Device::Impl& dev_impl, uint32_t req_cap, std::string
     if (hw.sessions_holding_ts == 0u && compact_pending_nonblocking_locked(hw)) {
       hw.ts_next = 0u;
     }
-    hw.ts_budget = req_cap;
+    // Never shrink ts_budget below an already-active chunk budget while ts_next > 0
+    // (otherwise a smaller follow-on session would overflow on dispatch 0).
+    hw.ts_budget = (hw.ts_next == 0u) ? req_cap : std::max(hw.ts_budget, req_cap);
     err_out.clear();
     return true;
   }
@@ -242,7 +279,12 @@ bool ensure_ts_pool_locked(Device::Impl& dev_impl, uint32_t req_cap, std::string
       err_out = std::string("mmap failed (errno=") + std::to_string(errno) + ")";
       return false;
     }
-    hw.chunks.push_back(TsChunk{handle, static_cast<uint64_t*>(mapped), mmap_bytes, cap});
+    try {
+      hw.chunks.push_back(TsChunk{handle, static_cast<uint64_t*>(mapped), mmap_bytes, cap});
+    } catch (...) {
+      ::munmap(mapped, mmap_bytes);
+      throw;
+    }
     hw.active_chunk = static_cast<uint32_t>(hw.chunks.size() - 1u);
     hw.ts_next = 0u;
     hw.ts_budget = req_cap;
@@ -285,11 +327,16 @@ bool alloc_ts_slots(PHw& hw, uint32_t count, SlotRef& base_out, TsChunk& chunk_o
 }
 
 void record_comm_overflow_locked(PHw& hw, uint64_t session_id, uint64_t n) noexcept {
-  if (hw.comm_overflow_session_id == session_id) {
-    hw.comm_overflow_count += n;
-  } else {
-    hw.comm_overflow_session_id = session_id;
-    hw.comm_overflow_count = n;
+  if (session_id == 0ull || n == 0ull) return;
+  for (auto& kv : hw.comm_overflow_by_session) {
+    if (kv.first == session_id) {
+      kv.second += n;
+      return;
+    }
+  }
+  try {
+    hw.comm_overflow_by_session.emplace_back(session_id, n);
+  } catch (...) {
   }
 }
 
@@ -307,6 +354,7 @@ struct ScopeRec {
 
 struct SubmitRec {
   uint64_t target = 0;
+  uint64_t session_id = 0;
   SlotRef ts_slot{};
   bool ts_registered = false;
   uint64_t host_submit_ns = 0;
@@ -329,13 +377,6 @@ struct SubmitRec {
   std::vector<detail::PredMmeSnapRef> pred_mme_refs;
 };
 
-bool epoch_in_list(const std::vector<uint64_t>& epochs, uint64_t ep) noexcept {
-  for (uint64_t e : epochs) {
-    if (e == ep) return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 struct StreamProfiler::Impl {
@@ -355,6 +396,8 @@ struct StreamProfiler::Impl {
   bool holding_ts = false;
   bool holding_pred_snap = false;
   bool main_has_unverified_work = false;
+  bool pred_snap_awaiting_submit = false;
+  uint64_t last_pred_snap_target = 0;
   uint32_t pred_snap_min_idx = 0;
   uint32_t pred_snap_max_idx = 0;
   uint64_t local_ts_overflow = 0;
@@ -398,7 +441,8 @@ struct StreamProfiler::Impl {
     return dev_alive() ? stream_wp.lock() : nullptr;
   }
 
-  void release_session_records_and_holds(bool can_rewind_pred_snap) noexcept {
+  void release_session_records_and_holds(bool can_rewind_pred_snap,
+                                         bool keep_enabled) noexcept {
     if (!dev_alive()) {
       holding_ts = false;
       holding_pred_snap = false;
@@ -406,8 +450,13 @@ struct StreamProfiler::Impl {
       return;
     }
     PHw& hw = dev_impl.profiler_hw;
+    // Strict lock order: obs_mu -> pool_mu -> pending_mu. Holding obs_mu across both
+    // active_session_id rotation and ts_next rewind prevents a concurrent comm observer
+    // flush from allocating a slot before rewind and aliasing onto slot 0, or leaking
+    // pre-reset CommHwRec entries into the post-reset session.
+    std::lock_guard<std::mutex> olk(hw.obs_mu);
+    std::lock_guard<std::mutex> lk(hw.pool_mu);
     if (!owned_epochs.empty()) {
-      std::lock_guard<std::mutex> olk(hw.obs_mu);
       hw.staged_comm_hw.erase(
           std::remove_if(hw.staged_comm_hw.begin(), hw.staged_comm_hw.end(),
                          [&](const StagedCommHw& st) {
@@ -421,28 +470,47 @@ struct StreamProfiler::Impl {
                            return epoch_in_list(owned_epochs, r.session_id);
                          }),
           hw.comm_hw_recs.end());
-      if (epoch_in_list(owned_epochs, hw.comm_overflow_session_id)) {
-        hw.comm_overflow_count = 0;
-        hw.comm_overflow_session_id = 0;
-      }
+      hw.comm_overflow_by_session.erase(
+          std::remove_if(hw.comm_overflow_by_session.begin(), hw.comm_overflow_by_session.end(),
+                         [&](const std::pair<uint64_t, uint64_t>& kv) {
+                           return epoch_in_list(owned_epochs, kv.first);
+                         }),
+          hw.comm_overflow_by_session.end());
     }
-    {
-      std::lock_guard<std::mutex> lk(hw.pool_mu);
+    const bool stay_active = keep_enabled && enabled && hw.active_owner == owner;
+    const uint32_t other_ts_holders =
+        (holding_ts && hw.sessions_holding_ts > 0u) ? (hw.sessions_holding_ts - 1u)
+                                                    : hw.sessions_holding_ts;
+    if (stay_active) {
+      if (!holding_ts) {
+        ++hw.sessions_holding_ts;
+        holding_ts = true;
+      }
+      const uint64_t new_epoch = next_nonzero_session_id(hw);
+      current_epoch = new_epoch;
+      hw.active_session_id.store(new_epoch, std::memory_order_release);
+      owned_epochs.clear();
+      try {
+        owned_epochs.push_back(new_epoch);
+      } catch (...) {
+      }
+    } else {
       if (holding_ts) {
         if (hw.sessions_holding_ts > 0u) --hw.sessions_holding_ts;
         holding_ts = false;
       }
-      if (hw.sessions_holding_ts == 0u && !dev_faulted() &&
-          compact_pending_nonblocking_locked(hw)) {
-        hw.ts_next = 0u;
-      }
-      if (holding_pred_snap && can_rewind_pred_snap) {
-        if (hw.sessions_holding_pred_snap > 0u) --hw.sessions_holding_pred_snap;
-        holding_pred_snap = false;
-      }
-      if (can_rewind_pred_snap && hw.sessions_holding_pred_snap == 0u && !dev_faulted()) {
-        hw.pred_snap_next = 0u;
-      }
+      owned_epochs.clear();
+    }
+    if (other_ts_holders == 0u && !dev_faulted() &&
+        compact_pending_nonblocking_locked(hw)) {
+      hw.ts_next = 0u;
+    }
+    if (holding_pred_snap && can_rewind_pred_snap) {
+      if (hw.sessions_holding_pred_snap > 0u) --hw.sessions_holding_pred_snap;
+      holding_pred_snap = false;
+    }
+    if (can_rewind_pred_snap && hw.sessions_holding_pred_snap == 0u && !dev_faulted()) {
+      hw.pred_snap_next = 0u;
     }
   }
 
@@ -479,7 +547,13 @@ struct StreamProfiler::Impl {
     }
     disable_noexcept();
     fork_state->clear();
-    release_session_records_and_holds(/*can_rewind_pred_snap=*/!main_has_unverified_work);
+    const bool pred_snap_done =
+        !main_has_unverified_work ||
+        (!pred_snap_awaiting_submit && last_pred_snap_target > 0ull && stream_completion &&
+         stream_completion->completed_target.load(std::memory_order_acquire) >=
+             last_pred_snap_target);
+    release_session_records_and_holds(/*can_rewind_pred_snap=*/pred_snap_done,
+                                      /*keep_enabled=*/false);
   }
 
   void register_ts_for(SubmitRec& rec) noexcept {
@@ -501,7 +575,8 @@ struct StreamProfiler::Impl {
     if (rc == SCAL_SUCCESS) {
       rec.ts_slot = slot;
       rec.ts_registered = true;
-      push_pending_slot(hw, slot);
+      push_pending_slot(hw, slot, rec.session_id != 0ull ? rec.session_id : current_epoch,
+                        /*is_obs=*/false);
     }
   }
 };
@@ -554,10 +629,7 @@ void StreamProfiler::set_enabled(bool enabled) {
       ++hw.sessions_holding_ts;
       p.holding_ts = true;
     }
-    new_epoch = hw.next_session_seq.fetch_add(1ull, std::memory_order_relaxed);
-    if (new_epoch == 0ull) {
-      new_epoch = hw.next_session_seq.fetch_add(1ull, std::memory_order_relaxed);
-    }
+    new_epoch = next_nonzero_session_id(hw);
     p.owned_epochs.push_back(new_epoch);
     p.current_epoch = new_epoch;
     hw.active_owner = this;
@@ -597,41 +669,54 @@ void StreamProfiler::reset() {
   }
   bool obs_synced = alive && !p.dev_faulted();
   Event obs_ev;
-  if (alive) {
+  uint64_t snap_obs_seq = UINT64_MAX;
+  if (alive && !p.owned_epochs.empty()) {
     PHw& hw = p.dev_impl.profiler_hw;
     std::lock_guard<std::mutex> olk(hw.obs_mu);
     if (hw.comm_obs_stream && StreamInternalAccess::expected_target(*hw.comm_obs_stream) > 0ull) {
       obs_ev = StreamInternalAccess::record_submitted_noexcept(*hw.comm_obs_stream);
+      obs_synced = false;
     }
+    std::lock_guard<std::mutex> plk(hw.pending_mu);
+    snap_obs_seq = hw.next_pending_seq - 1ull;
   }
-  if (obs_synced && obs_ev.valid()) {
+  if (obs_ev.valid() && alive && !p.dev_faulted()) {
     try {
       obs_ev.sync();
+      obs_synced = true;
     } catch (...) {
       obs_synced = false;
     }
   }
   if (alive && !p.dev_faulted()) {
-    (void)drain_pending_irq_slots(p.dev_impl, /*mark_stuck_on_timeout=*/false);
+    const uint64_t drain_ns =
+        (main_synced && obs_synced && !p.owned_epochs.empty()) ? kTsIrqDrainTimeoutNs : 0ull;
+    (void)drain_pending_irq_slots(p.dev_impl, p.owned_epochs,
+                                  /*mark_main_stuck=*/false, /*mark_obs_stuck=*/false,
+                                  drain_ns, snap_obs_seq);
   }
-  p.release_session_records_and_holds(/*can_rewind_pred_snap=*/main_synced);
-  p.owned_epochs.clear();
-  if (p.enabled && alive && p.current_epoch != 0ull) {
-    p.owned_epochs.push_back(p.current_epoch);
-    std::lock_guard<std::mutex> lk(p.dev_impl.profiler_hw.pool_mu);
-    if (!p.holding_ts) {
-      ++p.dev_impl.profiler_hw.sessions_holding_ts;
-      p.holding_ts = true;
+  if (p.enabled && alive) {
+    try {
+      p.owned_epochs.reserve(1u);
+    } catch (...) {
     }
   }
+  p.release_session_records_and_holds(/*can_rewind_pred_snap=*/main_synced,
+                                      /*keep_enabled=*/p.enabled);
   p.scopes.clear();
   p.scope_stack.clear();
   p.submits.clear();
   p.fork_state->clear();
   p.next_ts_reg_idx = 0;
   p.local_ts_overflow = 0;
-  p.pred_snap_min_idx = 0;
-  p.pred_snap_max_idx = 0;
+  if (p.holding_pred_snap) {
+    p.pred_snap_min_idx = p.pred_snap_max_idx;
+  } else {
+    p.pred_snap_min_idx = 0;
+    p.pred_snap_max_idx = 0;
+    p.pred_snap_awaiting_submit = false;
+    p.last_pred_snap_target = 0;
+  }
   p.active_graph_replay_id = 0;
   p.active_graph_id = 0;
   p.total_graph_replays = 0;
@@ -775,6 +860,7 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
     }
     SubmitRec rec{};
     rec.target = target;
+    rec.session_id = p.current_epoch;
     rec.host_submit_ns = (host_submit_ns_override != 0ull) ? host_submit_ns_override
                                                            : detail::monotonic_now_ns();
     rec.leaf_scope_idx = p.scope_stack.empty() ? -1 : p.scope_stack.back();
@@ -797,9 +883,13 @@ int32_t StreamProfiler::on_hw_submit(uint64_t target,
     if (work != nullptr) {
       rec.work = *work;
     }
+    p.main_has_unverified_work = true;
+    if (target != 0ull && p.pred_snap_awaiting_submit) {
+      p.last_pred_snap_target = std::max(p.last_pred_snap_target, target);
+      p.pred_snap_awaiting_submit = false;
+    }
     const int32_t idx = static_cast<int32_t>(p.submits.size());
     p.submits.push_back(std::move(rec));
-    p.main_has_unverified_work = true;
     if (!is_profiler_overhead) {
       p.fork_state->set_last_submit_idx(idx);
     }
@@ -843,8 +933,11 @@ bool StreamProfiler::alloc_pred_snap_lines(uint32_t num_lines,
     ++hw.sessions_holding_pred_snap;
     p.holding_pred_snap = true;
     p.pred_snap_min_idx = base_line_idx_out;
+  } else if (p.pred_snap_min_idx == p.pred_snap_max_idx) {
+    p.pred_snap_min_idx = base_line_idx_out;
   }
   p.pred_snap_max_idx = hw.pred_snap_next;
+  p.pred_snap_awaiting_submit = true;
   p.main_has_unverified_work = true;
   return true;
 }
@@ -886,7 +979,8 @@ std::string StreamProfiler::export_json() {
   PHw& hw = p.dev_impl.profiler_hw;
   Event obs_ev;
   size_t snap_rec_count = 0u;
-  bool obs_synced = true;
+  uint64_t snap_obs_seq = 0ull;
+  bool obs_synced = !p.owned_epochs.empty();
   if (!p.owned_epochs.empty()) {
     std::lock_guard<std::mutex> olk(hw.obs_mu);
     if (hw.comm_obs_stream && StreamInternalAccess::expected_target(*hw.comm_obs_stream) > 0ull) {
@@ -894,6 +988,8 @@ std::string StreamProfiler::export_json() {
       obs_synced = false;
     }
     snap_rec_count = hw.comm_hw_recs.size();
+    std::lock_guard<std::mutex> plk(hw.pending_mu);
+    snap_obs_seq = hw.next_pending_seq - 1ull;
   }
   if (obs_ev.valid()) {
     obs_ev.sync();
@@ -901,7 +997,10 @@ std::string StreamProfiler::export_json() {
   }
 
   // Drain pending kernel IRQ timestamp stores outside obs_mu/pool_mu (Pitfall #40).
-  (void)drain_pending_irq_slots(p.dev_impl, /*mark_stuck_on_timeout=*/(main_synced && obs_synced));
+  (void)drain_pending_irq_slots(p.dev_impl, p.owned_epochs,
+                                /*mark_main_stuck=*/main_synced,
+                                /*mark_obs_stuck=*/obs_synced,
+                                kTsIrqDrainTimeoutNs, snap_obs_seq);
   const std::vector<TsChunk> chunks = snapshot_chunks(hw);
 
   std::vector<CommHwRec> obs_snap;
@@ -921,8 +1020,10 @@ std::string StreamProfiler::export_json() {
         staged_tx_bytes.push_back(st.tx_bytes);
       }
     }
-    if (epoch_in_list(p.owned_epochs, hw.comm_overflow_session_id)) {
-      comm_ovf = hw.comm_overflow_count;
+    for (const auto& kv : hw.comm_overflow_by_session) {
+      if (epoch_in_list(p.owned_epochs, kv.first)) {
+        comm_ovf += kv.second;
+      }
     }
   }
 
@@ -1108,16 +1209,20 @@ void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexce
     const uint64_t cur_sid = hw.active_session_id.load(std::memory_order_acquire);
 
     size_t match_count = 0u;
+    size_t stale_count = 0u;
     size_t total_refs_needed = 0u;
     for (const auto& iv : hw.staged_comm_hw) {
-      if (iv.so_idx == so_idx && iv.session_id == cur_sid && cur_sid != 0ull) {
+      if (iv.so_idx != so_idx) continue;
+      if (iv.session_id == cur_sid && cur_sid != 0ull) {
         ++match_count;
         total_refs_needed += (iv.rtr_end_target != 0ull) ? 3u : 2u;
+      } else if (iv.session_id != 0ull) {
+        ++stale_count;
       }
     }
 
     // Pre-reserve ALL containers before popping staged_comm_hw so bad_alloc is lossless.
-    hw.comm_hw_recs.reserve(hw.comm_hw_recs.size() + match_count);
+    hw.comm_hw_recs.reserve(hw.comm_hw_recs.size() + match_count + stale_count);
     std::vector<StagedCommHw> batch;
     std::vector<StagedCommHw> remain;
     batch.reserve(match_count);
@@ -1133,9 +1238,13 @@ void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexce
         remain.push_back(iv);
       } else if (iv.session_id == cur_sid && cur_sid != 0ull) {
         batch.push_back(iv);
+      } else if (iv.session_id != 0ull) {
+        // Staged entry from a disabled/prior epoch: emit an unresolved record so its
+        // owning session honestly marks timing_complete=false instead of silently dropping.
+        hw.comm_hw_recs.push_back(CommHwRec{
+            iv.session_id, SlotRef{}, SlotRef{}, SlotRef{},
+            iv.tx_bytes, (iv.rtr_end_target != 0ull), false});
       }
-      // Staged entries whose session_id != cur_sid are discarded here so a disabled or
-      // re-enabled session can never falsely timestamp a prior collective at a later time.
     }
     hw.staged_comm_hw = std::move(remain);
     hw.has_staged_comm.store(!hw.staged_comm_hw.empty(), std::memory_order_release);
@@ -1232,14 +1341,14 @@ void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexce
         ts_store_release(chunk, s1.offset, 0ull);
         const int rc0 = scal_completion_group_register_timestamp(
             cg, obs_targets[ro], chunk.handle, s0.offset);
-        if (rc0 == SCAL_SUCCESS) push_pending_slot(hw, s0);
+        if (rc0 == SCAL_SUCCESS) push_pending_slot(hw, s0, cur_sid, /*is_obs=*/true);
         const int rcr = has_rtr
             ? scal_completion_group_register_timestamp(cg, obs_targets[ro + 1u], chunk.handle, sr.offset)
             : SCAL_SUCCESS;
-        if (has_rtr && rcr == SCAL_SUCCESS) push_pending_slot(hw, sr);
+        if (has_rtr && rcr == SCAL_SUCCESS) push_pending_slot(hw, sr, cur_sid, /*is_obs=*/true);
         const int rc1 = scal_completion_group_register_timestamp(
             cg, obs_targets[ro + (has_rtr ? 2u : 1u)], chunk.handle, s1.offset);
-        if (rc1 == SCAL_SUCCESS) push_pending_slot(hw, s1);
+        if (rc1 == SCAL_SUCCESS) push_pending_slot(hw, s1, cur_sid, /*is_obs=*/true);
         hw.comm_hw_recs.push_back(CommHwRec{
             cur_sid, s0, sr, s1, batch[i].tx_bytes, has_rtr,
             (rc0 == SCAL_SUCCESS && rcr == SCAL_SUCCESS && rc1 == SCAL_SUCCESS)});
@@ -1264,13 +1373,15 @@ void profiler_hw_teardown_streams(Device::Impl& dev_impl, bool faulted) noexcept
     std::lock_guard<std::mutex> olk(hw.obs_mu);
     hw.staged_comm_hw.clear();
     hw.comm_hw_recs.clear();
+    hw.comm_overflow_by_session.clear();
     obs_drop = std::move(hw.comm_obs_stream);
   }
   obs_drop.reset();
+  const bool faulted_after = faulted || dev_impl.is_faulted();
   {
     std::lock_guard<std::mutex> lk(hw.pool_mu);
     hw.active_owner = nullptr;
-    if (!faulted) {
+    if (!faulted_after) {
       hw.pred_snap_buf.reset();
     }
   }

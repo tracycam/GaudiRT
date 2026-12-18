@@ -84,16 +84,6 @@ struct TensorDesc {
                                std::initializer_list<uint32_t> shape) {
     return contiguous(addr, dt, Access::ReadWrite, shape);
   }
-  // Convenience constructors for indirectly indexed or masked/padded tensors whose
-  // actual HBM footprint depends on runtime indices or masks (never substitute capacity).
-  static TensorDesc indirect_pool(AddrRef addr, DType dt, Access access,
-                                  std::initializer_list<uint32_t> shape) {
-    return contiguous(addr, dt, access, shape).with_dynamic_unknown_bytes();
-  }
-  static TensorDesc masked(AddrRef addr, DType dt, Access access,
-                           std::initializer_list<uint32_t> shape) {
-    return contiguous(addr, dt, access, shape).with_dynamic_unknown_bytes();
-  }
 
   // Exact byte span covered by [0 .. max_index] for interval hazard tracking.
   size_t byte_span() const;

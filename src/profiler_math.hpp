@@ -694,6 +694,7 @@ struct ProfRoofline {
   uint64_t mme_total_flops = 0;
   uint64_t mme_known_ops = 0;
   uint64_t mme_unknown_dtype_ops = 0;
+  uint64_t mme_unaccounted_ops = 0;
   uint64_t mme_predicated_executed_ops = 0;
   uint64_t mme_predicated_skipped_ops = 0;
   uint64_t mme_predicated_unknown_ops = 0;
@@ -1311,6 +1312,7 @@ inline ProfReport analyze_prof_timeline(
   rf.mme_total_flops = total_bf16_flops + total_fp16_flops + total_fp8_flops;
   rf.mme_known_ops = total_known_mme_ops;
   rf.mme_unknown_dtype_ops = total_unknown_dtype_mme_ops;
+  rf.mme_unaccounted_ops = total_unaccounted_mme_ops;
   rf.mme_predicated_executed_ops = total_pred_exec_mme_ops;
   rf.mme_predicated_skipped_ops = total_pred_skip_mme_ops;
   rf.mme_predicated_unknown_ops = total_pred_unknown_mme_ops;
@@ -1553,6 +1555,7 @@ inline std::string format_prof_report_json(const ProfReport& r) {
      << (rf.mme_flops_accounting_complete ? "true" : "false") << ",\n";
   os << "      \"known_mme_ops\": " << rf.mme_known_ops << ",\n";
   os << "      \"unknown_dtype_mme_ops\": " << rf.mme_unknown_dtype_ops << ",\n";
+  os << "      \"unaccounted_mme_ops\": " << rf.mme_unaccounted_ops << ",\n";
   os << "      \"predicated_executed_mme_ops\": " << rf.mme_predicated_executed_ops << ",\n";
   os << "      \"predicated_skipped_mme_ops\": " << rf.mme_predicated_skipped_ops << ",\n";
   os << "      \"predicated_unknown_mme_ops\": " << rf.mme_predicated_unknown_ops << ",\n";

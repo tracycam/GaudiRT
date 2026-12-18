@@ -1344,7 +1344,8 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
   void record_capture_operands(const grt_operand_span_t* read_spans, size_t num_reads,
                                const grt_operand_span_t* write_spans, size_t num_writes,
                                size_t op_sram_bytes) {
-    capture.peak_sram_bytes = std::max(capture.peak_sram_bytes, sram.used() + op_sram_bytes);
+    capture.peak_sram_bytes = std::max(
+        capture.peak_sram_bytes, checked_add_sz(sram.used(), op_sram_bytes, "capture peak SRAM"));
     auto track_one = [&](const grt_operand_span_t& sp, bool is_write) {
       const grt_addr_t& r = sp.addr;
       if (r.patch_id != 0u) {
@@ -5436,7 +5437,8 @@ int32_t grt_profiler_reset(grt_context_t* ctx) {
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    auto& impl = *ctx->impl;
+    const auto sp = ctx->impl;
+    auto& impl = *sp;
     // Drain compute + observer streams outside ctx_mu via Events so blocking waits never
     // stall cross-stream C-API submissions or buffer destructors.
     gaudirt::Event compute_ev;
@@ -5445,10 +5447,11 @@ int32_t grt_profiler_reset(grt_context_t* ctx) {
       CtxLockGuard lk(impl);
       impl.require_open("grt_profiler_reset");
       if (!impl.profiler) return GRT_OK;
-      if (impl.stream && !impl.stream->is_capturing()) {
+      const bool healthy_dev = (impl.dev && !impl.dev->is_faulted());
+      if (healthy_dev && impl.stream && !impl.stream->is_capturing()) {
         compute_ev = impl.stream->record();
       }
-      if (impl.dev) {
+      if (healthy_dev) {
         obs_ev = gaudirt::detail::device_record_profiler_obs_event(*impl.dev);
       }
     }
@@ -5509,7 +5512,8 @@ int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
   }
   *out_json = nullptr;
   try {
-    auto& impl = *ctx->impl;
+    const auto sp = ctx->impl;
+    auto& impl = *sp;
     gaudirt::Event compute_ev;
     gaudirt::Event obs_ev;
     bool has_prof = false;

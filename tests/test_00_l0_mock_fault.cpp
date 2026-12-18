@@ -1543,6 +1543,7 @@ int main() {
         big_threw = true;
       }
       CHECK(big_threw);
+      CHECK(ctrl->ts_alloc_calls == 2u);  // 128-slot initial + 256-slot retained growth handle.
       // Disabled pa must NOT block pb from enabling and recording on the same Device.
       pb.set_enabled(true);
       st.edma_copy(bb.addr(), ba.addr(), 256u);
@@ -1550,6 +1551,24 @@ int main() {
       CHECK(jb.find("\"total_dispatches\": 1") != std::string::npos);
       CHECK(jb.find("\"timing_complete\": true") != std::string::npos);
       pb.set_enabled(false);
+      pb.reset();
+
+      // P1-3: larger un-reset disabled session leaving ts_next > 0 must NOT have ts_budget
+      // shrunk by a smaller follow-on session.
+      StreamProfiler plarge(*dev, st, 1024u);
+      plarge.set_enabled(true);
+      for (int i = 0; i < 65; ++i) st.edma_copy(bb.addr(), ba.addr(), 256u);
+      st.sync();
+      plarge.set_enabled(false);
+      StreamProfiler psmall(*dev, st, 64u);
+      psmall.set_enabled(true);
+      st.edma_copy(bb.addr(), ba.addr(), 256u);
+      const std::string js = psmall.export_json();
+      CHECK(js.find("\"hw_timestamps_overflow\": 0") != std::string::npos);
+      CHECK(js.find("\"hw_timestamps_resolved\": 1") != std::string::npos);
+      psmall.set_enabled(false);
+      psmall.reset();
+      plarge.reset();
     }
     ba = Buffer{};
     bb = Buffer{};
@@ -1585,7 +1604,10 @@ int main() {
       auto s1 = dev->create_stream(StreamKind::Compute, 1u);
       StreamProfiler p0(*dev, s0, 128u);
       p0.set_enabled(true);
+      const uint32_t reg_before = ctrl->ts_reg_calls;
       ex.launch(s0);
+      // Timestamp must be registered on launch (not lazily rescued by export_json()).
+      CHECK(ctrl->ts_reg_calls == reg_before + 1u);
       s0.sync();
       const std::string j0 = p0.export_json();
       CHECK(j0.find("\"hw_timestamps_resolved\": 1") != std::string::npos);

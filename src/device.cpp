@@ -727,8 +727,9 @@ bool Device::Impl::teardown_locked() noexcept {
   // Destroy internal DMA and profiler observer streams before tearing down SCAL.
   sys_tx.reset();
   sys_rx.reset();
+  detail::profiler_hw_teardown_streams(*this, is_faulted());
+  // Re-read after obs_stream teardown in case draining pdma_tx2 latched a fault.
   const bool faulted = is_faulted();
-  detail::profiler_hw_teardown_streams(*this, faulted);
   // Release sync objects and non-faulted persistent queue CCBs before scal_destroy()
   // only while the Device is still Healthy. Under fail-stop Faulted, defer freeing
   // all CCBs and zero_pred_line_buf until strictly after scal_destroy() + hlthunk_close().
@@ -824,6 +825,7 @@ bool Device::Impl::teardown_locked() noexcept {
     pq.ccb_buf.reset();
   }
   static_cq.zero_pred_line_buf.reset();
+  profiler_hw.pred_snap_buf.reset();
   if (lifetime) {
     (void)lifetime->retire_list.drain(hw_stopped);
   }

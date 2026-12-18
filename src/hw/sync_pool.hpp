@@ -189,6 +189,13 @@ class PendingWaitFrontier {
         entries_.end());
   }
 
+  template <typename PredFn>
+  void prune_if(PredFn&& pred) noexcept {
+    entries_.erase(
+        std::remove_if(entries_.begin(), entries_.end(), std::forward<PredFn>(pred)),
+        entries_.end());
+  }
+
   std::vector<LeafEventT> uncovered_events() const {
     std::vector<LeafEventT> out;
     for (const auto& e : entries_) {

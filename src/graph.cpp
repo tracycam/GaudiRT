@@ -2969,18 +2969,9 @@ struct Graph::Impl {
             std::to_string(required_unit_bytes) + ")");
       }
     }
-    size_t a = sd.unit_bytes, b = required_unit_bytes;
-    while (b != 0u) {
-      const size_t t = a % b;
-      a = b;
-      b = t;
-    }
-    const size_t q = sd.unit_bytes / a;
-    if (required_unit_bytes > std::numeric_limits<size_t>::max() / q) {
-      throw std::overflow_error("CommSliceArg required_unit_bytes LCM overflow");
-    }
+    const size_t new_unit = checked_comm_slice_unit_lcm(arg.patch_id, required_unit_bytes);
     if (commit) {
-      sd.unit_bytes = q * required_unit_bytes;
+      sd.unit_bytes = new_unit;
     }
   }
 
@@ -3005,12 +2996,6 @@ struct Graph::Impl {
       throw std::overflow_error("CommSliceArg required_unit_bytes LCM overflow");
     }
     return q * required_unit_bytes;
-  }
-
-  void commit_comm_slice_unit_bytes(uint32_t patch_id, size_t required_unit_bytes) {
-    if (patch_id == 0u || required_unit_bytes <= 1u) return;
-    comm_slice_slots[patch_id].unit_bytes =
-        checked_comm_slice_unit_lcm(patch_id, required_unit_bytes);
   }
 
   void mark_addr_used(const AddrRef& ref) {

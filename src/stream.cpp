@@ -239,18 +239,24 @@ struct Stream::Impl {
   std::vector<std::weak_ptr<Stream::Impl>> attached_comm_streams;
 
   // Fork-Join capture-attachment state on StreamKind::Comm (active iff
-  // attached_capture_graph_id != 0). Atomic so `p2p_thread` reading
-  // `comm_stream.record()` does not data-race with capture attach/detach.
+  // attached_capture_graph_id != 0). Guarded by `capture_attach_mu` (leaf relative to
+  // `comm_mu`) with an atomic `attached_capture_graph_id` fast-path for `Stream::record()`.
+  mutable std::mutex capture_attach_mu;
   std::weak_ptr<Stream::Impl> attached_capture_origin;
   std::atomic<uint64_t> attached_capture_graph_id{0};
   std::vector<int32_t> attached_pending_waits;
   int32_t attached_last_comm_step = -1;
 
-  void clear_capture_attachment() noexcept {
+  void clear_capture_attachment_locked() noexcept {
     attached_capture_origin.reset();
     attached_capture_graph_id.store(0u, std::memory_order_release);
     attached_pending_waits.clear();
     attached_last_comm_step = -1;
+  }
+
+  void clear_capture_attachment() noexcept {
+    std::lock_guard<std::mutex> lk(capture_attach_mu);
+    clear_capture_attachment_locked();
   }
 
   void detach_all_attached_comms() noexcept {
@@ -2634,6 +2640,86 @@ uint32_t StreamInternalAccess::ccb_size(const Stream& s) {
   return require_live(s.impl_).ccb_size;
 }
 
+uint32_t StreamInternalAccess::ccb_used_from_tail(const Stream& s) noexcept {
+  if (!s.impl_) return 0u;
+  return static_cast<uint32_t>(s.impl_->pi - s.impl_->ccb_tail_pi);
+}
+
+std::vector<Event> StreamInternalAccess::snapshot_pending_waits(const Stream& s) {
+  std::vector<Event> out;
+  if (!s.impl_) return out;
+  const auto& entries = s.impl_->pending_waits.entries();
+  out.reserve(entries.size());
+  for (const auto& e : entries) {
+    out.push_back(e.ev);
+  }
+  return out;
+}
+
+void StreamInternalAccess::prune_and_advance_comm_ccb_tail(Stream& comm_stream) noexcept {
+  if (!comm_stream.impl_ || comm_stream.impl_->kind != StreamKind::Comm) return;
+  auto& si = *comm_stream.impl_;
+  si.pending_waits.prune_completed(si.completed_target);
+  si.pending_waits.prune_if([](const auto& entry) noexcept {
+    const Event& e = entry.ev;
+    if (!e.valid_ || e.target_ == 0u) return true;
+    if (!e.completion_) return true;
+    return e.completion_->completed_target.load(std::memory_order_acquire) >= e.target_ ||
+           e.completion_->current_phase() == detail::StreamLifecyclePhase::Completed;
+  });
+  if (si.inflight_tickets.empty() && si.pending_waits.empty() &&
+      si.completed_target >= si.expected_target && si.pi == si.submitted_pi) {
+    si.ccb_tail_pi = si.submitted_pi;
+  }
+}
+
+bool StreamInternalAccess::event_is_capture(const Event& ev) noexcept {
+  return ev.valid_ && ev.capture_graph_id_ != 0u;
+}
+
+size_t StreamInternalAccess::event_wait_count(const Event& ev) noexcept {
+  if (!ev.valid_ || ev.capture_graph_id_ != 0u) return 0u;
+  size_t n = (ev.target_ != 0u) ? 1u : 0u;
+  if (ev.extra_deps_) {
+    for (const auto& dep : *ev.extra_deps_) {
+      n += event_wait_count(dep);
+    }
+  }
+  return n;
+}
+
+void StreamInternalAccess::resolve_event_for_comm_wait(const Event& ev, uint64_t comm_dev_uid) {
+  if (!ev.valid_ || ev.capture_graph_id_ != 0u) return;
+  if (ev.target_ != 0u) {
+    if (ev.device_uid_ != comm_dev_uid) {
+      ev.sync();
+    } else if (ev.completion_ &&
+               ev.completion_->completed_target.load(std::memory_order_acquire) < ev.target_) {
+      const auto ph = ev.completion_->current_phase();
+      if (ph == detail::StreamLifecyclePhase::Failed) {
+        throw std::runtime_error(
+            "Stream::wait() failed: producer Stream faulted or failed to drain");
+      }
+      if (ph == detail::StreamLifecyclePhase::Draining) {
+        const auto term = ev.completion_->wait_terminal(10'000'000ULL);
+        if (term == detail::StreamLifecyclePhase::Failed) {
+          throw std::runtime_error(
+              "Stream::wait() failed: producer Stream failed to drain during destruction");
+        }
+        if (term != detail::StreamLifecyclePhase::Completed) {
+          throw std::runtime_error(
+              "Stream::wait() timed out waiting for producer Stream to finish draining");
+        }
+      }
+    }
+  }
+  if (ev.extra_deps_) {
+    for (const auto& dep : *ev.extra_deps_) {
+      resolve_event_for_comm_wait(dep, comm_dev_uid);
+    }
+  }
+}
+
 uint64_t StreamInternalAccess::bump_comm_target_and_signal(Stream& comm_stream, bool submit_now) {
   auto& si = require_live(comm_stream.impl_);
   if (si.kind != StreamKind::Comm) {
@@ -2754,8 +2840,14 @@ detail::LongSoRef StreamInternalAccess::event_long_so(const Event& ev) {
 }
 
 detail::LongSoFrontier<detail::kNumPhysicalQueueSlots>
-StreamInternalAccess::collect_frontier(const Stream& s) {
-  return require_live(s.impl_).collect_frontier();
+StreamInternalAccess::collect_frontier(Stream& s) {
+  auto& si = require_live(s.impl_);
+  // Prefix-closed visibility: never expose an unsubmitted CCB tail (e.g. left behind
+  // after a caught exception on a deferred-submit profiler record) to another stream.
+  if (si.pi != si.submitted_pi) {
+    si.submit();
+  }
+  return si.collect_frontier();
 }
 
 uint32_t StreamInternalAccess::hw_wait_fence_id(const Stream& s) {
@@ -2805,11 +2897,16 @@ void StreamInternalAccess::validate_forked_comm_slice_arg(Stream& comm_stream,
                                                           size_t required_unit_bytes,
                                                           bool commit) {
   auto& si = require_live(comm_stream.impl_);
-  const uint64_t att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
-  if (si.kind != StreamKind::Comm || att_gid == 0u) {
-    throw std::logic_error("validate_forked_comm_slice_arg requires capture-attached Comm stream");
+  uint64_t att_gid = 0u;
+  std::shared_ptr<Stream::Impl> origin;
+  {
+    std::lock_guard<std::mutex> lk(si.capture_attach_mu);
+    att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
+    if (si.kind != StreamKind::Comm || att_gid == 0u) {
+      throw std::logic_error("validate_forked_comm_slice_arg requires capture-attached Comm stream");
+    }
+    origin = si.attached_capture_origin.lock();
   }
-  auto origin = si.attached_capture_origin.lock();
   if (!origin || !origin->capture_graph ||
       GraphInternalAccess::graph_id(*origin->capture_graph) != att_gid) {
     throw std::logic_error("Comm stream capture attachment expired");
@@ -2835,19 +2932,25 @@ void StreamInternalAccess::join_comm_frontier_into_compute(Stream& compute_strea
     throw std::logic_error("join_comm_frontier_into_compute requires active Compute capture");
   }
   const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
-  if (ci.attached_capture_graph_id.load(std::memory_order_acquire) != gid) return;
-
-  if (ci.attached_last_comm_step >= 0 &&
-      GraphInternalAccess::is_comm_launch_step(*si.capture_graph, ci.attached_last_comm_step)) {
-    (void)GraphInternalAccess::add_compute_wait_comm_step(*si.capture_graph,
-                                                          ci.attached_last_comm_step);
+  int32_t last_comm = -1;
+  std::vector<int32_t> waits;
+  {
+    std::lock_guard<std::mutex> lk(ci.capture_attach_mu);
+    if (ci.attached_capture_graph_id.load(std::memory_order_acquire) != gid) return;
+    last_comm = ci.attached_last_comm_step;
+    waits = ci.attached_pending_waits;
+    ci.attached_pending_waits.clear();
   }
-  for (int32_t w : ci.attached_pending_waits) {
+
+  if (last_comm >= 0 &&
+      GraphInternalAccess::is_comm_launch_step(*si.capture_graph, last_comm)) {
+    (void)GraphInternalAccess::add_compute_wait_comm_step(*si.capture_graph, last_comm);
+  }
+  for (int32_t w : waits) {
     if (GraphInternalAccess::is_comm_launch_step(*si.capture_graph, w)) {
       (void)GraphInternalAccess::add_compute_wait_comm_step(*si.capture_graph, w);
     }
   }
-  ci.attached_pending_waits.clear();
 }
 
 uint32_t StreamInternalAccess::next_comm_inbox_slot(Stream& compute_stream,
@@ -2867,38 +2970,52 @@ void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
     throw std::logic_error("record_captured_comm_step requires active Compute capture");
   }
   const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
-  const bool same_graph_attached =
-      (comm_stream.impl_ &&
-       comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire) == gid);
-  if (same_graph_attached) {
-    step.wait_steps = comm_stream.impl_->attached_pending_waits;
+  bool same_graph_attached = false;
+  if (comm_stream.impl_) {
+    std::lock_guard<std::mutex> lk(comm_stream.impl_->capture_attach_mu);
+    same_graph_attached =
+        (comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire) == gid);
+    if (same_graph_attached) {
+      step.wait_steps = comm_stream.impl_->attached_pending_waits;
+    }
   }
   const int32_t c_idx =
       GraphInternalAccess::add_sequential_comm_step(*si.capture_graph, std::move(step));
-  if (same_graph_attached) {
-    comm_stream.impl_->attached_pending_waits.clear();
-    comm_stream.impl_->attached_last_comm_step = c_idx;
+  if (same_graph_attached && comm_stream.impl_) {
+    std::lock_guard<std::mutex> lk(comm_stream.impl_->capture_attach_mu);
+    if (comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire) == gid) {
+      comm_stream.impl_->attached_pending_waits.clear();
+      comm_stream.impl_->attached_last_comm_step = c_idx;
+    }
   }
 }
 
 void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep step) {
   auto& si = require_live(comm_stream.impl_);
-  const uint64_t att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
-  if (si.kind != StreamKind::Comm || att_gid == 0u) {
-    throw std::logic_error("record_forked_comm_step requires capture-attached Comm stream");
+  uint64_t att_gid = 0u;
+  std::shared_ptr<Stream::Impl> origin;
+  {
+    std::lock_guard<std::mutex> lk(si.capture_attach_mu);
+    att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
+    if (si.kind != StreamKind::Comm || att_gid == 0u) {
+      throw std::logic_error("record_forked_comm_step requires capture-attached Comm stream");
+    }
+    origin = si.attached_capture_origin.lock();
+    if (!origin || !origin->capture_graph ||
+        GraphInternalAccess::graph_id(*origin->capture_graph) != att_gid) {
+      si.clear_capture_attachment_locked();
+      throw std::logic_error(
+          "Comm stream capture attachment expired (origin Compute stream ended capture)");
+    }
+    step.wait_steps = si.attached_pending_waits;
   }
-  auto origin = si.attached_capture_origin.lock();
-  if (!origin || !origin->capture_graph ||
-      GraphInternalAccess::graph_id(*origin->capture_graph) != att_gid) {
-    si.clear_capture_attachment();
-    throw std::logic_error(
-        "Comm stream capture attachment expired (origin Compute stream ended capture)");
-  }
-  step.wait_steps = si.attached_pending_waits;
   const int32_t c_idx =
       GraphInternalAccess::add_comm_launch_step(*origin->capture_graph, std::move(step));
-  si.attached_pending_waits.clear();
-  si.attached_last_comm_step = c_idx;
+  std::lock_guard<std::mutex> lk(si.capture_attach_mu);
+  if (si.attached_capture_graph_id.load(std::memory_order_acquire) == att_gid) {
+    si.attached_pending_waits.clear();
+    si.attached_last_comm_step = c_idx;
+  }
 }
 
 void StreamInternalAccess::flush_eager_batch(Stream& s) {
@@ -4069,9 +4186,9 @@ void Stream::launch(const GraphExec& exec) {
       if (!waits_on_in_graph_compute) {
         wait_refs.merge_from(entry_frontier);
       }
-      // Prefix-closed visibility (P0-4): never expose an unsubmitted Compute target to a
-      // shared `comm_stream` that another thread (p2p_thread / unregister_buffer) may flush.
-      if (waits_on_in_graph_compute && s.pi != s.submitted_pi) {
+      // Prefix-closed visibility (P0-4): never expose an unsubmitted Compute target (either
+      // in-graph or from `entry_frontier`) to a shared `comm_stream` another thread may flush.
+      if (s.pi != s.submitted_pi) {
         s.submit();
       }
       Event ev_comm;
@@ -4302,29 +4419,32 @@ Event Stream::record() {
                  impl_,
                  std::move(frontier));
   }
-  const uint64_t rec_att_gid = s.attached_capture_graph_id.load(std::memory_order_acquire);
-  if (rec_att_gid != 0u) {
-    auto origin = s.attached_capture_origin.lock();
-    if (!origin || !origin->capture_graph ||
-        GraphInternalAccess::graph_id(*origin->capture_graph) != rec_att_gid) {
-      s.clear_capture_attachment();
-      throw std::logic_error(
-          "Stream::record(): Comm stream capture attachment expired");
-    }
-    auto frontier = std::make_shared<std::vector<int32_t>>();
-    if (s.attached_last_comm_step >= 0) {
-      frontier->push_back(s.attached_last_comm_step);
-    }
-    for (int32_t w : s.attached_pending_waits) {
-      if (std::find(frontier->begin(), frontier->end(), w) == frontier->end()) {
-        frontier->push_back(w);
+  if (s.attached_capture_graph_id.load(std::memory_order_acquire) != 0u) {
+    std::lock_guard<std::mutex> lk(s.capture_attach_mu);
+    const uint64_t rec_att_gid = s.attached_capture_graph_id.load(std::memory_order_acquire);
+    if (rec_att_gid != 0u) {
+      auto origin = s.attached_capture_origin.lock();
+      if (!origin || !origin->capture_graph ||
+          GraphInternalAccess::graph_id(*origin->capture_graph) != rec_att_gid) {
+        s.clear_capture_attachment_locked();
+        throw std::logic_error(
+            "Stream::record(): Comm stream capture attachment expired");
       }
+      auto frontier = std::make_shared<std::vector<int32_t>>();
+      if (s.attached_last_comm_step >= 0) {
+        frontier->push_back(s.attached_last_comm_step);
+      }
+      for (int32_t w : s.attached_pending_waits) {
+        if (std::find(frontier->begin(), frontier->end(), w) == frontier->end()) {
+          frontier->push_back(w);
+        }
+      }
+      return Event(s.dev.impl().device_uid,
+                   rec_att_gid,
+                   /*capture_origin_kind=*/2u,
+                   impl_,
+                   std::move(frontier));
     }
-    return Event(s.dev.impl().device_uid,
-                 rec_att_gid,
-                 /*capture_origin_kind=*/2u,
-                 impl_,
-                 std::move(frontier));
   }
   s.require_healthy("Stream::record");
   s.flush_eager_batch();
@@ -4369,24 +4489,27 @@ void Stream::wait(const Event& ev) {
     }
 
     // 2. Already capture-attached Comm stream -> additional Fork or Comm -> Comm handoff.
-    const uint64_t wait_att_gid = self.attached_capture_graph_id.load(std::memory_order_acquire);
-    if (wait_att_gid != 0u) {
-      if (ev.capture_graph_id_ != wait_att_gid) {
-        throw std::logic_error(
-            "Stream::wait(): cannot mix two different Graph captures on Comm::stream()");
+    {
+      std::lock_guard<std::mutex> lk(self.capture_attach_mu);
+      const uint64_t wait_att_gid = self.attached_capture_graph_id.load(std::memory_order_acquire);
+      if (wait_att_gid != 0u) {
+        if (ev.capture_graph_id_ != wait_att_gid) {
+          throw std::logic_error(
+              "Stream::wait(): cannot mix two different Graph captures on Comm::stream()");
+        }
+        auto origin = self.attached_capture_origin.lock();
+        if (!origin || !origin->capture_graph ||
+            GraphInternalAccess::graph_id(*origin->capture_graph) != wait_att_gid) {
+          self.clear_capture_attachment_locked();
+          throw std::logic_error(
+              "Stream::wait(): Comm stream capture attachment expired");
+        }
+        if (auto src = ev.impl_.lock(); src.get() == &self) {
+          return;  // Same stream no-op.
+        }
+        merge_frontier(self.attached_pending_waits, ev);
+        return;
       }
-      auto origin = self.attached_capture_origin.lock();
-      if (!origin || !origin->capture_graph ||
-          GraphInternalAccess::graph_id(*origin->capture_graph) != wait_att_gid) {
-        self.clear_capture_attachment();
-        throw std::logic_error(
-            "Stream::wait(): Comm stream capture attachment expired");
-      }
-      if (auto src = ev.impl_.lock(); src.get() == &self) {
-        return;  // Same stream no-op.
-      }
-      merge_frontier(self.attached_pending_waits, ev);
-      return;
     }
 
     // 3. Unattached stream waiting on a capture-token Event -> FORK onto Comm::stream()!
@@ -4399,6 +4522,7 @@ void Stream::wait(const Event& ev) {
     if (src && ev.capture_origin_kind_ == 1u) {
       origin = src;
     } else if (src && ev.capture_origin_kind_ == 2u) {
+      std::lock_guard<std::mutex> slk(src->capture_attach_mu);
       origin = src->attached_capture_origin.lock();
     }
     if (!origin || !origin->capture_graph ||
@@ -4410,11 +4534,14 @@ void Stream::wait(const Event& ev) {
       throw std::invalid_argument(
           "Stream::wait(): Fork-Join capture requires Comm::stream() on the same Device");
     }
-    self.attached_capture_origin = origin;
-    self.attached_capture_graph_id.store(ev.capture_graph_id_, std::memory_order_release);
-    self.attached_pending_waits.clear();
-    self.attached_last_comm_step = -1;
-    merge_frontier(self.attached_pending_waits, ev);
+    {
+      std::lock_guard<std::mutex> lk(self.capture_attach_mu);
+      self.attached_capture_origin = origin;
+      self.attached_pending_waits.clear();
+      self.attached_last_comm_step = -1;
+      merge_frontier(self.attached_pending_waits, ev);
+      self.attached_capture_graph_id.store(ev.capture_graph_id_, std::memory_order_release);
+    }
     origin->attached_comm_streams.push_back(impl_);
     return;
   }
