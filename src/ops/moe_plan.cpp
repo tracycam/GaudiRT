@@ -28,12 +28,29 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
   return (a + b - 1u) / b;
 }
 
+// Standard normal upper quantile Phi^{-1}(p) for p in (0.5, 1.0) via Newton refinement.
+// Used to model the exact expected maximum load across P = E_total / E_local EP ranks
+// synchronizing at an all-rank collective (zero empirical skew constants).
+double standard_normal_ppf(double p) noexcept {
+  if (p <= 0.5) return 0.0;
+  if (p >= 1.0 - 1e-12) p = 1.0 - 1e-12;
+  double z = std::sqrt(-2.0 * std::log(1.0 - p));
+  constexpr double kSqrt2 = 1.4142135623730950488;
+  constexpr double kInvSqrt2Pi = 0.39894228040143267794;
+  for (int it = 0; it < 6; ++it) {
+    const double cdf = 0.5 * (1.0 + std::erf(z / kSqrt2));
+    const double pdf = std::exp(-0.5 * z * z) * kInvSqrt2Pi;
+    z -= (cdf - p) / std::max(pdf, 1e-30);
+  }
+  return z;
+}
+
 // Pure algorithm necessary work for a routed MoE layer (zero hardware constants).
 struct MoeAlgorithmWork {
-  double mu = 0.0;                  // Expected routed pairs per expert: (T * top_k) / E_total
-  double p_active = 0.0;            // Probability an expert receives >= 1 token pair
-  double active_experts = 0.0;      // Expected active local experts: E_local * p_active
-  double local_pairs = 0.0;         // Expected local routed pairs: E_local * mu
+  double mu = 0.0;                  // Expected routed pairs per expert (straggler rank under EP>1)
+  double p_active = 0.0;            // Probability an expert on the synchronizing rank receives >= 1 pair
+  double active_experts = 0.0;      // Expected active local experts on the synchronizing rank
+  double local_pairs = 0.0;         // Expected routed pairs on the synchronizing rank (E[max_r L_r] under EP>1)
   double expert_weight_elems = 0.0; // 3 * H * I weights per expert
   double expert_weight_bytes = 0.0; // Stored weight + scale bytes per expert
   double per_pair_flops = 0.0;      // 6 * H * I FLOPs per routed (token, expert) pair
@@ -52,10 +69,26 @@ MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
   const double k = static_cast<double>(cfg.top_k);
   const double t = static_cast<double>(cfg.num_tokens);
 
-  w.mu = static_cast<double>(max_pairs) / e_tot;
-  w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::pow(1.0 - k / e_tot, t));
+  const double global_mu = static_cast<double>(max_pairs) / e_tot;
+  const double mean_rank_pairs = e_loc * global_mu;
+  const double ep_ranks = e_tot / std::max(1.0, e_loc);
+  if (ep_ranks > 1.0 + 1e-9 && e_tot > 1.0) {
+    // Under EP = P > 1, the collective barrier waits for the busiest of P ranks.
+    // Exact hypergeometric-sum per-rank variance: Var(L_r) = T * k * p * (1 - p) * (E - k)/(E - 1).
+    const double p_rank = e_loc / e_tot;
+    const double var_rank =
+        t * k * p_rank * (1.0 - p_rank) * ((e_tot - k) / (e_tot - 1.0));
+    const double z_p = standard_normal_ppf(1.0 - 1.0 / (ep_ranks + 1.0));
+    w.local_pairs = std::min(static_cast<double>(max_pairs),
+                             mean_rank_pairs + z_p * std::sqrt(std::max(0.0, var_rank)));
+    w.mu = w.local_pairs / e_loc;
+    w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::exp(-w.mu));
+  } else {
+    w.local_pairs = mean_rank_pairs;
+    w.mu = global_mu;
+    w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::pow(1.0 - k / e_tot, t));
+  }
   w.active_experts = e_loc * w.p_active;
-  w.local_pairs = e_loc * w.mu;
   w.expert_weight_elems = 3.0 * h * inter;
   if (cfg.quant_mode == MoeQuantMode::BF16) {
     w.expert_weight_bytes = w.expert_weight_elems * 2.0;

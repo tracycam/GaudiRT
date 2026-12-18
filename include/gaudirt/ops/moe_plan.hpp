@@ -131,13 +131,15 @@ struct MoeKernelEfficiency {
   double hbm_stream_eff = 0.65;                 // Achieved VPU streaming HBM BW / hbm_peak
   double sram_stream_eff = 0.60;                // Achieved TPC SRAM gather/scatter BW / sram_peak
   double vpu_fp32_acc_eff = 0.19;               // Achieved BF16/FP8->FP32 VPU FLOP/s / vpu_fp32_peak
-  // Measured HL-225 Mod 4 silicon: VPU MXFP4 uses FP8->FP32 MACs (4.51 TF/s = 0.74x vpu_fp32_peak
-  // at T=256); HybridMme MXFP4 SRAM ping-pong after Pass-1 col_exp reuse achieves 1.14e12 elems/s
-  // = 23.8 elems/core-cycle (H=5120, I=2304, E_loc=48, 1.485 ms end-to-end).
+  // Measured HL-225 silicon: VPU MXFP4 uses FP8->FP32 MACs (4.51 TF/s = 0.74x vpu_fp32_peak
+  // at T=256). HybridMme MXFP4 SRAM ping-pong (H=5120, I=2304, E_loc=48) measured 1.485 ms
+  // end-to-end at T=256; subtracting tpc_act_s (0.155 ms) and chunk_overhead (0.120 ms) modeled
+  // separately in evaluate_moe_roofline yields pure dequant+MME stage 1.210 ms = 1.40e12 elems/s
+  // = 29.2 elems/core-cycle (zero double-counting).
   double vpu_mxfp4_acc_eff = 0.75;              // Achieved MXFP4 VPU FLOP/s / vpu_fp32_peak
   double mme_bf16_weight_hbm_eff = 0.33;        // Achieved BF16 MME weight staging BW / hbm_peak
   double mme_fp8_deq_elems_per_core_cycle = 3.75;   // FP8 weight dequant throughput / TPC core-cycle
-  double mme_mxfp4_deq_elems_per_core_cycle = 24.0; // MXFP4 weight dequant+MME throughput / TPC core-cycle
+  double mme_mxfp4_deq_elems_per_core_cycle = 29.2; // MXFP4 pure weight dequant+MME stage / TPC core-cycle
   double vpu_overlap_penalty = 0.35;            // Non-overlapped fraction of min(mem, compute)
   double vpu_launch_overhead_sec = 25.0e-6;
   // Empty-route HybridMme dispatch overhead excluding MXFP4 scale pre-scan (129 us - 52 us = 77 us).

@@ -846,15 +846,27 @@ void test_attention_and_argmax_plan() {
             "MXFP4 T=64 (mu=4) Auto uses HybridMme (silicon: MME 0.748ms < VPU 1.337ms)");
 
       // Large-expert EP8 MXFP4 (H=5120, I=2304, E=384, E_loc=48, K=6):
-      //   T=64 stays VpuStreaming; T=128 activates Split-SRAM HybridMme (48M) but stays
-      //   VpuStreaming under pure-HBM (0M); T=256 switches to HybridMme even under pure-HBM.
+      //   T=1/16/32 stay VpuStreaming; T=64 switches to Split-SRAM HybridMme under EP8
+      //   synchronizing order-statistic load (eliminating Gate 1/2 89.1ms > 85.1ms inversion),
+      //   while single-rank EP=1 (E=48, E_loc=48, T=8, mu=1) stays VpuStreaming (0.838ms < 0.995ms);
+      //   T=128 activates Split-SRAM HybridMme (48M) but stays VpuStreaming under pure-HBM (0M);
+      //   T=256 switches to HybridMme even under pure-HBM.
       MoeConfig mxl{};
       mxl.hidden_dim = 5120u; mxl.inter_dim = 2304u; mxl.num_experts = 384u;
       mxl.local_experts = 48u; mxl.top_k = 6u; mxl.quant_mode = MoeQuantMode::MXFP4;
       mxl.exec_mode = MoeExecMode::Auto;
-      mxl.num_tokens = 64u;
+      mxl.num_tokens = 32u;
       CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 large-expert T=64 (mu=1) stays VpuStreaming (silicon: 0.838ms < 0.995ms)");
+            "MXFP4 large-expert EP8 T=32 stays VpuStreaming");
+      mxl.num_tokens = 64u;
+      CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::HybridMme,
+            "MXFP4 large-expert EP8 T=64 (mu=1) selects HybridMme under EP8 straggler order statistic");
+      {
+        MoeConfig mxl_ep1 = mxl;
+        mxl_ep1.num_experts = 48u; mxl_ep1.local_experts = 48u; mxl_ep1.num_tokens = 8u;
+        CHECK(MoePlan::plan(mxl_ep1).resolved_mode == MoeExecMode::VpuStreaming,
+              "MXFP4 large-expert single-rank EP1 (mu=1) stays VpuStreaming (silicon: 0.838ms < 0.995ms)");
+      }
       mxl.num_tokens = 128u;
       const auto mxl128 = MoePlan::plan(mxl);
       CHECK(mxl128.resolved_mode == MoeExecMode::HybridMme && mxl128.uses_split_sram &&
