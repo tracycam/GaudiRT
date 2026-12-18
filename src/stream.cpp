@@ -3647,7 +3647,8 @@ void Stream::launch(const GraphExec& exec) {
     sc.resolved_comms.resize(nsteps);
     sc.step_long_so.resize(nsteps);
     sc.step_comm_ev.resize(nsteps);
-    sc.step_inbox_comm_idx.resize(nsteps);
+    sc.inbox_consumer_head.resize(nsteps, -1);
+    sc.inbox_consumer_next.resize(nsteps, -1);
     sc.step_submit_idx.resize(nsteps);
   }
   struct ScratchGuard {
@@ -3738,6 +3739,16 @@ void Stream::launch(const GraphExec& exec) {
           std::move(comm_sp), sa, ra};
     }
   }
+  // Canonical pointer order for all multi-Comm flush / fault_domain / step-lock acquisitions
+  // (prevents AB-BA deadlock when two threads launch overlapping Comm sets in opposite order).
+  if (num_unique_comms > 1u) {
+    std::sort(unique_comms.begin(),
+              unique_comms.begin() + static_cast<std::ptrdiff_t>(num_unique_comms),
+              [](const std::shared_ptr<Comm::Impl>& a,
+                 const std::shared_ptr<Comm::Impl>& b) noexcept {
+                return a.get() < b.get();
+              });
+  }
 
   struct CompositeFlushCtx {
     Stream::Impl* compute_impl;
@@ -3806,11 +3817,61 @@ void Stream::launch(const GraphExec& exec) {
   // zero per-segment doorbells and zero artificial host blocking (submitted once at exit!).
   auto& step_long_so = sc.step_long_so;
   auto& step_comm_ev = sc.step_comm_ev;
-  auto& step_inbox_comm_idx = sc.step_inbox_comm_idx;
+  auto& inbox_consumer_head = sc.inbox_consumer_head;
+  auto& inbox_consumer_next = sc.inbox_consumer_next;
   auto& step_submit_idx = sc.step_submit_idx;
   std::fill(step_long_so.begin(), step_long_so.end(), detail::LongSoRef{});
-  std::fill(step_inbox_comm_idx.begin(), step_inbox_comm_idx.end(), -1);
+  std::fill(inbox_consumer_head.begin(), inbox_consumer_head.end(), -1);
+  std::fill(inbox_consumer_next.begin(), inbox_consumer_next.end(), -1);
   std::fill(step_submit_idx.begin(), step_submit_idx.end(), -1);
+
+  auto record_inbox_consumers = [&](size_t step_idx) {
+    for (int32_t ci = inbox_consumer_head[step_idx]; ci >= 0;
+         ci = inbox_consumer_next[static_cast<size_t>(ci)]) {
+      CommInternalAccess::record_inbox_consumer_lso(
+          resolved_comms[static_cast<size_t>(ci)].comm_sp, step_long_so[step_idx]);
+    }
+  };
+  auto attach_inbox_consumer = [&](size_t comm_step_idx) noexcept {
+    for (size_t j = comm_step_idx + 1u; j < nsteps; ++j) {
+      if (ex.steps[j].kind != GraphStep::Kind::Compute &&
+          ex.steps[j].kind != GraphStep::Kind::StaticPredCompute) {
+        continue;
+      }
+      inbox_consumer_next[comm_step_idx] = inbox_consumer_head[j];
+      inbox_consumer_head[j] = static_cast<int32_t>(comm_step_idx);
+      break;
+    }
+  };
+  // When a composite graph spans >= 2 distinct Comms, enqueue_* may call
+  // CompositeFlushCtx::flush() while holding its own comm_mu. Locking all sorted
+  // `unique_comms` for the duration of each CommLaunch step (never across Compute steps)
+  // enforces strict ascending pointer order with zero overhead for single-Comm graphs.
+  struct ScopedMultiCommLock {
+    const std::shared_ptr<Comm::Impl>* comms = nullptr;
+    size_t locked = 0u;
+    ScopedMultiCommLock(const std::shared_ptr<Comm::Impl>* c, size_t n) : comms(c) {
+      if (n <= 1u) return;
+      try {
+        for (size_t k = 0u; k < n; ++k) {
+          CommInternalAccess::lock_comm_mu(comms[k]);
+          ++locked;
+        }
+      } catch (...) {
+        unlock_all();
+        throw;
+      }
+    }
+    void unlock_all() noexcept {
+      while (locked > 0u) {
+        --locked;
+        CommInternalAccess::unlock_comm_mu(comms[locked]);
+      }
+    }
+    ~ScopedMultiCommLock() noexcept { unlock_all(); }
+    ScopedMultiCommLock(const ScopedMultiCommLock&) = delete;
+    ScopedMultiCommLock& operator=(const ScopedMultiCommLock&) = delete;
+  };
 
   const uint64_t replay_token_base =
       (reinterpret_cast<uintptr_t>(&ex) ^ (static_cast<uint64_t>(nsteps) << 32)) << 16;
@@ -3832,11 +3893,7 @@ void Stream::launch(const GraphExec& exec) {
             &step.compute_seg->work);
       }
       step_long_so[i] = s.current_long_so();
-      if (step_inbox_comm_idx[i] >= 0) {
-        const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
-        CommInternalAccess::record_inbox_consumer_lso(
-            resolved_comms[ci].comm_sp, step_long_so[i]);
-      }
+      record_inbox_consumers(i);
     } else if (step.kind == GraphStep::Kind::StaticPredCompute) {
       int32_t sidx = -1;
       s.dispatch_static_pred_seg(*step.static_pred_seg, exec_sp, {}, {},
@@ -3845,12 +3902,9 @@ void Stream::launch(const GraphExec& exec) {
                                  static_cast<int32_t>(i), &sidx);
       step_submit_idx[i] = sidx;
       step_long_so[i] = s.current_long_so();
-      if (step_inbox_comm_idx[i] >= 0) {
-        const size_t ci = static_cast<size_t>(step_inbox_comm_idx[i]);
-        CommInternalAccess::record_inbox_consumer_lso(
-            resolved_comms[ci].comm_sp, step_long_so[i]);
-      }
+      record_inbox_consumers(i);
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
+      ScopedMultiCommLock multi_comm_lk(unique_comms.data(), num_unique_comms);
       detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
       for (int32_t w : step.comm_step.wait_steps) {
@@ -3873,14 +3927,7 @@ void Stream::launch(const GraphExec& exec) {
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
             /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
-        for (size_t j = i + 1u; j < nsteps; ++j) {
-          if (ex.steps[j].kind != GraphStep::Kind::Compute &&
-              ex.steps[j].kind != GraphStep::Kind::StaticPredCompute) {
-            continue;
-          }
-          step_inbox_comm_idx[j] = static_cast<int32_t>(i);
-          break;
-        }
+        attach_inbox_consumer(i);
       } else if (step.comm_step.use_small_broadcast) {
         ev_comm = CommInternalAccess::enqueue_small_broadcast_async(
             resolved_comms[i].comm_sp,
@@ -3889,13 +3936,8 @@ void Stream::launch(const GraphExec& exec) {
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
             /*submit_now=*/false, &CompositeFlushCtx::callback, &flush_ctx);
-        for (size_t j = i + 1u; j < nsteps; ++j) {
-          if (ex.steps[j].kind != GraphStep::Kind::Compute &&
-              ex.steps[j].kind != GraphStep::Kind::StaticPredCompute) {
-            continue;
-          }
-          step_inbox_comm_idx[j] = static_cast<int32_t>(i);
-          break;
+        if (CommInternalAccess::comm_rank(resolved_comms[i].comm_sp) != step.comm_step.root) {
+          attach_inbox_consumer(i);
         }
       } else if (is_variable_comm_op(step.comm_step.kind)) {
         const bool is_patched_comm =

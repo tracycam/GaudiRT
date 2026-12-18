@@ -2464,7 +2464,11 @@ struct Comm::Impl {
       emit_small_inbox_reduce_tpc(
           stream, send, recv, count, is_canonical_inplace, SrfArg(slot_base));
       StreamInternalAccess::flush_eager_batch(stream);
-      prev_inbox_consumer_lso = StreamInternalAccess::current_long_so(stream);
+      const detail::LongSoRef consumer_lso = StreamInternalAccess::current_long_so(stream);
+      {
+        std::lock_guard<std::recursive_mutex> lk(comm_mu);
+        prev_inbox_consumer_lso = consumer_lso;
+      }
       return;
     }
 
@@ -2486,7 +2490,11 @@ struct Comm::Impl {
         }
         stream.edma_copy(recv, AddrRef(inbox_buf.dev_addr + row_off), send_bytes);
         StreamInternalAccess::flush_eager_batch(stream);
-        prev_inbox_consumer_lso = StreamInternalAccess::current_long_so(stream);
+        const detail::LongSoRef consumer_lso = StreamInternalAccess::current_long_so(stream);
+        {
+          std::lock_guard<std::recursive_mutex> lk(comm_mu);
+          prev_inbox_consumer_lso = consumer_lso;
+        }
       } else {
         if (comm_ref.valid()) {
           StreamInternalAccess::ensure_ccb_space(stream, 512u);
@@ -4057,9 +4065,22 @@ void CommInternalAccess::fault_comm_stream(const std::shared_ptr<Comm::Impl>& im
   }
 }
 
+void CommInternalAccess::lock_comm_mu(const std::shared_ptr<Comm::Impl>& impl) {
+  if (impl) impl->comm_mu.lock();
+}
+
+void CommInternalAccess::unlock_comm_mu(const std::shared_ptr<Comm::Impl>& impl) noexcept {
+  if (impl) impl->comm_mu.unlock();
+}
+
+uint32_t CommInternalAccess::comm_rank(const std::shared_ptr<Comm::Impl>& impl) noexcept {
+  return impl ? impl->rank : 0u;
+}
+
 void CommInternalAccess::record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                                    const detail::LongSoRef& lso) {
-  if (lso.valid()) {
+  if (impl && lso.valid()) {
+    std::lock_guard<std::recursive_mutex> lk(impl->comm_mu);
     impl->prev_inbox_consumer_lso = lso;
   }
 }
@@ -4335,6 +4356,11 @@ void Comm::register_buffer(uint64_t dev_addr, size_t bytes) {
 
 void Comm::unregister_buffer(uint64_t dev_addr) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  std::lock_guard<std::recursive_mutex> lk(impl_->comm_mu);
+  if (StreamInternalAccess::comm_attached_graph_id(impl_->comm_stream) != 0u) {
+    throw std::logic_error(
+        "Comm::unregister_buffer: cannot unregister while Comm::stream() is attached to an active capture");
+  }
   // Drain in-flight collectives so no remote NIC can still reference this mapping.
   impl_->comm_stream.sync();
   impl_->reap_completed_rounds();

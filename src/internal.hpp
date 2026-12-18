@@ -388,6 +388,9 @@ struct CommInternalAccess {
   static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
   static bool comm_stream_dirty_or_faulted(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept;
+  static void lock_comm_mu(const std::shared_ptr<Comm::Impl>& impl);
+  static void unlock_comm_mu(const std::shared_ptr<Comm::Impl>& impl) noexcept;
+  static uint32_t comm_rank(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
   static void validate_comm_v_step_addrs(const std::shared_ptr<Comm::Impl>& impl,
@@ -822,7 +825,10 @@ struct GraphExec::Impl {
     std::vector<ResolvedComm> resolved_comms;
     std::vector<detail::LongSoRef> step_long_so;
     std::vector<Event> step_comm_ev;
-    std::vector<int32_t> step_inbox_comm_idx;
+    // Intrusive per-step singly-linked list of CommLaunch indices whose inbox is consumed by step j
+    // (each CommLaunch attaches to at most one Compute step -> 0 heap allocs per launch).
+    std::vector<int32_t> inbox_consumer_head;
+    std::vector<int32_t> inbox_consumer_next;
     std::vector<int32_t> step_submit_idx;
   };
   std::vector<GraphStep> steps;
