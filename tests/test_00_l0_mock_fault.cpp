@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real-production LD_PRELOAD fault-injection suite covering L0 & C-ABI contract
-// counterexamples CE1-CE10 against the UNMODIFIED libgaudirt.so and libgaudirt_c.so
+// counterexamples CE1-CE11 against the UNMODIFIED libgaudirt.so and libgaudirt_c.so
 // (zero test-only production branches).
 // Run via CTest with LD_PRELOAD=$<TARGET_FILE:gaudirt_test_mock_scal>.
 #include "gaudirt/c_api.h"
@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -1243,6 +1244,99 @@ int main() {
                 static_cast<long long>(elapsed_ms), max_descs, exp_chunks);
   }
 
-  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 10 COUNTEREXAMPLES) ===\n");
+  // =========================================================================
+  // CE11: Step 2 G4/G5 invariants (S4, S6 0-alloc, N4 set_addr wraparound, S11 sync-in-capture).
+  // =========================================================================
+  {
+    api.reset();
+    auto dev = Device::open(kFakeMod);
+    auto st = dev->create_stream(StreamKind::Compute, 0u);
+    auto buf_a = dev->alloc_hbm(4096u, 256u);
+    auto buf_b = dev->alloc_hbm(4096u, 256u);
+
+    // S4: failed add_gemm (bad dim M=0) must not mutate predicate slot alignment / required flag.
+    {
+      Graph g;
+      auto p_pred = g.param_addr();  // unbound
+      GemmParams bad{};
+      bad.M = 0; bad.N = 16; bad.K = 16;
+      bad.dtype_in = DType::BF16; bad.dtype_out = DType::BF16;
+      bad.addr_a = buf_a.addr(); bad.addr_b = buf_a.addr(); bad.addr_c = buf_b.addr();
+      bad.predicate = PredicateRef(p_pred, 3u, 4u);
+      CHECK(throws_any([&] { g.add_gemm(bad); }));
+      // Record a valid EDMA copy and compile; leaving p_pred unbound MUST succeed (not required!).
+      g.add_edma_copy(buf_b.addr(), buf_a.addr(), 256u);
+      auto ex = g.compile(*dev);
+      ex.launch(st);
+      st.sync();
+    }
+
+    // S6: extra_addr_bounds resolves to 0 -> compile() throws with ZERO new HBM allocs / PDMAs.
+    {
+      Graph g;
+      auto p = g.param_addr(0x100ull);
+      g.require_disjoint(p + (-0x100), 16u, buf_a.addr(), 16u);
+      g.add_edma_copy(buf_b.addr(), buf_a.addr(), 256u);
+      const uint32_t a0 = ctrl->alloc_buf_calls;
+      const uint32_t tx0 = ctrl->pdma_tx_submit_calls;
+      bool threw = false;
+      try { (void)g.compile(*dev); } catch (const std::invalid_argument&) { threw = true; }
+      CHECK(threw);
+      CHECK(ctrl->alloc_buf_calls == a0);
+      CHECK(ctrl->pdma_tx_submit_calls == tx0);
+    }
+
+    // N4: require_disjoint 64 B slot -> set_addr(UINT64_MAX - 8) fails fast.
+    {
+      Graph g;
+      auto p = g.param_addr(0x10000ull);
+      g.require_disjoint(p, 64u, buf_a.addr(), 64u);
+      g.add_edma_copy(buf_b.addr(), buf_a.addr(), 256u);
+      auto ex = g.compile(*dev);
+      bool threw = false;
+      try {
+        ex.set_addr(p.slot(), std::numeric_limits<uint64_t>::max() - 8ull);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+
+    // S11: Stream::sync() fails cleanly during active capture without corrupting capture state.
+    {
+      st.begin_capture();
+      bool threw = false;
+      try { st.sync(); } catch (const std::logic_error&) { threw = true; }
+      CHECK(threw);
+      CHECK(st.is_capturing());
+      st.abort_capture();
+      CHECK(!st.is_capturing());
+      st.sync();
+    }
+
+    buf_b = Buffer{};
+    buf_a = Buffer{};
+    { Stream drop = std::move(st); }
+    dev->close();
+    dev.reset();
+
+    // S11 (C-ABI): grt_context_sync() fails cleanly during active capture.
+    {
+      api.reset();
+      grt_context_t* ctx = nullptr;
+      CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx) == GRT_OK);
+      CHECK(grt_capture_begin(ctx) == GRT_OK);
+      CHECK(grt_context_sync(ctx) != GRT_OK);
+      CHECK(grt_context_is_capturing(ctx) == 1);
+      grt_capture_abort(ctx);
+      CHECK(grt_context_sync(ctx) == GRT_OK);
+      uint32_t cs = 0u;
+      CHECK(grt_context_close_v2(ctx, &cs) == GRT_OK);
+      CHECK(cs == GRT_CLOSE_STATE_CLOSED_CLEAN);
+    }
+    std::printf("  PASS [CE11]: Step 2 G4/G5 (S4, S6 0-alloc, N4 wraparound, S11 sync-in-capture)\n");
+  }
+
+  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 11 COUNTEREXAMPLES) ===\n");
   return 0;
 }

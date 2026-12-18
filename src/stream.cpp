@@ -3753,13 +3753,14 @@ void Stream::launch(const GraphExec& exec) {
   }
   // Canonical pointer order for all multi-Comm flush / fault_domain / step-lock acquisitions
   // (prevents AB-BA deadlock when two threads launch overlapping Comm sets in opposite order).
-  if (num_unique_comms > 1u) {
-    std::sort(unique_comms.begin(),
-              unique_comms.begin() + static_cast<std::ptrdiff_t>(num_unique_comms),
-              [](const std::shared_ptr<Comm::Impl>& a,
-                 const std::shared_ptr<Comm::Impl>& b) noexcept {
-                return a.get() < b.get();
-              });
+  for (size_t i = 1u; i < num_unique_comms; ++i) {
+    auto key = std::move(unique_comms[i]);
+    size_t j = i;
+    while (j > 0u && key.get() < unique_comms[j - 1u].get()) {
+      unique_comms[j] = std::move(unique_comms[j - 1u]);
+      --j;
+    }
+    unique_comms[j] = std::move(key);
   }
 
   struct CompositeFlushCtx {
@@ -4354,6 +4355,10 @@ void Stream::wait(const Event& ev) {
 void Stream::sync(uint64_t timeout_us) {
   auto& s = require_live(impl_);
   s.require_healthy("Stream::sync");
+  if (s.capture_graph != nullptr || s.attached_capture_graph_id != 0u) {
+    throw std::logic_error(
+        "Stream::sync(): cannot synchronize a stream while capture is active");
+  }
   s.flush_eager_batch();
   if (s.expected_target > s.completed_target) {
     s.wait_target(s.expected_target, timeout_us);

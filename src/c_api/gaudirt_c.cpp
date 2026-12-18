@@ -1506,6 +1506,10 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
 
   void sync(DeferredReleaseBag& bag) {
     require_open("grt_context_sync");
+    if (stream && stream->is_capturing()) {
+      throw std::logic_error(
+          "grt_context_sync: cannot synchronize while stream capture is active");
+    }
     stream->sync();
     if (h2d_stream) h2d_stream->sync();
     if (d2h_stream) d2h_stream->sync();
