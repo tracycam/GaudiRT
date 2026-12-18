@@ -322,6 +322,9 @@ struct StreamInternalAccess {
   // doorbell submission to a batched composite flush, e.g. Comm submit_now=false).
   static Event record_no_flush(Stream& s);
   static void wait_target(Stream& s, uint64_t target, uint64_t timeout_us = 10'000'000ULL);
+  static void observe_wait_target(const Stream& s, uint64_t target, uint64_t timeout_us = 10'000'000ULL);
+  static void encode_and_submit_obs_barriers(Stream& obs, const detail::LongSoRef* refs,
+                                             size_t n_refs, uint64_t* out_targets);
   static bool poll_target(Stream& s, uint64_t target);
   static detail::LongSoRef current_long_so(const Stream& s);
   static detail::LongSoRef event_long_so(const Event& ev);

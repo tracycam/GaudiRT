@@ -222,7 +222,7 @@ struct Stream::Impl {
   // Lightweight eager Fork-Join profiler attribution state on Comm streams (0 when unused).
   uint64_t eager_prof_fork_seq = 0;
   uint64_t eager_prof_fork_token = 0;
-  uint64_t eager_prof_comm_bytes = 0;
+  std::atomic<uint64_t> eager_prof_comm_bytes{0};
 
   // Pre-allocated intrusive retirement node (allocated once per Stream) so retiring
   // in-flight tickets on drain/submit failure is strictly noexcept and zero-alloc.
@@ -2631,7 +2631,9 @@ Event StreamInternalAccess::record_no_flush(Stream& s) {
     extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
   }
   const uint64_t prof_tok = (si.kind == StreamKind::Comm) ? si.eager_prof_fork_token : 0ull;
-  const uint64_t prof_bytes = (si.kind == StreamKind::Comm) ? si.eager_prof_comm_bytes : 0ull;
+  const uint64_t prof_bytes =
+      (si.kind == StreamKind::Comm) ? si.eager_prof_comm_bytes.load(std::memory_order_relaxed)
+                                    : 0ull;
   return Event(s.impl_, si.completion, si.expected_target,
                si.dev.impl().device_uid,
                lso.sm_base, lso.sm_idx, lso.so_idx,
@@ -2640,6 +2642,66 @@ Event StreamInternalAccess::record_no_flush(Stream& s) {
 
 void StreamInternalAccess::wait_target(Stream& s, uint64_t target, uint64_t timeout_us) {
   require_live(s.impl_).wait_target(target, timeout_us);
+}
+
+void StreamInternalAccess::observe_wait_target(const Stream& s, uint64_t target,
+                                               uint64_t timeout_us) {
+  if (!s.impl_ || target == 0ull) return;
+  s.impl_->observe_wait_target(target, timeout_us);
+}
+
+void StreamInternalAccess::encode_and_submit_obs_barriers(Stream& obs,
+                                                          const detail::LongSoRef* refs,
+                                                          size_t n_refs,
+                                                          uint64_t* out_targets) {
+  if (n_refs == 0u) return;
+  auto& si = require_live(obs.impl_);
+  if (si.kind == StreamKind::Comm) {
+    throw std::logic_error("encode_and_submit_obs_barriers requires a completion-group stream");
+  }
+  si.require_healthy("Stream::encode_and_submit_obs_barriers");
+  if (si.dccm_msg_q_addr == 0u) {
+    throw std::runtime_error(
+        "encode_and_submit_obs_barriers: missing scheduler DCCM message queue address");
+  }
+  if (si.cmd_align < sizeof(sched_arc_cmd_lbw_write_t)) {
+    throw std::logic_error(
+        "encode_and_submit_obs_barriers: cmd_align smaller than LBW write packet");
+  }
+  for (size_t i = 0u; i < n_refs; ++i) {
+    if (!refs[i].valid() || refs[i].sm_idx != 3u || (refs[i].so_idx % 4u) != 0u) {
+      throw std::invalid_argument(
+          "encode_and_submit_obs_barriers: producer Long SO must be 4/8-aligned in SM dcore 3");
+    }
+  }
+  const detail::MonRef lmon = si.ensure_long_mon();
+  const uint64_t wa_addr = si.dev.impl().sync_pool().wa_sob_addr();
+  const uint32_t fence_id = si.hw_wait_fence_id;
+
+  const uint32_t ccb_pi_start = si.pi;
+  Stream::Impl::PendingTicketGuard tguard(
+      si, InflightTicket{0u, 0u, 0u, 0u, 0u, ccb_pi_start, ccb_pi_start, {}, {}, {}});
+  Stream::Impl::CcbTxGuard tx(si);
+  sched_arc_cmd_alloc_barrier_v2_t ab{};
+  ab.opcode = SCHED_COMPUTE_ARC_CMD_ALLOC_BARRIER_V2;
+  ab.comp_group_index = si.cg_info.index_in_scheduler;
+  ab.target_value = si.cg_info.force_order_inc_value;
+  ab.allocate_so_set = 0;
+  ab.rel_so_set = 0;
+  ab.b2b_exec_with_no_fence = 0;
+  ab.num_engine_group_type = 0;
+  for (size_t i = 0u; i < n_refs; ++i) {
+    si.emit_wait_long_so_prepared_noexcept(refs[i], fence_id, lmon, wa_addr);
+    ++si.external_wait_gen;
+    si.push_cmd(&ab, sizeof(ab));
+    si.expected_target += 1u;
+    out_targets[i] = si.expected_target;
+  }
+  const uint64_t final_target = si.expected_target;
+  tguard.finalize_fields(final_target, si.pi);
+  si.submit();
+  tx.commit();
+  tguard.commit(final_target, si.pi);
 }
 
 bool StreamInternalAccess::poll_target(Stream& s, uint64_t target) {
@@ -3022,7 +3084,7 @@ void StreamInternalAccess::profiler_on_eager_comm_join(
 
 void StreamInternalAccess::note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept {
   if (!comm_stream.impl_) return;
-  comm_stream.impl_->eager_prof_comm_bytes += bytes;
+  comm_stream.impl_->eager_prof_comm_bytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 // -----------------------------------------------------------------------------
@@ -4384,7 +4446,7 @@ void Stream::wait(const Event& ev) {
                   (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
                   (++self.eager_prof_fork_seq);
               self.eager_prof_fork_token = tok ? tok : 1ull;
-              self.eager_prof_comm_bytes = 0ull;
+              self.eager_prof_comm_bytes.store(0ull, std::memory_order_relaxed);
               fs->record_fork_latest(self.eager_prof_fork_token, 0ull);
             }
           } else if (self.kind == StreamKind::Compute && src->kind == StreamKind::Comm &&
