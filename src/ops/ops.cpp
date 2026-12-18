@@ -2038,11 +2038,12 @@ void gated_norm_residual(Stream& stream, KernelCache& cache,
 
   const TpcKernel& kern = cache.load_aot("common/gated_norm_residual_bf16");
   const TensorDesc x_desc  = TensorDesc::read(x, DType::BF16, {dim, num_streams, num_tokens});
-  const TensorDesc kv_desc = TensorDesc::read(kv, DType::BF16, {dim, num_streams + 1u, num_tokens});
+  const TensorDesc kv_base = TensorDesc::read(kv, DType::BF16, {dim, num_streams + 1u, num_tokens});
+  const TensorDesc kv_desc = has_mask ? kv_base.with_dynamic_unknown_bytes() : kv_base;
   const TensorDesc qw_desc = TensorDesc::read(q_weight, DType::BF16, {dim, num_streams});
   const TensorDesc kw_desc = TensorDesc::read(k_weight, DType::BF16, {dim, num_streams});
   const TensorDesc m_desc = !has_mask
-      ? TensorDesc::read(x, DType::INT32, {1u})
+      ? TensorDesc::read(x, DType::INT32, {1u}).with_accessed_bytes(0ull)
       : (mask_ids_are_i64 ? TensorDesc::read(mask_ids, DType::INT32, {2u, num_tokens})
                           : TensorDesc::read(mask_ids, DType::INT32, {num_tokens}));
   const TensorDesc o_desc = TensorDesc::contiguous(
@@ -2843,14 +2844,17 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
         SrfArg(blk.k_len), SrfArg(blk.k_pad), SrfArg(has_slots ? 1u : 0u),
     };
     const uint64_t k_blk_bytes = static_cast<uint64_t>(blk.k_len) * kv_row_bytes;
+    const TensorDesc blk_slots_desc = has_slots
+        ? slots_desc.with_accessed_bytes(static_cast<uint64_t>(blk.k_len) * 4ull)
+        : slots_desc;
     if (!quant_kv) {
-      stream.tpc(k_gather, {k_desc.with_accessed_bytes(k_blk_bytes), slots_desc, kv_out}, lp);
+      stream.tpc(k_gather, {k_desc.with_accessed_bytes(k_blk_bytes), blk_slots_desc, kv_out}, lp);
     } else {
       const uint64_t sc_blk_bytes = static_cast<uint64_t>(blk.k_len) * sc_row_bytes;
       stream.tpc(k_gather,
                  {k_desc.with_accessed_bytes(k_blk_bytes),
                   k_scale_desc.with_accessed_bytes(sc_blk_bytes),
-                  slots_desc, kv_out},
+                  blk_slots_desc, kv_out},
                  lp);
     }
   };
@@ -3144,7 +3148,7 @@ void kv_store_rows(Stream& stream, KernelCache& cache,
   const TensorDesc dst_desc = TensorDesc::read_write(
       dst_data, kv_format_data_dtype(kv_format),
       {kv_format_data_dim0(kv_format, head_dim), max_slots})
-      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * dst_row_bytes);
+      .with_dynamic_unknown_bytes();
 
   if (!quant_kv) {
     const bool direct_256 =
@@ -3168,7 +3172,7 @@ void kv_store_rows(Stream& stream, KernelCache& cache,
 
   const TensorDesc sc_desc = TensorDesc::read_write(
       dst_scale, DType::UINT8, {head_dim / 32u, max_slots})
-      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * kv_format_scale_row_bytes(kv_format, head_dim));
+      .with_dynamic_unknown_bytes();
   const KvStoreClPlan cl =
       plan_kv_store_cl_partition(stream, kv_format, head_dim, {dst_data, dst_scale});
   TpcLaunchParams lp{};
@@ -3224,7 +3228,7 @@ void kv_gather_rows(Stream& stream, KernelCache& cache,
   const TensorDesc src_desc = TensorDesc::read(
       src_data, kv_format_data_dtype(kv_format),
       {kv_format_data_dim0(kv_format, head_dim), max_slots})
-      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * src_row_bytes);
+      .with_dynamic_unknown_bytes();
   const TensorDesc slot_desc = TensorDesc::read(slots, DType::INT32, {num_tokens});
   const TensorDesc dst_desc = TensorDesc::write(dst, DType::BF16, {head_dim, num_tokens});
 
@@ -3236,7 +3240,7 @@ void kv_gather_rows(Stream& stream, KernelCache& cache,
   }
   const TensorDesc sc_desc = TensorDesc::read(
       src_scale, DType::UINT8, {head_dim / 32u, max_slots})
-      .with_accessed_bytes(static_cast<uint64_t>(num_tokens) * kv_format_scale_row_bytes(kv_format, head_dim));
+      .with_dynamic_unknown_bytes();
   stream.tpc(kern, {src_desc, sc_desc, slot_desc, dst_desc}, lp);
 }
 
@@ -3304,14 +3308,15 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
     lp.srfs = {SrfArg(is_hnd ? page_size : 0u),
                SrfArg((is_hnd && logical_slots) ? 1 : 0),
                SrfArg(hnd_page_shift)};
+    (void)kv_write_bytes;
     const TensorDesc k_desc = (is_hnd
         ? TensorDesc::read_write(k_cache, DType::BF16, {head_dim, total_rows})
         : TensorDesc::read_write(k_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
-        .with_accessed_bytes(kv_write_bytes);
+        .with_dynamic_unknown_bytes();
     const TensorDesc v_desc = (is_hnd
         ? TensorDesc::read_write(v_cache, DType::BF16, {head_dim, total_rows})
         : TensorDesc::read_write(v_cache, DType::BF16, {head_dim, num_kv_heads, max_slots}))
-        .with_accessed_bytes(kv_write_bytes);
+        .with_dynamic_unknown_bytes();
     stream.tpc(kern,
                {key_desc,
                 val_desc,
@@ -3324,16 +3329,15 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
 
   const DType kv_dt = kv_format_data_dtype(kv_format);
   const uint32_t kv_d0 = kv_format_data_dim0(kv_format, head_dim);
-  const uint64_t sc_write_bytes =
-      static_cast<uint64_t>(num_tokens) * num_kv_heads * kv_format_scale_row_bytes(kv_format, head_dim);
+  (void)kv_write_bytes;
   const TensorDesc k_desc = TensorDesc::read_write(k_cache, kv_dt, {kv_d0, total_rows})
-      .with_accessed_bytes(kv_write_bytes);
+      .with_dynamic_unknown_bytes();
   const TensorDesc v_desc = TensorDesc::read_write(v_cache, kv_dt, {kv_d0, total_rows})
-      .with_accessed_bytes(kv_write_bytes);
+      .with_dynamic_unknown_bytes();
   const TensorDesc ks_desc = TensorDesc::read_write(k_scale_cache, DType::UINT8, {head_dim / 32u, total_rows})
-      .with_accessed_bytes(sc_write_bytes);
+      .with_dynamic_unknown_bytes();
   const TensorDesc vs_desc = TensorDesc::read_write(v_scale_cache, DType::UINT8, {head_dim / 32u, total_rows})
-      .with_accessed_bytes(sc_write_bytes);
+      .with_dynamic_unknown_bytes();
 
   const KvStoreClPlan cl = plan_kv_store_cl_partition(
       stream, kv_format, head_dim, {k_cache, v_cache, k_scale_cache, v_scale_cache});
@@ -3729,6 +3733,7 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
       : TensorDesc::read(final_uniform, DType::FP32, {1u, batch_size}).with_accessed_bytes(0ull);
   const TensorDesc draft_td = has_draft
       ? TensorDesc::read(draft_probs, DType::FP32, {vocab_size, draft_cols, batch_size})
+            .with_dynamic_unknown_bytes()
       : TensorDesc::read(target_probs, DType::FP32, {1u, 1u, batch_size}).with_accessed_bytes(0ull);
   stream.tpc(kern,
              {TensorDesc::read(candidates, DType::INT32, {num_verify_tokens, batch_size}),
@@ -3737,7 +3742,8 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
               TensorDesc::read(retrieve_next_sib, DType::INT32, {num_verify_tokens, batch_size}),
               uniform_td,
               TensorDesc::read(final_uniform, DType::FP32, {batch_size}),
-              TensorDesc::read(target_probs, DType::FP32, {vocab_size, num_verify_tokens, batch_size}),
+              TensorDesc::read(target_probs, DType::FP32, {vocab_size, num_verify_tokens, batch_size})
+                  .with_dynamic_unknown_bytes(),
               draft_td,
               TensorDesc::write(out_predicts, DType::INT32, {static_cast<uint32_t>(total_pred)}),
               TensorDesc::write(out_accept_index, DType::INT32, {max_accept, batch_size}),
@@ -5368,12 +5374,14 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
       SrfArg(check_oob ? 1u : 0u),
   };
 
-  const uint64_t dst_accessed = std::min<uint64_t>(dst_bytes, 2ull * src_bytes);
+  // True RMW traffic depends on runtime duplicate/distinct index distribution.
+  (void)dst_bytes;
+  (void)src_bytes;
   const TensorDesc dst_desc = data_is_i64
       ? TensorDesc::read_write(dst, DType::INT32, {2u, inner, dst_dim, outer})
-            .with_accessed_bytes(dst_accessed)
+            .with_dynamic_unknown_bytes()
       : TensorDesc::read_write(dst, data_dtype, {inner, dst_dim, outer})
-            .with_accessed_bytes(dst_accessed);
+            .with_dynamic_unknown_bytes();
   const TensorDesc idx_desc = idx_is_i64
       ? TensorDesc::read(indices, DType::INT32, {2u, inner, src_dim, outer})
       : TensorDesc::read(indices, DType::INT32, {inner, src_dim, outer});

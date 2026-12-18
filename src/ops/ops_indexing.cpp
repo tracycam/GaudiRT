@@ -109,13 +109,16 @@ void row_gather(Stream& stream, KernelCache& cache,
   stream.require_disjoint(out, static_cast<size_t>(out_bytes),
                           indices, static_cast<size_t>(idx_bytes));
 
-  const TensorDesc src_desc = TensorDesc::read(
-      src, dtype, {static_cast<uint32_t>(eff_src_stride), num_src_rows})
-      .with_accessed_bytes(out_bytes);
+  const TensorDesc src_base = TensorDesc::read(
+      src, dtype, {static_cast<uint32_t>(eff_src_stride), num_src_rows});
+  const TensorDesc src_desc = skip_negative
+      ? src_base.with_dynamic_unknown_bytes()
+      : src_base.with_accessed_bytes(out_bytes);
   const TensorDesc idx_desc = make_indices_1d_desc(indices, num_out_rows, indices_are_i64);
-  const TensorDesc out_desc = TensorDesc::contiguous(
+  const TensorDesc out_base = TensorDesc::contiguous(
       out, dtype, skip_negative ? Access::ReadWrite : Access::Write,
       {row_elems, num_out_rows});
+  const TensorDesc out_desc = skip_negative ? out_base.with_dynamic_unknown_bytes() : out_base;
 
   const bool check_oob = has_addr(oob_flag);
   const TensorDesc oob_desc =
@@ -211,13 +214,12 @@ size_t row_span_scatter_i32(Stream& stream, KernelCache& cache, SramArena& sram,
     i32_binary(stream, cache, ends, starts, offsets, spans, Int32BinaryOp::Sub);
     cumsum_last_dim(stream, cache, offsets, offsets, 1u, spans, dt, true);
     stream.tpc(kernel, {
-        TensorDesc::read(src, dt, {count * src_words}),
+        TensorDesc::read(src, dt, {count * src_words}).with_dynamic_unknown_bytes(),
         TensorDesc::read(rows, dt, {spans * row_words}),
         TensorDesc::read(starts, dt, {spans}),
         TensorDesc::read(ends, dt, {spans}),
         TensorDesc::read(offsets, dt, {spans}),
-        TensorDesc::read_write(dst, dt, {width, height})
-            .with_accessed_bytes(static_cast<uint64_t>(count) * 4ull)}, lp);
+        TensorDesc::read_write(dst, dt, {width, height}).with_dynamic_unknown_bytes()}, lp);
   });
   return workspace.bytes();
 }

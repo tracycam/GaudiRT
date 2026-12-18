@@ -331,7 +331,7 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
     lp.srfs = {SrfArg(hb_per_tile), SrfArg(res_mode), SrfArg(K)};
     const TensorDesc res_desc = (res_mode == 2u)
         ? TensorDesc::read(residual, cfg.out_dtype, {H, T})
-        : TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u});
+        : TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
     const TensorDesc out_desc = (res_mode == 1u)
         ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
         : TensorDesc::write(out, cfg.out_dtype, {H, T});
@@ -919,11 +919,11 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
       lp.srfs.push_back(SrfArg(res_mode));
       const TensorDesc acc_desc = is_first
-          ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u})
+          ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull)
           : TensorDesc::read(ws_out_acc, DType::FP32, {H, T});
       const TensorDesc res_desc = (res_mode == 2u)
           ? TensorDesc::read(residual, cfg.out_dtype, {H, T})
-          : TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u});
+          : TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
       const TensorDesc out_desc = (res_mode == 1u)
           ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
           : TensorDesc::write(out, cfg.out_dtype, {H, T});
@@ -1027,7 +1027,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     stream.tpc(k_acc,
                {TensorDesc::read(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs}),
                 TensorDesc::read(ws_pair_map, DType::INT32, {pair_stride, T}),
-                TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u}),
+                TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull),
                 TensorDesc::read_write(out, cfg.out_dtype, {H, T})},
                lp);
   }

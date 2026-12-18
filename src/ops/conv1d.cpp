@@ -102,7 +102,7 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
                                       : "conv1d/causal_conv1d_prefill_wf32");
   const TensorDesc bias_desc = has_bias
       ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
-      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u});
+      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u}).with_accessed_bytes(0ull);
 
   TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
   lp.srfs = {
@@ -119,8 +119,7 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
               TensorDesc::read(has_initial_state, DType::INT32, {batch_size}),
               TensorDesc::read_write(conv_state, DType::BF16,
                                      {cfg.dim, cfg.state_len, cfg.num_slots})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
-                                       cfg.dim * 2ull * 2ull),
+                  .with_dynamic_unknown_bytes(),
               TensorDesc::write(out, DType::BF16, {cfg.dim, num_tokens})},
              lp);
 }
@@ -171,7 +170,7 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
                                       : "conv1d/causal_conv1d_update_wf32");
   const TensorDesc bias_desc = has_bias
       ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
-      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u});
+      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u}).with_accessed_bytes(0ull);
 
   TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
   lp.srfs = {
@@ -186,8 +185,7 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
               TensorDesc::read(state_indices, DType::INT32, {batch_size}),
               TensorDesc::read_write(conv_state, DType::BF16,
                                      {cfg.dim, cfg.state_len, cfg.num_slots})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
-                                       cfg.dim * 2ull * 2ull),
+                  .with_dynamic_unknown_bytes(),
               TensorDesc::write(out, DType::BF16, {cfg.dim, batch_size})},
              lp);
 }
@@ -259,12 +257,13 @@ void causal_conv1d_verify(Stream& stream, KernelCache& cache,
                                       : "conv1d/causal_conv1d_verify_wf32");
   const TensorDesc bias_desc = has_bias
       ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
-      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u});
+      : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc par_desc = has_parent
       ? TensorDesc::read(parent_idx, DType::INT32, {draft_tokens, batch_size})
-      : TensorDesc::read(state_indices, DType::INT32, {1u, 1u});
+      : TensorDesc::read(state_indices, DType::INT32, {1u, 1u}).with_accessed_bytes(0ull);
   const TensorDesc inter_desc =
-      TensorDesc::write(inter_conv, DType::BF16, {cfg.dim, cfg.state_len, inter_flat});
+      TensorDesc::write(inter_conv, DType::BF16, {cfg.dim, cfg.state_len, inter_flat})
+          .with_dynamic_unknown_bytes();
 
   TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
   lp.srfs = {
@@ -281,8 +280,7 @@ void causal_conv1d_verify(Stream& stream, KernelCache& cache,
               TensorDesc::read(state_indices, DType::INT32, {batch_size}),
               TensorDesc::read(conv_state, DType::BF16,
                                {cfg.dim, cfg.state_len, cfg.num_slots})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch_size) * cfg.state_len *
-                                       cfg.dim * 2ull),
+                  .with_dynamic_unknown_bytes(),
               inter_desc,
               TensorDesc::write(out, DType::BF16, {cfg.dim, num_tokens}),
               par_desc},
