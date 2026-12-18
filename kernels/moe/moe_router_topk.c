@@ -6,10 +6,14 @@
 void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor topk_ids,
 #ifdef MOE_TOPK_FUSE_GROUP_T1
           tensor group_meta, tensor pair_map,
+#else
+          tensor valid_rows_buf,
 #endif
           int top_k, int scoring_mode, int renormalize, int has_bias, float routed_scale
 #ifdef MOE_TOPK_FUSE_GROUP_T1
           , int local_begin, int local_experts
+#else
+          , int valid_rows_mode
 #endif
           ) {
   const int num_experts = get_dim_size(logits, 0);
@@ -18,6 +22,23 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
   const int64 lane = (int64)read_lane_id_4b_b();
   const float neg_inf = -1.0f / 0.0f;
+  const char out_cnt = (char)(top_k - 1);
+#ifndef MOE_TOPK_FUSE_GROUP_T1
+  int eff_rows = rows;
+  if (valid_rows_mode != 0) {
+    const int lo = s_i32_ld_g(gen_addr((int5){0, 0, 0, 0, 0}, valid_rows_buf));
+    if (valid_rows_mode == 1) {
+      eff_rows = s_i32_max(0, s_i32_min(rows, lo));
+    } else {
+      const int hi = s_i32_ld_g(gen_addr((int5){1, 0, 0, 0, 0}, valid_rows_buf));
+      if (hi < 0) {
+        eff_rows = 0;
+      } else if (hi == 0 && lo >= 0 && lo < rows) {
+        eff_rows = lo;
+      }
+    }
+  }
+#endif
 
   // Pure-VPU state in VLM (0 SFUs -> max 16 KiB frame used for E<=2048).
   float64 choice_vlm[32];
@@ -33,10 +54,16 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
       choice_vlm[2] = v_f32_ld_tnsr_b((int5){128, 0, 0, 0, 0}, correction_bias);
       choice_vlm[3] = v_f32_ld_tnsr_b((int5){192, 0, 0, 0, 0}, correction_bias);
     }
-    const char out_cnt = (char)(top_k - 1);
-
     for (int row = begin[0]; row < end[0]; ++row) {
       if (row >= rows) continue;
+#ifndef MOE_TOPK_FUSE_GROUP_T1
+      if (row >= eff_rows) {
+        int5 out_pos = {0, row, 0, 0, 0};
+        v_f32_st_tnsr_partial(out_pos, topk_weights, (float64)0.0f, out_cnt, 0);
+        v_i32_st_tnsr_partial(out_pos, topk_ids, (int64)(-1), out_cnt, 0);
+        continue;
+      }
+#endif
       for (int c = 0; c < 4; ++c) {
         int5 pos = {c * 64, row, 0, 0, 0};
 #ifdef MOE_TOPK_BF16
@@ -134,6 +161,14 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
 
   for (int row = begin[0]; row < end[0]; ++row) {
     if (row >= rows) continue;
+#ifndef MOE_TOPK_FUSE_GROUP_T1
+    if (row >= eff_rows) {
+      int5 out_pos = {0, row, 0, 0, 0};
+      v_f32_st_tnsr_partial(out_pos, topk_weights, (float64)0.0f, out_cnt, 0);
+      v_i32_st_tnsr_partial(out_pos, topk_ids, (int64)(-1), out_cnt, 0);
+      continue;
+    }
+#endif
 
     if (scoring_mode == 0) {
       // Softmax scoring: pass 1 finds row max and caches raw logits in weight_vlm.
@@ -279,7 +314,6 @@ void main(tensor logits, tensor correction_bias, tensor topk_weights, tensor top
     }
 
     int5 out_pos = {0, row, 0, 0, 0};
-    const char out_cnt = (char)(top_k - 1);
     v_f32_st_tnsr_partial(out_pos, topk_weights, out_w, out_cnt, 0);
     v_i32_st_tnsr_partial(out_pos, topk_ids, out_id, out_cnt, 0);
 #ifdef MOE_TOPK_FUSE_GROUP_T1

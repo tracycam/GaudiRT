@@ -1041,6 +1041,25 @@ int32_t grt_op_moe_router_topk(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_moe_router_topk_masked(grt_context_t* ctx,
+                                      grt_addr_t logits, grt_addr_t correction_bias,
+                                      grt_addr_t out_weights, grt_addr_t out_ids,
+                                      uint32_t rows, uint32_t num_experts, uint32_t top_k,
+                                      uint32_t scoring_mode, uint32_t renormalize,
+                                      float routed_scale, uint32_t logits_dtype,
+                                      grt_addr_t valid_rows, uint32_t valid_rows_is_i64) {
+  GRT_OP_TRY(ctx, "grt_op_moe_router_topk_masked")
+  gaudirt::ops::moe_router_topk(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(logits), to_addr_ref(correction_bias),
+      to_addr_ref(out_weights), to_addr_ref(out_ids),
+      rows, num_experts, top_k,
+      static_cast<gaudirt::ops::MoeScoringMode>(scoring_mode),
+      renormalize != 0u, routed_scale, to_dtype(logits_dtype),
+      to_addr_ref(valid_rows), valid_rows_is_i64 != 0u);
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
                                   const grt_moe_config_t* cfg,
                                   grt_addr_t x_bf16,

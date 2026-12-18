@@ -32,7 +32,9 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
                      MoeScoringMode scoring_mode,
                      bool renormalize,
                      float routed_scale,
-                     DType logits_dtype) {
+                     DType logits_dtype,
+                     AddrRef valid_rows,
+                     bool valid_rows_is_i64) {
   check_tpc_dim_i32(rows, "moe_router_topk", "rows");
   if (num_experts == 0u || num_experts > 2048u) {
     throw std::invalid_argument("moe_router_topk: num_experts must be in [1, 2048]");
@@ -51,11 +53,16 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
   }
 
   const bool has_bias = has_addr(correction_bias);
+  const bool has_valid_rows = has_addr(valid_rows);
+  const uint32_t valid_rows_mode = has_valid_rows ? (valid_rows_is_i64 ? 2u : 1u) : 0u;
   const TpcKernel& kern = cache.load_aot(
       logits_dtype == DType::BF16 ? "moe/moe_router_topk_bf16"
                                   : "moe/moe_router_topk_f32");
   const TensorDesc bias_desc = has_bias
       ? TensorDesc::read(correction_bias, DType::FP32, {num_experts})
+      : TensorDesc::read(logits, logits_dtype, {1u});
+  const TensorDesc valid_rows_desc = has_valid_rows
+      ? TensorDesc::read(valid_rows, DType::INT32, {valid_rows_is_i64 ? 2u : 1u})
       : TensorDesc::read(logits, logits_dtype, {1u});
 
   const TensorDesc out_w_desc = TensorDesc::write(out_weights, DType::FP32, {top_k, rows});
@@ -73,12 +80,14 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
       SrfArg(renormalize ? 1u : 0u),
       SrfArg(has_bias ? 1u : 0u),
       SrfArg::f32(routed_scale),
+      SrfArg(valid_rows_mode),
   };
   stream.tpc(kern,
              {TensorDesc::read(logits, logits_dtype, {num_experts, rows}),
               bias_desc,
               out_w_desc,
-              out_id_desc},
+              out_id_desc,
+              valid_rows_desc},
              lp);
 }
 

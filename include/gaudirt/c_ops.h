@@ -617,6 +617,14 @@ int32_t grt_op_moe_router_topk(grt_context_t* ctx,
                                uint32_t scoring_mode, uint32_t renormalize,
                                float routed_scale, uint32_t logits_dtype);
 
+int32_t grt_op_moe_router_topk_masked(grt_context_t* ctx,
+                                      grt_addr_t logits, grt_addr_t correction_bias,
+                                      grt_addr_t out_weights, grt_addr_t out_ids,
+                                      uint32_t rows, uint32_t num_experts, uint32_t top_k,
+                                      uint32_t scoring_mode, uint32_t renormalize,
+                                      float routed_scale, uint32_t logits_dtype,
+                                      grt_addr_t valid_rows, uint32_t valid_rows_is_i64);
+
 int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
                                   const grt_moe_config_t* cfg,
                                   grt_addr_t x_bf16,

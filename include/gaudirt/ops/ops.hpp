@@ -1205,6 +1205,8 @@ size_t fp8_mlp_sram(Stream& stream, KernelCache& cache, SramArena& sram,
 //   correction_bias : [num_experts] FP32 (pass AddrRef{} if unused)
 //   out_weights     : [rows, top_k] FP32
 //   out_ids         : [rows, top_k] INT32
+//   valid_rows      : optional device scalar ({1} INT32 or INT64) masking rows >= *valid_rows
+//                     to out_ids=-1 and out_weights=0.0f (pass AddrRef{} if unused)
 void moe_router_topk(Stream& stream, KernelCache& cache,
                      AddrRef logits, AddrRef correction_bias,
                      AddrRef out_weights, AddrRef out_ids,
@@ -1212,7 +1214,9 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
                      MoeScoringMode scoring_mode = MoeScoringMode::Softmax,
                      bool renormalize = true,
                      float routed_scale = 1.0f,
-                     DType logits_dtype = DType::FP32);
+                     DType logits_dtype = DType::FP32,
+                     AddrRef valid_rows = AddrRef{},
+                     bool valid_rows_is_i64 = false);
 
 // Routed Experts (group_pairs -> stream_up_act -> stream_down_acc -> group_acc):
 // Uses 48 MiB on-chip SRAM automatically when `plan.workspace_bytes` fits in remaining
