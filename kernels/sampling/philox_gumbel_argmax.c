@@ -34,16 +34,35 @@ static inline uint128 pg_mul32_hi_lo(uint64 a, unsigned int b) {
   const unsigned int blo = b & 0xFFFFu;
   const unsigned int bhi = b >> 16u;
   const uint64 alo = a & 0xFFFFu;
-  const uint64 ahi = a >> 16u;
+  const uint64 ahi = v_u32_shr_b(a, 16u);
   const uint64 p0 = alo * blo;
   const uint64 p1 = alo * bhi;
   const uint64 p2 = ahi * blo;
   const uint64 p3 = ahi * bhi;
-  const uint64 mid = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+  const uint64 mid = v_u32_shr_b(p0, 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
   const uint64 lo = (p0 & 0xFFFFu) | ((mid & 0xFFFFu) << 16u);
-  const uint64 hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
+  const uint64 hi = p3 + v_u32_shr_b(p1, 16u) + v_u32_shr_b(p2, 16u) + v_u32_shr_b(mid, 16u);
   return (uint128){hi, lo};
 }
+
+// Exact 32x32 -> (hi, lo) unsigned multiply on the scalar unit (used for lane-invariant
+// Philox Round 0 pb and Round 1 pa, avoiding both redundant VPU work and tpc-clang's
+// miscompilation of loop-hoisted vector `mul nuw` on splatted scalars).
+#define PG_SMUL32_HI_LO(a_val, b_val, out_hi, out_lo) do { \
+  const unsigned int _a = (unsigned int)(a_val); \
+  const unsigned int _b = (unsigned int)(b_val); \
+  const unsigned int _alo = _a & 0xFFFFu; \
+  const unsigned int _ahi = _a >> 16u; \
+  const unsigned int _blo = _b & 0xFFFFu; \
+  const unsigned int _bhi = _b >> 16u; \
+  const unsigned int _p0 = _alo * _blo; \
+  const unsigned int _p1 = _alo * _bhi; \
+  const unsigned int _p2 = _ahi * _blo; \
+  const unsigned int _p3 = _ahi * _bhi; \
+  const unsigned int _mid = (_p0 >> 16u) + (_p1 & 0xFFFFu) + (_p2 & 0xFFFFu); \
+  (out_lo) = (_p0 & 0xFFFFu) | ((_mid & 0xFFFFu) << 16u); \
+  (out_hi) = _p3 + (_p1 >> 16u) + (_p2 >> 16u) + (_mid >> 16u); \
+} while (0)
 
 // Expand DualGroup k (16 quads) of w across 64 lanes where lane i gets quad 16*k + (i >> 2).
 static inline uint64 pg_expand_dg_quad(uint64 w, int k,
@@ -147,6 +166,10 @@ void main(tensor base_logits, tensor bias, tensor temperatures, tensor offset_bu
   const int total_blocks = (padded > 0) ? ((padded + 255) >> 8) : 0;
   const unsigned int off_lo =
       sample_enabled ? (unsigned int)s_i32_ld_g(gen_addr((int5){0, 0, 0, 0, 0}, offset_buf)) : 0u;
+  unsigned int r0_pb_hi = 0u, r0_pb_lo = 0u;
+  if (do_select && sample_enabled) {
+    PG_SMUL32_HI_LO((unsigned int)step, 0xCD9E8D57u, r0_pb_hi, r0_pb_lo);
+  }
 
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
@@ -158,6 +181,11 @@ void main(tensor base_logits, tensor bias, tensor temperatures, tensor offset_bu
         : 0.0f;
     const int use_philox = (do_select && sample_enabled && temp != 0.0f);
     const float inv_temp = use_philox ? (1.0f / temp) : 1.0f;
+    unsigned int r1_pa_hi = 0u, r1_pa_lo = 0u;
+    const unsigned int r0_c0_s = r0_pb_hi ^ (unsigned int)row ^ (unsigned int)key_lo;
+    if (use_philox) {
+      PG_SMUL32_HI_LO(r0_c0_s, 0xD2511F53u, r1_pa_hi, r1_pa_lo);
+    }
 
     for (int part = beg[0]; part < end[0]; ++part) {
       float64 best = neg_inf;
@@ -230,14 +258,30 @@ void main(tensor base_logits, tensor bias, tensor temperatures, tensor offset_bu
         if (do_select && c_base < width) {
           if (use_philox) {
             // 64 quads = 256 tokens in one Philox4x32-10 evaluation!
+            // Round 0 pb and Round 1 pa are lane-invariant scalars precomputed above.
             uint64 c0 = (uint64)(unsigned int)((vocab_start + c_base) >> 2) + lanes;
-            uint64 c1 = (uint64)(unsigned int)row;
-            uint64 c2 = (uint64)(unsigned int)step;
-            uint64 c3 = (uint64)off_lo;
             unsigned int k0 = (unsigned int)key_lo;
             unsigned int k1 = (unsigned int)key_hi;
+
+            // Round 0
+            const uint128 pa0 = pg_mul32_hi_lo(c0, 0xD2511F53u);
+            uint64 c2 = pa0.v1 ^ (uint64)(off_lo ^ k1);
+            uint64 c3 = pa0.v2;
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+
+            // Round 1
+            const uint128 pb1 = pg_mul32_hi_lo(c2, 0xCD9E8D57u);
+            c0 = pb1.v1 ^ (uint64)(r0_pb_lo ^ k0);
+            uint64 c1 = pb1.v2;
+            c2 = (uint64)(r1_pa_hi ^ k1) ^ c3;
+            c3 = (uint64)r1_pa_lo;
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+
+            // Rounds 2..9 (all 4 words are lane-dependent vectors)
             #pragma clang loop unroll(full)
-            for (int rnd = 0; rnd < 10; ++rnd) {
+            for (int rnd = 2; rnd < 10; ++rnd) {
               const uint128 pb = pg_mul32_hi_lo(c2, 0xCD9E8D57u);
               const uint128 pa = pg_mul32_hi_lo(c0, 0xD2511F53u);
               c0 = pb.v1 ^ c1 ^ (uint64)k0;
