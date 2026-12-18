@@ -55,19 +55,6 @@ Stream& stream(grt_context_t* ctx);
 ops::KernelCache& kernel_cache(grt_context_t* ctx);
 SramArena& sram_arena(grt_context_t* ctx);
 
-// Records an Eager Compute submission Event on `ctx` retaining all managed buffers covering
-// `read_addrs`/`write_addrs` plus optional temporary device buffers until completion.
-Event record_submission(grt_context_t* ctx,
-                        const std::vector<uint64_t>& read_addrs,
-                        const std::vector<uint64_t>& write_addrs,
-                        std::vector<Buffer> temp_bufs = {});
-
-// Convenience wrapper forwarding operand spans to `grt_context_track_op` (throws on error).
-void track_op(grt_context_t* ctx,
-              const std::vector<grt_operand_span_t>& read_spans,
-              const std::vector<grt_operand_span_t>& write_spans,
-              size_t op_sram_bytes = 0u);
-
 // Synchronous wait for any in-flight Compute ops touching `[addr, addr + bytes)`.
 void wait_for_host_write(grt_context_t* ctx, uint64_t addr, size_t bytes);
 void wait_for_readback(grt_context_t* ctx, uint64_t addr, size_t bytes);

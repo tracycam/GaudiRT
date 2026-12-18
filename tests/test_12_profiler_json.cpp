@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
                /*skip_negative=*/true);
     const std::string js = p.export_json();
     REQUIRE(has_substr(js, "\"accounting_complete\": false"));
-    REQUIRE(has_substr(js, "\"achieved_gbps\": null"));
+    REQUIRE(has_substr(js, "\"achieved_gbs\": null"));
     REQUIRE(has_substr(js, "\"peak_util_pct\": null"));
     std::printf("  [PASS] 5. row_gather(skip_negative=true) reports DynamicUnknown + null\n");
   }
@@ -217,6 +217,10 @@ int main(int argc, char** argv) {
     REQUIRE(p1 != std::string::npos);
     const size_t p2 = js.find("\"graph_id\": ", p1 + 12u);
     REQUIRE(p2 != std::string::npos);
+    REQUIRE(has_substr(js, "\"label\": \"compute\""));
+    REQUIRE(has_substr(js, "\"fp16_tflops\":"));
+    REQUIRE(!has_substr(js, "\"mme_category_hw_ms\""));
+    REQUIRE(!has_substr(js, "\"hbm_gbps\""));
     std::printf("  [PASS] 6. Multi-graph replay separates graph_id in graph_replays.steps\n");
   }
 

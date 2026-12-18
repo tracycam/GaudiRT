@@ -370,7 +370,7 @@ int main() {
     // Caller frees buf handle; hm is owned by the ExternalPin (creating Context <-> mapping cycle!).
     grt_buffer_free(buf);
     const uint32_t unmaps_before = ctrl->unmap_calls;
-    const int32_t close_rc = grt_context_close(ctx);
+    const int32_t close_rc = grt_context_close_v2(ctx, nullptr);
     CHECK(close_rc == GRT_ERR_RUNTIME);  // Faulted, but hardware teardown confirmed stopped.
     CHECK(ctrl->destroy_calls == 1u);
     CHECK(ctrl->close_ok_calls == 1u);
@@ -383,7 +383,7 @@ int main() {
     // Verify device can be reopened cleanly.
     grt_context_t* ctx2 = nullptr;
     CHECK(grt_context_create(kFakeMod, nullptr, nullptr, nullptr, &ctx2) == GRT_OK);
-    CHECK(grt_context_close(ctx2) == GRT_OK);
+    CHECK(grt_context_close_v2(ctx2, nullptr) == GRT_OK);
   }
   // Reentrant callback inside grt_context_sync (calls grt_buffer_free + grt_copy_h2d_async).
   {
@@ -415,7 +415,7 @@ int main() {
     CHECK(grt_context_sync(ctx) == GRT_OK);
     grt_host_free_pinned(hm);
     grt_buffer_free(b1);
-    CHECK(grt_context_close(ctx) == GRT_OK);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
   }
   std::printf("  PASS [CE2]: H2D/D2H ownership cycle broken + reentrant sync callback\n");
 
@@ -471,7 +471,7 @@ int main() {
   std::printf("  PASS [CE3]: Device::retire resolves close Catch-22 + single-drain timeout\n");
 
   // =========================================================================
-  // Counterexample 4: Borrowed memory grt_host_unregister_v2 + legacy v1 SIGABRT
+  // Counterexample 4: Borrowed memory grt_host_unregister_v3 + legacy v1 pinned SIGABRT
   // (for BOTH null and non-null release_fn) + throwing direct release_fn.
   // =========================================================================
   {
@@ -505,11 +505,11 @@ int main() {
     ctrl->fail_wait_after = 0;
     ctrl->fail_wait_rc = -2;
     const uint32_t unmaps_before = ctrl->unmap_calls;
-    CHECK(grt_host_unregister_v2(hm) == GRT_ERR_INFLIGHT);
+    CHECK(grt_host_unregister_v3(hm, nullptr, nullptr) == GRT_ERR_INFLIGHT);
     CHECK(ctrl->unmap_calls == unmaps_before);  // Must NOT unmap while PDMA possibly in flight!
 
     grt_buffer_free(buf);
-    CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);  // Confirmed stop; now borrowed_mem safe.
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_RUNTIME);  // Confirmed stop; now borrowed_mem safe.
     CHECK(ctrl->close_ok_calls == 1u);
   }
   // Legacy v1 pinned async SIGABRT checks (both null and non-null release_fn, H2D and D2H).
@@ -523,7 +523,7 @@ int main() {
     const int s4 = run_in_child(child_v1_d2h_nonnull_cb);
     CHECK(WIFSIGNALED(s4) && WTERMSIG(s4) == SIGABRT);
   }
-  std::printf("  PASS [CE4]: grt_host_unregister_v2 GRT_ERR_INFLIGHT + v1 SIGABRT (4/4) + throwing cb\n");
+  std::printf("  PASS [CE4]: grt_host_unregister_v3 GRT_ERR_INFLIGHT + v1 pinned SIGABRT (4/4) + throwing cb\n");
 
   // =========================================================================
   // Counterexample 5: Implicit deferred execution eliminated.
@@ -564,7 +564,7 @@ int main() {
     CHECK(ctrl->pdma_tx_submit_calls == sub_batch + 1u);
 
     grt_buffer_free(buf);
-    CHECK(grt_context_close(ctx) == GRT_OK);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
   }
   std::printf("  PASS [CE5]: Immediate grt_copy_h2d_async doorbell, batch=1 doorbell, >4MiB/D2H rejected\n");
 
@@ -601,7 +601,7 @@ int main() {
                                        release_mapping_pin) == GRT_ERR_INFLIGHT);
     grt_buffer_free(buf);
     ctrl->fail_close_rc = -1;
-    CHECK(grt_context_close(ctx) == GRT_ERR_INFLIGHT);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_INFLIGHT);
     CHECK(cb_calls.load() == 0);  // Suppressed because hardware stop is unconfirmed!
     CHECK(ctrl->close_calls == 1u);
     CHECK(ctrl->double_close_detected == 0);
@@ -619,8 +619,8 @@ int main() {
     CHECK(grt_host_register(ctx, mem, sizeof(mem), &va, &hm) == GRT_OK);
     ctrl->fail_unmap_rc = -1;
     ctrl->fail_unmap_once = 1;
-    CHECK(grt_host_unregister_v2(hm) == GRT_ERR_INFLIGHT);
-    CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);  // Confirmed close stops hardware.
+    CHECK(grt_host_unregister_v3(hm, nullptr, nullptr) == GRT_ERR_INFLIGHT);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_RUNTIME);  // Confirmed close stops hardware.
     CHECK(ctrl->close_ok_calls == 1u);
   }
   // StreamProfiler outliving Stream (dangling stream ref fix) must not crash.
@@ -647,9 +647,12 @@ int main() {
     grt_addr_t p_src{};
     CHECK(grt_capture_param_addr(ctx, grt_buffer_addr(b_src), &p_src) == GRT_OK);
     grt_addr_t fixed_dst{grt_buffer_addr(b_dst), 0ull, 0u, 0ll};
-    CHECK(grt_stream_edma_copy(ctx, fixed_dst, p_src, 256u) == GRT_OK);
     grt_operand_span_t rd{p_src, 256u}, wr{fixed_dst, 256u};
-    CHECK(grt_context_track_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+    grt_context_lock(ctx);
+    CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+    CHECK(grt_stream_edma_copy(ctx, fixed_dst, p_src, 256u) == GRT_OK);
+    CHECK(grt_context_commit_op(ctx) == GRT_OK);
+    grt_context_unlock(ctx);
     grt_graph_t* g = nullptr;
     CHECK(grt_capture_end(ctx, &g) == GRT_OK);
 
@@ -668,7 +671,7 @@ int main() {
     CHECK(cb_calls.load() == 0);
     grt_buffer_free(b_src);
     grt_buffer_free(b_dst);
-    CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_RUNTIME);
     CHECK(cb_calls.load() == 1);  // Released once after confirmed close!
   }
   std::printf("  PASS [CE6]: ClosedUnconfirmed (0 cb, no double-close), unmap fail, profiler lifetime\n");
@@ -747,7 +750,7 @@ int main() {
       ctrl->hold_completions = 0;
       CHECK(grt_context_sync(ctx) == GRT_OK);
       CHECK(ctrl->free_buf_calls - f0 == 2u);
-      CHECK(grt_context_close(ctx) == GRT_OK);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
     }
 
     // 7c. Multi-chunk grt_copy_d2d (600 MiB = 512 MiB + 88 MiB): fail on chunk 1 submission
@@ -770,7 +773,7 @@ int main() {
       grt_buffer_free(a);
       grt_buffer_free(b);
       CHECK(ctrl->free_buf_calls - f0 == 0u);
-      CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_RUNTIME);
     }
 
     // 7d. grt_sram_prefetch post-submit bad_alloc: 0 post-submit allocations, buffer retained.
@@ -799,11 +802,11 @@ int main() {
       ctrl->hold_completions = 0;
       CHECK(grt_context_sync(ctx) == GRT_OK);
       CHECK(ctrl->free_buf_calls - f0 == 1u);
-      CHECK(grt_context_close(ctx) == GRT_OK);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
     }
 
     // 7e. grt_context_prepare_op / commit_op (0-alloc) / abort_op / auto-abort on unlock,
-    //     and legacy grt_context_track_op fail-closed on eager OOM.
+    //     and capture-only grt_capture_record_sram_bytes contract.
     {
       api.reset();
       grt_context_t* ctx = nullptr;
@@ -868,27 +871,15 @@ int main() {
       CHECK(grt_context_sync(ctx) == GRT_OK);
       CHECK(ctrl->free_buf_calls - f0 == 2u);
 
-      // Legacy post-submit grt_context_track_op OOM -> fail-closed (0 early frees, faulted close).
-      CHECK(grt_buffer_alloc(ctx, 4096u, &a) == GRT_OK);
-      CHECK(grt_buffer_alloc(ctx, 4096u, &b) == GRT_OK);
-      const grt_operand_span_t rd2{{grt_buffer_addr(a), 0ull, 0u, 0ll}, 4096u};
-      const grt_operand_span_t wr2{{grt_buffer_addr(b), 0ull, 0u, 0ll}, 4096u};
-      ctrl->hold_completions = 1;
-      CHECK(grt_stream_edma_copy(ctx, wr2.addr, rd2.addr, 4096u) == GRT_OK);
-      int32_t trc = GRT_OK;
-      {
-        AllocFaultScope af(0);
-        trc = grt_context_track_op(ctx, &rd2, 1u, &wr2, 1u, 0u);
-      }
-      CHECK(trc == GRT_ERR_RUNTIME);
-      const uint32_t f1 = ctrl->free_buf_calls;
-      grt_buffer_free(a);
-      grt_buffer_free(b);
-      CHECK(ctrl->free_buf_calls - f1 == 0u);  // Retired, NOT freed early!
-      CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+      // Capture-only grt_capture_record_sram_bytes (rejects eager, succeeds in capture).
+      CHECK(grt_capture_record_sram_bytes(ctx, 1024u) == GRT_ERR_INVALID_ARG);
+      CHECK(grt_capture_begin(ctx) == GRT_OK);
+      CHECK(grt_capture_record_sram_bytes(ctx, 1024u) == GRT_OK);
+      grt_capture_abort(ctx);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
     }
   }
-  std::printf("  PASS [CE7]: Unified Prepare-Submit-Publish bad_alloc sweep + prepare/commit/abort + legacy fail-closed\n");
+  std::printf("  PASS [CE7]: Unified Prepare-Submit-Publish bad_alloc sweep + prepare/commit/abort + capture_record_sram_bytes\n");
 
   // =========================================================================
   // Counterexample 8 (P1): Multi-holder close stop proof & grt_host_unregister_v3
@@ -1059,7 +1050,7 @@ int main() {
       });
       grt_host_free_pinned(hm);
       grt_buffer_free(b);
-      CHECK(grt_context_close(ctx) == GRT_OK);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
     }
 
     // 9b. Zero-length direct release, set_addr_checked replacement, and grt_graph_destroy
@@ -1087,10 +1078,13 @@ int main() {
       grt_addr_t p_src{};
       CHECK(grt_capture_param_addr(ctx, grt_buffer_addr(b), &p_src) == GRT_OK);
       grt_addr_t dst_fixed{grt_buffer_addr(b) + 2048u, 0ull, 0u, 0ll};
-      CHECK(grt_stream_edma_copy(ctx, dst_fixed, p_src, 256u) == GRT_OK);
       grt_operand_span_t rd{p_src, 256u};
       grt_operand_span_t wr{dst_fixed, 256u};
-      CHECK(grt_context_track_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+      grt_context_lock(ctx);
+      CHECK(grt_context_prepare_op(ctx, &rd, 1u, &wr, 1u, 0u) == GRT_OK);
+      CHECK(grt_stream_edma_copy(ctx, dst_fixed, p_src, 256u) == GRT_OK);
+      CHECK(grt_context_commit_op(ctx) == GRT_OK);
+      grt_context_unlock(ctx);
       grt_graph_t* g = nullptr;
       CHECK(grt_capture_end(ctx, &g) == GRT_OK);
       verify_unlocked_in_cb(ctx, [&](CrossThreadObs* o) {
@@ -1111,7 +1105,7 @@ int main() {
         grt_context_unlock(ctx);
       });
       grt_buffer_free(b);
-      CHECK(grt_context_close(ctx) == GRT_OK);
+      CHECK(grt_context_close_v2(ctx, nullptr) == GRT_OK);
     }
   }
   std::printf("  PASS [CE9]: Outermost callback delivery (cross-thread lock ok under C & C++ nesting)\n");
@@ -1239,7 +1233,7 @@ int main() {
     CHECK(ctrl->free_buf_calls == fb);  // Retained until close!
     grt_buffer_free(b2);
     grt_host_free_pinned(hm);
-    CHECK(grt_context_close(ctx) == GRT_ERR_RUNTIME);
+    CHECK(grt_context_close_v2(ctx, nullptr) == GRT_ERR_RUNTIME);
     std::printf("  PASS [CE10]: O(N log N) batch (65536=%lld ms, max_descs=%zu, chunks=%u) + 0 DMA-Compute ping-pong\n",
                 static_cast<long long>(elapsed_ms), max_descs, exp_chunks);
   }
@@ -1424,7 +1418,13 @@ int main() {
       CHECK(js.find("\"total_dispatches\": 1") != std::string::npos);
       prof->reset();
       prof->set_enabled(false);
-      prof->set_enabled(true);
+      bool threw_dead = false;
+      try {
+        prof->set_enabled(true);
+      } catch (const std::exception&) {
+        threw_dead = true;
+      }
+      CHECK(threw_dead);
       CHECK(!prof->is_enabled());
       prof.reset();
     }
@@ -1497,6 +1497,108 @@ int main() {
     std::printf("  PASS [CE15-16]: C-ABI empty JSON schema parity & set_enabled fail-fast mirror\n");
   }
 
-  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 16 COUNTEREXAMPLES) ===\n");
+  // =========================================================================
+  // CE17: Gate 0 profiler P0-2/P1-P6 (double reset across capture, growth mmap fail
+  //       doesn't brick smaller pool, disabled A doesn't block B, empty JSON parity).
+  // =========================================================================
+  {
+    api.reset();
+    {
+      char* eraw = nullptr;
+      CHECK(grt_profiler_empty_report_json(&eraw) == GRT_OK && eraw != nullptr);
+      CHECK(std::string(eraw) == StreamProfiler::empty_report_json());
+      grt_profiler_free_string(eraw);
+      CHECK(grt_profiler_empty_report_json(nullptr) == GRT_ERR_INVALID_ARG);
+    }
+    auto dev = Device::open(kFakeMod);
+    auto ba = dev->alloc_hbm(4096u, 256u);
+    auto bb = dev->alloc_hbm(4096u, 256u);
+    {
+      auto st = dev->create_stream(StreamKind::Compute, 0u);
+      StreamProfiler pa(*dev, st, 128u);
+      StreamProfiler pb(*dev, st, 128u);
+      pa.set_enabled(true);
+      st.edma_copy(bb.addr(), ba.addr(), 256u);
+      // Double reset across capture: first reset during capture catches sync_by_token
+      // without syncing or dropping main_has_unverified_work; second reset after abort_capture
+      // MUST still sync the stream even though `submits` is now empty (P0-2).
+      st.begin_capture();
+      const uint32_t wb_before_cap_reset = ctrl->wait_blocking_calls;
+      pa.reset();
+      CHECK(ctrl->wait_blocking_calls == wb_before_cap_reset);
+      st.abort_capture();
+      const uint32_t wb_before_second_reset = ctrl->wait_blocking_calls;
+      pa.reset();
+      CHECK(ctrl->wait_blocking_calls > wb_before_second_reset);
+      CHECK(pa.export_json().find("\"total_dispatches\": 0") != std::string::npos);
+
+      // Growth mmap failure on a larger profiler must NOT brick existing 128-slot pool.
+      pa.set_enabled(false);
+      StreamProfiler pbig(*dev, st, 256u);
+      ctrl->fail_ts_mmap_once = 1;
+      bool big_threw = false;
+      try {
+        pbig.set_enabled(true);
+      } catch (const std::exception&) {
+        big_threw = true;
+      }
+      CHECK(big_threw);
+      // Disabled pa must NOT block pb from enabling and recording on the same Device.
+      pb.set_enabled(true);
+      st.edma_copy(bb.addr(), ba.addr(), 256u);
+      const std::string jb = pb.export_json();
+      CHECK(jb.find("\"total_dispatches\": 1") != std::string::npos);
+      CHECK(jb.find("\"timing_complete\": true") != std::string::npos);
+      pb.set_enabled(false);
+    }
+    ba = Buffer{};
+    bb = Buffer{};
+    dev->close();
+    std::printf("  PASS [CE17]: Gate 0 double-reset, growth mmap fail, disabled A -> B & empty JSON\n");
+  }
+
+  // =========================================================================
+  // CE18: Gate 0 P1-G1 (unbound negative-offset PatchSlot GEMM) & P1-P2 (multi-compute TS).
+  // =========================================================================
+  {
+    api.reset();
+    auto dev = Device::open(kFakeMod);
+    auto ba = dev->alloc_hbm(64u * 1024u, 256u);
+    auto bb = dev->alloc_hbm(64u * 1024u, 256u);
+    auto bc = dev->alloc_hbm(64u * 1024u, 256u);
+    {
+      // P1-G1: unbound PatchSlot with negative offset -256 & batch=2 must NOT underflow-throw.
+      Graph g;
+      AddrRef pc = g.param_addr();
+      GemmParams gp{};
+      gp.addr_a = ba.addr();
+      gp.addr_b = bb.addr();
+      gp.addr_c = pc + (-256ll);
+      gp.M = 64u; gp.N = 64u; gp.K = 64u; gp.batch = 2u;
+      gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16;
+      g.add_gemm(gp);
+      GraphExec ex = g.compile(*dev);
+      ex.set_addr(pc, bc.dev_addr + 256ull);
+
+      // P1-P2: two active Compute streams -> early submit inside dispatch() must still register TS.
+      auto s0 = dev->create_stream(StreamKind::Compute, 0u);
+      auto s1 = dev->create_stream(StreamKind::Compute, 1u);
+      StreamProfiler p0(*dev, s0, 128u);
+      p0.set_enabled(true);
+      ex.launch(s0);
+      s0.sync();
+      const std::string j0 = p0.export_json();
+      CHECK(j0.find("\"hw_timestamps_resolved\": 1") != std::string::npos);
+      CHECK(j0.find("\"timing_complete\": true") != std::string::npos);
+      (void)s1;
+    }
+    ba = Buffer{};
+    bb = Buffer{};
+    bc = Buffer{};
+    dev->close();
+    std::printf("  PASS [CE18]: Gate 0 unbound neg-offset PatchSlot GEMM & multi-compute TS\n");
+  }
+
+  std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 18 COUNTEREXAMPLES) ===\n");
   return 0;
 }

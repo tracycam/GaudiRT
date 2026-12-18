@@ -2616,9 +2616,9 @@ int main() {
             CHECK(near_eq(rep.roofline.overlap_compute_window_ms, 0.0));
             CHECK(near_eq(rep.roofline.mme_kernel_util_pct, 75.0, 1e-2));
             CHECK(near_eq(rep.roofline.mme_peak_util_pct, 18.75, 1e-2));
-            CHECK(near_eq(rep.roofline.tpc_effective_hbm_gbps, 1225.0, 1e-2));
+            CHECK(near_eq(rep.roofline.tpc_effective_hbm_gbs, 1225.0, 1e-2));
             // Total HBM = 3.675 GB in 4 ms => 918.75 GB/s => 37.5% of 2450 GB/s.
-            CHECK(near_eq(rep.roofline.hbm_achieved_gbps, 918.75, 1e-2));
+            CHECK(near_eq(rep.roofline.hbm_achieved_gbs, 918.75, 1e-2));
             CHECK(near_eq(rep.roofline.hbm_peak_util_pct, 37.5, 1e-2));
             CHECK(near_eq(rep.roofline.nic_effective_exposed_gbs, 10.0, 1e-2));
             CHECK(near_eq(rep.roofline.nic_effective_exposed_gbps, 80.0, 1e-2));
@@ -2800,7 +2800,7 @@ int main() {
             CHECK(rep.roofline.hbm_unknown_ops == 1u);
             CHECK(near_eq(rep.roofline.hbm_coverage_pct, 50.0, 1e-2));
             CHECK(rep.roofline.hbm_necessary_bytes == 2'000'000'000ull);
-            CHECK(near_eq(rep.roofline.hbm_achieved_gbps, 0.0));
+            CHECK(near_eq(rep.roofline.hbm_achieved_gbs, 0.0));
             CHECK(near_eq(rep.roofline.hbm_peak_util_pct, 0.0));
             CHECK(near_eq(rep.roofline.mme_kernel_util_pct, 50.0, 1e-2));
             CHECK(rep.roofline.comm_hw_intervals_total == 1u);
@@ -2812,7 +2812,7 @@ int main() {
 
             const std::string js = format_prof_report_json(rep);
             CHECK(js.find("\"accounting_complete\": false") != std::string::npos);
-            CHECK(js.find("\"achieved_gbps\": null") != std::string::npos);
+            CHECK(js.find("\"achieved_gbs\": null") != std::string::npos);
             CHECK(js.find("\"peak_util_pct\": null") != std::string::npos);
             CHECK(js.find("\"physical_overlap_ms\": 1.5000") != std::string::npos);
           }
@@ -3793,7 +3793,7 @@ int main() {
       CHECK(rep_unres.roofline.comm_hw_intervals_total == 2u);
       CHECK(rep_unres.roofline.comm_hw_intervals_resolved == 1u);
       const std::string j_unres = detail::format_prof_report_json(rep_unres);
-      CHECK(j_unres.find("\"effective_hbm_gbps\": null") != std::string::npos);
+      CHECK(j_unres.find("\"effective_hbm_gbs\": null") != std::string::npos);
       CHECK(j_unres.find("\"exposed_comm_pct\": null") != std::string::npos);
       CHECK(j_unres.find("\"physical_overlap_pct\": null") != std::string::npos);
       CHECK(j_unres.find("\"nic_physical_tx_gbps\": null") != std::string::npos);
@@ -5195,7 +5195,7 @@ int main() {
       const std::string je = format_prof_report_json(ProfReport{});
       CHECK(je.find("\"bubble_pct\": null") != std::string::npos);
       CHECK(je.find("\"achieved_tflops\": null") != std::string::npos);
-      CHECK(je.find("\"effective_hbm_gbps\": null") != std::string::npos);
+      CHECK(je.find("\"effective_hbm_gbs\": null") != std::string::npos);
       CHECK(je.find("\"physical_overlap_pct\": null") != std::string::npos);
       CHECK(je.find("\"nic_physical_tx_gbs\": null") != std::string::npos);
       CHECK(je.find("\"active_pct\"") == std::string::npos);
@@ -5260,7 +5260,7 @@ int main() {
       }
       CHECK(saw_outer && saw_inner);
 
-      // S3-10 pure-TPC in Graph scope + DynamicUnknown TPC -> effective_hbm_gbps null.
+      // S3-10 pure-TPC in Graph scope + DynamicUnknown TPC -> effective_hbm_gbs null.
       ProfSubmitInput st1{};
       st1.host_submit_ns = 1'000'000ull; st1.hw_end_ns = 2'000'000ull; st1.hw_ts_resolved = true;
       st1.leaf_scope_idx = 0; st1.tpc_ops = 1u; st1.work.tpc_hbm_bytes = 1'000'000'000ull; st1.work.known_hbm_ops = 1u;
@@ -5270,7 +5270,7 @@ int main() {
       const ProfReport rt = analyze_prof_timeline(scs, {st1, st2}, 0u, 0u);
       CHECK(near_eq(rt.roofline.pure_tpc_known_hw_ms, 1.0));
       CHECK(rt.roofline.pure_tpc_known_hbm_bytes == 1'000'000'000ull);
-      CHECK(format_prof_report_json(rt).find("\"effective_hbm_gbps\": null") != std::string::npos);
+      CHECK(format_prof_report_json(rt).find("\"effective_hbm_gbs\": null") != std::string::npos);
 
       // N3-16 unaccounted MME dispatch (has_work == false).
       ProfSubmitInput su{};
@@ -5292,6 +5292,190 @@ int main() {
       // Locale not installed in container; std::locale::classic() still enforced.
     }
     std::printf("  PASS [29]: Step 3 M1-M4 profiler math, PatchedWorkPlan, FP16, RTR, scope & null-gating\n");
+  }
+
+  // [30] Gate 0 regressions: recursive *_ms null-gating, removed aliases, _gbs units,
+  //      P1-M2 upper_bound/coverage_pct, P1-M3 2/3-level incl_* no-double-count,
+  //      timeline edge cases, legacy hint removal, multi-subseg graph_steps, alias_pairs guard.
+  {
+    using namespace gaudirt::detail;
+    auto near_eq = [](double a, double b, double eps = 1e-6) {
+      return std::abs(a - b) <= eps;
+    };
+    auto expect_throws = [](auto&& fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::exception&) {
+        return true;
+      }
+    };
+    // 30a. Recursive scan: EVERY *_ms key except "host_ms" MUST be null when timing_complete==false,
+    //      and NO deleted alias or ambiguous _gbps byte-rate key may appear.
+    {
+      std::vector<ProfScopeInput> scs(1);
+      scs[0].name = "op"; scs[0].parent_idx = -1;
+      scs[0].host_begin_ns = 100ull; scs[0].host_end_ns = 200'100ull;
+      std::vector<ProfSubmitInput> subs(3);
+      subs[0].host_submit_ns = 1'000'000ull; subs[0].hw_end_ns = 2'000'000ull;
+      subs[0].hw_ts_resolved = true; subs[0].leaf_scope_idx = 0; subs[0].mme_ops = 1u;
+      subs[0].graph_id = 7u; subs[0].graph_step_idx = 0; subs[0].graph_replay_id = 1u;
+      subs[0].graph_step_label = "compute";
+      subs[0].work.known_mme_ops = 1u; subs[0].work.bf16_flops = 100'000'000'000ull;
+      subs[1].host_submit_ns = 2'000'000ull; subs[1].hw_end_ns = 3'000'000ull;
+      subs[1].hw_ts_resolved = true; subs[1].tpc_ops = 1u;
+      subs[1].work.known_hbm_ops = 1u; subs[1].work.tpc_hbm_bytes = 1024ull;
+      subs[2].host_submit_ns = 3'000'000ull; subs[2].hw_ts_resolved = false;  // triggers incomplete!
+      subs[2].is_comm = true; subs[2].comm_bytes = 4096ull;
+      subs[2].graph_id = 7u; subs[2].graph_step_idx = 1; subs[2].graph_replay_id = 1u;
+      const ProfReport ri = analyze_prof_timeline(scs, subs, 0u, 1u);
+      CHECK(!ri.timing_complete);
+      const std::string ji = format_prof_report_json(ri);
+      CHECK(ji.find("\"fp16_tflops\":") != std::string::npos);
+      CHECK(ji.find("\"hbm_gbs\":") != std::string::npos);
+      const char* forbidden[] = {
+          "\"mme_category_hw_ms\"", "\"nic_physical_data_ms\"", "\"comm_hw_ms\"",
+          "\"comm_pct\"", "\"hbm_gbps\"", "\"effective_hbm_gbps\"",
+          "\"achieved_gbps\"", "\"known_lower_bound_gbps\"", "\"active_pct\"",
+      };
+      for (const char* fk : forbidden) {
+        CHECK(ji.find(fk) == std::string::npos);
+      }
+      size_t pos = 0u;
+      size_t ms_checked = 0u;
+      while ((pos = ji.find("_ms\":", pos)) != std::string::npos) {
+        const size_t q = ji.rfind('"', pos);
+        CHECK(q != std::string::npos);
+        const std::string key = ji.substr(q + 1u, (pos + 3u) - (q + 1u));
+        size_t vp = pos + 5u;
+        while (vp < ji.size() && ji[vp] == ' ') ++vp;
+        if (key == "host_ms") {
+          CHECK(ji.compare(vp, 4u, "null") != 0);
+        } else {
+          CHECK(ji.compare(vp, 4u, "null") == 0);
+          ++ms_checked;
+        }
+        pos = vp;
+      }
+      CHECK(ms_checked >= 25u);
+    }
+
+    // 30b. P1-M2: unknown-dtype MME, !has_work MME, and !has_work TPC/EDMA.
+    {
+      ProfSubmitInput s_unk_dt{};
+      s_unk_dt.host_submit_ns = 1'000'000ull; s_unk_dt.hw_end_ns = 2'000'000ull;
+      s_unk_dt.hw_ts_resolved = true; s_unk_dt.mme_ops = 1u;
+      s_unk_dt.work.unknown_dtype_mme_ops = 1u; s_unk_dt.work.unknown_hbm_ops = 1u;
+      const ProfReport rd = analyze_prof_timeline({}, {s_unk_dt}, 0u, 0u);
+      CHECK(near_eq(rd.roofline.mme_coverage_pct, 0.0));
+      const std::string jd = format_prof_report_json(rd);
+      CHECK(jd.find("\"upper_bound_tflops\": null") != std::string::npos);
+      CHECK(jd.find("\"upper_bound_peak_util_pct\": null") != std::string::npos);
+
+      ProfSubmitInput s_nowork{};
+      s_nowork.host_submit_ns = 1'000'000ull; s_nowork.hw_end_ns = 2'000'000ull;
+      s_nowork.hw_ts_resolved = true; s_nowork.mme_ops = 2u; s_nowork.has_work = false;
+      const ProfReport rn = analyze_prof_timeline({}, {s_nowork}, 0u, 0u);
+      CHECK(near_eq(rn.roofline.mme_coverage_pct, 0.0));
+      CHECK(near_eq(rn.roofline.hbm_coverage_pct, 0.0));
+      CHECK(!rn.roofline.hbm_accounting_complete);
+      CHECK(format_prof_report_json(rn).find("\"upper_bound_tflops\": null") != std::string::npos);
+
+      ProfSubmitInput s_tpc_nw{};
+      s_tpc_nw.host_submit_ns = 1'000'000ull; s_tpc_nw.hw_end_ns = 2'000'000ull;
+      s_tpc_nw.hw_ts_resolved = true; s_tpc_nw.tpc_ops = 1u; s_tpc_nw.has_work = false;
+      const ProfReport rt = analyze_prof_timeline({}, {s_tpc_nw}, 0u, 0u);
+      CHECK(!rt.roofline.hbm_accounting_complete);
+      CHECK(rt.roofline.tpc_unknown_dispatches == 1u);
+      CHECK(near_eq(rt.roofline.hbm_coverage_pct, 0.0));
+    }
+
+    // 30c. P1-M3: 2-level & 3-level incl_* no-double-count (explicit & submit propagation).
+    {
+      std::vector<ProfScopeInput> s3(3);
+      s3[0].name = "gp"; s3[0].parent_idx = -1; s3[0].flops = 0ull;
+      s3[1].name = "p";  s3[1].parent_idx = 0;  s3[1].flops = 1000ull;
+      s3[2].name = "c";  s3[2].parent_idx = 1;  s3[2].flops = 1000ull;
+      const ProfReport r3 = analyze_prof_timeline(s3, {}, 0u, 0u);
+      for (const auto& sc : r3.scopes) {
+        CHECK(sc.incl_flops == 1000ull);
+      }
+
+      std::vector<ProfScopeInput> s2(2);
+      s2[0].name = "par"; s2[0].parent_idx = -1; s2[0].flops = 1000ull; s2[0].hbm_bytes = 500ull;
+      s2[1].name = "ch";  s2[1].parent_idx = 0;
+      ProfSubmitInput sub{};
+      sub.host_submit_ns = 1'000'000ull; sub.hw_end_ns = 2'000'000ull;
+      sub.hw_ts_resolved = true; sub.leaf_scope_idx = 1; sub.mme_ops = 1u;
+      sub.work.known_mme_ops = 1u; sub.work.bf16_flops = 1000ull; sub.work.mme_hbm_bytes = 500ull;
+      const ProfReport r2 = analyze_prof_timeline(s2, {sub}, 0u, 0u);
+      for (const auto& sc : r2.scopes) {
+        CHECK(sc.incl_flops == 1000ull);
+        CHECK(sc.incl_hbm_bytes == 500ull);
+      }
+    }
+
+    // 30d. Timeline edge cases: overhead bubble, hw_start<=hw_end, t_fork clamp, 0-op overlap,
+    //      multi-subseg graph_step count=1, legacy hint ignored, alias_pairs size mismatch.
+    {
+      std::vector<ProfSubmitInput> ov(2);
+      ov[0].host_submit_ns = 1'000'000ull; ov[0].hw_end_ns = 2'000'000ull; ov[0].hw_ts_resolved = true;
+      ov[1].host_submit_ns = 2'300'000ull; ov[1].hw_end_ns = 2'500'000ull; ov[1].hw_ts_resolved = true;
+      ov[1].is_profiler_overhead = true;
+      const ProfReport rov = analyze_prof_timeline({}, ov, 0u, 0u);
+      CHECK(rov.profiler_overhead_ns == 500'000ull);  // 300 us bubble + 200 us dur
+      CHECK(rov.total_bubble_ns == 0ull);
+
+      // prev_end < t_end < host_submit_ns -> hw_dur == 0, bubble == 500 us (no wrap/double-count).
+      std::vector<ProfSubmitInput> sk(2);
+      sk[0].host_submit_ns = 1'000'000ull; sk[0].hw_end_ns = 2'000'000ull; sk[0].hw_ts_resolved = true;
+      sk[1].host_submit_ns = 3'000'000ull; sk[1].hw_end_ns = 2'500'000ull; sk[1].hw_ts_resolved = true;
+      const ProfReport rsk = analyze_prof_timeline({}, sk, 0u, 0u);
+      CHECK(!rsk.timing_complete && rsk.non_monotonic_hw_ts == 1u);
+      CHECK(rsk.total_active_ns == 1'000'000ull && rsk.total_bubble_ns == 500'000ull);
+
+      // t_fork clamped up to comm_fork_host_ns + 0-op barrier excluded from overlap_compute_ivs.
+      std::vector<ProfSubmitInput> fk(4);
+      fk[0].host_submit_ns = 1'000'000ull; fk[0].hw_end_ns = 2'000'000ull; fk[0].hw_ts_resolved = true; fk[0].mme_ops = 1u;
+      fk[1].host_submit_ns = 2'000'000ull; fk[1].hw_end_ns = 3'000'000ull; fk[1].hw_ts_resolved = true; fk[1].tpc_ops = 1u;
+      fk[2].host_submit_ns = 3'000'000ull; fk[2].hw_end_ns = 4'000'000ull; fk[2].hw_ts_resolved = true;  // 0-op barrier!
+      fk[3].host_submit_ns = 3'000'000ull; fk[3].hw_end_ns = 5'000'000ull; fk[3].hw_ts_resolved = true;
+      fk[3].is_comm = true; fk[3].comm_has_fork = true; fk[3].comm_fork_submit_idx = 0;
+      fk[3].comm_fork_host_ns = 2'400'000ull;
+      const ProfReport rfk = analyze_prof_timeline({}, fk, 0u, 0u);
+      CHECK(near_eq(rfk.roofline.overlap_compute_window_ms, 0.6, 1e-3));  // [2.4, 3.0], NOT [2.0, 4.0]
+
+      // Multi-subseg graph_step sharing graph_replay_id=1 -> count=1, summed hw_ns, label kept.
+      std::vector<ProfSubmitInput> ms(2);
+      ms[0].host_submit_ns = 1'000'000ull; ms[0].hw_end_ns = 2'000'000ull; ms[0].hw_ts_resolved = true;
+      ms[0].tpc_ops = 1u; ms[0].graph_id = 42u; ms[0].graph_step_idx = 0; ms[0].graph_replay_id = 1u;
+      ms[0].graph_step_label = "static_pred";
+      ms[1].host_submit_ns = 2'000'000ull; ms[1].hw_end_ns = 3'500'000ull; ms[1].hw_ts_resolved = true;
+      ms[1].tpc_ops = 2u; ms[1].graph_id = 42u; ms[1].graph_step_idx = 0; ms[1].graph_replay_id = 1u;
+      ms[1].graph_step_label = "static_pred";
+      const ProfReport rms = analyze_prof_timeline({}, ms, 0u, 1u);
+      CHECK(rms.graph_steps.size() == 1u && rms.graph_steps[0].count == 1u);
+      CHECK(rms.graph_steps[0].hw_ns == 2'500'000ull && rms.graph_steps[0].tpc_ops == 3u);
+      CHECK(rms.graph_steps[0].label == "static_pred");
+
+      // Legacy accessed_bytes_hint without ExactHint mode is ignored.
+      TensorDesc td = make_contiguous_tensor_desc(AddrRef(0x100000ull), DType::FP32, Access::Read, {64u});
+      td.accessed_bytes_hint = 999999ull;  // mode stays DenseDescriptor
+      const TpcHbmWork tw = compute_tpc_hbm_work({td}, 0ull, 0ull);
+      CHECK(!tw.unknown && tw.bytes == 256ull);
+
+      // compute_static_pred_alias_pairs size-mismatch guard.
+      struct DummySpOp {
+        PredicateRef predicate{};
+        std::vector<Interval> reads;
+        std::vector<Interval> writes;
+      };
+      std::vector<DummySpOp> dops(2);
+      std::vector<StaticPredOpSummary> dsums(1);
+      StaticPredDagPlan ddag{};
+      CHECK(expect_throws([&]() { (void)compute_static_pred_alias_pairs(dops, dsums, ddag); }));
+    }
+    std::printf("  PASS [30]: Gate 0 recursive *_ms null-gating, P1-M2/M3, timeline, _gbs units & alias guard\n");
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");

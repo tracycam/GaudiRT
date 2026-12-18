@@ -1171,71 +1171,6 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     }
   }
 
-  // Legacy post-submit registration (used only by grt_context_track_op and
-  // gaudirt::capi::record_submission). Fails CLOSED into Device::Faulted if any
-  // allocation or Event record throws after hardware may have received a command.
-  gaudirt::Event record_submission_on_stream(gaudirt::Stream& target_stream,
-                                             bool is_comm_stream,
-                                             const std::vector<uint64_t>& read_addrs,
-                                             const std::vector<uint64_t>& write_addrs,
-                                             DeferredReleaseBag& bag,
-                                             std::vector<gaudirt::Buffer> temp_bufs = {}) {
-    try {
-      gaudirt::Event ev = target_stream.record();
-      const uint64_t seq = submit_seq.load(std::memory_order_relaxed) + 1ull;
-      submit_seq.store(seq, std::memory_order_release);
-      if (is_comm_stream) {
-        GrtBufferImpl::push_comm_ev(last_comm_evs, ev);
-      } else {
-        last_compute_ev = ev;
-      }
-
-      std::vector<std::shared_ptr<GrtBufferImpl>> kept;
-      auto retain_addr = [&](uint64_t addr, bool is_write) {
-        if (addr == 0ull) return;
-        if (auto sp = find_containing_buffer(addr)) {
-          if (is_comm_stream) {
-            GrtBufferImpl::push_comm_ev(sp->comm_use_evs, ev);
-            if (is_write) GrtBufferImpl::push_comm_ev(sp->comm_write_evs, ev);
-          } else {
-            sp->last_compute_use_seq = seq;
-            if (is_write) sp->last_compute_write_seq = seq;
-          }
-          push_unique_buf(kept, std::move(sp));
-        }
-      };
-      for (uint64_t a : read_addrs) retain_addr(a, /*is_write=*/false);
-      for (uint64_t a : write_addrs) retain_addr(a, /*is_write=*/true);
-
-      inflight.push_back(InflightSubmission{
-          seq, is_comm_stream, ev, {}, std::move(kept), {}, std::move(temp_bufs)});
-      try {
-        reap_completed(bag);
-        if (inflight.size() > kMaxInflightSubmissions) {
-          if (inflight.front().ev.valid()) inflight.front().ev.sync();
-          reap_completed(bag);
-        }
-      } catch (...) {
-        // Submission is already retained in `inflight`; do not lose retention on reap failure.
-      }
-      return ev;
-    } catch (...) {
-      if (dev) {
-        gaudirt::detail::device_mark_faulted(*dev);
-      }
-      any_dma_quarantined = true;
-      throw;
-    }
-  }
-
-  gaudirt::Event record_submission(const std::vector<uint64_t>& read_addrs,
-                                   const std::vector<uint64_t>& write_addrs,
-                                   DeferredReleaseBag& bag,
-                                   std::vector<gaudirt::Buffer> temp_bufs = {}) {
-    return record_submission_on_stream(*stream, /*is_comm_stream=*/false,
-                                       read_addrs, write_addrs, bag, std::move(temp_bufs));
-  }
-
   void prepare_comm_slots_for(const std::vector<std::shared_ptr<GrtBufferImpl>>& kept,
                               const std::vector<GrtBufferImpl*>& write_ptrs) {
     GrtBufferImpl::prepare_comm_ev_slot(last_comm_evs);
@@ -1474,36 +1409,6 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
     publish_prepared_noexcept(staged, target_stream, is_comm_stream);
   }
 
-  void track_op_operands(const grt_operand_span_t* read_spans, size_t num_reads,
-                         const grt_operand_span_t* write_spans, size_t num_writes,
-                         size_t op_sram_bytes,
-                         DeferredReleaseBag& bag) {
-    require_open("grt_context_track_op");
-    if (stream->is_capturing()) {
-      record_capture_operands(read_spans, num_reads, write_spans, num_writes, op_sram_bytes);
-      return;
-    }
-    try {
-      std::vector<uint64_t> reads;
-      std::vector<uint64_t> writes;
-      reads.reserve(num_reads);
-      writes.reserve(num_writes);
-      for (size_t i = 0; i < num_reads; ++i) {
-        if (read_spans[i].addr.addr != 0ull) reads.push_back(read_spans[i].addr.addr);
-      }
-      for (size_t i = 0; i < num_writes; ++i) {
-        if (write_spans[i].addr.addr != 0ull) writes.push_back(write_spans[i].addr.addr);
-      }
-      record_submission(reads, writes, bag);
-    } catch (...) {
-      if (dev) {
-        gaudirt::detail::device_mark_faulted(*dev);
-      }
-      any_dma_quarantined = true;
-      throw;
-    }
-  }
-
   void sync(DeferredReleaseBag& bag) {
     require_open("grt_context_sync");
     if (stream && stream->is_capturing()) {
@@ -1722,17 +1627,17 @@ bool teardown_context_device_locked(GrtContextImpl& c,
     }
   }
   c.profiler_enabled.store(false, std::memory_order_release);
+  // Stop Comm p2p_thread instances before tearing down profiler and streams.
+  for (HandleLink* n = c.live_comms.head.next; n != &c.live_comms.head; n = n->next) {
+    auto* cm = static_cast<grt_comm_t*>(n->payload);
+    if (cm) cm->comm.reset();
+  }
   c.profiler.reset();
   // Destroy DMA streams strictly before retiring/resetting tx_ring.
   c.h2d_stream.reset();
   c.d2h_stream.reset();
   c.stream.reset();
   c.cache.reset();
-
-  for (HandleLink* n = c.live_comms.head.next; n != &c.live_comms.head; n = n->next) {
-    auto* cm = static_cast<grt_comm_t*>(n->payload);
-    if (cm) cm->comm.reset();
-  }
 
   if (c.dev && faulted) {
     if (c.tx_ring) c.dev->retire(std::move(c.tx_ring));
@@ -1969,29 +1874,6 @@ SramArena& sram_arena(grt_context_t* ctx) {
   return require_ctx(ctx, "gaudirt::capi::sram_arena").sram;
 }
 
-Event record_submission(grt_context_t* ctx,
-                        const std::vector<uint64_t>& read_addrs,
-                        const std::vector<uint64_t>& write_addrs,
-                        std::vector<Buffer> temp_bufs) {
-  auto& c = require_ctx(ctx, "gaudirt::capi::record_submission");
-  CtxLockGuard lk(c);
-  auto& bag = lk.bag();
-  c.require_open("gaudirt::capi::record_submission");
-  return c.record_submission(read_addrs, write_addrs, bag, std::move(temp_bufs));
-}
-
-void track_op(grt_context_t* ctx,
-              const std::vector<grt_operand_span_t>& read_spans,
-              const std::vector<grt_operand_span_t>& write_spans,
-              size_t op_sram_bytes) {
-  auto& c = require_ctx(ctx, "gaudirt::capi::track_op");
-  CtxLockGuard lk(c);
-  auto& bag = lk.bag();
-  c.track_op_operands(read_spans.data(), read_spans.size(),
-                      write_spans.data(), write_spans.size(),
-                      op_sram_bytes, bag);
-}
-
 void wait_for_host_write(grt_context_t* ctx, uint64_t addr, size_t bytes) {
   auto& c = require_ctx(ctx, "gaudirt::capi::wait_for_host_write");
   CtxLockGuard lk(c);
@@ -2176,12 +2058,8 @@ int32_t grt_context_close_v2(grt_context_t* ctx, uint32_t* out_close_state) {
   return rc;
 }
 
-int32_t grt_context_close(grt_context_t* ctx) {
-  return grt_context_close_v2(ctx, nullptr);
-}
-
 void grt_context_destroy(grt_context_t* ctx) {
-  const int32_t rc = grt_context_close(ctx);
+  const int32_t rc = grt_context_close_v2(ctx, nullptr);
   if (rc == GRT_ERR_INFLIGHT) {
     std::fprintf(stderr,
                  "[GaudiRT ERROR] grt_context_destroy: hardware teardown could not be confirmed "
@@ -2571,26 +2449,23 @@ void grt_context_abort_op(grt_context_t* ctx) {
   c.resolve_aborted_prepared_noexcept(c.staged_op, *c.stream, /*as_comm=*/false);
 }
 
-int32_t grt_context_track_op(grt_context_t* ctx,
-                             const grt_operand_span_t* read_spans,
-                             size_t num_reads,
-                             const grt_operand_span_t* write_spans,
-                             size_t num_writes,
-                             size_t op_sram_bytes) {
+int32_t grt_capture_record_sram_bytes(grt_context_t* ctx, size_t op_sram_bytes) {
   clear_last_error();
   if (!ctx || !ctx->impl) {
-    set_last_error("grt_context_track_op: ctx is null");
-    return GRT_ERR_INVALID_ARG;
-  }
-  if ((num_reads > 0u && !read_spans) || (num_writes > 0u && !write_spans)) {
-    set_last_error("grt_context_track_op: null span array with non-zero count");
+    set_last_error("grt_capture_record_sram_bytes: ctx is null");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     CtxLockGuard lk(ctx->impl);
-    auto& bag = lk.bag();
-    ctx->impl->track_op_operands(
-        read_spans, num_reads, write_spans, num_writes, op_sram_bytes, bag);
+    auto& c = *ctx->impl;
+    c.require_open("grt_capture_record_sram_bytes");
+    if (!c.stream || !c.stream->is_capturing()) {
+      set_last_error("grt_capture_record_sram_bytes: requires active stream capture");
+      return GRT_ERR_INVALID_ARG;
+    }
+    if (op_sram_bytes > 0u) {
+      c.record_capture_operands(nullptr, 0u, nullptr, 0u, op_sram_bytes);
+    }
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -3008,20 +2883,6 @@ int32_t grt_host_unregister_v3(grt_host_mapping_t* mapping,
   }
   delete mapping;
   return rc;
-}
-
-int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping) {
-  return grt_host_unregister_v3(mapping, nullptr, nullptr);
-}
-
-void grt_host_unregister(grt_host_mapping_t* mapping) {
-  const int32_t rc = grt_host_unregister_v2(mapping);
-  if (rc == GRT_ERR_INFLIGHT) {
-    std::fprintf(stderr,
-                 "[GaudiRT ERROR] grt_host_unregister: %s "
-                 "(use grt_host_unregister_v2 to observe GRT_ERR_INFLIGHT)\n",
-                 g_last_error[0] ? g_last_error : "mapping could not be safely unmapped");
-  }
 }
 
 int32_t grt_host_alloc_pinned(grt_context_t* ctx,
@@ -5536,6 +5397,7 @@ void grt_p2p_work_destroy(grt_p2p_work_t* work) {
 }
 
 int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
+  clear_last_error();
   if (!ctx || !ctx->impl) {
     set_last_error("grt_profiler_set_enabled: null context");
     return GRT_ERR_INVALID_ARG;
@@ -5549,18 +5411,12 @@ int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
         impl.profiler = std::make_unique<gaudirt::StreamProfiler>(*impl.dev, *impl.stream);
       }
       impl.profiler->set_enabled(true);
-      const bool now_on = impl.profiler->is_enabled();
-      impl.profiler_enabled.store(now_on, std::memory_order_release);
-      if (!now_on) {
-        set_last_error("grt_profiler_set_enabled: profiler could not be enabled");
-        return GRT_ERR_RUNTIME;
-      }
+      impl.profiler_enabled.store(true, std::memory_order_release);
     } else {
       if (impl.profiler) {
         impl.profiler->set_enabled(false);
       }
-      const bool now_on = impl.profiler && impl.profiler->is_enabled();
-      impl.profiler_enabled.store(now_on, std::memory_order_release);
+      impl.profiler_enabled.store(false, std::memory_order_release);
     }
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -5574,15 +5430,36 @@ int32_t grt_profiler_is_enabled(const grt_context_t* ctx) {
 }
 
 int32_t grt_profiler_reset(grt_context_t* ctx) {
+  clear_last_error();
   if (!ctx || !ctx->impl) {
     set_last_error("grt_profiler_reset: null context");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     auto& impl = *ctx->impl;
-    CtxLockGuard lk(impl);
-    if (impl.profiler) {
-      impl.profiler->reset();
+    // Drain compute + observer streams outside ctx_mu via Events so blocking waits never
+    // stall cross-stream C-API submissions or buffer destructors.
+    gaudirt::Event compute_ev;
+    gaudirt::Event obs_ev;
+    {
+      CtxLockGuard lk(impl);
+      impl.require_open("grt_profiler_reset");
+      if (!impl.profiler) return GRT_OK;
+      if (impl.stream && !impl.stream->is_capturing()) {
+        compute_ev = impl.stream->record();
+      }
+      if (impl.dev) {
+        obs_ev = gaudirt::detail::device_record_profiler_obs_event(*impl.dev);
+      }
+    }
+    if (compute_ev.valid()) compute_ev.sync();
+    if (obs_ev.valid()) obs_ev.sync();
+    {
+      CtxLockGuard lk(impl);
+      impl.require_open("grt_profiler_reset");
+      if (impl.profiler) {
+        impl.profiler->reset();
+      }
     }
     return GRT_OK;
   } catch (const std::exception& e) {
@@ -5625,6 +5502,7 @@ void grt_profiler_scope_end(grt_context_t* ctx, uint64_t handle) {
 }
 
 int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
+  clear_last_error();
   if (!ctx || !ctx->impl || !out_json) {
     set_last_error("grt_profiler_export_json: null argument");
     return GRT_ERR_INVALID_ARG;
@@ -5632,16 +5510,61 @@ int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
   *out_json = nullptr;
   try {
     auto& impl = *ctx->impl;
-    CtxLockGuard lk(impl);
+    gaudirt::Event compute_ev;
+    gaudirt::Event obs_ev;
+    bool has_prof = false;
+    {
+      CtxLockGuard lk(impl);
+      impl.require_open("grt_profiler_export_json");
+      has_prof = (impl.profiler != nullptr);
+      if (has_prof) {
+        if (impl.stream && !impl.stream->is_capturing()) {
+          compute_ev = impl.stream->record();
+        }
+        if (impl.dev) {
+          obs_ev = gaudirt::detail::device_record_profiler_obs_event(*impl.dev);
+        }
+      }
+    }
     std::string json;
-    if (impl.profiler) {
-      json = impl.profiler->export_json();
-    } else {
+    if (!has_prof) {
       json = gaudirt::StreamProfiler::empty_report_json();
+    } else {
+      if (compute_ev.valid()) compute_ev.sync();
+      if (obs_ev.valid()) obs_ev.sync();
+      CtxLockGuard lk(impl);
+      impl.require_open("grt_profiler_export_json");
+      if (impl.profiler) {
+        json = impl.profiler->export_json();
+      } else {
+        json = gaudirt::StreamProfiler::empty_report_json();
+      }
     }
     auto* buf = static_cast<char*>(std::malloc(json.size() + 1u));
     if (!buf) {
       set_last_error("grt_profiler_export_json: out of memory");
+      return GRT_ERR_RUNTIME;
+    }
+    std::memcpy(buf, json.data(), json.size() + 1u);
+    *out_json = buf;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t grt_profiler_empty_report_json(char** out_json) {
+  clear_last_error();
+  if (!out_json) {
+    set_last_error("grt_profiler_empty_report_json: null out_json");
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_json = nullptr;
+  try {
+    const std::string json = gaudirt::StreamProfiler::empty_report_json();
+    auto* buf = static_cast<char*>(std::malloc(json.size() + 1u));
+    if (!buf) {
+      set_last_error("grt_profiler_empty_report_json: out of memory");
       return GRT_ERR_RUNTIME;
     }
     std::memcpy(buf, json.data(), json.size() + 1u);

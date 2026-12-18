@@ -9,10 +9,32 @@
 #include <string>
 
 #if defined(GAUDIRT_HOST_ONLY_C_PLANNER)
+#include <cstdlib>
+#include <cstring>
+#include "profiler_math.hpp"
 namespace {
 thread_local std::string g_host_last_error;
 }
 extern "C" const char* grt_last_error(void) { return g_host_last_error.c_str(); }
+extern "C" int32_t grt_profiler_empty_report_json(char** out_json) {
+  if (!out_json) {
+    try { g_host_last_error = "grt_profiler_empty_report_json: null out_json"; } catch (...) {}
+    return GRT_ERR_INVALID_ARG;
+  }
+  *out_json = nullptr;
+  try {
+    const std::string json = gaudirt::detail::format_prof_report_json(gaudirt::detail::ProfReport{});
+    auto* buf = static_cast<char*>(std::malloc(json.size() + 1u));
+    if (!buf) return GRT_ERR_RUNTIME;
+    std::memcpy(buf, json.data(), json.size() + 1u);
+    *out_json = buf;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    try { g_host_last_error = e.what(); } catch (...) {}
+    return GRT_ERR_RUNTIME;
+  }
+}
+extern "C" void grt_profiler_free_string(char* str) { std::free(str); }
 static void set_plan_err(const char* msg) noexcept {
   try { g_host_last_error = msg ? msg : ""; } catch (...) {}
 }

@@ -43,6 +43,7 @@ inline constexpr size_t kMaxConcurrentForkComputeSegs = 16u;
 // Single source of truth for per-Stream patch/eager ring capacities (shared by compile/launch/eager).
 inline constexpr size_t kStreamRingBytes = 16u * 1024u * 1024u;    // 16 MiB host_shared ring (MME/TPC)
 inline constexpr size_t kStreamHbmRingBytes = 4u * 1024u * 1024u;  // 4 MiB hbm_shared ring (EDMA)
+inline constexpr uint32_t kComputeCcbBytes = 1024u * 1024u;        // 1 MiB host_shared CCB (Compute/Comm/obs)
 
 struct BufferAccess {
   static scal_buffer_handle_t raw(const Buffer& b) noexcept {
@@ -143,6 +144,20 @@ inline constexpr bool is_variable_comm_op(CommOpKind kind) noexcept {
   return kind == CommOpKind::AllGatherV ||
          kind == CommOpKind::ReduceScatterV ||
          kind == CommOpKind::AllToAllV;
+}
+
+inline const char* comm_op_name(CommOpKind kind) noexcept {
+  switch (kind) {
+    case CommOpKind::AllReduce:      return "Comm::all_reduce";
+    case CommOpKind::ReduceScatter:  return "Comm::reduce_scatter";
+    case CommOpKind::AllGather:      return "Comm::all_gather";
+    case CommOpKind::AllToAll:       return "Comm::all_to_all";
+    case CommOpKind::Broadcast:      return "Comm::broadcast";
+    case CommOpKind::AllGatherV:     return "Comm::all_gather_v";
+    case CommOpKind::ReduceScatterV: return "Comm::reduce_scatter_v";
+    case CommOpKind::AllToAllV:      return "Comm::all_to_all_v";
+  }
+  return "Comm::collective";
 }
 
 struct CommSliceSlotData {
@@ -305,6 +320,7 @@ struct GraphStep {
   std::shared_ptr<StaticPredSegment> static_pred_seg;
   CommStep comm_step;
   int32_t wait_comm_step = -1;  // Target CommLaunch step index when kind == ComputeWaitComm
+  std::string label;            // Capture/compile-time attribution label (zero Pass-1 cost)
 };
 
 struct StreamInternalAccess {
@@ -370,10 +386,8 @@ struct StreamInternalAccess {
   static void prepare_wait_producer(Stream& consumer, const Stream& producer);
   static Event record_and_wait_prepared_noexcept(Stream& producer, Stream& consumer) noexcept;
   static Event record_submitted_noexcept(Stream& s) noexcept;
-  static void set_profiler(
-      Stream& s, StreamProfiler* profiler,
-      std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
   static std::weak_ptr<void> weak_impl_token(const Stream& s) noexcept;
+  static std::shared_ptr<detail::EventCompletionState> completion_state(const Stream& s) noexcept;
   static void set_profiler_by_token(
       const std::shared_ptr<void>& token, StreamProfiler* profiler,
       std::shared_ptr<detail::ProfilerForkState> fork_state = nullptr) noexcept;
@@ -381,28 +395,28 @@ struct StreamInternalAccess {
                                       const StreamProfiler* expected) noexcept;
   static void* raw_cg_by_token(const std::shared_ptr<void>& token) noexcept;
   static uint64_t expected_target_by_token(const std::shared_ptr<void>& token) noexcept;
+  static uint64_t submitted_target_by_token(const std::shared_ptr<void>& token) noexcept;
   static bool is_capturing_by_token(const std::shared_ptr<void>& token) noexcept;
   static void sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us = 10'000'000ULL);
   static bool has_profiler(const Stream& s) noexcept;
   static bool try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept;
   static uint64_t expected_target(const Stream& s) noexcept;
   static void* raw_cg_handle(const Stream& s) noexcept;
-  static uint64_t emit_empty_barrier(Stream& s, bool do_submit);
-  static uint64_t emit_zero_engine_barrier(Stream& s, bool do_submit);
-  static void profiler_on_eager_comm_fork(Stream& s, uint64_t comm_token, uint64_t comm_bytes);
-  static void profiler_on_eager_comm_join(Stream& s, uint64_t comm_token, uint64_t comm_bytes,
-                                          bool do_submit = true);
+  static void profiler_record_sync_eager_comm(Stream& s, uint64_t comm_bytes,
+                                              uint64_t pre_ns, bool do_submit = true);
   static void note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept;
 };
 
 namespace detail {
-void profiler_stage_comm_hw_interval(const std::shared_ptr<StreamProfiler::Impl>& prof,
+void profiler_stage_comm_hw_interval(Device::Impl& dev_impl,
+                                     uint64_t session_id,
                                      const LongSoRef& start_ref,
                                      const LongSoRef& end_ref,
                                      uint64_t tx_bytes,
                                      const LongSoRef& rtr_end_ref = {}) noexcept;
-void profiler_flush_comm_hw_intervals(const std::shared_ptr<StreamProfiler::Impl>& prof,
-                                      uint32_t so_idx) noexcept;
+void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexcept;
+void profiler_hw_teardown_streams(Device::Impl& dev_impl, bool faulted) noexcept;
+void profiler_hw_unmap_pools(Device::Impl& dev_impl) noexcept;
 }  // namespace detail
 
 struct CommInternalAccess {
@@ -446,8 +460,6 @@ struct CommInternalAccess {
   static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
   static bool comm_stream_dirty_or_faulted(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept;
-  static void lock_comm_mu(const std::shared_ptr<Comm::Impl>& impl);
-  static void unlock_comm_mu(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static uint32_t comm_rank(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void record_inbox_consumer_lso(const std::shared_ptr<Comm::Impl>& impl,
                                         const detail::LongSoRef& lso);
@@ -584,31 +596,78 @@ struct Device::Impl {
   //   14: pdma_tx2 (internal profiler Comm hardware timestamp observer).
   mutable detail::QueueSlotTable<detail::kNumPhysicalQueueSlots> queue_slots;
   mutable std::array<PhysicalQueueState, detail::kNumPhysicalQueueSlots> physical_queues;
-  // Active hardware profiler on this Device (lock-free relaxed/acquire check when disabled;
-  // mutex-guarded weak_ptr prevents UAF when Comm threads flush concurrently with ~StreamProfiler).
-  mutable std::atomic<bool> active_profiler_enabled{false};
-  mutable std::mutex active_profiler_mu;
-  mutable std::weak_ptr<StreamProfiler::Impl> active_profiler_wp;
+  // Device-owned profiler hardware state (lifetime == Device, never bound to a single
+  // StreamProfiler session). Lock order: obs_mu -> pool_mu -> pending_mu (never held
+  // across hardware waits or IRQ drains).
+  struct ProfilerHw {
+    struct TsChunk {
+      uint64_t handle = 0;
+      uint64_t* buf = nullptr;  // accessed strictly via std::atomic_ref<uint64_t>
+      size_t mmap_bytes = 0;
+      uint32_t capacity = 0;
+    };
+    struct SlotRef {
+      uint32_t chunk_idx = UINT32_MAX;
+      uint32_t offset = 0;
+      bool valid() const noexcept { return chunk_idx != UINT32_MAX; }
+    };
+    struct StagedCommHw {
+      uint64_t session_id = 0;
+      uint64_t sm_base = 0;
+      uint32_t sm_idx = 0;
+      uint32_t so_idx = 0;
+      uint64_t start_target = 0;
+      uint64_t rtr_end_target = 0;
+      uint64_t end_target = 0;
+      uint64_t tx_bytes = 0;
+    };
+    struct CommHwRec {
+      uint64_t session_id = 0;
+      SlotRef start{};
+      SlotRef rtr{};
+      SlotRef end{};
+      uint64_t tx_bytes = 0;
+      bool has_rtr = false;
+      bool all_registered = false;
+    };
 
-  // Device-cached hlthunk hardware timestamp pool (protected by active_profiler_mu).
-  // hlthunk_allocate_timestamp_elements() frees kernel backing memory only when `fd` closes
-  // (there is no hlthunk free symbol); caching avoids leaking on repeated StreamProfiler
-  // create/destroy cycles and retains `handle` if ::mmap fails. Unmapped in teardown_locked()
-  // strictly before hlthunk_close(fd).
-  struct CachedTsPool {
-    uint64_t handle = 0;
-    volatile uint64_t* buf = nullptr;
-    size_t mmap_bytes = 0;
-    uint32_t capacity = 0;
-    bool leased = false;
+    // Single source of truth for whether any session is currently enabled (0 = disabled).
+    std::atomic<uint64_t> active_session_id{0};
+    std::atomic<uint64_t> next_session_seq{1};
+    // Lock-free fast-path indicator for staged Comm intervals pending flush on doorbell.
+    std::atomic<bool> has_staged_comm{false};
+
+    // Protected by pool_mu (leaf relative to obs_mu; may acquire pending_mu).
+    std::mutex pool_mu;
+    const StreamProfiler* active_owner = nullptr;
+    std::vector<TsChunk> chunks;
+    uint32_t active_chunk = 0;
+    uint32_t ts_next = 0;
+    uint32_t ts_budget = 0;
+    uint32_t sessions_holding_ts = 0;
+    uint64_t unmapped_retry_handle = 0;
+    uint32_t unmapped_retry_cap = 0;
+    // Lazy 4 MiB HBM predicate-snapshot pool (Pitfall #30: Compute EDMA cannot write Host PMMU).
+    Buffer pred_snap_buf;
+    uint32_t pred_snap_next = 0;
+    uint32_t sessions_holding_pred_snap = 0;
+    bool pred_snap_oom = false;
+
+    // Single source of truth for registered kernel IRQ slots not yet confirmed != TS_NOT_EXP_VAL.
+    // Never cleared by session reset() or ~StreamProfiler(); compacted in-place on resolution.
+    std::mutex pending_mu;
+    std::vector<SlotRef> pending_irq_slots;
+    bool any_permanently_stuck = false;
+
+    // Protected by obs_mu (never held across sync/observe_wait_target/drain).
+    std::mutex obs_mu;
+    std::unique_ptr<Stream> comm_obs_stream;
+    std::vector<StagedCommHw> staged_comm_hw;
+    std::vector<CommHwRec> comm_hw_recs;
+    uint64_t comm_overflow_count = 0;
+    uint64_t comm_overflow_session_id = 0;
   };
-  mutable CachedTsPool ts_pool;
-
-  std::shared_ptr<StreamProfiler::Impl> acquire_active_profiler() const noexcept {
-    if (!active_profiler_enabled.load(std::memory_order_acquire)) return nullptr;
-    std::lock_guard<std::mutex> lk(active_profiler_mu);
-    return active_profiler_wp.lock();
-  }
+  mutable ProfilerHw profiler_hw;
 
   // Lazy private Sync Manager SOB/Monitor allocator (zero overhead for single-stream Compute).
   mutable std::mutex sync_pool_mu;

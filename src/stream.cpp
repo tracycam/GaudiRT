@@ -220,8 +220,8 @@ struct Stream::Impl {
     return prof_fork_state;
   }
   // Lightweight eager Fork-Join profiler attribution state on Comm streams (0 when unused).
-  uint64_t eager_prof_fork_seq = 0;
-  uint64_t eager_prof_fork_token = 0;
+  std::atomic<uint64_t> eager_prof_fork_seq{0};
+  std::atomic<uint64_t> eager_prof_fork_token{0};
   std::atomic<uint64_t> eager_prof_comm_bytes{0};
 
   // Pre-allocated intrusive retirement node (allocated once per Stream) so retiring
@@ -239,15 +239,16 @@ struct Stream::Impl {
   std::vector<std::weak_ptr<Stream::Impl>> attached_comm_streams;
 
   // Fork-Join capture-attachment state on StreamKind::Comm (active iff
-  // attached_capture_graph_id != 0):
+  // attached_capture_graph_id != 0). Atomic so `p2p_thread` reading
+  // `comm_stream.record()` does not data-race with capture attach/detach.
   std::weak_ptr<Stream::Impl> attached_capture_origin;
-  uint64_t attached_capture_graph_id = 0;
+  std::atomic<uint64_t> attached_capture_graph_id{0};
   std::vector<int32_t> attached_pending_waits;
   int32_t attached_last_comm_step = -1;
 
   void clear_capture_attachment() noexcept {
     attached_capture_origin.reset();
-    attached_capture_graph_id = 0;
+    attached_capture_graph_id.store(0u, std::memory_order_release);
     attached_pending_waits.clear();
     attached_last_comm_step = -1;
   }
@@ -1163,6 +1164,7 @@ struct Stream::Impl {
     try {
       reap_completed_tickets_nonblocking();
     } catch (...) {
+      quarantine_after_drain_failure();
       return false;
     }
     const uint32_t used = static_cast<uint32_t>(pi - ccb_tail_pi);
@@ -1545,15 +1547,15 @@ struct Stream::Impl {
 
       const bool multi_compute =
           switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
-      const bool must_submit = do_submit || multi_compute;
-      submit_via_cb = must_submit && !do_submit && (flush_cb != nullptr);
+      // Prefix-closed visibility (P0-4 / P1-G5): always submit this Compute queue before
+      // publishing its LongSO to `scq.arbiter` so a concurrently created Compute stream or
+      // sibling Comm stream can never observe an unsubmitted Compute target.
+      submit_via_cb = multi_compute && !do_submit && (flush_cb != nullptr);
       target = bump_target(1, /*set_ctr_now=*/false);
       tguard.finalize_fields(target, pi);
       // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard so a sibling Comm
-      // flush failure can never roll back Compute or skip arbiter/ticket publication (P0-1).
-      if (must_submit) {
-        submit();
-      }
+      // flush failure can never roll back Compute or skip arbiter/ticket publication.
+      submit();
       tx.commit();
       tguard.commit(target, pi);
       scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
@@ -1675,7 +1677,7 @@ struct Stream::Impl {
     if (notify_profiler && profiler != nullptr) {
       (void)profiler->on_hw_submit(target, packed.num_mme_ops, packed.num_tpc_ops,
                                    packed.num_edma_ops, /*is_comm=*/false, 0u,
-                                   /*graph_step_idx=*/-1, /*submitted_now=*/do_submit,
+                                   /*graph_step_idx=*/-1, submitted_expected_target,
                                    &packed.work, false, -1, 0ull,
                                    /*is_profiler_overhead=*/false, pre_ns);
     }
@@ -1718,7 +1720,8 @@ struct Stream::Impl {
                                 void (*flush_cb)(void*) = nullptr,
                                 void* flush_ctx = nullptr,
                                 int32_t graph_step_idx = -1,
-                                int32_t* out_submit_idx = nullptr) {
+                                int32_t* out_submit_idx = nullptr,
+                                const char* graph_step_label = nullptr) {
     if (seg.sub_segs.empty()) return;
     const detail::SobRef done_sob = dev.impl().static_seg_done_sob();
     const detail::MonRef done_mon = ensure_gp_mon_d0();
@@ -1775,8 +1778,6 @@ struct Stream::Impl {
     const size_t n_sub = seg.sub_segs.size();
     const bool capture_preds = (profiler != nullptr && profiler->is_enabled());
     const GraphExec::Impl* graph_raw = keep_graph.get();
-    std::vector<detail::PredMmeSnapRef> pred_refs;
-    int32_t last_sidx = -1;
     const auto& scq = dev.impl().static_cq;
     if (scq.active_compute_streams.load(std::memory_order_acquire) > 1u) {
       (void)ensure_long_mon();
@@ -1868,7 +1869,6 @@ struct Stream::Impl {
 
       const bool need_snap = capture_preds && !sub.pred_snap_ranges.empty();
       uint64_t target = 0u;
-      bool submitted_here = false;
       bool submit_via_cb = false;
       uint64_t sub_pre_ns = 0ull;
       InflightTicket sub_ticket =
@@ -1972,44 +1972,43 @@ struct Stream::Impl {
         push_fence_wait(hw_wait_fence_id, 1u);
         const bool multi_compute =
             switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
-        const bool want_direct_submit = is_last && do_submit && !need_snap;
-        submitted_here = want_direct_submit || multi_compute;
-        submit_via_cb = multi_compute && !want_direct_submit && (flush_cb != nullptr);
+        // Prefix-closed visibility (P0-4 / P1-G5): always submit this Compute queue before
+        // publishing its LongSO to `scq.arbiter` so no sibling stream observes an unsubmitted target.
+        submit_via_cb = multi_compute && !do_submit && (flush_cb != nullptr);
         // Structurally non-blocking: CCB space (including 512 B barrier) was reserved above.
-        // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard (P0-1).
+        // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard.
         target = emit_empty_barrier_prereserved(/*do_submit=*/false, /*set_ctr_now=*/false);
         tguard.finalize_fields(target, pi);
-        const uint64_t pre_ns = (is_last && profiler != nullptr) ? detail::monotonic_now_ns() : 0ull;
-        if (submitted_here) {
-          submit();
-        }
+        const uint64_t pre_ns = (profiler != nullptr) ? detail::monotonic_now_ns() : 0ull;
+        submit();
         tx.commit();
         tguard.commit(target, pi);
         scq.arbiter.publish_epoch(owned_slot, current_long_so(), configured_mons);
         arbiter_published = true;
-        if (is_last && profiler != nullptr) {
+        if (profiler != nullptr) {
           sub_pre_ns = pre_ns;
         }
       }
       if (submit_via_cb) {
         flush_cb(flush_ctx);
       }
-      if (is_last && profiler != nullptr) {
+      int32_t sub_sidx = -1;
+      if (profiler != nullptr) {
         const detail::HwWorkMetrics resolved =
-            (graph_raw != nullptr && !seg.patched_work.empty())
-                ? detail::resolve_graph_work(seg.work, seg.patched_work, graph_raw->patch_bases,
+            (graph_raw != nullptr && !sub.patched_work.empty())
+                ? detail::resolve_graph_work(sub.work, sub.patched_work, graph_raw->patch_bases,
                                              dev.props().sram_base, dev.props().sram_size)
-                : seg.work;
-        last_sidx = profiler->on_hw_submit(
-            target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
-            /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submitted_here,
+                : sub.work;
+        sub_sidx = profiler->on_hw_submit(
+            target, sub.num_mme_ops, sub.num_tpc_ops, /*num_edma_ops=*/0u,
+            /*is_comm=*/false, 0u, graph_step_idx, submitted_expected_target,
             &resolved, false, -1, 0ull,
-            /*is_profiler_overhead=*/false, sub_pre_ns);
-        if (out_submit_idx != nullptr) *out_submit_idx = last_sidx;
+            /*is_profiler_overhead=*/false, sub_pre_ns, graph_step_label);
+        if (out_submit_idx != nullptr) *out_submit_idx = sub_sidx;
       }
       if (need_snap) {
         // Pass-2 instrumented predicate snapshot: copy live 256B predicate lines via EDMA
-        // before the next segment/step can reuse SRAM. Zero profiler submit recorded!
+        // before the next segment/step can reuse SRAM; billed as `is_profiler_overhead`.
         std::vector<bool> range_ok(sub.pred_snap_ranges.size(), false);
         std::vector<uint32_t> range_base(sub.pred_snap_ranges.size(), 0u);
         bool submitted_after_snap = false;
@@ -2030,15 +2029,11 @@ struct Stream::Impl {
               continue;
             }
             const uint64_t pbase = graph_raw->patch_bases[rng.base_line.patch_id];
-            const int64_t poff = rng.base_line.patch_offset;
-            if (poff < 0) {
-              const uint64_t mag = 0ull - static_cast<uint64_t>(poff);
-              if (mag > pbase) continue;
-              src_va = pbase - mag;
-            } else {
-              const uint64_t pos = static_cast<uint64_t>(poff);
-              if (pbase > std::numeric_limits<uint64_t>::max() - pos) continue;
-              src_va = pbase + pos;
+            if (pbase == 0ull) continue;
+            try {
+              src_va = detail::apply_signed_offset(pbase, rng.base_line.patch_offset);
+            } catch (...) {
+              continue;
             }
           }
           if (src_va == 0ull ||
@@ -2072,41 +2067,44 @@ struct Stream::Impl {
             if (dev.is_faulted()) throw;
           }
         }
-        if (is_last && do_submit && !submitted_after_snap) {
+        if (is_last && do_submit && !submitted_after_snap && pi != submitted_pi) {
           submit();
         }
-        if (is_last && any_snap_dispatched) {
+        if (any_snap_dispatched) {
           (void)profiler->on_hw_submit(
               expected_target, 0u, 0u, 0u, /*is_comm=*/false, 0u,
-              /*graph_step_idx=*/-1, /*submitted_now=*/submitted_after_snap || (is_last && do_submit),
+              /*graph_step_idx=*/-1, submitted_expected_target,
               nullptr, false, -1, 0ull,
               /*is_profiler_overhead=*/true, snap_pre_ns);
         }
-        const auto* pb = graph_raw ? &graph_raw->patch_bases : nullptr;
-        const uint64_t sb = dev.props().sram_base;
-        const uint64_t ss = dev.props().sram_size;
-        for (const auto& rec : sub.pred_mme_ops) {
-          if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
-            uint64_t mme_hbm = 0ull;
-            if (rec.hbm_valid) {
-              if (!detail::is_sram_ref_resolved(rec.addr_a, pb, sb, ss)) mme_hbm += rec.a_bytes;
-              if (!detail::is_sram_ref_resolved(rec.addr_b, pb, sb, ss)) mme_hbm += rec.b_bytes;
-              if (!detail::is_sram_ref_resolved(rec.addr_c, pb, sb, ss)) mme_hbm += rec.c_bytes;
+        if (sub_sidx >= 0) {
+          std::vector<detail::PredMmeSnapRef> sub_pred_refs;
+          const auto* pb = graph_raw ? &graph_raw->patch_bases : nullptr;
+          const uint64_t sb = dev.props().sram_base;
+          const uint64_t ss = dev.props().sram_size;
+          for (const auto& rec : sub.pred_mme_ops) {
+            if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
+              uint64_t mme_hbm = 0ull;
+              if (rec.hbm_valid) {
+                if (!detail::is_sram_ref_resolved(rec.addr_a, pb, sb, ss)) mme_hbm += rec.a_bytes;
+                if (!detail::is_sram_ref_resolved(rec.addr_b, pb, sb, ss)) mme_hbm += rec.b_bytes;
+                if (!detail::is_sram_ref_resolved(rec.addr_c, pb, sb, ss)) mme_hbm += rec.c_bytes;
+              }
+              sub_pred_refs.push_back(detail::PredMmeSnapRef{
+                  range_base[rec.range_idx] + rec.line_off,
+                  rec.pred_id,
+                  rec.bf16_flops,
+                  rec.fp16_flops,
+                  rec.fp8_flops,
+                  mme_hbm,
+                  rec.hbm_valid});
             }
-            pred_refs.push_back(detail::PredMmeSnapRef{
-                range_base[rec.range_idx] + rec.line_off,
-                rec.pred_id,
-                rec.bf16_flops,
-                rec.fp16_flops,
-                rec.fp8_flops,
-                mme_hbm,
-                rec.hbm_valid});
+          }
+          if (!sub_pred_refs.empty()) {
+            profiler->attach_pred_mme_records(sub_sidx, std::move(sub_pred_refs));
           }
         }
       }
-    }
-    if (last_sidx >= 0 && !pred_refs.empty() && profiler != nullptr) {
-      profiler->attach_pred_mme_records(last_sidx, std::move(pred_refs));
     }
   }
 
@@ -2381,13 +2379,13 @@ std::shared_ptr<Stream::Impl> create_stream_impl(const Device& dev,
 
     if (kind == StreamKind::Comm) {
       pq.cg = nullptr;
-      pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for scaleout_send ARC
+      pq.ccb_size = kComputeCcbBytes;  // 1 MiB host_shared CCB for scaleout_send ARC
       pq.nop_opcode = SCHED_SCALEOUT_SEND_ARC_CMD_NOP;
       // Disjoint 8-fence hardware block per Comm stream: [64..71], [72..79], ..., [120..127]
       pq.hw_wait_fence_id = 64u + index * 8u;
     } else {
       if (kind == StreamKind::Compute || (kind == StreamKind::DmaH2D && index == 2u)) {
-        pq.ccb_size = 1024u * 1024u;  // 1 MiB host_shared CCB for deep multi-layer graphs / profiler observer
+        pq.ccb_size = kComputeCcbBytes;  // 1 MiB host_shared CCB for deep multi-layer graphs / profiler observer
       }
       pq.nop_opcode = SCHED_COMPUTE_ARC_CMD_NOP;
       pq.hw_wait_fence_id = (slot == 14) ? 38u : (32u + static_cast<uint32_t>(slot));
@@ -2666,7 +2664,9 @@ Event StreamInternalAccess::record_no_flush(Stream& s) {
   if (!uncovered.empty()) {
     extra_deps = std::make_shared<std::vector<Event>>(std::move(uncovered));
   }
-  const uint64_t prof_tok = (si.kind == StreamKind::Comm) ? si.eager_prof_fork_token : 0ull;
+  const uint64_t prof_tok =
+      (si.kind == StreamKind::Comm) ? si.eager_prof_fork_token.load(std::memory_order_acquire)
+                                    : 0ull;
   const uint64_t prof_bytes =
       (si.kind == StreamKind::Comm) ? si.eager_prof_comm_bytes.load(std::memory_order_relaxed)
                                     : 0ull;
@@ -2768,7 +2768,9 @@ uint64_t StreamInternalAccess::capture_graph_id(const Stream& s) {
 }
 
 uint64_t StreamInternalAccess::comm_attached_graph_id(const Stream& comm_stream) {
-  return comm_stream.impl_ ? comm_stream.impl_->attached_capture_graph_id : 0u;
+  return comm_stream.impl_
+             ? comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire)
+             : 0u;
 }
 
 bool StreamInternalAccess::is_comm_capture_attached(const Stream& comm_stream) {
@@ -2803,12 +2805,13 @@ void StreamInternalAccess::validate_forked_comm_slice_arg(Stream& comm_stream,
                                                           size_t required_unit_bytes,
                                                           bool commit) {
   auto& si = require_live(comm_stream.impl_);
-  if (si.kind != StreamKind::Comm || si.attached_capture_graph_id == 0u) {
+  const uint64_t att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
+  if (si.kind != StreamKind::Comm || att_gid == 0u) {
     throw std::logic_error("validate_forked_comm_slice_arg requires capture-attached Comm stream");
   }
   auto origin = si.attached_capture_origin.lock();
   if (!origin || !origin->capture_graph ||
-      GraphInternalAccess::graph_id(*origin->capture_graph) != si.attached_capture_graph_id) {
+      GraphInternalAccess::graph_id(*origin->capture_graph) != att_gid) {
     throw std::logic_error("Comm stream capture attachment expired");
   }
   GraphInternalAccess::validate_comm_slice_arg(*origin->capture_graph, slices, expected_world_size,
@@ -2832,7 +2835,7 @@ void StreamInternalAccess::join_comm_frontier_into_compute(Stream& compute_strea
     throw std::logic_error("join_comm_frontier_into_compute requires active Compute capture");
   }
   const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
-  if (ci.attached_capture_graph_id != gid) return;
+  if (ci.attached_capture_graph_id.load(std::memory_order_acquire) != gid) return;
 
   if (ci.attached_last_comm_step >= 0 &&
       GraphInternalAccess::is_comm_launch_step(*si.capture_graph, ci.attached_last_comm_step)) {
@@ -2865,7 +2868,8 @@ void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
   }
   const uint64_t gid = GraphInternalAccess::graph_id(*si.capture_graph);
   const bool same_graph_attached =
-      (comm_stream.impl_ && comm_stream.impl_->attached_capture_graph_id == gid);
+      (comm_stream.impl_ &&
+       comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire) == gid);
   if (same_graph_attached) {
     step.wait_steps = comm_stream.impl_->attached_pending_waits;
   }
@@ -2879,12 +2883,13 @@ void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
 
 void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep step) {
   auto& si = require_live(comm_stream.impl_);
-  if (si.kind != StreamKind::Comm || si.attached_capture_graph_id == 0u) {
+  const uint64_t att_gid = si.attached_capture_graph_id.load(std::memory_order_acquire);
+  if (si.kind != StreamKind::Comm || att_gid == 0u) {
     throw std::logic_error("record_forked_comm_step requires capture-attached Comm stream");
   }
   auto origin = si.attached_capture_origin.lock();
   if (!origin || !origin->capture_graph ||
-      GraphInternalAccess::graph_id(*origin->capture_graph) != si.attached_capture_graph_id) {
+      GraphInternalAccess::graph_id(*origin->capture_graph) != att_gid) {
     si.clear_capture_attachment();
     throw std::logic_error(
         "Comm stream capture attachment expired (origin Compute stream ended capture)");
@@ -3003,6 +3008,11 @@ std::weak_ptr<void> StreamInternalAccess::weak_impl_token(const Stream& s) noexc
   return s.impl_;
 }
 
+std::shared_ptr<detail::EventCompletionState> StreamInternalAccess::completion_state(
+    const Stream& s) noexcept {
+  return s.impl_ ? s.impl_->completion : nullptr;
+}
+
 void StreamInternalAccess::set_profiler_by_token(
     const std::shared_ptr<void>& token, StreamProfiler* profiler,
     std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
@@ -3037,27 +3047,33 @@ void* StreamInternalAccess::raw_cg_by_token(const std::shared_ptr<void>& token) 
 
 uint64_t StreamInternalAccess::expected_target_by_token(const std::shared_ptr<void>& token) noexcept {
   if (!token) return 0ull;
-  return std::static_pointer_cast<Stream::Impl>(token)->expected_target;
+  return static_cast<Stream::Impl*>(token.get())->expected_target;
+}
+
+uint64_t StreamInternalAccess::submitted_target_by_token(const std::shared_ptr<void>& token) noexcept {
+  if (!token) return 0ull;
+  return static_cast<Stream::Impl*>(token.get())->submitted_expected_target;
 }
 
 bool StreamInternalAccess::is_capturing_by_token(const std::shared_ptr<void>& token) noexcept {
   if (!token) return false;
   auto si = std::static_pointer_cast<Stream::Impl>(token);
-  return si->capture_graph != nullptr || si->attached_capture_graph_id != 0u;
+  return si->capture_graph != nullptr ||
+         si->attached_capture_graph_id.load(std::memory_order_acquire) != 0u;
 }
 
-void StreamInternalAccess::sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us) {
-  if (!token) return;
-  auto& s = *std::static_pointer_cast<Stream::Impl>(token);
+static void sync_stream_impl(Stream::Impl& s, uint64_t timeout_us) {
   s.require_healthy("Stream::sync");
-  if (s.capture_graph != nullptr || s.attached_capture_graph_id != 0u) {
+  if (s.capture_graph != nullptr ||
+      s.attached_capture_graph_id.load(std::memory_order_acquire) != 0u) {
     throw std::logic_error(
         "Stream::sync(): cannot synchronize a stream while capture is active");
   }
   s.flush_eager_batch();
   if (s.expected_target > s.completed_target) {
     s.wait_target(s.expected_target, timeout_us);
-  } else if (s.pi != s.submitted_pi) {
+  }
+  if (s.pi != s.submitted_pi) {
     (void)s.submit_if_dirty();
   }
   if (!s.pending_waits.empty()) {
@@ -3073,25 +3089,18 @@ void StreamInternalAccess::sync_by_token(const std::shared_ptr<void>& token, uin
   }
 }
 
+void StreamInternalAccess::sync_by_token(const std::shared_ptr<void>& token, uint64_t timeout_us) {
+  if (!token) return;
+  const std::shared_ptr<void> pin = token;
+  sync_stream_impl(*static_cast<Stream::Impl*>(pin.get()), timeout_us);
+}
+
 bool StreamInternalAccess::has_profiler(const Stream& s) noexcept {
   return s.impl_ && s.impl_->profiler != nullptr;
 }
 
 bool StreamInternalAccess::try_ensure_ccb_space_noblock(Stream& s, uint32_t need_bytes) noexcept {
   return s.impl_ && s.impl_->try_ensure_ccb_space_noblock(need_bytes);
-}
-
-void StreamInternalAccess::set_profiler(
-    Stream& s, StreamProfiler* profiler,
-    std::shared_ptr<detail::ProfilerForkState> fork_state) noexcept {
-  if (!s.impl_) return;
-  s.impl_->profiler = profiler;
-  {
-    std::lock_guard<std::mutex> lk(s.impl_->prof_fork_mu);
-    s.impl_->prof_fork_state = std::move(fork_state);
-    s.impl_->prof_fork_active.store(s.impl_->prof_fork_state != nullptr,
-                                    std::memory_order_release);
-  }
 }
 
 uint64_t StreamInternalAccess::expected_target(const Stream& s) noexcept {
@@ -3102,31 +3111,14 @@ void* StreamInternalAccess::raw_cg_handle(const Stream& s) noexcept {
   return s.impl_ ? static_cast<void*>(s.impl_->cg) : nullptr;
 }
 
-uint64_t StreamInternalAccess::emit_empty_barrier(Stream& s, bool do_submit) {
-  auto& si = require_live(s.impl_);
-  return si.emit_empty_barrier(do_submit);
-}
-
-uint64_t StreamInternalAccess::emit_zero_engine_barrier(Stream& s, bool do_submit) {
-  auto& si = require_live(s.impl_);
-  return si.emit_zero_engine_barrier(do_submit);
-}
-
-void StreamInternalAccess::profiler_on_eager_comm_fork(
-    Stream& s, uint64_t comm_token, uint64_t comm_bytes) {
+void StreamInternalAccess::profiler_record_sync_eager_comm(
+    Stream& s, uint64_t comm_bytes, uint64_t pre_ns, bool do_submit) {
   if (!s.impl_ || s.impl_->profiler == nullptr) return;
-  auto* prof = s.impl_->profiler;
-  prof->on_comm_fork(comm_token, comm_bytes, prof->last_submit_idx());
-}
-
-void StreamInternalAccess::profiler_on_eager_comm_join(
-    Stream& s, uint64_t comm_token, uint64_t comm_bytes, bool do_submit) {
-  if (!s.impl_ || s.impl_->profiler == nullptr) return;
-  const uint64_t pre_ns = detail::monotonic_now_ns();
   const uint64_t t = s.impl_->emit_empty_barrier(do_submit);
-  (void)s.impl_->profiler->on_comm_join(comm_token, t, comm_bytes,
-                                        /*graph_step_idx=*/-1, do_submit,
-                                        /*require_pending_fork=*/false, pre_ns);
+  (void)s.impl_->profiler->on_hw_submit(
+      t, 0u, 0u, 0u, /*is_comm=*/true, comm_bytes, /*graph_step_idx=*/-1,
+      s.impl_->submitted_expected_target, nullptr,
+      /*comm_has_fork=*/false, -1, 0ull, /*is_profiler_overhead=*/false, pre_ns);
 }
 
 void StreamInternalAccess::note_comm_stream_bytes(Stream& comm_stream, uint64_t bytes) noexcept {
@@ -3264,7 +3256,8 @@ StreamKind Stream::kind() const { return require_live(impl_).kind; }
 
 bool Stream::is_capturing() const {
   const auto& s = require_live(impl_);
-  return s.capture_graph != nullptr || s.attached_capture_graph_id != 0u;
+  return s.capture_graph != nullptr ||
+         s.attached_capture_graph_id.load(std::memory_order_acquire) != 0u;
 }
 
 void Stream::reserve_capture_segment(size_t need_mme, size_t need_tpc, size_t need_edma) {
@@ -3811,9 +3804,9 @@ void Stream::launch(const GraphExec& exec) {
                                            s.dev.props().sram_base, s.dev.props().sram_size);
       (void)s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
                                      ex.num_edma_ops, /*is_comm=*/false, 0u,
-                                     /*graph_step_idx=*/0, /*submitted_now=*/true,
+                                     /*graph_step_idx=*/0, s.submitted_expected_target,
                                      &resolved, false, -1, 0ull,
-                                     /*is_profiler_overhead=*/false, pre_ns);
+                                     /*is_profiler_overhead=*/false, pre_ns, "compute");
     }
     return;
   }
@@ -3919,12 +3912,12 @@ void Stream::launch(const GraphExec& exec) {
           std::move(comm_sp), sa, ra};
     }
   }
-  // Canonical pointer order for all multi-Comm flush / fault_domain / step-lock acquisitions
-  // (prevents AB-BA deadlock when two threads launch overlapping Comm sets in opposite order).
+  // Canonical total pointer order for multi-Comm flush / fault_domain sweeps.
+  const std::less<const Comm::Impl*> ptr_lt{};
   for (size_t i = 1u; i < num_unique_comms; ++i) {
     auto key = std::move(unique_comms[i]);
     size_t j = i;
-    while (j > 0u && key.get() < unique_comms[j - 1u].get()) {
+    while (j > 0u && ptr_lt(key.get(), unique_comms[j - 1u].get())) {
       unique_comms[j] = std::move(unique_comms[j - 1u]);
       --j;
     }
@@ -4024,36 +4017,6 @@ void Stream::launch(const GraphExec& exec) {
       break;
     }
   };
-  // When a composite graph spans >= 2 distinct Comms, enqueue_* may call
-  // CompositeFlushCtx::flush() while holding its own comm_mu. Locking all sorted
-  // `unique_comms` for the duration of each CommLaunch step (never across Compute steps)
-  // enforces strict ascending pointer order with zero overhead for single-Comm graphs.
-  struct ScopedMultiCommLock {
-    const std::shared_ptr<Comm::Impl>* comms = nullptr;
-    size_t locked = 0u;
-    ScopedMultiCommLock(const std::shared_ptr<Comm::Impl>* c, size_t n) : comms(c) {
-      if (n <= 1u) return;
-      try {
-        for (size_t k = 0u; k < n; ++k) {
-          CommInternalAccess::lock_comm_mu(comms[k]);
-          ++locked;
-        }
-      } catch (...) {
-        unlock_all();
-        throw;
-      }
-    }
-    void unlock_all() noexcept {
-      while (locked > 0u) {
-        --locked;
-        CommInternalAccess::unlock_comm_mu(comms[locked]);
-      }
-    }
-    ~ScopedMultiCommLock() noexcept { unlock_all(); }
-    ScopedMultiCommLock(const ScopedMultiCommLock&) = delete;
-    ScopedMultiCommLock& operator=(const ScopedMultiCommLock&) = delete;
-  };
-
   const uint64_t replay_token_base =
       (reinterpret_cast<uintptr_t>(&ex) ^ (static_cast<uint64_t>(nsteps) << 32)) << 16;
   const int32_t pre_graph_submit_idx =
@@ -4063,6 +4026,7 @@ void Stream::launch(const GraphExec& exec) {
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
+      const uint64_t comp_pre_ns = (s.profiler != nullptr) ? detail::monotonic_now_ns() : 0ull;
       launch_single_compute_seg(*step.compute_seg, exec_sp, /*do_submit=*/false,
                                 &CompositeFlushCtx::callback, &flush_ctx);
       if (s.profiler != nullptr) {
@@ -4077,8 +4041,8 @@ void Stream::launch(const GraphExec& exec) {
             s.expected_target, step.compute_seg->num_mme_ops,
             step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
             /*is_comm=*/false, 0u, static_cast<int32_t>(i),
-            /*submitted_now=*/false,
-            &resolved);
+            s.submitted_expected_target,
+            &resolved, false, -1, 0ull, false, comp_pre_ns, step.label.c_str());
       }
       step_long_so[i] = s.current_long_so();
       record_inbox_consumers(i);
@@ -4087,12 +4051,11 @@ void Stream::launch(const GraphExec& exec) {
       s.dispatch_static_pred_seg(*step.static_pred_seg, exec_sp, {}, {},
                                  /*do_submit=*/false,
                                  &CompositeFlushCtx::callback, &flush_ctx,
-                                 static_cast<int32_t>(i), &sidx);
+                                 static_cast<int32_t>(i), &sidx, step.label.c_str());
       step_submit_idx[i] = sidx;
       step_long_so[i] = s.current_long_so();
       record_inbox_consumers(i);
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
-      ScopedMultiCommLock multi_comm_lk(unique_comms.data(), num_unique_comms);
       detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
       for (int32_t w : step.comm_step.wait_steps) {
@@ -4105,6 +4068,11 @@ void Stream::launch(const GraphExec& exec) {
       }
       if (!waits_on_in_graph_compute) {
         wait_refs.merge_from(entry_frontier);
+      }
+      // Prefix-closed visibility (P0-4): never expose an unsubmitted Compute target to a
+      // shared `comm_stream` that another thread (p2p_thread / unregister_buffer) may flush.
+      if (waits_on_in_graph_compute && s.pi != s.submitted_pi) {
+        s.submit();
       }
       Event ev_comm;
       if (step.comm_step.use_small_inbox) {
@@ -4213,8 +4181,8 @@ void Stream::launch(const GraphExec& exec) {
         step_submit_idx[i] = s.profiler->on_comm_join(
             replay_token_base + static_cast<uint64_t>(w), comm_t,
             prof_comm_bytes,
-            static_cast<int32_t>(i), /*submitted_now=*/false,
-            /*require_pending_fork=*/false, pre_ns);
+            static_cast<int32_t>(i), s.submitted_expected_target,
+            /*require_pending_fork=*/false, pre_ns, step.label.c_str());
       }
       if (!has_later_compute) {
         s.merge_pending_wait_flattened(step_comm_ev[w]);
@@ -4334,10 +4302,11 @@ Event Stream::record() {
                  impl_,
                  std::move(frontier));
   }
-  if (s.attached_capture_graph_id != 0u) {
+  const uint64_t rec_att_gid = s.attached_capture_graph_id.load(std::memory_order_acquire);
+  if (rec_att_gid != 0u) {
     auto origin = s.attached_capture_origin.lock();
     if (!origin || !origin->capture_graph ||
-        GraphInternalAccess::graph_id(*origin->capture_graph) != s.attached_capture_graph_id) {
+        GraphInternalAccess::graph_id(*origin->capture_graph) != rec_att_gid) {
       s.clear_capture_attachment();
       throw std::logic_error(
           "Stream::record(): Comm stream capture attachment expired");
@@ -4352,7 +4321,7 @@ Event Stream::record() {
       }
     }
     return Event(s.dev.impl().device_uid,
-                 s.attached_capture_graph_id,
+                 rec_att_gid,
                  /*capture_origin_kind=*/2u,
                  impl_,
                  std::move(frontier));
@@ -4400,14 +4369,15 @@ void Stream::wait(const Event& ev) {
     }
 
     // 2. Already capture-attached Comm stream -> additional Fork or Comm -> Comm handoff.
-    if (self.attached_capture_graph_id != 0u) {
-      if (ev.capture_graph_id_ != self.attached_capture_graph_id) {
+    const uint64_t wait_att_gid = self.attached_capture_graph_id.load(std::memory_order_acquire);
+    if (wait_att_gid != 0u) {
+      if (ev.capture_graph_id_ != wait_att_gid) {
         throw std::logic_error(
             "Stream::wait(): cannot mix two different Graph captures on Comm::stream()");
       }
       auto origin = self.attached_capture_origin.lock();
       if (!origin || !origin->capture_graph ||
-          GraphInternalAccess::graph_id(*origin->capture_graph) != self.attached_capture_graph_id) {
+          GraphInternalAccess::graph_id(*origin->capture_graph) != wait_att_gid) {
         self.clear_capture_attachment();
         throw std::logic_error(
             "Stream::wait(): Comm stream capture attachment expired");
@@ -4441,7 +4411,7 @@ void Stream::wait(const Event& ev) {
           "Stream::wait(): Fork-Join capture requires Comm::stream() on the same Device");
     }
     self.attached_capture_origin = origin;
-    self.attached_capture_graph_id = ev.capture_graph_id_;
+    self.attached_capture_graph_id.store(ev.capture_graph_id_, std::memory_order_release);
     self.attached_pending_waits.clear();
     self.attached_last_comm_step = -1;
     merge_frontier(self.attached_pending_waits, ev);
@@ -4450,7 +4420,8 @@ void Stream::wait(const Event& ev) {
   }
 
   // --- Eager Event handling ---
-  if (self.capture_graph || self.attached_capture_graph_id != 0u) {
+  if (self.capture_graph ||
+      self.attached_capture_graph_id.load(std::memory_order_acquire) != 0u) {
     throw std::logic_error("Cannot wait on an external Eager Event while capturing");
   }
   self.flush_eager_batch();
@@ -4515,12 +4486,14 @@ void Stream::wait(const Event& ev) {
     if (self.kind == StreamKind::Comm) {
       if (auto src = ev.impl_.lock(); src && src.get() != &self && src->kind == StreamKind::Compute) {
         if (auto fs = src->get_prof_fork_state()) {
-          const uint64_t tok =
-              (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^
-              (++self.eager_prof_fork_seq);
-          self.eager_prof_fork_token = tok ? tok : 1ull;
+          const uint64_t seq =
+              self.eager_prof_fork_seq.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+          const uint64_t raw_tok =
+              (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&self)) << 20) ^ seq;
+          const uint64_t tok = raw_tok ? raw_tok : 1ull;
           self.eager_prof_comm_bytes.store(0ull, std::memory_order_relaxed);
-          fs->record_fork_latest(self.eager_prof_fork_token, 0ull);
+          self.eager_prof_fork_token.store(tok, std::memory_order_release);
+          fs->record_fork_latest(tok, 0ull);
         }
       }
     } else if (self.kind == StreamKind::Compute && self.profiler != nullptr &&
@@ -4529,7 +4502,7 @@ void Stream::wait(const Event& ev) {
       const uint64_t pre_ns = detail::monotonic_now_ns();
       const uint64_t comm_t = self.emit_empty_barrier(/*do_submit=*/true);
       (void)self.profiler->on_comm_join(ev.prof_comm_token_, comm_t,
-                                        ev.prof_comm_bytes_, -1, /*submitted_now=*/true,
+                                        ev.prof_comm_bytes_, -1, self.submitted_expected_target,
                                         /*require_pending_fork=*/true, pre_ns);
     }
   }
@@ -4541,8 +4514,7 @@ void Stream::wait(const Event& ev) {
 }
 
 void Stream::sync(uint64_t timeout_us) {
-  (void)require_live(impl_);
-  StreamInternalAccess::sync_by_token(impl_, timeout_us);
+  sync_stream_impl(require_live(impl_), timeout_us);
 }
 
 namespace detail {

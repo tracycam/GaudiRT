@@ -51,6 +51,10 @@ void stream_prepare_wait_producer(Stream& consumer, const Stream& producer);
 Event stream_record_and_wait_prepared_noexcept(Stream& producer,
                                                Stream& consumer) noexcept;
 
+// Records an Event for the Device's Comm profiler observer stream (if created) without
+// blocking, so C-ABI export_json/reset can wait outside ctx_mu via Event::sync().
+Event device_record_profiler_obs_event(const Device& dev) noexcept;
+
 // Zero-alloc, no-throw Event capture on a Stream whose work was already submitted (no
 // flush, no uncovered-wait vector allocation). Used after irreversible launch().
 Event stream_record_submitted_noexcept(Stream& s) noexcept;

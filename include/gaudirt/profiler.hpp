@@ -40,8 +40,11 @@ enum class ProfCategory : uint32_t {
 //   - Cross-thread Comm-stream `Stream::wait(compute_ev)` observes eager fork attribution
 //     through a cycle-free, mutex-protected fork table (safe against concurrent submissions,
 //     reset(), set_enabled(), and ~StreamProfiler()).
-//   - Disable (set_enabled(false)) before destroying while independent Comm streams flush
-//     hardware interval records via the device-wide active profiler pointer.
+//   - Hardware timestamp pool, pending kernel IRQ slot ledger, predicate snapshot buffer,
+//     and the Comm observer stream (`pdma_tx2`) are owned directly by `Device` (lifetime ==
+//     `Device`). `StreamProfiler` is a lightweight, single-threaded recording session
+//     stamped with a monotonic `session_id`; `~StreamProfiler()` is O(1) and non-blocking,
+//     and background Comm threads never hold ownership of a `StreamProfiler` instance.
 class StreamProfiler {
  public:
   StreamProfiler(const Device& dev, Stream& compute_stream,
@@ -84,41 +87,35 @@ class StreamProfiler {
                        bool is_comm,
                        uint64_t comm_bytes,
                        int32_t graph_step_idx,
-                       bool submitted_now,
+                       uint64_t submitted_target,
                        const detail::HwWorkMetrics* work = nullptr,
                        bool comm_has_fork = false,
                        int32_t comm_fork_submit_idx = -1,
                        uint64_t comm_fork_host_ns = 0,
                        bool is_profiler_overhead = false,
-                       uint64_t host_submit_ns_override = 0);
+                       uint64_t host_submit_ns_override = 0,
+                       const char* graph_step_label = nullptr);
   bool alloc_pred_snap_lines(uint32_t num_lines,
                              uint64_t& dev_addr_out,
                              uint32_t& base_line_idx_out);
   void attach_pred_mme_records(int32_t submit_idx,
                                std::vector<detail::PredMmeSnapRef> refs);
-  void stage_comm_hw_interval(uint64_t sm_base,
-                              uint32_t sm_idx,
-                              uint32_t so_idx,
-                              uint64_t start_target,
-                              uint64_t end_target,
-                              uint64_t tx_bytes,
-                              uint64_t rtr_end_target = 0);
-  void flush_comm_hw_intervals(uint32_t so_idx);
   void on_comm_fork(uint64_t comm_token, uint64_t comm_bytes, int32_t fork_submit_idx);
   bool has_pending_fork(uint64_t comm_token) const noexcept;
   int32_t on_comm_join(uint64_t comm_token,
                        uint64_t join_target,
                        uint64_t comm_bytes,
                        int32_t graph_step_idx,
-                       bool submitted_now,
+                       uint64_t submitted_target,
                        bool require_pending_fork = false,
-                       uint64_t host_submit_ns_override = 0);
+                       uint64_t host_submit_ns_override = 0,
+                       const char* graph_step_label = nullptr);
   int32_t last_submit_idx() const noexcept;
   void flush_pending_timestamps(uint64_t submitted_target);
   void on_graph_replay_begin(uint64_t graph_id = 0);
   void on_graph_replay_end();
 
-  std::shared_ptr<Impl> impl_;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace gaudirt

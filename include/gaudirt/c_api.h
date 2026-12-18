@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 20007u
+#define GRT_C_API_VERSION 30000u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -147,13 +147,7 @@ typedef void (*grt_teardown_done_fn_t)(void* opaque, uint32_t close_state);
 //   - GRT_ERR_INFLIGHT : HANDLE_RELEASED_FAULTED or CLOSED_UNCONFIRMED (NOT confirmed stopped).
 int32_t grt_context_close_v2(grt_context_t* ctx, uint32_t* out_close_state);
 
-// Convenience wrapper around grt_context_close_v2(ctx, NULL).
-// Note: when releasing a non-final handle of a faulted context, returns GRT_ERR_INFLIGHT
-// (never GRT_OK) so multi-holder callers cannot mistake handle release for stop proof.
-// Use grt_context_close_v2() and/or grt_host_unregister_v3() for exact stop attribution.
-int32_t grt_context_close(grt_context_t* ctx);
-
-// Convenience void wrapper around grt_context_close(); logs to stderr on GRT_ERR_INFLIGHT.
+// Convenience void wrapper around grt_context_close_v2(ctx, NULL); logs to stderr on GRT_ERR_INFLIGHT.
 void grt_context_destroy(grt_context_t* ctx);
 
 uint64_t grt_context_id(const grt_context_t* ctx);
@@ -243,21 +237,9 @@ int32_t grt_context_commit_op(grt_context_t* ctx);
 //   - Else (nothing submitted): discards retention cleanly; Device stays Healthy.
 void grt_context_abort_op(grt_context_t* ctx);
 
-// Legacy post-submit operand tracking for an op just emitted on ctx's Compute Stream.
-// In capture mode: records PatchSlot min_required_bytes, fixed buffer ownership, and peak SRAM.
-// In eager mode: records an async Event on the Compute Stream retaining all touched managed buffers.
-// Fail-closed contract: because this API is called AFTER the hardware command may already
-// have been submitted, any allocation or Event-record failure in Eager mode transitions the
-// owning Device to permanently Faulted (fail-stop) so subsequent grt_buffer_free() calls
-// retire buffers rather than freeing them while hardware may still access them.
-// Prefer grt_context_prepare_op() / grt_context_commit_op() / grt_context_abort_op() for
-// new callers so pre-submit OOM keeps the Device Healthy.
-int32_t grt_context_track_op(grt_context_t* ctx,
-                             const grt_operand_span_t* read_spans,
-                             size_t num_reads,
-                             const grt_operand_span_t* write_spans,
-                             size_t num_writes,
-                             size_t op_sram_bytes);
+// Records additional scratch SRAM peak bytes for an op just emitted during active stream capture
+// (v30000+). Fails with GRT_ERR_INVALID_ARG if `ctx` is null or not currently capturing.
+int32_t grt_capture_record_sram_bytes(grt_context_t* ctx, size_t op_sram_bytes);
 
 // =============================================================================
 // Managed Async-Deferred HBM Buffers & Synchronized Transfers
@@ -343,7 +325,7 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
 // =============================================================================
 
 // Maps caller-owned host memory [host_ptr, host_ptr + bytes) into Gaudi2 PMMU VA space.
-// Caller retains ownership of host_ptr and must keep it mapped until grt_host_unregister().
+// Caller retains ownership of host_ptr and must keep it mapped until grt_host_unregister_v3().
 int32_t grt_host_register(grt_context_t* ctx,
                           void* host_ptr,
                           size_t bytes,
@@ -369,16 +351,6 @@ int32_t grt_host_register(grt_context_t* ctx,
 int32_t grt_host_unregister_v3(grt_host_mapping_t* mapping,
                                void* done_opaque,
                                grt_teardown_done_fn_t on_done);
-
-// Convenience wrapper around grt_host_unregister_v3(mapping, NULL, NULL) (v20006+).
-// Note: when multiple context handles exist (via grt_context_retain), prefer
-// grt_host_unregister_v3() or grt_context_close_v2() so a non-final handle release is
-// never mistaken for confirmed physical stop.
-int32_t grt_host_unregister_v2(grt_host_mapping_t* mapping);
-
-// Legacy void wrapper around grt_host_unregister_v2(). On GRT_ERR_INFLIGHT, logs to stderr
-// and retains the error in grt_last_error().
-void grt_host_unregister(grt_host_mapping_t* mapping);
 
 // Allocates GaudiRT-owned page-locked, NUMA-local, PMMU-mapped host memory
 // (automatically 2 MiB THP-aligned for bytes >= 2 MiB).
@@ -864,6 +836,7 @@ uint64_t grt_profiler_scope_begin(grt_context_t* ctx,
                                   uint64_t comm_bytes);
 void grt_profiler_scope_end(grt_context_t* ctx, uint64_t handle);
 int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json);
+int32_t grt_profiler_empty_report_json(char** out_json);
 void grt_profiler_free_string(char* str);
 
 #ifdef __cplusplus

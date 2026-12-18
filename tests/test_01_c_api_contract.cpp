@@ -166,7 +166,7 @@ int main(int argc, char** argv) {
   for (uint32_t i = 0; i < 16u; ++i) CHECK(staged_out[i] == 0x77000000u + i);
 
   // 7. Real v2 pinned async H2D -> D2H round-trip with prepared no-throw wait & pin release,
-  //    plus grt_host_unregister_v2 and grt_context_close.
+  //    plus grt_host_unregister_v3 and grt_context_close_v2.
   void* hp_src = NULL;
   void* hp_dst = NULL;
   uint64_t va_src = 0ull;
@@ -219,11 +219,15 @@ int main(int argc, char** argv) {
             hm_src, &unreg_cb_calls,
             [](void* p, uint32_t) { ++(*static_cast<int*>(p)); }) == GRT_OK);
   CHECK(unreg_cb_calls == 0);
-  CHECK(grt_host_unregister_v2(NULL) == GRT_OK);
+  CHECK(grt_host_unregister_v3(NULL, NULL, NULL) == GRT_OK);
   grt_host_free_pinned(hm_dst);
 
+  // Verify grt_capture_record_sram_bytes rejects non-capturing context.
+  CHECK(grt_capture_record_sram_bytes(NULL, 64u) == GRT_ERR_INVALID_ARG);
+  CHECK(grt_capture_record_sram_bytes(ctx, 64u) == GRT_ERR_INVALID_ARG);
+
   grt_buffer_free(buf);
-  CHECK(grt_context_close(NULL) == GRT_OK);
+  CHECK(grt_context_close_v2(NULL, NULL) == GRT_OK);
   uint32_t cs_final = 0u;
   CHECK(grt_context_close_v2(ctx, &cs_final) == GRT_OK);
   CHECK(cs_final == GRT_CLOSE_STATE_CLOSED_CLEAN);

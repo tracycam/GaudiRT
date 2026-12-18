@@ -675,7 +675,7 @@ int scal_completion_group_register_timestamp(const scal_comp_group_handle_t /*co
     if (!kv.second.open) continue;
     for (auto& r : kv.second.ts_regions) {
       if (r.handle == timestamps_handle && timestamps_offset < r.elems && r.mapped) {
-        r.mapped[timestamps_offset] = val;
+        std::atomic_ref<uint64_t>(r.mapped[timestamps_offset]).store(val, std::memory_order_release);
         return SCAL_SUCCESS;
       }
     }
