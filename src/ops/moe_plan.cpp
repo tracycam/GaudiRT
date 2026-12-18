@@ -780,7 +780,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       }
     }
 
-    if (!found_sram && sram_capacity_bytes > 0u) {
+    if (sram_capacity_bytes > 0u) {
       for (size_t ci = 0; ci < n_cands; ++ci) {
         const auto& c = list[ci];
         const uint32_t B = std::min(c.B, mme_num_tiles);
@@ -798,8 +798,41 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       }
     }
 
-    if (found_sram) {
-      // Selected highest-throughput schedule whose complete workspace fits in SRAM!
+    if (found_sram && found_split_sram &&
+        (split_sched.chunk_experts > hsched.chunk_experts ||
+         split_sched.deq_w13_grp > hsched.deq_w13_grp ||
+         split_sched.deq_w2_grp > hsched.deq_w2_grp)) {
+      // Compare Full-SRAM vs Split-SRAM by physical cost rather than greedy first-fit:
+      // both keep the 2-slot FP8 weight ping-pong in Hot SRAM, so weight staging & MME
+      // FLOPs are identical; they differ strictly in chunk/dispatch overhead vs moving
+      // active-tile activations from SRAM to Cold HBM.
+      const MoeAlgorithmWork work =
+          compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
+      const MoeEffectiveHardware eh =
+          derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, /*weights_in_sram=*/true);
+      const PoissonTileStats ps = poisson_tile_stats(work.mu, mme_cap);
+      const double vtiles = uses_fp8_mme
+          ? (static_cast<double>(local_e) * ps.expected_vtiles)
+          : (static_cast<double>(local_e) *
+             (1.0 - std::pow(1.0 - work.p_active, static_cast<double>(std::min(16u, local_e)))));
+      const double act_bytes = vtiles * static_cast<double>(mme_cap) * work.sram_row_bytes;
+      const double full_chunks =
+          static_cast<double>(div_ceil_u32(mme_num_tiles, hsched.chunk_experts));
+      const double split_chunks =
+          static_cast<double>(div_ceil_u32(mme_num_tiles, split_sched.chunk_experts));
+      const double full_cost =
+          full_chunks * eff.mme_per_chunk_overhead_sec + act_bytes / eh.sram_eff_bytes_per_sec;
+      // Split-SRAM moves chunk activations (x/gu/act/dn) and out_acc to Cold HBM, where both
+      // producer writes and consumer reads traverse the shared HBM bus (2x transfer volume).
+      const double split_cost =
+          split_chunks * eff.mme_per_chunk_overhead_sec +
+          (2.0 * act_bytes) / eh.hbm_eff_bytes_per_sec;
+      if (split_cost < full_cost) {
+        hsched = split_sched;
+        uses_split_sram = true;
+      }
+    } else if (found_sram) {
+      // Selected highest-throughput schedule whose complete workspace fits in SRAM.
     } else if (cfg.exec_mode == MoeExecMode::Auto) {
       // Trust the physical roofline: Split-SRAM HybridMme keeps the 2-slot FP8 weight ping-pong
       // in SRAM (same dequant throughput as full-SRAM), whereas Pure-HBM must be re-evaluated

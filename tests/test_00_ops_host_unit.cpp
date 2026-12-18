@@ -859,8 +859,12 @@ void test_attention_and_argmax_plan() {
       CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::VpuStreaming,
             "MXFP4 large-expert EP8 T=32 stays VpuStreaming");
       mxl.num_tokens = 64u;
-      CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::HybridMme,
-            "MXFP4 large-expert EP8 T=64 (mu=1) selects HybridMme under EP8 straggler order statistic");
+      const auto mxl64 = MoePlan::plan(mxl);
+      CHECK(mxl64.resolved_mode == MoeExecMode::HybridMme && mxl64.uses_split_sram &&
+                !mxl64.fits_in_sram && mxl64.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+                mxl64.mme_chunk_experts == 16u && mxl64.mme_deq_w13_grp == 1u &&
+                mxl64.mme_deq_w2_grp == 2u,
+            "MXFP4 large-expert EP8 T=64 selects Split-SRAM B=16/w2g=2 over tiny Full-SRAM B=2");
       {
         MoeConfig mxl_ep1 = mxl;
         mxl_ep1.num_experts = 48u; mxl_ep1.local_experts = 48u; mxl_ep1.num_tokens = 8u;
