@@ -79,9 +79,21 @@ static inline void gather_block64_pool(tensor k_cache, tensor indices, tensor kv
   v_f32_st_tnsr((int5){j0, t, 0, 0, 0}, mask_sram, mvec);
 
   const int n_lim = s_i32_min(64, s_i32_max(0, lim - idx_base));
+  if (idx_base + 64 < lim) {
+    prefetch(gen_addr((int5){idx_base + 64, t, 0, 0, 0}, indices));
+  }
   int o = 0;
 
   if (D == 512) {
+    // True cross-iteration 4-row-in-flight software pipeline (16 VRF regs, 0 VRF copies):
+    // Buffer A (a0..b3) and Buffer B (c0..d3) alternate so 2 rows are always returning from HBM
+    // while the previous 2 rows drain to 48 MiB SRAM, hiding HBM random-row latency continuously
+    // across the entire 64-slot block instead of draining every 2 rows.
+    int has_a = 0;
+    int aj = 0;
+    bfloat128 a0 = z128, a1 = z128, a2 = z128, a3 = z128;
+    bfloat128 b0 = z128, b1 = z128, b2 = z128, b3 = z128;
+
     #pragma clang loop unroll(disable)
     for (; o + 4 <= n_lim; o += 4) {
       const int s0 = s_i32_ld_g(gen_addr((int5){idx_base + o + 0, t, 0, 0, 0}, indices));
@@ -93,45 +105,72 @@ static inline void gather_block64_pool(tensor k_cache, tensor indices, tensor kv
       const int v2_ok = (s2 >= 0 && s2 < num_slots);
       const int v3_ok = (s3 >= 0 && s3 < num_slots);
       if (v0_ok & v1_ok & v2_ok & v3_ok) {
-        const bfloat128 a0 = v_bf16_ld_tnsr_b((int5){  0, s0, 0, 0, 0}, k_cache);
-        const bfloat128 a1 = v_bf16_ld_tnsr_b((int5){128, s0, 0, 0, 0}, k_cache);
-        const bfloat128 a2 = v_bf16_ld_tnsr_b((int5){256, s0, 0, 0, 0}, k_cache);
-        const bfloat128 a3 = v_bf16_ld_tnsr_b((int5){384, s0, 0, 0, 0}, k_cache);
-        const bfloat128 b0 = v_bf16_ld_tnsr_b((int5){  0, s1, 0, 0, 0}, k_cache);
-        const bfloat128 b1 = v_bf16_ld_tnsr_b((int5){128, s1, 0, 0, 0}, k_cache);
-        const bfloat128 b2 = v_bf16_ld_tnsr_b((int5){256, s1, 0, 0, 0}, k_cache);
-        const bfloat128 b3 = v_bf16_ld_tnsr_b((int5){384, s1, 0, 0, 0}, k_cache);
-        v_bf16_st_tnsr((int5){  0, j0 + o + 0, t, 0, 0}, kv_sram, a0);
-        v_bf16_st_tnsr((int5){128, j0 + o + 0, t, 0, 0}, kv_sram, a1);
-        v_bf16_st_tnsr((int5){256, j0 + o + 0, t, 0, 0}, kv_sram, a2);
-        v_bf16_st_tnsr((int5){384, j0 + o + 0, t, 0, 0}, kv_sram, a3);
-        v_bf16_st_tnsr((int5){  0, j0 + o + 1, t, 0, 0}, kv_sram, b0);
-        v_bf16_st_tnsr((int5){128, j0 + o + 1, t, 0, 0}, kv_sram, b1);
-        v_bf16_st_tnsr((int5){256, j0 + o + 1, t, 0, 0}, kv_sram, b2);
-        v_bf16_st_tnsr((int5){384, j0 + o + 1, t, 0, 0}, kv_sram, b3);
+        // Issue B (rows o+0, o+1) while previous A (rows o-2, o-1) is ready -> 4 rows in flight!
+        const bfloat128 c0 = v_bf16_ld_tnsr_b((int5){  0, s0, 0, 0, 0}, k_cache);
+        const bfloat128 c1 = v_bf16_ld_tnsr_b((int5){128, s0, 0, 0, 0}, k_cache);
+        const bfloat128 c2 = v_bf16_ld_tnsr_b((int5){256, s0, 0, 0, 0}, k_cache);
+        const bfloat128 c3 = v_bf16_ld_tnsr_b((int5){384, s0, 0, 0, 0}, k_cache);
+        const bfloat128 d0 = v_bf16_ld_tnsr_b((int5){  0, s1, 0, 0, 0}, k_cache);
+        const bfloat128 d1 = v_bf16_ld_tnsr_b((int5){128, s1, 0, 0, 0}, k_cache);
+        const bfloat128 d2 = v_bf16_ld_tnsr_b((int5){256, s1, 0, 0, 0}, k_cache);
+        const bfloat128 d3 = v_bf16_ld_tnsr_b((int5){384, s1, 0, 0, 0}, k_cache);
+        if (has_a) {
+          v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+          v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+          v_bf16_st_tnsr((int5){256, aj + 0, t, 0, 0}, kv_sram, a2);
+          v_bf16_st_tnsr((int5){384, aj + 0, t, 0, 0}, kv_sram, a3);
+          v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, b0);
+          v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, b1);
+          v_bf16_st_tnsr((int5){256, aj + 1, t, 0, 0}, kv_sram, b2);
+          v_bf16_st_tnsr((int5){384, aj + 1, t, 0, 0}, kv_sram, b3);
+        }
+        // Issue next A (rows o+2, o+3) BEFORE storing B (rows o+0, o+1) -> stays 4 rows in flight!
+        a0 = v_bf16_ld_tnsr_b((int5){  0, s2, 0, 0, 0}, k_cache);
+        a1 = v_bf16_ld_tnsr_b((int5){128, s2, 0, 0, 0}, k_cache);
+        a2 = v_bf16_ld_tnsr_b((int5){256, s2, 0, 0, 0}, k_cache);
+        a3 = v_bf16_ld_tnsr_b((int5){384, s2, 0, 0, 0}, k_cache);
+        b0 = v_bf16_ld_tnsr_b((int5){  0, s3, 0, 0, 0}, k_cache);
+        b1 = v_bf16_ld_tnsr_b((int5){128, s3, 0, 0, 0}, k_cache);
+        b2 = v_bf16_ld_tnsr_b((int5){256, s3, 0, 0, 0}, k_cache);
+        b3 = v_bf16_ld_tnsr_b((int5){384, s3, 0, 0, 0}, k_cache);
 
-        const bfloat128 c0 = v_bf16_ld_tnsr_b((int5){  0, s2, 0, 0, 0}, k_cache);
-        const bfloat128 c1 = v_bf16_ld_tnsr_b((int5){128, s2, 0, 0, 0}, k_cache);
-        const bfloat128 c2 = v_bf16_ld_tnsr_b((int5){256, s2, 0, 0, 0}, k_cache);
-        const bfloat128 c3 = v_bf16_ld_tnsr_b((int5){384, s2, 0, 0, 0}, k_cache);
-        const bfloat128 d0 = v_bf16_ld_tnsr_b((int5){  0, s3, 0, 0, 0}, k_cache);
-        const bfloat128 d1 = v_bf16_ld_tnsr_b((int5){128, s3, 0, 0, 0}, k_cache);
-        const bfloat128 d2 = v_bf16_ld_tnsr_b((int5){256, s3, 0, 0, 0}, k_cache);
-        const bfloat128 d3 = v_bf16_ld_tnsr_b((int5){384, s3, 0, 0, 0}, k_cache);
-        v_bf16_st_tnsr((int5){  0, j0 + o + 2, t, 0, 0}, kv_sram, c0);
-        v_bf16_st_tnsr((int5){128, j0 + o + 2, t, 0, 0}, kv_sram, c1);
-        v_bf16_st_tnsr((int5){256, j0 + o + 2, t, 0, 0}, kv_sram, c2);
-        v_bf16_st_tnsr((int5){384, j0 + o + 2, t, 0, 0}, kv_sram, c3);
-        v_bf16_st_tnsr((int5){  0, j0 + o + 3, t, 0, 0}, kv_sram, d0);
-        v_bf16_st_tnsr((int5){128, j0 + o + 3, t, 0, 0}, kv_sram, d1);
-        v_bf16_st_tnsr((int5){256, j0 + o + 3, t, 0, 0}, kv_sram, d2);
-        v_bf16_st_tnsr((int5){384, j0 + o + 3, t, 0, 0}, kv_sram, d3);
+        v_bf16_st_tnsr((int5){  0, j0 + o + 0, t, 0, 0}, kv_sram, c0);
+        v_bf16_st_tnsr((int5){128, j0 + o + 0, t, 0, 0}, kv_sram, c1);
+        v_bf16_st_tnsr((int5){256, j0 + o + 0, t, 0, 0}, kv_sram, c2);
+        v_bf16_st_tnsr((int5){384, j0 + o + 0, t, 0, 0}, kv_sram, c3);
+        v_bf16_st_tnsr((int5){  0, j0 + o + 1, t, 0, 0}, kv_sram, d0);
+        v_bf16_st_tnsr((int5){128, j0 + o + 1, t, 0, 0}, kv_sram, d1);
+        v_bf16_st_tnsr((int5){256, j0 + o + 1, t, 0, 0}, kv_sram, d2);
+        v_bf16_st_tnsr((int5){384, j0 + o + 1, t, 0, 0}, kv_sram, d3);
+        aj = j0 + o + 2;
+        has_a = 1;
       } else {
+        if (has_a) {
+          v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+          v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+          v_bf16_st_tnsr((int5){256, aj + 0, t, 0, 0}, kv_sram, a2);
+          v_bf16_st_tnsr((int5){384, aj + 0, t, 0, 0}, kv_sram, a3);
+          v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, b0);
+          v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, b1);
+          v_bf16_st_tnsr((int5){256, aj + 1, t, 0, 0}, kv_sram, b2);
+          v_bf16_st_tnsr((int5){384, aj + 1, t, 0, 0}, kv_sram, b3);
+          has_a = 0;
+        }
         copy_row_full_or_zero(k_cache, kv_sram, s0, v0_ok, 512, j0 + o + 0, t, z128);
         copy_row_full_or_zero(k_cache, kv_sram, s1, v1_ok, 512, j0 + o + 1, t, z128);
         copy_row_full_or_zero(k_cache, kv_sram, s2, v2_ok, 512, j0 + o + 2, t, z128);
         copy_row_full_or_zero(k_cache, kv_sram, s3, v3_ok, 512, j0 + o + 3, t, z128);
       }
+    }
+    if (has_a) {
+      v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+      v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+      v_bf16_st_tnsr((int5){256, aj + 0, t, 0, 0}, kv_sram, a2);
+      v_bf16_st_tnsr((int5){384, aj + 0, t, 0, 0}, kv_sram, a3);
+      v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, b0);
+      v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, b1);
+      v_bf16_st_tnsr((int5){256, aj + 1, t, 0, 0}, kv_sram, b2);
+      v_bf16_st_tnsr((int5){384, aj + 1, t, 0, 0}, kv_sram, b3);
     }
     for (; o < n_lim; ++o) {
       const int s = s_i32_ld_g(gen_addr((int5){idx_base + o, t, 0, 0, 0}, indices));
@@ -143,6 +182,86 @@ static inline void gather_block64_pool(tensor k_cache, tensor indices, tensor kv
       v_bf16_st_tnsr((int5){128, j0 + o, t, 0, 0}, kv_sram, z128);
       v_bf16_st_tnsr((int5){256, j0 + o, t, 0, 0}, kv_sram, z128);
       v_bf16_st_tnsr((int5){384, j0 + o, t, 0, 0}, kv_sram, z128);
+    }
+    return;
+  }
+
+  if (D == 256) {
+    // 8-row-in-flight software pipeline for D == 256 (16 VRF regs, 4 KiB/core in flight).
+    int has_a = 0;
+    int aj = 0;
+    bfloat128 a0 = z128, a1 = z128, a2 = z128, a3 = z128;
+    bfloat128 b0 = z128, b1 = z128, b2 = z128, b3 = z128;
+
+    #pragma clang loop unroll(disable)
+    for (; o + 4 <= n_lim; o += 4) {
+      const int s0 = s_i32_ld_g(gen_addr((int5){idx_base + o + 0, t, 0, 0, 0}, indices));
+      const int s1 = s_i32_ld_g(gen_addr((int5){idx_base + o + 1, t, 0, 0, 0}, indices));
+      const int s2 = s_i32_ld_g(gen_addr((int5){idx_base + o + 2, t, 0, 0, 0}, indices));
+      const int s3 = s_i32_ld_g(gen_addr((int5){idx_base + o + 3, t, 0, 0, 0}, indices));
+      const int v0_ok = (s0 >= 0 && s0 < num_slots);
+      const int v1_ok = (s1 >= 0 && s1 < num_slots);
+      const int v2_ok = (s2 >= 0 && s2 < num_slots);
+      const int v3_ok = (s3 >= 0 && s3 < num_slots);
+      if (v0_ok & v1_ok & v2_ok & v3_ok) {
+        const bfloat128 c0 = v_bf16_ld_tnsr_b((int5){  0, s0, 0, 0, 0}, k_cache);
+        const bfloat128 c1 = v_bf16_ld_tnsr_b((int5){128, s0, 0, 0, 0}, k_cache);
+        const bfloat128 c2 = v_bf16_ld_tnsr_b((int5){  0, s1, 0, 0, 0}, k_cache);
+        const bfloat128 c3 = v_bf16_ld_tnsr_b((int5){128, s1, 0, 0, 0}, k_cache);
+        const bfloat128 d0 = v_bf16_ld_tnsr_b((int5){  0, s2, 0, 0, 0}, k_cache);
+        const bfloat128 d1 = v_bf16_ld_tnsr_b((int5){128, s2, 0, 0, 0}, k_cache);
+        const bfloat128 d2 = v_bf16_ld_tnsr_b((int5){  0, s3, 0, 0, 0}, k_cache);
+        const bfloat128 d3 = v_bf16_ld_tnsr_b((int5){128, s3, 0, 0, 0}, k_cache);
+        if (has_a) {
+          v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+          v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+          v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, a2);
+          v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, a3);
+          v_bf16_st_tnsr((int5){  0, aj + 2, t, 0, 0}, kv_sram, b0);
+          v_bf16_st_tnsr((int5){128, aj + 2, t, 0, 0}, kv_sram, b1);
+          v_bf16_st_tnsr((int5){  0, aj + 3, t, 0, 0}, kv_sram, b2);
+          v_bf16_st_tnsr((int5){128, aj + 3, t, 0, 0}, kv_sram, b3);
+        }
+        a0 = c0; a1 = c1; a2 = c2; a3 = c3;
+        b0 = d0; b1 = d1; b2 = d2; b3 = d3;
+        aj = j0 + o;
+        has_a = 1;
+      } else {
+        if (has_a) {
+          v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+          v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+          v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, a2);
+          v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, a3);
+          v_bf16_st_tnsr((int5){  0, aj + 2, t, 0, 0}, kv_sram, b0);
+          v_bf16_st_tnsr((int5){128, aj + 2, t, 0, 0}, kv_sram, b1);
+          v_bf16_st_tnsr((int5){  0, aj + 3, t, 0, 0}, kv_sram, b2);
+          v_bf16_st_tnsr((int5){128, aj + 3, t, 0, 0}, kv_sram, b3);
+          has_a = 0;
+        }
+        copy_row_full_or_zero(k_cache, kv_sram, s0, v0_ok, 256, j0 + o + 0, t, z128);
+        copy_row_full_or_zero(k_cache, kv_sram, s1, v1_ok, 256, j0 + o + 1, t, z128);
+        copy_row_full_or_zero(k_cache, kv_sram, s2, v2_ok, 256, j0 + o + 2, t, z128);
+        copy_row_full_or_zero(k_cache, kv_sram, s3, v3_ok, 256, j0 + o + 3, t, z128);
+      }
+    }
+    if (has_a) {
+      v_bf16_st_tnsr((int5){  0, aj + 0, t, 0, 0}, kv_sram, a0);
+      v_bf16_st_tnsr((int5){128, aj + 0, t, 0, 0}, kv_sram, a1);
+      v_bf16_st_tnsr((int5){  0, aj + 1, t, 0, 0}, kv_sram, a2);
+      v_bf16_st_tnsr((int5){128, aj + 1, t, 0, 0}, kv_sram, a3);
+      v_bf16_st_tnsr((int5){  0, aj + 2, t, 0, 0}, kv_sram, b0);
+      v_bf16_st_tnsr((int5){128, aj + 2, t, 0, 0}, kv_sram, b1);
+      v_bf16_st_tnsr((int5){  0, aj + 3, t, 0, 0}, kv_sram, b2);
+      v_bf16_st_tnsr((int5){128, aj + 3, t, 0, 0}, kv_sram, b3);
+    }
+    for (; o < n_lim; ++o) {
+      const int s = s_i32_ld_g(gen_addr((int5){idx_base + o, t, 0, 0, 0}, indices));
+      copy_row_full_or_zero(k_cache, kv_sram, s, (s >= 0 && s < num_slots), 256, j0 + o, t, z128);
+    }
+    #pragma clang loop unroll(disable)
+    for (; o < 64; ++o) {
+      v_bf16_st_tnsr((int5){  0, j0 + o, t, 0, 0}, kv_sram, z128);
+      v_bf16_st_tnsr((int5){128, j0 + o, t, 0, 0}, kv_sram, z128);
     }
     return;
   }
@@ -322,6 +441,9 @@ static inline void gather_block64_pool_q(
   v_f32_st_tnsr((int5){j0, t, 0, 0, 0}, mask_sram, mvec);
 
   const int n_lim = s_i32_min(64, s_i32_max(0, lim - idx_base));
+  if (idx_base + 64 < lim) {
+    prefetch(gen_addr((int5){idx_base + 64, t, 0, 0, 0}, indices));
+  }
   int o = 0;
 
   // Software-pipelined 2-row Ping-Pong D == 512 hot path:
