@@ -33,7 +33,62 @@ void main(tensor k_cache, tensor k_scale, tensor kv_slots, tensor kv_sram,
   const uchar256 mxfp4_lut = tpc_kv_make_mxfp4_lut();
 #endif
 
-  for (int k = beg[0]; k < k_end; ++k) {
+  int k = beg[0];
+#if KV_FORMAT == 0
+  // 4-row cross-iteration A/B software-pipelined fastpath for D == 512 BF16:
+  // keeps 4 KiB/core (96 KiB across 24 cores) in flight on HBM instead of draining every 1 row.
+  if (D == 512) {
+    #pragma clang loop unroll(disable)
+    for (; k + 4 <= k_end; k += 4) {
+      int s0 = (k + 0 < k_len) ? (has_slots ? s_i32_ld_g(gen_addr((int5){kv_start + k + 0, 0, 0, 0, 0}, kv_slots)) : (kv_start + k + 0)) : -1;
+      int s1 = (k + 1 < k_len) ? (has_slots ? s_i32_ld_g(gen_addr((int5){kv_start + k + 1, 0, 0, 0, 0}, kv_slots)) : (kv_start + k + 1)) : -1;
+      int s2 = (k + 2 < k_len) ? (has_slots ? s_i32_ld_g(gen_addr((int5){kv_start + k + 2, 0, 0, 0, 0}, kv_slots)) : (kv_start + k + 2)) : -1;
+      int s3 = (k + 3 < k_len) ? (has_slots ? s_i32_ld_g(gen_addr((int5){kv_start + k + 3, 0, 0, 0, 0}, kv_slots)) : (kv_start + k + 3)) : -1;
+      const int v0 = (s0 >= 0 && s0 < num_slots);
+      const int v1 = (s1 >= 0 && s1 < num_slots);
+      const int v2 = (s2 >= 0 && s2 < num_slots);
+      const int v3 = (s3 >= 0 && s3 < num_slots);
+      if (v0 && v1 && v2 && v3) {
+        const bfloat128 a0 = v_bf16_ld_tnsr_b((int5){  0, s0, 0, 0, 0}, k_cache);
+        const bfloat128 a1 = v_bf16_ld_tnsr_b((int5){128, s0, 0, 0, 0}, k_cache);
+        const bfloat128 a2 = v_bf16_ld_tnsr_b((int5){256, s0, 0, 0, 0}, k_cache);
+        const bfloat128 a3 = v_bf16_ld_tnsr_b((int5){384, s0, 0, 0, 0}, k_cache);
+        const bfloat128 b0 = v_bf16_ld_tnsr_b((int5){  0, s1, 0, 0, 0}, k_cache);
+        const bfloat128 b1 = v_bf16_ld_tnsr_b((int5){128, s1, 0, 0, 0}, k_cache);
+        const bfloat128 b2 = v_bf16_ld_tnsr_b((int5){256, s1, 0, 0, 0}, k_cache);
+        const bfloat128 b3 = v_bf16_ld_tnsr_b((int5){384, s1, 0, 0, 0}, k_cache);
+        const bfloat128 c0 = v_bf16_ld_tnsr_b((int5){  0, s2, 0, 0, 0}, k_cache);
+        const bfloat128 c1 = v_bf16_ld_tnsr_b((int5){128, s2, 0, 0, 0}, k_cache);
+        const bfloat128 c2 = v_bf16_ld_tnsr_b((int5){256, s2, 0, 0, 0}, k_cache);
+        const bfloat128 c3 = v_bf16_ld_tnsr_b((int5){384, s2, 0, 0, 0}, k_cache);
+        const bfloat128 d0 = v_bf16_ld_tnsr_b((int5){  0, s3, 0, 0, 0}, k_cache);
+        const bfloat128 d1 = v_bf16_ld_tnsr_b((int5){128, s3, 0, 0, 0}, k_cache);
+        const bfloat128 d2 = v_bf16_ld_tnsr_b((int5){256, s3, 0, 0, 0}, k_cache);
+        const bfloat128 d3 = v_bf16_ld_tnsr_b((int5){384, s3, 0, 0, 0}, k_cache);
+        v_bf16_st_tnsr((int5){  0, k + 0, 0, 0, 0}, kv_sram, a0);
+        v_bf16_st_tnsr((int5){128, k + 0, 0, 0, 0}, kv_sram, a1);
+        v_bf16_st_tnsr((int5){256, k + 0, 0, 0, 0}, kv_sram, a2);
+        v_bf16_st_tnsr((int5){384, k + 0, 0, 0, 0}, kv_sram, a3);
+        v_bf16_st_tnsr((int5){  0, k + 1, 0, 0, 0}, kv_sram, b0);
+        v_bf16_st_tnsr((int5){128, k + 1, 0, 0, 0}, kv_sram, b1);
+        v_bf16_st_tnsr((int5){256, k + 1, 0, 0, 0}, kv_sram, b2);
+        v_bf16_st_tnsr((int5){384, k + 1, 0, 0, 0}, kv_sram, b3);
+        v_bf16_st_tnsr((int5){  0, k + 2, 0, 0, 0}, kv_sram, c0);
+        v_bf16_st_tnsr((int5){128, k + 2, 0, 0, 0}, kv_sram, c1);
+        v_bf16_st_tnsr((int5){256, k + 2, 0, 0, 0}, kv_sram, c2);
+        v_bf16_st_tnsr((int5){384, k + 2, 0, 0, 0}, kv_sram, c3);
+        v_bf16_st_tnsr((int5){  0, k + 3, 0, 0, 0}, kv_sram, d0);
+        v_bf16_st_tnsr((int5){128, k + 3, 0, 0, 0}, kv_sram, d1);
+        v_bf16_st_tnsr((int5){256, k + 3, 0, 0, 0}, kv_sram, d2);
+        v_bf16_st_tnsr((int5){384, k + 3, 0, 0, 0}, kv_sram, d3);
+        continue;
+      }
+      break;
+    }
+  }
+#endif
+
+  for (; k < k_end; ++k) {
     int slot = -1;
     if (k < k_len) {
       slot = (has_slots != 0)

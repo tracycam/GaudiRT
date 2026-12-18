@@ -1886,13 +1886,19 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
           }
 
           // Dual-BF16 2xMME FP32-accumulate projection into plane 0 (16-bit mantissa accuracy).
+          // When [w_hi; w_lo] is contiguous in SRAM and 2*C fits within sram_stride (e.g. M<=4,
+          // C=24 -> 2*C=48 <= 64 <= tile_n=128), pack both horizontally into ONE MME GEMM
+          // (halving MME ops and MME HBM reads of x with zero AXI RMW and bit-exact precision!).
+          const bool pack_dual_w =
+              (C <= 32u) && (2u * C <= sram_stride) &&
+              ((static_cast<size_t>(C) * D * 2u) == w_half_bytes);
           {
             GemmParams gp{};
             gp.addr_a = x_bf16 + x_off;
             gp.addr_b = w_hi_addr;
             gp.addr_c = partials_addr;
             gp.M = ct;
-            gp.N = C;
+            gp.N = pack_dual_w ? (2u * C) : C;
             gp.K = D;
             gp.lda = D;
             gp.ldb = D;
@@ -1903,9 +1909,11 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
             gp.accumulate = false;
             stream.gemm(gp);
 
-            gp.addr_b = w_lo_addr;
-            gp.accumulate = true;
-            stream.gemm(gp);
+            if (!pack_dual_w) {
+              gp.addr_b = w_lo_addr;
+              gp.accumulate = true;
+              stream.gemm(gp);
+            }
           }
 
           // RMS scale + Sinkhorn projection from (plane 0 = mixes, plane 1 = sum_sq).
@@ -1916,7 +1924,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
                  TensorDesc::write(out_post + pre_off, DType::FP32, {num_streams, ct}),
                  TensorDesc::write(out_comb + comb_off, DType::FP32, {num_streams * num_streams, ct})});
             lp.srfs = {SrfArg(ct), SrfArg(num_streams),
-                       SrfArg(static_cast<uint32_t>(-1)), SrfArg(sinkhorn_iters),
+                       SrfArg(static_cast<uint32_t>(pack_dual_w ? -2 : -1)), SrfArg(sinkhorn_iters),
                        SrfArg::f32(inv_d), SrfArg::f32(rms_eps), SrfArg::f32(eps)};
             stream.tpc(k_sink,
                        {TensorDesc::read(partials_addr, DType::FP32, {sram_stride, ct, 2u}),
@@ -2287,29 +2295,48 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
         "sparse_kv_attention_sram: single token working set exceeds remaining 48 MiB SRAM");
   }
 
-  // Prefer 2-slot SRAM Ping-Pong (cap tile_t <= 64 to saturate SRAM & MME batching).
+  // Prefer 3-slot SRAM pipeline when >= 3 tiles fit with >= 24 tokens/tile (100% overlap of
+  // BOTH QK and PV MME behind TPC gather/softmax + exact 24-core gather balance), else 2-slot.
   uint32_t num_slots = 2u;
-  uint32_t tile_t = static_cast<uint32_t>(
-      std::min<size_t>({num_tokens, 64u, (avail_sram / 2u) / tok_bytes}));
-  if (tile_t == 0u) {
-    num_slots = 1u;
-    tile_t = static_cast<uint32_t>(std::min<size_t>({num_tokens, 64u, avail_sram / tok_bytes}));
+  uint32_t tile_t = 0u;
+  const uint32_t g_blocks = k_pad / 64u;
+  const uint32_t g_mult = 24u / std::max<uint32_t>(1u, std::gcd(g_blocks, 24u));
+  const uint32_t lse_mult = has_lse
+      ? static_cast<uint32_t>(64u / std::max<uint32_t>(1u, std::gcd(num_q_heads, 64u)))
+      : 1u;
+  const uint32_t combined = std::lcm(g_mult, lse_mult);
+
+  const uint32_t raw_t3 = static_cast<uint32_t>(
+      std::min<size_t>({num_tokens, 64u, (avail_sram / 3u) / tok_bytes}));
+  if (raw_t3 >= 24u && num_tokens >= 3u * 24u) {
+    uint32_t t3 = raw_t3;
+    if (combined > 1u && (t3 / combined) * combined * 4u >= t3 * 3u) {
+      t3 = (t3 / combined) * combined;
+    } else if (lse_mult > 1u && t3 >= lse_mult) {
+      t3 = (t3 / lse_mult) * lse_mult;
+    }
+    if (t3 >= 16u && num_tokens >= 3u * t3) {
+      num_slots = 3u;
+      tile_t = t3;
+    }
   }
-  if (tile_t >= num_tokens) {
-    tile_t = num_tokens;
-    num_slots = 1u;
-  } else {
-    // Align tile_t for 256B out_lse slab isolation and 24-core gather balance without wasting SRAM.
-    const uint32_t g_blocks = k_pad / 64u;
-    const uint32_t g_mult = 24u / std::max<uint32_t>(1u, std::gcd(g_blocks, 24u));
-    const uint32_t lse_mult = has_lse
-        ? static_cast<uint32_t>(64u / std::max<uint32_t>(1u, std::gcd(num_q_heads, 64u)))
-        : 1u;
-    const uint32_t combined = std::lcm(g_mult, lse_mult);
-    if (combined > 1u && (tile_t / combined) * combined * 4u >= tile_t * 3u) {
-      tile_t = (tile_t / combined) * combined;
-    } else if (lse_mult > 1u && tile_t >= lse_mult) {
-      tile_t = (tile_t / lse_mult) * lse_mult;
+  if (tile_t == 0u) {
+    num_slots = 2u;
+    tile_t = static_cast<uint32_t>(
+        std::min<size_t>({num_tokens, 64u, (avail_sram / 2u) / tok_bytes}));
+    if (tile_t == 0u) {
+      num_slots = 1u;
+      tile_t = static_cast<uint32_t>(std::min<size_t>({num_tokens, 64u, avail_sram / tok_bytes}));
+    }
+    if (tile_t >= num_tokens) {
+      tile_t = num_tokens;
+      num_slots = 1u;
+    } else {
+      if (combined > 1u && (tile_t / combined) * combined * 4u >= tile_t * 3u) {
+        tile_t = (tile_t / combined) * combined;
+      } else if (lse_mult > 1u && tile_t >= lse_mult) {
+        tile_t = (tile_t / lse_mult) * lse_mult;
+      }
     }
   }
 
@@ -2320,7 +2347,7 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   const size_t slot_bytes = slot_kv_bytes + slot_mask_bytes + slot_scores_bytes + slot_probs_bytes;
 
   const bool lse_aligned_256 = has_lse && stream.try_require_aligned(out_lse, 256u);
-  constexpr size_t kMaxChunkTiles = 24u;
+  constexpr size_t kMaxChunkTiles = 64u;
   const uint32_t full_sm_rows = tile_t * num_q_heads;
   const uint32_t lse_box_r = std::max(1u, div_ceil(full_sm_rows, kNumTpcCores));
   const uint32_t lse_cores = div_ceil(full_sm_rows, lse_box_r);
@@ -2342,9 +2369,10 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
   detail::SramReservation reservation(sram);
 
   const SramSlice sram_buf = sram.alloc(slot_bytes * num_slots + chunk_lse_bytes, 256u);
-  const AddrRef slot_base[2] = {
+  const AddrRef slot_base[3] = {
       AddrRef(sram_buf),
       AddrRef(sram_buf) + static_cast<int64_t>(num_slots > 1u ? slot_bytes : 0u),
+      AddrRef(sram_buf) + static_cast<int64_t>(num_slots > 2u ? 2u * slot_bytes : 0u),
   };
   const AddrRef lse_chunk_sram = AddrRef(sram_buf) + static_cast<int64_t>(slot_bytes * num_slots);
 
@@ -2561,7 +2589,32 @@ size_t sparse_kv_attention_sram(Stream& stream, KernelCache& cache, SramArena& s
 
   auto emit_tile_range = [&](size_t t_beg, size_t t_end, bool chunk_lse) {
     const size_t n = t_end - t_beg;
-    if (num_slots == 2u && n >= 2u) {
+    if (num_slots == 3u && n >= 3u) {
+      // 3-slot SRAM pipeline: QK(k+1) overlaps Softmax(k) AND Gather(k+2) overlaps PV(k).
+      emit_gather(tile_offs[t_beg], tile_lens[t_beg], 0u);
+      emit_qk(tile_offs[t_beg], tile_lens[t_beg], 0u);
+      emit_gather(tile_offs[t_beg + 1u], tile_lens[t_beg + 1u], 1u);
+      for (size_t k = 0u; k + 2u < n; ++k) {
+        const uint32_t s0 = static_cast<uint32_t>(k % 3u);
+        const uint32_t s1 = static_cast<uint32_t>((k + 1u) % 3u);
+        const uint32_t s2 = static_cast<uint32_t>((k + 2u) % 3u);
+        emit_softmax(tile_offs[t_beg + k], tile_lens[t_beg + k], s0,
+                     chunk_lse ? static_cast<int>(k) : -1);
+        emit_qk(tile_offs[t_beg + k + 1u], tile_lens[t_beg + k + 1u], s1);
+        emit_pv(tile_offs[t_beg + k], tile_lens[t_beg + k], s0);
+        emit_gather(tile_offs[t_beg + k + 2u], tile_lens[t_beg + k + 2u], s2);
+      }
+      const size_t k1 = n - 2u, k2 = n - 1u;
+      const uint32_t s1 = static_cast<uint32_t>(k1 % 3u);
+      const uint32_t s2 = static_cast<uint32_t>(k2 % 3u);
+      emit_softmax(tile_offs[t_beg + k1], tile_lens[t_beg + k1], s1,
+                   chunk_lse ? static_cast<int>(k1) : -1);
+      emit_qk(tile_offs[t_beg + k2], tile_lens[t_beg + k2], s2);
+      emit_pv(tile_offs[t_beg + k1], tile_lens[t_beg + k1], s1);
+      emit_softmax(tile_offs[t_beg + k2], tile_lens[t_beg + k2], s2,
+                   chunk_lse ? static_cast<int>(k2) : -1);
+      emit_pv(tile_offs[t_beg + k2], tile_lens[t_beg + k2], s2);
+    } else if (num_slots >= 2u && n >= 2u) {
       // Software-pipelined 2-slot SRAM Ping-Pong: gather(t+1) overlaps PV(t).
       emit_gather(tile_offs[t_beg], tile_lens[t_beg], 0u);
       emit_qk(tile_offs[t_beg], tile_lens[t_beg], 0u);
@@ -2786,10 +2839,14 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   const size_t slot_sc_bytes = align256(static_cast<size_t>(q_blk) * num_q_heads * actual_max_k_pad * 4u);
   const size_t slot_pr_bytes = align256(static_cast<size_t>(q_blk) * num_q_heads * actual_max_k_pad * 2u);
   const size_t slot_bytes = slot_kv_bytes + slot_sc_bytes + slot_pr_bytes;
-  if (slot_bytes * num_sram_slots > avail_sram) num_sram_slots = 1u;
+  if (blocks.size() >= 3u && slot_bytes * 3u <= avail_sram) {
+    num_sram_slots = 3u;
+  } else if (slot_bytes * num_sram_slots > avail_sram) {
+    num_sram_slots = 1u;
+  }
 
   const bool lse_aligned_256 = has_lse && stream.try_require_aligned(out_lse, 256u);
-  constexpr size_t kMaxSwaChunk = 24u;
+  constexpr size_t kMaxSwaChunk = 64u;
   const uint32_t full_sm_rows = q_blk * num_q_heads;
   const uint32_t lse_box_r = std::max(1u, div_ceil(full_sm_rows, kNumTpcCores));
   const uint32_t lse_cores = div_ceil(full_sm_rows, lse_box_r);
@@ -2810,9 +2867,10 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
 
   detail::SramReservation reservation(sram);
   const SramSlice sram_buf = sram.alloc(slot_bytes * num_sram_slots + chunk_lse_bytes, 256u);
-  const AddrRef slot_base[2] = {
+  const AddrRef slot_base[3] = {
       AddrRef(sram_buf),
       AddrRef(sram_buf) + static_cast<int64_t>(num_sram_slots > 1u ? slot_bytes : 0u),
+      AddrRef(sram_buf) + static_cast<int64_t>(num_sram_slots > 2u ? 2u * slot_bytes : 0u),
   };
   const AddrRef lse_chunk_sram = AddrRef(sram_buf) + static_cast<int64_t>(slot_bytes * num_sram_slots);
 
@@ -2961,7 +3019,29 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
   const size_t nblk = blocks.size();
   auto emit_block_range = [&](size_t b_beg, size_t b_end, bool chunk_lse) {
     const size_t n = b_end - b_beg;
-    if (num_sram_slots == 2u && n >= 2u) {
+    if (num_sram_slots == 3u && n >= 3u) {
+      // 3-slot SRAM pipeline: QK(k+1) overlaps Softmax(k) AND Gather(k+2) overlaps PV(k).
+      emit_gather(blocks[b_beg], 0u);
+      emit_qk(blocks[b_beg], 0u);
+      emit_gather(blocks[b_beg + 1u], 1u);
+      for (size_t k = 0u; k + 2u < n; ++k) {
+        const uint32_t s0 = static_cast<uint32_t>(k % 3u);
+        const uint32_t s1 = static_cast<uint32_t>((k + 1u) % 3u);
+        const uint32_t s2 = static_cast<uint32_t>((k + 2u) % 3u);
+        emit_softmax(blocks[b_beg + k], s0, chunk_lse ? static_cast<int>(k) : -1);
+        emit_qk(blocks[b_beg + k + 1u], s1);
+        emit_pv(blocks[b_beg + k], s0);
+        emit_gather(blocks[b_beg + k + 2u], s2);
+      }
+      const size_t k1 = n - 2u, k2 = n - 1u;
+      const uint32_t s1 = static_cast<uint32_t>(k1 % 3u);
+      const uint32_t s2 = static_cast<uint32_t>(k2 % 3u);
+      emit_softmax(blocks[b_beg + k1], s1, chunk_lse ? static_cast<int>(k1) : -1);
+      emit_qk(blocks[b_beg + k2], s2);
+      emit_pv(blocks[b_beg + k1], s1);
+      emit_softmax(blocks[b_beg + k2], s2, chunk_lse ? static_cast<int>(k2) : -1);
+      emit_pv(blocks[b_beg + k2], s2);
+    } else if (num_sram_slots >= 2u && n >= 2u) {
       emit_gather(blocks[b_beg], 0u);
       emit_qk(blocks[b_beg], 0u);
       for (size_t k = 0u; k + 1u < n; ++k) {

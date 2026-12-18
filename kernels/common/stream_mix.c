@@ -644,6 +644,13 @@ static inline float64 sink_load_mv_m4(tensor mixes_in, int t, int num_parts,
   float64 mv;
   if (num_parts < 0) {
     mv = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, mixes_in);
+    if (num_parts == -2) {
+      // Horizontal dual-BF16 packed in plane 0: lanes [0..23] = hi, [24..47] = lo.
+      const float64 sw = sink_swap_g01(mv);
+      float64 lo = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 1, 2, 0, 0, MkWrA(1, 1, 0, 0), 0);
+      lo = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 2, 0, 0, 0, MkWrA(2, 0, 0, 0), lo);
+      mv = mv + lo;
+    }
     const float64 sum_sq = v_f32_ld_tnsr_b((int5){0, t, 1, 0, 0}, mixes_in);
     mv = mv * norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
   } else if (num_parts > 0) {
@@ -888,9 +895,13 @@ void main(tensor mixes_in, tensor scale, tensor base,
       mv0 = mv0 * rsqrt_v;
       if (need_hi) mv1 = mv1 * rsqrt_v;
     } else if (num_parts < 0) {
-      // MME-backed prefill: plane 0 holds MME FP32 mixes, plane 1 holds broadcast sum_sq.
+      // MME-backed prefill: plane 0 holds MME FP32 mixes (or [hi; lo] when num_parts == -2),
+      // plane 1 holds broadcast sum_sq.
       mv0 = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, mixes_in);
       if (need_hi) mv1 = v_f32_ld_tnsr_b((int5){64, t, 0, 0, 0}, mixes_in);
+      if (num_parts == -2) {
+        mv0 = mv0 + slice_slots_128(mv0, mv1, lid, C, C);
+      }
       const float64 sum_sq = v_f32_ld_tnsr_b((int5){0, t, 1, 0, 0}, mixes_in);
       const float64 rsqrt_v = norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
       mv0 = mv0 * rsqrt_v;
