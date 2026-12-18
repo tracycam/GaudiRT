@@ -1986,10 +1986,15 @@ struct Stream::Impl {
         flush_cb(flush_ctx);
       }
       if (is_last && profiler != nullptr) {
+        const detail::HwWorkMetrics resolved =
+            (graph_raw != nullptr && !seg.patched_work.empty())
+                ? detail::resolve_graph_work(seg.work, seg.patched_work, graph_raw->patch_bases,
+                                             dev.props().sram_base, dev.props().sram_size)
+                : seg.work;
         last_sidx = profiler->on_hw_submit(
             target, seg.num_mme_ops, seg.num_tpc_ops, /*num_edma_ops=*/0u,
             /*is_comm=*/false, 0u, graph_step_idx, /*submitted_now=*/submitted_here,
-            &seg.work);
+            &resolved);
         if (out_submit_idx != nullptr) *out_submit_idx = last_sidx;
       }
       if (need_snap) {
@@ -2057,14 +2062,25 @@ struct Stream::Impl {
         if (is_last && do_submit && !submitted_after_snap) {
           submit();
         }
+        const auto* pb = graph_raw ? &graph_raw->patch_bases : nullptr;
+        const uint64_t sb = dev.props().sram_base;
+        const uint64_t ss = dev.props().sram_size;
         for (const auto& rec : sub.pred_mme_ops) {
           if (rec.range_idx < range_ok.size() && range_ok[rec.range_idx]) {
+            uint64_t mme_hbm = 0ull;
+            if (rec.hbm_valid) {
+              if (!detail::is_sram_ref_resolved(rec.addr_a, pb, sb, ss)) mme_hbm += rec.a_bytes;
+              if (!detail::is_sram_ref_resolved(rec.addr_b, pb, sb, ss)) mme_hbm += rec.b_bytes;
+              if (!detail::is_sram_ref_resolved(rec.addr_c, pb, sb, ss)) mme_hbm += rec.c_bytes;
+            }
             pred_refs.push_back(detail::PredMmeSnapRef{
                 range_base[rec.range_idx] + rec.line_off,
                 rec.pred_id,
                 rec.bf16_flops,
+                rec.fp16_flops,
                 rec.fp8_flops,
-                rec.mme_hbm_bytes});
+                mme_hbm,
+                rec.hbm_valid});
           }
         }
       }
@@ -3756,10 +3772,15 @@ void Stream::launch(const GraphExec& exec) {
     ProfilerReplayGuard replay_guard(s.profiler);
     launch_single_compute_seg(ex, std::move(exec_sp), /*do_submit=*/true, nullptr, nullptr);
     if (s.profiler != nullptr) {
+      const detail::HwWorkMetrics resolved =
+          ex.patched_work.empty()
+              ? ex.work
+              : detail::resolve_graph_work(ex.work, ex.patched_work, ex.patch_bases,
+                                           s.dev.props().sram_base, s.dev.props().sram_size);
       (void)s.profiler->on_hw_submit(s.expected_target, ex.num_mme_ops, ex.num_tpc_ops,
                                      ex.num_edma_ops, /*is_comm=*/false, 0u,
                                      /*graph_step_idx=*/0, /*submitted_now=*/true,
-                                     &ex.work);
+                                     &resolved);
     }
     return;
   }
@@ -4012,12 +4033,19 @@ void Stream::launch(const GraphExec& exec) {
       launch_single_compute_seg(*step.compute_seg, exec_sp, /*do_submit=*/false,
                                 &CompositeFlushCtx::callback, &flush_ctx);
       if (s.profiler != nullptr) {
+        const detail::HwWorkMetrics resolved =
+            step.compute_seg->patched_work.empty()
+                ? step.compute_seg->work
+                : detail::resolve_graph_work(step.compute_seg->work,
+                                             step.compute_seg->patched_work,
+                                             ex.patch_bases,
+                                             s.dev.props().sram_base, s.dev.props().sram_size);
         step_submit_idx[i] = s.profiler->on_hw_submit(
             s.expected_target, step.compute_seg->num_mme_ops,
             step.compute_seg->num_tpc_ops, step.compute_seg->num_edma_ops,
             /*is_comm=*/false, 0u, static_cast<int32_t>(i),
             /*submitted_now=*/false,
-            &step.compute_seg->work);
+            &resolved);
       }
       step_long_so[i] = s.current_long_so();
       record_inbox_consumers(i);

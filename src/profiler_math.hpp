@@ -25,11 +25,13 @@ namespace gaudirt::detail {
 // Published Gaudi2 physical hardware ceilings derived from HardwareSpec (single truth).
 inline constexpr HardwareSpec kGaudi2HwSpec = HardwareSpec::gaudi2();
 inline constexpr double kGaudi2PeakBf16Tflops = kGaudi2HwSpec.mme_bf16_peak_flops_per_sec * 1e-12;
+inline constexpr double kGaudi2PeakFp16Tflops = kGaudi2HwSpec.mme_bf16_peak_flops_per_sec * 1e-12;
 inline constexpr double kGaudi2PeakFp8Tflops  = kGaudi2HwSpec.mme_fp8_peak_flops_per_sec * 1e-12;
 inline constexpr double kGaudi2PeakHbmGbps    = kGaudi2HwSpec.hbm_peak_bytes_per_sec * 1e-9;
 
 struct HwWorkMetrics {
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
   uint64_t mme_hbm_bytes = 0;
   uint64_t tpc_hbm_bytes = 0;
@@ -42,10 +44,12 @@ struct HwWorkMetrics {
   uint64_t predicated_skipped_mme_ops = 0;
   uint64_t predicated_unknown_mme_ops = 0;
   uint64_t predicated_max_bf16_flops = 0;
+  uint64_t predicated_max_fp16_flops = 0;
   uint64_t predicated_max_fp8_flops = 0;
 
   HwWorkMetrics& operator+=(const HwWorkMetrics& o) noexcept {
     bf16_flops += o.bf16_flops;
+    fp16_flops += o.fp16_flops;
     fp8_flops += o.fp8_flops;
     mme_hbm_bytes += o.mme_hbm_bytes;
     tpc_hbm_bytes += o.tpc_hbm_bytes;
@@ -58,20 +62,59 @@ struct HwWorkMetrics {
     predicated_skipped_mme_ops += o.predicated_skipped_mme_ops;
     predicated_unknown_mme_ops += o.predicated_unknown_mme_ops;
     predicated_max_bf16_flops += o.predicated_max_bf16_flops;
+    predicated_max_fp16_flops += o.predicated_max_fp16_flops;
     predicated_max_fp8_flops += o.predicated_max_fp8_flops;
     return *this;
   }
 
-  constexpr uint64_t total_flops() const noexcept { return bf16_flops + fp8_flops; }
+  constexpr uint64_t total_flops() const noexcept { return bf16_flops + fp16_flops + fp8_flops; }
   constexpr uint64_t total_hbm_bytes() const noexcept {
     return mme_hbm_bytes + tpc_hbm_bytes + edma_hbm_bytes;
   }
 };
 
+inline constexpr bool is_sram_addr(uint64_t addr, uint64_t sram_base,
+                                   uint64_t sram_size) noexcept {
+  if (sram_size == 0ull || addr == 0ull) return false;
+  return addr >= sram_base && (addr - sram_base) < sram_size;
+}
+
 inline bool is_sram_ref(const AddrRef& ref, uint64_t sram_base,
                         uint64_t sram_size) noexcept {
-  if (ref.is_patched() || sram_size == 0ull) return false;
-  return ref.addr >= sram_base && (ref.addr - sram_base) < sram_size;
+  if (ref.is_patched()) return false;
+  return is_sram_addr(ref.addr, sram_base, sram_size);
+}
+
+inline bool resolve_patch_addr_val(uint32_t patch_id, int64_t patch_offset,
+                                   const std::vector<uint64_t>& patch_bases,
+                                   uint64_t& va_out) noexcept {
+  if (patch_id == 0u || patch_id >= patch_bases.size()) return false;
+  const uint64_t base = patch_bases[patch_id];
+  if (base == 0ull) return false;
+  if (patch_offset < 0) {
+    const uint64_t mag = 0ull - static_cast<uint64_t>(patch_offset);
+    if (mag > base) return false;
+    va_out = base - mag;
+  } else {
+    const uint64_t pos = static_cast<uint64_t>(patch_offset);
+    if (base > std::numeric_limits<uint64_t>::max() - pos) return false;
+    va_out = base + pos;
+  }
+  return true;
+}
+
+inline bool is_sram_ref_resolved(const AddrRef& ref,
+                                 const std::vector<uint64_t>* patch_bases,
+                                 uint64_t sram_base,
+                                 uint64_t sram_size) noexcept {
+  if (ref.is_patched()) {
+    uint64_t va = 0ull;
+    if (!patch_bases || !resolve_patch_addr_val(ref.patch_id, ref.patch_offset, *patch_bases, va)) {
+      return false;
+    }
+    return is_sram_addr(va, sram_base, sram_size);
+  }
+  return is_sram_addr(ref.addr, sram_base, sram_size);
 }
 
 inline bool compute_gemm_operand_bytes(const GemmParams& params,
@@ -128,6 +171,8 @@ inline HwWorkMetrics compute_gemm_work(const GemmParams& params,
   }
   if (is_fp8) {
     w.fp8_flops = flops;
+  } else if (params.dtype_in == DType::FP16) {
+    w.fp16_flops = flops;
   } else {
     w.bf16_flops = flops;
   }
@@ -165,41 +210,261 @@ struct TpcHbmWork {
   bool unknown = false;
 };
 
+enum class HbmEngine : uint8_t { Mme = 0, Tpc = 1, Edma = 2 };
+
+struct PatchedHbmTerm {
+  uint32_t patch_id = 0;
+  int64_t patch_offset = 0;
+  uint64_t bytes = 0;
+  HbmEngine engine = HbmEngine::Mme;
+  bool is_dynamic_unknown = false;
+};
+
+struct PatchedTpcOpWork {
+  bool has_fixed_unknown = false;
+  uint64_t fixed_hbm_bytes = 0;
+  uint32_t term_begin = 0;
+  uint32_t term_count = 0;
+};
+
+struct PatchedWorkPlan {
+  // Patched MME/EDMA operands (counted as HBM in compile-time base `work`;
+  // subtracted at launch iff their resolved PatchSlot address lies in SRAM).
+  std::vector<PatchedHbmTerm> flat_terms;
+  // Unconditional TPC ops with >=1 patched operand (deferred from compile-time `work`
+  // so launch-time resolution also turns SRAM-bound DynamicUnknown operands back to known).
+  std::vector<PatchedHbmTerm> tpc_terms;
+  std::vector<PatchedTpcOpWork> tpc_ops;
+
+  bool empty() const noexcept { return flat_terms.empty() && tpc_ops.empty(); }
+
+  void append(const PatchedWorkPlan& o) {
+    if (!o.flat_terms.empty()) {
+      flat_terms.insert(flat_terms.end(), o.flat_terms.begin(), o.flat_terms.end());
+    }
+    if (!o.tpc_ops.empty()) {
+      const uint32_t base = static_cast<uint32_t>(tpc_terms.size());
+      tpc_terms.insert(tpc_terms.end(), o.tpc_terms.begin(), o.tpc_terms.end());
+      tpc_ops.reserve(tpc_ops.size() + o.tpc_ops.size());
+      for (auto op : o.tpc_ops) {
+        op.term_begin += base;
+        tpc_ops.push_back(op);
+      }
+    }
+  }
+};
+
+inline bool same_tensor_addr_identity(const AddrRef& a, const AddrRef& b) noexcept {
+  if (a.is_patched() != b.is_patched()) return false;
+  if (a.is_patched()) {
+    return a.graph_id == b.graph_id && a.patch_id == b.patch_id &&
+           a.patch_offset == b.patch_offset;
+  }
+  return a.addr == b.addr;
+}
+
+inline bool compute_tpc_tensor_logical_bytes(const TensorDesc& t, uint64_t& out) noexcept {
+  const uint64_t esz = static_cast<uint64_t>(dtype_size_or_zero(t.dtype));
+  if (esz == 0ull) return false;
+  uint64_t elems = 1ull;
+  const uint32_t nd = std::min<uint32_t>(t.ndims, 5u);
+  for (uint32_t i = 0u; i < nd; ++i) {
+    if (t.dims[i] == 0u) {
+      out = 0ull;
+      return true;
+    }
+    // Stride-0 dimensions broadcast a single backing slice; never multiply HBM bytes by dim.
+    if (t.strides[i] == 0u) continue;
+    if (!checked_mul_u64_val(elems, static_cast<uint64_t>(t.dims[i]), elems)) {
+      return false;
+    }
+  }
+  return checked_mul_u64_val(elems, esz, out);
+}
+
+inline bool compute_tpc_tensor_term_bytes(const TensorDesc& t,
+                                          size_t idx,
+                                          const std::vector<TensorDesc>& tensors,
+                                          uint64_t* read_logical_cache,
+                                          uint8_t* read_used_mask,
+                                          uint64_t& bytes_out) noexcept {
+  if (t.hbm_bytes_mode == HbmBytesMode::ExactHint) {
+    bytes_out = t.accessed_bytes_hint;
+    return true;
+  }
+  if (t.accessed_bytes_hint > 0ull) {
+    bytes_out = t.accessed_bytes_hint;
+    return true;
+  }
+  uint64_t logical = 0ull;
+  if (!compute_tpc_tensor_logical_bytes(t, logical)) return false;
+  if (t.access == Access::ReadWrite) {
+    // Deduplicate in-place Read + ReadWrite pairs sharing identical address & logical size
+    // so in-place TPC ops count 2x (1 read + 1 write) instead of 3x.
+    bool aliased_read = false;
+    const size_t n = tensors.size();
+    for (size_t j = 0u; j < n; ++j) {
+      if (j == idx || (read_used_mask && read_used_mask[j] != 0u)) continue;
+      const auto& u = tensors[j];
+      if (u.access != Access::Read) continue;
+      if (u.hbm_bytes_mode != HbmBytesMode::DenseDescriptor || u.accessed_bytes_hint > 0ull) {
+        continue;
+      }
+      if (!same_tensor_addr_identity(u.addr, t.addr)) continue;
+      uint64_t u_log = 0ull;
+      if (read_logical_cache && read_logical_cache[j] != UINT64_MAX) {
+        u_log = read_logical_cache[j];
+      } else {
+        if (!compute_tpc_tensor_logical_bytes(u, u_log)) continue;
+        if (read_logical_cache && u_log != UINT64_MAX) read_logical_cache[j] = u_log;
+      }
+      if (u_log == logical) {
+        aliased_read = true;
+        if (read_used_mask) read_used_mask[j] = 1u;
+        break;
+      }
+    }
+    if (aliased_read) {
+      bytes_out = logical;
+      return true;
+    }
+    return checked_mul_u64_val(logical, 2ull, bytes_out);
+  }
+  bytes_out = logical;
+  return true;
+}
+
 inline TpcHbmWork compute_tpc_hbm_work(const std::vector<TensorDesc>& tensors,
                                        uint64_t sram_base,
                                        uint64_t sram_size) noexcept {
+  constexpr size_t kStackCap = 32u;
+  uint64_t stack_cache[kStackCap];
+  uint8_t stack_used[kStackCap]{};
+  const bool use_stack = tensors.size() <= kStackCap;
+  if (use_stack) {
+    std::fill_n(stack_cache, tensors.size(), UINT64_MAX);
+  }
+  uint64_t* cache_ptr = use_stack ? stack_cache : nullptr;
+  uint8_t* used_ptr = use_stack ? stack_used : nullptr;
   uint64_t bytes = 0ull;
-  for (const auto& t : tensors) {
+  for (size_t i = 0u; i < tensors.size(); ++i) {
+    const auto& t = tensors[i];
     if (is_sram_ref(t.addr, sram_base, sram_size)) continue;
     if (t.hbm_bytes_mode == HbmBytesMode::DynamicUnknown) {
       return TpcHbmWork{0ull, true};
     }
-    if (t.hbm_bytes_mode == HbmBytesMode::ExactHint) {
-      bytes += t.accessed_bytes_hint;
-      continue;
-    }
-    if (t.accessed_bytes_hint > 0ull) {
-      bytes += t.accessed_bytes_hint;
-      continue;
-    }
-    const uint64_t esz = static_cast<uint64_t>(dtype_size_or_zero(t.dtype));
-    if (esz == 0ull) return TpcHbmWork{0ull, true};
-    uint64_t elems = 1ull;
-    const uint32_t nd = std::min<uint32_t>(t.ndims, 5u);
-    for (uint32_t i = 0u; i < nd; ++i) {
-      if (!checked_mul_u64_val(elems, static_cast<uint64_t>(t.dims[i]), elems)) {
-        return TpcHbmWork{0ull, true};
-      }
-    }
-    uint64_t logical = 0ull;
-    if (!checked_mul_u64_val(elems, esz, logical)) return TpcHbmWork{0ull, true};
-    uint64_t term = logical;
-    if (t.access == Access::ReadWrite && !checked_mul_u64_val(logical, 2ull, term)) {
+    uint64_t term = 0ull;
+    if (!compute_tpc_tensor_term_bytes(t, i, tensors, cache_ptr, used_ptr, term) ||
+        !checked_add_u64_val(bytes, term, bytes)) {
       return TpcHbmWork{0ull, true};
     }
-    if (!checked_add_u64_val(bytes, term, bytes)) return TpcHbmWork{0ull, true};
   }
   return TpcHbmWork{bytes, false};
+}
+
+inline void record_tpc_hbm_work(const std::vector<TensorDesc>& tensors,
+                                uint64_t sram_base,
+                                uint64_t sram_size,
+                                HwWorkMetrics& work_out,
+                                PatchedWorkPlan* plan_out) {
+  bool any_patched = false;
+  if (plan_out != nullptr) {
+    for (const auto& t : tensors) {
+      if (t.addr.is_patched()) {
+        any_patched = true;
+        break;
+      }
+    }
+  }
+  if (!any_patched) {
+    const TpcHbmWork tw = compute_tpc_hbm_work(tensors, sram_base, sram_size);
+    if (tw.unknown) {
+      work_out.unknown_hbm_ops += 1u;
+    } else {
+      work_out.tpc_hbm_bytes += tw.bytes;
+      work_out.known_hbm_ops += 1u;
+    }
+    return;
+  }
+  std::vector<uint64_t> cache(tensors.size(), UINT64_MAX);
+  std::vector<uint8_t> used(tensors.size(), 0u);
+  PatchedTpcOpWork op{};
+  op.term_begin = static_cast<uint32_t>(plan_out->tpc_terms.size());
+  for (size_t i = 0u; i < tensors.size(); ++i) {
+    const auto& t = tensors[i];
+    if (!t.addr.is_patched()) {
+      if (is_sram_ref(t.addr, sram_base, sram_size)) continue;
+      if (t.hbm_bytes_mode == HbmBytesMode::DynamicUnknown) {
+        op.has_fixed_unknown = true;
+        continue;
+      }
+      uint64_t term = 0ull;
+      if (!compute_tpc_tensor_term_bytes(t, i, tensors, cache.data(), used.data(), term) ||
+          !checked_add_u64_val(op.fixed_hbm_bytes, term, op.fixed_hbm_bytes)) {
+        op.has_fixed_unknown = true;
+      }
+    } else {
+      PatchedHbmTerm pt{};
+      pt.patch_id = t.addr.patch_id;
+      pt.patch_offset = t.addr.patch_offset;
+      pt.engine = HbmEngine::Tpc;
+      if (t.hbm_bytes_mode == HbmBytesMode::DynamicUnknown) {
+        pt.is_dynamic_unknown = true;
+      } else {
+        uint64_t term = 0ull;
+        if (!compute_tpc_tensor_term_bytes(t, i, tensors, cache.data(), used.data(), term)) {
+          pt.is_dynamic_unknown = true;
+        } else {
+          pt.bytes = term;
+        }
+      }
+      plan_out->tpc_terms.push_back(pt);
+      op.term_count += 1u;
+    }
+  }
+  plan_out->tpc_ops.push_back(op);
+}
+
+inline HwWorkMetrics resolve_graph_work(const HwWorkMetrics& base,
+                                        const PatchedWorkPlan& plan,
+                                        const std::vector<uint64_t>& patch_bases,
+                                        uint64_t sram_base,
+                                        uint64_t sram_size) noexcept {
+  HwWorkMetrics w = base;
+  if (plan.empty()) return w;
+  for (const auto& t : plan.flat_terms) {
+    uint64_t va = 0ull;
+    if (resolve_patch_addr_val(t.patch_id, t.patch_offset, patch_bases, va) &&
+        is_sram_addr(va, sram_base, sram_size)) {
+      if (t.engine == HbmEngine::Mme) {
+        w.mme_hbm_bytes = (w.mme_hbm_bytes >= t.bytes) ? (w.mme_hbm_bytes - t.bytes) : 0ull;
+      } else if (t.engine == HbmEngine::Edma) {
+        w.edma_hbm_bytes = (w.edma_hbm_bytes >= t.bytes) ? (w.edma_hbm_bytes - t.bytes) : 0ull;
+      }
+    }
+  }
+  for (const auto& op : plan.tpc_ops) {
+    bool unk = op.has_fixed_unknown;
+    uint64_t sum = op.fixed_hbm_bytes;
+    for (uint32_t k = 0u; k < op.term_count && !unk; ++k) {
+      const auto& pt = plan.tpc_terms[static_cast<size_t>(op.term_begin) + k];
+      uint64_t va = 0ull;
+      if (resolve_patch_addr_val(pt.patch_id, pt.patch_offset, patch_bases, va) &&
+          is_sram_addr(va, sram_base, sram_size)) {
+        continue;
+      }
+      if (pt.is_dynamic_unknown || !checked_add_u64_val(sum, pt.bytes, sum)) {
+        unk = true;
+      }
+    }
+    if (unk) {
+      w.unknown_hbm_ops += 1u;
+    } else {
+      w.tpc_hbm_bytes += sum;
+      w.known_hbm_ops += 1u;
+    }
+  }
+  return w;
 }
 
 inline uint64_t compute_tpc_hbm_bytes(const std::vector<TensorDesc>& tensors,
@@ -357,6 +622,7 @@ struct ProfAggScope {
   uint64_t dispatches = 0;
   uint64_t flops = 0;
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
   uint64_t hbm_bytes = 0;
   uint64_t comm_bytes = 0;
@@ -373,6 +639,7 @@ struct ProfAggGraphStep {
   uint64_t tpc_ops = 0;
   uint64_t edma_ops = 0;
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
   uint64_t hbm_bytes = 0;
   uint64_t comm_bytes = 0;
@@ -380,13 +647,16 @@ struct ProfAggGraphStep {
 
 struct ProfRoofline {
   uint64_t mme_bf16_flops = 0;
+  uint64_t mme_fp16_flops = 0;
   uint64_t mme_fp8_flops = 0;
   uint64_t mme_total_flops = 0;
   uint64_t mme_known_ops = 0;
+  uint64_t mme_unknown_dtype_ops = 0;
   uint64_t mme_predicated_executed_ops = 0;
   uint64_t mme_predicated_skipped_ops = 0;
   uint64_t mme_predicated_unknown_ops = 0;
   uint64_t mme_predicated_max_bf16_flops = 0;
+  uint64_t mme_predicated_max_fp16_flops = 0;
   uint64_t mme_predicated_max_fp8_flops = 0;
   double mme_coverage_pct = 100.0;
   bool mme_flops_accounting_complete = true;
@@ -554,18 +824,22 @@ inline ProfReport analyze_prof_timeline(
   uint64_t overlapped_exposed_comm_ns = 0ull;
   uint64_t fork_to_join_span_ns = 0ull;
   uint64_t total_bf16_flops = 0ull;
+  uint64_t total_fp16_flops = 0ull;
   uint64_t total_fp8_flops = 0ull;
   uint64_t total_known_mme_ops = 0ull;
+  uint64_t total_unknown_dtype_mme_ops = 0ull;
   uint64_t total_pred_exec_mme_ops = 0ull;
   uint64_t total_pred_skip_mme_ops = 0ull;
   uint64_t total_pred_unknown_mme_ops = 0ull;
   uint64_t total_pred_max_bf16_flops = 0ull;
+  uint64_t total_pred_max_fp16_flops = 0ull;
   uint64_t total_pred_max_fp8_flops = 0ull;
   uint64_t total_mme_hbm = 0ull;
   uint64_t total_tpc_hbm = 0ull;
   uint64_t total_edma_hbm = 0ull;
   uint64_t pure_mme_hw_ns = 0ull;
   uint64_t pure_mme_bf16_flops = 0ull;
+  uint64_t pure_mme_fp16_flops = 0ull;
   uint64_t pure_mme_fp8_flops = 0ull;
   uint64_t pure_mme_pred_unknown_ops = 0ull;
   uint64_t pure_tpc_known_hw_ns = 0ull;
@@ -589,12 +863,15 @@ inline ProfReport analyze_prof_timeline(
     r.total_comm_bytes += s.comm_bytes;
 
     total_bf16_flops += s.work.bf16_flops;
+    total_fp16_flops += s.work.fp16_flops;
     total_fp8_flops += s.work.fp8_flops;
     total_known_mme_ops += s.work.known_mme_ops;
+    total_unknown_dtype_mme_ops += s.work.unknown_dtype_mme_ops;
     total_pred_exec_mme_ops += s.work.predicated_executed_mme_ops;
     total_pred_skip_mme_ops += s.work.predicated_skipped_mme_ops;
     total_pred_unknown_mme_ops += s.work.predicated_unknown_mme_ops;
     total_pred_max_bf16_flops += s.work.predicated_max_bf16_flops;
+    total_pred_max_fp16_flops += s.work.predicated_max_fp16_flops;
     total_pred_max_fp8_flops += s.work.predicated_max_fp8_flops;
     total_mme_hbm += s.work.mme_hbm_bytes;
     total_tpc_hbm += s.work.tpc_hbm_bytes;
@@ -618,8 +895,9 @@ inline ProfReport analyze_prof_timeline(
       if (s.mme_ops > 0u && s.tpc_ops == 0u && s.edma_ops == 0u) {
         pure_mme_hw_ns += dur;
         pure_mme_bf16_flops += s.work.bf16_flops;
+        pure_mme_fp16_flops += s.work.fp16_flops;
         pure_mme_fp8_flops += s.work.fp8_flops;
-        pure_mme_pred_unknown_ops += s.work.predicated_unknown_mme_ops;
+        pure_mme_pred_unknown_ops += s.work.predicated_unknown_mme_ops + s.work.unknown_dtype_mme_ops;
       } else if (s.mme_ops == 0u && s.tpc_ops > 0u && s.edma_ops == 0u) {
         if (s.work.unknown_hbm_ops > 0ull) {
           ++pure_tpc_unknown_dispatches;
@@ -702,6 +980,7 @@ inline ProfReport analyze_prof_timeline(
     ca.edma_ops += s.edma_ops;
     ca.dispatches += 1u;
     ca.bf16_flops += s.work.bf16_flops;
+    ca.fp16_flops += s.work.fp16_flops;
     ca.fp8_flops += s.work.fp8_flops;
     ca.flops += s.work.total_flops();
     ca.hbm_bytes += s.work.total_hbm_bytes();
@@ -720,6 +999,7 @@ inline ProfReport analyze_prof_timeline(
       a.edma_ops += s.edma_ops;
       a.dispatches += 1u;
       a.bf16_flops += s.work.bf16_flops;
+      a.fp16_flops += s.work.fp16_flops;
       a.fp8_flops += s.work.fp8_flops;
       a.flops += s.work.total_flops();
       a.hbm_bytes += s.work.total_hbm_bytes();
@@ -733,6 +1013,7 @@ inline ProfReport analyze_prof_timeline(
       la.edma_ops += s.edma_ops;
       la.dispatches += 1u;
       la.bf16_flops += s.work.bf16_flops;
+      la.fp16_flops += s.work.fp16_flops;
       la.fp8_flops += s.work.fp8_flops;
       if (leaf.flops == 0ull) la.flops += s.work.total_flops();
       if (leaf.hbm_bytes == 0ull) la.hbm_bytes += s.work.total_hbm_bytes();
@@ -777,6 +1058,7 @@ inline ProfReport analyze_prof_timeline(
       gs.tpc_ops += s.tpc_ops;
       gs.edma_ops += s.edma_ops;
       gs.bf16_flops += s.work.bf16_flops;
+      gs.fp16_flops += s.work.fp16_flops;
       gs.fp8_flops += s.work.fp8_flops;
       gs.hbm_bytes += s.work.total_hbm_bytes();
       gs.comm_bytes += s.comm_bytes;
@@ -799,25 +1081,32 @@ inline ProfReport analyze_prof_timeline(
   const double pure_tpc_known_s = static_cast<double>(pure_tpc_known_hw_ns) * 1e-9;
   const double min_mme_s =
       (static_cast<double>(total_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
+      (static_cast<double>(total_fp16_flops) / (kGaudi2PeakFp16Tflops * 1e12)) +
       (static_cast<double>(total_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
   const double max_mme_s =
       (static_cast<double>(total_bf16_flops + total_pred_max_bf16_flops) /
        (kGaudi2PeakBf16Tflops * 1e12)) +
+      (static_cast<double>(total_fp16_flops + total_pred_max_fp16_flops) /
+       (kGaudi2PeakFp16Tflops * 1e12)) +
       (static_cast<double>(total_fp8_flops + total_pred_max_fp8_flops) /
        (kGaudi2PeakFp8Tflops * 1e12));
   const double pure_min_mme_s =
       (static_cast<double>(pure_mme_bf16_flops) / (kGaudi2PeakBf16Tflops * 1e12)) +
+      (static_cast<double>(pure_mme_fp16_flops) / (kGaudi2PeakFp16Tflops * 1e12)) +
       (static_cast<double>(pure_mme_fp8_flops) / (kGaudi2PeakFp8Tflops * 1e12));
 
   auto& rf = r.roofline;
   rf.mme_bf16_flops = total_bf16_flops;
+  rf.mme_fp16_flops = total_fp16_flops;
   rf.mme_fp8_flops = total_fp8_flops;
-  rf.mme_total_flops = total_bf16_flops + total_fp8_flops;
+  rf.mme_total_flops = total_bf16_flops + total_fp16_flops + total_fp8_flops;
   rf.mme_known_ops = total_known_mme_ops;
+  rf.mme_unknown_dtype_ops = total_unknown_dtype_mme_ops;
   rf.mme_predicated_executed_ops = total_pred_exec_mme_ops;
   rf.mme_predicated_skipped_ops = total_pred_skip_mme_ops;
   rf.mme_predicated_unknown_ops = total_pred_unknown_mme_ops;
   rf.mme_predicated_max_bf16_flops = total_pred_max_bf16_flops;
+  rf.mme_predicated_max_fp16_flops = total_pred_max_fp16_flops;
   rf.mme_predicated_max_fp8_flops = total_pred_max_fp8_flops;
   // Scan independent NIC HW timestamp intervals BEFORE computing timing_complete so
   // unresolved NIC intervals contribute to unresolved_hw_ts and gate derived rates.
@@ -836,12 +1125,13 @@ inline ProfReport analyze_prof_timeline(
     }
   }
   r.timing_complete = (r.ts_overflow == 0ull && r.unresolved_hw_ts == 0ull);
-  rf.mme_flops_accounting_complete = (total_pred_unknown_mme_ops == 0ull && r.timing_complete);
+  const uint64_t total_unknown_mme_ops = total_pred_unknown_mme_ops + total_unknown_dtype_mme_ops;
+  rf.mme_flops_accounting_complete = (total_unknown_mme_ops == 0ull && r.timing_complete);
   rf.mme_kernel_accounting_complete = (pure_mme_pred_unknown_ops == 0ull && r.timing_complete);
-  if (total_known_mme_ops + total_pred_unknown_mme_ops > 0ull) {
+  if (total_known_mme_ops + total_unknown_mme_ops > 0ull) {
     rf.mme_coverage_pct =
         100.0 * static_cast<double>(total_known_mme_ops) /
-        static_cast<double>(total_known_mme_ops + total_pred_unknown_mme_ops);
+        static_cast<double>(total_known_mme_ops + total_unknown_mme_ops);
   } else {
     rf.mme_coverage_pct = 100.0;
   }
@@ -851,7 +1141,7 @@ inline ProfReport analyze_prof_timeline(
     rf.mme_known_lower_bound_peak_util_pct = 100.0 * (min_mme_s / active_s);
     rf.mme_upper_bound_tflops =
         static_cast<double>(rf.mme_total_flops + total_pred_max_bf16_flops +
-                            total_pred_max_fp8_flops) /
+                            total_pred_max_fp16_flops + total_pred_max_fp8_flops) /
         (active_s * 1e12);
     rf.mme_upper_bound_peak_util_pct = 100.0 * (max_mme_s / active_s);
     if (rf.mme_flops_accounting_complete) {
@@ -1000,14 +1290,17 @@ inline std::string format_prof_report_json(const ProfReport& r) {
   os << "      \"flops_accounting_complete\": "
      << (rf.mme_flops_accounting_complete ? "true" : "false") << ",\n";
   os << "      \"known_mme_ops\": " << rf.mme_known_ops << ",\n";
+  os << "      \"unknown_dtype_mme_ops\": " << rf.mme_unknown_dtype_ops << ",\n";
   os << "      \"predicated_executed_mme_ops\": " << rf.mme_predicated_executed_ops << ",\n";
   os << "      \"predicated_skipped_mme_ops\": " << rf.mme_predicated_skipped_ops << ",\n";
   os << "      \"predicated_unknown_mme_ops\": " << rf.mme_predicated_unknown_ops << ",\n";
   os << "      \"coverage_pct\": " << rf.mme_coverage_pct << ",\n";
   os << "      \"bf16_flops\": " << rf.mme_bf16_flops << ",\n";
+  os << "      \"fp16_flops\": " << rf.mme_fp16_flops << ",\n";
   os << "      \"fp8_flops\": " << rf.mme_fp8_flops << ",\n";
   os << "      \"total_flops\": " << rf.mme_total_flops << ",\n";
   os << "      \"predicated_max_bf16_flops\": " << rf.mme_predicated_max_bf16_flops << ",\n";
+  os << "      \"predicated_max_fp16_flops\": " << rf.mme_predicated_max_fp16_flops << ",\n";
   os << "      \"predicated_max_fp8_flops\": " << rf.mme_predicated_max_fp8_flops << ",\n";
   if (r.timing_complete) {
     os << "      \"known_lower_bound_tflops\": " << rf.mme_known_lower_bound_tflops << ",\n";
@@ -1127,6 +1420,7 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"tpc_ops\": " << c.tpc_ops
        << ", \"edma_ops\": " << c.edma_ops
        << ", \"bf16_flops\": " << c.bf16_flops
+       << ", \"fp16_flops\": " << c.fp16_flops
        << ", \"fp8_flops\": " << c.fp8_flops
        << ", \"hbm_bytes\": " << c.hbm_bytes
        << ", \"effective_tflops\": "; emit_opt_double(eff_tflops, tc);
@@ -1170,6 +1464,7 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"edma_ops\": " << s.edma_ops
        << ", \"flops\": " << s.flops
        << ", \"bf16_flops\": " << s.bf16_flops
+       << ", \"fp16_flops\": " << s.fp16_flops
        << ", \"fp8_flops\": " << s.fp8_flops
        << ", \"hbm_bytes\": " << s.hbm_bytes
        << ", \"comm_bytes\": " << s.comm_bytes
@@ -1227,6 +1522,7 @@ inline std::string format_prof_report_json(const ProfReport& r) {
        << ", \"tpc_ops\": " << (gs.count > 0u ? gs.tpc_ops / gs.count : 0u)
        << ", \"edma_ops\": " << (gs.count > 0u ? gs.edma_ops / gs.count : 0u)
        << ", \"bf16_flops\": " << (gs.count > 0u ? gs.bf16_flops / gs.count : 0u)
+       << ", \"fp16_flops\": " << (gs.count > 0u ? gs.fp16_flops / gs.count : 0u)
        << ", \"fp8_flops\": " << (gs.count > 0u ? gs.fp8_flops / gs.count : 0u)
        << ", \"hbm_bytes\": " << (gs.count > 0u ? gs.hbm_bytes / gs.count : 0u)
        << ", \"comm_bytes\": " << (gs.count > 0u ? gs.comm_bytes / gs.count : 0u) << "}";

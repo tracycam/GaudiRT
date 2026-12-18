@@ -977,11 +977,15 @@ std::string StreamProfiler::export_json() {
             (in.work.predicated_max_bf16_flops >= ref.bf16_flops)
                 ? (in.work.predicated_max_bf16_flops - ref.bf16_flops)
                 : 0ull;
+        in.work.predicated_max_fp16_flops =
+            (in.work.predicated_max_fp16_flops >= ref.fp16_flops)
+                ? (in.work.predicated_max_fp16_flops - ref.fp16_flops)
+                : 0ull;
         in.work.predicated_max_fp8_flops =
             (in.work.predicated_max_fp8_flops >= ref.fp8_flops)
                 ? (in.work.predicated_max_fp8_flops - ref.fp8_flops)
                 : 0ull;
-        if (in.work.unknown_hbm_ops > 0u) {
+        if (ref.hbm_valid && in.work.unknown_hbm_ops > 0u) {
           in.work.unknown_hbm_ops -= 1u;
           in.work.known_hbm_ops += 1u;
         }
@@ -989,8 +993,11 @@ std::string StreamProfiler::export_json() {
         if (executed) {
           in.work.predicated_executed_mme_ops += 1u;
           in.work.bf16_flops += ref.bf16_flops;
+          in.work.fp16_flops += ref.fp16_flops;
           in.work.fp8_flops += ref.fp8_flops;
-          in.work.mme_hbm_bytes += ref.mme_hbm_bytes;
+          if (ref.hbm_valid) {
+            in.work.mme_hbm_bytes += ref.mme_hbm_bytes;
+          }
         } else {
           in.work.predicated_skipped_mme_ops += 1u;
         }

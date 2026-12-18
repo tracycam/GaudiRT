@@ -411,24 +411,31 @@ struct MmeOpRec {
   size_t c_span_bytes = 0;
   bool is_gemm_head = false;
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
+  bool flops_valid = true;
   uint64_t a_bytes = 0;
   uint64_t b_bytes = 0;
   uint64_t c_bytes = 0;
+  bool hbm_valid = true;
 };
 
 void populate_mme_work_fields(MmeOpRec& rec, const GemmParams& params) noexcept {
   rec.is_gemm_head = true;
   const detail::HwWorkMetrics w = detail::compute_gemm_work(params, 0ull, 0ull);
   rec.bf16_flops = w.bf16_flops;
+  rec.fp16_flops = w.fp16_flops;
   rec.fp8_flops = w.fp8_flops;
+  rec.flops_valid = (w.unknown_dtype_mme_ops == 0u);
   uint64_t a = 0ull, b = 0ull, c = 0ull;
   if (detail::compute_gemm_operand_bytes(params, a, b, c)) {
     rec.a_bytes = a;
     rec.b_bytes = b;
     rec.c_bytes = c;
+    rec.hbm_valid = true;
   } else {
     rec.a_bytes = rec.b_bytes = rec.c_bytes = 0ull;
+    rec.hbm_valid = false;
   }
 }
 
@@ -457,30 +464,55 @@ PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
                      uint64_t sram_base = 0,
                      uint64_t sram_size = 0) {
   PackedGraph out{};
+  auto add_mme_operand_hbm = [&](const AddrRef& ref, uint64_t nbytes,
+                                 detail::HwWorkMetrics& w, detail::PatchedWorkPlan& plan) {
+    if (ref.is_patched()) {
+      w.mme_hbm_bytes += nbytes;
+      plan.flat_terms.push_back(detail::PatchedHbmTerm{
+          ref.patch_id, ref.patch_offset, nbytes, detail::HbmEngine::Mme, false});
+    } else if (!detail::is_sram_ref(ref, sram_base, sram_size)) {
+      w.mme_hbm_bytes += nbytes;
+    }
+  };
   for (const auto& op : mme_ops) {
     if (!op.is_gemm_head) continue;
-    out.work.known_mme_ops += 1u;
-    out.work.bf16_flops += op.bf16_flops;
-    out.work.fp8_flops += op.fp8_flops;
-    if (!detail::is_sram_ref(op.addr_a, sram_base, sram_size)) out.work.mme_hbm_bytes += op.a_bytes;
-    if (!detail::is_sram_ref(op.addr_b, sram_base, sram_size)) out.work.mme_hbm_bytes += op.b_bytes;
-    if (!detail::is_sram_ref(op.addr_c, sram_base, sram_size)) out.work.mme_hbm_bytes += op.c_bytes;
-    out.work.known_hbm_ops += 1u;
+    if (op.flops_valid) {
+      out.work.known_mme_ops += 1u;
+      out.work.bf16_flops += op.bf16_flops;
+      out.work.fp16_flops += op.fp16_flops;
+      out.work.fp8_flops += op.fp8_flops;
+    } else {
+      out.work.unknown_dtype_mme_ops += 1u;
+    }
+    if (op.hbm_valid) {
+      add_mme_operand_hbm(op.addr_a, op.a_bytes, out.work, out.patched_work);
+      add_mme_operand_hbm(op.addr_b, op.b_bytes, out.work, out.patched_work);
+      add_mme_operand_hbm(op.addr_c, op.c_bytes, out.work, out.patched_work);
+      out.work.known_hbm_ops += 1u;
+    } else {
+      out.work.unknown_hbm_ops += 1u;
+    }
   }
   for (const auto& op : tpc_ops) {
-    const detail::TpcHbmWork tw = detail::compute_tpc_hbm_work(op.tensors, sram_base, sram_size);
-    if (tw.unknown) {
-      out.work.unknown_hbm_ops += 1u;
-    } else {
-      out.work.tpc_hbm_bytes += tw.bytes;
-      out.work.known_hbm_ops += 1u;
-    }
+    detail::record_tpc_hbm_work(op.tensors, sram_base, sram_size, out.work, &out.patched_work);
   }
   for (const auto& op : edma_ops) {
     if (op.edma_bytes_patch_id != 0u) {
       out.work.unknown_hbm_ops += 1u;
     } else {
-      out.work.edma_hbm_bytes += detail::compute_edma_hbm_bytes(op.plan, sram_base, sram_size);
+      const uint64_t xfer =
+          static_cast<uint64_t>(op.plan.row_bytes) * static_cast<uint64_t>(op.plan.rows);
+      auto add_edma_end = [&](const AddrRef& ref) {
+        if (ref.is_patched()) {
+          out.work.edma_hbm_bytes += xfer;
+          out.patched_work.flat_terms.push_back(detail::PatchedHbmTerm{
+              ref.patch_id, ref.patch_offset, xfer, detail::HbmEngine::Edma, false});
+        } else if (!detail::is_sram_ref(ref, sram_base, sram_size)) {
+          out.work.edma_hbm_bytes += xfer;
+        }
+      };
+      add_edma_end(op.plan.src);
+      add_edma_end(op.plan.dst);
       out.work.known_hbm_ops += 1u;
     }
   }
@@ -2142,14 +2174,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         if (op.predicate.active()) {
           sub.work.unknown_hbm_ops += 1u;
         } else {
-          const detail::TpcHbmWork tw =
-              detail::compute_tpc_hbm_work(op.tpc_tensors, sram_base, sram_size);
-          if (tw.unknown) {
-            sub.work.unknown_hbm_ops += 1u;
-          } else {
-            sub.work.tpc_hbm_bytes += tw.bytes;
-            sub.work.known_hbm_ops += 1u;
-          }
+          detail::record_tpc_hbm_work(
+              op.tpc_tensors, sram_base, sram_size, sub.work, &sub.patched_work);
         }
       } else {
         for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
@@ -2243,20 +2269,15 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           if (is_first_act) {
             MmeOpRec tmp_rec{};
             populate_mme_work_fields(tmp_rec, op.gemm_params);
-            uint64_t mme_hbm = 0ull;
-            if (!detail::is_sram_ref(op.gemm_params.addr_a, sram_base, sram_size)) {
-              mme_hbm += tmp_rec.a_bytes;
-            }
-            if (!detail::is_sram_ref(op.gemm_params.addr_b, sram_base, sram_size)) {
-              mme_hbm += tmp_rec.b_bytes;
-            }
-            if (!detail::is_sram_ref(op.gemm_params.addr_c, sram_base, sram_size)) {
-              mme_hbm += tmp_rec.c_bytes;
-            }
             if (op.predicate.active()) {
-              sub.work.predicated_unknown_mme_ops += 1u;
-              sub.work.predicated_max_bf16_flops += tmp_rec.bf16_flops;
-              sub.work.predicated_max_fp8_flops += tmp_rec.fp8_flops;
+              if (tmp_rec.flops_valid) {
+                sub.work.predicated_unknown_mme_ops += 1u;
+                sub.work.predicated_max_bf16_flops += tmp_rec.bf16_flops;
+                sub.work.predicated_max_fp16_flops += tmp_rec.fp16_flops;
+                sub.work.predicated_max_fp8_flops += tmp_rec.fp8_flops;
+              } else {
+                sub.work.unknown_dtype_mme_ops += 1u;
+              }
               sub.work.unknown_hbm_ops += 1u;
               // Predicate line can be safely snapshotted at end of this epoch iff no later op
               // in [i+1, ep.op_end) overwrites it.
@@ -2271,22 +2292,49 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                   }
                 }
               }
-              if (!overwritten) {
+              if (!overwritten && tmp_rec.flops_valid) {
                 sub.pred_mme_ops.push_back(PredMmeWorkRec{
                     op.predicate.line,
                     op.predicate.pred_id,
                     UINT32_MAX,
                     0u,
                     tmp_rec.bf16_flops,
+                    tmp_rec.fp16_flops,
                     tmp_rec.fp8_flops,
-                    mme_hbm});
+                    op.gemm_params.addr_a,
+                    op.gemm_params.addr_b,
+                    op.gemm_params.addr_c,
+                    tmp_rec.a_bytes,
+                    tmp_rec.b_bytes,
+                    tmp_rec.c_bytes,
+                    tmp_rec.hbm_valid});
               }
             } else {
-              sub.work.known_mme_ops += 1u;
-              sub.work.bf16_flops += tmp_rec.bf16_flops;
-              sub.work.fp8_flops += tmp_rec.fp8_flops;
-              sub.work.mme_hbm_bytes += mme_hbm;
-              sub.work.known_hbm_ops += 1u;
+              if (tmp_rec.flops_valid) {
+                sub.work.known_mme_ops += 1u;
+                sub.work.bf16_flops += tmp_rec.bf16_flops;
+                sub.work.fp16_flops += tmp_rec.fp16_flops;
+                sub.work.fp8_flops += tmp_rec.fp8_flops;
+              } else {
+                sub.work.unknown_dtype_mme_ops += 1u;
+              }
+              if (tmp_rec.hbm_valid) {
+                auto add_sp_mme = [&](const AddrRef& ref, uint64_t nbytes) {
+                  if (ref.is_patched()) {
+                    sub.work.mme_hbm_bytes += nbytes;
+                    sub.patched_work.flat_terms.push_back(detail::PatchedHbmTerm{
+                        ref.patch_id, ref.patch_offset, nbytes, detail::HbmEngine::Mme, false});
+                  } else if (!detail::is_sram_ref(ref, sram_base, sram_size)) {
+                    sub.work.mme_hbm_bytes += nbytes;
+                  }
+                };
+                add_sp_mme(op.gemm_params.addr_a, tmp_rec.a_bytes);
+                add_sp_mme(op.gemm_params.addr_b, tmp_rec.b_bytes);
+                add_sp_mme(op.gemm_params.addr_c, tmp_rec.c_bytes);
+                sub.work.known_hbm_ops += 1u;
+              } else {
+                sub.work.unknown_hbm_ops += 1u;
+              }
             }
           }
         }
@@ -2543,6 +2591,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     out.num_mme_ops += sub.num_mme_ops;
     out.num_tpc_ops += sub.num_tpc_ops;
     out.work += sub.work;
+    out.patched_work.append(sub.patched_work);
     out.sub_segs.push_back(std::move(sub));
   }
 
@@ -3782,6 +3831,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
   ex->num_virtual_sob_waits = packed.num_virtual_sob_waits;
   ex->immutable_blob_bytes = total_imm_raw;
   ex->work = packed.work;
+  ex->patched_work = std::move(packed.patched_work);
   ex->kernel_refs = kernel_refs;
   for (size_t e = 0; e < detail::kNumEngineBlobDomains; ++e) {
     ex->patched_blobs_cpu[e] = std::move(packed.blobs[e].patched);

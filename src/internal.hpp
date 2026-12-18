@@ -207,8 +207,10 @@ struct PredMmeSnapRef {
   uint32_t snap_line_idx = 0;
   uint8_t pred_id = 0;
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
   uint64_t mme_hbm_bytes = 0;
+  bool hbm_valid = true;
 };
 
 }  // namespace detail
@@ -219,8 +221,15 @@ struct PredMmeWorkRec {
   uint32_t range_idx = UINT32_MAX;
   uint32_t line_off = 0;
   uint64_t bf16_flops = 0;
+  uint64_t fp16_flops = 0;
   uint64_t fp8_flops = 0;
-  uint64_t mme_hbm_bytes = 0;
+  AddrRef addr_a{};
+  AddrRef addr_b{};
+  AddrRef addr_c{};
+  uint64_t a_bytes = 0;
+  uint64_t b_bytes = 0;
+  uint64_t c_bytes = 0;
+  bool hbm_valid = true;
 };
 
 struct PredLineRange {
@@ -246,6 +255,7 @@ struct StaticPredSubSeg {
   size_t num_mme_ops = 0;
   size_t num_tpc_ops = 0;
   detail::HwWorkMetrics work{};
+  detail::PatchedWorkPlan patched_work{};
 };
 
 struct StaticPredSegment {
@@ -256,6 +266,7 @@ struct StaticPredSegment {
   size_t immutable_blob_bytes = 0;
   size_t patched_blob_bytes = 0;
   detail::HwWorkMetrics work{};
+  detail::PatchedWorkPlan patched_work{};
 };
 
 inline size_t aligned_ring_snap_bytes(size_t n) {
@@ -785,6 +796,7 @@ struct PackedGraph {
 
   size_t num_virtual_sob_waits = 0;
   detail::HwWorkMetrics work{};
+  detail::PatchedWorkPlan patched_work{};
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
   std::vector<EdmaBytesPatchTarget> edma_bytes_patches;
@@ -857,6 +869,7 @@ struct GraphExec::Impl {
   size_t num_virtual_sob_waits = 0;
   size_t immutable_blob_bytes = 0;
   detail::HwWorkMetrics work{};
+  detail::PatchedWorkPlan patched_work{};
 
   std::vector<AddrPatchTarget> addr_patches;
   std::vector<SrfPatchTarget> srf_patches;
