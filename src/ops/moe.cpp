@@ -58,12 +58,18 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
   const TpcKernel& kern = cache.load_aot(
       logits_dtype == DType::BF16 ? "moe/moe_router_topk_bf16"
                                   : "moe/moe_router_topk_f32");
+  const TensorDesc logits_desc = has_valid_rows
+      ? TensorDesc::read(logits, logits_dtype, {num_experts, rows}).with_dynamic_unknown_bytes()
+      : TensorDesc::read(logits, logits_dtype, {num_experts, rows});
   const TensorDesc bias_desc = has_bias
-      ? TensorDesc::read(correction_bias, DType::FP32, {num_experts})
-      : TensorDesc::read(logits, logits_dtype, {1u});
+      ? (has_valid_rows
+             ? TensorDesc::read(correction_bias, DType::FP32, {num_experts})
+                   .with_dynamic_unknown_bytes()
+             : TensorDesc::read(correction_bias, DType::FP32, {num_experts}))
+      : TensorDesc::read(logits, logits_dtype, {1u}).with_accessed_bytes(0u);
   const TensorDesc valid_rows_desc = has_valid_rows
       ? TensorDesc::read(valid_rows, DType::INT32, {valid_rows_is_i64 ? 2u : 1u})
-      : TensorDesc::read(logits, logits_dtype, {1u});
+      : TensorDesc::read(logits, logits_dtype, {1u}).with_accessed_bytes(0u);
 
   const TensorDesc out_w_desc = TensorDesc::write(out_weights, DType::FP32, {top_k, rows});
   const TensorDesc out_id_desc = TensorDesc::write(out_ids, DType::INT32, {top_k, rows});
@@ -83,7 +89,7 @@ void moe_router_topk(Stream& stream, KernelCache& cache,
       SrfArg(valid_rows_mode),
   };
   stream.tpc(kern,
-             {TensorDesc::read(logits, logits_dtype, {num_experts, rows}),
+             {logits_desc,
               bias_desc,
               out_w_desc,
               out_id_desc,

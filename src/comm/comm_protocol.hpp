@@ -695,4 +695,42 @@ class RegisteredBufferTable {
   std::vector<Entry> entries_;
 };
 
+// Validates explicit CommConfig::channel_slot_bytes (0 = disabled; otherwise 256B-aligned
+// and large enough to give each of `world_size` ranks at least one 256B cache line).
+inline void validate_channel_slot_bytes(size_t channel_slot_bytes, uint32_t world_size) {
+  if (channel_slot_bytes == 0u) return;
+  if ((channel_slot_bytes % 256u) != 0u) {
+    throw std::invalid_argument(
+        "Comm::create: channel_slot_bytes must be 0 or a multiple of 256 bytes");
+  }
+  const size_t min_slot = static_cast<size_t>(world_size) * 256u;
+  if (channel_slot_bytes < min_slot) {
+    throw std::invalid_argument(
+        "Comm::create: channel_slot_bytes (" + std::to_string(channel_slot_bytes) +
+        ") must be >= world_size * 256 (" + std::to_string(min_slot) + ")");
+  }
+}
+
+// Rank-invariant transport selection for synchronous Eager Compute collectives (> 256 KiB).
+// Depends STRICTLY on collective-verified `channel_slot_bytes` and op kind — NEVER on local
+// `RegisteredBufferTable` lookups — so two ranks can NEVER diverge onto different protocols
+// even under mixed registration or 0-byte IDLE ranks.
+inline bool eager_compute_uses_channel(size_t channel_slot_bytes,
+                                       bool is_all_to_all_v) noexcept {
+  return (channel_slot_bytes > 0u) && !is_all_to_all_v;
+}
+
+// For Direct / Async / `channel_slot_bytes == 0` ReduceScatterV: local `recv_addr` table
+// lookup is only rank-symmetric when EVERY rank has a non-zero recv slice. If any rank has
+// `r_len[p] == 0` (legally passing null `AddrRef{}`), all ranks must skip local `recv_reg`
+// and resolve peer VAs uniformly via `exchange_peer_var_recv_vas` (unless canonical in-place
+// `send_reg` covers all ranks symmetrically).
+inline bool reduce_scatter_v_allows_recv_reg(uint32_t world_size,
+                                             const size_t r_len[8]) noexcept {
+  for (uint32_t p = 0u; p < world_size; ++p) {
+    if (r_len[p] == 0u) return false;
+  }
+  return world_size > 0u;
+}
+
 }  // namespace gaudirt::detail

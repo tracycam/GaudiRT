@@ -1025,6 +1025,21 @@ void test_attention_and_argmax_plan() {
       mx_bad.hidden_dim = 2048; mx_bad.inter_dim = 760;
       CHECK(expect_throws([&] { (void)MoePlan::plan(mx_bad); }),
             "Reject MXFP4 with inter_dim % 32 != 0");
+
+      // EP=8 tiny-batch pigeonhole boundary (T=1, K=1 -> max rank load >= ceil(1/8)=1;
+      // HybridMme V_max must be 1 with mme_zero_overflow=true).
+      MoeConfig ep_tiny{};
+      ep_tiny.num_tokens = 1u;
+      ep_tiny.hidden_dim = 7168u;
+      ep_tiny.inter_dim = 2048u;
+      ep_tiny.num_experts = 256u;
+      ep_tiny.local_experts = 32u;
+      ep_tiny.top_k = 1u;
+      ep_tiny.quant_mode = MoeQuantMode::BlockFP8_128;
+      ep_tiny.exec_mode = MoeExecMode::HybridMme;
+      const auto p_ep_tiny = MoePlan::plan(ep_tiny);
+      CHECK(p_ep_tiny.mme_num_tiles == 1u && p_ep_tiny.mme_zero_overflow,
+            "EP=8 T=1 K=1 respects pigeonhole floor (V_max=1, zero_overflow=true)");
     }
 
     // Same-slot residual/out offset check: UBSan-safe across INT64_MIN / INT64_MAX!

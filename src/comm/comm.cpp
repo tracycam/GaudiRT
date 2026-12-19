@@ -62,13 +62,10 @@ constexpr uint32_t kRtrMsgBytes = 16u;
 constexpr size_t kSmallArMaxBytes = 262144u;
 constexpr uint32_t kSmallArStrideElems = static_cast<uint32_t>(kSmallArMaxBytes / 2u);
 constexpr size_t kSmallArSingleLinkBytes = 16384u;
-// Fixed pre-registered double-buffered channel for zero-VA-exchange synchronous Eager
-// collectives on arbitrary unregistered HBM tensors (32 MiB/Comm, exchanged once at
-// Comm::create() inside HandshakePacket; pipelines NIC RDMA || Compute EDMA with 0
-// host CPU spin-barriers, 0 dynamic register_buffer() calls, and 0 IDLE-rank deadlocks).
+// Pre-registered double-buffered channel slot count for zero-VA-exchange synchronous Eager
+// collectives on Compute streams. Per-slot byte capacity is configured explicitly via
+// CommConfig::channel_slot_bytes (verified equal across all ranks in HandshakePacket).
 constexpr size_t kChannelSlots = 2u;
-constexpr size_t kChannelSlotBytes = 16u * 1024u * 1024u;
-static_assert((kChannelSlotBytes % 256u) == 0u, "kChannelSlotBytes must be 256B-aligned");
 
 template <typename T, size_t InlineCap>
 struct SmallVec {
@@ -209,6 +206,7 @@ struct HandshakePacket {
   uint64_t rtr_dummy_va = 0;
   uint64_t inbox_va = 0;
   uint64_t channel_va = 0;
+  uint64_t channel_slot_bytes = 0;
   uint64_t rtr_sob_addr[kNumSyncSlots]{};
   uint64_t p1_sob_addr[kNumSyncSlots]{};
   uint64_t p2_sob_addr[kNumSyncSlots]{};
@@ -275,8 +273,9 @@ struct Comm::Impl {
   // Pre-allocated ring inbox for 1-RTT small-message BF16 AllReduce:
   // [kNumSyncSlots, world_size - 1, kSmallArMaxBytes] bytes.
   Buffer inbox_buf;
-  // Pre-allocated double-buffered channel for zero-VA-exchange Eager collectives on
-  // arbitrary unregistered HBM tensors: [kChannelSlots, kChannelSlotBytes] bytes.
+  // Pre-allocated double-buffered channel for zero-VA-exchange synchronous Eager Compute
+  // collectives: [kChannelSlots, channel_slot_bytes] bytes (empty when channel_slot_bytes == 0).
+  size_t channel_slot_bytes = 0u;
   Buffer channel_buf;
   // Outer mutex serializing multi-chunk channel transfers (strictly outer to `comm_mu`).
   std::mutex channel_mu;
@@ -479,6 +478,32 @@ struct Comm::Impl {
       detail::finalize_stream_drain(
           /*has_pending_work=*/true, "Comm",
           [&]() {
+            // Hardware-wait on ALL Compute-stream EDMA/TPC consumers of `inbox_buf` and
+            // `channel_buf` via `comm_stream` before draining `comm_stream` and freeing
+            // internal HBM buffers (prevents UAF when Comm is destroyed before Compute::sync()).
+            detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> consumers =
+                prev_inbox_consumer_frontier;
+            for (size_t s = 0u; s < kChannelSlots; ++s) {
+              consumers.merge_from(channel_slot_consumer_frontier[s]);
+            }
+            if (consumers.size() > 0u) {
+              const detail::LongSoRef self_lso = StreamInternalAccess::current_long_so(comm_stream);
+              bool emitted = false;
+              StreamInternalAccess::ensure_ccb_space(
+                  comm_stream, static_cast<uint32_t>(consumers.size() * 256u + 512u));
+              for (size_t wi = 0u; wi < consumers.size(); ++wi) {
+                const detail::LongSoRef& wref = consumers.data()[wi];
+                if (!wref.valid()) continue;
+                if (wref.sm_idx == self_lso.sm_idx && wref.so_idx == self_lso.so_idx) continue;
+                StreamInternalAccess::emit_wait_long_so(
+                    comm_stream, wref, fence_dep, /*submit_now=*/false);
+                emitted = true;
+              }
+              if (emitted) {
+                (void)StreamInternalAccess::bump_comm_target_and_signal(
+                    comm_stream, /*submit_now=*/true);
+              }
+            }
             comm_stream.sync();
           },
           [&]() noexcept {
@@ -1904,56 +1929,15 @@ struct Comm::Impl {
     return StreamInternalAccess::record_no_flush(comm_stream);
   }
 
-  // Returns true iff the synchronous Eager collective's target buffer is already covered
-  // by `reg_table` (so it can run zero-copy direct peer RDMA without VA exchange).
-  bool is_direct_registered(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
-                            size_t send_bytes, size_t recv_bytes,
-                            bool is_canonical_inplace) const {
-    using Lookup = detail::RegisteredBufferTable::LookupStatus;
-    uint64_t tmp_vas[kMaxWorldSize]{};
-    std::lock_guard<std::mutex> rlk(comm_mu);
-    if (kind == CommOpKind::ReduceScatter && is_canonical_inplace) {
-      return send_addr != 0u && send_bytes > 0u &&
-             reg_table.try_resolve_all_peer_vas(send_addr, send_bytes, world_size, tmp_vas) ==
-                 Lookup::Hit;
-    }
-    return recv_addr != 0u && recv_bytes > 0u &&
-           reg_table.try_resolve_all_peer_vas(recv_addr, recv_bytes, world_size, tmp_vas) ==
-               Lookup::Hit;
-  }
-
-  bool is_direct_registered_v(CommOpKind kind, uint64_t send_addr, uint64_t recv_addr,
-                              size_t s_tot, size_t r_tot, size_t max_peer_recv,
-                              bool is_canonical_inplace) const {
-    using Lookup = detail::RegisteredBufferTable::LookupStatus;
-    uint64_t tmp_vas[kMaxWorldSize]{};
-    std::lock_guard<std::mutex> rlk(comm_mu);
-    if (kind == CommOpKind::AllGatherV) {
-      return r_tot > 0u && recv_addr != 0u &&
-             reg_table.try_resolve_all_peer_vas(recv_addr, r_tot, world_size, tmp_vas) ==
-                 Lookup::Hit;
-    }
-    if (kind == CommOpKind::ReduceScatterV) {
-      if (is_canonical_inplace && send_addr != 0u && s_tot > 0u &&
-          reg_table.try_resolve_all_peer_vas(send_addr, s_tot, world_size, tmp_vas) ==
-              Lookup::Hit) {
-        return true;
-      }
-      return recv_addr != 0u && max_peer_recv > 0u &&
-             reg_table.try_resolve_all_peer_vas(recv_addr, max_peer_recv, world_size, tmp_vas) ==
-                 Lookup::Hit;
-    }
-    return false;
-  }
-
   // Executes one pipelined chunk on pre-registered `channel_buf[slot]` (0 host VA exchange).
   // Ordering proof:
   //   - WAR on channel_buf[slot]: `prev_consumer` is merged into `comm_stream`'s wait frontier
   //     strictly BEFORE Phase 0 RTR, so no peer can RDMA-write slot until prior EDMA unpack finishes.
   //   - RAW on channel_buf[slot]: `stream` waits on `comm_ref` strictly BEFORE EDMA unpack.
   //   - WAW on channel_buf[slot]: `stream` waits on `prev_comm_ref` strictly BEFORE self-init EDMA.
-  //   - Send-buffer lifetime when `unpack_fn` emits 0 EDMA ops (e.g., IDLE 0-row rank or Broadcast
-  //     root): final chunk emits `emit_wait_long_so` + `record_pending_wait` on `stream`.
+  //   - Send-buffer lifetime & all-zero completion contract when `unpack_fn` emits 0 EDMA ops
+  //     (e.g., IDLE 0-row rank, all-zero round, or Broadcast root): final chunk emits
+  //     `emit_wait_long_so` + `record_pending_wait` on `stream`.
   // Caller holds `channel_mu`.
   template <typename InitSelfFn, typename UnpackFn>
   void execute_channel_chunk(Stream& stream,
@@ -1970,7 +1954,7 @@ struct Comm::Impl {
                              uint64_t prof_pre_ns,
                              InitSelfFn&& init_self_fn,
                              UnpackFn&& unpack_fn) {
-    const uint64_t slot_va = channel_buf.dev_addr + slot * kChannelSlotBytes;
+    const uint64_t slot_va = channel_buf.dev_addr + slot * channel_slot_bytes;
     detail::LongSoRef prev_comm_ref{};
     detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> prev_consumer{};
     {
@@ -2026,7 +2010,7 @@ struct Comm::Impl {
     }
   }
 
-  // Pipelined zero-VA-exchange Eager collective for unregistered HBM tensors on a Compute stream.
+  // Pipelined zero-VA-exchange Eager collective on a Compute stream (`channel_slot_bytes > 0`).
   void run_pipelined_channel_collective(Stream& stream,
                                         CommOpKind kind,
                                         uint64_t send_addr,
@@ -2040,12 +2024,23 @@ struct Comm::Impl {
     const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
     std::lock_guard<std::mutex> ch_lk(channel_mu);
 
+    // Local Compute EDMA in AllReduce / ReduceScatter reads `send_addr` directly, so `stream`
+    // MUST inherit `comm_stream`'s full hardware frontier first (e.g. Fork(Comm A) -> Comm B).
+    if (kind == CommOpKind::AllReduce || kind == CommOpKind::ReduceScatter) {
+      Event ev_c;
+      {
+        std::lock_guard<std::mutex> clk(comm_mu);
+        ev_c = comm_stream.record();
+      }
+      stream.wait(ev_c);
+    }
+
     if (kind == CommOpKind::AllReduce) {
       size_t off[8]{}, len[8]{};
       detail::split_chunks_bf16(count, world_size, off, len);
       size_t max_len = 0u;
       for (uint32_t p = 0u; p < world_size; ++p) max_len = std::max(max_len, len[p]);
-      const size_t per_peer_cap = (kChannelSlotBytes / world_size) & ~size_t(255u);
+      const size_t per_peer_cap = (channel_slot_bytes / world_size) & ~size_t(255u);
       size_t chunk_idx = 0u;
       for (size_t cur = 0u; cur < max_len; cur += per_peer_cap, ++chunk_idx) {
         const bool is_last = (cur + per_peer_cap >= max_len);
@@ -2054,12 +2049,12 @@ struct Comm::Impl {
           c_len[p] = (cur < len[p]) ? std::min(per_peer_cap, len[p] - cur) : 0u;
         }
         const size_t slot = static_cast<size_t>((channel_slot_rr++) % kChannelSlots);
-        const uint64_t slot_va = channel_buf.dev_addr + slot * kChannelSlotBytes;
+        const uint64_t slot_va = channel_buf.dev_addr + slot * channel_slot_bytes;
         SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
         uint32_t p1_rx_wqes = 0u, p2_rx_wqes = 0u;
         for (uint32_t step = 1u; step < world_size; ++step) {
           const uint32_t p = (rank + step) % world_size;
-          const uint64_t peer_slot_va = peers[p].channel_va + slot * kChannelSlotBytes;
+          const uint64_t peer_slot_va = peers[p].channel_va + slot * channel_slot_bytes;
           if (c_len[p] > 0u) {
             p1_xfers.push_back(PeerTransfer{
                 p, send_addr + off[p] + cur, peer_slot_va + p * per_peer_cap,
@@ -2116,15 +2111,15 @@ struct Comm::Impl {
     if (kind == CommOpKind::ReduceScatter) {
       const size_t chunk_bytes = count * eb;
       size_t chunk_idx = 0u;
-      for (size_t cur = 0u; cur < chunk_bytes; cur += kChannelSlotBytes, ++chunk_idx) {
-        const bool is_last = (cur + kChannelSlotBytes >= chunk_bytes);
-        const size_t c_len = std::min(kChannelSlotBytes, chunk_bytes - cur);
+      for (size_t cur = 0u; cur < chunk_bytes; cur += channel_slot_bytes, ++chunk_idx) {
+        const bool is_last = (cur + channel_slot_bytes >= chunk_bytes);
+        const size_t c_len = std::min(channel_slot_bytes, chunk_bytes - cur);
         const size_t slot = static_cast<size_t>((channel_slot_rr++) % kChannelSlots);
         SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
         uint32_t p1_rx_wqes = 0u;
         for (uint32_t step = 1u; step < world_size; ++step) {
           const uint32_t p = (rank + step) % world_size;
-          const uint64_t peer_slot_va = peers[p].channel_va + slot * kChannelSlotBytes;
+          const uint64_t peer_slot_va = peers[p].channel_va + slot * channel_slot_bytes;
           p1_xfers.push_back(PeerTransfer{
               p, send_addr + static_cast<size_t>(p) * chunk_bytes + cur, peer_slot_va,
               c_len, detail::kRedBf16Add});
@@ -2164,9 +2159,9 @@ struct Comm::Impl {
     if (kind == CommOpKind::Broadcast) {
       const size_t total_bytes = count * eb;
       size_t chunk_idx = 0u;
-      for (size_t cur = 0u; cur < total_bytes; cur += kChannelSlotBytes, ++chunk_idx) {
-        const bool is_last = (cur + kChannelSlotBytes >= total_bytes);
-        const size_t c_len = std::min(kChannelSlotBytes, total_bytes - cur);
+      for (size_t cur = 0u; cur < total_bytes; cur += channel_slot_bytes, ++chunk_idx) {
+        const bool is_last = (cur + channel_slot_bytes >= total_bytes);
+        const size_t c_len = std::min(channel_slot_bytes, total_bytes - cur);
         const size_t slot = static_cast<size_t>((channel_slot_rr++) % kChannelSlots);
         SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
         uint32_t p1_rx_wqes = 0u;
@@ -2174,7 +2169,7 @@ struct Comm::Impl {
           for (uint32_t step = 1u; step < world_size; ++step) {
             const uint32_t p = (rank + step) % world_size;
             p1_xfers.push_back(PeerTransfer{
-                p, send_addr + cur, peers[p].channel_va + slot * kChannelSlotBytes,
+                p, send_addr + cur, peers[p].channel_va + slot * channel_slot_bytes,
                 c_len, /*red_cfg=*/0u});
           }
         } else {
@@ -2204,7 +2199,7 @@ struct Comm::Impl {
 
     // AllGather and AllToAll: uniform `chunk_bytes` per peer; pack peer p's slice at p * per_peer_cap.
     const size_t chunk_bytes = count * eb;
-    const size_t per_peer_cap = (kChannelSlotBytes / world_size) & ~size_t(255u);
+    const size_t per_peer_cap = (channel_slot_bytes / world_size) & ~size_t(255u);
     size_t chunk_idx = 0u;
     for (size_t cur = 0u; cur < chunk_bytes; cur += per_peer_cap, ++chunk_idx) {
       const bool is_last = (cur + per_peer_cap >= chunk_bytes);
@@ -2214,7 +2209,7 @@ struct Comm::Impl {
       uint32_t p1_rx_wqes = 0u;
       for (uint32_t step = 1u; step < world_size; ++step) {
         const uint32_t p = (rank + step) % world_size;
-        const uint64_t peer_slot_va = peers[p].channel_va + slot * kChannelSlotBytes;
+        const uint64_t peer_slot_va = peers[p].channel_va + slot * channel_slot_bytes;
         const uint64_t lva = (kind == CommOpKind::AllGather)
                                  ? (send_addr + cur)
                                  : (send_addr + static_cast<size_t>(p) * chunk_bytes + cur);
@@ -2250,14 +2245,14 @@ struct Comm::Impl {
     }
   }
 
-  // Pipelined zero-VA-exchange Eager variable-length collective (AllGatherV & ReduceScatterV)
-  // for arbitrary unregistered HBM tensors, including arbitrary mixtures of 0-byte IDLE ranks.
+  // Pipelined zero-VA-exchange Eager variable-length collective (AllGatherV & ReduceScatterV),
+  // supporting arbitrary mixtures of 0-byte IDLE ranks and preserving all-zero RTR + LongSO
+  // completion semantics (`comm_protocol.hpp:463`).
   void run_pipelined_channel_collective_v(Stream& stream,
                                           CommOpKind kind,
                                           uint64_t send_addr,
                                           uint64_t recv_addr,
                                           const size_t s_off[8],
-                                          const size_t s_len[8],
                                           const size_t r_off[8],
                                           const size_t r_len[8],
                                           size_t send_bytes,
@@ -2267,15 +2262,35 @@ struct Comm::Impl {
 
     size_t max_r = 0u;
     for (uint32_t p = 0u; p < world_size; ++p) max_r = std::max(max_r, r_len[p]);
-    if (max_r == 0u) return;
+    if (max_r == 0u) {
+      // All-zero round: still execute Phase 0 RTR consensus, advance LongSO, and count collective.
+      const size_t slot = static_cast<size_t>((channel_slot_rr++) % kChannelSlots);
+      SmallVec<PeerTransfer, 8> empty_xfers;
+      execute_channel_chunk(
+          stream, kind, empty_xfers, 0u, empty_xfers, 0u,
+          slot, /*count_in_stats=*/true, /*is_last_chunk=*/true,
+          prof_on, 0u, prof_pre_ns,
+          [&](Stream&, uint64_t, const detail::LongSoRef&) -> bool { return false; },
+          [&](Stream&, uint64_t, const detail::LongSoRef&, bool) -> bool { return false; });
+      return;
+    }
 
     if (kind == CommOpKind::ReduceScatterV) {
+      // Local Compute EDMA reads `send_addr` directly, so inherit `comm_stream` frontier first.
+      {
+        Event ev_c;
+        {
+          std::lock_guard<std::mutex> clk(comm_mu);
+          ev_c = comm_stream.record();
+        }
+        stream.wait(ev_c);
+      }
       size_t chunk_idx = 0u;
-      for (size_t cur = 0u; cur < max_r; cur += kChannelSlotBytes, ++chunk_idx) {
-        const bool is_last = (cur + kChannelSlotBytes >= max_r);
+      for (size_t cur = 0u; cur < max_r; cur += channel_slot_bytes, ++chunk_idx) {
+        const bool is_last = (cur + channel_slot_bytes >= max_r);
         size_t c_len[8]{};
         for (uint32_t p = 0u; p < world_size; ++p) {
-          c_len[p] = (cur < r_len[p]) ? std::min(kChannelSlotBytes, r_len[p] - cur) : 0u;
+          c_len[p] = (cur < r_len[p]) ? std::min(channel_slot_bytes, r_len[p] - cur) : 0u;
         }
         const size_t slot = static_cast<size_t>((channel_slot_rr++) % kChannelSlots);
         SmallVec<PeerTransfer, 8> p1_xfers, p2_xfers;
@@ -2285,7 +2300,7 @@ struct Comm::Impl {
           if (c_len[p] > 0u) {
             p1_xfers.push_back(PeerTransfer{
                 p, send_addr + s_off[p] + cur,
-                peers[p].channel_va + slot * kChannelSlotBytes,
+                peers[p].channel_va + slot * channel_slot_bytes,
                 c_len[p], detail::kRedBf16Add});
           }
           if (c_len[rank] > 0u) {
@@ -2324,7 +2339,7 @@ struct Comm::Impl {
     }
 
     // AllGatherV: pack peer p's slice at p * per_peer_cap inside channel_buf[slot].
-    const size_t per_peer_cap = (kChannelSlotBytes / world_size) & ~size_t(255u);
+    const size_t per_peer_cap = (channel_slot_bytes / world_size) & ~size_t(255u);
     size_t chunk_idx = 0u;
     for (size_t cur = 0u; cur < max_r; cur += per_peer_cap, ++chunk_idx) {
       const bool is_last = (cur + per_peer_cap >= max_r);
@@ -2340,7 +2355,7 @@ struct Comm::Impl {
         if (c_len[rank] > 0u) {
           p1_xfers.push_back(PeerTransfer{
               p, send_addr + cur,
-              peers[p].channel_va + slot * kChannelSlotBytes + rank * per_peer_cap,
+              peers[p].channel_va + slot * channel_slot_bytes + rank * per_peer_cap,
               c_len[rank], /*red_cfg=*/0u});
         }
         if (c_len[p] > 0u) {
@@ -2723,7 +2738,8 @@ struct Comm::Impl {
             send_reg = (reg_table.try_resolve_all_peer_vas(
                             send_addr, s_tot, world_size, send_bases) == Lookup::Hit);
           }
-          if (!send_reg && recv_addr != 0u && max_peer_recv > 0u) {
+          if (!send_reg && detail::reduce_scatter_v_allows_recv_reg(world_size, r_len) &&
+              recv_addr != 0u && max_peer_recv > 0u) {
             recv_reg = (reg_table.try_resolve_all_peer_vas(
                             recv_addr, max_peer_recv, world_size, peer_recv_vas) == Lookup::Hit);
           }
@@ -3184,9 +3200,8 @@ struct Comm::Impl {
       return;
     }
 
-    const bool direct_reg = is_direct_registered(
-        kind, send.addr, recv.addr, send_bytes, recv_bytes, is_canonical_inplace);
-    const bool use_channel = !direct_reg;
+    const bool use_channel =
+        detail::eager_compute_uses_channel(channel_slot_bytes, /*is_all_to_all_v=*/false);
     const bool need_upfront_self_copy =
         !use_channel || (kind != CommOpKind::AllReduce && kind != CommOpKind::ReduceScatter);
 
@@ -3510,12 +3525,8 @@ struct Comm::Impl {
                                 dtype, op, /*require_registered=*/false);
     StreamInternalAccess::flush_eager_batch(stream);
 
-    size_t max_peer_recv = 0u;
-    for (uint32_t p = 0u; p < world_size; ++p) max_peer_recv = std::max(max_peer_recv, r_len[p]);
-    const bool can_use_channel_v =
-        (kind == CommOpKind::AllGatherV || kind == CommOpKind::ReduceScatterV) &&
-        !is_direct_registered_v(
-            kind, send.addr, recv.addr, s_tot, r_tot, max_peer_recv, is_canonical_inplace);
+    const bool can_use_channel_v = detail::eager_compute_uses_channel(
+        channel_slot_bytes, /*is_all_to_all_v=*/(kind == CommOpKind::AllToAllV));
     const bool need_upfront_self_copy =
         !can_use_channel_v || (kind != CommOpKind::ReduceScatterV);
 
@@ -3539,7 +3550,7 @@ struct Comm::Impl {
     const bool prof_on = StreamInternalAccess::has_profiler(stream);
     if (can_use_channel_v) {
       run_pipelined_channel_collective_v(
-          stream, kind, send.addr, recv.addr, s_off, s_len, r_off, r_len, send_bytes, prof_on);
+          stream, kind, send.addr, recv.addr, s_off, r_off, r_len, send_bytes, prof_on);
       return;
     }
     const uint64_t prof_pre_ns = prof_on ? detail::monotonic_now_ns() : 0ull;
@@ -4957,9 +4968,13 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   impl->inbox_buf = dev.impl().alloc_from_pool(
       dev.impl().pool_hbm, inbox_bytes, 256u, /*track_external=*/false);
   dev.impl().memset_u32_with_dst_quarantine(dev, impl->inbox_buf, 0u, inbox_bytes);
-  const size_t channel_bytes = kChannelSlots * kChannelSlotBytes;
-  impl->channel_buf = dev.impl().alloc_from_pool(
-      dev.impl().pool_hbm, channel_bytes, 256u, /*track_external=*/false);
+  detail::validate_channel_slot_bytes(cfg.channel_slot_bytes, cfg.world_size);
+  impl->channel_slot_bytes = cfg.channel_slot_bytes;
+  if (impl->channel_slot_bytes > 0u) {
+    const size_t channel_bytes = kChannelSlots * impl->channel_slot_bytes;
+    impl->channel_buf = dev.impl().alloc_from_pool(
+        dev.impl().pool_hbm, channel_bytes, 256u, /*track_external=*/false);
+  }
   {
     const auto code_ip = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, true);
     const auto code_oop = detail::emit_comm_inbox_reduce_bf16_vliw(cfg.world_size, cfg.rank, false);
@@ -5001,6 +5016,7 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
   my_hs.rtr_dummy_va = impl->rtr_dummy_buf.dev_addr;
   my_hs.inbox_va = impl->inbox_buf.dev_addr;
   my_hs.channel_va = impl->channel_buf.dev_addr;
+  my_hs.channel_slot_bytes = static_cast<uint64_t>(impl->channel_slot_bytes);
   for (size_t s = 0; s < kNumSyncSlots; ++s) {
     my_hs.rtr_sob_addr[s] = impl->slot_rtr_sob(s).mmio_addr();
     my_hs.p1_sob_addr[s]  = impl->slot_p1_sob(s).mmio_addr();
@@ -5055,6 +5071,12 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     }
   }
   for (uint32_t p = 0u; p < cfg.world_size; ++p) {
+    if (all_hs[p].channel_slot_bytes != my_hs.channel_slot_bytes) {
+      throw std::invalid_argument(
+          "Comm::create: mismatched CommConfig::channel_slot_bytes across ranks (" +
+          std::to_string(my_hs.channel_slot_bytes) + " vs " +
+          std::to_string(all_hs[p].channel_slot_bytes) + ")");
+    }
     if (p == cfg.rank) continue;
     auto& pc = impl->peers[p];
     const HandshakePacket& peer_hs = all_hs[p];

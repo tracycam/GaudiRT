@@ -66,6 +66,16 @@ struct CommConfig {
   // Contract: given `send_buf` of `elem_bytes` on each rank, writes `world_size * elem_bytes`
   // bytes into `recv_buf` ordered by rank [0 .. world_size - 1].
   std::function<void(const void* send_buf, void* recv_buf, size_t elem_bytes)> oob_allgather;
+  // Explicit per-slot HBM budget (bytes) for the pre-registered double-buffered channel
+  // (2 * channel_slot_bytes total HBM per Comm). Must match across all ranks (verified in
+  // Comm::create()).
+  //   - > 0 (default 16 MiB, must be 256B-aligned and >= world_size * 256): ALL synchronous
+  //     Eager Compute collectives > 256 KiB unconditionally execute via the pipelined channel
+  //     regardless of local register_buffer() state, guaranteeing zero cross-rank protocol
+  //     divergence and zero per-call host VA-exchange barriers.
+  //   - == 0: allocates 0 channel HBM; synchronous Eager Compute collectives use zero-copy
+  //     direct RDMA (pre-registered buffers or same-node SHM VA exchange).
+  size_t channel_slot_bytes = 16u * 1024u * 1024u;
 };
 
 struct CommStats {
@@ -86,22 +96,22 @@ struct CommStats {
 //   - Unified 5-primitive engine: all_reduce, reduce_scatter, all_gather, all_to_all,
 //     and broadcast.
 //
-// Memory addressing contract:
+// Memory addressing & transport contract:
 //   - Small Compute collectives (<= 256 KiB BF16 AllReduce & <= 256 KiB Broadcast) execute
 //     via pre-registered 1-RTT Direct-Inbox hardware rings and accept ANY valid HBM address
 //     (Eager, fixed-addr GraphExec, or hot-patched PatchSlot) without registration or OOB.
-//   - Pre-registered buffers (`register_buffer()`) resolve peer VAs in O(1) with 0 OOB and
-//     run zero-copy direct peer-to-peer RDMA; required for > 256 KiB hot-patched `PatchSlot`
-//     GraphExec replay.
-//   - Unregistered synchronous Eager collectives on Compute streams (`all_reduce`,
-//     `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `all_gather_v`,
-//     `reduce_scatter_v`) execute via a fixed pre-registered double-buffered channel
-//     (allocated & peer-VA-exchanged once at `Comm::create()`), overlapping NIC RDMA with
-//     Compute EDMA with zero host VA-exchange spin-barriers, zero per-call registration,
-//     and full support for 0-byte IDLE ranks.
-//   - Unregistered `comm.stream()` / `*_async` / `all_to_all_v` / fixed-address GraphExec
-//     buffers resolve peer `recv` VAs automatically via a sub-microsecond same-node
-//     shared-memory exchange (cached on first launch for fixed-address GraphExec).
+//   - When `CommConfig::channel_slot_bytes > 0`, ALL synchronous Eager Compute collectives
+//     (> 256 KiB `all_reduce`/`broadcast`, plus `reduce_scatter`, `all_gather`, `all_to_all`,
+//     `all_gather_v`, `reduce_scatter_v`) unconditionally execute via the fixed pre-registered
+//     double-buffered channel (allocated & peer-VA-exchanged once at `Comm::create()`),
+//     independent of local `register_buffer()` state -> mathematically immune to cross-rank
+//     protocol divergence, with zero host VA-exchange barriers and full 0-byte IDLE rank support.
+//   - Graph Capture, `comm.stream()`, `*_async`, `all_to_all_v`, and synchronous Eager with
+//     `channel_slot_bytes == 0` execute zero-copy direct peer-to-peer RDMA:
+//       * Pre-registered buffers (`register_buffer()`) resolve peer VAs in O(1) with 0 OOB
+//         and are required for > 256 KiB hot-patched `PatchSlot` GraphExec replay.
+//       * Unregistered buffers resolve peer `recv` VAs via sub-microsecond same-node SHM
+//         exchange (cached on first launch for fixed-address GraphExec).
 //   - Registered buffers MUST remain allocated and registered until all in-flight
 //     collectives referencing them complete. unregister_buffer() drains pending comm
 //     work before removing the mapping.

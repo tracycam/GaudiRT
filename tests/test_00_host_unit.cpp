@@ -5478,6 +5478,37 @@ int main() {
     std::printf("  PASS [30]: Gate 0 recursive *_ms null-gating, P1-M2/M3, timeline, _gbs units & alias guard\n");
   }
 
+  // [31] Comm Road-A rank-invariant transport & IDLE-rank recv_reg safety guards
+  {
+    auto throws_invalid = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+    };
+    validate_channel_slot_bytes(0u, 8u);
+    validate_channel_slot_bytes(16u * 1024u * 1024u, 8u);
+    validate_channel_slot_bytes(2048u, 8u);
+    CHECK(throws_invalid([&]() { validate_channel_slot_bytes(100u, 8u); }));    // unaligned
+    CHECK(throws_invalid([&]() { validate_channel_slot_bytes(1024u, 8u); }));   // < 8 * 256
+
+    // Road A: transport depends strictly on collective channel_slot_bytes & op kind, NEVER reg_table.
+    CHECK(eager_compute_uses_channel(16u * 1024u * 1024u, /*is_all_to_all_v=*/false));
+    CHECK(!eager_compute_uses_channel(16u * 1024u * 1024u, /*is_all_to_all_v=*/true));
+    CHECK(!eager_compute_uses_channel(0u, /*is_all_to_all_v=*/false));
+
+    // Direct/Async ReduceScatterV: recv_reg forbidden whenever ANY rank has r_len[p] == 0.
+    const size_t r_mixed[8] = {1048576u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const size_t r_full[8]  = {1048576u, 524288u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const size_t r_zero[8]  = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    CHECK(!reduce_scatter_v_allows_recv_reg(2u, r_mixed));
+    CHECK(reduce_scatter_v_allows_recv_reg(2u, r_full));
+    CHECK(!reduce_scatter_v_allows_recv_reg(2u, r_zero));
+    std::printf("  PASS [31]: Comm Road-A channel_slot_bytes & rank-invariant protocol selection guards\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
   return 0;
 }

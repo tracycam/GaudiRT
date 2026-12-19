@@ -2379,6 +2379,191 @@ int main(int argc, char** argv) {
             std::printf("  [PASS] Multi-chunk unregistered RSv/AGv (IDLE 0-row), 40 MiB AR, 24 MiB BC, & 0-host-barrier proof (skew=25ms, rank0_launch=%.2f ms)\n",
                         launch_ms);
           }
+
+          // 10f. P0-1 counterexample: mixed registration + IDLE 0-row ReduceScatterV
+          //      Rank 0 passes a REGISTERED 1 MiB buffer; Rank 1 passes legal null AddrRef{} (0 B).
+          //      Verified on BOTH default channel Comm (Road A) AND channel_slot_bytes=0 Direct Comm.
+          {
+            constexpr size_t kMixBytes = 1024u * 1024u;
+            const size_t mix_counts[2] = {kMixBytes, 0u};
+            Buffer mix_send = dev.alloc_hbm(kMixBytes, 256u);
+            Buffer mix_reg_recv = dev.alloc_hbm(kMixBytes, 256u);
+            comm->register_buffer(mix_reg_recv.addr(), mix_reg_recv.size);
+            const uint16_t mv = f32_to_bf16(rank == 0u ? 1.25f : 2.75f);
+            dev.memset_u32(mix_send.addr(),
+                           static_cast<uint32_t>(mv) | (static_cast<uint32_t>(mv) << 16u),
+                           kMixBytes);
+            dev.memset_u32(mix_reg_recv.addr(), 0u, kMixBytes);
+            oob.barrier(rank);
+            comm->reduce_scatter_v(
+                compute, mix_send.addr(),
+                (rank == 0u) ? AddrRef(mix_reg_recv.addr()) : AddrRef{},
+                mix_counts, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            if (rank == 0u) {
+              std::vector<uint16_t> h_m(kMixBytes / 2u);
+              dev.copy_d2h(h_m.data(), mix_reg_recv.addr(), kMixBytes);
+              const uint16_t exp = f32_to_bf16(4.0f);
+              if (h_m.front() != exp || h_m[h_m.size() / 2u] != exp || h_m.back() != exp) {
+                throw std::runtime_error("Test 10f: Road-A mixed-reg + IDLE 0-row RSv mismatch");
+              }
+            }
+            comm->unregister_buffer(mix_reg_recv.addr());
+
+            // Same counterexample on channel_slot_bytes=0 Comm (Direct / SHM path)
+            CommConfig zcfg{};
+            zcfg.rank = rank;
+            zcfg.world_size = 2u;
+            zcfg.channel_slot_bytes = 0u;
+            zcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
+              oob.allgather(rank, s, r, n);
+            };
+            auto direct_comm = Comm::create(dev, zcfg);
+            direct_comm->register_buffer(mix_reg_recv.addr(), mix_reg_recv.size);
+            dev.memset_u32(mix_reg_recv.addr(), 0u, kMixBytes);
+            oob.barrier(rank);
+            direct_comm->reduce_scatter_v(
+                compute, mix_send.addr(),
+                (rank == 0u) ? AddrRef(mix_reg_recv.addr()) : AddrRef{},
+                mix_counts, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            if (rank == 0u) {
+              std::vector<uint16_t> h_m(kMixBytes / 2u);
+              dev.copy_d2h(h_m.data(), mix_reg_recv.addr(), kMixBytes);
+              const uint16_t exp = f32_to_bf16(4.0f);
+              if (h_m.front() != exp || h_m[h_m.size() / 2u] != exp || h_m.back() != exp) {
+                throw std::runtime_error("Test 10f: channel=0 mixed-reg + IDLE 0-row RSv mismatch");
+              }
+            }
+            direct_comm->unregister_buffer(mix_reg_recv.addr());
+          }
+
+          // 10g. P0-2 counterexample: all-zero [0, 0] ReduceScatterV & AllGatherV MUST preserve
+          //      Phase 0 RTR synchronization, LongSO advancement, and stats.num_collectives.
+          {
+            const size_t z_counts[2] = {0u, 0u};
+            const auto st0 = comm->stats();
+            oob.barrier(rank);
+            comm->reduce_scatter_v(compute, AddrRef{}, AddrRef{}, z_counts, DType::BF16, ReduceOp::Sum);
+            comm->all_gather_v(compute, AddrRef{}, AddrRef{}, z_counts);
+            compute.sync();
+            const auto st1 = comm->stats();
+            if (st1.num_collectives != st0.num_collectives + 2u) {
+              throw std::runtime_error(
+                  "Test 10g: all-zero RSv+AGv did not advance num_collectives by 2 (got +" +
+                  std::to_string(st1.num_collectives - st0.num_collectives) + ")");
+            }
+          }
+
+          // 10h. P0-3 counterexample: destroy Comm BEFORE compute.sync() while Compute EDMA/TPC
+          //      is still consuming channel_buf and inbox_buf; ~Impl() MUST hardware-drain all
+          //      Compute consumers before freeing internal HBM buffers.
+          {
+            CommConfig tcfg{};
+            tcfg.rank = rank;
+            tcfg.world_size = 2u;
+            tcfg.channel_slot_bytes = 8u * 1024u * 1024u;
+            tcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
+              oob.allgather(rank, s, r, n);
+            };
+            auto tmp_comm = Comm::create(dev, tcfg);
+            constexpr size_t kEarlyBytes = 8u * 1024u * 1024u;
+            const size_t e_counts[2] = {kEarlyBytes, kEarlyBytes};
+            Buffer e_send = dev.alloc_hbm(2u * kEarlyBytes, 256u);
+            Buffer e_recv = dev.alloc_hbm(kEarlyBytes, 256u);
+            Buffer e_small = dev.alloc_hbm(65536u, 256u);
+            const uint16_t ev = f32_to_bf16(rank == 0u ? 3.0f : 5.0f);
+            dev.memset_u32(e_send.addr(),
+                           static_cast<uint32_t>(ev) | (static_cast<uint32_t>(ev) << 16u),
+                           2u * kEarlyBytes);
+            dev.memset_u32(e_small.addr(),
+                           static_cast<uint32_t>(ev) | (static_cast<uint32_t>(ev) << 16u),
+                           65536u);
+            dev.memset_u32(e_recv.addr(), 0u, kEarlyBytes);
+            oob.barrier(rank);
+            // Enqueue both channel_buf consumer (8 MiB RSv) and inbox_buf consumer (64 KiB AR),
+            // then IMMEDIATELY destroy tmp_comm without calling compute.sync()!
+            tmp_comm->reduce_scatter_v(compute, e_send.addr(), e_recv.addr(), e_counts,
+                                       DType::BF16, ReduceOp::Sum);
+            tmp_comm->all_reduce(compute, e_small.addr(), e_small.addr(), 32768u,
+                                 DType::BF16, ReduceOp::Sum);
+            tmp_comm.reset();  // Must drain Compute consumers before releasing channel_buf & inbox_buf!
+            compute.sync();
+            std::vector<uint16_t> h_er(kEarlyBytes / 2u), h_es(32768u);
+            dev.copy_d2h(h_er.data(), e_recv.addr(), kEarlyBytes);
+            dev.copy_d2h(h_es.data(), e_small.addr(), 65536u);
+            const uint16_t exp = f32_to_bf16(8.0f);
+            if (h_er.front() != exp || h_er.back() != exp ||
+                h_es.front() != exp || h_es.back() != exp) {
+              throw std::runtime_error("Test 10h: early Comm teardown before compute.sync() corrupted outputs");
+            }
+          }
+
+          // 10i. 3-Way Fair Benchmark (Direct registered vs Channel unregistered vs SHM VA-exchange)
+          //      on 16 MiB & 32 MiB AllReduce + ReduceScatterV.
+          {
+            CommConfig zcfg{};
+            zcfg.rank = rank;
+            zcfg.world_size = 2u;
+            zcfg.channel_slot_bytes = 0u;
+            zcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
+              oob.allgather(rank, s, r, n);
+            };
+            auto direct_comm = Comm::create(dev, zcfg);
+
+            constexpr size_t kBenchBytes = 32u * 1024u * 1024u;  // 32 MiB AR / 16 MiB/rank RSv
+            constexpr int kWarm = 4, kIt = 20;
+            Buffer b_reg = dev.alloc_hbm(kBenchBytes, 256u);
+            Buffer b_unreg = dev.alloc_hbm(kBenchBytes, 256u);
+            Buffer b_rs_out = dev.alloc_hbm(kBenchBytes / 2u, 256u);
+            direct_comm->register_buffer(b_reg.addr(), b_reg.size);
+            const size_t rs_c[2] = {kBenchBytes / 2u, kBenchBytes / 2u};
+
+            auto measure_us = [&](auto&& fn) -> double {
+              for (int i = 0; i < kWarm; ++i) fn();
+              compute.sync();
+              oob.barrier(rank);
+              const auto t0 = std::chrono::steady_clock::now();
+              for (int i = 0; i < kIt; ++i) fn();
+              compute.sync();
+              const auto t1 = std::chrono::steady_clock::now();
+              return std::chrono::duration<double, std::micro>(t1 - t0).count() / kIt;
+            };
+
+            const double ar_dir = measure_us([&]() {
+              direct_comm->all_reduce(compute, b_reg.addr(), b_reg.addr(), kBenchBytes / 2u,
+                                      DType::BF16, ReduceOp::Sum);
+            });
+            const double ar_shm = measure_us([&]() {
+              direct_comm->all_reduce(compute, b_unreg.addr(), b_unreg.addr(), kBenchBytes / 2u,
+                                      DType::BF16, ReduceOp::Sum);
+            });
+            const double ar_ch = measure_us([&]() {
+              comm->all_reduce(compute, b_unreg.addr(), b_unreg.addr(), kBenchBytes / 2u,
+                               DType::BF16, ReduceOp::Sum);
+            });
+            const double rsv_dir = measure_us([&]() {
+              direct_comm->reduce_scatter_v(compute, b_reg.addr(),
+                                            b_reg.addr() + rank * (kBenchBytes / 2u),
+                                            rs_c, DType::BF16, ReduceOp::Sum);
+            });
+            const double rsv_shm = measure_us([&]() {
+              direct_comm->reduce_scatter_v(compute, b_unreg.addr(), b_rs_out.addr(),
+                                            rs_c, DType::BF16, ReduceOp::Sum);
+            });
+            const double rsv_ch = measure_us([&]() {
+              comm->reduce_scatter_v(compute, b_unreg.addr(), b_rs_out.addr(),
+                                     rs_c, DType::BF16, ReduceOp::Sum);
+            });
+            direct_comm->unregister_buffer(b_reg.addr());
+            if (rank == 0u) {
+              std::printf("  [PASS] 10f-h: Mixed-reg+IDLE RSv (Channel & Direct), All-Zero [0,0] RTR+LongSO, & Early-Teardown Compute-drain verified!\n");
+              std::printf("  [PERF 3-Way 32 MiB AR ] Direct(reg)=%.1f us | SHM-VA(unreg)=%.1f us | Channel(unreg, +48 MiB EDMA)=%.1f us\n",
+                          ar_dir, ar_shm, ar_ch);
+              std::printf("  [PERF 3-Way 32 MiB RSv] Direct(reg)=%.1f us | SHM-VA(unreg)=%.1f us | Channel(unreg, +32 MiB EDMA)=%.1f us\n",
+                          rsv_dir, rsv_shm, rsv_ch);
+            }
+          }
         }
         oob.barrier(rank);
       } catch (...) {

@@ -29,8 +29,8 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
 }
 
 // Standard normal upper quantile Phi^{-1}(p) for p in (0.5, 1.0) via Newton refinement.
-// Used to model the exact expected maximum load across P = E_total / E_local EP ranks
-// synchronizing at an all-rank collective (zero empirical skew constants).
+// Used for order-statistic max-rank load approximation (clamped to exact pigeonhole bounds)
+// and physical newsvendor EP tile-budgeting (zero empirical skew constants).
 double standard_normal_ppf(double p) noexcept {
   if (p <= 0.5) return 0.0;
   if (p >= 1.0 - 1e-12) p = 1.0 - 1e-12;
@@ -79,8 +79,10 @@ MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
     const double var_rank =
         t * k * p_rank * (1.0 - p_rank) * ((e_tot - k) / (e_tot - 1.0));
     const double z_p = standard_normal_ppf(1.0 - 1.0 / (ep_ranks + 1.0));
+    const double pigeonhole_min = std::ceil(static_cast<double>(max_pairs) / ep_ranks);
+    const double est_max_load = mean_rank_pairs + z_p * std::sqrt(std::max(0.0, var_rank));
     w.local_pairs = std::min(static_cast<double>(max_pairs),
-                             mean_rank_pairs + z_p * std::sqrt(std::max(0.0, var_rank)));
+                             std::max(pigeonhole_min, est_max_load));
     w.mu = w.local_pairs / e_loc;
     w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::exp(-w.mu));
   } else {
@@ -726,18 +728,47 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
       // Under EP sharding (local_e < num_experts), sizing V_max for 100% of global T*K pairs
       // landing on a single rank wastes 60%-86% of emitted Static-CQ tiles on empty skipped slots.
-      // Size V_max to cover max(2*E[P_local], E[P_local] + 6*sigma) local pairs (handles 2x
-      // rank skew with zero overflow) while retaining the hardware-predicated Phase 3 VPU
-      // fallback (`mme_zero_overflow = false`) for mathematically exact zero-drop under arbitrary
-      // adversarial skew.
+      // Derive the EP local-pair budget from the physical newsvendor optimality condition:
+      //   P(max_r L_r > P_budget) <= c_skip / (c_skip + c_ovf)
+      // where c_skip = empty predicated tile dispatch cost (mme_per_chunk_overhead_sec / 16)
+      // and c_ovf = marginal Phase 3 VPU overflow penalty vs MME for one tile, both computed
+      // directly from (HardwareSpec x MoeKernelEfficiency) with exact hypergeometric-sum variance
+      // and exact pigeonhole clamping [ceil(max_pairs / P), max_pairs]. Hardware-predicated
+      // Phase 3 VPU fallback (`mme_zero_overflow = false`) guarantees zero-drop exactness.
       uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
       bool ep_tightened = false;
       if (local_e <= 512u && local_e < cfg.num_experts) {
-        const double p_loc =
-            static_cast<double>(local_e) / static_cast<double>(cfg.num_experts);
+        const double e_tot = static_cast<double>(cfg.num_experts);
+        const double e_loc = static_cast<double>(local_e);
+        const double ep_ranks = e_tot / e_loc;
+        const double p_loc = e_loc / e_tot;
         const double mu_p = static_cast<double>(max_pairs) * p_loc;
-        const double sigma_p = std::sqrt(mu_p * (1.0 - p_loc));
-        const double p_budget_d = std::ceil(std::max(2.0 * mu_p, mu_p + 6.0 * sigma_p));
+        const double k_d = static_cast<double>(cfg.top_k);
+        const double var_p =
+            (e_tot > 1.0)
+                ? (mu_p * (1.0 - p_loc) * ((e_tot - k_d) / (e_tot - 1.0)))
+                : 0.0;
+        const double sigma_p = std::sqrt(std::max(0.0, var_p));
+
+        const MoeAlgorithmWork work =
+            compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
+        const MoeEffectiveHardware eh =
+            derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, /*weights_in_sram=*/true);
+        const double c_skip = std::max(1e-9, eff.mme_per_chunk_overhead_sec / 16.0);
+        const double m_d = static_cast<double>(mme_cap);
+        const double t_vpu_tile = std::max(
+            work.expert_weight_bytes / eh.hbm_eff_bytes_per_sec,
+            (m_d * work.per_pair_flops) / eh.vpu_eff_flops_per_sec);
+        const double geom_eff = std::min(1.0, m_d / eh.mme_native_m);
+        const double t_mme_tile = std::max(
+            work.expert_weight_elems / eh.mme_weight_elems_per_sec,
+            (m_d * work.per_pair_flops) / (eh.mme_peak_flops_per_sec * geom_eff));
+        const double c_ovf = std::max(c_skip, t_vpu_tile - t_mme_tile);
+        // Union-bound per-rank tail probability across `ep_ranks` synchronized EP ranks.
+        const double q_rank = (c_skip / (c_skip + c_ovf)) / std::max(1.0, ep_ranks);
+        const double z_opt = standard_normal_ppf(1.0 - q_rank);
+        const double pigeonhole_min = std::ceil(static_cast<double>(max_pairs) / ep_ranks);
+        const double p_budget_d = std::ceil(std::max(pigeonhole_min, mu_p + z_opt * sigma_p));
         const uint32_t p_budget = static_cast<uint32_t>(
             std::min<double>(static_cast<double>(max_pairs), std::max(1.0, p_budget_d)));
         const uint32_t k_loc = std::min(local_e, p_budget);
