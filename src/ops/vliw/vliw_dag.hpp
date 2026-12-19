@@ -62,9 +62,11 @@ class VliwBlock {
   // --- Tensor & VLM Memory ---
   VId ld_tnsr(uint32_t tid, IReg coord, uint8_t flags = ld_sw::kNone, Pred p = Pred::always());
   VId ld_l_v(uint32_t vlm_byte_off);
+  VId ld_l_v_s(SReg addr_s, Pred p = Pred::always());
   void st_tnsr(uint32_t tid, IReg coord, VId src, uint16_t flags = st_sw::kNone,
                Pred p = Pred::always());
   void st_l_v(uint32_t vlm_byte_off, VId src, Pred p = Pred::always());
+  void st_l_v_s(SReg addr_s, VId src, Pred p = Pred::always());
   // Export a virtual value into a specific physical VRF (e.g., persistent row scalar).
   void export_to_vreg(VReg dst_phys, VId src);
   // In-place update of a persistent physical accumulator VRF (supports scalar predication).
@@ -76,6 +78,7 @@ class VliwBlock {
   void s_sub_i32(SReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_min_i32_imm(SReg dst, SReg a, int32_t imm, Pred p = Pred::always());
   void s_and_i32_imm(SReg dst, SReg a, uint32_t imm, Pred p = Pred::always());
+  void s_shl_i32_imm(SReg dst, SReg a, uint32_t shift, Pred p = Pred::always());
   void s_cmp_less_i32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_convert_bf16_to_f32(SReg dst, SReg src, Pred p = Pred::always());
   void s_convert_f16_to_f32(SReg dst, SReg src, Pred p = Pred::always());
@@ -164,8 +167,10 @@ class VliwBlock {
     VMovVS,
     LdTnsr,
     LdLV,
+    LdLVS,
     StTnsr,
     StLV,
+    StLVS,
     ExportVReg,
     AccUpdate,
     // Scalar / IRF / Pred
@@ -174,6 +179,7 @@ class VliwBlock {
     SSubI32,
     SMinI32Imm,
     SAndI32Imm,
+    SShlI32Imm,
     SCmpLessI32,
     SConvBf16ToF32,
     SConvF16ToF32,

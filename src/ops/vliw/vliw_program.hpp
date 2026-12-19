@@ -42,6 +42,13 @@ class LoopOffsetOverflowError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Thrown by VrfPool::alloc_vlm_slot if static spill slots exceed the reserved budget
+// (e.g. when dynamic VLM row-buffer caching reserves the upper region of 64 KiB VLM).
+class VlmBudgetExceededError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 class VliwProgram {
  public:
   VliwProgram();
@@ -119,6 +126,9 @@ class VliwProgram {
                Pred p = Pred::always());
   void ld_l_v(VReg dst, uint32_t vlm_byte_off);
   void st_l_v(uint32_t vlm_byte_off, VReg src, Pred p = Pred::always());
+  // Dynamic scalar-indexed VLM vector load/store (disjoint from static spill slots).
+  void ld_l_v_s(VReg dst, SReg addr_s, Pred p = Pred::always());
+  void st_l_v_s(SReg addr_s, VReg src, Pred p = Pred::always());
   void mov_vs(VReg dst, SReg src, OpType dt = OpType::F32, Pred p = Pred::always());
   void mov_vi(VReg dst, uint32_t imm, OpType dt = OpType::F32, Pred p = Pred::always());
   void mov_vv(VReg dst, VReg src, Pred p = Pred::always());
@@ -268,12 +278,14 @@ class VliwProgram {
   void note_loop_read_i(uint8_t idx, uint32_t c);
   void note_loop_read_sp(uint8_t idx, uint32_t c);
   void note_loop_read_vlm(uint32_t slot, uint32_t c);
+  void note_loop_read_vlm_dyn(uint32_t c);
   void note_loop_read_st_partial(uint32_t c);
   void note_loop_write_v(uint8_t idx, uint32_t ready_c);
   void note_loop_write_s(uint8_t idx, uint32_t ready_c);
   void note_loop_write_i(uint8_t idx, uint32_t ready_c);
   void note_loop_write_sp(uint8_t idx, uint32_t ready_c);
   void note_loop_write_vlm(uint32_t slot, uint32_t ready_c);
+  void note_loop_write_vlm_dyn(uint32_t ready_c);
   void note_loop_write_st_partial(uint32_t ready_c);
 
   // consumer_kind: 0 = normal ALU/LD/ST, 1 = jmpr (2 cyc), 2 = loop (3 cyc)
@@ -300,6 +312,9 @@ class VliwProgram {
   // Per-256B VLM slot ordering (up to 64 KiB = 256 vector spill slots).
   std::array<uint32_t, 256> vlm_last_write_{};
   std::array<uint32_t, 256> vlm_last_read_{};
+  // Dynamic scalar-indexed VLM region ordering (strictly disjoint from static spill slots).
+  uint32_t vlm_dyn_last_write_ = 0;
+  uint32_t vlm_dyn_last_read_ = 0;
 
   // Strict tensor & scalar global memory ordering barriers.
   uint32_t last_tnsr_store_ = 0;
@@ -327,12 +342,14 @@ class VliwProgram {
     std::array<uint32_t, 32> i_first_read{};
     std::array<uint32_t, 16> sp_first_read{};
     std::array<uint32_t, 256> vlm_first_read{};
+    std::array<uint32_t, 1> vlm_dyn_first_read{};
     std::array<uint32_t, 1> st_part_first_read{};
     std::array<uint32_t, 32> v_last_write_ready{};
     std::array<uint32_t, 36> s_last_write_ready{};
     std::array<uint32_t, 32> i_last_write_ready{};
     std::array<uint32_t, 16> sp_last_write_ready{};
     std::array<uint32_t, 256> vlm_last_write_ready{};
+    std::array<uint32_t, 1> vlm_dyn_last_write_ready{};
     std::array<uint32_t, 1> st_part_last_write_ready{};
   };
 
@@ -364,7 +381,10 @@ class VrfPool {
 
   // Allocate a 256-byte-aligned VLM spill slot byte offset (0, 256, 512, ...).
   uint32_t alloc_vlm_slot();
+  uint32_t vlm_slots_used() const { return next_vlm_slot_; }
   uint32_t vlm_bytes_used() const { return next_vlm_slot_ * 256u; }
+  void set_max_vlm_slots(uint32_t max_slots) { max_vlm_slots_ = std::min(max_slots, 256u); }
+  void reset_vlm_slots(uint32_t slot) { next_vlm_slot_ = slot; }
 
   uint32_t num_free() const;
   bool is_used(VReg r) const { return used_[r.idx]; }
@@ -376,6 +396,7 @@ class VrfPool {
   std::array<bool, 32> used_{};
   std::array<bool, 32> pinned_{};
   uint32_t next_vlm_slot_ = 0;
+  uint32_t max_vlm_slots_ = 256u;
 };
 
 // RAII guard for a temporary VReg inside math/lowering helpers.

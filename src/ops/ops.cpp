@@ -684,7 +684,16 @@ void launch_pointwise(
   tensors.insert(tensors.end(), outputs.begin(), outputs.end());
 
   const uint32_t col_blocks = div_ceil(cols, 128u);
-  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  // Exclude 1D per-row scalar outputs (`{1, rows}` written via hardware-masked `st_tnsr`,
+  // identical to `fp8_row_quant` / Pitfall #22) from `output_cacheline_row_mult` so 24 TPC
+  // cores execute in parallel instead of throttling to 64-row boxes (1-2 cores for BS <= 128).
+  std::vector<TensorDesc> out_2d_descs;
+  out_2d_descs.reserve(outputs.size());
+  for (size_t oi = 0u; oi < outputs.size(); ++oi) {
+    if (oi < spec.output_params.size() && spec.output_params[oi].is_row_scalar) continue;
+    out_2d_descs.push_back(outputs[oi]);
+  }
+  const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
   TpcLaunchParams lp{};
   if (row_mult == 1u) {
     lp = make_2d_tile_launch(col_blocks, rows);
@@ -723,7 +732,16 @@ void launch_row_reduce(
   tensors.insert(tensors.end(), inputs.begin(), inputs.end());
   tensors.insert(tensors.end(), outputs.begin(), outputs.end());
 
-  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  // Exclude 1D per-row scalar outputs (`{1, rows}` written via hardware-masked `st_tnsr`,
+  // identical to `fp8_row_quant` / Pitfall #22) from `output_cacheline_row_mult` so 24 TPC
+  // cores execute in parallel instead of throttling to 64-row boxes (1-2 cores for BS <= 128).
+  std::vector<TensorDesc> out_2d_descs;
+  out_2d_descs.reserve(outputs.size());
+  for (size_t oi = 0u; oi < outputs.size(); ++oi) {
+    if (oi < spec.output_params.size() && spec.output_params[oi].is_row_scalar) continue;
+    out_2d_descs.push_back(outputs[oi]);
+  }
+  const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
   TpcLaunchParams lp{};
   if (row_mult == 1u) {
     lp = make_row_launch(rows);

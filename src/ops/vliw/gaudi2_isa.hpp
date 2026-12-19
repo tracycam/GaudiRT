@@ -1154,6 +1154,17 @@ inline LoadSlot ld_l_v_imm(VReg dst, uint32_t vlm_byte_off, Pred pred = Pred::al
   return l;
 }
 
+// LOAD `ld_l_v Vdst, Saddr [, pred]` (verified bit-for-bit against tpc-clang -march=gaudi2).
+inline LoadSlot ld_l_v_s(VReg dst, SReg addr_s, Pred pred = Pred::always()) {
+  check_v(dst); check_s(addr_s);
+  LoadSlot l{};
+  l.op = LoadOp::LdLV;
+  l.src_a = static_cast<uint8_t>(enc::kVecSrfBase + addr_s.idx);
+  l.dst = dst.idx;
+  l.pred = pred;
+  return l;
+}
+
 inline LoadSlot ld_gen_addr(AdReg dst, uint32_t tid, IReg coord,
                             Pred pred = Pred::always()) {
   check_ad(dst); check_tid(tid); check_i(coord);
@@ -1310,6 +1321,17 @@ inline StoreSlot st_l_v_imm(uint32_t vlm_byte_off, VReg src,
     s.has_imm = true;
     s.imm = vlm_byte_off;
   }
+  return s;
+}
+
+// STORE `st_l_v Saddr, Vsrc [, pred]` (verified bit-for-bit against tpc-clang -march=gaudi2).
+inline StoreSlot st_l_v_s(SReg addr_s, VReg src, Pred pred = Pred::always()) {
+  check_s(addr_s); check_v(src);
+  StoreSlot s{};
+  s.op = StoreOp::StLV;
+  s.src_a = static_cast<uint8_t>(enc::kVecSrfBase + addr_s.idx);
+  s.src_b = src.idx;
+  s.pred = pred;
   return s;
 }
 

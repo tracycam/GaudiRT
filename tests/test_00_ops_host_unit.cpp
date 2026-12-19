@@ -2491,6 +2491,130 @@ void test_kv_format_helpers() {
   CHECK(threw, "invalid KvFormat fails fast");
 }
 
+void test_vliw_vlm_row_caching() {
+  std::printf("[14] Gaudi2 VLIW scalar-indexed VLM ISA & RowReduce VLM row-buffer caching...\n");
+  using namespace vliw;
+
+  // 1. Bit-exact golden parity vs `tpc-clang -O2 -march=gaudi2` (verified on HL-225 toolchain):
+  //    `ld_l_v %V0, %S1` -> LOAD slot bits [128..172] == 0x00380104 (src_a=0x41, dst=0, op=0x0e).
+  //    `st_l_v %S0, %V0` -> STORE slot bits [173..217] == 0x70040 in w[2]>>45, 0 in w[3]&0x3ffffff.
+  {
+    const VliwBundle b_ld = encode_bundle(
+        make::ld_l_v_s(VReg{0}, SReg{1}), SpuSlot{}, VpuSlot{}, StoreSlot{});
+    const uint64_t ld_field = b_ld.w[2] & ((1ull << 45u) - 1ull);
+    CHECK(ld_field == 0x0000000000380104ull,
+          "ld_l_v %V0, %S1 matches tpc-clang -march=gaudi2 bit-for-bit (0x380104)");
+
+    const VliwBundle b_st = encode_bundle(
+        LoadSlot{}, SpuSlot{}, VpuSlot{}, make::st_l_v_s(SReg{0}, VReg{0}));
+    const uint64_t st_lo = b_st.w[2] >> 45u;
+    const uint64_t st_hi = b_st.w[3] & ((1ull << 26u) - 1ull);
+    CHECK(st_lo == 0x70040ull && st_hi == 0ull,
+          "st_l_v %S0, %V0 matches tpc-clang -march=gaudi2 bit-for-bit");
+
+    // Predicated `st_l_v %S5, %V3, %SP1` encodes pred_id=1 at bits [161..165] (w[2] bits [33..37]).
+    const VliwBundle b_stp = encode_bundle(
+        LoadSlot{}, SpuSlot{}, VpuSlot{},
+        make::st_l_v_s(SReg{5}, VReg{3}, Pred::sp(SpReg{1})));
+    const uint64_t pred_bits = (b_stp.w[2] >> 32u) & 0x3full;
+    const uint64_t stp_src_a = (b_stp.w[2] >> 45u) & 0xffull;
+    const uint64_t stp_src_b = (b_stp.w[3] >> 2u) & 0xffull;
+    CHECK(pred_bits == (1ull << 1u) && stp_src_a == 0x45ull && stp_src_b == 3ull,
+          "predicated st_l_v %S5, %V3, %SP1 encodes src_a=0x45, src_b=3, pred=SP1");
+  }
+
+  // 2. VrfPool VLM budget enforcement throws VlmBudgetExceededError fail-closed.
+  {
+    VrfPool pool;
+    pool.set_max_vlm_slots(2u);
+    CHECK(pool.alloc_vlm_slot() == 0u && pool.alloc_vlm_slot() == 256u,
+          "VrfPool allocates slots within max_vlm_slots");
+    bool threw_budget = false;
+    try {
+      (void)pool.alloc_vlm_slot();
+    } catch (const VlmBudgetExceededError&) {
+      threw_budget = true;
+    }
+    CHECK(threw_budget, "VrfPool exceeding max_vlm_slots throws VlmBudgetExceededError");
+    pool.reset_vlm_slots(0u);
+    pool.set_max_vlm_slots(256u);
+    CHECK(pool.alloc_vlm_slot() == 0u, "VrfPool reset_vlm_slots restores cleanly");
+  }
+
+  // 3. Multi-pass RowReduce DAGs compile cleanly with dynamic VLM row-buffer caching:
+  //    (a) SwiGLU + FP8 row quant (1 bank, 14,336 cols max; zero silu recomputation!)
+  {
+    RowReduceBuilder b("vlm_swiglu_fp8");
+    auto [gate, up] = b.input_split_pair(DType::BF16);
+    auto act = b.mul(b.silu(gate), up);
+    auto amax = b.reduce_absmax(act);
+    auto sc = b.max(b.mul(amax, b.constant(1.0f / 240.0f)), b.constant(1e-12f));
+    auto q = b.mul(act, b.rcp(sc));
+    b.output_2d(q, DType::FP8_143);
+    b.output_row_scalar(sc, DType::FP32);
+    const auto spec = b.build();
+    const auto bin = compile_codegen_vliw(spec);
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "VLM-cached SwiGLU+FP8Quant compiles to valid 32B-aligned Gaudi2 VLIW binary");
+  }
+
+  //    (b) Residual + RMSNorm + FP8 row quant (2 banks, 7,168 cols max!)
+  {
+    RowReduceBuilder b("vlm_res_rmsnorm_fp8");
+    auto x = b.input(DType::BF16);
+    auto res = b.input(DType::BF16);
+    auto w = b.input(DType::BF16, Broadcast::ColVec);
+    auto eps = b.scalar_f32();
+    auto h = b.add(x, res);
+    auto sumsq = b.reduce_sum_sq(h);
+    auto inv_rms = b.rsqrt(b.add(b.mul(sumsq, b.inv_cols()), eps));
+    auto normed = b.mul(b.mul(h, inv_rms), w);
+    auto amax = b.reduce_absmax(normed);
+    auto sc = b.max(b.mul(amax, b.constant(1.0f / 240.0f)), b.constant(1e-12f));
+    auto q = b.mul(normed, b.rcp(sc));
+    b.output_2d(q, DType::FP8_143);
+    b.output_2d(h, DType::BF16);
+    b.output_row_scalar(sc, DType::FP32);
+    const auto spec = b.build();
+    const auto bin = compile_codegen_vliw(spec);
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "VLM-cached Residual+RMSNorm+FP8Quant compiles to valid 32B-aligned VLIW binary");
+  }
+
+  //    (c) Softmax (2 reduction stages with in-place bank reuse: 1 bank, 14,336 cols max!)
+  {
+    RowReduceBuilder b("vlm_softmax");
+    auto x = b.input(DType::BF16);
+    auto rmax = b.reduce_max(x);
+    auto e = b.exp(b.sub(x, rmax));
+    auto rsum = b.reduce_sum(e);
+    auto out = b.mul(e, b.rcp(rsum));
+    b.output_2d(out, DType::BF16);
+    const auto spec = b.build();
+    const auto bin = compile_codegen_vliw(spec);
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "VLM-cached Softmax (in-place bank reuse) compiles to valid VLIW binary");
+  }
+
+  //    (d) Plain RMSNorm + FP8 quant without residual output (in-place bank reuse: 1 bank!)
+  {
+    RowReduceBuilder b("vlm_rmsnorm_fp8");
+    auto x = b.input(DType::BF16);
+    auto w = b.input(DType::BF16, Broadcast::ColVec);
+    auto eps = b.scalar_f32();
+    auto inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(x), b.inv_cols()), eps));
+    auto normed = b.mul(b.mul(x, inv_rms), w);
+    auto amax = b.reduce_absmax(normed);
+    auto sc = b.max(b.mul(amax, b.constant(1.0f / 240.0f)), b.constant(1e-12f));
+    b.output_2d(b.mul(normed, b.rcp(sc)), DType::FP8_143);
+    b.output_row_scalar(sc, DType::FP32);
+    const auto spec = b.build();
+    const auto bin = compile_codegen_vliw(spec);
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "VLM-cached RMSNorm+FP8Quant compiles to valid VLIW binary");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2508,6 +2632,7 @@ int main() {
   test_streaming_plans();
   test_fp8_linear_plan();
   test_kv_format_helpers();
+  test_vliw_vlm_row_caching();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

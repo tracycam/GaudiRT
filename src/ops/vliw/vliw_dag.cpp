@@ -131,6 +131,23 @@ VId VliwBlock::ld_l_v(uint32_t vlm_byte_off) {
   return dst;
 }
 
+VId VliwBlock::ld_l_v_s(SReg addr_s, Pred p) {
+  make::check_s(addr_s);
+  const uint32_t op_idx = static_cast<uint32_t>(ops_.size());
+  VId dst = new_vid(op_idx);
+  DagOp op{};
+  op.kind = OpKind::LdLVS;
+  op.slot = PrefSlot::Load;
+  op.dst = dst;
+  op.s_a = addr_s;
+  op.pred = p;
+  op.has_ls_pred = true;
+  op.lat_vpu = static_cast<uint8_t>(lat::kLdVlm);
+  op.lat_alt = static_cast<uint8_t>(lat::kLdVlm);
+  add_op(op);
+  return dst;
+}
+
 void VliwBlock::st_tnsr(uint32_t tid, IReg coord, VId src, uint16_t flags, Pred p) {
   make::check_tid(tid);
   make::check_i(coord);
@@ -158,6 +175,21 @@ void VliwBlock::st_l_v(uint32_t vlm_byte_off, VId src, Pred p) {
   op.u32_a = vlm_byte_off;
   op.has_imm = (vlm_byte_off != 0u);
   op.imm = vlm_byte_off;
+  op.pred = p;
+  op.has_ls_pred = true;
+  op.lat_vpu = static_cast<uint8_t>(lat::kStVlmToLdVlm);
+  op.lat_alt = static_cast<uint8_t>(lat::kStVlmToLdVlm);
+  add_op(op);
+}
+
+void VliwBlock::st_l_v_s(SReg addr_s, VId src, Pred p) {
+  make::check_s(addr_s);
+  DagOp op{};
+  op.kind = OpKind::StLVS;
+  op.slot = PrefSlot::Store;
+  op.num_vsrcs = 1u;
+  op.vsrc[0] = src;
+  op.s_a = addr_s;
   op.pred = p;
   op.has_ls_pred = true;
   op.lat_vpu = static_cast<uint8_t>(lat::kStVlmToLdVlm);
@@ -236,6 +268,15 @@ void VliwBlock::s_and_i32_imm(SReg dst, SReg a, uint32_t imm, Pred p) {
   op.kind = OpKind::SAndI32Imm; op.slot = PrefSlot::Spu;
   op.s_dst = dst; op.s_a = a; op.u32_a = imm; op.pred = p;
   op.has_imm = imm_needs_slot(imm, true, false); op.imm = imm;
+  op.lat_vpu = static_cast<uint8_t>(lat::kSpuAlu); op.lat_alt = static_cast<uint8_t>(lat::kSpuAlu);
+  add_op(op);
+}
+
+void VliwBlock::s_shl_i32_imm(SReg dst, SReg a, uint32_t shift, Pred p) {
+  DagOp op{};
+  op.kind = OpKind::SShlI32Imm; op.slot = PrefSlot::Spu;
+  op.s_dst = dst; op.s_a = a; op.u32_a = shift; op.pred = p;
+  op.has_imm = imm_needs_slot(shift, true, true); op.imm = shift;
   op.lat_vpu = static_cast<uint8_t>(lat::kSpuAlu); op.lat_alt = static_cast<uint8_t>(lat::kSpuAlu);
   add_op(op);
 }
@@ -748,6 +789,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
     switch (op.kind) {
       case OpKind::StTnsr:
       case OpKind::StLV:
+      case OpKind::StLVS:
       case OpKind::ExportVReg:
       case OpKind::AccUpdate:
       case OpKind::SAddI32:
@@ -755,6 +797,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::SSubI32:
       case OpKind::SMinI32Imm:
       case OpKind::SAndI32Imm:
+      case OpKind::SShlI32Imm:
       case OpKind::SCmpLessI32:
       case OpKind::SConvBf16ToF32:
       case OpKind::SConvF16ToF32:
@@ -813,6 +856,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
   std::array<PhysTrack, 16> sp_trk{};
   std::array<PhysTrack, 32> vphys_trk{};
   std::array<PhysTrack, 256> vlm_trk{};
+  PhysTrack vlm_dyn_trk{};
   PhysTrack st_part_trk{};
   std::array<uint32_t, 16> last_tid_st{};
   last_tid_st.fill(kNone);
@@ -851,9 +895,11 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
         uint8_t edge_lat = def.lat_vpu;
         if (op.kind == OpKind::StTnsr) {
           edge_lat = static_cast<uint8_t>(lat::kToStTnsr);
-        } else if (op.kind == OpKind::StLV) {
+        } else if (op.kind == OpKind::StLV || op.kind == OpKind::StLVS) {
           edge_lat = static_cast<uint8_t>(
-              (def.kind == OpKind::LdLV) ? lat::kToStTnsr : lat::vpu_to_st_vlm(def.lat_vpu));
+              (def.kind == OpKind::LdLV || def.kind == OpKind::LdLVS || def.kind == OpKind::LdTnsr)
+                  ? lat::kToStTnsr
+                  : lat::vpu_to_st_vlm(def.lat_vpu));
         } else if (op.partial_write && static_cast<int8_t>(k) == op.in_place_src) {
           edge_lat = 1u;
         } else if ((op.kind == OpKind::VMacF32 || op.kind == OpKind::VMacF32Imm) && k == 0u) {
@@ -891,8 +937,16 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::LdLV:
         p_read(vlm_trk[op.u32_a >> 8u], u, static_cast<uint8_t>(lat::kStVlmToLdVlm));
         break;
+      case OpKind::LdLVS:
+        p_read(s_trk[op.s_a.idx], u);
+        p_read(vlm_dyn_trk, u, static_cast<uint8_t>(lat::kStVlmToLdVlm));
+        break;
       case OpKind::StLV:
         p_write(vlm_trk[op.u32_a >> 8u], u, static_cast<uint8_t>(lat::kStVlmToLdVlm));
+        break;
+      case OpKind::StLVS:
+        p_read(s_trk[op.s_a.idx], u);
+        p_write(vlm_dyn_trk, u, static_cast<uint8_t>(lat::kStVlmToLdVlm));
         break;
       case OpKind::ExportVReg:
         p_write(vphys_trk[op.v_phys.idx], u, static_cast<uint8_t>(lat::kVpuAlu));
@@ -916,6 +970,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::SAddI32Imm:
       case OpKind::SMinI32Imm:
       case OpKind::SAndI32Imm:
+      case OpKind::SShlI32Imm:
       case OpKind::SConvBf16ToF32:
       case OpKind::SConvF16ToF32:
         p_read(s_trk[op.s_a.idx], u);
@@ -1439,8 +1494,10 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::VMovVS:        prog.mov_vs(d0, op.s_a, op.dt); break;
       case OpKind::LdTnsr:        prog.ld_tnsr(d0, op.u32_a, op.i_a, op.u8_a, op.pred); break;
       case OpKind::LdLV:          prog.ld_l_v(d0, op.u32_a); break;
+      case OpKind::LdLVS:         prog.ld_l_v_s(d0, op.s_a, op.pred); break;
       case OpKind::StTnsr:        prog.st_tnsr(op.u32_a, op.i_a, sr[0], op.u16_a, op.pred); break;
       case OpKind::StLV:          prog.st_l_v(op.u32_a, sr[0], op.pred); break;
+      case OpKind::StLVS:         prog.st_l_v_s(op.s_a, sr[0], op.pred); break;
       case OpKind::ExportVReg:    prog.mov_vv(op.v_phys, sr[0]); break;
       case OpKind::AccUpdate:
         if (op.acc_op == AccOp::Add) {
@@ -1460,6 +1517,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::SMinI32Imm:
         prog.s_min_i32_imm(op.s_dst, op.s_a, static_cast<int32_t>(op.u32_a), op.pred); break;
       case OpKind::SAndI32Imm:    prog.s_and_i32_imm(op.s_dst, op.s_a, op.u32_a, op.pred); break;
+      case OpKind::SShlI32Imm:    prog.s_shl_i32_imm(op.s_dst, op.s_a, op.u32_a, op.pred); break;
       case OpKind::SCmpLessI32:   prog.s_cmp_less_i32(op.sp_dst, op.s_a, op.s_b, op.pred); break;
       case OpKind::SConvBf16ToF32:prog.s_convert_bf16_to_f32(op.s_dst, op.s_a, op.pred); break;
       case OpKind::SConvF16ToF32: prog.s_convert_f16_to_f32(op.s_dst, op.s_a, op.pred); break;

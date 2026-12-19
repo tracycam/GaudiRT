@@ -32,6 +32,7 @@ constexpr SReg kSRStart{27};      // r_start
 constexpr SReg kSREnd{26};        // r_end
 constexpr SReg kSCBegin{25};      // Pointwise: c_begin | RowReduce: cols_full
 constexpr SReg kSCEnd{24};        // Pointwise: c_end
+constexpr SReg kSVlmAddr{24};     // RowReduce: dynamic VLM byte offset (c * 4)
 constexpr SReg kSC1{23};          // Tile 1 column index (c + 128) in 2x unrolled loops
 constexpr SReg kSColsF{22};       // RowReduce: (float)cols (when ColsF32/InvColsF32 needed)
 constexpr SReg kSwLoopR{21};      // Software loop outer counter (only if body > 64 KiB)
@@ -111,9 +112,11 @@ bool is_transcendental_op(IrOp op) {
 }
 
 void mark_deps_rec(const std::vector<IrNode>& nodes, uint32_t id,
-                   std::vector<uint8_t>& needed) {
+                   std::vector<uint8_t>& needed,
+                   const std::vector<int32_t>* stop_bank = nullptr) {
   if (needed[id]) return;
   needed[id] = 1u;
+  if (stop_bank && !stop_bank->empty() && (*stop_bank)[id] >= 0) return;
   const IrNode& n = nodes[id];
   switch (n.op) {
     case IrOp::Input:
@@ -134,20 +137,77 @@ void mark_deps_rec(const std::vector<IrNode>& nodes, uint32_t id,
     case IrOp::CmpLe:
     case IrOp::CmpGt:
     case IrOp::CmpGe:
-      mark_deps_rec(nodes, n.a, needed);
-      mark_deps_rec(nodes, n.b, needed);
+      mark_deps_rec(nodes, n.a, needed, stop_bank);
+      mark_deps_rec(nodes, n.b, needed, stop_bank);
       return;
     case IrOp::Clamp:
     case IrOp::Where:
-      mark_deps_rec(nodes, n.a, needed);
-      mark_deps_rec(nodes, n.b, needed);
-      mark_deps_rec(nodes, n.c, needed);
+      mark_deps_rec(nodes, n.a, needed, stop_bank);
+      mark_deps_rec(nodes, n.b, needed, stop_bank);
+      mark_deps_rec(nodes, n.c, needed, stop_bank);
       return;
     default:
-      mark_deps_rec(nodes, n.a, needed);
+      mark_deps_rec(nodes, n.a, needed, stop_bank);
       return;
   }
 }
+
+template <typename Fn>
+void for_each_ir_child(const IrNode& n, Fn&& fn) {
+  switch (n.op) {
+    case IrOp::Input:
+    case IrOp::ScalarSrf:
+    case IrOp::ConstF32:
+    case IrOp::ColsF32:
+    case IrOp::InvColsF32:
+      return;
+    case IrOp::Add:
+    case IrOp::Sub:
+    case IrOp::Mul:
+    case IrOp::Div:
+    case IrOp::Min:
+    case IrOp::Max:
+    case IrOp::CmpEq:
+    case IrOp::CmpNe:
+    case IrOp::CmpLt:
+    case IrOp::CmpLe:
+    case IrOp::CmpGt:
+    case IrOp::CmpGe:
+      fn(n.a);
+      fn(n.b);
+      return;
+    case IrOp::Clamp:
+    case IrOp::Where:
+      fn(n.a);
+      fn(n.b);
+      fn(n.c);
+      return;
+    default:
+      fn(n.a);
+      return;
+  }
+}
+
+// Reserve 32 × 256B = 8 KiB at the bottom of Gaudi2's 64 KiB VLM for static
+// persistent scalars & VRF spills; use the remaining 224 slots (56 KiB) as
+// per-row vector cache banks so multi-pass RowReduce DAGs avoid HBM re-reads
+// and transcendental recomputation (1 bank -> 14,336 cols, 2 banks -> 7,168 cols).
+constexpr uint32_t kStaticVlmReserveSlots = 32u;
+constexpr uint32_t kTotalVlmSlots = 256u;
+
+struct VlmPassIO {
+  std::vector<int32_t> read_base;   // node_id -> VLM byte base >= 0, or -1
+  std::vector<int32_t> write_base;  // node_id -> VLM byte base >= 0, or -1
+};
+
+struct VlmCachePlan {
+  bool active = false;
+  uint32_t max_cached_cols = 0;
+  uint32_t num_banks = 0;
+  VlmPassIO p0;  // Pass 0 (red_s1)
+  VlmPassIO p1;  // Pass 1 (red_s2)
+  VlmPassIO p2;  // Pass 2 (2D outputs)
+};
 
 // =============================================================================
 // Persistent Cross-Basic-Block Value Store (Row Scalars & Reduction Accumulators)
@@ -238,8 +298,13 @@ class PersistentStore {
 // =============================================================================
 class CodegenVliwCompiler {
  public:
-  explicit CodegenVliwCompiler(const CodegenKernelSpec& spec, bool use_sw_loops = false)
-      : spec_(spec), use_sw_loops_(use_sw_loops), persist_(p_, pool_) {}
+  explicit CodegenVliwCompiler(const CodegenKernelSpec& spec,
+                               bool use_sw_loops = false,
+                               bool enable_vlm_cache = true)
+      : spec_(spec),
+        use_sw_loops_(use_sw_loops),
+        enable_vlm_cache_(enable_vlm_cache),
+        persist_(p_, pool_) {}
 
   std::vector<uint8_t> compile() {
     validate_spec();
@@ -331,12 +396,14 @@ class CodegenVliwCompiler {
   };
 
   CoordNeeds analyze_coord_needs(const std::vector<uint8_t>& vec_mask,
-                                 bool include_2d_outputs) const {
+                                 bool include_2d_outputs,
+                                 const std::vector<int32_t>* vlm_read_base = nullptr) const {
     CoordNeeds cn{};
     const auto& inputs = spec_.ir.inputs;
     const auto& nodes = spec_.ir.nodes;
     for (uint32_t i = 0; i < nodes.size(); ++i) {
       if (!vec_mask[i] || !nodes[i].is_vec || nodes[i].op != IrOp::Input) continue;
+      if (vlm_read_base && !vlm_read_base->empty() && (*vlm_read_base)[i] >= 0) continue;
       const auto& inp = inputs[nodes[i].a];
       const bool is_4b = (inp.dtype == DType::FP32 || inp.dtype == DType::INT32);
       switch (inp.bcast) {
@@ -710,11 +777,24 @@ class CodegenVliwCompiler {
                            const std::vector<uint32_t>& reds,
                            const std::vector<std::pair<uint32_t, uint32_t>>& red_acc_slots,
                            bool masked_tail,
-                           const ReduceMasks* rmasks) {
+                           const ReduceMasks* rmasks,
+                           const VlmPassIO* vlm_io = nullptr) {
     const auto& nodes = spec_.ir.nodes;
     const auto& inputs = spec_.ir.inputs;
     const auto& outputs = spec_.ir.outputs;
     const uint32_t w = n_tiles * 2u;
+
+    bool has_vlm_io = false;
+    if (vlm_io) {
+      for (uint32_t id = 0; id < nodes.size(); ++id) {
+        if (!pass_need[id] || !nodes[id].is_vec || nodes[id].stage > max_vec_stage) continue;
+        if ((!vlm_io->read_base.empty() && vlm_io->read_base[id] >= 0) ||
+            (!vlm_io->write_base.empty() && vlm_io->write_base[id] >= 0)) {
+          has_vlm_io = true;
+          break;
+        }
+      }
+    }
 
     VliwBlock blk;
     std::unordered_map<uint32_t, VId> p_cache;
@@ -727,6 +807,10 @@ class CodegenVliwCompiler {
       blk.s_cmp_less_i32(kSpCond, kSC1, tile1_bound);
       emit_tile_col_coords_in_block(blk, kTile1, cn, kSC1);
       pred_t1 = Pred::sp(kSpCond);
+    }
+    if (has_vlm_io) {
+      // Dynamic VLM byte offset base for Tile 0 (`c * 4`); Tile 1 is `c * 4 + 512`.
+      blk.s_shl_i32_imm(kSVlmAddr, c_reg, 2u);
     }
 
     // 2. Build SSA DAG for all vector nodes in topological order
@@ -744,6 +828,24 @@ class CodegenVliwCompiler {
       if (!pass_need[id] || !nodes[id].is_vec || nodes[id].stage > max_vec_stage) continue;
       const IrNode& n = nodes[id];
 
+      const int32_t rbase = (vlm_io && !vlm_io->read_base.empty()) ? vlm_io->read_base[id] : -1;
+      const int32_t wbase = (vlm_io && !vlm_io->write_base.empty()) ? vlm_io->write_base[id] : -1;
+
+      if (rbase >= 0) {
+        // Reload precomputed FP32 tile(s) directly from 64 KiB on-chip VLM (0 HBM reads!).
+        blk.s_add_i32_imm(kSTmp0, kSVlmAddr, rbase);
+        blk.s_add_i32_imm(kSTmp1, kSVlmAddr, rbase + 256);
+        vec_val[id][0] = blk.ld_l_v_s(kSTmp0, Pred::always());
+        vec_val[id][1] = blk.ld_l_v_s(kSTmp1, Pred::always());
+        if (n_tiles == 2u) {
+          blk.s_add_i32_imm(kSTmp0, kSVlmAddr, rbase + 512);
+          blk.s_add_i32_imm(kSTmp1, kSVlmAddr, rbase + 768);
+          vec_val[id][2] = blk.ld_l_v_s(kSTmp0, pred_t1);
+          vec_val[id][3] = blk.ld_l_v_s(kSTmp1, pred_t1);
+        }
+        continue;
+      }
+
       if (n.op == IrOp::Input) {
         const auto& inp = inputs[n.a];
         VPair t0 = emit_vec_load_ssa(blk, inp, kTile0);
@@ -754,36 +856,49 @@ class CodegenVliwCompiler {
           vec_val[id][2] = t1.lo;
           vec_val[id][3] = t1.hi;
         }
-        continue;
+      } else {
+        const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
+                            n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
+                            n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
+                            n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
+                            n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
+                            n.op == IrOp::Clamp || n.op == IrOp::Where);
+        const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
+        std::array<VId, 4> va{}, vb{}, vc{};
+        get_wave(n.a, va);
+        if (has_b) get_wave(n.b, vb);
+        if (has_c) get_wave(n.c, vc);
+
+        if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
+          const bool is_bf16 = (n.op == IrOp::CastBf16);
+          for (uint32_t t = 0; t < n_tiles; ++t) {
+            VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va[2u * t], va[2u * t + 1u])
+                             : blk.v_convert_f32_to_f16_all(va[2u * t], va[2u * t + 1u]);
+            VPair back = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
+                                 : blk.v_convert_f16_to_f32_all(pk);
+            vec_val[id][2u * t] = back.lo;
+            vec_val[id][2u * t + 1u] = back.hi;
+          }
+        } else {
+          for (uint32_t k = 0; k < w; ++k) {
+            vec_val[id][k] = emit_ssa_op_single(blk, n.op, va[k],
+                                                has_b ? vb[k] : va[k],
+                                                has_c ? vc[k] : va[k]);
+          }
+        }
       }
 
-      const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                          n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                          n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                          n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                          n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                          n.op == IrOp::Clamp || n.op == IrOp::Where);
-      const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
-      std::array<VId, 4> va{}, vb{}, vc{};
-      get_wave(n.a, va);
-      if (has_b) get_wave(n.b, vb);
-      if (has_c) get_wave(n.c, vc);
-
-      if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
-        const bool is_bf16 = (n.op == IrOp::CastBf16);
-        for (uint32_t t = 0; t < n_tiles; ++t) {
-          VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va[2u * t], va[2u * t + 1u])
-                           : blk.v_convert_f32_to_f16_all(va[2u * t], va[2u * t + 1u]);
-          VPair back = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                               : blk.v_convert_f16_to_f32_all(pk);
-          vec_val[id][2u * t] = back.lo;
-          vec_val[id][2u * t + 1u] = back.hi;
-        }
-      } else {
-        for (uint32_t k = 0; k < w; ++k) {
-          vec_val[id][k] = emit_ssa_op_single(blk, n.op, va[k],
-                                              has_b ? vb[k] : va[k],
-                                              has_c ? vc[k] : va[k]);
+      if (wbase >= 0) {
+        // Cache computed cut-vertex FP32 tile(s) into 64 KiB on-chip VLM for later passes.
+        blk.s_add_i32_imm(kSTmp0, kSVlmAddr, wbase);
+        blk.s_add_i32_imm(kSTmp1, kSVlmAddr, wbase + 256);
+        blk.st_l_v_s(kSTmp0, vec_val[id][0], Pred::always());
+        blk.st_l_v_s(kSTmp1, vec_val[id][1], Pred::always());
+        if (n_tiles == 2u) {
+          blk.s_add_i32_imm(kSTmp0, kSVlmAddr, wbase + 512);
+          blk.s_add_i32_imm(kSTmp1, kSVlmAddr, wbase + 768);
+          blk.st_l_v_s(kSTmp0, vec_val[id][2], pred_t1);
+          blk.st_l_v_s(kSTmp1, vec_val[id][3], pred_t1);
         }
       }
     }
@@ -927,6 +1042,314 @@ class CodegenVliwCompiler {
     pool_.check_no_temp_leaks();
   }
 
+  // Compute minimal boundary cut across multi-pass RowReduce DAG and assign
+  // disjoint 256B-aligned VLM banks with liveness-based in-place bank reuse.
+  VlmCachePlan build_vlm_cache_plan(const std::vector<uint32_t>& red_s1,
+                                    const std::vector<uint32_t>& red_s2,
+                                    bool has_2d_outputs) const {
+    VlmCachePlan plan{};
+    if (!enable_vlm_cache_ || red_s1.empty() || (red_s2.empty() && !has_2d_outputs)) {
+      return plan;
+    }
+    const auto& nodes = spec_.ir.nodes;
+    const auto& outputs = spec_.ir.outputs;
+    const size_t n = nodes.size();
+
+    std::vector<uint8_t> need_p0(n, 0u), need_p1(n, 0u), need_p2(n, 0u);
+    for (uint32_t rid : red_s1) mark_deps_rec(nodes, nodes[rid].a, need_p0);
+    for (uint32_t rid : red_s2) mark_deps_rec(nodes, nodes[rid].a, need_p1);
+    if (has_2d_outputs) {
+      for (const auto& o : outputs) {
+        if (!o.is_row_scalar) mark_deps_rec(nodes, o.val_id, need_p2);
+      }
+    }
+
+    // Minimal cut out of Pass 0 (`red_s1`): vector nodes computed in Pass 0 directly
+    // consumed by Pass 1 (`red_s2`) or Pass 2 (2D outputs).
+    std::vector<uint8_t> p0_to_p1(n, 0u), p0_to_p2(n, 0u);
+    for (uint32_t rid : red_s2) {
+      const uint32_t a = nodes[rid].a;
+      if (need_p0[a] && nodes[a].is_vec) p0_to_p1[a] = 1u;
+    }
+    for (uint32_t u = 0; u < n; ++u) {
+      if (need_p1[u] && !need_p0[u]) {
+        for_each_ir_child(nodes[u], [&](uint32_t ch) {
+          if (need_p0[ch] && nodes[ch].is_vec) p0_to_p1[ch] = 1u;
+        });
+      }
+      if (need_p2[u] && !need_p0[u] && !need_p1[u]) {
+        for_each_ir_child(nodes[u], [&](uint32_t ch) {
+          if (need_p0[ch] && nodes[ch].is_vec) p0_to_p2[ch] = 1u;
+        });
+      }
+    }
+    if (has_2d_outputs) {
+      for (const auto& o : outputs) {
+        if (!o.is_row_scalar && need_p0[o.val_id] && nodes[o.val_id].is_vec) {
+          p0_to_p2[o.val_id] = 1u;
+        }
+      }
+    }
+
+    // Minimal cut out of Pass 1 (`red_s2`): vector nodes newly computed in Pass 1
+    // (not already in Pass 0) directly consumed by Pass 2 (2D outputs).
+    std::vector<uint8_t> p1_to_p2(n, 0u);
+    if (!red_s2.empty() && has_2d_outputs) {
+      for (uint32_t u = 0; u < n; ++u) {
+        if (need_p2[u] && !need_p0[u] && !need_p1[u]) {
+          for_each_ir_child(nodes[u], [&](uint32_t ch) {
+            if (need_p1[ch] && !need_p0[ch] && nodes[ch].is_vec) p1_to_p2[ch] = 1u;
+          });
+        }
+      }
+      for (const auto& o : outputs) {
+        if (!o.is_row_scalar && need_p1[o.val_id] && !need_p0[o.val_id] &&
+            nodes[o.val_id].is_vec) {
+          p1_to_p2[o.val_id] = 1u;
+        }
+      }
+    }
+
+    // Interval coloring into VLM banks:
+    //   - cut0 nodes surviving to Pass 2 (`[0, 2]`) get dedicated banks.
+    //   - cut0 nodes dying at Pass 1 (`[0, 1]`) get banks that cut1 (`[1, 2]`) reuses in-place!
+    std::vector<int32_t> cut0_bank(n, -1);
+    std::vector<int32_t> cut1_bank(n, -1);
+    std::vector<uint32_t> reusable_banks;
+    uint32_t next_bank = 0u;
+
+    for (uint32_t id = 0; id < n; ++id) {
+      if (p0_to_p2[id]) {
+        cut0_bank[id] = static_cast<int32_t>(next_bank++);
+      }
+    }
+    for (uint32_t id = 0; id < n; ++id) {
+      if (p0_to_p1[id] && !p0_to_p2[id]) {
+        const uint32_t b = next_bank++;
+        cut0_bank[id] = static_cast<int32_t>(b);
+        reusable_banks.push_back(b);
+      }
+    }
+    size_t reuse_idx = 0u;
+    for (uint32_t id = 0; id < n; ++id) {
+      if (p1_to_p2[id]) {
+        if (reuse_idx < reusable_banks.size()) {
+          cut1_bank[id] = static_cast<int32_t>(reusable_banks[reuse_idx++]);
+        } else {
+          cut1_bank[id] = static_cast<int32_t>(next_bank++);
+        }
+      }
+    }
+
+    if (next_bank == 0u) return plan;
+
+    const uint32_t avail_slots = kTotalVlmSlots - kStaticVlmReserveSlots;  // 224 slots = 56 KiB
+    const uint32_t bank_tiles_128 = avail_slots / (2u * next_bank);
+    if (bank_tiles_128 == 0u) return plan;
+
+    const uint32_t bank_bytes = bank_tiles_128 * 512u;  // 128 FP32 elems = 512 B per tile
+    const uint32_t base_off = kStaticVlmReserveSlots * 256u;  // 8192 B
+
+    plan.active = true;
+    plan.num_banks = next_bank;
+    plan.max_cached_cols = bank_tiles_128 * 128u;
+    plan.p0.read_base.assign(n, -1);
+    plan.p0.write_base.assign(n, -1);
+    plan.p1.read_base.assign(n, -1);
+    plan.p1.write_base.assign(n, -1);
+    plan.p2.read_base.assign(n, -1);
+    plan.p2.write_base.assign(n, -1);
+
+    for (uint32_t id = 0; id < n; ++id) {
+      if (cut0_bank[id] >= 0) {
+        const int32_t off = static_cast<int32_t>(
+            base_off + static_cast<uint32_t>(cut0_bank[id]) * bank_bytes);
+        plan.p0.write_base[id] = off;
+        if (p0_to_p1[id]) plan.p1.read_base[id] = off;
+        if (p0_to_p2[id]) plan.p2.read_base[id] = off;
+      }
+      if (cut1_bank[id] >= 0) {
+        const int32_t off = static_cast<int32_t>(
+            base_off + static_cast<uint32_t>(cut1_bank[id]) * bank_bytes);
+        plan.p1.write_base[id] = off;
+        plan.p2.read_base[id] = off;
+      }
+    }
+    return plan;
+  }
+
+  void emit_row_reduce_loop(const std::vector<uint32_t>& red_s1,
+                            const std::vector<uint32_t>& red_s2,
+                            bool has_inv_cols, VReg inv_cols_reg,
+                            const ReduceMasks& rmasks,
+                            const VlmCachePlan* cache_plan) {
+    const auto& nodes = spec_.ir.nodes;
+    const auto& outputs = spec_.ir.outputs;
+
+    const AnyLoop row_loop = begin_loop_rri(0u, kSRStart, kSREnd, 1);
+    p_.set_indx(kIRow, 0x02u, row_loop.counter);
+
+    emit_scalar_stage(0u, has_inv_cols, inv_cols_reg);
+
+    auto emit_reduce_stage = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage,
+                                 const VlmPassIO* vlm_io) {
+      if (reds.empty()) return;
+      std::vector<uint8_t> pass_need(nodes.size(), 0u);
+      const std::vector<int32_t>* stop_bank = (vlm_io && !vlm_io->read_base.empty())
+                                                  ? &vlm_io->read_base
+                                                  : nullptr;
+      for (uint32_t rid : reds) mark_deps_rec(nodes, nodes[rid].a, pass_need, stop_bank);
+
+      const CoordNeeds cn = analyze_coord_needs(pass_need, /*include_2d_outputs=*/false, stop_bank);
+      init_tile_coord_invariants(kTile0, cn, row_loop.counter);
+
+      // Allocate and initialize persistent accumulators (_acc_lo, _acc_hi) per reduction.
+      std::vector<std::pair<uint32_t, uint32_t>> acc_slots;
+      acc_slots.reserve(reds.size());
+      for (uint32_t rid : reds) {
+        const uint32_t slo = persist_.alloc_slot(/*is_acc=*/true);
+        const uint32_t shi = persist_.alloc_slot(/*is_acc=*/true);
+        const uint32_t init_bits = (nodes[rid].op == IrOp::ReduceMax) ? 0xff800000u
+                                 : (nodes[rid].op == IrOp::ReduceMin) ? 0x7f800000u
+                                                                      : 0u;
+        const auto& sl = persist_.get(slo);
+        const auto& sh = persist_.get(shi);
+        if (sl.kind == PersistSlot::Kind::Vrf) {
+          p_.mov_vi(sl.vreg, init_bits, OpType::F32);
+        } else {
+          ScopedVReg tmp(pool_);
+          p_.mov_vi(tmp, init_bits, OpType::F32);
+          p_.st_l_v(sl.vlm_off, tmp);
+        }
+        if (sh.kind == PersistSlot::Kind::Vrf) {
+          p_.mov_vi(sh.vreg, init_bits, OpType::F32);
+        } else {
+          ScopedVReg tmp(pool_);
+          p_.mov_vi(tmp, init_bits, OpType::F32);
+          p_.st_l_v(sh.vlm_off, tmp);
+        }
+        acc_slots.push_back({slo, shi});
+      }
+
+      persist_.ensure_headroom(14u);
+      const bool use_2x = should_unroll_2x(pass_need, max_vec_stage, reds.size());
+      if (use_2x) {
+        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
+        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCBegin, 256);
+        emit_vec_pass_block(2u, col_loop.counter, kSCBegin, pass_need, max_vec_stage, cn,
+                            /*emit_outputs=*/false, reds, acc_slots,
+                            /*masked_tail=*/false, &rmasks, vlm_io);
+        end_loop(col_loop);
+      } else {
+        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCBegin, 128);
+        emit_vec_pass_block(1u, col_loop.counter, kSCBegin, pass_need, max_vec_stage, cn,
+                            /*emit_outputs=*/false, reds, acc_slots,
+                            /*masked_tail=*/false, &rmasks, vlm_io);
+        end_loop(col_loop);
+      }
+
+      // Masked tail if cols_full < cols.
+      const Label lbl_skip_tail = p_.create_label();
+      p_.s_cmp_geq_i32(kSpCond, kSCBegin, kSCols);
+      p_.jmpr(lbl_skip_tail, Pred::sp(kSpCond));
+      emit_vec_pass_block(1u, kSCBegin, kSCols, pass_need, max_vec_stage, cn,
+                          /*emit_outputs=*/false, reds, acc_slots,
+                          /*masked_tail=*/true, &rmasks, vlm_io);
+      p_.bind(lbl_skip_tail);
+
+      // Final 0-LUT horizontal reduction across the 64 lanes (all reductions interleaved in 1 block!).
+      {
+        VliwBlock b_red;
+        std::unordered_map<uint32_t, VId> pc;
+        for (size_t ri = 0; ri < reds.size(); ++ri) {
+          const uint32_t rid = reds[ri];
+          const IrOp op = nodes[rid].op;
+          VId vlo = read_persistent(b_red, acc_slots[ri].first, pc);
+          VId vhi = read_persistent(b_red, acc_slots[ri].second, pc);
+          VId combined = (op == IrOp::ReduceSum || op == IrOp::ReduceSumSq)
+                             ? v_reduce_nolut_add(b_red, rmasks, b_red.v_add_f32(vlo, vhi))
+                             : (op == IrOp::ReduceMin)
+                                   ? v_reduce_nolut_min(b_red, rmasks, b_red.v_min_f32(vlo, vhi))
+                                   : v_reduce_nolut_max(b_red, rmasks, b_red.v_max_f32(vlo, vhi));
+          const uint32_t dst_slot = persist_.alloc_slot(/*is_acc=*/false);
+          scalar_slot_[rid] = dst_slot;
+          write_persistent(b_red, dst_slot, combined);
+        }
+        b_red.emit_to(p_, pool_);
+      }
+
+      for (size_t ri = 0; ri < reds.size(); ++ri) {
+        persist_.release(acc_slots[ri].first);
+        persist_.release(acc_slots[ri].second);
+      }
+    };
+
+    emit_reduce_stage(red_s1, 0u, cache_plan ? &cache_plan->p0 : nullptr);
+    emit_scalar_stage(1u, has_inv_cols, inv_cols_reg);
+
+    emit_reduce_stage(red_s2, 1u, cache_plan ? &cache_plan->p1 : nullptr);
+    emit_scalar_stage(2u, has_inv_cols, inv_cols_reg);
+
+    // Emit per-row scalar outputs (`st_tnsr {0, r, 0, 0, 0}`).
+    bool has_2d_outputs = false;
+    {
+      VliwBlock b_sout;
+      std::unordered_map<uint32_t, VId> pc;
+      for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
+        if (outputs[oi].is_row_scalar) {
+          VId rv = read_persistent(b_sout, scalar_slot_[outputs[oi].val_id], pc);
+          if (outputs[oi].dtype == DType::INT32) {
+            rv = b_sout.v_convert_f32_to_i32(rv);
+          } else if (outputs[oi].dtype == DType::UINT8) {
+            rv = b_sout.v_convert_f32_to_i32(
+                b_sout.v_min_f32_imm(b_sout.v_max_f32_imm(rv, 0.0f), 255.0f));
+          }
+          b_sout.st_tnsr(spec_.num_inputs + oi, kIRow, rv, st_sw::kNone);
+        } else {
+          has_2d_outputs = true;
+        }
+      }
+      b_sout.emit_to(p_, pool_);
+    }
+
+    // Emit 2D outputs pass (single 2x loop with predicated Tile-1 store, zero remainder copy!).
+    if (has_2d_outputs) {
+      const VlmPassIO* vlm_io = cache_plan ? &cache_plan->p2 : nullptr;
+      const std::vector<int32_t>* stop_bank = (vlm_io && !vlm_io->read_base.empty())
+                                                  ? &vlm_io->read_base
+                                                  : nullptr;
+      std::vector<uint8_t> out_need(nodes.size(), 0u);
+      for (const auto& o : outputs) {
+        if (!o.is_row_scalar) mark_deps_rec(nodes, o.val_id, out_need, stop_bank);
+      }
+      const CoordNeeds cn = analyze_coord_needs(out_need, /*include_2d_outputs=*/true, stop_bank);
+      init_tile_coord_invariants(kTile0, cn, row_loop.counter);
+      persist_.ensure_headroom(16u);
+      const bool use_2x = should_unroll_2x(out_need, /*max_stage=*/2u);
+      if (use_2x) {
+        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
+        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 256);
+        emit_vec_pass_block(2u, col_loop.counter, kSCols, out_need, 2u, cn,
+                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+        end_loop(col_loop);
+      } else {
+        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 128);
+        emit_vec_pass_block(1u, col_loop.counter, kSCols, out_need, 2u, cn,
+                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+        end_loop(col_loop);
+      }
+    }
+
+    for (uint32_t id = 0; id < scalar_slot_.size(); ++id) {
+      if (scalar_slot_[id] != kInvalidSlot) {
+        persist_.release(scalar_slot_[id]);
+        scalar_slot_[id] = kInvalidSlot;
+      }
+    }
+
+    end_loop(row_loop);
+  }
+
   // ===========================================================================
   // RowReduceBuilder Lowering (ZERO duplicate middle 1x / remainder loops!)
   // ===========================================================================
@@ -952,11 +1375,14 @@ class CodegenVliwCompiler {
     uint32_t cols_tid = UINT32_MAX;
     uint32_t rows_tid = UINT32_MAX;
     bool cols_div2 = false;
+    bool has_2d_outputs = false;
     for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
       if (!outputs[oi].is_row_scalar) {
-        cols_tid = spec_.num_inputs + oi;
-        rows_tid = spec_.num_inputs + oi;
-        break;
+        has_2d_outputs = true;
+        if (cols_tid == UINT32_MAX) {
+          cols_tid = spec_.num_inputs + oi;
+          rows_tid = spec_.num_inputs + oi;
+        }
       }
     }
     if (cols_tid == UINT32_MAX) {
@@ -1007,165 +1433,39 @@ class CodegenVliwCompiler {
 
     p_.set_indx_imm(kIRow, 0x1du, 0u);
 
-    const AnyLoop row_loop = begin_loop_rri(0u, kSRStart, kSREnd, 1);
-    p_.set_indx(kIRow, 0x02u, row_loop.counter);
+    const VlmCachePlan cache_plan = build_vlm_cache_plan(red_s1, red_s2, has_2d_outputs);
+    if (cache_plan.active) {
+      // Dynamic runtime dispatch on `cols <= cache_plan.max_cached_cols`:
+      //   - Fast path: caches minimal cut-vertex vectors in 64 KiB on-chip VLM (0 HBM re-reads,
+      //     0 redundant transcendental recomputation across multi-pass reductions & outputs).
+      //   - Fallback path (`cols > max_cached_cols`): streaming multi-pass for arbitrary width.
+      const Label lbl_streaming = p_.create_label();
+      const Label lbl_done = p_.create_label();
+      p_.s_mov_i32_imm(kSTmp0, cache_plan.max_cached_cols + 1u);
+      p_.s_cmp_geq_i32(kSpCond, kSCols, kSTmp0);
+      p_.jmpr(lbl_streaming, Pred::sp(kSpCond));
 
-    emit_scalar_stage(0u, has_inv_cols, inv_cols_reg);
+      const uint32_t saved_vlm_slots = pool_.vlm_slots_used();
+      pool_.set_max_vlm_slots(kStaticVlmReserveSlots);
+      emit_row_reduce_loop(red_s1, red_s2, has_inv_cols, inv_cols_reg, rmasks, &cache_plan);
+      p_.jmpr(lbl_done);
 
-    auto emit_reduce_stage = [&](const std::vector<uint32_t>& reds, uint8_t max_vec_stage) {
-      if (reds.empty()) return;
-      std::vector<uint8_t> pass_need(nodes.size(), 0u);
-      for (uint32_t rid : reds) mark_deps_rec(nodes, nodes[rid].a, pass_need);
+      p_.bind(lbl_streaming);
+      pool_.reset_vlm_slots(saved_vlm_slots);
+      pool_.set_max_vlm_slots(kTotalVlmSlots);
+      emit_row_reduce_loop(red_s1, red_s2, has_inv_cols, inv_cols_reg, rmasks, nullptr);
 
-      const CoordNeeds cn = analyze_coord_needs(pass_need, /*include_2d_outputs=*/false);
-      init_tile_coord_invariants(kTile0, cn, row_loop.counter);
-
-      // Allocate and initialize persistent accumulators (_acc_lo, _acc_hi) per reduction.
-      std::vector<std::pair<uint32_t, uint32_t>> acc_slots;
-      acc_slots.reserve(reds.size());
-      for (uint32_t rid : reds) {
-        const uint32_t slo = persist_.alloc_slot(/*is_acc=*/true);
-        const uint32_t shi = persist_.alloc_slot(/*is_acc=*/true);
-        const uint32_t init_bits = (nodes[rid].op == IrOp::ReduceMax) ? 0xff800000u
-                                 : (nodes[rid].op == IrOp::ReduceMin) ? 0x7f800000u
-                                                                      : 0u;
-        const auto& sl = persist_.get(slo);
-        const auto& sh = persist_.get(shi);
-        if (sl.kind == PersistSlot::Kind::Vrf) {
-          p_.mov_vi(sl.vreg, init_bits, OpType::F32);
-        } else {
-          ScopedVReg tmp(pool_);
-          p_.mov_vi(tmp, init_bits, OpType::F32);
-          p_.st_l_v(sl.vlm_off, tmp);
-        }
-        if (sh.kind == PersistSlot::Kind::Vrf) {
-          p_.mov_vi(sh.vreg, init_bits, OpType::F32);
-        } else {
-          ScopedVReg tmp(pool_);
-          p_.mov_vi(tmp, init_bits, OpType::F32);
-          p_.st_l_v(sh.vlm_off, tmp);
-        }
-        acc_slots.push_back({slo, shi});
-      }
-
-      persist_.ensure_headroom(14u);
-      const bool use_2x = should_unroll_2x(pass_need, max_vec_stage, reds.size());
-      if (use_2x) {
-        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCBegin, 256);
-        emit_vec_pass_block(2u, col_loop.counter, kSCBegin, pass_need, max_vec_stage, cn,
-                            /*emit_outputs=*/false, reds, acc_slots,
-                            /*masked_tail=*/false, &rmasks);
-        end_loop(col_loop);
-      } else {
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCBegin, 128);
-        emit_vec_pass_block(1u, col_loop.counter, kSCBegin, pass_need, max_vec_stage, cn,
-                            /*emit_outputs=*/false, reds, acc_slots,
-                            /*masked_tail=*/false, &rmasks);
-        end_loop(col_loop);
-      }
-
-      // Masked tail if cols_full < cols.
-      const Label lbl_skip_tail = p_.create_label();
-      p_.s_cmp_geq_i32(kSpCond, kSCBegin, kSCols);
-      p_.jmpr(lbl_skip_tail, Pred::sp(kSpCond));
-      emit_vec_pass_block(1u, kSCBegin, kSCols, pass_need, max_vec_stage, cn,
-                          /*emit_outputs=*/false, reds, acc_slots,
-                          /*masked_tail=*/true, &rmasks);
-      p_.bind(lbl_skip_tail);
-
-      // Final 0-LUT horizontal reduction across the 64 lanes (all reductions interleaved in 1 block!).
-      {
-        VliwBlock b_red;
-        std::unordered_map<uint32_t, VId> pc;
-        for (size_t ri = 0; ri < reds.size(); ++ri) {
-          const uint32_t rid = reds[ri];
-          const IrOp op = nodes[rid].op;
-          VId vlo = read_persistent(b_red, acc_slots[ri].first, pc);
-          VId vhi = read_persistent(b_red, acc_slots[ri].second, pc);
-          VId combined = (op == IrOp::ReduceSum || op == IrOp::ReduceSumSq)
-                             ? v_reduce_nolut_add(b_red, rmasks, b_red.v_add_f32(vlo, vhi))
-                             : (op == IrOp::ReduceMin)
-                                   ? v_reduce_nolut_min(b_red, rmasks, b_red.v_min_f32(vlo, vhi))
-                                   : v_reduce_nolut_max(b_red, rmasks, b_red.v_max_f32(vlo, vhi));
-          const uint32_t dst_slot = persist_.alloc_slot(/*is_acc=*/false);
-          scalar_slot_[rid] = dst_slot;
-          write_persistent(b_red, dst_slot, combined);
-        }
-        b_red.emit_to(p_, pool_);
-      }
-
-      for (size_t ri = 0; ri < reds.size(); ++ri) {
-        persist_.release(acc_slots[ri].first);
-        persist_.release(acc_slots[ri].second);
-      }
-    };
-
-    emit_reduce_stage(red_s1, 0u);
-    emit_scalar_stage(1u, has_inv_cols, inv_cols_reg);
-
-    emit_reduce_stage(red_s2, 1u);
-    emit_scalar_stage(2u, has_inv_cols, inv_cols_reg);
-
-    // Emit per-row scalar outputs (`st_tnsr {0, r, 0, 0, 0}`).
-    bool has_2d_outputs = false;
-    {
-      VliwBlock b_sout;
-      std::unordered_map<uint32_t, VId> pc;
-      for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
-        if (outputs[oi].is_row_scalar) {
-          VId rv = read_persistent(b_sout, scalar_slot_[outputs[oi].val_id], pc);
-          if (outputs[oi].dtype == DType::INT32) {
-            rv = b_sout.v_convert_f32_to_i32(rv);
-          } else if (outputs[oi].dtype == DType::UINT8) {
-            rv = b_sout.v_convert_f32_to_i32(
-                b_sout.v_min_f32_imm(b_sout.v_max_f32_imm(rv, 0.0f), 255.0f));
-          }
-          b_sout.st_tnsr(spec_.num_inputs + oi, kIRow, rv, st_sw::kNone);
-        } else {
-          has_2d_outputs = true;
-        }
-      }
-      b_sout.emit_to(p_, pool_);
+      p_.bind(lbl_done);
+    } else {
+      emit_row_reduce_loop(red_s1, red_s2, has_inv_cols, inv_cols_reg, rmasks, nullptr);
     }
 
-    // Emit 2D outputs pass (single 2x loop with predicated Tile-1 store, zero remainder copy!).
-    if (has_2d_outputs) {
-      std::vector<uint8_t> out_need(nodes.size(), 0u);
-      for (const auto& o : outputs) {
-        if (!o.is_row_scalar) mark_deps_rec(nodes, o.val_id, out_need);
-      }
-      const CoordNeeds cn = analyze_coord_needs(out_need, /*include_2d_outputs=*/true);
-      init_tile_coord_invariants(kTile0, cn, row_loop.counter);
-      persist_.ensure_headroom(16u);
-      const bool use_2x = should_unroll_2x(out_need, /*max_stage=*/2u);
-      if (use_2x) {
-        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 256);
-        emit_vec_pass_block(2u, col_loop.counter, kSCols, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
-        end_loop(col_loop);
-      } else {
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 128);
-        emit_vec_pass_block(1u, col_loop.counter, kSCols, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
-        end_loop(col_loop);
-      }
-    }
-
-    for (uint32_t id = 0; id < scalar_slot_.size(); ++id) {
-      if (scalar_slot_[id] != kInvalidSlot) {
-        persist_.release(scalar_slot_[id]);
-        scalar_slot_[id] = kInvalidSlot;
-      }
-    }
-
-    end_loop(row_loop);
     pool_.check_no_temp_leaks();
   }
 
   const CodegenKernelSpec& spec_;
   bool use_sw_loops_ = false;
+  bool enable_vlm_cache_ = true;
   VliwProgram p_;
   VrfPool pool_;
   PersistentStore persist_;
@@ -1176,14 +1476,21 @@ class CodegenVliwCompiler {
 }  // namespace
 
 std::vector<uint8_t> compile_codegen_vliw(const CodegenKernelSpec& spec) {
-  try {
-    CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/false);
-    return compiler.compile();
-  } catch (const vliw::LoopOffsetOverflowError&) {
-    // Mega-DAG whose hardware loop body still exceeds Gaudi2's 64 KiB offset:
-    // re-emit transparently using 32-bit PC-relative software loops (up to 2 GiB).
-    CodegenVliwCompiler compiler(spec, /*use_sw_loops=*/true);
-    return compiler.compile();
+  bool use_sw_loops = false;
+  bool enable_vlm_cache = true;
+  while (true) {
+    try {
+      CodegenVliwCompiler compiler(spec, use_sw_loops, enable_vlm_cache);
+      return compiler.compile();
+    } catch (const vliw::VlmBudgetExceededError&) {
+      if (!enable_vlm_cache) throw;
+      enable_vlm_cache = false;
+    } catch (const vliw::LoopOffsetOverflowError&) {
+      // Mega-DAG whose hardware loop body still exceeds Gaudi2's 64 KiB offset:
+      // re-emit transparently using 32-bit PC-relative software loops (up to 2 GiB).
+      if (use_sw_loops) throw;
+      use_sw_loops = true;
+    }
   }
 }
 
