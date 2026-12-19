@@ -1040,6 +1040,29 @@ void test_attention_and_argmax_plan() {
       const auto p_ep_tiny = MoePlan::plan(ep_tiny);
       CHECK(p_ep_tiny.mme_num_tiles == 1u && p_ep_tiny.mme_zero_overflow,
             "EP=8 T=1 K=1 respects pigeonhole floor (V_max=1, zero_overflow=true)");
+
+      // Monotonicity of physical ep_load_imbalance (rho):
+      //   rho = 1.0 (i.i.d. uniform) < rho = 2.0 (default skewed LLM) < rho = EP (zero-overflow V_worst).
+      MoeConfig ep_pf{};
+      ep_pf.num_tokens = 32768u;
+      ep_pf.hidden_dim = 5120u;
+      ep_pf.inter_dim = 1536u;
+      ep_pf.num_experts = 256u;
+      ep_pf.local_experts = 32u;
+      ep_pf.top_k = 8u;
+      ep_pf.quant_mode = MoeQuantMode::BlockFP8_128;
+      ep_pf.exec_mode = MoeExecMode::HybridMme;
+      MoeKernelEfficiency eff_unif{}, eff_def{}, eff_worst{};
+      eff_unif.ep_load_imbalance = 1.0;
+      eff_def.ep_load_imbalance = 2.0;
+      eff_worst.ep_load_imbalance = 8.0;
+      const auto p_unif = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_unif);
+      const auto p_def = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_def);
+      const auto p_worst = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_worst);
+      CHECK(!p_unif.mme_zero_overflow && !p_def.mme_zero_overflow && p_worst.mme_zero_overflow &&
+                p_unif.mme_num_tiles < p_def.mme_num_tiles &&
+                p_def.mme_num_tiles < p_worst.mme_num_tiles,
+            "EP tile budget scales monotonically with physical ep_load_imbalance (1.0 < 2.0 < EP=zero-overflow)");
     }
 
     // Same-slot residual/out offset check: UBSan-safe across INT64_MIN / INT64_MAX!

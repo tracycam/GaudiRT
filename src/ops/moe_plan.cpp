@@ -728,27 +728,29 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
       // Under EP sharding (local_e < num_experts), sizing V_max for 100% of global T*K pairs
       // landing on a single rank wastes 60%-86% of emitted Static-CQ tiles on empty skipped slots.
-      // Derive the EP local-pair budget from the physical newsvendor optimality condition:
+      // Model the hottest synchronizing rank with systematic routing share
+      //   p_hot = min(1.0, rho / P),   rho = max(1.0, eff.ep_load_imbalance)
+      // (rho = 1.0 reduces to i.i.d. uniform routing; rho >= P reduces to exact zero-overflow
+      // V_worst), and add the exact hypergeometric-sum newsvendor tail z_opt * sigma_hot where
       //   P(max_r L_r > P_budget) <= c_skip / (c_skip + c_ovf)
-      // where c_skip = empty predicated tile dispatch cost (mme_per_chunk_overhead_sec / 16)
-      // and c_ovf = marginal Phase 3 VPU overflow penalty vs MME for one tile, both computed
-      // directly from (HardwareSpec x MoeKernelEfficiency) with exact hypergeometric-sum variance
-      // and exact pigeonhole clamping [ceil(max_pairs / P), max_pairs]. Hardware-predicated
-      // Phase 3 VPU fallback (`mme_zero_overflow = false`) guarantees zero-drop exactness.
+      // computed directly from (HardwareSpec x MoeKernelEfficiency) with exact pigeonhole
+      // clamping [ceil(max_pairs / P), max_pairs]. Hardware-predicated Phase 3 VPU fallback
+      // (`mme_zero_overflow = false`) guarantees zero-drop exactness even above p_hot.
       uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
       bool ep_tightened = false;
       if (local_e <= 512u && local_e < cfg.num_experts) {
         const double e_tot = static_cast<double>(cfg.num_experts);
         const double e_loc = static_cast<double>(local_e);
         const double ep_ranks = e_tot / e_loc;
-        const double p_loc = e_loc / e_tot;
-        const double mu_p = static_cast<double>(max_pairs) * p_loc;
+        const double rho = std::max(1.0, eff.ep_load_imbalance);
+        const double p_hot = std::min(1.0, (e_loc * rho) / e_tot);
+        const double mu_hot = static_cast<double>(max_pairs) * p_hot;
         const double k_d = static_cast<double>(cfg.top_k);
-        const double var_p =
+        const double var_hot =
             (e_tot > 1.0)
-                ? (mu_p * (1.0 - p_loc) * ((e_tot - k_d) / (e_tot - 1.0)))
+                ? (mu_hot * (1.0 - p_hot) * ((e_tot - k_d) / (e_tot - 1.0)))
                 : 0.0;
-        const double sigma_p = std::sqrt(std::max(0.0, var_p));
+        const double sigma_hot = std::sqrt(std::max(0.0, var_hot));
 
         const MoeAlgorithmWork work =
             compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
@@ -768,7 +770,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
         const double q_rank = (c_skip / (c_skip + c_ovf)) / std::max(1.0, ep_ranks);
         const double z_opt = standard_normal_ppf(1.0 - q_rank);
         const double pigeonhole_min = std::ceil(static_cast<double>(max_pairs) / ep_ranks);
-        const double p_budget_d = std::ceil(std::max(pigeonhole_min, mu_p + z_opt * sigma_p));
+        const double p_budget_d = std::ceil(std::max(pigeonhole_min, mu_hot + z_opt * sigma_hot));
         const uint32_t p_budget = static_cast<uint32_t>(
             std::min<double>(static_cast<double>(max_pairs), std::max(1.0, p_budget_d)));
         const uint32_t k_loc = std::min(local_e, p_budget);
