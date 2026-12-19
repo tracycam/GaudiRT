@@ -4856,6 +4856,64 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
   });
 }
 
+void pack_ue8m0_linear_fp8(Stream& stream, KernelCache& cache,
+                           AddrRef src_fp8, AddrRef scale_u8,
+                           AddrRef dst_fp8, AddrRef channel_f32,
+                           uint32_t N, uint32_t K,
+                           uint32_t block_n, uint32_t block_k) {
+  const char* where = "pack_ue8m0_linear_fp8";
+  check_tpc_dim_i32(N, where, "N");
+  check_tpc_dim_i32(K, where, "K");
+  check_tpc_dim_i32(block_n, where, "block_n");
+  check_tpc_dim_i32(block_k, where, "block_k");
+  if (block_n == 0u || block_k == 0u) {
+    throw std::invalid_argument("pack_ue8m0_linear_fp8: block_n and block_k must be > 0");
+  }
+  const bool valid_bk = (block_k == 16u || block_k == 32u || block_k == 64u ||
+                         (block_k >= 128u && (block_k % 128u) == 0u));
+  if (!valid_bk) {
+    throw std::invalid_argument(
+        "pack_ue8m0_linear_fp8: block_k must be 16, 32, 64, or a positive multiple of 128");
+  }
+  if (N == 0u || K == 0u) return;
+  if (!has_addr(src_fp8) || !has_addr(scale_u8) || !has_addr(dst_fp8) || !has_addr(channel_f32)) {
+    throw std::invalid_argument("pack_ue8m0_linear_fp8: null device address");
+  }
+  const uint32_t nb = div_ceil(N, block_n);
+  const uint32_t kb = div_ceil(K, block_k);
+  const size_t w_bytes = static_cast<size_t>(N) * K;
+  const size_t s_bytes = static_cast<size_t>(nb) * kb;
+  const size_t c_bytes = static_cast<size_t>(N) * 4u;
+  stream.require_disjoint(dst_fp8, w_bytes, src_fp8, w_bytes);
+  stream.require_disjoint(dst_fp8, w_bytes, scale_u8, s_bytes);
+  stream.require_disjoint(dst_fp8, w_bytes, channel_f32, c_bytes);
+  stream.require_disjoint(channel_f32, c_bytes, src_fp8, w_bytes);
+  stream.require_disjoint(channel_f32, c_bytes, scale_u8, s_bytes);
+
+  const TpcKernel& kern = cache.load_aot("quant/pack_ue8m0_linear_fp8");
+  // Guarantee disjoint 256B cachelines across all 24 TPC cores for BOTH dst_fp8 ([N, K] u8)
+  // and channel_f32 ([N] f32, 64 floats = 256B).
+  const uint32_t rg_dst = static_cast<uint32_t>(
+      256ull / std::max<uint64_t>(1ull, std::gcd<uint64_t>(K, 256ull)));
+  const uint32_t rg = std::lcm(64u, rg_dst);
+  const bool can_split = (N > rg) &&
+                         stream.try_require_aligned(dst_fp8, 256u) &&
+                         stream.try_require_aligned(channel_f32, 256u);
+  const uint32_t box_rows = can_split
+      ? std::min(N, div_ceil(div_ceil(N, kNumTpcCores), rg) * rg)
+      : N;
+  TpcLaunchParams lp{};
+  lp.grid = {N, 1u, 1u, 1u, 1u};
+  lp.box = {box_rows, 1u, 1u, 1u, 1u};
+  lp.srfs = {SrfArg(block_n), SrfArg(block_k), SrfArg(kb)};
+  stream.tpc(kern,
+             {TensorDesc::read(src_fp8, DType::UINT8, {K, N}),
+              TensorDesc::read(scale_u8, DType::UINT8, {kb, nb}),
+              TensorDesc::write(dst_fp8, DType::UINT8, {K, N}),
+              TensorDesc::write(channel_f32, DType::FP32, {N})},
+             lp);
+}
+
 void i32_binary(Stream& stream, KernelCache& cache,
                 AddrRef a, AddrRef b, AddrRef out,
                 uint32_t num_elems, Int32BinaryOp op,

@@ -300,6 +300,11 @@ int32_t grt_moe_plan_compute(const grt_moe_config_t* cfg,
                              size_t sram_capacity_bytes,
                              grt_moe_plan_info_t* out_plan);
 
+int32_t grt_moe_plan_compute_v2(const grt_moe_config_t* cfg,
+                                uint32_t max_local_pairs,
+                                size_t sram_capacity_bytes,
+                                grt_moe_plan_info_t* out_plan);
+
 uint32_t grt_kv_format_data_dim0(uint32_t kv_format, uint32_t head_dim);
 size_t grt_argmax_workspace_bytes(uint32_t rows, uint32_t cols);
 
@@ -610,6 +615,12 @@ int32_t grt_op_repack_mxfp4_nk_to_kn(grt_context_t* ctx,
                                      uint32_t batch, uint32_t n, uint32_t k,
                                      grt_addr_t s_nk, grt_addr_t s_kn, uint32_t block_k);
 
+int32_t grt_op_pack_ue8m0_linear_fp8(grt_context_t* ctx,
+                                     grt_addr_t src_fp8, grt_addr_t scale_u8,
+                                     grt_addr_t dst_fp8, grt_addr_t channel_f32,
+                                     uint32_t n, uint32_t k,
+                                     uint32_t block_n, uint32_t block_k);
+
 int32_t grt_op_moe_router_topk(grt_context_t* ctx,
                                grt_addr_t logits, grt_addr_t correction_bias,
                                grt_addr_t out_weights, grt_addr_t out_ids,
@@ -632,6 +643,38 @@ int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
                                   grt_addr_t w13, grt_addr_t w13_scale,
                                   grt_addr_t w2, grt_addr_t w2_scale,
                                   grt_addr_t out, grt_addr_t hbm_workspace);
+
+int32_t grt_op_moe_routed_experts_v2(grt_context_t* ctx,
+                                     const grt_moe_config_t* cfg,
+                                     uint32_t max_local_pairs,
+                                     grt_addr_t x_bf16,
+                                     grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                     grt_addr_t w13, grt_addr_t w13_scale,
+                                     grt_addr_t w2, grt_addr_t w2_scale,
+                                     grt_addr_t out, grt_addr_t hbm_workspace);
+
+int32_t grt_op_moe_ep_dispatch_plan(grt_context_t* ctx,
+                                    grt_addr_t topk_ids,
+                                    grt_addr_t send_meta,
+                                    grt_addr_t tok_rank_slot,
+                                    uint32_t num_tokens, uint32_t top_k,
+                                    uint32_t num_experts, uint32_t ep_size);
+
+int32_t grt_op_moe_ep_dispatch_pack(grt_context_t* ctx,
+                                    grt_addr_t x_bf16,
+                                    grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                    grt_addr_t send_meta, grt_addr_t tok_rank_slot,
+                                    grt_addr_t packed_x, grt_addr_t packed_ids,
+                                    grt_addr_t packed_weights,
+                                    uint32_t num_tokens, uint32_t hidden_dim, uint32_t top_k,
+                                    uint32_t total_sent, uint32_t num_experts, uint32_t ep_size);
+
+int32_t grt_op_moe_ep_combine_unpack(grt_context_t* ctx,
+                                     grt_addr_t sent_out,
+                                     grt_addr_t send_meta, grt_addr_t tok_rank_slot,
+                                     grt_addr_t out_bf16,
+                                     uint32_t num_tokens, uint32_t hidden_dim,
+                                     uint32_t total_sent, uint32_t ep_size);
 
 int32_t grt_op_moe_block(grt_context_t* ctx,
                          const grt_moe_config_t* cfg,

@@ -1024,6 +1024,20 @@ int32_t grt_op_repack_mxfp4_nk_to_kn(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_pack_ue8m0_linear_fp8(grt_context_t* ctx,
+                                     grt_addr_t src_fp8, grt_addr_t scale_u8,
+                                     grt_addr_t dst_fp8, grt_addr_t channel_f32,
+                                     uint32_t n, uint32_t k,
+                                     uint32_t block_n, uint32_t block_k) {
+  GRT_OP_TRY(ctx, "grt_op_pack_ue8m0_linear_fp8")
+  gaudirt::ops::pack_ue8m0_linear_fp8(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(src_fp8), to_addr_ref(scale_u8),
+      to_addr_ref(dst_fp8), to_addr_ref(channel_f32),
+      n, k, block_n, block_k);
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_moe_router_topk(grt_context_t* ctx,
                                grt_addr_t logits, grt_addr_t correction_bias,
                                grt_addr_t out_weights, grt_addr_t out_ids,
@@ -1060,6 +1074,29 @@ int32_t grt_op_moe_router_topk_masked(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_moe_routed_experts_v2(grt_context_t* ctx,
+                                     const grt_moe_config_t* cfg,
+                                     uint32_t max_local_pairs,
+                                     grt_addr_t x_bf16,
+                                     grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                     grt_addr_t w13, grt_addr_t w13_scale,
+                                     grt_addr_t w2, grt_addr_t w2_scale,
+                                     grt_addr_t out, grt_addr_t hbm_workspace) {
+  GRT_OP_TRY(ctx, "grt_op_moe_routed_experts_v2")
+  if (!cfg) throw std::invalid_argument("grt_op_moe_routed_experts_v2: null cfg");
+  auto& sram = sram_locked(ctx);
+  auto mcfg = to_moe_cfg(*cfg);
+  mcfg.max_local_pairs = max_local_pairs;
+  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.available_aligned(256u));
+  gaudirt::ops::moe_routed_experts(
+      stream_locked(ctx), cache_locked(ctx), sram, plan,
+      to_addr_ref(x_bf16), to_addr_ref(topk_ids), to_addr_ref(topk_weights),
+      to_addr_ref(w13), to_addr_ref(w13_scale),
+      to_addr_ref(w2), to_addr_ref(w2_scale),
+      to_addr_ref(out), to_addr_ref(hbm_workspace));
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
                                   const grt_moe_config_t* cfg,
                                   grt_addr_t x_bf16,
@@ -1067,16 +1104,54 @@ int32_t grt_op_moe_routed_experts(grt_context_t* ctx,
                                   grt_addr_t w13, grt_addr_t w13_scale,
                                   grt_addr_t w2, grt_addr_t w2_scale,
                                   grt_addr_t out, grt_addr_t hbm_workspace) {
-  GRT_OP_TRY(ctx, "grt_op_moe_routed_experts")
-  if (!cfg) throw std::invalid_argument("grt_op_moe_routed_experts: null cfg");
-  auto& sram = sram_locked(ctx);
-  const auto plan = gaudirt::ops::MoePlan::plan(to_moe_cfg(*cfg), sram.available_aligned(256u));
-  gaudirt::ops::moe_routed_experts(
-      stream_locked(ctx), cache_locked(ctx), sram, plan,
+  return grt_op_moe_routed_experts_v2(
+      ctx, cfg, /*max_local_pairs=*/0u, x_bf16, topk_ids, topk_weights,
+      w13, w13_scale, w2, w2_scale, out, hbm_workspace);
+}
+
+int32_t grt_op_moe_ep_dispatch_plan(grt_context_t* ctx,
+                                    grt_addr_t topk_ids,
+                                    grt_addr_t send_meta,
+                                    grt_addr_t tok_rank_slot,
+                                    uint32_t num_tokens, uint32_t top_k,
+                                    uint32_t num_experts, uint32_t ep_size) {
+  GRT_OP_TRY(ctx, "grt_op_moe_ep_dispatch_plan")
+  gaudirt::ops::moe_ep_dispatch_plan(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(topk_ids), to_addr_ref(send_meta), to_addr_ref(tok_rank_slot),
+      num_tokens, top_k, num_experts, ep_size);
+  GRT_OP_CATCH()
+}
+
+int32_t grt_op_moe_ep_dispatch_pack(grt_context_t* ctx,
+                                    grt_addr_t x_bf16,
+                                    grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                    grt_addr_t send_meta, grt_addr_t tok_rank_slot,
+                                    grt_addr_t packed_x, grt_addr_t packed_ids,
+                                    grt_addr_t packed_weights,
+                                    uint32_t num_tokens, uint32_t hidden_dim, uint32_t top_k,
+                                    uint32_t total_sent, uint32_t num_experts, uint32_t ep_size) {
+  GRT_OP_TRY(ctx, "grt_op_moe_ep_dispatch_pack")
+  gaudirt::ops::moe_ep_dispatch_pack(
+      stream_locked(ctx), cache_locked(ctx),
       to_addr_ref(x_bf16), to_addr_ref(topk_ids), to_addr_ref(topk_weights),
-      to_addr_ref(w13), to_addr_ref(w13_scale),
-      to_addr_ref(w2), to_addr_ref(w2_scale),
-      to_addr_ref(out), to_addr_ref(hbm_workspace));
+      to_addr_ref(send_meta), to_addr_ref(tok_rank_slot),
+      to_addr_ref(packed_x), to_addr_ref(packed_ids), to_addr_ref(packed_weights),
+      num_tokens, hidden_dim, top_k, total_sent, num_experts, ep_size);
+  GRT_OP_CATCH()
+}
+
+int32_t grt_op_moe_ep_combine_unpack(grt_context_t* ctx,
+                                     grt_addr_t sent_out,
+                                     grt_addr_t send_meta, grt_addr_t tok_rank_slot,
+                                     grt_addr_t out_bf16,
+                                     uint32_t num_tokens, uint32_t hidden_dim,
+                                     uint32_t total_sent, uint32_t ep_size) {
+  GRT_OP_TRY(ctx, "grt_op_moe_ep_combine_unpack")
+  gaudirt::ops::moe_ep_combine_unpack(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(sent_out), to_addr_ref(send_meta), to_addr_ref(tok_rank_slot),
+      to_addr_ref(out_bf16), num_tokens, hidden_dim, total_sent, ep_size);
   GRT_OP_CATCH()
 }
 

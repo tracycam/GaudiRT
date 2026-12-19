@@ -66,6 +66,12 @@ struct MoeConfig {
   MoeActMode act_mode = MoeActMode::SiLU;
   MoeExecMode exec_mode = MoeExecMode::Auto;
   uint32_t mme_capacity = 0;      // 0 = auto-choose per-tile MME row height (HybridMme only); >0 sets tile_m directly
+  // Optional exact upper bound on valid local (token, expert) pairs belonging to
+  // [local_begin, local_begin + local_experts). 0 defaults to num_tokens * top_k.
+  // Deterministic mathematical bound (e.g., exact recv_pair_count after EP AllToAllV
+  // token dispatch where foreign slots are -1), enabling exact zero-overflow V_worst
+  // sizing without any statistical guesswork.
+  uint32_t max_local_pairs = 0;
   bool renormalize = true;
   float routed_scale = 1.0f;
   float clamp_limit = 0.0f;       // > 0 clamps gate <= limit, up in [-limit, limit]
@@ -145,12 +151,6 @@ struct MoeKernelEfficiency {
   // Empty-route HybridMme dispatch overhead excluding MXFP4 scale pre-scan (129 us - 52 us = 77 us).
   double mme_base_overhead_sec = 75.0e-6;
   double mme_per_chunk_overhead_sec = 4.0e-6;
-  // Peak-to-mean systematic EP rank load ratio rho = max_r(p_r) / (1/P) >= 1.0
-  // (standard MoE capacity factor). Captures correlated per-expert routing skew on real
-  // LLM weights above i.i.d. uniform routing (rho = 1.0); combined with the exact
-  // hypergeometric-sum newsvendor tail z_opt * sigma_hot so Phase 3 VPU overflow is avoided
-  // whenever c_ovf >> c_skip. rho >= ep_ranks converges monotonically to zero-overflow V_worst.
-  double ep_load_imbalance = 2.0;
 };
 
 // Pure-host MoE execution plan (zero Device / SCAL dependencies).

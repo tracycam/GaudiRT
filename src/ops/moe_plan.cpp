@@ -72,9 +72,15 @@ MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
   const double global_mu = static_cast<double>(max_pairs) / e_tot;
   const double mean_rank_pairs = e_loc * global_mu;
   const double ep_ranks = e_tot / std::max(1.0, e_loc);
-  if (ep_ranks > 1.0 + 1e-9 && e_tot > 1.0) {
-    // Under EP = P > 1, the collective barrier waits for the busiest of P ranks.
-    // Exact hypergeometric-sum per-rank variance: Var(L_r) = T * k * p * (1 - p) * (E - k)/(E - 1).
+  if (cfg.max_local_pairs > 0u) {
+    // Caller supplied an exact deterministic local pair bound (e.g., after EP AllToAllV
+    // dispatch where all received valid pairs belong to [local_begin, local_begin + local_e)).
+    w.local_pairs = static_cast<double>(max_pairs);
+    w.mu = w.local_pairs / e_loc;
+    w.p_active = 1.0 - std::exp(-w.mu);
+  } else if (ep_ranks > 1.0 + 1e-9 && e_tot > 1.0) {
+    // Under EP = P > 1 without token dispatch, the collective barrier waits for the busiest
+    // of P ranks. Exact hypergeometric-sum variance: Var(L_r) = T * k * p * (1 - p) * (E - k)/(E - 1).
     const double p_rank = e_loc / e_tot;
     const double var_rank =
         t * k * p_rank * (1.0 - p_rank) * ((e_tot - k) / (e_tot - 1.0));
@@ -275,12 +281,12 @@ struct VpuLayoutResult {
 };
 
 VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
-                                 uint32_t max_pairs, uint32_t max_groups,
+                                 uint32_t raw_pairs, uint32_t max_pairs, uint32_t max_groups,
                                  uint32_t i_pad, uint32_t h_pad) {
   const bool uses_slm =
-      (local_e <= 512u && max_pairs <= 2048u && cfg.num_tokens <= 2048u && cfg.top_k <= 64u);
+      (local_e <= 512u && raw_pairs <= 2048u && cfg.num_tokens <= 2048u && cfg.top_k <= 64u);
   const uint64_t scratch_elems64 =
-      uses_slm ? 64ull : (static_cast<uint64_t>(local_e) + 3ull * max_pairs);
+      uses_slm ? 64ull : (static_cast<uint64_t>(local_e) + 3ull * raw_pairs);
   if (scratch_elems64 > kMaxI32) {
     throw std::invalid_argument("MoePlan: grouping scratch exceeds INT32_MAX");
   }
@@ -299,9 +305,9 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
 
   // Region A: persistent routing & grouping metadata
   res.layout.group_meta_off   = place(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-  res.layout.pair_map_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
-  res.layout.topk_weights_off = place(static_cast<size_t>(max_pairs) * sizeof(float));
-  res.layout.topk_ids_off     = place(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  res.layout.pair_map_off     = place(static_cast<size_t>(raw_pairs) * sizeof(int32_t));
+  res.layout.topk_weights_off = place(static_cast<size_t>(raw_pairs) * sizeof(float));
+  res.layout.topk_ids_off     = place(static_cast<size_t>(raw_pairs) * sizeof(int32_t));
 
   const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
   const size_t act_elem_bytes = is_mxfp4 ? 1u : sizeof(float);
@@ -359,7 +365,7 @@ struct HybridSchedule {
 HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
                                      uint32_t num_tiles, bool zero_overflow,
                                      bool split_sram,
-                                     uint32_t max_pairs, uint32_t max_groups,
+                                     uint32_t raw_pairs, uint32_t max_pairs, uint32_t max_groups,
                                      uint32_t i_pad, uint32_t h_pad,
                                      uint32_t mme_cap, uint32_t chunk_e,
                                      uint32_t w13_grp, uint32_t w2_grp) {
@@ -431,8 +437,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     sc.layout.group_meta_off  = place_cold(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
     sc.layout.pair_map_off    = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   }
-  sc.layout.topk_weights_off  = place_cold(static_cast<size_t>(max_pairs) * sizeof(float));
-  sc.layout.topk_ids_off      = place_cold(static_cast<size_t>(max_pairs) * sizeof(int32_t));
+  sc.layout.topk_weights_off  = place_cold(static_cast<size_t>(raw_pairs) * sizeof(float));
+  sc.layout.topk_ids_off      = place_cold(static_cast<size_t>(raw_pairs) * sizeof(int32_t));
   sc.layout.mme_tok_off       = place_hot(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
   sc.layout.mme_pair_slot_off = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
   if (uses_fp8_mme) {
@@ -647,11 +653,15 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
     throw std::invalid_argument("MoePlan: routed_scale must be finite and clamp_limit >= 0");
   }
 
-  const uint64_t max_pairs64 = static_cast<uint64_t>(cfg.num_tokens) * cfg.top_k;
-  if (max_pairs64 == 0ull || max_pairs64 > kMaxI32) {
+  const uint64_t raw_pairs64 = static_cast<uint64_t>(cfg.num_tokens) * cfg.top_k;
+  if (raw_pairs64 == 0ull || raw_pairs64 > kMaxI32) {
     throw std::invalid_argument("MoePlan: num_tokens * top_k exceeds INT32_MAX");
   }
-  const uint32_t max_pairs = static_cast<uint32_t>(max_pairs64);
+  const uint32_t raw_pairs = static_cast<uint32_t>(raw_pairs64);
+  if (cfg.max_local_pairs > raw_pairs) {
+    throw std::invalid_argument("MoePlan: max_local_pairs exceeds num_tokens * top_k");
+  }
+  const uint32_t max_pairs = (cfg.max_local_pairs > 0u) ? cfg.max_local_pairs : raw_pairs;
   const uint32_t max_groups = max_pairs;
 
   const uint32_t i_pad = align_up_u32(cfg.inter_dim, 64u);
@@ -726,62 +736,13 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       };
       // Multi-tile virtual-tile splitting runs in SLM for local_e <= 512; for local_e > 512
       // vtile_assign falls back to <= 1 tile per active expert (zero-overflow only if P <= tile_m).
-      // Under EP sharding (local_e < num_experts), sizing V_max for 100% of global T*K pairs
-      // landing on a single rank wastes 60%-86% of emitted Static-CQ tiles on empty skipped slots.
-      // Model the hottest synchronizing rank with systematic routing share
-      //   p_hot = min(1.0, rho / P),   rho = max(1.0, eff.ep_load_imbalance)
-      // (rho = 1.0 reduces to i.i.d. uniform routing; rho >= P reduces to exact zero-overflow
-      // V_worst), and add the exact hypergeometric-sum newsvendor tail z_opt * sigma_hot where
-      //   P(max_r L_r > P_budget) <= c_skip / (c_skip + c_ovf)
-      // computed directly from (HardwareSpec x MoeKernelEfficiency) with exact pigeonhole
-      // clamping [ceil(max_pairs / P), max_pairs]. Hardware-predicated Phase 3 VPU fallback
-      // (`mme_zero_overflow = false`) guarantees zero-drop exactness even above p_hot.
-      uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
-      bool ep_tightened = false;
-      if (local_e <= 512u && local_e < cfg.num_experts) {
-        const double e_tot = static_cast<double>(cfg.num_experts);
-        const double e_loc = static_cast<double>(local_e);
-        const double ep_ranks = e_tot / e_loc;
-        const double rho = std::max(1.0, eff.ep_load_imbalance);
-        const double p_hot = std::min(1.0, (e_loc * rho) / e_tot);
-        const double mu_hot = static_cast<double>(max_pairs) * p_hot;
-        const double k_d = static_cast<double>(cfg.top_k);
-        const double var_hot =
-            (e_tot > 1.0)
-                ? (mu_hot * (1.0 - p_hot) * ((e_tot - k_d) / (e_tot - 1.0)))
-                : 0.0;
-        const double sigma_hot = std::sqrt(std::max(0.0, var_hot));
-
-        const MoeAlgorithmWork work =
-            compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
-        const MoeEffectiveHardware eh =
-            derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, /*weights_in_sram=*/true);
-        const double c_skip = std::max(1e-9, eff.mme_per_chunk_overhead_sec / 16.0);
-        const double m_d = static_cast<double>(mme_cap);
-        const double t_vpu_tile = std::max(
-            work.expert_weight_bytes / eh.hbm_eff_bytes_per_sec,
-            (m_d * work.per_pair_flops) / eh.vpu_eff_flops_per_sec);
-        const double geom_eff = std::min(1.0, m_d / eh.mme_native_m);
-        const double t_mme_tile = std::max(
-            work.expert_weight_elems / eh.mme_weight_elems_per_sec,
-            (m_d * work.per_pair_flops) / (eh.mme_peak_flops_per_sec * geom_eff));
-        const double c_ovf = std::max(c_skip, t_vpu_tile - t_mme_tile);
-        // Union-bound per-rank tail probability across `ep_ranks` synchronized EP ranks.
-        const double q_rank = (c_skip / (c_skip + c_ovf)) / std::max(1.0, ep_ranks);
-        const double z_opt = standard_normal_ppf(1.0 - q_rank);
-        const double pigeonhole_min = std::ceil(static_cast<double>(max_pairs) / ep_ranks);
-        const double p_budget_d = std::ceil(std::max(pigeonhole_min, mu_hot + z_opt * sigma_hot));
-        const uint32_t p_budget = static_cast<uint32_t>(
-            std::min<double>(static_cast<double>(max_pairs), std::max(1.0, p_budget_d)));
-        const uint32_t k_loc = std::min(local_e, p_budget);
-        const uint32_t v_ep = k_loc + (p_budget - k_loc) / mme_cap;
-        if (v_ep < v_worst) {
-          v_need = v_ep;
-          ep_tightened = true;
-        }
-      }
+      // Size V_max strictly from the exact mathematical pigeonhole bound `v_worst` on
+      // `max_pairs` (which equals the caller's exact `max_local_pairs` after EP AllToAllV
+      // dispatch, or `num_tokens * top_k` when unbounded) — zero routing-distribution guesses,
+      // zero empirical skew constants, and zero Phase 3 VPU overflow cliff whenever `v_worst`
+      // fits inside the hardware Static-CQ descriptor budget `calc_max_v`.
+      const uint32_t v_need = (local_e <= 512u) ? v_worst : k_act;
       const bool can_be_zero =
-          !ep_tightened &&
           (local_e <= 512u || max_pairs <= mme_cap) && (v_need <= calc_max_v(base_ops_zero));
       if (can_be_zero) {
         mme_num_tiles = std::max(1u, v_need);
@@ -832,7 +793,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
       const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
       auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, mme_zero_overflow,
-                                      /*split_sram=*/false, max_pairs, max_groups,
+                                      /*split_sram=*/false, raw_pairs, max_pairs, max_groups,
                                       i_pad, h_pad, mme_cap, B, w13g, w2g);
       if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps) {
         if (!found_budget) {
@@ -854,7 +815,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
         const uint32_t w13g = uses_fp8_mme ? std::min(c.w13g, B) : 0u;
         const uint32_t w2g = uses_fp8_mme ? std::min(c.w2g, B) : 0u;
         auto sc = build_hybrid_schedule(cfg, local_e, mme_num_tiles, mme_zero_overflow,
-                                        /*split_sram=*/true, max_pairs, max_groups,
+                                        /*split_sram=*/true, raw_pairs, max_pairs, max_groups,
                                         i_pad, h_pad, mme_cap, B, w13g, w2g);
         if (sc.est_tpc_ops <= kMaxGraphTpcOps && sc.est_mme_ops <= kMaxGraphMmeOps &&
             sc.layout.sram_bytes <= sram_capacity_bytes) {
@@ -939,7 +900,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
   p.h_pad = h_pad;
 
   if (resolved == MoeExecMode::VpuStreaming) {
-    const auto vpu = build_vpu_layout(cfg, local_e, max_pairs, max_groups, i_pad, h_pad);
+    const auto vpu = build_vpu_layout(cfg, local_e, raw_pairs, max_pairs, max_groups, i_pad, h_pad);
     p.scratch_elems = vpu.scratch_elems;
     p.uses_slm_grouping = vpu.uses_slm;
     p.layout = vpu.layout;

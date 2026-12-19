@@ -98,16 +98,18 @@ gaudirt::ops::MoeConfig to_cpp_moe_config(const grt_moe_config_t& c) {
 
 extern "C" {
 
-int32_t grt_moe_plan_compute(const grt_moe_config_t* cfg,
-                             size_t sram_capacity_bytes,
-                             grt_moe_plan_info_t* out_plan) {
+int32_t grt_moe_plan_compute_v2(const grt_moe_config_t* cfg,
+                                uint32_t max_local_pairs,
+                                size_t sram_capacity_bytes,
+                                grt_moe_plan_info_t* out_plan) {
   set_plan_err("");
   if (!cfg || !out_plan) {
-    set_plan_err("grt_moe_plan_compute: null argument");
+    set_plan_err("grt_moe_plan_compute_v2: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const auto mcfg = to_cpp_moe_config(*cfg);
+    auto mcfg = to_cpp_moe_config(*cfg);
+    mcfg.max_local_pairs = max_local_pairs;
     const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram_capacity_bytes);
     out_plan->resolved_mode = static_cast<uint32_t>(plan.resolved_mode);
     out_plan->local_experts = plan.local_experts;
@@ -133,6 +135,12 @@ int32_t grt_moe_plan_compute(const grt_moe_config_t* cfg,
     set_plan_err(e.what());
     return GRT_ERR_RUNTIME;
   }
+}
+
+int32_t grt_moe_plan_compute(const grt_moe_config_t* cfg,
+                             size_t sram_capacity_bytes,
+                             grt_moe_plan_info_t* out_plan) {
+  return grt_moe_plan_compute_v2(cfg, /*max_local_pairs=*/0u, sram_capacity_bytes, out_plan);
 }
 
 uint32_t grt_kv_format_data_dim0(uint32_t kv_format, uint32_t head_dim) {

@@ -1319,4 +1319,151 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
   });
 }
 
+void moe_ep_dispatch_plan(Stream& stream, KernelCache& cache,
+                          AddrRef topk_ids,
+                          AddrRef send_meta,
+                          AddrRef tok_rank_slot,
+                          uint32_t num_tokens, uint32_t top_k,
+                          uint32_t num_experts, uint32_t ep_size) {
+  if (num_tokens > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("moe_ep_dispatch_plan: num_tokens exceeds INT32_MAX");
+  }
+  if (top_k == 0u || top_k > 64u) {
+    throw std::invalid_argument("moe_ep_dispatch_plan: top_k must be in [1, 64]");
+  }
+  if (ep_size == 0u || ep_size > 64u) {
+    throw std::invalid_argument("moe_ep_dispatch_plan: ep_size must be in [1, 64]");
+  }
+  if (num_experts == 0u || num_experts > 2048u || (num_experts % ep_size) != 0u) {
+    throw std::invalid_argument(
+        "moe_ep_dispatch_plan: num_experts must be in [1, 2048] and divisible by ep_size");
+  }
+  if (!has_addr(send_meta)) {
+    throw std::invalid_argument("moe_ep_dispatch_plan: null send_meta");
+  }
+  if (num_tokens > 0u && (!has_addr(topk_ids) || !has_addr(tok_rank_slot))) {
+    throw std::invalid_argument("moe_ep_dispatch_plan: null topk_ids or tok_rank_slot");
+  }
+
+  const uint32_t local_experts = num_experts / ep_size;
+  const uint32_t recip_q20 = ((1u << 20) + local_experts - 1u) / local_experts;
+  const TpcKernel& kern = cache.load_aot("moe/moe_ep_dispatch_plan_i32");
+  TpcLaunchParams lp{};
+  lp.grid = {1u, 1u, 1u, 1u, 1u};
+  lp.box = {1u, 1u, 1u, 1u, 1u};
+  lp.srfs = {
+      SrfArg(num_tokens),
+      SrfArg(num_experts),
+      SrfArg(ep_size),
+      SrfArg(local_experts),
+      SrfArg(recip_q20),
+  };
+  const TensorDesc ids_desc = (num_tokens > 0u)
+      ? TensorDesc::read(topk_ids, DType::INT32, {top_k, num_tokens})
+      : TensorDesc::read(send_meta, DType::INT32, {top_k, 1u}).with_accessed_bytes(0ull);
+  const TensorDesc slot_desc = (num_tokens > 0u)
+      ? TensorDesc::write(tok_rank_slot, DType::INT32, {ep_size, num_tokens})
+      : TensorDesc::write(send_meta, DType::INT32, {ep_size, 1u}).with_accessed_bytes(0ull);
+  stream.tpc(kern,
+             {ids_desc,
+              TensorDesc::write(send_meta, DType::INT32, {ep_size, 3u}),
+              slot_desc},
+             lp);
+}
+
+void moe_ep_dispatch_pack(Stream& stream, KernelCache& cache,
+                          AddrRef x_bf16,
+                          AddrRef topk_ids, AddrRef topk_weights,
+                          AddrRef send_meta, AddrRef tok_rank_slot,
+                          AddrRef packed_x, AddrRef packed_ids, AddrRef packed_weights,
+                          uint32_t num_tokens, uint32_t hidden_dim, uint32_t top_k,
+                          uint32_t total_sent, uint32_t num_experts, uint32_t ep_size) {
+  check_tpc_dim_i32(hidden_dim, "moe_ep_dispatch_pack", "hidden_dim");
+  if (num_tokens > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+      total_sent > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("moe_ep_dispatch_pack: token count exceeds INT32_MAX");
+  }
+  if (top_k == 0u || top_k > 64u) {
+    throw std::invalid_argument("moe_ep_dispatch_pack: top_k must be in [1, 64]");
+  }
+  if (ep_size == 0u || ep_size > 64u) {
+    throw std::invalid_argument("moe_ep_dispatch_pack: ep_size must be in [1, 64]");
+  }
+  if (num_experts == 0u || num_experts > 2048u || (num_experts % ep_size) != 0u) {
+    throw std::invalid_argument(
+        "moe_ep_dispatch_pack: num_experts must be in [1, 2048] and divisible by ep_size");
+  }
+  if (num_tokens == 0u || total_sent == 0u) {
+    return;
+  }
+  if (!has_addr(x_bf16) || !has_addr(topk_ids) || !has_addr(topk_weights) ||
+      !has_addr(send_meta) || !has_addr(tok_rank_slot) ||
+      !has_addr(packed_x) || !has_addr(packed_ids) || !has_addr(packed_weights)) {
+    throw std::invalid_argument("moe_ep_dispatch_pack: null device address");
+  }
+
+  const uint32_t local_experts = num_experts / ep_size;
+  const TpcKernel& kern = cache.load_aot("moe/moe_ep_dispatch_pack_bf16");
+  TpcLaunchParams lp = make_row_launch(num_tokens);
+  lp.srfs = {
+      SrfArg(ep_size),
+      SrfArg(local_experts),
+  };
+  stream.tpc(kern,
+             {TensorDesc::read(x_bf16, DType::BF16, {hidden_dim, num_tokens})
+                  .with_dynamic_unknown_bytes(),
+              TensorDesc::read(topk_ids, DType::INT32, {top_k, num_tokens}),
+              TensorDesc::read(topk_weights, DType::FP32, {top_k, num_tokens}),
+              TensorDesc::read(send_meta, DType::INT32, {ep_size, 3u}),
+              TensorDesc::read(tok_rank_slot, DType::INT32, {ep_size, num_tokens}),
+              TensorDesc::write(packed_x, DType::BF16, {hidden_dim, total_sent}),
+              TensorDesc::write(packed_ids, DType::INT32, {top_k, total_sent}),
+              TensorDesc::write(packed_weights, DType::FP32, {top_k, total_sent})},
+             lp);
+}
+
+void moe_ep_combine_unpack(Stream& stream, KernelCache& cache,
+                           AddrRef sent_out,
+                           AddrRef send_meta, AddrRef tok_rank_slot,
+                           AddrRef out_bf16,
+                           uint32_t num_tokens, uint32_t hidden_dim,
+                           uint32_t total_sent, uint32_t ep_size) {
+  check_tpc_dim_i32(hidden_dim, "moe_ep_combine_unpack", "hidden_dim");
+  if (num_tokens > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+      total_sent > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument("moe_ep_combine_unpack: token count exceeds INT32_MAX");
+  }
+  if (ep_size == 0u || ep_size > 64u) {
+    throw std::invalid_argument("moe_ep_combine_unpack: ep_size must be in [1, 64]");
+  }
+  if (num_tokens == 0u) {
+    return;
+  }
+  if (!has_addr(send_meta) || !has_addr(tok_rank_slot) || !has_addr(out_bf16)) {
+    throw std::invalid_argument("moe_ep_combine_unpack: null device address");
+  }
+  if (total_sent > 0u && !has_addr(sent_out)) {
+    throw std::invalid_argument("moe_ep_combine_unpack: null sent_out");
+  }
+
+  const uint32_t n_hb = div_ceil(hidden_dim, 256u);
+  const uint32_t hb_per_tile = (num_tokens >= kNumTpcCores) ? n_hb : 1u;
+  const uint32_t n_hb_tiles = div_ceil(n_hb, hb_per_tile);
+  const TpcKernel& kern = cache.load_aot("moe/moe_ep_combine_unpack_bf16");
+  TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, num_tokens);
+  lp.srfs = {
+      SrfArg(hb_per_tile),
+      SrfArg(ep_size),
+  };
+  const TensorDesc sent_desc = (total_sent > 0u)
+      ? TensorDesc::read(sent_out, DType::BF16, {hidden_dim, total_sent})
+      : TensorDesc::read(out_bf16, DType::BF16, {hidden_dim, 1u}).with_accessed_bytes(0ull);
+  stream.tpc(kern,
+             {sent_desc,
+              TensorDesc::read(send_meta, DType::INT32, {ep_size, 3u}),
+              TensorDesc::read(tok_rank_slot, DType::INT32, {ep_size, num_tokens}),
+              TensorDesc::write(out_bf16, DType::BF16, {hidden_dim, num_tokens})},
+             lp);
+}
+
 }  // namespace gaudirt::ops

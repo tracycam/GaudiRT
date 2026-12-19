@@ -616,6 +616,19 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
                            AddrRef s_nk = AddrRef{}, AddrRef s_kn = AddrRef{},
                            uint32_t block_k = 32u);
 
+// Pure on-device OCP UE8M0 block-FP8 -> channel-scaled Gaudi2 IEEE-143 FP8 weight packer
+// (zero D2H, zero CPU loop, zero H2D; exact power-of-2 channel scale <= 240.0):
+//   src_fp8   : [N, K] UINT8 (OCP float8_e4m3fn raw bits, including finite e=15)
+//   scale_u8  : [ceil(N/block_n), ceil(K/block_k)] UINT8 (UE8M0 raw exponent bytes)
+//   dst_fp8   : [N, K] UINT8 (Gaudi2 IEEE-143 FP8; must not alias src_fp8)
+//   channel   : [N] FP32 (output power-of-2 channel scales; 1.0f for all-zero rows)
+// Supported block_k: 16, 32, 64, or any positive multiple of 128; block_n >= 1.
+void pack_ue8m0_linear_fp8(Stream& stream, KernelCache& cache,
+                           AddrRef src_fp8, AddrRef scale_u8,
+                           AddrRef dst_fp8, AddrRef channel_f32,
+                           uint32_t N, uint32_t K,
+                           uint32_t block_n, uint32_t block_k);
+
 // Exact Block-FP8 W8A8 Linear GEMM (block_k == 128, arbitrary block_n >= 1):
 //   out = X @ (W_fp8 * W_scale)^T + [bias] + [residual]
 // Canonical row-major PyTorch <-> FCD-first GaudiRT layouts:
@@ -1269,6 +1282,47 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                AddrRef w2, AddrRef w2_scale,
                AddrRef residual, AddrRef out,
                AddrRef hbm_workspace = AddrRef{});
+
+// Generic EP deduplicated token-dispatch & combine primitives (model-agnostic, zero-drop).
+//   moe_ep_dispatch_plan:
+//     topk_ids      : [num_tokens, top_k] INT32 (global expert IDs in [0, num_experts) or <0 pad)
+//     send_meta     : [3, ep_size] INT32 (row 0 = tok_counts, row 1 = pair_counts, row 2 = tok_offsets)
+//     tok_rank_slot : [num_tokens, ep_size] INT32 (rank-local slot >= 0 or -1)
+void moe_ep_dispatch_plan(Stream& stream, KernelCache& cache,
+                          AddrRef topk_ids,
+                          AddrRef send_meta,
+                          AddrRef tok_rank_slot,
+                          uint32_t num_tokens, uint32_t top_k,
+                          uint32_t num_experts, uint32_t ep_size);
+
+//   moe_ep_dispatch_pack:
+//     x_bf16         : [num_tokens, hidden_dim] BF16
+//     topk_ids       : [num_tokens, top_k] INT32
+//     topk_weights   : [num_tokens, top_k] FP32
+//     send_meta      : [3, ep_size] INT32
+//     tok_rank_slot  : [num_tokens, ep_size] INT32
+//     packed_x       : [total_sent, hidden_dim] BF16
+//     packed_ids     : [total_sent, top_k] INT32 (remapped local [0, local_experts) or -1)
+//     packed_weights : [total_sent, top_k] FP32 (0.0f for foreign slots)
+void moe_ep_dispatch_pack(Stream& stream, KernelCache& cache,
+                          AddrRef x_bf16,
+                          AddrRef topk_ids, AddrRef topk_weights,
+                          AddrRef send_meta, AddrRef tok_rank_slot,
+                          AddrRef packed_x, AddrRef packed_ids, AddrRef packed_weights,
+                          uint32_t num_tokens, uint32_t hidden_dim, uint32_t top_k,
+                          uint32_t total_sent, uint32_t num_experts, uint32_t ep_size);
+
+//   moe_ep_combine_unpack:
+//     sent_out      : [total_sent, hidden_dim] BF16 (returned from EP AllToAllV combine)
+//     send_meta     : [3, ep_size] INT32
+//     tok_rank_slot : [num_tokens, ep_size] INT32
+//     out_bf16      : [num_tokens, hidden_dim] BF16 (FP32-accumulated sum across routed ranks)
+void moe_ep_combine_unpack(Stream& stream, KernelCache& cache,
+                           AddrRef sent_out,
+                           AddrRef send_meta, AddrRef tok_rank_slot,
+                           AddrRef out_bf16,
+                           uint32_t num_tokens, uint32_t hidden_dim,
+                           uint32_t total_sent, uint32_t ep_size);
 
 // =============================================================================
 // Stage 2.5b: True In-Place Causal Conv1d (Prefill + Decode Update)

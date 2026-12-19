@@ -883,20 +883,28 @@ void test_attention_and_argmax_plan() {
       mxl.num_tokens = 256u;
       const auto mxl256 = MoePlan::plan(mxl);
       CHECK(mxl256.resolved_mode == MoeExecMode::HybridMme && mxl256.uses_split_sram &&
-                !mxl256.mme_zero_overflow && mxl256.mme_num_tiles < 80u &&
+                mxl256.mme_zero_overflow &&
                 mxl256.sram_workspace_bytes <= 48ull * 1024 * 1024,
-            "MXFP4 large-expert EP8 T=256 uses tight local V_max (<80 vs 141 global) + Phase 3 safety");
+            "MXFP4 large-expert EP8 T=256 uses distribution-free exact zero-overflow V_worst");
       CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::HybridMme,
             "MXFP4 large-expert T=256 (0M SRAM) selects HybridMme even under pure-HBM roofline");
       for (uint32_t t_pf : {4096u, 8192u, 32768u}) {
         mxl.num_tokens = t_pf;
+        mxl.max_local_pairs = 0u;
         const auto p_pf = MoePlan::plan(mxl);
-        CHECK(p_pf.resolved_mode == MoeExecMode::HybridMme && p_pf.uses_split_sram &&
-                  !p_pf.mme_zero_overflow &&
-                  p_pf.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
-                  p_pf.mme_num_tiles <= (t_pf >= 32768u ? 220u : 120u),
-              "MXFP4 large-expert EP8 prefill T=4K/8K/32K stays in 48M Split-SRAM with tight local V_max");
+        CHECK(p_pf.resolved_mode == MoeExecMode::HybridMme &&
+                  (t_pf >= 32768u || (p_pf.uses_split_sram &&
+                                      p_pf.sram_workspace_bytes <= 48ull * 1024 * 1024)),
+              "MXFP4 large-expert EP8 unbounded prefill selects HybridMme (T=4K/8K Split-SRAM)");
+        // With exact EP AllToAllV local pair count (~T*K/8), even T=32K stays zero-overflow in 48M Split-SRAM!
+        mxl.max_local_pairs = (t_pf * mxl.top_k) / 8u;
+        const auto p_ep = MoePlan::plan(mxl);
+        CHECK(p_ep.resolved_mode == MoeExecMode::HybridMme && p_ep.uses_split_sram &&
+                  p_ep.mme_zero_overflow &&
+                  p_ep.sram_workspace_bytes <= 48ull * 1024 * 1024,
+              "MXFP4 large-expert EP8 prefill with exact max_local_pairs stays zero-overflow in 48M Split-SRAM");
       }
+      mxl.max_local_pairs = 0u;
 
       mx.num_tokens = 256;
       const auto mx256 = MoePlan::plan(mx);
@@ -1041,28 +1049,31 @@ void test_attention_and_argmax_plan() {
       CHECK(p_ep_tiny.mme_num_tiles == 1u && p_ep_tiny.mme_zero_overflow,
             "EP=8 T=1 K=1 respects pigeonhole floor (V_max=1, zero_overflow=true)");
 
-      // Monotonicity of physical ep_load_imbalance (rho):
-      //   rho = 1.0 (i.i.d. uniform) < rho = 2.0 (default skewed LLM) < rho = EP (zero-overflow V_worst).
+      // Exact deterministic max_local_pairs (e.g., post-AllToAllV EP token dispatch):
+      // T_recv = 21512 deduplicated tokens, K = 8, exact N_local = 32768 local pairs ->
+      // V_worst = 32 + (32768 - 32)/256 = 159 tiles with mme_zero_overflow = true, ZERO guesswork!
       MoeConfig ep_pf{};
-      ep_pf.num_tokens = 32768u;
+      ep_pf.num_tokens = 21512u;
       ep_pf.hidden_dim = 5120u;
       ep_pf.inter_dim = 1536u;
       ep_pf.num_experts = 256u;
+      ep_pf.local_begin = 0u;
       ep_pf.local_experts = 32u;
       ep_pf.top_k = 8u;
       ep_pf.quant_mode = MoeQuantMode::BlockFP8_128;
       ep_pf.exec_mode = MoeExecMode::HybridMme;
-      MoeKernelEfficiency eff_unif{}, eff_def{}, eff_worst{};
-      eff_unif.ep_load_imbalance = 1.0;
-      eff_def.ep_load_imbalance = 2.0;
-      eff_worst.ep_load_imbalance = 8.0;
-      const auto p_unif = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_unif);
-      const auto p_def = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_def);
-      const auto p_worst = MoePlan::plan(ep_pf, HardwareSpec::gaudi2(), eff_worst);
-      CHECK(!p_unif.mme_zero_overflow && !p_def.mme_zero_overflow && p_worst.mme_zero_overflow &&
-                p_unif.mme_num_tiles < p_def.mme_num_tiles &&
-                p_def.mme_num_tiles < p_worst.mme_num_tiles,
-            "EP tile budget scales monotonically with physical ep_load_imbalance (1.0 < 2.0 < EP=zero-overflow)");
+      ep_pf.mme_capacity = 256u;
+      const auto p_unbounded = MoePlan::plan(ep_pf);
+      ep_pf.max_local_pairs = 32768u;
+      const auto p_exact = MoePlan::plan(ep_pf);
+      CHECK(p_unbounded.mme_zero_overflow && p_exact.mme_zero_overflow &&
+                p_exact.mme_num_tiles == 32u + (32768u - 32u) / 256u &&
+                p_exact.mme_num_tiles < p_unbounded.mme_num_tiles,
+            "Exact max_local_pairs yields tight zero-overflow pigeonhole V_worst (159 tiles)");
+      MoeConfig ep_bad = ep_pf;
+      ep_bad.max_local_pairs = ep_bad.num_tokens * ep_bad.top_k + 1u;
+      CHECK(expect_throws([&] { (void)MoePlan::plan(ep_bad); }),
+            "Reject max_local_pairs > num_tokens * top_k");
     }
 
     // Same-slot residual/out offset check: UBSan-safe across INT64_MIN / INT64_MAX!
