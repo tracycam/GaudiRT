@@ -86,17 +86,22 @@ struct CommStats {
 //   - Unified 5-primitive engine: all_reduce, reduce_scatter, all_gather, all_to_all,
 //     and broadcast.
 //
-// Zero-staging memory addressing contract (zero hidden staging copies on any path):
-//   - Small Compute collectives (<= 64 KiB BF16 AllReduce & <= 64 KiB Broadcast) execute
+// Memory addressing contract:
+//   - Small Compute collectives (<= 256 KiB BF16 AllReduce & <= 256 KiB Broadcast) execute
 //     via pre-registered 1-RTT Direct-Inbox hardware rings and accept ANY valid HBM address
 //     (Eager, fixed-addr GraphExec, or hot-patched PatchSlot) without registration or OOB.
-//   - Large direct peer-to-peer RDMA collectives (> 64 KiB or comm.stream()) write directly
-//     into each peer's `recv` HBM address with zero copies:
-//       * Pre-registered buffers (`register_buffer()`) resolve peer VAs in O(1) with 0 OOB
-//         and are required for > 64 KiB hot-patched `PatchSlot` GraphExec replay.
-//       * Unregistered Eager or fixed-address GraphExec buffers resolve peer `recv` VAs
-//         automatically via a sub-microsecond same-node shared-memory exchange (cached on
-//         first launch for fixed-address GraphExec so subsequent replays incur 0 OOB).
+//   - Pre-registered buffers (`register_buffer()`) resolve peer VAs in O(1) with 0 OOB and
+//     run zero-copy direct peer-to-peer RDMA; required for > 256 KiB hot-patched `PatchSlot`
+//     GraphExec replay.
+//   - Unregistered synchronous Eager collectives on Compute streams (`all_reduce`,
+//     `reduce_scatter`, `all_gather`, `all_to_all`, `broadcast`, `all_gather_v`,
+//     `reduce_scatter_v`) execute via a fixed pre-registered double-buffered channel
+//     (allocated & peer-VA-exchanged once at `Comm::create()`), overlapping NIC RDMA with
+//     Compute EDMA with zero host VA-exchange spin-barriers, zero per-call registration,
+//     and full support for 0-byte IDLE ranks.
+//   - Unregistered `comm.stream()` / `*_async` / `all_to_all_v` / fixed-address GraphExec
+//     buffers resolve peer `recv` VAs automatically via a sub-microsecond same-node
+//     shared-memory exchange (cached on first launch for fixed-address GraphExec).
 //   - Registered buffers MUST remain allocated and registered until all in-flight
 //     collectives referencing them complete. unregister_buffer() drains pending comm
 //     work before removing the mapping.

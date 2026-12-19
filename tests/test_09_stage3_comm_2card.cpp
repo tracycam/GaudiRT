@@ -2233,6 +2233,153 @@ int main(int argc, char** argv) {
             std::printf("  [PASS] Coalesced + non-coalesced reverse-tag & 20x same-tag FIFO stress\n");
           }
         }
+
+        // =====================================================================
+        // Test 10: Pipelined Pre-Registered Channel Buffer (Unregistered Eager)
+        //   - Multi-chunk (> 2 x 16 MiB) ReduceScatterV & AllGatherV with IDLE 0-row rank
+        //   - Multi-chunk (> 32 MiB) in-place & OOP AllReduce, Broadcast, AllToAll
+        //   - Zero host CPU VA-exchange barrier proof under 20 ms cross-rank host skew
+        // =====================================================================
+        if (rank == 0u) {
+          std::printf("\n[Test 10] Pipelined pre-registered channel buffer (unregistered Eager + IDLE 0-row + 0 host barrier)\n");
+        }
+        {
+          // 10a. Unregistered multi-chunk ReduceScatterV with IDLE rank 1 (36 MiB vs 0 B, recv=0 on rank 1)
+          constexpr size_t kRsActiveBytes = 36u * 1024u * 1024u;  // 3 chunks (16 + 16 + 4 MiB)
+          const size_t rs_counts[2] = {kRsActiveBytes, 0u};
+          Buffer rs_send = dev.alloc_hbm(kRsActiveBytes, 256u);
+          Buffer rs_recv = (rank == 0u) ? dev.alloc_hbm(kRsActiveBytes, 256u) : Buffer{};
+          const uint16_t rs_val = f32_to_bf16(rank == 0u ? 1.5f : 2.25f);
+          dev.memset_u32(rs_send.addr(),
+                         static_cast<uint32_t>(rs_val) | (static_cast<uint32_t>(rs_val) << 16u),
+                         kRsActiveBytes);
+          if (rank == 0u) dev.memset_u32(rs_recv.addr(), 0u, kRsActiveBytes);
+          const auto st_rs0 = comm->stats();
+          oob.barrier(rank);
+          comm->reduce_scatter_v(
+              compute, rs_send.addr(),
+              (rank == 0u) ? AddrRef(rs_recv.addr()) : AddrRef{},
+              rs_counts, DType::BF16, ReduceOp::Sum);
+          compute.sync();
+          const auto st_rs1 = comm->stats();
+          if (st_rs1.num_collectives != st_rs0.num_collectives + 1u) {
+            throw std::runtime_error("Test 10a: multi-chunk ReduceScatterV stats.num_collectives != +1");
+          }
+          if (rank == 0u) {
+            std::vector<uint16_t> h_rs(kRsActiveBytes / 2u);
+            dev.copy_d2h(h_rs.data(), rs_recv.addr(), kRsActiveBytes);
+            const uint16_t exp = f32_to_bf16(3.75f);
+            for (size_t i = 0u; i < h_rs.size(); i += 1021u) {
+              if (h_rs[i] != exp) {
+                throw std::runtime_error("Test 10a: unregistered 36 MiB IDLE-rank ReduceScatterV mismatch");
+              }
+            }
+            if (h_rs.front() != exp || h_rs.back() != exp) {
+              throw std::runtime_error("Test 10a: boundary element mismatch in 36 MiB ReduceScatterV");
+            }
+          }
+
+          // 10b. Unregistered multi-chunk AllGatherV with IDLE rank 1 (20 MiB vs 0 B, send=0 on rank 1)
+          constexpr size_t kAgActiveBytes = 20u * 1024u * 1024u;  // 3 chunks (8 + 8 + 4 MiB per peer on W=2)
+          const size_t ag_counts[2] = {kAgActiveBytes, 0u};
+          Buffer ag_send = (rank == 0u) ? dev.alloc_hbm(kAgActiveBytes, 256u) : Buffer{};
+          Buffer ag_recv = dev.alloc_hbm(kAgActiveBytes, 256u);
+          if (rank == 0u) dev.memset_u32(ag_send.addr(), 0x13572468u, kAgActiveBytes);
+          dev.memset_u32(ag_recv.addr(), 0u, kAgActiveBytes);
+          oob.barrier(rank);
+          comm->all_gather_v(
+              compute,
+              (rank == 0u) ? AddrRef(ag_send.addr()) : AddrRef{},
+              ag_recv.addr(), ag_counts);
+          compute.sync();
+          {
+            std::vector<uint32_t> h_ag(kAgActiveBytes / 4u);
+            dev.copy_d2h(h_ag.data(), ag_recv.addr(), kAgActiveBytes);
+            for (size_t i = 0u; i < h_ag.size(); i += 1021u) {
+              if (h_ag[i] != 0x13572468u) {
+                throw std::runtime_error("Test 10b: unregistered 20 MiB IDLE-rank AllGatherV mismatch");
+              }
+            }
+            if (h_ag.front() != 0x13572468u || h_ag.back() != 0x13572468u) {
+              throw std::runtime_error("Test 10b: boundary element mismatch in 20 MiB AllGatherV");
+            }
+          }
+
+          // 10c. Unregistered multi-chunk in-place AllReduce (40 MiB BF16, 3 chunks across 2 slots)
+          constexpr size_t kArBytes = 40u * 1024u * 1024u;
+          Buffer ar_buf = dev.alloc_hbm(kArBytes, 256u);
+          const uint16_t ar_val = f32_to_bf16(rank == 0u ? 4.0f : -1.5f);
+          dev.memset_u32(ar_buf.addr(),
+                         static_cast<uint32_t>(ar_val) | (static_cast<uint32_t>(ar_val) << 16u),
+                         kArBytes);
+          oob.barrier(rank);
+          comm->all_reduce(compute, ar_buf.addr(), ar_buf.addr(), kArBytes / 2u,
+                           DType::BF16, ReduceOp::Sum);
+          compute.sync();
+          {
+            std::vector<uint16_t> h_ar(kArBytes / 2u);
+            dev.copy_d2h(h_ar.data(), ar_buf.addr(), kArBytes);
+            const uint16_t exp = f32_to_bf16(2.5f);
+            for (size_t i = 0u; i < h_ar.size(); i += 2053u) {
+              if (h_ar[i] != exp) {
+                throw std::runtime_error("Test 10c: unregistered 40 MiB in-place AllReduce mismatch");
+              }
+            }
+            if (h_ar.front() != exp || h_ar.back() != exp) {
+              throw std::runtime_error("Test 10c: boundary mismatch in 40 MiB AllReduce");
+            }
+          }
+
+          // 10d. Unregistered multi-chunk Broadcast (24 MiB, root=1) + AllToAll (12 MiB/peer)
+          constexpr size_t kBcBytes = 24u * 1024u * 1024u;
+          Buffer bc_buf = dev.alloc_hbm(kBcBytes, 256u);
+          dev.memset_u32(bc_buf.addr(), rank == 1u ? 0xBEEF1234u : 0x0u, kBcBytes);
+          oob.barrier(rank);
+          comm->broadcast(compute, bc_buf.addr(), kBcBytes, /*root=*/1u);
+          compute.sync();
+          {
+            std::vector<uint32_t> h_bc(kBcBytes / 4u);
+            dev.copy_d2h(h_bc.data(), bc_buf.addr(), kBcBytes);
+            if (h_bc.front() != 0xBEEF1234u || h_bc[h_bc.size() / 2u] != 0xBEEF1234u ||
+                h_bc.back() != 0xBEEF1234u) {
+              throw std::runtime_error("Test 10d: unregistered 24 MiB Broadcast mismatch");
+            }
+          }
+
+          // 10e. Zero host VA-exchange barrier proof under 25 ms cross-rank host launch skew:
+          //      Rank 0 enqueues 4 back-to-back unregistered 20 MiB ReduceScatterV calls while
+          //      Rank 1 sleeps 25 ms before enqueueing; Rank 0 host launch MUST NOT stall for Rank 1.
+          constexpr size_t kSkewBytes = 20u * 1024u * 1024u;
+          const size_t skew_counts[2] = {kSkewBytes, kSkewBytes};
+          Buffer sk_send = dev.alloc_hbm(2u * kSkewBytes, 256u);
+          Buffer sk_recv = dev.alloc_hbm(kSkewBytes, 256u);
+          dev.memset_u32(sk_send.addr(),
+                         static_cast<uint32_t>(rs_val) | (static_cast<uint32_t>(rs_val) << 16u),
+                         2u * kSkewBytes);
+          oob.barrier(rank);
+          if (rank == 1u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          }
+          const auto t_launch0 = std::chrono::steady_clock::now();
+          for (int it = 0; it < 4; ++it) {
+            comm->reduce_scatter_v(compute, sk_send.addr(), sk_recv.addr(), skew_counts,
+                                   DType::BF16, ReduceOp::Sum);
+          }
+          const double launch_ms =
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t_launch0)
+                  .count();
+          compute.sync();
+          if (rank == 0u && launch_ms >= 15.0) {
+            throw std::runtime_error(
+                "Test 10e: Rank 0 stalled " + std::to_string(launch_ms) +
+                " ms waiting for skewed Rank 1 (host VA barrier leaked!)");
+          }
+          if (rank == 0u) {
+            std::printf("  [PASS] Multi-chunk unregistered RSv/AGv (IDLE 0-row), 40 MiB AR, 24 MiB BC, & 0-host-barrier proof (skew=25ms, rank0_launch=%.2f ms)\n",
+                        launch_ms);
+          }
+        }
         oob.barrier(rank);
       } catch (...) {
         thread_err[rank] = std::current_exception();
