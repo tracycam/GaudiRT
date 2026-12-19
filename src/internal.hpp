@@ -947,6 +947,8 @@ struct GraphExec::Impl {
   size_t promoted_ephemeral_count = 0;
   size_t promoted_hbm_bytes_saved = 0;
   size_t promoted_peak_sram_bytes = 0;
+  size_t fused_tpc_clusters = 0;
+  size_t fused_tpc_ops_eliminated = 0;
   detail::HwWorkMetrics work{};
   detail::PatchedWorkPlan patched_work{};
 

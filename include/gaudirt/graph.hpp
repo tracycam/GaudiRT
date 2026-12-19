@@ -108,6 +108,11 @@ struct TpcLaunchParams {
   // explicit compute TPC core sub-range [lo, hi) (default {0, 24} = all 24 cores).
   PredicateRef predicate{};
   CoreRange core_range{};
+
+  // Optional opaque producer-layer IR metadata attached during Graph capture
+  // (e.g., L1 CodegenKernelSpec for whole-graph VLIW fusion in Graph::compile()).
+  // Ignored by L0 execution when no Graph fusion pass consumes it.
+  std::shared_ptr<const void> fusion_meta;
 };
 
 // 2D strided copy descriptor for 5xEDMA compute engines (HBM <-> SRAM, HBM <-> HBM, SRAM <-> SRAM).
@@ -194,6 +199,8 @@ class GraphExec {
   size_t promoted_ephemeral_count() const;
   size_t promoted_hbm_bytes_saved() const;
   size_t promoted_peak_sram_bytes() const;
+  size_t fused_tpc_clusters() const;
+  size_t fused_tpc_ops_eliminated() const;
   bool has_patches() const;
   explicit operator bool() const;
 
@@ -286,5 +293,63 @@ class Graph {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+namespace graph_pass {
+
+// Pure-L0 read-only op footprint passed to optional upper-layer Graph TPC fusion passes.
+// Keeps L0 (libgaudirt) 100% independent of L1 ops / VLIW codegen.
+struct GraphOpFootprint {
+  struct Span {
+    uint64_t lo = 0;
+    uint64_t hi = 0;  // half-open [lo, hi)
+    bool is_patched = false;
+    bool is_dense_write = false;
+  };
+  uint64_t op_index = 0;
+  bool is_comm = false;
+  bool is_barrier = false;
+  bool is_predicated = false;
+  std::vector<Span> reads;
+  std::vector<Span> writes;
+};
+
+struct GraphTpcFusionOp {
+  size_t tpc_index = 0;
+  uint64_t op_index = 0;
+  std::shared_ptr<const void> fusion_meta;
+  std::vector<TensorDesc> tensors;
+  std::vector<SrfArg> srfs;
+  bool has_predicate = false;
+  bool full_cores = true;
+  bool small_vlm = false;
+  bool invalidate_caches = true;
+};
+
+struct GraphEphemeralWindow {
+  uint64_t hbm_addr = 0;
+  size_t bytes = 0;
+  uint64_t op_begin = 0;
+  uint64_t op_end = 0;
+};
+
+struct GraphTpcFusionReplacement {
+  std::vector<size_t> member_tpc_indices;  // >= 2 distinct indices in seg_tpc_ops
+  uint64_t anchor_op_index = 0;            // op_index of one member where fused op runs
+  std::shared_ptr<TpcKernel> kernel;
+  std::vector<TensorDesc> tensors;
+  TpcLaunchParams launch_params;
+};
+
+using GraphTpcFusionPassFn = std::vector<GraphTpcFusionReplacement>(*)(
+    const Device& dev,
+    const std::vector<GraphTpcFusionOp>& seg_tpc_ops,
+    const std::vector<GraphOpFootprint>& all_graph_ops,
+    const std::vector<GraphEphemeralWindow>& ephemerals);
+
+// Register an optional L1 Graph TPC fusion pass invoked during Graph::compile()
+// immediately before Ephemeral HBM -> SRAM promotion.
+void register_graph_tpc_fusion_pass(GraphTpcFusionPassFn fn) noexcept;
+
+}  // namespace graph_pass
 
 }  // namespace gaudirt

@@ -30,6 +30,7 @@
 #include "gaudirt/ops/linear_attn_plan.hpp"
 #include "gaudirt/ops/moe_plan.hpp"
 #include "addr_overlap.hpp"
+#include "graph_vliw_fusion.hpp"
 #include "moe_residual.hpp"
 #include "indexing_plan.hpp"
 #include "streaming_plan.hpp"
@@ -2615,6 +2616,286 @@ void test_vliw_vlm_row_caching() {
   }
 }
 
+void test_graph_vliw_fusion_planner() {
+  std::printf("[15] Graph::compile() whole-graph VLIW TPC fusion planner (pure-host)...\n");
+  using gaudirt::graph_pass::GraphEphemeralWindow;
+  using gaudirt::graph_pass::GraphOpFootprint;
+  using gaudirt::graph_pass::GraphTpcFusionOp;
+
+  auto vliw_ok = [](const CodegenKernelSpec& spec) -> bool {
+    try {
+      const auto bin = compile_codegen_vliw(spec);
+      return !bin.empty() && (bin.size() % 32u) == 0u;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+
+  auto make_td = [](uint64_t addr, DType dt, Access acc, std::initializer_list<uint32_t> shape) {
+    TensorDesc td{};
+    td.addr = AddrRef{addr};
+    td.dtype = dt;
+    td.access = acc;
+    td.ndims = static_cast<uint32_t>(shape.size());
+    uint32_t st = 1u;
+    uint32_t d = 0u;
+    for (uint32_t s : shape) {
+      td.dims[d] = s;
+      td.strides[d] = st;
+      st *= s;
+      ++d;
+    }
+    return td;
+  };
+
+  auto make_fp = [](uint64_t op_idx, const std::vector<TensorDesc>& ts) {
+    GraphOpFootprint fp{};
+    fp.op_index = op_idx;
+    for (const auto& td : ts) {
+      const uint64_t lo = td.addr.addr;
+      const uint64_t hi = lo + graph_fusion_detail::tensor_byte_span(td);
+      if (td.access == Access::Read || td.access == Access::ReadWrite) {
+        fp.reads.push_back(GraphOpFootprint::Span{lo, hi, false, false});
+      }
+      if (td.access == Access::Write || td.access == Access::ReadWrite) {
+        fp.writes.push_back(GraphOpFootprint::Span{lo, hi, false, true});
+      }
+    }
+    return fp;
+  };
+
+  auto make_meta = [](const CodegenKernelSpec& spec, uint32_t rows, uint32_t cols,
+                      std::vector<float> srfs) {
+    auto m = std::make_shared<VliwFusionMeta>();
+    m->spec = std::make_shared<CodegenKernelSpec>(spec);
+    m->rows = rows;
+    m->cols = cols;
+    m->srf_f32 = std::move(srfs);
+    m->contiguous_only = true;
+    return m;
+  };
+
+  // Build canonical specs: Add, SwiGLU, FusedAddRMSNorm, FP8RowQuant.
+  PointwiseBuilder pb_add("t_add");
+  {
+    Val a = pb_add.input(DType::BF16), b = pb_add.input(DType::BF16);
+    pb_add.output(pb_add.add(a, b), DType::BF16);
+  }
+  const auto spec_add = pb_add.build();
+
+  PointwiseBuilder pb_silu("t_silu");
+  {
+    Val a = pb_silu.input(DType::BF16);
+    pb_silu.output(pb_silu.silu(a), DType::BF16);
+  }
+  const auto spec_silu = pb_silu.build();
+
+  PointwiseBuilder pb_swiglu("t_swiglu");
+  {
+    auto [g, u] = pb_swiglu.input_split_pair(DType::BF16);
+    pb_swiglu.output(pb_swiglu.mul(pb_swiglu.silu(g), u), DType::BF16);
+  }
+  const auto spec_swiglu = pb_swiglu.build();
+
+  RowReduceBuilder rb_farn("t_fused_add_rms");
+  {
+    Val x = rb_farn.input(DType::BF16), r = rb_farn.input(DType::BF16);
+    Val g = rb_farn.input(DType::BF16, Broadcast::ColVec);
+    Val eps = rb_farn.scalar_f32(), woff = rb_farn.scalar_f32();
+    Val s = rb_farn.cast(rb_farn.add(x, r), DType::BF16);
+    Val irms = rb_farn.rsqrt(rb_farn.add(rb_farn.mul(rb_farn.reduce_sum_sq(s), rb_farn.inv_cols()), eps));
+    rb_farn.output_2d(s, DType::BF16);
+    rb_farn.output_2d(rb_farn.mul(rb_farn.mul(s, irms), rb_farn.add(g, woff)), DType::BF16);
+  }
+  const auto spec_farn = rb_farn.build();
+
+  RowReduceBuilder rb_q("t_fp8_quant");
+  {
+    Val x = rb_q.input(DType::BF16);
+    Val fmax = rb_q.scalar_f32(), inv_fmax = rb_q.scalar_f32();
+    Val amax = rb_q.reduce_absmax(x);
+    Val sc = rb_q.max(rb_q.mul(amax, inv_fmax), rb_q.constant(1e-30f));
+    rb_q.output_2d(rb_q.clamp(rb_q.mul(x, rb_q.rcp(sc)), rb_q.neg(fmax), fmax), DType::FP8_143);
+    rb_q.output_row_scalar(sc, DType::FP32);
+  }
+  const auto spec_q = rb_q.build();
+
+  constexpr uint32_t R = 4u, C = 512u;
+  constexpr uint64_t kBuf = 0x100000ull;
+
+  // (a) Pointwise + Pointwise with dead ephemeral intermediate -> 1 op, dead buf pruned!
+  {
+    const std::vector<TensorDesc> t0{
+        make_td(kBuf, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x10000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x20000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t1{
+        make_td(kBuf + 0x20000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x30000, DType::BF16, Access::Write, {C, R})};
+    std::vector<GraphTpcFusionOp> ops(2);
+    ops[0] = {0u, 0u, make_meta(spec_add, R, C, {}), t0, {}, false, true, false, true};
+    ops[1] = {1u, 1u, make_meta(spec_silu, R, C, {}), t1, {}, false, true, false, true};
+    std::vector<GraphOpFootprint> fps{make_fp(0u, t0), make_fp(1u, t1)};
+    std::vector<GraphEphemeralWindow> eph{{kBuf + 0x20000, R * C * 2u, 0u, 2u}};
+    auto plans = plan_graph_tpc_fusions(ops, fps, eph, vliw_ok);
+    CHECK(plans.size() == 1u && plans[0].member_tpc_indices.size() == 2u &&
+              plans[0].spec.kind == CodegenKind::Pointwise &&
+              plans[0].spec.num_inputs == 2u && plans[0].spec.num_outputs == 1u,
+          "Add + SiLU fuses to 1 Pointwise kernel and prunes dead ephemeral intermediate");
+  }
+
+  // (b) SwiGLU (SplitPair, Pointwise) + FP8RowQuant (RowReduce):
+  //     - At R=4, C=512 (pw_cores=16 > rr_cores=4): Parallelism Conservation rejects collapse!
+  //     - At R=24, C=512 (pw_cores=24 == rr_cores=24): fuses to 1 VLM RowReduce kernel!
+  {
+    const std::vector<TensorDesc> t0_small{
+        make_td(kBuf, DType::BF16, Access::Read, {2u * C, R}),
+        make_td(kBuf + 0x20000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t1_small{
+        make_td(kBuf + 0x20000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x30000, DType::FP8_143, Access::Write, {C, R}),
+        make_td(kBuf + 0x40000, DType::FP32, Access::Write, {64u, R})};
+    std::vector<GraphTpcFusionOp> ops_small(2);
+    ops_small[0] = {0u, 10u, make_meta(spec_swiglu, R, C, {}), t0_small, {}, false, true, false, true};
+    ops_small[1] = {1u, 11u, make_meta(spec_q, R, C, {240.0f, 1.0f / 240.0f}), t1_small,
+                    {SrfArg::f32(240.0f), SrfArg::f32(1.0f / 240.0f)}, false, true, false, true};
+    std::vector<GraphOpFootprint> fps_small{make_fp(10u, t0_small), make_fp(11u, t1_small)};
+    std::vector<GraphEphemeralWindow> eph_small{{kBuf + 0x20000, R * C * 2u, 10u, 12u}};
+    auto plans_small = plan_graph_tpc_fusions(ops_small, fps_small, eph_small, vliw_ok);
+    CHECK(plans_small.empty(),
+          "Parallelism conservation blocks Pointwise+RowReduce collapse when rows<24 & cols>128");
+
+    constexpr uint32_t R24 = 24u;
+    const std::vector<TensorDesc> t0{
+        make_td(kBuf, DType::BF16, Access::Read, {2u * C, R24}),
+        make_td(kBuf + 0x40000, DType::BF16, Access::Write, {C, R24})};
+    const std::vector<TensorDesc> t1{
+        make_td(kBuf + 0x40000, DType::BF16, Access::Read, {C, R24}),
+        make_td(kBuf + 0x80000, DType::FP8_143, Access::Write, {C, R24}),
+        make_td(kBuf + 0xC0000, DType::FP32, Access::Write, {64u, R24})};
+    std::vector<GraphTpcFusionOp> ops(2);
+    ops[0] = {0u, 10u, make_meta(spec_swiglu, R24, C, {}), t0, {}, false, true, false, true};
+    ops[1] = {1u, 11u, make_meta(spec_q, R24, C, {240.0f, 1.0f / 240.0f}), t1,
+              {SrfArg::f32(240.0f), SrfArg::f32(1.0f / 240.0f)}, false, true, false, true};
+    std::vector<GraphOpFootprint> fps{make_fp(10u, t0), make_fp(11u, t1)};
+    std::vector<GraphEphemeralWindow> eph{{kBuf + 0x40000, R24 * C * 2u, 10u, 12u}};
+    auto plans = plan_graph_tpc_fusions(ops, fps, eph, vliw_ok);
+    CHECK(plans.size() == 1u && plans[0].spec.kind == CodegenKind::RowReduce &&
+              plans[0].spec.num_inputs == 1u && plans[0].spec.num_outputs == 2u &&
+              plans[0].tensors[2].dims[0] == 64u && plans[0].tensors[2].dims[1] == R24,
+          "SwiGLU + FP8RowQuant fuses at rows>=24 preserving full 24-core occupancy & {64, R} desc");
+  }
+
+  // (c) FusedAddRMSNorm (in-place residual_out == residual) + FP8RowQuant (2-stage RowReduce!).
+  //     Also verify live norm_out is KEPT when a later op reads it!
+  {
+    const std::vector<TensorDesc> t0{
+        make_td(kBuf, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x10000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x20000, DType::BF16, Access::Read, {C}),
+        make_td(kBuf + 0x10000, DType::BF16, Access::ReadWrite, {C, R}),  // in-place residual!
+        make_td(kBuf + 0x30000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t1{
+        make_td(kBuf + 0x30000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x40000, DType::FP8_143, Access::Write, {C, R}),
+        make_td(kBuf + 0x50000, DType::FP32, Access::Write, {1u, R})};
+    std::vector<GraphTpcFusionOp> ops(2);
+    ops[0] = {0u, 20u, make_meta(spec_farn, R, C, {1e-6f, 0.0f}), t0,
+              {SrfArg::f32(1e-6f), SrfArg::f32(0.0f)}, false, true, false, true};
+    ops[1] = {1u, 21u, make_meta(spec_q, R, C, {240.0f, 1.0f / 240.0f}), t1,
+              {SrfArg::f32(240.0f), SrfArg::f32(1.0f / 240.0f)}, false, true, false, true};
+    // Case c1: norm_out is ephemeral and unread after op 21 -> 3 outputs (res_out, q, sc).
+    std::vector<GraphOpFootprint> fps_dead{make_fp(20u, t0), make_fp(21u, t1)};
+    std::vector<GraphEphemeralWindow> eph{{kBuf + 0x30000, R * C * 2u, 20u, 22u}};
+    auto plans_dead = plan_graph_tpc_fusions(ops, fps_dead, eph, vliw_ok);
+    CHECK(plans_dead.size() == 1u && plans_dead[0].spec.num_inputs == 3u &&
+              plans_dead[0].spec.num_outputs == 3u &&
+              plans_dead[0].tensors[3].access == Access::ReadWrite,
+          "In-place FusedAddRMSNorm + FP8RowQuant fuses to 1 2-stage VLM kernel (3 outputs)");
+
+    // Case c2: a later op 25 reads norm_out (still live inside [20, 26)) -> norm_out MUST be retained!
+    GraphOpFootprint later{};
+    later.op_index = 25u;
+    later.reads.push_back(GraphOpFootprint::Span{kBuf + 0x30000, kBuf + 0x30000 + R * C * 2u, false, false});
+    std::vector<GraphOpFootprint> fps_live{make_fp(20u, t0), make_fp(21u, t1), later};
+    std::vector<GraphEphemeralWindow> eph_live{{kBuf + 0x30000, R * C * 2u, 20u, 26u}};
+    auto plans_live = plan_graph_tpc_fusions(ops, fps_live, eph_live, vliw_ok);
+    CHECK(plans_live.size() == 1u && plans_live[0].spec.num_outputs == 4u,
+          "Live downstream reader retains norm_out while still fusing producer+consumer");
+
+    // Case c3: multi-layer caching-allocator HBM reuse + later-layer patched KV read!
+    //   - Same HBM address reused in Layer 1 [120, 122) must NOT block Layer 0 [20, 22) fusion!
+    //   - Patched read at op 30 (>= w.op_end=22) must NOT prevent dead-ephemeral pruning!
+    //   - Patched read at op 22 INSIDE [20, 24) MUST fail-closed and retain norm_out!
+    std::vector<GraphEphemeralWindow> eph_reused{
+        {kBuf + 0x30000, R * C * 2u, 20u, 22u},
+        {kBuf + 0x30000, R * C * 2u, 120u, 122u},
+        {kBuf + 0x10000, R * C * 2u, 100u, 125u},
+    };
+    GraphOpFootprint patched_after{};
+    patched_after.op_index = 30u;
+    patched_after.reads.push_back(GraphOpFootprint::Span{0ull, 0ull, true, false});
+    std::vector<GraphOpFootprint> fps_reused{make_fp(20u, t0), make_fp(21u, t1), patched_after};
+    auto plans_reused = plan_graph_tpc_fusions(ops, fps_reused, eph_reused, vliw_ok);
+    CHECK(plans_reused.size() == 1u && plans_reused[0].spec.num_outputs == 3u,
+          "Multi-layer reused HBM windows + post-free patched KV op still fuse and prune dead mid");
+
+    std::vector<GraphEphemeralWindow> eph_wide{{kBuf + 0x30000, R * C * 2u, 20u, 25u}};
+    GraphOpFootprint patched_inside{};
+    patched_inside.op_index = 22u;
+    patched_inside.reads.push_back(GraphOpFootprint::Span{0ull, 0ull, true, false});
+    std::vector<GraphOpFootprint> fps_patched_in{make_fp(20u, t0), make_fp(21u, t1), patched_inside};
+    auto plans_patched_in = plan_graph_tpc_fusions(ops, fps_patched_in, eph_wide, vliw_ok);
+    CHECK(plans_patched_in.size() == 1u && plans_patched_in[0].spec.num_outputs == 4u,
+          "Patched read strictly inside ephemeral lifetime fail-closes and retains output");
+  }
+
+  // (d) Fail-closed guards: intervening Barrier blocks fusion; >2 dependent reductions rejected.
+  {
+    const std::vector<TensorDesc> t0{
+        make_td(kBuf, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x10000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x20000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t1{
+        make_td(kBuf + 0x20000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x30000, DType::BF16, Access::Write, {C, R})};
+    std::vector<GraphTpcFusionOp> ops(2);
+    ops[0] = {0u, 0u, make_meta(spec_add, R, C, {}), t0, {}, false, true, false, true};
+    ops[1] = {1u, 2u, make_meta(spec_silu, R, C, {}), t1, {}, false, true, false, true};
+    GraphOpFootprint bar{};
+    bar.op_index = 1u;
+    bar.is_barrier = true;
+    std::vector<GraphOpFootprint> fps{make_fp(0u, t0), bar, make_fp(2u, t1)};
+    auto plans = plan_graph_tpc_fusions(ops, fps, {}, vliw_ok);
+    CHECK(plans.empty(), "Intervening Barrier strictly blocks illegal cross-barrier fusion");
+
+    // 3 chained dependent reductions (> kCodegenMaxReduceStages=2): only first 2 fuse!
+    RowReduceBuilder rb_r1("t_r1");
+    {
+      Val x = rb_r1.input(DType::BF16);
+      rb_r1.output_2d(rb_r1.sub(x, rb_r1.reduce_max(x)), DType::BF16);
+    }
+    const auto spec_r1 = rb_r1.build();
+    const std::vector<TensorDesc> r0{
+        make_td(kBuf, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x10000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> r1{
+        make_td(kBuf + 0x10000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x20000, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> r2{
+        make_td(kBuf + 0x20000, DType::BF16, Access::Read, {C, R}),
+        make_td(kBuf + 0x30000, DType::BF16, Access::Write, {C, R})};
+    std::vector<GraphTpcFusionOp> rops(3);
+    rops[0] = {0u, 0u, make_meta(spec_r1, R, C, {}), r0, {}, false, true, false, true};
+    rops[1] = {1u, 1u, make_meta(spec_r1, R, C, {}), r1, {}, false, true, false, true};
+    rops[2] = {2u, 2u, make_meta(spec_r1, R, C, {}), r2, {}, false, true, false, true};
+    std::vector<GraphOpFootprint> rfps{make_fp(0u, r0), make_fp(1u, r1), make_fp(2u, r2)};
+    auto rplans = plan_graph_tpc_fusions(rops, rfps, {}, vliw_ok);
+    CHECK(rplans.size() == 1u && rplans[0].member_tpc_indices.size() == 2u,
+          "3 chained dependent RowReduces cap cleanly at 2 stages without throwing");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2633,6 +2914,7 @@ int main() {
   test_fp8_linear_plan();
   test_kv_format_helpers();
   test_vliw_vlm_row_caching();
+  test_graph_vliw_fusion_planner();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

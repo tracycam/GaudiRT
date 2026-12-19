@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "comm/comm_protocol.hpp"
@@ -101,6 +103,7 @@ size_t align_up(size_t v, size_t align) {
 // Helpers
 // -----------------------------------------------------------------------------
 std::atomic<uint64_t> g_next_graph_id{1};
+std::atomic<graph_pass::GraphTpcFusionPassFn> g_tpc_fusion_pass{nullptr};
 
 // -----------------------------------------------------------------------------
 // ECB & QMAN Binary Emitters
@@ -4594,7 +4597,275 @@ detail::SramPromotionPlan apply_sram_promotion(
   return plan;
 }
 
+struct GraphFusionApplyResult {
+  size_t fused_clusters = 0;
+  size_t ops_eliminated = 0;
+};
+
+std::vector<graph_pass::GraphOpFootprint> build_graph_op_footprints(
+    const std::vector<RecordedSegment>& segs) {
+  std::vector<graph_pass::GraphOpFootprint> out;
+  auto push_span = [](std::vector<graph_pass::GraphOpFootprint::Span>& dst,
+                      const AddrRef& ref, size_t span_bytes, bool dense_write = false) {
+    if (span_bytes == 0u) return;
+    if (ref.is_patched()) {
+      dst.push_back(graph_pass::GraphOpFootprint::Span{0ull, 0ull, true, false});
+      return;
+    }
+    const uint64_t lo = ref.addr;
+    const uint64_t hi = (lo <= std::numeric_limits<uint64_t>::max() - span_bytes)
+                            ? (lo + span_bytes)
+                            : std::numeric_limits<uint64_t>::max();
+    dst.push_back(graph_pass::GraphOpFootprint::Span{lo, hi, false, dense_write});
+  };
+
+  for (const auto& seg : segs) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
+      for (const auto& p : seg.prog_ops) {
+        graph_pass::GraphOpFootprint fp{};
+        fp.op_index = p.op_index;
+        if (p.kind == ProgOpRef::Kind::Barrier) {
+          fp.is_barrier = true;
+        } else if (p.kind == ProgOpRef::Kind::Mme) {
+          const auto& rec = seg.mme_ops[p.start_idx];
+          push_span(fp.reads, rec.addr_a, rec.a_span_bytes);
+          push_span(fp.reads, rec.addr_b, rec.b_span_bytes);
+          if (rec.accumulate) push_span(fp.reads, rec.addr_c, rec.c_span_bytes);
+          const bool dense_c = !rec.accumulate && rec.hbm_valid &&
+                               rec.c_bytes == static_cast<uint64_t>(rec.c_span_bytes);
+          push_span(fp.writes, rec.addr_c, rec.c_span_bytes, dense_c);
+        } else if (p.kind == ProgOpRef::Kind::Tpc) {
+          const auto& rec = seg.tpc_ops[p.start_idx];
+          for (const auto& td : rec.tensors) {
+            const size_t sp = detail::validate_tpc_tensor_desc(td);
+            if (td.access == Access::Read || td.access == Access::ReadWrite) {
+              push_span(fp.reads, td.addr, sp);
+            }
+            if (td.access == Access::Write || td.access == Access::ReadWrite) {
+              const auto opr = make_tpc_promote_operand(td, /*is_predicated=*/false);
+              push_span(fp.writes, td.addr, sp, opr.is_dense_init);
+            }
+          }
+        } else if (p.kind == ProgOpRef::Kind::Edma) {
+          for (uint16_t k = 0u; k < p.count; ++k) {
+            const auto& rk = seg.edma_ops[p.start_idx + k];
+            const bool dyn = (rk.edma_bytes_patch_id != 0u);
+            const size_t s_sp = dyn ? static_cast<size_t>(rk.edma_bytes_max)
+                                    : detail::edma_op_src_span(rk.plan);
+            const size_t d_sp = dyn ? static_cast<size_t>(rk.edma_bytes_max)
+                                    : detail::edma_op_dst_span(rk.plan);
+            const bool dense_dst =
+                !dyn && (!rk.plan.is_2d || rk.plan.rows <= 1u ||
+                         rk.plan.dst_stride == rk.plan.row_bytes);
+            push_span(fp.reads, rk.plan.src, s_sp);
+            push_span(fp.writes, rk.plan.dst, d_sp, dense_dst);
+          }
+        }
+        out.push_back(std::move(fp));
+      }
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
+      for (const auto& rec : seg.static_pred_ops) {
+        graph_pass::GraphOpFootprint fp{};
+        fp.op_index = rec.op_index;
+        fp.is_predicated = rec.predicate.active();
+        if (rec.predicate.active()) {
+          push_span(fp.reads, rec.predicate.line, detail::kPredicateLineBytes);
+        }
+        if (rec.is_mme) {
+          const GemmResolvedLayout lay = resolve_gemm_layout(rec.gemm_params);
+          push_span(fp.reads, rec.gemm_params.addr_a, lay.a_span_bytes);
+          push_span(fp.reads, rec.gemm_params.addr_b, lay.b_span_bytes);
+          if (rec.gemm_params.accumulate) {
+            push_span(fp.reads, rec.gemm_params.addr_c, lay.c_span_bytes);
+          }
+          push_span(fp.writes, rec.gemm_params.addr_c, lay.c_span_bytes, /*dense_write=*/false);
+        } else {
+          for (const auto& td : rec.tpc_tensors) {
+            const size_t sp = detail::validate_tpc_tensor_desc(td);
+            if (td.access == Access::Read || td.access == Access::ReadWrite) {
+              push_span(fp.reads, td.addr, sp);
+            }
+            if (td.access == Access::Write || td.access == Access::ReadWrite) {
+              push_span(fp.writes, td.addr, sp, /*dense_write=*/false);
+            }
+          }
+        }
+        out.push_back(std::move(fp));
+      }
+    } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
+      graph_pass::GraphOpFootprint fp{};
+      fp.op_index = seg.comm_op_index;
+      fp.is_comm = true;
+      if (seg.comm_step.send_bytes > 0u) {
+        push_span(fp.reads, seg.comm_step.send, seg.comm_step.send_bytes);
+      }
+      if (seg.comm_step.recv_bytes > 0u) {
+        const bool dense_recv = !is_variable_comm_op(seg.comm_step.kind) &&
+                                (seg.comm_step.comm_slice_patch_id == 0u);
+        push_span(fp.writes, seg.comm_step.recv, seg.comm_step.recv_bytes, dense_recv);
+      }
+      out.push_back(std::move(fp));
+    }
+  }
+  return out;
+}
+
+GraphFusionApplyResult apply_graph_tpc_fusion(
+    const Device& dev,
+    graph_pass::GraphTpcFusionPassFn pass_fn,
+    std::vector<RecordedSegment>& segs,
+    const std::vector<detail::EphemeralCandidate>& candidates,
+    std::vector<std::shared_ptr<Buffer>>& extra_kernel_refs) {
+  GraphFusionApplyResult total{};
+  if (!pass_fn) return total;
+
+  bool any_meta = false;
+  for (const auto& seg : segs) {
+    if (seg.kind != RecordedSegment::Kind::Compute) continue;
+    size_t meta_cnt = 0u;
+    for (const auto& rec : seg.tpc_ops) {
+      if (rec.params.fusion_meta) {
+        if (++meta_cnt >= 2u) {
+          any_meta = true;
+          break;
+        }
+      }
+    }
+    if (any_meta) break;
+  }
+  if (!any_meta) return total;
+
+  std::vector<graph_pass::GraphEphemeralWindow> eph_wins;
+  eph_wins.reserve(candidates.size());
+  for (const auto& c : candidates) {
+    eph_wins.push_back(graph_pass::GraphEphemeralWindow{c.hbm_addr, c.bytes, c.op_begin, c.op_end});
+  }
+
+  for (auto& seg : segs) {
+    if (seg.kind != RecordedSegment::Kind::Compute || seg.tpc_ops.size() < 2u) continue;
+    std::vector<graph_pass::GraphTpcFusionOp> seg_ops;
+    seg_ops.reserve(seg.tpc_ops.size());
+    size_t meta_cnt = 0u;
+    for (const auto& p : seg.prog_ops) {
+      if (p.kind != ProgOpRef::Kind::Tpc) continue;
+      const auto& rec = seg.tpc_ops[p.start_idx];
+      if (rec.params.fusion_meta) ++meta_cnt;
+      graph_pass::GraphTpcFusionOp gop{};
+      gop.tpc_index = p.start_idx;
+      gop.op_index = p.op_index;
+      gop.fusion_meta = rec.params.fusion_meta;
+      gop.tensors = rec.tensors;
+      gop.srfs = rec.params.srfs;
+      gop.has_predicate = rec.params.predicate.active();
+      gop.full_cores = (rec.params.core_range.lo == 0u &&
+                        rec.params.core_range.hi == detail::kStaticNumTpcCores);
+      gop.small_vlm = rec.params.small_vlm;
+      gop.invalidate_caches = rec.params.invalidate_caches;
+      seg_ops.push_back(std::move(gop));
+    }
+    if (meta_cnt < 2u) continue;
+
+    // Build fresh whole-graph footprints reflecting any fusions applied in earlier segments.
+    const auto all_ops = build_graph_op_footprints(segs);
+    auto replacements = pass_fn(dev, seg_ops, all_ops, eph_wins);
+    if (replacements.empty()) continue;
+
+    // Validate replacement integrity fail-closed before mutating segment.
+    std::vector<uint8_t> member_used(seg.tpc_ops.size(), 0u);
+    std::unordered_map<uint64_t, size_t> anchor_to_rep;
+    bool valid = true;
+    for (size_t ri = 0u; ri < replacements.size() && valid; ++ri) {
+      const auto& rep = replacements[ri];
+      if (rep.member_tpc_indices.size() < 2u || !rep.kernel || !(*rep.kernel) || rep.tensors.empty()) {
+        valid = false;
+        break;
+      }
+      if (TpcKernelAccess::device_uid(*rep.kernel) != dev.impl().device_uid) {
+        valid = false;
+        break;
+      }
+      bool anchor_in_members = false;
+      for (size_t tidx : rep.member_tpc_indices) {
+        if (tidx >= seg.tpc_ops.size() || member_used[tidx]) {
+          valid = false;
+          break;
+        }
+        member_used[tidx] = 1u;
+      }
+      for (const auto& p : seg.prog_ops) {
+        if (p.kind == ProgOpRef::Kind::Tpc && p.op_index == rep.anchor_op_index) {
+          for (size_t tidx : rep.member_tpc_indices) {
+            if (tidx == p.start_idx) anchor_in_members = true;
+          }
+          break;
+        }
+      }
+      if (!anchor_in_members || anchor_to_rep.count(rep.anchor_op_index)) {
+        valid = false;
+        break;
+      }
+      anchor_to_rep[rep.anchor_op_index] = ri;
+    }
+    if (!valid) continue;
+
+    std::vector<TpcOpRec> new_tpc_ops;
+    new_tpc_ops.reserve(seg.tpc_ops.size());
+    std::vector<ProgOpRef> new_prog_ops;
+    new_prog_ops.reserve(seg.prog_ops.size());
+
+    for (const auto& p : seg.prog_ops) {
+      if (p.kind != ProgOpRef::Kind::Tpc) {
+        new_prog_ops.push_back(p);
+        continue;
+      }
+      if (!member_used[p.start_idx]) {
+        ProgOpRef np = p;
+        np.start_idx = static_cast<uint32_t>(new_tpc_ops.size());
+        new_tpc_ops.push_back(std::move(seg.tpc_ops[p.start_idx]));
+        new_prog_ops.push_back(np);
+        continue;
+      }
+      auto it = anchor_to_rep.find(p.op_index);
+      if (it == anchor_to_rep.end()) {
+        continue;  // Non-anchor fused member dropped.
+      }
+      auto& rep = replacements[it->second];
+      auto code_buf = TpcKernelAccess::code_buf(*rep.kernel);
+      if (!code_buf) continue;
+      extra_kernel_refs.push_back(code_buf);
+
+      TpcOpRec fused{};
+      fused.kernel_addr = code_buf->dev_addr;
+      fused.tensors = std::move(rep.tensors);
+      fused.params = std::move(rep.launch_params);
+      fused.params.fusion_meta.reset();
+
+      ProgOpRef np{};
+      np.kind = ProgOpRef::Kind::Tpc;
+      np.start_idx = static_cast<uint32_t>(new_tpc_ops.size());
+      np.count = 1u;
+      np.op_index = rep.anchor_op_index;
+      new_tpc_ops.push_back(std::move(fused));
+      new_prog_ops.push_back(np);
+
+      total.fused_clusters += 1u;
+      total.ops_eliminated += (rep.member_tpc_indices.size() - 1u);
+    }
+
+    seg.tpc_ops = std::move(new_tpc_ops);
+    seg.prog_ops = std::move(new_prog_ops);
+    replay_compute_segment_hazard(seg);
+  }
+  return total;
+}
+
 }  // namespace
+
+namespace graph_pass {
+void register_graph_tpc_fusion_pass(GraphTpcFusionPassFn fn) noexcept {
+  g_tpc_fusion_pass.store(fn, std::memory_order_release);
+}
+}  // namespace graph_pass
 
 GraphExec Graph::compile(const Device& dev) const {
   if (empty()) {
@@ -4627,13 +4898,36 @@ GraphExec Graph::compile(const Device& dev) const {
       !impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty();
   const bool has_trailing_static_pred = !impl_->static_pred_ops.empty();
 
-  // Optional graph-level Ephemeral HBM -> 48 MiB SRAM promotion pass (zero cost when
-  // no ephemeral candidates were marked; strictly const-safe via local working segments).
-  std::vector<RecordedSegment> promoted_segs;
+  // Optional Pass 1 (VLIW TPC Fusion) + Pass 2 (Ephemeral HBM -> 48 MiB SRAM Promotion).
+  // Strictly const-safe via local working segments; zero overhead when neither pass activates.
+  const graph_pass::GraphTpcFusionPassFn fusion_fn =
+      g_tpc_fusion_pass.load(std::memory_order_acquire);
+  const char* disable_fusion_env = std::getenv("GAUDIRT_DISABLE_GRAPH_FUSION");
+  const bool fusion_enabled =
+      (fusion_fn != nullptr) && !(disable_fusion_env && disable_fusion_env[0] == '1');
+  const bool may_fuse = fusion_enabled && [&]() {
+    auto has_two = [](const std::vector<TpcOpRec>& ops) {
+      size_t n = 0u;
+      for (const auto& r : ops) {
+        if (r.params.fusion_meta && ++n >= 2u) return true;
+      }
+      return false;
+    };
+    if (has_trailing_compute && has_two(impl_->tpc_ops)) return true;
+    for (const auto& s : impl_->sealed_segments) {
+      if (s.kind == RecordedSegment::Kind::Compute && has_two(s.tpc_ops)) return true;
+    }
+    return false;
+  }();
+  const bool may_promote = !impl_->ephemeral_candidates.empty() && dev.props().sram_size > 0u;
+
+  std::vector<RecordedSegment> working_segs;
+  std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;
+  GraphFusionApplyResult fusion_res{};
   detail::SramPromotionPlan promo_plan{};
-  bool use_promoted_segs = false;
-  if (!impl_->ephemeral_candidates.empty() && dev.props().sram_size > 0u) {
-    promoted_segs = impl_->sealed_segments;
+  bool use_working_segs = false;
+  if (may_fuse || may_promote) {
+    working_segs = impl_->sealed_segments;
     if (has_trailing_compute) {
       RecordedSegment seg{};
       seg.kind = RecordedSegment::Kind::Compute;
@@ -4642,41 +4936,62 @@ GraphExec Graph::compile(const Device& dev) const {
       seg.edma_ops = impl_->edma_ops;
       seg.prog_ops = impl_->prog_ops;
       seg.hazard = impl_->hazard;
-      promoted_segs.push_back(std::move(seg));
+      working_segs.push_back(std::move(seg));
     } else if (has_trailing_static_pred) {
       RecordedSegment seg{};
       seg.kind = RecordedSegment::Kind::StaticPredCompute;
       seg.static_pred_ops = impl_->static_pred_ops;
-      promoted_segs.push_back(std::move(seg));
+      working_segs.push_back(std::move(seg));
     }
-    promo_plan = apply_sram_promotion(
-        promoted_segs, impl_->ephemeral_candidates,
-        dev.props().sram_base, dev.props().sram_size,
-        impl_->graph_disjoint_pairs,
-        impl_->patch_initially_bound, impl_->patch_initial_bases);
-    if (!promo_plan.promoted.empty()) {
-      use_promoted_segs = true;
+    if (may_fuse) {
+      fusion_res = apply_graph_tpc_fusion(
+          dev, fusion_fn, working_segs, impl_->ephemeral_candidates, extra_kernel_refs);
+    }
+    if (may_promote) {
+      promo_plan = apply_sram_promotion(
+          working_segs, impl_->ephemeral_candidates,
+          dev.props().sram_base, dev.props().sram_size,
+          impl_->graph_disjoint_pairs,
+          impl_->patch_initially_bound, impl_->patch_initial_bases);
+    }
+    if (fusion_res.fused_clusters > 0u || !promo_plan.promoted.empty()) {
+      use_working_segs = true;
     } else {
-      promoted_segs.clear();
+      working_segs.clear();
+      extra_kernel_refs.clear();
     }
   }
 
+  std::vector<std::shared_ptr<Buffer>> merged_kernel_refs;
+  const std::vector<std::shared_ptr<Buffer>>& eff_kernel_refs = [&]()
+      -> const std::vector<std::shared_ptr<Buffer>>& {
+    if (extra_kernel_refs.empty()) return impl_->kernel_refs;
+    merged_kernel_refs.reserve(impl_->kernel_refs.size() + extra_kernel_refs.size());
+    merged_kernel_refs.insert(merged_kernel_refs.end(),
+                              impl_->kernel_refs.begin(), impl_->kernel_refs.end());
+    merged_kernel_refs.insert(merged_kernel_refs.end(),
+                              extra_kernel_refs.begin(), extra_kernel_refs.end());
+    return merged_kernel_refs;
+  }();
+
   const std::vector<RecordedSegment>& segs_ref =
-      use_promoted_segs ? promoted_segs : impl_->sealed_segments;
-  const bool eff_trailing_compute = use_promoted_segs ? false : has_trailing_compute;
-  const bool eff_trailing_static_pred = use_promoted_segs ? false : has_trailing_static_pred;
+      use_working_segs ? working_segs : impl_->sealed_segments;
+  const bool eff_trailing_compute = use_working_segs ? false : has_trailing_compute;
+  const bool eff_trailing_static_pred = use_working_segs ? false : has_trailing_static_pred;
 
   auto finalize_single_compute = [&](const std::vector<MmeOpRec>& mme,
                                      const std::vector<TpcOpRec>& tpc,
                                      const std::vector<EdmaOpRec>& edma,
                                      const detail::HazardEngine& hz) -> GraphExec {
     auto ex = compile_compute_segment(
-        dev, impl_->graph_id, mme, tpc, edma, hz, impl_->kernel_refs,
+        dev, impl_->graph_id, mme, tpc, edma, hz, eff_kernel_refs,
         impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
         impl_->patch_initial_bases);
     ex->promoted_ephemeral_count = promo_plan.promoted.size();
     ex->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
     ex->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
+    ex->fused_tpc_clusters = fusion_res.fused_clusters;
+    ex->fused_tpc_ops_eliminated = fusion_res.ops_eliminated;
     merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
     ex->addr_slot_aligns = impl_->addr_slot_aligns;
     ex->edma_slot_max_bytes = impl_->edma_slot_max_bytes;
@@ -4696,8 +5011,13 @@ GraphExec Graph::compile(const Device& dev) const {
   };
 
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
-  if (!use_promoted_segs && impl_->sealed_segments.empty() && !has_trailing_static_pred) {
+  if (!use_working_segs && impl_->sealed_segments.empty() && !has_trailing_static_pred) {
     return finalize_single_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
+  }
+  if (use_working_segs && working_segs.size() == 1u &&
+      working_segs[0].kind == RecordedSegment::Kind::Compute) {
+    return finalize_single_compute(working_segs[0].mme_ops, working_segs[0].tpc_ops,
+                                   working_segs[0].edma_ops, working_segs[0].hazard);
   }
 
   size_t num_compute_segs = 0u;
@@ -4890,7 +5210,9 @@ GraphExec Graph::compile(const Device& dev) const {
   top->promoted_ephemeral_count = promo_plan.promoted.size();
   top->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
   top->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
-  top->kernel_refs = impl_->kernel_refs;
+  top->fused_tpc_clusters = fusion_res.fused_clusters;
+  top->fused_tpc_ops_eliminated = fusion_res.ops_eliminated;
+  top->kernel_refs = eff_kernel_refs;
   top->slot_kinds = impl_->slot_kinds;
   top->patch_required = impl_->patch_required;
   top->patch_bound = impl_->patch_initially_bound;
@@ -4910,7 +5232,7 @@ GraphExec Graph::compile(const Device& dev) const {
                             const std::vector<EdmaOpRec>& edma,
                             const detail::HazardEngine& hz) {
     auto sub = compile_compute_segment(
-        dev, impl_->graph_id, mme, tpc, edma, hz, impl_->kernel_refs,
+        dev, impl_->graph_id, mme, tpc, edma, hz, eff_kernel_refs,
         impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
         impl_->patch_initial_bases);
     top->num_mme_ops += sub->num_mme_ops;
@@ -5437,6 +5759,12 @@ size_t GraphExec::promoted_hbm_bytes_saved() const {
 }
 size_t GraphExec::promoted_peak_sram_bytes() const {
   return impl_ ? impl_->promoted_peak_sram_bytes : 0;
+}
+size_t GraphExec::fused_tpc_clusters() const {
+  return impl_ ? impl_->fused_tpc_clusters : 0;
+}
+size_t GraphExec::fused_tpc_ops_eliminated() const {
+  return impl_ ? impl_->fused_tpc_ops_eliminated : 0;
 }
 bool GraphExec::has_patches() const {
   if (!impl_) return false;

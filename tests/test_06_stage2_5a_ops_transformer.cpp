@@ -4208,16 +4208,63 @@ void run_section4_transformer_layer(const Device& dev, Stream& stream, KernelCac
       stream.launch(sram_1024_exec);
       stream.sync();
 
-      std::vector<uint16_t> h_hbm(hx_pp.size()), h_sram(hx_pp.size());
+      // Exact Eager HBM reference for 0-bit-diff Ping-Pong SRAM parity (since hbm_1024_exec
+      // now auto-fuses dequant_swiglu + fp8_row_quant into one VLM-cached VLIW kernel).
+      auto d_out_hbm_eager = dev.alloc_hbm(hx_pp.size() * 2u);
+      rms_norm_fp8_quant(stream, cache, d_x_pp.addr(), d_g.addr(),
+                         d_x_fp8_pp.addr(), d_x_sc_pp.addr(), S_pp, D, eps);
+      {
+        GemmParams gp{};
+        gp.addr_a = d_x_fp8_pp.addr(); gp.addr_b = d_wgu_fp8.addr(); gp.addr_c = d_gu_pp.addr();
+        gp.M = S_pp; gp.N = 2u * Inter; gp.K = D;
+        gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+        stream.gemm(gp);
+      }
+      dequant_swiglu(stream, cache, d_gu_pp.addr(), d_x_sc_pp.addr(), d_wgu_sc.addr(),
+                     d_act_bf_pp.addr(), S_pp, Inter);
+      fp8_row_quant(stream, cache, d_act_bf_pp.addr(), d_act_fp8_pp.addr(), d_act_sc_pp.addr(),
+                    S_pp, Inter);
+      {
+        GemmParams gp{};
+        gp.addr_a = d_act_fp8_pp.addr(); gp.addr_b = d_wd_fp8.addr(); gp.addr_c = d_down_pp.addr();
+        gp.M = S_pp; gp.N = D; gp.K = Inter;
+        gp.dtype_in = DType::FP8_143; gp.dtype_out = DType::FP32; gp.trans_b = true;
+        stream.gemm(gp);
+      }
+      bias_scale_residual_epilogue(stream, cache, d_down_pp.addr(), d_act_sc_pp.addr(), d_wd_sc.addr(),
+                                   AddrRef{}, d_x_pp.addr(), d_out_hbm_eager.addr(), S_pp, D);
+      stream.sync();
+
+      std::vector<uint16_t> h_hbm(hx_pp.size()), h_hbm_eager(hx_pp.size()), h_sram(hx_pp.size());
       dev.copy_d2h(h_hbm.data(), d_out_hbm.addr(), h_hbm.size() * 2u);
+      dev.copy_d2h(h_hbm_eager.data(), d_out_hbm_eager.addr(), h_hbm_eager.size() * 2u);
       dev.copy_d2h(h_sram.data(), d_out_sram.addr(), h_sram.size() * 2u);
-      if (h_hbm == h_sram) {
+      if (h_hbm_eager == h_sram) {
         std::printf("  [PASS] %-44s (0/%zu BF16 bit diffs vs HBM, MME=%zu TPC=%zu VSOB=%zu)\n",
                     "4b-sram. fp8_mlp_sram S=1024 Ping-Pong", h_sram.size(),
                     sram_1024_exec.num_mme_ops(), sram_1024_exec.num_tpc_ops(),
                     sram_1024_exec.num_virtual_sob_waits());
       } else {
         fail_msg("4b-sram. fp8_mlp_sram S=1024 Ping-Pong", "output differed from HBM baseline");
+      }
+      {
+        const auto f_fused = from_bf16_vec(h_hbm);
+        const auto f_ref = from_bf16_vec(h_hbm_eager);
+        double err2 = 0.0, ref2 = 0.0;
+        for (size_t i = 0; i < f_fused.size(); ++i) {
+          const double d = static_cast<double>(f_fused[i]) - static_cast<double>(f_ref[i]);
+          err2 += d * d;
+          ref2 += static_cast<double>(f_ref[i]) * static_cast<double>(f_ref[i]);
+        }
+        const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
+        if (rel_l2 < 1e-3 && hbm_1024_exec.fused_tpc_ops_eliminated() >= 1u) {
+          std::printf("  [PASS] %-44s (fused=%zu, rel_l2=%.3e vs Eager)\n",
+                      "4b-hbm-fusion. Graph VLIW fusion parity",
+                      hbm_1024_exec.fused_tpc_ops_eliminated(), rel_l2);
+        } else {
+          fail_msg("4b-hbm-fusion. Graph VLIW fusion parity",
+                   "Graph-fused HBM MLP failed fusion count or rel_l2 < 1e-3");
+        }
       }
 
       // Also check non-power-of-2 odd-tile tail (S=700 -> tiles 350+350) bit-exact vs HBM!

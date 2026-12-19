@@ -4069,6 +4069,19 @@ int32_t grt_graph_sram_promotion_stats(const grt_graph_t* graph,
   return GRT_OK;
 }
 
+int32_t grt_graph_fusion_stats(const grt_graph_t* graph,
+                               grt_graph_fusion_stats_t* out_stats) {
+  clear_last_error();
+  if (!graph || !out_stats) {
+    set_last_error("grt_graph_fusion_stats: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  out_stats->fused_tpc_clusters = static_cast<uint64_t>(graph->exec.fused_tpc_clusters());
+  out_stats->fused_tpc_ops_eliminated =
+      static_cast<uint64_t>(graph->exec.fused_tpc_ops_eliminated());
+  return GRT_OK;
+}
+
 void grt_graph_destroy(grt_graph_t* graph) {
   if (!graph) return;
   auto owner = std::move(graph->owner);

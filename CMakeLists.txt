@@ -165,6 +165,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/ops/moe_plan.cpp
     src/ops/linear_attn_plan.cpp
     src/ops/kernel_cache.cpp
+    src/ops/graph_vliw_fusion.cpp
     src/ops/ops.cpp
     src/ops/ops_indexing.cpp
     src/ops/moe.cpp

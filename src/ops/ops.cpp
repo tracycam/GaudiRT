@@ -2,11 +2,13 @@
 #include "gaudirt/ops/ops.hpp"
 #include "ops_internal.hpp"
 #include "fp8_linear_plan.hpp"
+#include "graph_vliw_fusion.hpp"
 #include "indexing_plan.hpp"
 #include "quantized_gather_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -35,6 +37,150 @@ using detail::reject_same_domain_overlap;
 using detail::same_addr;
 
 namespace {
+
+bool tensor_is_contiguous_2d(const TensorDesc& td) noexcept {
+  if (td.addr.is_patched() || td.addr.addr == 0ull) return false;
+  if (td.ndims == 0u || td.ndims > 2u) return false;
+  if (td.dims[0] > 1u && td.strides[0] != 1u) return false;
+  if (td.ndims == 2u && td.dims[1] > 1u && td.strides[1] != td.dims[0]) return false;
+  return true;
+}
+
+bool tensor_is_2d_row_strided(const TensorDesc& td) noexcept {
+  if (td.addr.is_patched() || td.addr.addr == 0ull) return false;
+  if (td.ndims == 0u || td.ndims > 2u) return false;
+  if (td.dims[0] > 1u && td.strides[0] != 1u) return false;
+  if (td.ndims == 2u && td.dims[1] > 1u && td.strides[1] < td.dims[0]) return false;
+  return true;
+}
+
+std::shared_ptr<const void> make_capture_fusion_meta_f32(
+    const CodegenKernelSpec& spec,
+    const std::vector<TensorDesc>& tensors,
+    uint32_t rows,
+    uint32_t cols,
+    std::vector<float> srfs_f32) {
+  if (rows == 0u || cols == 0u || srfs_f32.size() != spec.num_srfs) return nullptr;
+  if (tensors.size() != spec.num_inputs + spec.num_outputs) return nullptr;
+  for (uint32_t i = 0u; i < spec.num_inputs; ++i) {
+    const bool need_contig = (spec.input_params[i].kind == CodegenInputKind::SplitPair);
+    if (need_contig ? !tensor_is_contiguous_2d(tensors[i])
+                    : !tensor_is_2d_row_strided(tensors[i])) {
+      return nullptr;
+    }
+  }
+  for (uint32_t o = 0u; o < spec.num_outputs; ++o) {
+    if (!tensor_is_contiguous_2d(tensors[spec.num_inputs + o])) return nullptr;
+  }
+  auto meta = std::make_shared<VliwFusionMeta>();
+  meta->spec = std::make_shared<CodegenKernelSpec>(spec);
+  meta->rows = rows;
+  meta->cols = cols;
+  meta->srf_f32 = std::move(srfs_f32);
+  meta->contiguous_only = true;
+  return meta;
+}
+
+std::shared_ptr<const void> make_capture_fusion_meta(
+    const CodegenKernelSpec& spec,
+    const std::vector<TensorDesc>& tensors,
+    uint32_t rows,
+    uint32_t cols,
+    const std::vector<SrfArg>& srfs) {
+  if (srfs.size() != spec.num_srfs) return nullptr;
+  std::vector<float> f32s;
+  f32s.reserve(srfs.size());
+  for (const auto& s : srfs) {
+    if (s.is_patched()) return nullptr;
+    float v = 0.0f;
+    std::memcpy(&v, &s.value, sizeof(float));
+    f32s.push_back(v);
+  }
+  return make_capture_fusion_meta_f32(spec, tensors, rows, cols, std::move(f32s));
+}
+
+const CodegenKernelSpec& get_rms_norm_spec() {
+  return get_cached_spec("rms_norm_wide_bf16", [&]() {
+    RowReduceBuilder b("rms_norm_wide_bf16");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(DType::BF16, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val s_woff = b.scalar_f32();
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(vx), b.inv_cols()), s_eps));
+    b.output_2d(b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff)), DType::BF16);
+    return b.build();
+  });
+}
+
+const CodegenKernelSpec& get_fused_add_rms_norm_spec() {
+  return get_cached_spec("fused_add_rms_norm_wide_bf16", [&]() {
+    RowReduceBuilder b("fused_add_rms_norm_wide_bf16");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vr = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(DType::BF16, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val s_woff = b.scalar_f32();
+    Val sum_bf16 = b.cast(b.add(vx, vr), DType::BF16);
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(sum_bf16), b.inv_cols()), s_eps));
+    b.output_2d(sum_bf16, DType::BF16);
+    b.output_2d(b.mul(b.mul(sum_bf16, inv_rms), b.add(vg, s_woff)), DType::BF16);
+    return b.build();
+  });
+}
+
+const CodegenKernelSpec& get_rms_norm_gated_spec(bool sigmoid_gate,
+                                                 bool norm_before_gate,
+                                                 bool gamma_f32) {
+  const DType gamma_dt = gamma_f32 ? DType::FP32 : DType::BF16;
+  const std::string key = std::string("rms_norm_gated_wide_") +
+                          (sigmoid_gate ? "sig_" : "silu_") +
+                          (norm_before_gate ? "before_" : "after_") +
+                          (gamma_f32 ? "wf32" : "wbf16");
+  return get_cached_spec(key, [&]() {
+    RowReduceBuilder b(key);
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val vgt = b.input(DType::BF16, Broadcast::Full2D);
+    Val vg = b.input(gamma_dt, Broadcast::ColVec);
+    Val s_eps = b.scalar_f32();
+    Val act = sigmoid_gate ? b.sigmoid(vgt) : b.silu(vgt);
+    Val src_for_rms = norm_before_gate ? vx : b.mul(vx, act);
+    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(src_for_rms), b.inv_cols()), s_eps));
+    b.output_2d(b.mul(b.mul(b.mul(vx, inv_rms), vg), act), DType::BF16);
+    return b.build();
+  });
+}
+
+const CodegenKernelSpec& get_fp8_row_quant_spec() {
+  return get_cached_spec("fp8_row_quant_bf16_vliw", [&]() {
+    RowReduceBuilder b("fp8_row_quant_bf16_vliw");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val s_max = b.scalar_f32();
+    Val s_inv_max = b.scalar_f32();
+    Val amax = b.reduce_absmax(vx);
+    // Match AOT fp8_row_quant_bf16.c bit-exact contract:
+    //   - 0-ULP scale = amax / fp8_max (FMA residual refinement, 0.0f for all-zero row)
+    //   - 0.5-ULP inv_scale (1-step NR refinement)
+    //   - 0-ULP quotient z = x / scale before single-rounding FP8_143 store
+    Val zero = b.constant(0.0f);
+    Val one = b.constant(1.0f);
+    Val q_sc = b.mul(amax, s_inv_max);
+    Val rem_sc = b.sub(amax, b.mul(q_sc, s_max));
+    Val raw_sc = b.add(q_sc, b.mul(rem_sc, s_inv_max));
+    Val pos = b.cmp_gt(amax, zero);
+    Val safe_sc = b.max(raw_sc, b.constant(1.0e-36f));
+    Val scale_out = b.where(pos, safe_sc, zero);
+    Val r0 = b.rcp(safe_sc);
+    Val inv_sc = b.add(r0, b.mul(b.sub(one, b.mul(safe_sc, r0)), r0));
+    Val inv_sc_z = b.where(pos, inv_sc, zero);
+    Val qx = b.mul(vx, inv_sc_z);
+    Val rx = b.sub(vx, b.mul(qx, safe_sc));
+    Val z = b.where(pos, b.add(qx, b.mul(rx, inv_sc_z)), zero);
+    Val q = b.clamp(z, b.neg(s_max), s_max);
+    b.output_2d(q, DType::FP8_143);
+    b.output_row_scalar(scale_out, DType::FP32);
+    return b.build();
+  });
+}
 
 void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
                                          size_t& tpc_ops,
@@ -706,6 +852,9 @@ void launch_pointwise(
     lp.box = {col_blocks, box_r, 1u, 1u, 1u};
   }
   lp.srfs = srfs;
+  if (stream.is_capturing()) {
+    lp.fusion_meta = make_capture_fusion_meta(spec, tensors, rows, cols, srfs);
+  }
   stream.tpc(kern, tensors, lp);
 }
 
@@ -752,6 +901,23 @@ void launch_row_reduce(
     lp.box = {box_r, 1u, 1u, 1u, 1u};
   }
   lp.srfs = srfs;
+  if (stream.is_capturing()) {
+    uint32_t cols = 0u;
+    for (size_t i = 0u; i < inputs.size() && cols == 0u; ++i) {
+      const auto kind = spec.input_params[i].kind;
+      if (kind == CodegenInputKind::Full2D || kind == CodegenInputKind::ColVec) {
+        cols = inputs[i].dims[0];
+      } else if (kind == CodegenInputKind::SplitPair) {
+        cols = inputs[i].dims[0] / 2u;
+      }
+    }
+    for (size_t o = 0u; o < outputs.size() && cols == 0u; ++o) {
+      if (!spec.output_params[o].is_row_scalar) cols = outputs[o].dims[0];
+    }
+    if (cols > 0u) {
+      lp.fusion_meta = make_capture_fusion_meta(spec, tensors, rows, cols, srfs);
+    }
+  }
   stream.tpc(kern, tensors, lp);
 }
 
@@ -1232,20 +1398,16 @@ void rms_norm(Stream& stream, KernelCache& cache,
     const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
     TpcLaunchParams lp = make_row_launch(rows, cols == 128u ? 8u : 1u);
     lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
-    stream.tpc(kern, {x_desc, g_desc, out_desc}, lp);
+    const std::vector<TensorDesc> ts{x_desc, g_desc, out_desc};
+    if (stream.is_capturing()) {
+      lp.fusion_meta = make_capture_fusion_meta_f32(
+          get_rms_norm_spec(), ts, rows, cols, {eps, weight_offset});
+    }
+    stream.tpc(kern, ts, lp);
     return;
   }
 
-  const auto& spec = get_cached_spec("rms_norm_wide_bf16", [&]() {
-    RowReduceBuilder b("rms_norm_wide_bf16");
-    Val vx = b.input(DType::BF16, Broadcast::Full2D);
-    Val vg = b.input(DType::BF16, Broadcast::ColVec);
-    Val s_eps = b.scalar_f32();
-    Val s_woff = b.scalar_f32();
-    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(vx), b.inv_cols()), s_eps));
-    b.output_2d(b.mul(b.mul(vx, inv_rms), b.add(vg, s_woff)), DType::BF16);
-    return b.build();
-  });
+  const auto& spec = get_rms_norm_spec();
 
   if (x_contig) {
     launch_row_reduce(
@@ -1279,30 +1441,22 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
     const TpcKernel& kern = cache.load_aot("norm/fused_add_rms_norm_bf16");
     TpcLaunchParams lp = make_row_launch(rows);
     lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
-    stream.tpc(kern,
-               {TensorDesc::read(x, DType::BF16, {cols, rows}),
-                TensorDesc::read(residual, DType::BF16, {cols, rows}),
-                TensorDesc::read(gamma, DType::BF16, {cols}),
-                TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows}),
-                TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows})},
-               lp);
+    const std::vector<TensorDesc> ts{
+        TensorDesc::read(x, DType::BF16, {cols, rows}),
+        TensorDesc::read(residual, DType::BF16, {cols, rows}),
+        TensorDesc::read(gamma, DType::BF16, {cols}),
+        TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows}),
+        TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows})};
+    if (stream.is_capturing()) {
+      lp.fusion_meta = make_capture_fusion_meta_f32(
+          get_fused_add_rms_norm_spec(), ts, rows, cols, {eps, weight_offset});
+    }
+    stream.tpc(kern, ts, lp);
     return;
   }
 
   // Exact contract parity with AOT: explicitly round sum to BF16 before sum_sq and norm!
-  const auto& spec = get_cached_spec("fused_add_rms_norm_wide_bf16", [&]() {
-    RowReduceBuilder b("fused_add_rms_norm_wide_bf16");
-    Val vx = b.input(DType::BF16, Broadcast::Full2D);
-    Val vr = b.input(DType::BF16, Broadcast::Full2D);
-    Val vg = b.input(DType::BF16, Broadcast::ColVec);
-    Val s_eps = b.scalar_f32();
-    Val s_woff = b.scalar_f32();
-    Val sum_bf16 = b.cast(b.add(vx, vr), DType::BF16);
-    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(sum_bf16), b.inv_cols()), s_eps));
-    b.output_2d(sum_bf16, DType::BF16);
-    b.output_2d(b.mul(b.mul(sum_bf16, inv_rms), b.add(vg, s_woff)), DType::BF16);
-    return b.build();
-  });
+  const auto& spec = get_fused_add_rms_norm_spec();
 
   launch_row_reduce(
       stream, cache, spec, {x, residual, gamma}, {residual_out, norm_out}, rows, cols,
@@ -1351,27 +1505,18 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
         SrfArg(sigmoid_gate ? 1u : 0u),
         SrfArg(norm_before_gate ? 1u : 0u),
     };
-    stream.tpc(kern, {x_desc, gate_desc, gamma_desc, out_desc}, lp);
+    const std::vector<TensorDesc> ts{x_desc, gate_desc, gamma_desc, out_desc};
+    if (stream.is_capturing()) {
+      lp.fusion_meta = make_capture_fusion_meta_f32(
+          get_rms_norm_gated_spec(sigmoid_gate, norm_before_gate, gamma_f32),
+          ts, rows, cols, {eps});
+    }
+    stream.tpc(kern, ts, lp);
     return;
   }
 
   // Seamless wide fallback (cols > 8192) via RowReduceBuilder Codegen.
-  const std::string key = std::string("rms_norm_gated_wide_") +
-                          (sigmoid_gate ? "sig_" : "silu_") +
-                          (norm_before_gate ? "before_" : "after_") +
-                          (gamma_f32 ? "wf32" : "wbf16");
-  const auto& spec = get_cached_spec(key, [&]() {
-    RowReduceBuilder b(key);
-    Val vx = b.input(DType::BF16, Broadcast::Full2D);
-    Val vgt = b.input(DType::BF16, Broadcast::Full2D);
-    Val vg = b.input(gamma_dt, Broadcast::ColVec);
-    Val s_eps = b.scalar_f32();
-    Val act = sigmoid_gate ? b.sigmoid(vgt) : b.silu(vgt);
-    Val src_for_rms = norm_before_gate ? vx : b.mul(vx, act);
-    Val inv_rms = b.rsqrt(b.add(b.mul(b.reduce_sum_sq(src_for_rms), b.inv_cols()), s_eps));
-    b.output_2d(b.mul(b.mul(b.mul(vx, inv_rms), vg), act), DType::BF16);
-    return b.build();
-  });
+  const auto& spec = get_rms_norm_gated_spec(sigmoid_gate, norm_before_gate, gamma_f32);
 
   if (x_contig && gate_contig) {
     launch_row_reduce(
@@ -1398,11 +1543,15 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
   const TpcKernel& kern = cache.load_aot("quant/fp8_row_quant_bf16");
   TpcLaunchParams lp = make_row_launch(rows);
   lp.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
-  stream.tpc(kern,
-             {TensorDesc::read(x_bf16, DType::BF16, {cols, rows}),
-              TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
-              TensorDesc::write(out_row_scale, DType::FP32, {1u, rows})},
-             lp);
+  const std::vector<TensorDesc> ts{
+      TensorDesc::read(x_bf16, DType::BF16, {cols, rows}),
+      TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
+      TensorDesc::write(out_row_scale, DType::FP32, {1u, rows})};
+  if (stream.is_capturing()) {
+    lp.fusion_meta = make_capture_fusion_meta_f32(
+        get_fp8_row_quant_spec(), ts, rows, cols, {fp8_max, 1.0f / fp8_max});
+  }
+  stream.tpc(kern, ts, lp);
 }
 
 size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -1582,9 +1731,14 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
           const auto q = TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M});
           auto launch = detail::make_cacheline_row_launch(gp.M, {q});
           launch.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
-          stream.tpc(*producer, {
+          const std::vector<TensorDesc> qts{
               TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, gp.M}),
-              q, TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})}, launch);
+              q,
+              TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})};
+          // Note: fp8_pow2_quant_bf16 uses exact power-of-two exponent scaling (2^e) in
+          // pure BF16, distinct from arbitrary-scale fp8_row_quant; never substitute a
+          // mismatched CodegenKernelSpec here.
+          stream.tpc(*producer, qts, launch);
         }
         stream.gemm(gp);
       }

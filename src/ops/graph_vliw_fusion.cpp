@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "graph_vliw_fusion.hpp"
+
+#include <algorithm>
+#include <unordered_map>
+
+#include "gaudirt/tpc_elf.hpp"
+#include "ops_internal.hpp"
+
+namespace gaudirt::ops {
+
+using detail::div_ceil;
+using detail::kNumTpcCores;
+using detail::make_2d_tile_launch;
+using detail::make_row_launch;
+using detail::output_cacheline_row_mult;
+
+namespace {
+
+// Build 24-core TpcLaunchParams matching launch_pointwise / launch_row_reduce exactly,
+// excluding 1D per-row scalar outputs (`is_row_scalar`) from cacheline row-multiplicity
+// so BS <= 128 never throttles to 1-2 cores (Pitfall #22).
+TpcLaunchParams make_fused_launch_params(const FusedTpcClusterPlan& plan) {
+  std::vector<TensorDesc> out_2d_descs;
+  const uint32_t nin = plan.spec.num_inputs;
+  const uint32_t nout = plan.spec.num_outputs;
+  out_2d_descs.reserve(nout);
+  for (uint32_t oi = 0u; oi < nout; ++oi) {
+    if (plan.spec.output_params[oi].is_row_scalar) continue;
+    out_2d_descs.push_back(plan.tensors[nin + oi]);
+  }
+  const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
+
+  TpcLaunchParams lp{};
+  if (plan.spec.kind == CodegenKind::Pointwise) {
+    const uint32_t col_blocks = div_ceil(plan.cols, 128u);
+    if (row_mult == 1u) {
+      lp = make_2d_tile_launch(col_blocks, plan.rows);
+    } else {
+      const uint32_t raw_box_r = std::max(1u, div_ceil(plan.rows, kNumTpcCores));
+      const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+      lp.grid = {col_blocks, plan.rows, 1u, 1u, 1u};
+      lp.box = {col_blocks, box_r, 1u, 1u, 1u};
+    }
+  } else {
+    if (row_mult == 1u) {
+      lp = make_row_launch(plan.rows);
+    } else {
+      const uint32_t raw_box_r = std::max(1u, div_ceil(plan.rows, kNumTpcCores));
+      const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
+      lp.grid = {plan.rows, 1u, 1u, 1u, 1u};
+      lp.box = {box_r, 1u, 1u, 1u, 1u};
+    }
+  }
+  lp.srfs = plan.srfs;
+  lp.small_vlm = plan.small_vlm;
+  lp.invalidate_caches = plan.invalidate_caches;
+  return lp;
+}
+
+// L1 Graph TPC Fusion pass registered into L0 Graph::compile().
+// Compiled VLIW machine code and device TpcKernel handles are deduplicated by canonical_hash
+// strictly within a single Graph::compile() invocation — zero global device state, zero
+// cross-device lifetime leaks, and O(unique fused patterns) compilation time across all layers.
+std::vector<gaudirt::graph_pass::GraphTpcFusionReplacement> run_graph_tpc_fusion_pass(
+    const Device& dev,
+    const std::vector<gaudirt::graph_pass::GraphTpcFusionOp>& seg_tpc_ops,
+    const std::vector<gaudirt::graph_pass::GraphOpFootprint>& all_graph_ops,
+    const std::vector<gaudirt::graph_pass::GraphEphemeralWindow>& ephemerals) {
+  std::unordered_map<std::string, std::vector<uint8_t>> compiled_text_cache;
+  auto vliw_validator = [&](const CodegenKernelSpec& spec) -> bool {
+    if (spec.num_srfs > 20u) return false;
+    if (compiled_text_cache.count(spec.canonical_hash)) return true;
+    try {
+      auto text = compile_codegen_vliw(spec);
+      if (text.empty()) return false;
+      compiled_text_cache.emplace(spec.canonical_hash, std::move(text));
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+
+  auto plans = plan_graph_tpc_fusions(seg_tpc_ops, all_graph_ops, ephemerals, vliw_validator);
+  if (plans.empty()) return {};
+
+  std::unordered_map<std::string, std::shared_ptr<TpcKernel>> loaded_kernels;
+  std::vector<gaudirt::graph_pass::GraphTpcFusionReplacement> reps;
+  reps.reserve(plans.size());
+
+  for (auto& plan : plans) {
+    auto tit = compiled_text_cache.find(plan.spec.canonical_hash);
+    if (tit == compiled_text_cache.end()) {
+      try {
+        auto text = compile_codegen_vliw(plan.spec);
+        if (text.empty()) continue;
+        tit = compiled_text_cache.emplace(plan.spec.canonical_hash, std::move(text)).first;
+      } catch (const std::exception&) {
+        continue;
+      }
+    }
+
+    auto kit = loaded_kernels.find(plan.spec.canonical_hash);
+    if (kit == loaded_kernels.end()) {
+      auto k = std::make_shared<TpcKernel>(
+          TpcKernel::load_raw_text(dev, tit->second.data(), tit->second.size(), plan.small_vlm));
+      kit = loaded_kernels.emplace(plan.spec.canonical_hash, std::move(k)).first;
+    }
+
+    gaudirt::graph_pass::GraphTpcFusionReplacement rep{};
+    rep.launch_params = make_fused_launch_params(plan);
+    rep.member_tpc_indices = std::move(plan.member_tpc_indices);
+    rep.anchor_op_index = plan.anchor_op_index;
+    rep.kernel = kit->second;
+    rep.tensors = std::move(plan.tensors);
+    reps.push_back(std::move(rep));
+  }
+  return reps;
+}
+
+struct GraphTpcFusionPassRegistrar {
+  GraphTpcFusionPassRegistrar() noexcept {
+    gaudirt::graph_pass::register_graph_tpc_fusion_pass(&run_graph_tpc_fusion_pass);
+  }
+};
+
+// Auto-registers L1 VLIW fusion into L0 Graph::compile() whenever libgaudirt_ops is loaded.
+const GraphTpcFusionPassRegistrar g_graph_tpc_fusion_pass_registrar{};
+
+}  // namespace
+
+}  // namespace gaudirt::ops

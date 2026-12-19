@@ -82,6 +82,11 @@ typedef struct grt_graph_sram_promotion_stats_t {
   uint64_t peak_sram_bytes;
 } grt_graph_sram_promotion_stats_t;
 
+typedef struct grt_graph_fusion_stats_t {
+  uint64_t fused_tpc_clusters;
+  uint64_t fused_tpc_ops_eliminated;
+} grt_graph_fusion_stats_t;
+
 typedef struct grt_context_t grt_context_t;
 typedef struct grt_buffer_t grt_buffer_t;
 typedef struct grt_host_mapping_t grt_host_mapping_t;
@@ -605,6 +610,8 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph);
 int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats);
 int32_t grt_graph_sram_promotion_stats(const grt_graph_t* graph,
                                        grt_graph_sram_promotion_stats_t* out_stats);
+int32_t grt_graph_fusion_stats(const grt_graph_t* graph,
+                               grt_graph_fusion_stats_t* out_stats);
 
 void grt_graph_destroy(grt_graph_t* graph);
 
