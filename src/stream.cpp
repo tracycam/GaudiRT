@@ -230,6 +230,7 @@ struct Stream::Impl {
 
   // Active capture Graph when inside begin_capture() .. end_capture().
   std::unique_ptr<Graph> capture_graph;
+  std::atomic<uint64_t> capture_op_count{0ull};
   // Scoped Eager micro-batching state (active iff eager_batch_depth > 0 && !capture_graph).
   uint32_t eager_batch_depth = 0;
   bool eager_batch_aborted = false;
@@ -2981,6 +2982,8 @@ void StreamInternalAccess::record_captured_comm_step(Stream& compute_stream,
   }
   const int32_t c_idx =
       GraphInternalAccess::add_sequential_comm_step(*si.capture_graph, std::move(step));
+  si.capture_op_count.store(static_cast<uint64_t>(si.capture_graph->current_op_index()),
+                            std::memory_order_release);
   if (same_graph_attached && comm_stream.impl_) {
     std::lock_guard<std::mutex> lk(comm_stream.impl_->capture_attach_mu);
     if (comm_stream.impl_->attached_capture_graph_id.load(std::memory_order_acquire) == gid) {
@@ -3011,6 +3014,8 @@ void StreamInternalAccess::record_forked_comm_step(Stream& comm_stream, CommStep
   }
   const int32_t c_idx =
       GraphInternalAccess::add_comm_launch_step(*origin->capture_graph, std::move(step));
+  origin->capture_op_count.store(static_cast<uint64_t>(origin->capture_graph->current_op_index()),
+                                 std::memory_order_release);
   std::lock_guard<std::mutex> lk(si.capture_attach_mu);
   if (si.attached_capture_graph_id.load(std::memory_order_acquire) == att_gid) {
     si.attached_pending_waits.clear();
@@ -3399,6 +3404,19 @@ size_t Stream::captured_edma_ops() const {
   return s.capture_graph ? s.capture_graph->num_edma_ops() : 0u;
 }
 
+uint64_t Stream::capture_op_index() const noexcept {
+  return impl_ ? impl_->capture_op_count.load(std::memory_order_acquire) : 0ull;
+}
+
+void Stream::mark_capture_ephemeral(uint64_t hbm_addr, size_t bytes,
+                                    size_t op_begin, size_t op_end) {
+  auto& s = require_live(impl_);
+  if (!s.capture_graph) {
+    throw std::logic_error("Stream::mark_capture_ephemeral() requires active begin_capture()");
+  }
+  s.capture_graph->mark_ephemeral(hbm_addr, bytes, op_begin, op_end);
+}
+
 void Stream::begin_eager_batch() {
   auto& s = require_live(impl_);
   if (s.kind != StreamKind::Compute) {
@@ -3465,6 +3483,7 @@ void Stream::begin_capture() {
     throw std::logic_error("Cannot call begin_capture() while an eager batch is active");
   }
   s.capture_graph = std::make_unique<Graph>();
+  s.capture_op_count.store(0ull, std::memory_order_release);
 }
 
 AddrRef Stream::param_addr(uint64_t initial_addr) {
@@ -3516,6 +3535,7 @@ GraphExec Stream::end_capture() {
   }
   s.detach_all_attached_comms();
   auto g = std::move(s.capture_graph);
+  s.capture_op_count.store(0ull, std::memory_order_release);
   return g->compile(s.dev);
 }
 
@@ -3523,6 +3543,7 @@ void Stream::abort_capture() noexcept {
   if (impl_) {
     impl_->detach_all_attached_comms();
     impl_->capture_graph.reset();
+    impl_->capture_op_count.store(0ull, std::memory_order_release);
   }
 }
 
@@ -3533,6 +3554,8 @@ void Stream::gemm(const GemmParams& params) {
   }
   if (s.capture_graph) {
     s.capture_graph->add_gemm(params);
+    s.capture_op_count.store(static_cast<uint64_t>(s.capture_graph->current_op_index()),
+                             std::memory_order_release);
     return;
   }
   if (s.eager_batch_depth > 0u) {
@@ -3568,6 +3591,8 @@ void Stream::tpc(const TpcKernel& kernel,
   }
   if (s.capture_graph) {
     s.capture_graph->add_tpc(kernel, tensors, params);
+    s.capture_op_count.store(static_cast<uint64_t>(s.capture_graph->current_op_index()),
+                             std::memory_order_release);
     return;
   }
   if (s.eager_batch_depth > 0u) {
@@ -3604,6 +3629,8 @@ void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   }
   if (s.capture_graph) {
     s.capture_graph->add_edma_copy(dst, src, bytes);
+    s.capture_op_count.store(static_cast<uint64_t>(s.capture_graph->current_op_index()),
+                             std::memory_order_release);
     return;
   }
   if (s.eager_batch_depth > 0u) {
@@ -3630,6 +3657,8 @@ void Stream::edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes) {
     throw std::invalid_argument("Cannot use EdmaBytes PatchSlot in Eager mode; use begin_capture()");
   }
   s.capture_graph->add_edma_copy(dst, src, bytes);
+  s.capture_op_count.store(static_cast<uint64_t>(s.capture_graph->current_op_index()),
+                           std::memory_order_release);
 }
 
 void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
@@ -3639,6 +3668,8 @@ void Stream::edma_copy_2d(const EdmaCopy2DParams& params) {
   }
   if (s.capture_graph) {
     s.capture_graph->add_edma_copy_2d(params);
+    s.capture_op_count.store(static_cast<uint64_t>(s.capture_graph->current_op_index()),
+                             std::memory_order_release);
     return;
   }
   if (s.eager_batch_depth > 0u) {

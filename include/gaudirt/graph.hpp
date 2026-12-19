@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -190,6 +191,9 @@ class GraphExec {
   size_t num_virtual_sob_waits() const;
   size_t immutable_blob_bytes() const;
   size_t patched_blob_bytes() const;
+  size_t promoted_ephemeral_count() const;
+  size_t promoted_hbm_bytes_saved() const;
+  size_t promoted_peak_sram_bytes() const;
   bool has_patches() const;
   explicit operator bool() const;
 
@@ -268,6 +272,14 @@ class Graph {
   size_t num_mme_ops() const;
   size_t num_tpc_ops() const;
   size_t num_edma_ops() const;
+  // Current monotonic logical op index (incremented per recorded op / CommStep).
+  size_t current_op_index() const noexcept;
+  // Declare HBM buffer [hbm_addr, hbm_addr + bytes) as graph-internal ephemeral during
+  // logical op index window [op_begin, op_end). Graph::compile() validates safety fail-closed
+  // and promotes profitable buffers into 48 MiB on-chip SRAM around pre-existing SRAM uses.
+  void mark_ephemeral(uint64_t hbm_addr, size_t bytes,
+                      size_t op_begin = 0,
+                      size_t op_end = std::numeric_limits<size_t>::max());
 
  private:
   friend struct GraphInternalAccess;

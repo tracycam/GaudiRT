@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 30003u
+#define GRT_C_API_VERSION 30004u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -75,6 +75,12 @@ typedef struct grt_graph_stats_t {
   uint64_t patched_blob_bytes;
   uint64_t peak_capture_sram_bytes;
 } grt_graph_stats_t;
+
+typedef struct grt_graph_sram_promotion_stats_t {
+  uint64_t promoted_count;
+  uint64_t hbm_bytes_saved;
+  uint64_t peak_sram_bytes;
+} grt_graph_sram_promotion_stats_t;
 
 typedef struct grt_context_t grt_context_t;
 typedef struct grt_buffer_t grt_buffer_t;
@@ -199,6 +205,8 @@ int32_t grt_context_is_capturing(const grt_context_t* ctx);
 int32_t grt_context_is_eager_batching(const grt_context_t* ctx);
 // Monotonic non-zero ID of the currently active capture (0 when not capturing).
 uint64_t grt_context_capture_id(const grt_context_t* ctx);
+// Lock-free monotonic logical op index of the currently active capture (0 when not capturing).
+uint64_t grt_context_capture_op_index(const grt_context_t* ctx);
 uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx);
 uint64_t grt_context_captured_mme_ops(const grt_context_t* ctx);
 
@@ -495,6 +503,15 @@ int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
                                       size_t* out_max_send_bytes,
                                       size_t* out_max_recv_bytes);
 
+// Declares HBM allocation [hbm_addr, hbm_addr + bytes) as graph-internal ephemeral during
+// capture logical op window [op_begin, op_end) (v30004+). Validated fail-closed during
+// grt_capture_end() and promoted into 48 MiB on-chip SRAM around pre-existing SRAM uses.
+int32_t grt_capture_mark_ephemeral(grt_context_t* ctx,
+                                   uint64_t hbm_addr,
+                                   size_t bytes,
+                                   size_t op_begin,
+                                   size_t op_end);
+
 int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph);
 
 void grt_capture_abort(grt_context_t* ctx);
@@ -586,6 +603,8 @@ uint64_t grt_graph_slot_required_bytes(const grt_graph_t* graph, grt_addr_t para
 int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph);
 
 int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats);
+int32_t grt_graph_sram_promotion_stats(const grt_graph_t* graph,
+                                       grt_graph_sram_promotion_stats_t* out_stats);
 
 void grt_graph_destroy(grt_graph_t* graph);
 

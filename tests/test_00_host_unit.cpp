@@ -29,6 +29,7 @@
 #include "numeric_check.hpp"
 #include "profiler_math.hpp"
 #include "runtime_guards.hpp"
+#include "sram_promote.hpp"
 #include "static_pred_plan.hpp"
 #include "tpc_elf_parse.hpp"
 #include "tpc_launch_validate.hpp"
@@ -5507,6 +5508,236 @@ int main() {
     std::printf("  PASS [31]: Comm Road-A channel_slot_bytes & rank-invariant protocol selection guards\n");
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf) ===\n");
+  // [32] Graph-Level Ephemeral HBM -> 48 MiB SRAM Promotion Planner & MME Translation Parity
+  {
+    using namespace gaudirt;
+    using namespace gaudirt::detail;
+
+    constexpr uint64_t kSramBase = 0x1000007FF0000000ULL;
+    constexpr uint64_t kSramSize = 48ull * 1024ull * 1024ull;
+    constexpr uint64_t kHbmBase = 0x1000100000000000ULL;
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+    auto mk_op = [](uint64_t idx, bool is_comm, bool pred,
+                    std::vector<SramPromoteOperand> oprs) -> SramPromoteOp {
+      return SramPromoteOp{idx, is_comm, pred, std::move(oprs)};
+    };
+    auto mk_w = [](uint64_t addr, uint64_t sz, bool dense = true) -> SramPromoteOperand {
+      return SramPromoteOperand{addr, sz, sz, false, true, dense, false, false};
+    };
+    auto mk_r = [](uint64_t addr, uint64_t sz) -> SramPromoteOperand {
+      return SramPromoteOperand{addr, sz, sz, true, false, false, false, false};
+    };
+    auto mk_rw = [](uint64_t addr, uint64_t sz) -> SramPromoteOperand {
+      return SramPromoteOperand{addr, sz, sz * 2ull, true, true, false, false, false};
+    };
+
+    // 32a. 2D packing around a 46 MiB MoE SRAM obstacle + bucket-slack 256B trim + persistent prefetch obstacle.
+    {
+      const uint64_t h0 = kHbmBase + 0x00000000ull;  // 16 MiB bucket, only [0x200..0x200+512 KiB) touched -> trimmed to 512 KiB!
+      const uint64_t h1 = kHbmBase + 0x02000000ull;  // 1 MiB during 46 MiB MoE -> fits in [46 MiB, 47 MiB)!
+      const uint64_t h2 = kHbmBase + 0x03000000ull;  // 4 MiB after MoE -> reuses [0, 4 MiB)!
+      const uint64_t h3 = kHbmBase + 0x04000000ull;  // 3 MiB during 46 MiB MoE -> does NOT fit (only 2 MiB left), spills to HBM!
+
+      std::vector<SramPromoteOp> ops;
+      // Op 0: write h0 (offset +0x200, len 512 KiB) + prefetch SRAM [0, 2 MiB)
+      ops.push_back(mk_op(0, false, false, {mk_w(h0 + 0x200, 512u * 1024u), mk_w(kSramBase, 2u * kMiB)}));
+      // Op 1: read h0 (still concurrent with prefetched SRAM [0, 2 MiB) live until Op 2!)
+      ops.push_back(mk_op(1, false, false, {mk_r(h0 + 0x200, 512u * 1024u)}));
+      // Op 2: read prefetched SRAM [0, 2 MiB) -> obstacle [0, 2] x [0, 2 MiB)!
+      ops.push_back(mk_op(2, false, false, {mk_r(kSramBase, 2u * kMiB)}));
+      // Op 3..5: MoE uses SRAM [0, 46 MiB), while h1 (1 MiB) and h3 (3 MiB) are live across [3, 5]
+      ops.push_back(mk_op(3, false, false, {mk_w(kSramBase, 46u * kMiB), mk_w(h1, 1u * kMiB), mk_w(h3, 3u * kMiB)}));
+      ops.push_back(mk_op(4, false, false, {mk_r(kSramBase, 46u * kMiB)}));
+      ops.push_back(mk_op(5, false, false, {mk_r(h1, 1u * kMiB), mk_r(h3, 3u * kMiB)}));
+      // Op 6..7: post-MoE h2 (4 MiB) -> SRAM is completely free again!
+      ops.push_back(mk_op(6, false, false, {mk_w(h2, 4u * kMiB)}));
+      ops.push_back(mk_op(7, false, false, {mk_r(h2, 4u * kMiB)}));
+
+      std::vector<EphemeralCandidate> cands = {
+          {h0, 16u * kMiB, 0u, 3u},
+          {h1, 1u * kMiB, 3u, 6u},
+          {h3, 3u * kMiB, 3u, 6u},
+          {h2, 4u * kMiB, 6u, 8u},
+      };
+      const auto plan = plan_sram_promotions(ops, cands, kSramBase, kSramSize);
+      CHECK(plan.promoted.size() == 3u);
+      bool found_h0 = false, found_h1 = false, found_h2 = false;
+      for (const auto& d : plan.promoted) {
+        if (d.candidate_idx == 0u) {
+          found_h0 = true;
+          CHECK(d.sub_base == h0 + 0x200u);
+          CHECK(d.sub_end - d.sub_base == 512u * 1024u);
+          // Must avoid persistent prefetch obstacle [0, 2 MiB) live across [0, 2]!
+          CHECK(d.sram_addr == kSramBase + 2u * kMiB);
+        } else if (d.candidate_idx == 1u) {
+          found_h1 = true;
+          CHECK(d.sram_addr == kSramBase + 46u * kMiB);
+        } else if (d.candidate_idx == 3u) {
+          found_h2 = true;
+          CHECK(d.sram_addr == kSramBase);
+        }
+      }
+      CHECK(found_h0 && found_h1 && found_h2);
+      CHECK(plan.total_hbm_bytes_saved == (512u * 1024u + 1u * kMiB + 4u * kMiB) * 2ull);
+      CHECK(plan.peak_sram_bytes == 47u * kMiB);
+    }
+
+    // 32b. Multi-generation reuse on the SAME HBM block:
+    //   - Gen 1 [0, 2) + Gen 2 [2, 4) (both ephemeral) -> both promoted cleanly.
+    //   - Gen 1 [0, 2) where Gen 2 at op 2 writes-then-reads (escaped, NOT marked ephemeral) -> Gen 1 STILL promoted!
+    //   - Buggy early free: Gen 1 marked [0, 2), op 2 READS without prior write -> Gen 1 REJECTED fail-closed!
+    {
+      const uint64_t hb = kHbmBase + 0x10000000ull;
+      // Both gens ephemeral
+      {
+        std::vector<SramPromoteOp> ops = {
+            mk_op(0, false, false, {mk_w(hb, 1u * kMiB)}),
+            mk_op(1, false, false, {mk_r(hb, 1u * kMiB)}),
+            mk_op(2, false, false, {mk_w(hb, 1u * kMiB)}),
+            mk_op(3, false, false, {mk_r(hb, 1u * kMiB)}),
+        };
+        std::vector<EphemeralCandidate> cands = {
+            {hb, 1u * kMiB, 0u, 2u},
+            {hb, 1u * kMiB, 2u, 4u},
+        };
+        const auto plan = plan_sram_promotions(ops, cands, kSramBase, kSramSize);
+        CHECK(plan.promoted.size() == 2u);
+        CHECK(plan.promoted[0].sram_addr == kSramBase);
+        CHECK(plan.promoted[1].sram_addr == kSramBase);
+      }
+      // Gen 1 ephemeral, Gen 2 escapes (dense overwrite at op 2 kills Gen 1)
+      {
+        std::vector<SramPromoteOp> ops = {
+            mk_op(0, false, false, {mk_w(hb, 1u * kMiB)}),
+            mk_op(1, false, false, {mk_r(hb, 1u * kMiB)}),
+            mk_op(2, false, false, {mk_w(hb, 1u * kMiB)}),
+            mk_op(3, false, false, {mk_r(hb, 1u * kMiB)}),
+        };
+        std::vector<EphemeralCandidate> cands = {{hb, 1u * kMiB, 0u, 2u}};
+        const auto plan = plan_sram_promotions(ops, cands, kSramBase, kSramSize);
+        CHECK(plan.promoted.size() == 1u);
+      }
+      // Buggy early free: op 2 reads hb without overwriting -> MUST REJECT!
+      {
+        std::vector<SramPromoteOp> ops = {
+            mk_op(0, false, false, {mk_w(hb, 1u * kMiB)}),
+            mk_op(1, false, false, {mk_r(hb, 1u * kMiB)}),
+            mk_op(2, false, false, {mk_r(hb, 1u * kMiB)}),
+        };
+        std::vector<EphemeralCandidate> cands = {{hb, 1u * kMiB, 0u, 2u}};
+        const auto plan = plan_sram_promotions(ops, cands, kSramBase, kSramSize);
+        CHECK(plan.promoted.empty());
+      }
+    }
+
+    // 32c. Fail-closed rejections: Comm RDMA, straddling, write-before-read (ReadWrite,
+    //      predicated first write, non-dense write), predicate line, forbidden range.
+    {
+      const uint64_t b0 = kHbmBase + 0x20000000ull;  // Comm RDMA
+      const uint64_t b1 = kHbmBase + 0x21000000ull;  // Partial straddling
+      const uint64_t b2 = kHbmBase + 0x22000000ull;  // ReadWrite first access (accumulate / in-place)
+      const uint64_t b3 = kHbmBase + 0x23000000ull;  // Predicated first write
+      const uint64_t b4 = kHbmBase + 0x24000000ull;  // Non-dense write (DynamicUnknown / strided)
+      const uint64_t b5 = kHbmBase + 0x25000000ull;  // QMAN predicate line
+      const uint64_t b6 = kHbmBase + 0x26000000ull;  // Forbidden range
+
+      SramPromoteOperand pred_line_opr{b5, 256u, 0u, true, false, false, false, true};
+      std::vector<SramPromoteOp> ops = {
+          mk_op(0, false, false, {mk_w(b0, 4096u), mk_w(b1, 8192u), mk_rw(b2, 4096u),
+                                  mk_w(b4, 4096u, /*dense=*/false), mk_w(b5, 256u), mk_w(b6, 4096u)}),
+          mk_op(1, true,  false, {mk_r(b0, 4096u)}),  // Comm reads b0!
+          mk_op(2, false, true,  {mk_w(b3, 4096u), pred_line_opr}),
+          mk_op(3, false, false, {mk_r(b1, 4096u), mk_r(b2, 4096u), mk_r(b3, 4096u),
+                                  mk_r(b4, 4096u), mk_r(b6, 4096u)}),
+      };
+      std::vector<EphemeralCandidate> cands = {
+          {b0, 4096u, 0u, 4u},
+          {b1, 4096u, 0u, 4u},  // op 0 writes 8192B straddling 4096B candidate!
+          {b2, 4096u, 0u, 4u},
+          {b3, 4096u, 0u, 4u},
+          {b4, 4096u, 0u, 4u},
+          {b5, 256u,  0u, 4u},
+          {b6, 4096u, 0u, 4u},
+      };
+      std::vector<SramForbiddenRange> forb = {{b6 + 1024u, b6 + 2048u}};
+      const auto plan = plan_sram_promotions(ops, cands, kSramBase, kSramSize, forb);
+      CHECK(plan.promoted.empty());
+    }
+
+    // 32d. HazardEngine replay WAR/WAW proof when 2 promoted tensors share 1 SRAM address
+    //      across MME and TPC, plus MME words[2..7] translation bit-exact parity check.
+    {
+      const uint64_t hA = kHbmBase + 0x30000000ull;
+      const uint64_t hB = kHbmBase + 0x31000000ull;
+      const uint64_t hT1 = kHbmBase + 0x32000000ull;
+      const uint64_t hT2 = kHbmBase + 0x33000000ull;
+      const uint64_t hOut = kHbmBase + 0x34000000ull;
+
+      // Before promotion: T1 and T2 are distinct HBM addresses -> MME2 has NO wait on TPC1.
+      HazardEngine hz_before;
+      Interval iv_a = Interval::make(AddrRef(hA), 4096u);
+      Interval iv_b = Interval::make(AddrRef(hB), 4096u);
+      Interval iv_t1 = Interval::make(AddrRef(hT1), 4096u);
+      Interval iv_t2 = Interval::make(AddrRef(hT2), 4096u);
+      Interval iv_out = Interval::make(AddrRef(hOut), 4096u);
+      Interval mme1_r[2] = {iv_a, iv_b};
+      (void)hz_before.add_op(EngineKind::Mme, 1u, mme1_r, 2u, &iv_t1, 1u);
+      (void)hz_before.add_op(EngineKind::Tpc, 1u, &iv_t1, 1u, &iv_out, 1u);
+      const OpStamp mme2_before = hz_before.add_op(EngineKind::Mme, 1u, mme1_r, 2u, &iv_t2, 1u);
+      CHECK(mme2_before.tpc == 0u);  // No hazard when T1 != T2
+
+      // After promotion: T1 and T2 both map to kSramBase -> replayed HazardEngine MUST insert
+      // a WAR Virtual SOB wait (mme2 waits on tpc >= 1) before overwriting kSramBase!
+      HazardEngine hz_after;
+      Interval iv_sram = Interval::make(AddrRef(kSramBase), 4096u);
+      (void)hz_after.add_op(EngineKind::Mme, 1u, mme1_r, 2u, &iv_sram, 1u);
+      (void)hz_after.add_op(EngineKind::Tpc, 1u, &iv_sram, 1u, &iv_out, 1u);
+      const OpStamp mme2_after = hz_after.add_op(EngineKind::Mme, 1u, mme1_r, 2u, &iv_sram, 1u);
+      CHECK(mme2_after.tpc == 1u);
+
+      // MME descriptor words[2..7] translation parity: shifting a 256B-aligned HBM GEMM
+      // into SRAM via delta = sram_slot - sub_base must be bit-for-bit identical to building
+      // the GEMM descriptor directly with SRAM addresses!
+      GemmParams gp_hbm{};
+      gp_hbm.addr_a = AddrRef(hT1 + 128u);  // 128B-aligned sub-slice inside 256B-aligned hT1
+      gp_hbm.addr_b = AddrRef(hB);
+      gp_hbm.addr_c = AddrRef(hT2);
+      gp_hbm.M = 64u;
+      gp_hbm.N = 128u;
+      gp_hbm.K = 128u;
+      gp_hbm.dtype_in = DType::BF16;
+      gp_hbm.dtype_out = DType::BF16;
+
+      GemmParams gp_sram = gp_hbm;
+      const uint64_t sram_a_slot = kSramBase + 0x10000ull;
+      const uint64_t sram_c_slot = kSramBase + 0x20000ull;
+      gp_sram.addr_a = AddrRef(sram_a_slot + 128u);
+      gp_sram.addr_c = AddrRef(sram_c_slot);
+
+      auto acts_hbm = build_gemm_activations(gp_hbm);
+      const auto acts_sram = build_gemm_activations(gp_sram);
+      CHECK(acts_hbm.size() == acts_sram.size() && !acts_hbm.empty());
+      const uint64_t da = sram_a_slot - hT1;
+      const uint64_t dc = sram_c_slot - hT2;
+      auto add64 = [](Gaudi2MmeDesc& d, size_t widx, uint64_t delta) {
+        const uint64_t cur = static_cast<uint64_t>(d.words[widx]) |
+                             (static_cast<uint64_t>(d.words[widx + 1u]) << 32);
+        const uint64_t nxt = cur + delta;
+        d.words[widx] = static_cast<uint32_t>(nxt & 0xFFFFFFFFull);
+        d.words[widx + 1u] = static_cast<uint32_t>(nxt >> 32);
+      };
+      for (size_t i = 0u; i < acts_hbm.size(); ++i) {
+        for (int core = 0; core < 2; ++core) {
+          add64(acts_hbm[i].mme[core], 4u, da);
+          add64(acts_hbm[i].mme[core], 2u, dc);
+          CHECK(acts_hbm[i].mme[core].words == acts_sram[i].mme[core].words);
+        }
+      }
+    }
+    std::printf("  PASS [32]: Graph-level Ephemeral HBM->SRAM Promotion Planner, Fail-Closed Guards, WAR Replay & MME Translation Parity\n");
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote) ===\n");
   return 0;
 }

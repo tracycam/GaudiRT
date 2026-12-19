@@ -16,6 +16,7 @@
 #include "hw/mme_regs.hpp"
 #include "hw/tpc_regs.h"
 #include "internal.hpp"
+#include "sram_promote.hpp"
 #include "static_pred_plan.hpp"
 #include "tpc_launch_validate.hpp"
 #include "tpc_tensor_validate.hpp"
@@ -409,6 +410,7 @@ struct MmeOpRec {
   size_t a_span_bytes = 0;
   size_t b_span_bytes = 0;
   size_t c_span_bytes = 0;
+  bool accumulate = false;
   bool is_gemm_head = false;
   uint64_t bf16_flops = 0;
   uint64_t fp16_flops = 0;
@@ -451,11 +453,19 @@ struct EdmaOpRec {
   detail::OpStamp wait;
   uint32_t edma_bytes_patch_id = 0;
   uint32_t edma_bytes_max = 0;
+  size_t full_src_span = 0;
+  size_t full_dst_span = 0;
 };
 
 uint64_t read_desc_u64(const Gaudi2MmeDesc& d, size_t word_idx) {
   return static_cast<uint64_t>(d.words[word_idx]) |
          (static_cast<uint64_t>(d.words[word_idx + 1]) << 32);
+}
+
+void add_desc_u64_inplace(Gaudi2MmeDesc& d, size_t word_idx, uint64_t delta) noexcept {
+  const uint64_t v = read_desc_u64(d, word_idx) + delta;
+  d.words[word_idx] = static_cast<uint32_t>(v & 0xFFFFFFFFull);
+  d.words[word_idx + 1u] = static_cast<uint32_t>(v >> 32);
 }
 
 PackedGraph pack_ops(const std::vector<MmeOpRec>& mme_ops,
@@ -1090,6 +1100,7 @@ std::vector<EdmaOpRec> build_edma_2d_ops(const EdmaCopy2DParams& p,
 struct StaticPredOpRec {
   bool is_mme = false;
   uint16_t start_seq = 0;  // 1-based start seq on own engine inside this segment
+  uint64_t op_index = 0;   // global monotonic logical op index across Graph
   PredicateRef predicate{};
   std::vector<detail::Interval> reads;
   std::vector<detail::Interval> writes;
@@ -2828,25 +2839,43 @@ PackedGraph pack_single_edma_copy_2d(const EdmaCopy2DParams& params,
 // -----------------------------------------------------------------------------
 // Graph::Impl (Single-source-of-truth HazardEngine + Kernel & Slot Ownership)
 // -----------------------------------------------------------------------------
+namespace {
+
+struct ProgOpRef {
+  enum class Kind : uint8_t { Mme = 0, Tpc = 1, Edma = 2, Barrier = 3 };
+  Kind kind = Kind::Mme;
+  uint32_t start_idx = 0;
+  uint16_t count = 0;
+  uint64_t op_index = 0;
+};
+
+struct RecordedSegment {
+  enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2, StaticPredCompute = 3 };
+  Kind kind = Kind::Compute;
+  std::vector<MmeOpRec> mme_ops;
+  std::vector<TpcOpRec> tpc_ops;
+  std::vector<EdmaOpRec> edma_ops;
+  std::vector<ProgOpRef> prog_ops;
+  std::vector<StaticPredOpRec> static_pred_ops;
+  detail::HazardEngine hazard;
+  CommStep comm_step;
+  uint64_t comm_op_index = 0;
+  int32_t wait_comm_step = -1;
+};
+
+}  // namespace
+
 struct Graph::Impl {
-  struct RecordedSegment {
-    enum class Kind : uint8_t { Compute = 0, CommLaunch = 1, ComputeWaitComm = 2, StaticPredCompute = 3 };
-    Kind kind = Kind::Compute;
-    std::vector<MmeOpRec> mme_ops;
-    std::vector<TpcOpRec> tpc_ops;
-    std::vector<EdmaOpRec> edma_ops;
-    std::vector<StaticPredOpRec> static_pred_ops;
-    detail::HazardEngine hazard;
-    CommStep comm_step;
-    int32_t wait_comm_step = -1;
-  };
 
   uint64_t graph_id = g_next_graph_id.fetch_add(1, std::memory_order_relaxed);
   uint64_t bound_device_uid = 0;  // Bound on first TpcKernel or CommStep (0 = device-agnostic)
   std::vector<MmeOpRec> mme_ops;
   std::vector<TpcOpRec> tpc_ops;
   std::vector<EdmaOpRec> edma_ops;
+  std::vector<ProgOpRef> prog_ops;
   std::vector<StaticPredOpRec> static_pred_ops;
+  uint64_t next_op_index = 0;
+  std::vector<detail::EphemeralCandidate> ephemeral_candidates;
   uint16_t static_mme_seq = 0;
   uint16_t static_tpc_seq = 0;
   size_t open_static_mme_ops = 0;
@@ -3039,11 +3068,13 @@ struct Graph::Impl {
       seg.mme_ops = std::move(mme_ops);
       seg.tpc_ops = std::move(tpc_ops);
       seg.edma_ops = std::move(edma_ops);
+      seg.prog_ops = std::move(prog_ops);
       seg.hazard = std::move(hazard);
       sealed_segments.push_back(std::move(seg));
       mme_ops.clear();
       tpc_ops.clear();
       edma_ops.clear();
+      prog_ops.clear();
       hazard = detail::HazardEngine{};
       last_compute_step = static_cast<int32_t>(sealed_segments.size() - 1u);
       // Any prior ComputeWaitComm runs before this newly sealed Compute segment on the
@@ -3156,6 +3187,7 @@ struct Graph::Impl {
     RecordedSegment cseg{};
     cseg.kind = RecordedSegment::Kind::CommLaunch;
     cseg.comm_step = std::move(step);
+    cseg.comm_op_index = next_op_index++;
     sealed_segments.push_back(std::move(cseg));
     return static_cast<int32_t>(sealed_segments.size() - 1u);
   }
@@ -3317,7 +3349,7 @@ PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(
   (void)g.impl_->seal_compute_segment();
   out.segments.reserve(g.impl_->sealed_segments.size());
   for (auto& seg : g.impl_->sealed_segments) {
-    if (seg.kind == Graph::Impl::RecordedSegment::Kind::Compute) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
       detail::FinalizedGraph finalized = seg.hazard.finalize_graph();
       for (size_t i = 0; i < seg.tpc_ops.size(); ++i) {
         seg.tpc_ops[i].wait = finalized.tpc_waits[i];
@@ -3327,7 +3359,7 @@ PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(
       es.compute = pack_ops(seg.mme_ops, seg.tpc_ops, seg.edma_ops,
                             sram_base, sram_size);
       out.segments.push_back(std::move(es));
-    } else if (seg.kind == Graph::Impl::RecordedSegment::Kind::StaticPredCompute) {
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
       PackedEagerSeg es{};
       es.is_static_pred = true;
       es.static_pred = pack_static_pred_ops(dev, seg.static_pred_ops,
@@ -3343,7 +3375,10 @@ PackedEagerBatch GraphInternalAccess::pack_for_eager_dispatch(
   g.impl_->mme_ops.clear();
   g.impl_->tpc_ops.clear();
   g.impl_->edma_ops.clear();
+  g.impl_->prog_ops.clear();
   g.impl_->static_pred_ops.clear();
+  g.impl_->next_op_index = 0u;
+  g.impl_->ephemeral_candidates.clear();
   g.impl_->static_mme_seq = 0u;
   g.impl_->static_tpc_seq = 0u;
   g.impl_->open_static_mme_ops = 0u;
@@ -3376,6 +3411,17 @@ size_t Graph::num_tpc_ops() const {
   return impl_->sealed_tpc_ops + impl_->tpc_ops.size() + impl_->open_static_tpc_ops;
 }
 size_t Graph::num_edma_ops() const { return impl_->sealed_edma_ops + impl_->edma_ops.size(); }
+
+size_t Graph::current_op_index() const noexcept {
+  return static_cast<size_t>(impl_->next_op_index);
+}
+
+void Graph::mark_ephemeral(uint64_t hbm_addr, size_t bytes,
+                           size_t op_begin, size_t op_end) {
+  if (hbm_addr == 0ull || bytes == 0u || op_begin >= op_end) return;
+  impl_->ephemeral_candidates.push_back(detail::EphemeralCandidate{
+      hbm_addr, bytes, static_cast<uint64_t>(op_begin), static_cast<uint64_t>(op_end)});
+}
 
 AddrRef Graph::param_addr(uint64_t initial_addr) {
   const uint32_t pid = impl_->next_patch_id++;
@@ -3473,6 +3519,8 @@ void Graph::barrier() {
     (void)impl_->seal_compute_segment();
   }
   impl_->hazard.barrier();
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Barrier, 0u, 0u, impl_->next_op_index});
 }
 
 void Graph::reserve_segment(size_t need_mme, size_t need_tpc, size_t need_edma) {
@@ -3625,6 +3673,7 @@ void Graph::add_gemm(const GemmParams& params) {
     StaticPredOpRec rec{};
     rec.is_mme = true;
     rec.start_seq = start_seq;
+    rec.op_index = impl_->next_op_index++;
     rec.predicate = params.predicate;
     rec.reads.assign(reads.data(), reads.data() + n_reads);
     rec.writes.push_back(c_iv);
@@ -3644,6 +3693,7 @@ void Graph::add_gemm(const GemmParams& params) {
   impl_->mark_addr_used(params.addr_b);
   impl_->mark_addr_used(params.addr_c);
 
+  const uint32_t mme_start = static_cast<uint32_t>(impl_->mme_ops.size());
   for (size_t i = 0; i < acts.size(); ++i) {
     MmeOpRec rec{};
     rec.pair = acts[i];
@@ -3654,9 +3704,13 @@ void Graph::add_gemm(const GemmParams& params) {
     rec.a_span_bytes = lay.a_span_bytes;
     rec.b_span_bytes = lay.b_span_bytes;
     rec.c_span_bytes = lay.c_span_bytes;
+    rec.accumulate = params.accumulate;
     if (i == 0u) populate_mme_work_fields(rec, params);
     impl_->mme_ops.push_back(rec);
   }
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Mme, mme_start,
+      static_cast<uint16_t>(acts.size()), impl_->next_op_index++});
 }
 
 void Graph::add_tpc(const TpcKernel& kernel,
@@ -3727,6 +3781,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
     StaticPredOpRec rec{};
     rec.is_mme = false;
     rec.start_seq = start_seq;
+    rec.op_index = impl_->next_op_index++;
     rec.predicate = params.predicate;
     rec.reads.assign(reads.data(), reads.data() + n_reads);
     rec.writes.assign(writes.data(), writes.data() + n_writes);
@@ -3749,6 +3804,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
       "Graph::add_tpc(): TpcKernel belongs to a different Device than previously recorded ops");
   impl_->retain_kernel(TpcKernelAccess::code_buf(kernel));
 
+  const uint32_t tpc_start = static_cast<uint32_t>(impl_->tpc_ops.size());
   TpcOpRec op{};
   op.kernel_addr = kernel.code_addr();
   op.tensors = tensors;
@@ -3756,6 +3812,8 @@ void Graph::add_tpc(const TpcKernel& kernel,
   op.params.small_vlm = params.small_vlm || kernel.small_vlm();
   op.wait = wait;
   impl_->tpc_ops.push_back(std::move(op));
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Tpc, tpc_start, 1u, impl_->next_op_index++});
 }
 
 void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
@@ -3776,10 +3834,18 @@ void Graph::add_edma_copy(AddrRef dst, AddrRef src, size_t bytes) {
   impl_->mark_addr_used(dst);
   impl_->mark_addr_used(src);
 
+  const uint32_t edma_start = static_cast<uint32_t>(impl_->edma_ops.size());
   for (size_t i = 0; i < ops.size(); ++i) {
     ops[i].wait = (i == 0) ? wait : detail::OpStamp{};
+    if (i == 0u) {
+      ops[i].full_src_span = bytes;
+      ops[i].full_dst_span = bytes;
+    }
     impl_->edma_ops.push_back(ops[i]);
   }
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Edma, edma_start,
+      static_cast<uint16_t>(ops.size()), impl_->next_op_index++});
 }
 
 void Graph::add_edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes) {
@@ -3810,8 +3876,13 @@ void Graph::add_edma_copy(AddrRef dst, AddrRef src, EdmaBytesArg bytes) {
   impl_->mark_addr_used(src);
   impl_->patch_required[bytes.patch_id] = 1u;
 
+  const uint32_t edma_start = static_cast<uint32_t>(impl_->edma_ops.size());
   ops[0].wait = wait;
+  ops[0].full_src_span = bytes.max_bytes;
+  ops[0].full_dst_span = bytes.max_bytes;
   impl_->edma_ops.push_back(ops[0]);
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Edma, edma_start, 1u, impl_->next_op_index++});
 }
 
 void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
@@ -3833,10 +3904,18 @@ void Graph::add_edma_copy_2d(const EdmaCopy2DParams& params) {
   impl_->mark_addr_used(params.dst);
   impl_->mark_addr_used(params.src);
 
+  const uint32_t edma_start = static_cast<uint32_t>(impl_->edma_ops.size());
   for (size_t i = 0; i < ops.size(); ++i) {
     ops[i].wait = (i == 0) ? wait : detail::OpStamp{};
+    if (i == 0u) {
+      ops[i].full_src_span = src_span;
+      ops[i].full_dst_span = dst_span;
+    }
     impl_->edma_ops.push_back(ops[i]);
   }
+  impl_->prog_ops.push_back(ProgOpRef{
+      ProgOpRef::Kind::Edma, edma_start,
+      static_cast<uint16_t>(ops.size()), impl_->next_op_index++});
 }
 
 namespace {
@@ -4073,6 +4152,448 @@ void merge_slot_bounds(std::vector<detail::SlotOffsetBounds>& dst,
   detail::merge_slot_offset_bounds(dst, src);
 }
 
+uint64_t tpc_dense_logical_bytes(const TensorDesc& td) noexcept {
+  const uint32_t nd = std::clamp<uint32_t>(td.ndims, 1u, 5u);
+  uint64_t elems = 1ull;
+  for (uint32_t d = 0u; d < nd; ++d) {
+    const uint64_t dim = td.dims[d];
+    if (dim == 0ull) return 0ull;
+    if (elems > std::numeric_limits<uint64_t>::max() / dim) return 0ull;
+    elems *= dim;
+  }
+  const uint64_t esz = dtype_size(td.dtype);
+  if (esz == 0ull || elems > std::numeric_limits<uint64_t>::max() / esz) return 0ull;
+  return elems * esz;
+}
+
+detail::SramPromoteOperand make_tpc_promote_operand(const TensorDesc& td,
+                                                    bool is_predicated) {
+  const size_t span = detail::validate_tpc_tensor_desc(td);
+  const uint64_t logical = tpc_dense_logical_bytes(td);
+  uint64_t traffic = 0ull;
+  if (!is_predicated) {
+    if (td.hbm_bytes_mode == HbmBytesMode::DenseDescriptor) {
+      traffic = logical;
+      if (td.access == Access::ReadWrite) {
+        traffic = (traffic <= std::numeric_limits<uint64_t>::max() / 2ull)
+                      ? (traffic * 2ull)
+                      : std::numeric_limits<uint64_t>::max();
+      }
+    } else if (td.hbm_bytes_mode == HbmBytesMode::ExactHint) {
+      traffic = td.accessed_bytes_hint;
+    }
+  }
+  const bool is_read = (td.access == Access::Read || td.access == Access::ReadWrite);
+  const bool is_write = (td.access == Access::Write || td.access == Access::ReadWrite);
+  const bool is_dense_init =
+      (!is_predicated) && (td.access == Access::Write) &&
+      ((td.hbm_bytes_mode == HbmBytesMode::DenseDescriptor && logical == span) ||
+       (td.hbm_bytes_mode == HbmBytesMode::ExactHint && td.accessed_bytes_hint >= span));
+  return detail::SramPromoteOperand{
+      td.addr.addr,
+      static_cast<uint64_t>(span),
+      traffic,
+      is_read,
+      is_write,
+      is_dense_init,
+      td.addr.is_patched(),
+      /*is_predicate_line=*/false};
+}
+
+void add_patched_forbidden_range(const AddrRef& ref,
+                                 size_t span_bytes,
+                                 const std::vector<uint8_t>& patch_initially_bound,
+                                 const std::vector<uint64_t>& patch_initial_bases,
+                                 std::vector<detail::SramForbiddenRange>& forbidden) {
+  if (!ref.is_patched() || span_bytes == 0u) return;
+  if (ref.patch_id >= patch_initially_bound.size() || !patch_initially_bound[ref.patch_id]) return;
+  try {
+    const uint64_t lo = detail::apply_signed_offset(patch_initial_bases[ref.patch_id], ref.patch_offset);
+    if (lo <= std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(span_bytes)) {
+      forbidden.push_back(detail::SramForbiddenRange{lo, lo + static_cast<uint64_t>(span_bytes)});
+    }
+  } catch (...) {
+  }
+}
+
+void replay_compute_segment_hazard(RecordedSegment& seg) {
+  detail::HazardEngine hz;
+  for (const auto& p : seg.prog_ops) {
+    switch (p.kind) {
+      case ProgOpRef::Kind::Barrier:
+        hz.barrier();
+        break;
+      case ProgOpRef::Kind::Mme: {
+        const auto& rec = seg.mme_ops[p.start_idx];
+        const detail::Interval c_iv = detail::Interval::make(rec.addr_c, rec.c_span_bytes);
+        std::array<detail::Interval, 3> reads{};
+        size_t n_reads = 0u;
+        reads[n_reads++] = detail::Interval::make(rec.addr_a, rec.a_span_bytes);
+        reads[n_reads++] = detail::Interval::make(rec.addr_b, rec.b_span_bytes);
+        if (rec.accumulate) {
+          reads[n_reads++] = c_iv;
+        }
+        const detail::OpStamp w = hz.add_op(
+            detail::EngineKind::Mme, p.count, reads.data(), n_reads, &c_iv, 1u);
+        for (uint16_t k = 0u; k < p.count; ++k) {
+          seg.mme_ops[p.start_idx + k].wait = (k == 0u) ? w : detail::OpStamp{};
+        }
+        break;
+      }
+      case ProgOpRef::Kind::Tpc: {
+        auto& rec = seg.tpc_ops[p.start_idx];
+        std::array<detail::Interval, 16> reads{};
+        std::array<detail::Interval, 16> writes{};
+        size_t n_reads = 0u, n_writes = 0u;
+        for (const auto& td : rec.tensors) {
+          const size_t span = detail::validate_tpc_tensor_desc(td);
+          const detail::Interval iv = detail::Interval::make(td.addr, span);
+          if (td.access == Access::Read || td.access == Access::ReadWrite) {
+            reads[n_reads++] = iv;
+          }
+          if (td.access == Access::Write || td.access == Access::ReadWrite) {
+            writes[n_writes++] = iv;
+          }
+        }
+        rec.wait = hz.add_op(
+            detail::EngineKind::Tpc, 1u, reads.data(), n_reads, writes.data(), n_writes);
+        break;
+      }
+      case ProgOpRef::Kind::Edma: {
+        const auto& rec0 = seg.edma_ops[p.start_idx];
+        const detail::Interval r_iv = detail::Interval::make(rec0.plan.src, rec0.full_src_span);
+        const detail::Interval w_iv = detail::Interval::make(rec0.plan.dst, rec0.full_dst_span);
+        const detail::OpStamp w = hz.add_op(
+            detail::EngineKind::Edma, p.count, &r_iv, 1u, &w_iv, 1u);
+        for (uint16_t k = 0u; k < p.count; ++k) {
+          seg.edma_ops[p.start_idx + k].wait = (k == 0u) ? w : detail::OpStamp{};
+        }
+        break;
+      }
+    }
+  }
+  seg.hazard = std::move(hz);
+}
+
+detail::SramPromotionPlan apply_sram_promotion(
+    std::vector<RecordedSegment>& segs,
+    const std::vector<detail::EphemeralCandidate>& candidates,
+    uint64_t sram_base,
+    uint64_t sram_size,
+    const std::vector<detail::UnorderedAliasPair>& graph_disjoint_pairs,
+    const std::vector<uint8_t>& patch_initially_bound,
+    const std::vector<uint64_t>& patch_initial_bases) {
+  std::vector<detail::SramForbiddenRange> forbidden;
+  for (const auto& pair : graph_disjoint_pairs) {
+    if (pair.a.domain == 0u && !pair.a.empty()) {
+      forbidden.push_back(detail::SramForbiddenRange{pair.a.u_lo, pair.a.u_lo + pair.a.len});
+    }
+    if (pair.b.domain == 0u && !pair.b.empty()) {
+      forbidden.push_back(detail::SramForbiddenRange{pair.b.u_lo, pair.b.u_lo + pair.b.len});
+    }
+  }
+
+  std::vector<detail::SramPromoteOp> promote_ops;
+  for (const auto& seg : segs) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
+      for (const auto& p : seg.prog_ops) {
+        if (p.kind == ProgOpRef::Kind::Barrier) continue;
+        detail::SramPromoteOp sop{};
+        sop.op_index = p.op_index;
+        sop.is_comm = false;
+        sop.is_predicated = false;
+        if (p.kind == ProgOpRef::Kind::Mme) {
+          const auto& rec = seg.mme_ops[p.start_idx];
+          add_patched_forbidden_range(rec.addr_a, rec.a_span_bytes, patch_initially_bound,
+                                      patch_initial_bases, forbidden);
+          add_patched_forbidden_range(rec.addr_b, rec.b_span_bytes, patch_initially_bound,
+                                      patch_initial_bases, forbidden);
+          add_patched_forbidden_range(rec.addr_c, rec.c_span_bytes, patch_initially_bound,
+                                      patch_initial_bases, forbidden);
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.addr_a.addr, static_cast<uint64_t>(rec.a_span_bytes),
+              rec.hbm_valid ? rec.a_bytes : 0ull,
+              /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+              rec.addr_a.is_patched(), /*is_predicate_line=*/false});
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.addr_b.addr, static_cast<uint64_t>(rec.b_span_bytes),
+              rec.hbm_valid ? rec.b_bytes : 0ull,
+              /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+              rec.addr_b.is_patched(), /*is_predicate_line=*/false});
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.addr_c.addr, static_cast<uint64_t>(rec.c_span_bytes),
+              rec.hbm_valid ? rec.c_bytes : 0ull,
+              /*is_read=*/rec.accumulate, /*is_write=*/true,
+              /*is_dense_init=*/(!rec.accumulate && rec.hbm_valid &&
+                                 rec.c_bytes == static_cast<uint64_t>(rec.c_span_bytes)),
+              rec.addr_c.is_patched(), /*is_predicate_line=*/false});
+        } else if (p.kind == ProgOpRef::Kind::Tpc) {
+          const auto& rec = seg.tpc_ops[p.start_idx];
+          sop.operands.reserve(rec.tensors.size());
+          for (const auto& td : rec.tensors) {
+            auto opr = make_tpc_promote_operand(td, /*is_predicated=*/false);
+            if (td.addr.is_patched()) {
+              add_patched_forbidden_range(td.addr, static_cast<size_t>(opr.span_bytes),
+                                          patch_initially_bound, patch_initial_bases, forbidden);
+            }
+            sop.operands.push_back(opr);
+          }
+        } else if (p.kind == ProgOpRef::Kind::Edma) {
+          for (uint16_t k = 0u; k < p.count; ++k) {
+            const auto& rk = seg.edma_ops[p.start_idx + k];
+            const bool dyn_bytes = (rk.edma_bytes_patch_id != 0u);
+            const size_t s_span = dyn_bytes ? static_cast<size_t>(rk.edma_bytes_max)
+                                            : detail::edma_op_src_span(rk.plan);
+            const size_t d_span = dyn_bytes ? static_cast<size_t>(rk.edma_bytes_max)
+                                            : detail::edma_op_dst_span(rk.plan);
+            const uint64_t xfer = dyn_bytes ? 0ull
+                                            : (static_cast<uint64_t>(rk.plan.row_bytes) *
+                                               static_cast<uint64_t>(rk.plan.rows));
+            const bool dst_dense =
+                !dyn_bytes && (!rk.plan.is_2d || rk.plan.rows <= 1u ||
+                               rk.plan.dst_stride == rk.plan.row_bytes);
+            add_patched_forbidden_range(rk.plan.src, s_span, patch_initially_bound,
+                                        patch_initial_bases, forbidden);
+            add_patched_forbidden_range(rk.plan.dst, d_span, patch_initially_bound,
+                                        patch_initial_bases, forbidden);
+            sop.operands.push_back(detail::SramPromoteOperand{
+                rk.plan.src.addr, static_cast<uint64_t>(s_span), xfer,
+                /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+                rk.plan.src.is_patched(), /*is_predicate_line=*/false});
+            sop.operands.push_back(detail::SramPromoteOperand{
+                rk.plan.dst.addr, static_cast<uint64_t>(d_span), xfer,
+                /*is_read=*/false, /*is_write=*/true, /*is_dense_init=*/dst_dense,
+                rk.plan.dst.is_patched(), /*is_predicate_line=*/false});
+          }
+        }
+        promote_ops.push_back(std::move(sop));
+      }
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
+      for (const auto& rec : seg.static_pred_ops) {
+        detail::SramPromoteOp sop{};
+        sop.op_index = rec.op_index;
+        sop.is_comm = false;
+        sop.is_predicated = rec.predicate.active();
+        if (rec.predicate.active()) {
+          add_patched_forbidden_range(rec.predicate.line, detail::kPredicateLineBytes,
+                                      patch_initially_bound, patch_initial_bases, forbidden);
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.predicate.line.addr, detail::kPredicateLineBytes, 0ull,
+              /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+              rec.predicate.line.is_patched(), /*is_predicate_line=*/true});
+        }
+        if (rec.is_mme) {
+          const GemmResolvedLayout lay = resolve_gemm_layout(rec.gemm_params);
+          uint64_t ab = 0ull, bb = 0ull, cb = 0ull;
+          const bool hbm_ok = detail::compute_gemm_operand_bytes(rec.gemm_params, ab, bb, cb);
+          add_patched_forbidden_range(rec.gemm_params.addr_a, lay.a_span_bytes,
+                                      patch_initially_bound, patch_initial_bases, forbidden);
+          add_patched_forbidden_range(rec.gemm_params.addr_b, lay.b_span_bytes,
+                                      patch_initially_bound, patch_initial_bases, forbidden);
+          add_patched_forbidden_range(rec.gemm_params.addr_c, lay.c_span_bytes,
+                                      patch_initially_bound, patch_initial_bases, forbidden);
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.gemm_params.addr_a.addr, static_cast<uint64_t>(lay.a_span_bytes),
+              (!sop.is_predicated && hbm_ok) ? ab : 0ull,
+              /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+              rec.gemm_params.addr_a.is_patched(), /*is_predicate_line=*/false});
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.gemm_params.addr_b.addr, static_cast<uint64_t>(lay.b_span_bytes),
+              (!sop.is_predicated && hbm_ok) ? bb : 0ull,
+              /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+              rec.gemm_params.addr_b.is_patched(), /*is_predicate_line=*/false});
+          sop.operands.push_back(detail::SramPromoteOperand{
+              rec.gemm_params.addr_c.addr, static_cast<uint64_t>(lay.c_span_bytes),
+              (!sop.is_predicated && hbm_ok) ? cb : 0ull,
+              /*is_read=*/rec.gemm_params.accumulate, /*is_write=*/true,
+              /*is_dense_init=*/(!sop.is_predicated && !rec.gemm_params.accumulate &&
+                                 hbm_ok && cb == static_cast<uint64_t>(lay.c_span_bytes)),
+              rec.gemm_params.addr_c.is_patched(), /*is_predicate_line=*/false});
+        } else {
+          for (const auto& td : rec.tpc_tensors) {
+            auto opr = make_tpc_promote_operand(td, sop.is_predicated);
+            if (td.addr.is_patched()) {
+              add_patched_forbidden_range(td.addr, static_cast<size_t>(opr.span_bytes),
+                                          patch_initially_bound, patch_initial_bases, forbidden);
+            }
+            sop.operands.push_back(opr);
+          }
+        }
+        promote_ops.push_back(std::move(sop));
+      }
+    } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
+      detail::SramPromoteOp sop{};
+      sop.op_index = seg.comm_op_index;
+      sop.is_comm = true;
+      sop.is_predicated = false;
+      if (seg.comm_step.send_bytes > 0u) {
+        add_patched_forbidden_range(seg.comm_step.send, seg.comm_step.send_bytes,
+                                    patch_initially_bound, patch_initial_bases, forbidden);
+        sop.operands.push_back(detail::SramPromoteOperand{
+            seg.comm_step.send.addr, static_cast<uint64_t>(seg.comm_step.send_bytes), 0ull,
+            /*is_read=*/true, /*is_write=*/false, /*is_dense_init=*/false,
+            seg.comm_step.send.is_patched(), /*is_predicate_line=*/false});
+      }
+      if (seg.comm_step.recv_bytes > 0u) {
+        add_patched_forbidden_range(seg.comm_step.recv, seg.comm_step.recv_bytes,
+                                    patch_initially_bound, patch_initial_bases, forbidden);
+        const bool dense_recv =
+            !is_variable_comm_op(seg.comm_step.kind) &&
+            (seg.comm_step.comm_slice_patch_id == 0u);
+        sop.operands.push_back(detail::SramPromoteOperand{
+            seg.comm_step.recv.addr, static_cast<uint64_t>(seg.comm_step.recv_bytes), 0ull,
+            /*is_read=*/false, /*is_write=*/true, /*is_dense_init=*/dense_recv,
+            seg.comm_step.recv.is_patched(), /*is_predicate_line=*/false});
+      }
+      promote_ops.push_back(std::move(sop));
+    }
+  }
+
+  detail::SramPromotionPlan plan = detail::plan_sram_promotions(
+      promote_ops, candidates, sram_base, sram_size, forbidden);
+  if (plan.promoted.empty()) {
+    return plan;
+  }
+
+  auto find_decision = [&](uint64_t op_index, uint64_t addr) -> const detail::SramPromotionDecision* {
+    for (const auto& d : plan.promoted) {
+      if (op_index >= d.op_begin && op_index < d.op_end &&
+          addr >= d.hbm_lo && addr < d.hbm_hi) {
+        return &d;
+      }
+    }
+    return nullptr;
+  };
+
+  auto rewrite_addr_ref = [&](uint64_t op_index, AddrRef& ref, uint64_t& delta_out) -> bool {
+    if (ref.is_patched() || ref.addr == 0ull) return false;
+    const auto* d = find_decision(op_index, ref.addr);
+    if (!d) return false;
+    delta_out = d->sram_addr - d->sub_base;  // exact modulo 2^64
+    ref.addr = d->sram_addr + (ref.addr - d->sub_base);
+    return true;
+  };
+
+  for (auto& seg : segs) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
+      bool seg_modified = false;
+      for (const auto& p : seg.prog_ops) {
+        if (p.kind == ProgOpRef::Kind::Mme) {
+          uint64_t da = 0ull, db = 0ull, dc = 0ull;
+          const auto& head = seg.mme_ops[p.start_idx];
+          AddrRef ra = head.addr_a, rb = head.addr_b, rc = head.addr_c;
+          const bool mod_a = rewrite_addr_ref(p.op_index, ra, da);
+          const bool mod_b = rewrite_addr_ref(p.op_index, rb, db);
+          const bool mod_c = rewrite_addr_ref(p.op_index, rc, dc);
+          if (mod_a || mod_b || mod_c) {
+            seg_modified = true;
+            for (uint16_t k = 0u; k < p.count; ++k) {
+              auto& rec = seg.mme_ops[p.start_idx + k];
+              if (mod_a) {
+                rec.addr_a = ra;
+                add_desc_u64_inplace(rec.pair.mme[0], 4u, da);
+                add_desc_u64_inplace(rec.pair.mme[1], 4u, da);
+              }
+              if (mod_b) {
+                rec.addr_b = rb;
+                add_desc_u64_inplace(rec.pair.mme[0], 6u, db);
+                add_desc_u64_inplace(rec.pair.mme[1], 6u, db);
+              }
+              if (mod_c) {
+                rec.addr_c = rc;
+                add_desc_u64_inplace(rec.pair.mme[0], 2u, dc);
+                add_desc_u64_inplace(rec.pair.mme[1], 2u, dc);
+              }
+            }
+          }
+        } else if (p.kind == ProgOpRef::Kind::Tpc) {
+          auto& rec = seg.tpc_ops[p.start_idx];
+          for (auto& td : rec.tensors) {
+            uint64_t delta = 0ull;
+            if (rewrite_addr_ref(p.op_index, td.addr, delta)) {
+              seg_modified = true;
+            }
+          }
+        } else if (p.kind == ProgOpRef::Kind::Edma) {
+          for (uint16_t k = 0u; k < p.count; ++k) {
+            auto& rk = seg.edma_ops[p.start_idx + k];
+            uint64_t delta = 0ull;
+            if (rewrite_addr_ref(p.op_index, rk.plan.src, delta)) seg_modified = true;
+            if (rewrite_addr_ref(p.op_index, rk.plan.dst, delta)) seg_modified = true;
+          }
+        }
+      }
+      if (seg_modified) {
+        replay_compute_segment_hazard(seg);
+      }
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
+      for (auto& rec : seg.static_pred_ops) {
+        if (rec.is_mme) {
+          uint64_t da = 0ull, db = 0ull, dc = 0ull;
+          const bool mod_a = rewrite_addr_ref(rec.op_index, rec.gemm_params.addr_a, da);
+          const bool mod_b = rewrite_addr_ref(rec.op_index, rec.gemm_params.addr_b, db);
+          const bool mod_c = rewrite_addr_ref(rec.op_index, rec.gemm_params.addr_c, dc);
+          if (mod_a || mod_b || mod_c) {
+            for (auto& pair : rec.mme_acts) {
+              if (mod_a) {
+                add_desc_u64_inplace(pair.mme[0], 4u, da);
+                add_desc_u64_inplace(pair.mme[1], 4u, da);
+              }
+              if (mod_b) {
+                add_desc_u64_inplace(pair.mme[0], 6u, db);
+                add_desc_u64_inplace(pair.mme[1], 6u, db);
+              }
+              if (mod_c) {
+                add_desc_u64_inplace(pair.mme[0], 2u, dc);
+                add_desc_u64_inplace(pair.mme[1], 2u, dc);
+              }
+            }
+            const GemmResolvedLayout lay = resolve_gemm_layout(rec.gemm_params);
+            const detail::Interval c_iv =
+                detail::Interval::make(rec.gemm_params.addr_c, lay.c_span_bytes);
+            rec.reads.clear();
+            rec.reads.push_back(detail::Interval::make(rec.gemm_params.addr_a, lay.a_span_bytes));
+            rec.reads.push_back(detail::Interval::make(rec.gemm_params.addr_b, lay.b_span_bytes));
+            if (rec.gemm_params.accumulate) rec.reads.push_back(c_iv);
+            if (rec.predicate.active()) {
+              rec.reads.push_back(
+                  detail::Interval::make(rec.predicate.line, detail::kPredicateLineBytes));
+            }
+            rec.writes.clear();
+            rec.writes.push_back(c_iv);
+          }
+        } else {
+          bool mod = false;
+          for (auto& td : rec.tpc_tensors) {
+            uint64_t delta = 0ull;
+            if (rewrite_addr_ref(rec.op_index, td.addr, delta)) mod = true;
+          }
+          if (mod) {
+            rec.reads.clear();
+            rec.writes.clear();
+            for (const auto& td : rec.tpc_tensors) {
+              const size_t span = detail::validate_tpc_tensor_desc(td);
+              const detail::Interval iv = detail::Interval::make(td.addr, span);
+              if (td.access == Access::Read || td.access == Access::ReadWrite) {
+                rec.reads.push_back(iv);
+              }
+              if (td.access == Access::Write || td.access == Access::ReadWrite) {
+                rec.writes.push_back(iv);
+              }
+            }
+            if (rec.predicate.active()) {
+              rec.reads.push_back(
+                  detail::Interval::make(rec.predicate.line, detail::kPredicateLineBytes));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return plan;
+}
+
 }  // namespace
 
 GraphExec Graph::compile(const Device& dev) const {
@@ -4106,6 +4627,45 @@ GraphExec Graph::compile(const Device& dev) const {
       !impl_->mme_ops.empty() || !impl_->tpc_ops.empty() || !impl_->edma_ops.empty();
   const bool has_trailing_static_pred = !impl_->static_pred_ops.empty();
 
+  // Optional graph-level Ephemeral HBM -> 48 MiB SRAM promotion pass (zero cost when
+  // no ephemeral candidates were marked; strictly const-safe via local working segments).
+  std::vector<RecordedSegment> promoted_segs;
+  detail::SramPromotionPlan promo_plan{};
+  bool use_promoted_segs = false;
+  if (!impl_->ephemeral_candidates.empty() && dev.props().sram_size > 0u) {
+    promoted_segs = impl_->sealed_segments;
+    if (has_trailing_compute) {
+      RecordedSegment seg{};
+      seg.kind = RecordedSegment::Kind::Compute;
+      seg.mme_ops = impl_->mme_ops;
+      seg.tpc_ops = impl_->tpc_ops;
+      seg.edma_ops = impl_->edma_ops;
+      seg.prog_ops = impl_->prog_ops;
+      seg.hazard = impl_->hazard;
+      promoted_segs.push_back(std::move(seg));
+    } else if (has_trailing_static_pred) {
+      RecordedSegment seg{};
+      seg.kind = RecordedSegment::Kind::StaticPredCompute;
+      seg.static_pred_ops = impl_->static_pred_ops;
+      promoted_segs.push_back(std::move(seg));
+    }
+    promo_plan = apply_sram_promotion(
+        promoted_segs, impl_->ephemeral_candidates,
+        dev.props().sram_base, dev.props().sram_size,
+        impl_->graph_disjoint_pairs,
+        impl_->patch_initially_bound, impl_->patch_initial_bases);
+    if (!promo_plan.promoted.empty()) {
+      use_promoted_segs = true;
+    } else {
+      promoted_segs.clear();
+    }
+  }
+
+  const std::vector<RecordedSegment>& segs_ref =
+      use_promoted_segs ? promoted_segs : impl_->sealed_segments;
+  const bool eff_trailing_compute = use_promoted_segs ? false : has_trailing_compute;
+  const bool eff_trailing_static_pred = use_promoted_segs ? false : has_trailing_static_pred;
+
   auto finalize_single_compute = [&](const std::vector<MmeOpRec>& mme,
                                      const std::vector<TpcOpRec>& tpc,
                                      const std::vector<EdmaOpRec>& edma,
@@ -4114,6 +4674,9 @@ GraphExec Graph::compile(const Device& dev) const {
         dev, impl_->graph_id, mme, tpc, edma, hz, impl_->kernel_refs,
         impl_->slot_kinds, impl_->patch_required, impl_->patch_initially_bound,
         impl_->patch_initial_bases);
+    ex->promoted_ephemeral_count = promo_plan.promoted.size();
+    ex->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
+    ex->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
     merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
     ex->addr_slot_aligns = impl_->addr_slot_aligns;
     ex->edma_slot_max_bytes = impl_->edma_slot_max_bytes;
@@ -4133,7 +4696,7 @@ GraphExec Graph::compile(const Device& dev) const {
   };
 
   // Fast path: pure-compute single-segment GraphExec (zero extra indirection/overhead).
-  if (impl_->sealed_segments.empty() && !has_trailing_static_pred) {
+  if (!use_promoted_segs && impl_->sealed_segments.empty() && !has_trailing_static_pred) {
     return finalize_single_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
 
@@ -4141,45 +4704,45 @@ GraphExec Graph::compile(const Device& dev) const {
   size_t num_static_pred_segs = 0u;
   size_t num_comm_steps = 0u;
   size_t num_wait_steps = 0u;
-  for (const auto& seg : impl_->sealed_segments) {
-    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+  for (const auto& seg : segs_ref) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
       ++num_compute_segs;
-    } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
       ++num_static_pred_segs;
-    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+    } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
       ++num_comm_steps;
     } else {
       ++num_wait_steps;
     }
   }
-  if (has_trailing_compute) {
+  if (eff_trailing_compute) {
     ++num_compute_segs;
   }
-  if (has_trailing_static_pred) {
+  if (eff_trailing_static_pred) {
     ++num_static_pred_segs;
   }
 
   // Also preserve the single-segment pure-compute fast path if the caller recorded an
-  // unused Event during capture without ever forking onto a Comm stream.
+  // unused Event during capture without ever forking onto a Comm stream (or after promotion).
   if (num_comm_steps == 0u && num_wait_steps == 0u && num_static_pred_segs == 0u &&
-      num_compute_segs == 1u && !has_trailing_compute) {
-    const auto& seg = impl_->sealed_segments[0];
+      num_compute_segs == 1u && !eff_trailing_compute) {
+    const auto& seg = segs_ref[0];
     return finalize_single_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
   }
 
   // Composite Compute + StaticPredCompute + Comm GraphExec: validate exact deadlock-freedom
   // concurrency windows (unbounded total sequential multi-layer depth; only concurrent
   // unjoined Fork-Join windows are bounded by hardware sync-slot & CG capacity).
-  const size_t total_steps = impl_->sealed_segments.size() +
-                             (has_trailing_compute ? 1u : 0u) +
-                             (has_trailing_static_pred ? 1u : 0u);
+  const size_t total_steps = segs_ref.size() +
+                             (eff_trailing_compute ? 1u : 0u) +
+                             (eff_trailing_static_pred ? 1u : 0u);
   struct ForkJoinBudgetTracker {
     struct OpenComm {
       size_t step_idx = 0;
       const void* comm_id = nullptr;
       size_t fork_compute_segs = 0;
     };
-    const std::vector<Impl::RecordedSegment>& segs;
+    const std::vector<RecordedSegment>& segs;
     std::vector<OpenComm> open_comms;
 
     void on_comm_launch(size_t step_idx, const void* comm_id) {
@@ -4243,7 +4806,7 @@ GraphExec Graph::compile(const Device& dev) const {
         }
         for (int32_t w : segs[cur].comm_step.wait_steps) {
           if (w >= 0 && static_cast<size_t>(w) < segs.size() &&
-              segs[static_cast<size_t>(w)].kind == Impl::RecordedSegment::Kind::CommLaunch) {
+              segs[static_cast<size_t>(w)].kind == RecordedSegment::Kind::CommLaunch) {
             stack.push_back(static_cast<size_t>(w));
           }
         }
@@ -4252,20 +4815,20 @@ GraphExec Graph::compile(const Device& dev) const {
   };
   // Pre-plan all sealed StaticPredCompute segments on the host so the Fork-Join epoch budget
   // check uses EXACT epoch counts BEFORE allocating or uploading any earlier segment (P1-G6).
-  std::vector<StaticPredHostPlan> sealed_sp_plans(impl_->sealed_segments.size());
+  std::vector<StaticPredHostPlan> sealed_sp_plans(segs_ref.size());
   {
-    ForkJoinBudgetTracker pre_fj{impl_->sealed_segments, {}};
-    for (size_t i = 0u; i < impl_->sealed_segments.size(); ++i) {
-      const auto& seg = impl_->sealed_segments[i];
-      if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+    ForkJoinBudgetTracker pre_fj{segs_ref, {}};
+    for (size_t i = 0u; i < segs_ref.size(); ++i) {
+      const auto& seg = segs_ref[i];
+      if (seg.kind == RecordedSegment::Kind::Compute) {
         pre_fj.on_compute_epochs(1u);
-      } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
+      } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
         sealed_sp_plans[i] = build_static_pred_host_plan(seg.static_pred_ops);
         pre_fj.on_compute_epochs(sealed_sp_plans[i].dag.epochs.size());
-      } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+      } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
         pre_fj.on_comm_launch(i, seg.comm_step.comm_identity);
       } else if (seg.wait_comm_step >= 0 &&
-                 static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size()) {
+                 static_cast<size_t>(seg.wait_comm_step) < segs_ref.size()) {
         pre_fj.close_reachable(static_cast<size_t>(seg.wait_comm_step));
       }
     }
@@ -4283,16 +4846,16 @@ GraphExec Graph::compile(const Device& dev) const {
   };
   std::vector<detail::ForkJoinStepDesc> fj_steps;
   fj_steps.reserve(total_steps);
-  for (const auto& seg : impl_->sealed_segments) {
+  for (const auto& seg : segs_ref) {
     detail::ForkJoinStepDesc d{};
-    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+    if (seg.kind == RecordedSegment::Kind::Compute) {
       d.kind = detail::ForkJoinStepDesc::Kind::Compute;
       d.reads = seg.hazard.segment_reads();
       d.writes = seg.hazard.segment_writes();
-    } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
       d.kind = detail::ForkJoinStepDesc::Kind::Compute;
       collect_sp_intervals(seg.static_pred_ops, d.reads, d.writes);
-    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+    } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
       d.kind = detail::ForkJoinStepDesc::Kind::CommLaunch;
       d.comm_identity = seg.comm_step.comm_identity;
       d.wait_steps = seg.comm_step.wait_steps;
@@ -4308,10 +4871,10 @@ GraphExec Graph::compile(const Device& dev) const {
     }
     fj_steps.push_back(std::move(d));
   }
-  if (has_trailing_compute || has_trailing_static_pred) {
+  if (eff_trailing_compute || eff_trailing_static_pred) {
     detail::ForkJoinStepDesc d{};
     d.kind = detail::ForkJoinStepDesc::Kind::Compute;
-    if (has_trailing_compute) {
+    if (eff_trailing_compute) {
       d.reads = impl_->hazard.segment_reads();
       d.writes = impl_->hazard.segment_writes();
     } else {
@@ -4324,6 +4887,9 @@ GraphExec Graph::compile(const Device& dev) const {
   auto top = std::make_shared<GraphExec::Impl>();
   top->graph_id = impl_->graph_id;
   top->device_uid = dev.impl().device_uid;
+  top->promoted_ephemeral_count = promo_plan.promoted.size();
+  top->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
+  top->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
   top->kernel_refs = impl_->kernel_refs;
   top->slot_kinds = impl_->slot_kinds;
   top->patch_required = impl_->patch_required;
@@ -4369,7 +4935,7 @@ GraphExec Graph::compile(const Device& dev) const {
     top->steps.push_back(std::move(st));
   };
 
-  ForkJoinBudgetTracker exact_fj{impl_->sealed_segments, {}};
+  ForkJoinBudgetTracker exact_fj{segs_ref, {}};
   auto append_static_pred = [&](const std::vector<StaticPredOpRec>& ops, size_t max_epochs,
                                 const StaticPredHostPlan* preplanned = nullptr) {
     auto sp = std::make_shared<StaticPredSegment>(
@@ -4397,16 +4963,16 @@ GraphExec Graph::compile(const Device& dev) const {
     return n_epochs;
   };
 
-  for (size_t i = 0u; i < impl_->sealed_segments.size(); ++i) {
-    const auto& seg = impl_->sealed_segments[i];
-    if (seg.kind == Impl::RecordedSegment::Kind::Compute) {
+  for (size_t i = 0u; i < segs_ref.size(); ++i) {
+    const auto& seg = segs_ref[i];
+    if (seg.kind == RecordedSegment::Kind::Compute) {
       exact_fj.on_compute_epochs(1u);
       append_compute(seg.mme_ops, seg.tpc_ops, seg.edma_ops, seg.hazard);
-    } else if (seg.kind == Impl::RecordedSegment::Kind::StaticPredCompute) {
+    } else if (seg.kind == RecordedSegment::Kind::StaticPredCompute) {
       const size_t n_epochs = append_static_pred(
           seg.static_pred_ops, exact_fj.remaining_compute_headroom(), &sealed_sp_plans[i]);
       exact_fj.on_compute_epochs(n_epochs);
-    } else if (seg.kind == Impl::RecordedSegment::Kind::CommLaunch) {
+    } else if (seg.kind == RecordedSegment::Kind::CommLaunch) {
       if (seg.comm_step.send.is_patched() || seg.comm_step.recv.is_patched() ||
           seg.comm_step.comm_slice_patch_id != 0u) {
         top->composite_has_patches = true;
@@ -4422,26 +4988,26 @@ GraphExec Graph::compile(const Device& dev) const {
       st.kind = GraphStep::Kind::ComputeWaitComm;
       st.wait_comm_step = seg.wait_comm_step;
       if (seg.wait_comm_step >= 0 &&
-          static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size() &&
-          impl_->sealed_segments[static_cast<size_t>(seg.wait_comm_step)].kind ==
-              Impl::RecordedSegment::Kind::CommLaunch) {
+          static_cast<size_t>(seg.wait_comm_step) < segs_ref.size() &&
+          segs_ref[static_cast<size_t>(seg.wait_comm_step)].kind ==
+              RecordedSegment::Kind::CommLaunch) {
         st.label = std::string("wait_") +
-                   comm_op_name(impl_->sealed_segments[static_cast<size_t>(seg.wait_comm_step)]
+                   comm_op_name(segs_ref[static_cast<size_t>(seg.wait_comm_step)]
                                     .comm_step.kind);
       } else {
         st.label = "wait_comm";
       }
       top->steps.push_back(std::move(st));
       if (seg.wait_comm_step >= 0 &&
-          static_cast<size_t>(seg.wait_comm_step) < impl_->sealed_segments.size()) {
+          static_cast<size_t>(seg.wait_comm_step) < segs_ref.size()) {
         exact_fj.close_reachable(static_cast<size_t>(seg.wait_comm_step));
       }
     }
   }
-  if (has_trailing_compute) {
+  if (eff_trailing_compute) {
     append_compute(impl_->mme_ops, impl_->tpc_ops, impl_->edma_ops, impl_->hazard);
   }
-  if (has_trailing_static_pred) {
+  if (eff_trailing_static_pred) {
     (void)append_static_pred(impl_->static_pred_ops, exact_fj.remaining_compute_headroom());
   }
   for (size_t pid = 1; pid < top->addr_slot_aligns.size(); ++pid) {
@@ -4862,6 +5428,15 @@ size_t GraphExec::patched_blob_bytes() const {
   size_t total = impl_->dynamic_wds_cpu.size();
   for (const auto& b : impl_->patched_blobs_cpu) total += b.size();
   return total;
+}
+size_t GraphExec::promoted_ephemeral_count() const {
+  return impl_ ? impl_->promoted_ephemeral_count : 0;
+}
+size_t GraphExec::promoted_hbm_bytes_saved() const {
+  return impl_ ? impl_->promoted_hbm_bytes_saved : 0;
+}
+size_t GraphExec::promoted_peak_sram_bytes() const {
+  return impl_ ? impl_->promoted_peak_sram_bytes : 0;
 }
 bool GraphExec::has_patches() const {
   if (!impl_) return false;

@@ -2309,6 +2309,15 @@ uint64_t grt_context_capture_id(const grt_context_t* ctx) {
              : 0ull;
 }
 
+uint64_t grt_context_capture_op_index(const grt_context_t* ctx) {
+  if (!ctx || !ctx->impl ||
+      ctx->impl->active_capture_id.load(std::memory_order_acquire) == 0ull ||
+      !ctx->impl->stream) {
+    return 0ull;
+  }
+  return ctx->impl->stream->capture_op_index();
+}
+
 uint64_t grt_context_captured_tpc_ops(const grt_context_t* ctx) {
   if (!ctx || !ctx->impl) return 0ull;
   CtxLockGuard lk(ctx->impl);
@@ -3552,6 +3561,30 @@ int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
   }
 }
 
+int32_t grt_capture_mark_ephemeral(grt_context_t* ctx,
+                                   uint64_t hbm_addr,
+                                   size_t bytes,
+                                   size_t op_begin,
+                                   size_t op_end) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("grt_capture_mark_ephemeral: null context");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    CtxLockGuard lk(c);
+    c.require_open("grt_capture_mark_ephemeral");
+    if (!c.stream->is_capturing()) {
+      throw std::invalid_argument("grt_capture_mark_ephemeral: stream is not capturing");
+    }
+    c.stream->mark_capture_ephemeral(hbm_addr, bytes, op_begin, op_end);
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
   clear_last_error();
   if (!ctx || !ctx->impl || !out_graph) {
@@ -4020,6 +4053,19 @@ int32_t grt_graph_stats(const grt_graph_t* graph, grt_graph_stats_t* out_stats) 
   out_stats->immutable_blob_bytes = static_cast<uint64_t>(graph->exec.immutable_blob_bytes());
   out_stats->patched_blob_bytes = static_cast<uint64_t>(graph->exec.patched_blob_bytes());
   out_stats->peak_capture_sram_bytes = static_cast<uint64_t>(graph->peak_capture_sram_bytes);
+  return GRT_OK;
+}
+
+int32_t grt_graph_sram_promotion_stats(const grt_graph_t* graph,
+                                       grt_graph_sram_promotion_stats_t* out_stats) {
+  clear_last_error();
+  if (!graph || !out_stats) {
+    set_last_error("grt_graph_sram_promotion_stats: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  out_stats->promoted_count = static_cast<uint64_t>(graph->exec.promoted_ephemeral_count());
+  out_stats->hbm_bytes_saved = static_cast<uint64_t>(graph->exec.promoted_hbm_bytes_saved());
+  out_stats->peak_sram_bytes = static_cast<uint64_t>(graph->exec.promoted_peak_sram_bytes());
   return GRT_OK;
 }
 

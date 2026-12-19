@@ -944,6 +944,9 @@ struct GraphExec::Impl {
   size_t num_edma_ops = 0;
   size_t num_virtual_sob_waits = 0;
   size_t immutable_blob_bytes = 0;
+  size_t promoted_ephemeral_count = 0;
+  size_t promoted_hbm_bytes_saved = 0;
+  size_t promoted_peak_sram_bytes = 0;
   detail::HwWorkMetrics work{};
   detail::PatchedWorkPlan patched_work{};
 

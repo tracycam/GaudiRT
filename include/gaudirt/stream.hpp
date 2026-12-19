@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -118,6 +119,13 @@ class Stream {
   size_t captured_mme_ops() const;
   size_t captured_tpc_ops() const;
   size_t captured_edma_ops() const;
+  // Lock-free monotonic logical op index of the active capture (0 when not capturing).
+  uint64_t capture_op_index() const noexcept;
+  // Declare an HBM allocation [hbm_addr, hbm_addr + bytes) as graph-internal ephemeral during
+  // capture op window [op_begin, op_end) for Graph::compile() 48 MiB SRAM promotion.
+  void mark_capture_ephemeral(uint64_t hbm_addr, size_t bytes,
+                              size_t op_begin = 0,
+                              size_t op_end = std::numeric_limits<size_t>::max());
 
   // --- Direct Async DMA operations (StreamKind::DmaH2D / DmaD2H) ---
   struct PdmaCopyDesc {
