@@ -1029,20 +1029,33 @@ void Device::copy_h2d(uint64_t dst_dev, const void* src_host,
     throw std::runtime_error(
         "Device::copy_h2d: Device is permanently faulted (fail-stop); retire buffers and close");
   }
-  if (bytes <= Impl::kPersistentDmaStageBytes) {
-    std::lock_guard<std::mutex> lk(impl_->dma_mu);
-    HostBuffer& stage = impl_->get_dma_stage(*this);
-    std::memcpy(stage.host_ptr, src_host, bytes);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, [&](Stream& tx) {
-      tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
-    });
-    return;
-  }
-  auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
-  std::memcpy(stage.host_ptr, src_host, bytes);
   std::lock_guard<std::mutex> lk(impl_->dma_mu);
+  HostBuffer& stage = impl_->get_dma_stage(*this);
+  const auto* src_p = static_cast<const uint8_t*>(src_host);
+  auto* stage_p = static_cast<uint8_t*>(stage.host_ptr);
   impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/true, stage, [&](Stream& tx) {
-    tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+    if (bytes <= Impl::kPersistentDmaStageChunkBytes) {
+      std::memcpy(stage_p, src_p, bytes);
+      tx.copy_h2d(dst_dev, stage.dev_addr, bytes);
+      return;
+    }
+    Event slot_ev[2];
+    size_t off = 0u;
+    size_t slot = 0u;
+    while (off < bytes) {
+      const size_t chunk = std::min(bytes - off, Impl::kPersistentDmaStageChunkBytes);
+      if (slot_ev[slot].valid()) {
+        slot_ev[slot].sync();
+      }
+      const size_t slot_off = slot * Impl::kPersistentDmaStageChunkBytes;
+      std::memcpy(stage_p + slot_off, src_p + off, chunk);
+      tx.copy_h2d(dst_dev + off, stage.dev_addr + slot_off, chunk);
+      off += chunk;
+      if (off < bytes) {
+        slot_ev[slot] = tx.record();
+      }
+      slot ^= 1u;
+    }
   });
 }
 
@@ -1056,23 +1069,58 @@ void Device::copy_d2h(void* dst_host, uint64_t src_dev, size_t bytes) const {
     throw std::runtime_error(
         "Device::copy_d2h: Device is permanently faulted (fail-stop); retire buffers and close");
   }
-  if (bytes <= Impl::kPersistentDmaStageBytes) {
-    std::lock_guard<std::mutex> lk(impl_->dma_mu);
-    HostBuffer& stage = impl_->get_dma_stage(*this);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, [&](Stream& rx) {
+  std::lock_guard<std::mutex> lk(impl_->dma_mu);
+  HostBuffer& stage = impl_->get_dma_stage(*this);
+  auto* dst_p = static_cast<uint8_t*>(dst_host);
+  const auto* stage_p = static_cast<const uint8_t*>(stage.host_ptr);
+  size_t last_slot = 0u;
+  size_t last_off = 0u;
+  size_t last_len = 0u;
+  impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, [&](Stream& rx) {
+    if (bytes <= Impl::kPersistentDmaStageChunkBytes) {
       rx.copy_d2h(stage.dev_addr, src_dev, bytes);
-    });
-    std::memcpy(dst_host, stage.host_ptr, bytes);
-    return;
+      last_slot = 0u;
+      last_off = 0u;
+      last_len = bytes;
+      return;
+    }
+    Event prev_ev;
+    size_t prev_slot = 0u;
+    size_t prev_off = 0u;
+    size_t prev_len = 0u;
+    size_t off = 0u;
+    size_t slot = 0u;
+    while (off < bytes) {
+      const size_t chunk = std::min(bytes - off, Impl::kPersistentDmaStageChunkBytes);
+      const size_t slot_off = slot * Impl::kPersistentDmaStageChunkBytes;
+      rx.copy_d2h(stage.dev_addr + slot_off, src_dev + off, chunk);
+      const size_t next_off = off + chunk;
+      Event cur_ev;
+      if (next_off < bytes) {
+        cur_ev = rx.record();
+      }
+      if (prev_ev.valid()) {
+        prev_ev.sync();
+        std::memcpy(dst_p + prev_off,
+                    stage_p + prev_slot * Impl::kPersistentDmaStageChunkBytes,
+                    prev_len);
+      }
+      prev_ev = std::move(cur_ev);
+      prev_slot = slot;
+      prev_off = off;
+      prev_len = chunk;
+      off = next_off;
+      slot ^= 1u;
+    }
+    last_slot = prev_slot;
+    last_off = prev_off;
+    last_len = prev_len;
+  });
+  if (last_len > 0u) {
+    std::memcpy(dst_p + last_off,
+                stage_p + last_slot * Impl::kPersistentDmaStageChunkBytes,
+                last_len);
   }
-  auto stage = impl_->alloc_host_pinned_internal(bytes, /*track_external=*/false);
-  {
-    std::lock_guard<std::mutex> lk(impl_->dma_mu);
-    impl_->run_sys_dma_staged_locked(*this, /*is_tx=*/false, stage, [&](Stream& rx) {
-      rx.copy_d2h(stage.dev_addr, src_dev, bytes);
-    });
-  }
-  std::memcpy(dst_host, stage.host_ptr, bytes);
 }
 
 void Device::copy_d2d(uint64_t dst_dev, uint64_t src_dev, size_t bytes) const {

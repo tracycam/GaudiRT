@@ -957,11 +957,8 @@ struct Comm::Impl {
     }
   }
 
-  // Resolves peer recv VAs for direct zero-copy peer-to-peer RDMA (> 64 KiB or comm.stream()):
-  //   1. Pre-registered table hit -> 0 ns, 0 OOB.
-  //   2. Fixed-address GraphExec cache hit (launch #2+) -> 0 ns, 0 OOB.
-  //   3. Dynamic SPMD VA exchange (< 0.5 us SHM) -> 0 copies, cached for fixed-addr GraphExec.
-  //   4. Hot-patched > 64 KiB PatchSlot miss -> fail-fast std::invalid_argument.
+  // Resolves peer recv VAs for direct zero-copy peer-to-peer RDMA using the single-source
+  // `detail::select_direct_va_mode` decision (RegTable / Cached / DynamicExchange).
   // Must be called WITHOUT `comm_mu` held (may flush & block on peer VA exchange).
   void resolve_peer_recv_vas(uint64_t recv_addr, size_t recv_bytes,
                              bool* has_cached_peer_vas,
@@ -970,37 +967,40 @@ struct Comm::Impl {
                              uint64_t* out_peer_vas,
                              void (*flush_cb)(void*) = nullptr,
                              void* flush_ctx = nullptr) {
-    using Lookup = detail::RegisteredBufferTable::LookupStatus;
-    Lookup st = Lookup::NotRegistered;
-    {
-      std::lock_guard<std::mutex> rlk(comm_mu);
-      st = reg_table.try_resolve_all_peer_vas(recv_addr, recv_bytes, world_size, out_peer_vas);
-    }
-    if (st == Lookup::Hit) {
-      return;
-    }
-    if (st == Lookup::OutOfBoundsOverflow) {
-      throw std::invalid_argument(
-          "Comm: recv address range overflows registered collective buffer");
-    }
-    if (has_cached_peer_vas && *has_cached_peer_vas && cached_peer_recv_vas) {
-      for (uint32_t p = 0u; p < world_size; ++p) {
-        out_peer_vas[p] = cached_peer_recv_vas[p];
+    const bool cached_hit =
+        (has_cached_peer_vas != nullptr && *has_cached_peer_vas && cached_peer_recv_vas != nullptr);
+    switch (detail::select_direct_va_mode(allow_dynamic_va_exchange, cached_hit)) {
+      case detail::DirectVaMode::RegTable: {
+        using Lookup = detail::RegisteredBufferTable::LookupStatus;
+        Lookup st = Lookup::NotRegistered;
+        {
+          std::lock_guard<std::mutex> rlk(comm_mu);
+          st = reg_table.try_resolve_all_peer_vas(recv_addr, recv_bytes, world_size, out_peer_vas);
+        }
+        if (st == Lookup::Hit) return;
+        if (st == Lookup::OutOfBoundsOverflow) {
+          throw std::invalid_argument(
+              "Comm: recv address range overflows registered collective buffer");
+        }
+        throw std::invalid_argument(
+            "Comm: hot-patched > 64 KiB PatchSlot recv buffer must be collectively registered "
+            "via Comm::register_buffer() (zero hidden staging)");
       }
-      return;
-    }
-    if (!allow_dynamic_va_exchange) {
-      throw std::invalid_argument(
-          "Comm: hot-patched > 64 KiB PatchSlot recv buffer must be collectively registered "
-          "via Comm::register_buffer() (zero hidden staging)");
-    }
-    if (flush_cb) flush_cb(flush_ctx);
-    exchange_peer_recv_vas(recv_addr, recv_bytes, out_peer_vas);
-    if (has_cached_peer_vas && cached_peer_recv_vas) {
-      for (uint32_t p = 0u; p < world_size; ++p) {
-        cached_peer_recv_vas[p] = out_peer_vas[p];
-      }
-      *has_cached_peer_vas = true;
+      case detail::DirectVaMode::Cached:
+        for (uint32_t p = 0u; p < world_size; ++p) {
+          out_peer_vas[p] = cached_peer_recv_vas[p];
+        }
+        return;
+      case detail::DirectVaMode::DynamicExchange:
+        if (flush_cb) flush_cb(flush_ctx);
+        exchange_peer_recv_vas(recv_addr, recv_bytes, out_peer_vas);
+        if (has_cached_peer_vas && cached_peer_recv_vas) {
+          for (uint32_t p = 0u; p < world_size; ++p) {
+            cached_peer_recv_vas[p] = out_peer_vas[p];
+          }
+          *has_cached_peer_vas = true;
+        }
+        return;
     }
   }
 
@@ -2452,23 +2452,30 @@ struct Comm::Impl {
     } else if (kind == CommOpKind::ReduceScatter) {
       const size_t chunk_bytes = count * eb;
       const size_t total_bytes = chunk_bytes * world_size;
+      const bool cached_hit =
+          (has_cached_peer_vas != nullptr && *has_cached_peer_vas && cached_peer_recv_vas != nullptr);
       const bool inplace =
           (recv_addr == send_addr + static_cast<uint64_t>(rank) * chunk_bytes);
-      uint64_t send_bases[kMaxWorldSize]{};
-      bool send_reg = false;
-      if (inplace) {
+      if (detail::select_direct_va_mode(allow_dynamic_va_exchange, cached_hit) ==
+              detail::DirectVaMode::RegTable &&
+          inplace) {
         using Lookup = detail::RegisteredBufferTable::LookupStatus;
-        std::lock_guard<std::mutex> rlk(comm_mu);
-        send_reg = (reg_table.try_resolve_all_peer_vas(
-                        send_addr, total_bytes, world_size, send_bases) == Lookup::Hit);
-      }
-      if (send_reg) {
-        // Registered canonical in-place RS: resolve via `send_addr` base + peer shard offset!
-        for (uint32_t p = 0u; p < world_size; ++p) {
-          peer_recv_vas[p] = send_bases[p] + static_cast<uint64_t>(p) * chunk_bytes;
+        uint64_t send_bases[kMaxWorldSize]{};
+        bool send_reg = false;
+        {
+          std::lock_guard<std::mutex> rlk(comm_mu);
+          send_reg = (reg_table.try_resolve_all_peer_vas(
+                          send_addr, total_bytes, world_size, send_bases) == Lookup::Hit);
+        }
+        if (send_reg) {
+          for (uint32_t p = 0u; p < world_size; ++p) {
+            peer_recv_vas[p] = send_bases[p] + static_cast<uint64_t>(p) * chunk_bytes;
+          }
+        } else {
+          resolve_peer_recv_vas(recv_addr, chunk_bytes, has_cached_peer_vas, cached_peer_recv_vas,
+                                allow_dynamic_va_exchange, peer_recv_vas, flush_cb, flush_ctx);
         }
       } else {
-        // Out-of-place or unregistered in-place: each rank directly exchanges its own `recv_addr`!
         resolve_peer_recv_vas(recv_addr, chunk_bytes, has_cached_peer_vas, cached_peer_recv_vas,
                               allow_dynamic_va_exchange, peer_recv_vas, flush_cb, flush_ctx);
       }
@@ -2723,56 +2730,63 @@ struct Comm::Impl {
       }
     } else if (kind == CommOpKind::ReduceScatterV) {
       if (s_tot > 0u) {
-        size_t max_peer_recv = 0u;
-        for (uint32_t p = 0u; p < world_size; ++p) {
-          max_peer_recv = std::max(max_peer_recv, r_len[p]);
-        }
-        const bool inplace = (recv_addr != 0u && recv_addr == send_addr + s_off[rank]);
-        using Lookup = detail::RegisteredBufferTable::LookupStatus;
-        uint64_t send_bases[kMaxWorldSize]{};
-        bool send_reg = false;
-        bool recv_reg = false;
-        {
-          std::lock_guard<std::mutex> rlk(comm_mu);
-          if (inplace) {
-            send_reg = (reg_table.try_resolve_all_peer_vas(
-                            send_addr, s_tot, world_size, send_bases) == Lookup::Hit);
-          }
-          if (!send_reg && detail::reduce_scatter_v_allows_recv_reg(world_size, r_len) &&
-              recv_addr != 0u && max_peer_recv > 0u) {
-            recv_reg = (reg_table.try_resolve_all_peer_vas(
-                            recv_addr, max_peer_recv, world_size, peer_recv_vas) == Lookup::Hit);
-          }
-        }
-        if (send_reg) {
-          for (uint32_t p = 0u; p < world_size; ++p) {
-            peer_recv_vas[p] = send_bases[p] + s_off[p];
-          }
-        } else if (recv_reg) {
-          // Resolved cleanly via collective buffer registration (0 ns, 0 OOB).
-        } else if (has_cached_peer_vas && *has_cached_peer_vas && cached_peer_recv_vas) {
-          for (uint32_t p = 0u; p < world_size; ++p) {
-            peer_recv_vas[p] = cached_peer_recv_vas[p];
-          }
-        } else if (!allow_dynamic_va_exchange) {
-          throw std::invalid_argument(
-              "Comm::reduce_scatter_v: hot-patched PatchSlot recv buffer must be registered "
-              "via Comm::register_buffer()");
-        } else {
-          if (flush_cb) flush_cb(flush_ctx);
-          exchange_peer_var_recv_vas(recv_addr, r_len[rank], r_len, peer_recv_vas);
-          if (has_cached_peer_vas && cached_peer_recv_vas) {
-            bool all_nonzero = true;
+        const bool cached_hit =
+            (has_cached_peer_vas != nullptr && *has_cached_peer_vas &&
+             cached_peer_recv_vas != nullptr);
+        switch (detail::select_direct_va_mode(allow_dynamic_va_exchange, cached_hit)) {
+          case detail::DirectVaMode::RegTable: {
+            size_t max_peer_recv = 0u;
             for (uint32_t p = 0u; p < world_size; ++p) {
-              if (peer_recv_vas[p] == 0ull) all_nonzero = false;
+              max_peer_recv = std::max(max_peer_recv, r_len[p]);
             }
-            if (all_nonzero) {
-              for (uint32_t p = 0u; p < world_size; ++p) {
-                cached_peer_recv_vas[p] = peer_recv_vas[p];
+            const bool inplace = (recv_addr != 0u && recv_addr == send_addr + s_off[rank]);
+            using Lookup = detail::RegisteredBufferTable::LookupStatus;
+            uint64_t send_bases[kMaxWorldSize]{};
+            bool send_reg = false;
+            bool recv_reg = false;
+            {
+              std::lock_guard<std::mutex> rlk(comm_mu);
+              if (inplace) {
+                send_reg = (reg_table.try_resolve_all_peer_vas(
+                                send_addr, s_tot, world_size, send_bases) == Lookup::Hit);
               }
-              *has_cached_peer_vas = true;
+              if (!send_reg && recv_addr != 0u && max_peer_recv > 0u) {
+                recv_reg = (reg_table.try_resolve_all_peer_vas(
+                                recv_addr, max_peer_recv, world_size, peer_recv_vas) == Lookup::Hit);
+              }
             }
+            if (send_reg) {
+              for (uint32_t p = 0u; p < world_size; ++p) {
+                peer_recv_vas[p] = send_bases[p] + s_off[p];
+              }
+            } else if (!recv_reg) {
+              throw std::invalid_argument(
+                  "Comm::reduce_scatter_v: hot-patched PatchSlot recv buffer must be registered "
+                  "via Comm::register_buffer()");
+            }
+            break;
           }
+          case detail::DirectVaMode::Cached:
+            for (uint32_t p = 0u; p < world_size; ++p) {
+              peer_recv_vas[p] = cached_peer_recv_vas[p];
+            }
+            break;
+          case detail::DirectVaMode::DynamicExchange:
+            if (flush_cb) flush_cb(flush_ctx);
+            exchange_peer_var_recv_vas(recv_addr, r_len[rank], r_len, peer_recv_vas);
+            if (has_cached_peer_vas && cached_peer_recv_vas) {
+              bool all_nonzero = true;
+              for (uint32_t p = 0u; p < world_size; ++p) {
+                if (peer_recv_vas[p] == 0ull) all_nonzero = false;
+              }
+              if (all_nonzero) {
+                for (uint32_t p = 0u; p < world_size; ++p) {
+                  cached_peer_recv_vas[p] = peer_recv_vas[p];
+                }
+                *has_cached_peer_vas = true;
+              }
+            }
+            break;
         }
         for (uint32_t step = 1u; step < world_size; ++step) {
           const uint32_t p = (rank + step) % world_size;

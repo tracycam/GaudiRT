@@ -5499,13 +5499,11 @@ int main() {
     CHECK(!eager_compute_uses_channel(16u * 1024u * 1024u, /*is_all_to_all_v=*/true));
     CHECK(!eager_compute_uses_channel(0u, /*is_all_to_all_v=*/false));
 
-    // Direct/Async ReduceScatterV: recv_reg forbidden whenever ANY rank has r_len[p] == 0.
-    const size_t r_mixed[8] = {1048576u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    const size_t r_full[8]  = {1048576u, 524288u, 0u, 0u, 0u, 0u, 0u, 0u};
-    const size_t r_zero[8]  = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    CHECK(!reduce_scatter_v_allows_recv_reg(2u, r_mixed));
-    CHECK(reduce_scatter_v_allows_recv_reg(2u, r_full));
-    CHECK(!reduce_scatter_v_allows_recv_reg(2u, r_zero));
+    // Direct VA mode SSOT: depends strictly on collective execution mode, never local reg_table/inplace.
+    CHECK(select_direct_va_mode(/*allow_dynamic=*/false, /*cached=*/false) == DirectVaMode::RegTable);
+    CHECK(select_direct_va_mode(/*allow_dynamic=*/false, /*cached=*/true)  == DirectVaMode::RegTable);
+    CHECK(select_direct_va_mode(/*allow_dynamic=*/true,  /*cached=*/true)  == DirectVaMode::Cached);
+    CHECK(select_direct_va_mode(/*allow_dynamic=*/true,  /*cached=*/false) == DirectVaMode::DynamicExchange);
     std::printf("  PASS [31]: Comm Road-A channel_slot_bytes & rank-invariant protocol selection guards\n");
   }
 

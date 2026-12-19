@@ -720,17 +720,23 @@ inline bool eager_compute_uses_channel(size_t channel_slot_bytes,
   return (channel_slot_bytes > 0u) && !is_all_to_all_v;
 }
 
-// For Direct / Async / `channel_slot_bytes == 0` ReduceScatterV: local `recv_addr` table
-// lookup is only rank-symmetric when EVERY rank has a non-zero recv slice. If any rank has
-// `r_len[p] == 0` (legally passing null `AddrRef{}`), all ranks must skip local `recv_reg`
-// and resolve peer VAs uniformly via `exchange_peer_var_recv_vas` (unless canonical in-place
-// `send_reg` covers all ranks symmetrically).
-inline bool reduce_scatter_v_allows_recv_reg(uint32_t world_size,
-                                             const size_t r_len[8]) noexcept {
-  for (uint32_t p = 0u; p < world_size; ++p) {
-    if (r_len[p] == 0u) return false;
-  }
-  return world_size > 0u;
+// Single source of truth for Direct RDMA peer recv VA resolution mode across ALL fixed-size
+// and variable-size collectives (AllReduce, ReduceScatter, AllGather, Broadcast, AllGatherV,
+// ReduceScatterV). Depends STRICTLY on collective execution mode — NEVER on local `reg_table`
+// hits or local `inplace` checks — so Eager Direct ranks can NEVER diverge onto different
+// protocols (RegTable vs DynamicExchange) under mixed registration, mixed in-place/out-of-place,
+// or 0-byte IDLE ranks.
+enum class DirectVaMode : uint8_t {
+  RegTable = 0,         // Hot-patched PatchSlot (!allow_dynamic_va_exchange): collective reg_table only
+  Cached = 1,           // Fixed-address GraphExec launch #2+: cached peer VAs (0 ns, 0 OOB)
+  DynamicExchange = 2,  // Eager Direct or first fixed-addr GraphExec launch: unconditional SHM exchange
+};
+
+inline DirectVaMode select_direct_va_mode(bool allow_dynamic_va_exchange,
+                                          bool has_cached_peer_vas) noexcept {
+  if (!allow_dynamic_va_exchange) return DirectVaMode::RegTable;
+  if (has_cached_peer_vas) return DirectVaMode::Cached;
+  return DirectVaMode::DynamicExchange;
 }
 
 }  // namespace gaudirt::detail

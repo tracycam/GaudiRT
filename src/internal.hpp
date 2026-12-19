@@ -692,7 +692,11 @@ struct Device::Impl {
 
   // Lazy internal DMA streams (pdma_tx1 / pdma_rx1) for Device::copy_* & kernel/graph uploads.
   // Leaves pdma_tx0 / pdma_rx0 exclusively available for user async DMA streams.
-  static constexpr size_t kPersistentDmaStageBytes = 1024u * 1024u;
+  // Single persistent 2 x 8 MiB THP-backed NUMA-local staging buffer enables double-buffered
+  // CPU memcpy || PCIe PDMA pipelining for arbitrarily large transfers with zero per-call
+  // mmap / hlthunk_host_memory_map / unmap syscalls.
+  static constexpr size_t kPersistentDmaStageChunkBytes = 8u * 1024u * 1024u;
+  static constexpr size_t kPersistentDmaStageBytes = 2u * kPersistentDmaStageChunkBytes;
   mutable std::mutex dma_mu;
   mutable std::unique_ptr<Stream> sys_tx;
   mutable std::unique_ptr<Stream> sys_rx;

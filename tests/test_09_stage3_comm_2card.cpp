@@ -2436,6 +2436,79 @@ int main(int argc, char** argv) {
               }
             }
             direct_comm->unregister_buffer(mix_reg_recv.addr());
+
+            // Also cover Direct (channel=0) active registered IN-PLACE send vs IDLE null recv:
+            // Rank 0 passes registered `mix_send` in-place while Rank 1 (r_len[1]==0) passes
+            // null `AddrRef{}`. Both ranks must skip `send_reg` and enter VA exchange in lockstep.
+            direct_comm->register_buffer(mix_send.addr(), mix_send.size);
+            const uint16_t mv2 = f32_to_bf16(rank == 0u ? 1.5f : 2.5f);
+            dev.memset_u32(mix_send.addr(),
+                           static_cast<uint32_t>(mv2) | (static_cast<uint32_t>(mv2) << 16u),
+                           kMixBytes);
+            oob.barrier(rank);
+            direct_comm->reduce_scatter_v(
+                compute, mix_send.addr(),
+                (rank == 0u) ? AddrRef(mix_send.addr()) : AddrRef{},
+                mix_counts, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            if (rank == 0u) {
+              std::vector<uint16_t> h_m2(kMixBytes / 2u);
+              dev.copy_d2h(h_m2.data(), mix_send.addr(), kMixBytes);
+              const uint16_t exp = f32_to_bf16(4.0f);
+              if (h_m2.front() != exp || h_m2[h_m2.size() / 2u] != exp || h_m2.back() != exp) {
+                throw std::runtime_error(
+                    "Test 10f: channel=0 registered in-place send + IDLE null recv RSv mismatch");
+              }
+            }
+            direct_comm->unregister_buffer(mix_send.addr());
+
+            // Also cover Direct (channel=0) BOTH ranks active, Rank 0 registered IN-PLACE send
+            // vs Rank 1 UNREGISTERED OUT-OF-PLACE recv (proves Eager Direct unconditionally uses
+            // collective SHM VA exchange with zero local reg_table / inplace divergence!).
+            Buffer mix_send2 = dev.alloc_hbm(2u * kMixBytes, 256u);
+            Buffer mix_unreg_recv = dev.alloc_hbm(kMixBytes, 256u);
+            const size_t both_counts[2] = {kMixBytes, kMixBytes};
+            direct_comm->register_buffer(mix_send2.addr(), mix_send2.size);
+            const uint16_t mv3 = f32_to_bf16(rank == 0u ? 2.0f : 3.0f);
+            dev.memset_u32(mix_send2.addr(),
+                           static_cast<uint32_t>(mv3) | (static_cast<uint32_t>(mv3) << 16u),
+                           2u * kMixBytes);
+            dev.memset_u32(mix_unreg_recv.addr(), 0u, kMixBytes);
+            oob.barrier(rank);
+            direct_comm->reduce_scatter_v(
+                compute, mix_send2.addr(),
+                (rank == 0u) ? AddrRef(mix_send2.addr()) : AddrRef(mix_unreg_recv.addr()),
+                both_counts, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            std::vector<uint16_t> h_m3(kMixBytes / 2u);
+            dev.copy_d2h(h_m3.data(),
+                         (rank == 0u) ? mix_send2.addr() : mix_unreg_recv.addr(),
+                         kMixBytes);
+            const uint16_t exp3 = f32_to_bf16(5.0f);
+            if (h_m3.front() != exp3 || h_m3[h_m3.size() / 2u] != exp3 || h_m3.back() != exp3) {
+              throw std::runtime_error(
+                  "Test 10f: channel=0 both-active mixed reg-inplace vs unreg-oop RSv mismatch");
+            }
+            // Also cover FIXED-SIZE Direct (channel=0) ReduceScatter: Rank 0 registered IN-PLACE
+            // send vs Rank 1 UNREGISTERED OUT-OF-PLACE recv!
+            dev.memset_u32(mix_send2.addr(),
+                           static_cast<uint32_t>(mv3) | (static_cast<uint32_t>(mv3) << 16u),
+                           2u * kMixBytes);
+            dev.memset_u32(mix_unreg_recv.addr(), 0u, kMixBytes);
+            oob.barrier(rank);
+            direct_comm->reduce_scatter(
+                compute, mix_send2.addr(),
+                (rank == 0u) ? AddrRef(mix_send2.addr()) : AddrRef(mix_unreg_recv.addr()),
+                kMixBytes / 2u, DType::BF16, ReduceOp::Sum);
+            compute.sync();
+            dev.copy_d2h(h_m3.data(),
+                         (rank == 0u) ? mix_send2.addr() : mix_unreg_recv.addr(),
+                         kMixBytes);
+            if (h_m3.front() != exp3 || h_m3[h_m3.size() / 2u] != exp3 || h_m3.back() != exp3) {
+              throw std::runtime_error(
+                  "Test 10f: channel=0 fixed-size mixed reg-inplace vs unreg-oop RS mismatch");
+            }
+            direct_comm->unregister_buffer(mix_send2.addr());
           }
 
           // 10g. P0-2 counterexample: all-zero [0, 0] ReduceScatterV & AllGatherV MUST preserve
