@@ -1396,7 +1396,16 @@ void rms_norm(Stream& stream, KernelCache& cache,
   }
   if (cols <= 8192u) {
     const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
-    TpcLaunchParams lp = make_row_launch(rows, cols == 128u ? 8u : 1u);
+    const uint32_t cl_mult = output_cacheline_row_mult({out_desc});
+    TpcLaunchParams lp{};
+    if (cl_mult == 1u) {
+      lp = make_row_launch(rows, cols == 128u ? 8u : (cols == 256u ? 4u : 1u));
+    } else if (stream.try_require_aligned({out}, 256u)) {
+      lp = make_cacheline_row_launch(rows, {out_desc});
+    } else {
+      lp.grid = {rows, 1u, 1u, 1u, 1u};
+      lp.box = {rows, 1u, 1u, 1u, 1u};
+    }
     lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
     const std::vector<TensorDesc> ts{x_desc, g_desc, out_desc};
     if (stream.is_capturing()) {
@@ -1439,14 +1448,27 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
 
   if (cols <= 8192u) {
     const TpcKernel& kern = cache.load_aot("norm/fused_add_rms_norm_bf16");
-    TpcLaunchParams lp = make_row_launch(rows);
+    const TensorDesc res_out_desc =
+        TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows});
+    const TensorDesc norm_out_desc =
+        TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows});
+    const uint32_t cl_mult = output_cacheline_row_mult({res_out_desc, norm_out_desc});
+    TpcLaunchParams lp{};
+    if (cl_mult == 1u) {
+      lp = make_row_launch(rows);
+    } else if (stream.try_require_aligned({residual_out, norm_out}, 256u)) {
+      lp = make_cacheline_row_launch(rows, {res_out_desc, norm_out_desc});
+    } else {
+      lp.grid = {rows, 1u, 1u, 1u, 1u};
+      lp.box = {rows, 1u, 1u, 1u, 1u};
+    }
     lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
     const std::vector<TensorDesc> ts{
         TensorDesc::read(x, DType::BF16, {cols, rows}),
         TensorDesc::read(residual, DType::BF16, {cols, rows}),
         TensorDesc::read(gamma, DType::BF16, {cols}),
-        TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows}),
-        TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows})};
+        res_out_desc,
+        norm_out_desc};
     if (stream.is_capturing()) {
       lp.fusion_meta = make_capture_fusion_meta_f32(
           get_fused_add_rms_norm_spec(), ts, rows, cols, {eps, weight_offset});
@@ -2003,11 +2025,12 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   const TensorDesc b_desc = TensorDesc::read(base_f32, DType::FP32, {C});
   const float inv_d = 1.0f / static_cast<float>(D);
 
-  // Prefill MME path (num_tokens > 16): split FP32 proj_weight -> exact dual-BF16 (w_hi, w_lo)
-  // in 48 MiB SRAM and run 2xMME FP32-accumulate GEMM overlapped with single-pass TPC sum_sq!
+  // MME-backed path (num_tokens >= 8): split FP32 proj_weight -> exact dual-BF16 (w_hi, w_lo)
+  // in 48 MiB SRAM and run MME FP32-accumulate GEMM overlapped with single-pass TPC sum_sq.
+  // Crossover at T >= 8: below 8 tokens, 24-core split-D TPC avoids k_split + MME launch overhead.
   const size_t w_half_bytes = align256(static_cast<size_t>(C) * D * 2u);
   const size_t mme_per_tok = static_cast<size_t>(sram_stride) * 2u * 4u;
-  if (num_tokens > 16u && 2u * w_half_bytes + mme_per_tok <= avail_sram) {
+  if (num_tokens >= 8u && 2u * w_half_bytes + mme_per_tok <= avail_sram) {
     const size_t p_budget = avail_sram - 2u * w_half_bytes;
     uint32_t tile_t = static_cast<uint32_t>(std::min<size_t>(num_tokens, p_budget / mme_per_tok));
     if (tile_t < num_tokens && tile_t > row_mult) {
@@ -2035,6 +2058,10 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
         split_lp.box  = {w_col_blocks, box_r, 1u, 1u, 1u};
       }
 
+      const bool pack_dual_w =
+          (C <= 32u) && (2u * C <= sram_stride) &&
+          ((static_cast<size_t>(C) * D * 2u) == w_half_bytes);
+
       stream.run_batched([&] {
         stream.tpc(k_split, {w_desc, wh_desc, wl_desc}, split_lp);
 
@@ -2046,7 +2073,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
           const size_t plane_bytes = static_cast<size_t>(ct) * sram_stride * 4u;
           const AddrRef plane1_addr = partials_addr + static_cast<int64_t>(plane_bytes);
 
-          // Single-pass 24xTPC sum_sq into plane 1 (runs concurrently with 2xMME into plane 0!).
+          // Single-pass 24xTPC sum_sq into plane 1 (runs concurrently with MME into plane 0!).
           {
             TpcLaunchParams lp = make_row_launch(ct);
             lp.srfs = {SrfArg(D), SrfArg(ct), SrfArg(C), SrfArg(D), SrfArg(2u)};
@@ -2057,13 +2084,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
                        lp);
           }
 
-          // Dual-BF16 2xMME FP32-accumulate projection into plane 0 (16-bit mantissa accuracy).
-          // When [w_hi; w_lo] is contiguous in SRAM and 2*C fits within sram_stride (e.g. M<=4,
-          // C=24 -> 2*C=48 <= 64 <= tile_n=128), pack both horizontally into ONE MME GEMM
-          // (halving MME ops and MME HBM reads of x with zero AXI RMW and bit-exact precision!).
-          const bool pack_dual_w =
-              (C <= 32u) && (2u * C <= sram_stride) &&
-              ((static_cast<size_t>(C) * D * 2u) == w_half_bytes);
+          // Dual-BF16 MME FP32-accumulate projection into plane 0 (16-bit mantissa accuracy).
           {
             GemmParams gp{};
             gp.addr_a = x_bf16 + x_off;
@@ -2230,10 +2251,24 @@ void gated_norm_residual(Stream& stream, KernelCache& cache,
       out, DType::BF16, inplace ? Access::ReadWrite : Access::Write,
       {dim, num_streams, num_tokens});
 
-  const uint32_t total_rows = static_cast<uint32_t>(total_rows64);
-  const uint32_t row_mult = output_cacheline_row_mult(
-      {TensorDesc::write(out, DType::BF16, {dim, total_rows})});
-  TpcLaunchParams lp = make_row_launch(total_rows, row_mult);
+  // 2D launch (dim0 = stream m, dim1 = token t) hoists per-stream weight preload outside the
+  // token loop while preserving 256B cache-line safety across all (D, M, T) and alignments.
+  TpcLaunchParams lp{};
+  if (stream.try_require_aligned({out}, 256u)) {
+    if ((dim % 128u) == 0u) {
+      lp = make_2d_tile_launch(num_streams, num_tokens);
+    } else {
+      const uint32_t tok_mult = output_cacheline_row_mult(
+          {TensorDesc::write(out, DType::BF16, {dim * num_streams, num_tokens})});
+      const uint32_t raw_box_t = std::max(1u, div_ceil(num_tokens, kNumTpcCores));
+      const uint32_t box_t = div_ceil(raw_box_t, tok_mult) * tok_mult;
+      lp.grid = {num_streams, num_tokens, 1u, 1u, 1u};
+      lp.box  = {num_streams, box_t, 1u, 1u, 1u};
+    }
+  } else {
+    lp.grid = {num_streams, num_tokens, 1u, 1u, 1u};
+    lp.box  = {num_streams, num_tokens, 1u, 1u, 1u};
+  }
   const uint64_t skip_u = static_cast<uint64_t>(skip_id);
   lp.srfs = {
       SrfArg(dim),

@@ -113,6 +113,22 @@ static inline float64 reduce1_rsqrt(float64 s, float inv_w, float epsilon,
   return fast_bf16_rsqrt(s * inv_w + epsilon);
 }
 
+static inline void norm_store_128_pair(tensor norm_out, int row,
+                                       bfloat128 xa, bfloat128 xb,
+                                       float64 inva, float64 invb,
+                                       float64 w0, float64 w1) {
+  float128 fa = v_convert_bf16_to_f32_all_b(xa);
+  float128 fb = v_convert_bf16_to_f32_all_b(xb);
+  float64 a0 = fa.v1 * inva, b0 = fb.v1 * invb;
+  float64 a1 = fa.v2 * inva, b1 = fb.v2 * invb;
+  float128 oa = {a0 * w0, a1 * w1};
+  float128 ob = {b0 * w0, b1 * w1};
+  bfloat128 ba = convert_float128_to_bfloat128(oa, SW_RHNE);
+  bfloat128 bb = convert_float128_to_bfloat128(ob, SW_RHNE);
+  v_bf16_st_tnsr((int5){0, row, 0, 0, 0}, norm_out, ba);
+  v_bf16_st_tnsr((int5){0, row + 1, 0, 0, 0}, norm_out, bb);
+}
+
 static inline void norm_store_128(tensor norm_out, int row, bfloat128 x_raw,
                                   float64 inv, float64 w0, float64 w1) {
   float128 xf = v_convert_bf16_to_f32_all_b(x_raw);
@@ -183,19 +199,15 @@ void main(tensor x, tensor gamma, tensor norm_out, float epsilon, float weight_o
       float64 inv1 = v_f32_mov_dual_group_all_b(inv_lo, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
       float64 inv2 = v_f32_mov_dual_group_all_b(inv_lo, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
       float64 inv3 = v_f32_mov_dual_group_all_b(inv_lo, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-      norm_store_128(norm_out, row, x0, inv0, w0, w1);
-      norm_store_128(norm_out, row + 1, x1, inv1, w0, w1);
-      norm_store_128(norm_out, row + 2, x2, inv2, w0, w1);
-      norm_store_128(norm_out, row + 3, x3, inv3, w0, w1);
+      norm_store_128_pair(norm_out, row, x0, x1, inv0, inv1, w0, w1);
+      norm_store_128_pair(norm_out, row + 2, x2, x3, inv2, inv3, w0, w1);
 
       float64 inv4 = v_f32_mov_dual_group_all_b(inv_hi, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
       float64 inv5 = v_f32_mov_dual_group_all_b(inv_hi, 0xffffffff, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), 0);
       float64 inv6 = v_f32_mov_dual_group_all_b(inv_hi, 0xffffffff, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), 0);
       float64 inv7 = v_f32_mov_dual_group_all_b(inv_hi, 0xffffffff, 3, 3, 3, 3, MkWrA(3, 3, 3, 3), 0);
-      norm_store_128(norm_out, row + 4, x4, inv4, w0, w1);
-      norm_store_128(norm_out, row + 5, x5, inv5, w0, w1);
-      norm_store_128(norm_out, row + 6, x6, inv6, w0, w1);
-      norm_store_128(norm_out, row + 7, x7, inv7, w0, w1);
+      norm_store_128_pair(norm_out, row + 4, x4, x5, inv4, inv5, w0, w1);
+      norm_store_128_pair(norm_out, row + 6, x6, x7, inv6, inv7, w0, w1);
     }
     for (; row < r_end; ++row) {
       bfloat128 x0 = v_bf16_ld_tnsr_b((int5){0, row, 0, 0, 0}, x);
@@ -321,32 +333,84 @@ void main(tensor x, tensor gamma, tensor norm_out, float epsilon, float weight_o
     return;
   }
 
+  if (r_begin >= r_end) return;
+
+  // 48 KiB VLM (0 SFUs -> 64 KiB VLM):
+  //   saved[64]      = 16 KiB BF16 row cache (eliminates 2nd HBM read of x)
+  //   weight_vlm[64] = 32 KiB FP32 preloaded (gamma + weight_offset), hoisted once per core!
   bfloat128 saved[64];
+  float128 weight_vlm[64];
+  const float inv_w = 1.0f / (float)width;
+
   if ((width & 127) == 0 && width <= 8192) {
+    for (int k = 0; k < width; k += 128) {
+      float128 w = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){k, 0, 0, 0, 0}, gamma));
+      weight_vlm[k >> 7] = (float128){w.v1 + weight_offset, w.v2 + weight_offset};
+    }
+    const int w512 = width & ~511;
     for (int row = r_begin; row < r_end; ++row) {
-      float128 ss = {0, 0};
-      #pragma clang loop unroll_count(2)
-      for (int k = 0; k < width; k += 128) {
-        int5 pos = {k, row, 0, 0, 0};
-        bfloat128 value = v_bf16_ld_tnsr_b(pos, x);
-        saved[k >> 7] = value;
-        ss = v_bf16_mac_acc32_b(value, value, ss);
+      float128 ss0 = {0, 0}, ss1 = {0, 0}, ss2 = {0, 0}, ss3 = {0, 0};
+      int k = 0;
+      #pragma clang loop unroll(disable)
+      for (; k < w512; k += 512) {
+        int idx = k >> 7;
+        bfloat128 v0 = v_bf16_ld_tnsr_b((int5){k,       row, 0, 0, 0}, x);
+        bfloat128 v1 = v_bf16_ld_tnsr_b((int5){k + 128, row, 0, 0, 0}, x);
+        bfloat128 v2 = v_bf16_ld_tnsr_b((int5){k + 256, row, 0, 0, 0}, x);
+        bfloat128 v3 = v_bf16_ld_tnsr_b((int5){k + 384, row, 0, 0, 0}, x);
+        saved[idx]     = v0;
+        saved[idx + 1] = v1;
+        saved[idx + 2] = v2;
+        saved[idx + 3] = v3;
+        ss0 = v_bf16_mac_acc32_b(v0, v0, ss0);
+        ss1 = v_bf16_mac_acc32_b(v1, v1, ss1);
+        ss2 = v_bf16_mac_acc32_b(v2, v2, ss2);
+        ss3 = v_bf16_mac_acc32_b(v3, v3, ss3);
       }
-      float64 sum = norm_sum_squares(ss);
-      float64 inverse = norm_refined_rsqrt(sum * (1.0f / (float)width) + epsilon);
-      #pragma clang loop unroll_count(2)
-      for (int k = 0; k < width; k += 128) {
-        int5 pos = {k, row, 0, 0, 0}, g = {k, 0, 0, 0, 0};
-        float128 value = v_convert_bf16_to_f32_all_b(saved[k >> 7]);
-        float128 weight = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(g, gamma));
-        float128 normalized = {
-            value.v1 * inverse * (weight.v1 + weight_offset),
-            value.v2 * inverse * (weight.v2 + weight_offset),
-        };
-        v_bf16_st_tnsr(pos, norm_out, convert_float128_to_bfloat128(normalized, SW_RHNE));
+      for (; k < width; k += 128) {
+        bfloat128 v0 = v_bf16_ld_tnsr_b((int5){k, row, 0, 0, 0}, x);
+        saved[k >> 7] = v0;
+        ss0 = v_bf16_mac_acc32_b(v0, v0, ss0);
+      }
+      float64 sum = norm_sum_squares((float128){(ss0.v1 + ss1.v1) + (ss2.v1 + ss3.v1),
+                                                (ss0.v2 + ss1.v2) + (ss2.v2 + ss3.v2)});
+      float64 inverse = norm_refined_rsqrt(sum * inv_w + epsilon);
+      k = 0;
+      #pragma clang loop unroll(disable)
+      for (; k < w512; k += 512) {
+        int idx = k >> 7;
+        float128 v0 = v_convert_bf16_to_f32_all_b(saved[idx]);
+        float128 v1 = v_convert_bf16_to_f32_all_b(saved[idx + 1]);
+        float128 w0 = weight_vlm[idx];
+        float128 w1 = weight_vlm[idx + 1];
+        float128 n0 = {(v0.v1 * inverse) * w0.v1, (v0.v2 * inverse) * w0.v2};
+        float128 n1 = {(v1.v1 * inverse) * w1.v1, (v1.v2 * inverse) * w1.v2};
+        v_bf16_st_tnsr((int5){k,       row, 0, 0, 0}, norm_out, convert_float128_to_bfloat128(n0, SW_RHNE));
+        v_bf16_st_tnsr((int5){k + 128, row, 0, 0, 0}, norm_out, convert_float128_to_bfloat128(n1, SW_RHNE));
+        float128 v2 = v_convert_bf16_to_f32_all_b(saved[idx + 2]);
+        float128 v3 = v_convert_bf16_to_f32_all_b(saved[idx + 3]);
+        float128 w2 = weight_vlm[idx + 2];
+        float128 w3 = weight_vlm[idx + 3];
+        float128 n2 = {(v2.v1 * inverse) * w2.v1, (v2.v2 * inverse) * w2.v2};
+        float128 n3 = {(v3.v1 * inverse) * w3.v1, (v3.v2 * inverse) * w3.v2};
+        v_bf16_st_tnsr((int5){k + 256, row, 0, 0, 0}, norm_out, convert_float128_to_bfloat128(n2, SW_RHNE));
+        v_bf16_st_tnsr((int5){k + 384, row, 0, 0, 0}, norm_out, convert_float128_to_bfloat128(n3, SW_RHNE));
+      }
+      for (; k < width; k += 128) {
+        int idx = k >> 7;
+        float128 v0 = v_convert_bf16_to_f32_all_b(saved[idx]);
+        float128 w0 = weight_vlm[idx];
+        float128 n0 = {(v0.v1 * inverse) * w0.v1, (v0.v2 * inverse) * w0.v2};
+        v_bf16_st_tnsr((int5){k, row, 0, 0, 0}, norm_out, convert_float128_to_bfloat128(n0, SW_RHNE));
       }
     }
     return;
+  }
+  for (int k = 0; k < width; k += 128) {
+    int count = s_i32_min(width - k, 128) - 1;
+    float128 w = v_convert_bf16_to_f32_all_b(
+        v_bf16_ld_tnsr_partial_b((int5){k, 0, 0, 0, 0}, gamma, (char)count, 0));
+    weight_vlm[k >> 7] = (float128){w.v1 + weight_offset, w.v2 + weight_offset};
   }
   for (int row = r_begin; row < r_end; ++row) {
     float128 ss = {0, 0};
@@ -354,19 +418,19 @@ void main(tensor x, tensor gamma, tensor norm_out, float epsilon, float weight_o
       int5 pos = {k, row, 0, 0, 0};
       int count = s_i32_min(width - k, 128) - 1;
       bfloat128 value = v_bf16_ld_tnsr_partial_b(pos, x, (char)count, 0);
-      saved[k / 128] = value;
+      saved[k >> 7] = value;
       ss = v_bf16_mac_acc32_b(value, value, ss);
     }
     float64 sum = norm_sum_squares(ss);
-    float64 inverse = norm_refined_rsqrt(sum * (1.0f / (float)width) + epsilon);
+    float64 inverse = norm_refined_rsqrt(sum * inv_w + epsilon);
     for (int k = 0; k < width; k += 128) {
-      int5 pos = {k, row, 0, 0, 0}, g = {k, 0, 0, 0, 0};
+      int5 pos = {k, row, 0, 0, 0};
       int count = s_i32_min(width - k, 128) - 1;
-      float128 value = v_convert_bf16_to_f32_all_b(saved[k / 128]);
-      float128 weight = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_partial_b(g, gamma, (char)count, 0));
+      float128 value = v_convert_bf16_to_f32_all_b(saved[k >> 7]);
+      float128 weight = weight_vlm[k >> 7];
       float128 normalized = {
-          value.v1 * inverse * (weight.v1 + weight_offset),
-          value.v2 * inverse * (weight.v2 + weight_offset),
+          (value.v1 * inverse) * weight.v1,
+          (value.v2 * inverse) * weight.v2,
       };
       v_bf16_st_tnsr_partial(pos, norm_out, convert_float128_to_bfloat128(normalized, SW_RHNE), (char)count, 0);
     }

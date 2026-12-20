@@ -342,32 +342,32 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
   const int need_hi = (C >= 64);
 
   if (split_d == 2) {
-    // Fast single-pass sum_sq for MME-backed prefill (runs in parallel with 2xMME projection!).
+    // Fast single-pass 4x-unrolled BF16-MAC sum_sq for MME-backed prefill (runs concurrently with MME).
     const int t_end = s_i32_min(end[0], T);
     for (int t = beg[0]; t < t_end; ++t) {
-      float64 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+      float128 s0 = {0.0f, 0.0f}, s1 = {0.0f, 0.0f}, s2 = {0.0f, 0.0f}, s3 = {0.0f, 0.0f};
       int d = 0;
       #pragma clang loop unroll(disable)
-      for (; d + 256 <= D; d += 256) {
+      for (; d + 512 <= D; d += 512) {
         const bfloat128 xb0 = v_bf16_ld_tnsr_b((int5){d,       t, 0, 0, 0}, x_bf16);
         const bfloat128 xb1 = v_bf16_ld_tnsr_b((int5){d + 128, t, 0, 0, 0}, x_bf16);
-        const float128 xf0 = convert_bfloat128_to_float128(xb0, 0);
-        const float128 xf1 = convert_bfloat128_to_float128(xb1, 0);
-        s0 = v_f32_mac_b(xf0.v1, xf0.v1, s0, 0);
-        s1 = v_f32_mac_b(xf0.v2, xf0.v2, s1, 0);
-        s2 = v_f32_mac_b(xf1.v1, xf1.v1, s2, 0);
-        s3 = v_f32_mac_b(xf1.v2, xf1.v2, s3, 0);
+        const bfloat128 xb2 = v_bf16_ld_tnsr_b((int5){d + 256, t, 0, 0, 0}, x_bf16);
+        const bfloat128 xb3 = v_bf16_ld_tnsr_b((int5){d + 384, t, 0, 0, 0}, x_bf16);
+        s0 = v_bf16_mac_acc32_b(xb0, xb0, s0);
+        s1 = v_bf16_mac_acc32_b(xb1, xb1, s1);
+        s2 = v_bf16_mac_acc32_b(xb2, xb2, s2);
+        s3 = v_bf16_mac_acc32_b(xb3, xb3, s3);
       }
       for (; d < D; d += 128) {
         const int rem = D - d;
         const bfloat128 xb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, 0);
-        s0 = v_f32_mac_b(xf.v1, xf.v1, s0, 0);
-        s1 = v_f32_mac_b(xf.v2, xf.v2, s1, 0);
+        s0 = v_bf16_mac_acc32_b(xb, xb, s0);
       }
-      const float64 ssq = norm_sum_squares((float128){s0 + s2, s1 + s3});
+      const float128 stot = {(s0.v1 + s1.v1) + (s2.v1 + s3.v1),
+                             (s0.v2 + s1.v2) + (s2.v2 + s3.v2)};
+      const float64 ssq = norm_sum_squares(stot);
       v_f32_st_tnsr((int5){0, t, 0, 0, 0}, partials, ssq);
     }
     return;
@@ -377,6 +377,9 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
     const int p = beg[0];
     const int d_beg = p * d_chunk;
     const int d_end = s_i32_min(D, d_beg + d_chunk);
+    // 32 KiB VLM cache for linear FP32 x slice (eliminates 6x HBM re-reads & conversions in Pass B).
+    float128 x_vlm[64];
+    const int cache_x = ((d_end - d_beg) <= 8192);
 
     for (int t = 0; t < T; ++t) {
       if (d_beg >= d_end) {
@@ -387,33 +390,41 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
 
       float64 ov0 = 0.0f, ov1 = 0.0f;
 
-      // Pass A: sum_sq across [d_beg, d_end)
-      float64 ssq0 = 0.0f, ssq1 = 0.0f;
+      // Pass A: sum_sq across [d_beg, d_end) + single-pass VLM cache of linear FP32 x.
+      float128 ssq_acc = {0.0f, 0.0f};
+      int vc = 0;
       #pragma clang loop unroll(disable)
       for (int d = d_beg; d < d_end; d += 128) {
         const int rem = d_end - d;
         const bfloat128 xb = (rem >= 128)
             ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, 0);
-        ssq0 = v_f32_mac_b(xf.v1, xf.v1, ssq0, 0);
-        ssq1 = v_f32_mac_b(xf.v2, xf.v2, ssq1, 0);
+        ssq_acc = v_bf16_mac_acc32_b(xb, xb, ssq_acc);
+        if (cache_x) {
+          x_vlm[vc++] = convert_bfloat128_to_float128(xb, SW_LINEAR);
+        }
       }
-      const float64 ssq = norm_sum_squares((float128){ssq0, ssq1});
+      const float64 ssq = norm_sum_squares(ssq_acc);
       SET_SLOT_128(ov0, ov1, lid, C, ssq);
 
-      // Pass B: dot(x, fn[c]) in 4-row tiles of fn.
+      // Pass B: dot(x, fn[c]) in 4-row tiles of fn (pure streaming fn loads when cache_x == 1).
       int c = 0;
       for (; c + 4 <= C; c += 4) {
         float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         float64 b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        vc = 0;
         #pragma clang loop unroll(disable)
         for (int d = d_beg; d < d_end; d += 128) {
           const int rem = d_end - d;
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          float128 xf;
+          if (cache_x) {
+            xf = x_vlm[vc++];
+          } else {
+            const bfloat128 xb = (rem >= 128)
+                ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
+                : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+            xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          }
           if (rem >= 128) {
             a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 0, 0, 0, 0}, fn_f32), a0, 0);
             b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32), b0, 0);
@@ -447,12 +458,18 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
       }
       for (; c < C; ++c) {
         float64 a0 = 0.0f, b0 = 0.0f;
+        vc = 0;
         for (int d = d_beg; d < d_end; d += 128) {
           const int rem = d_end - d;
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          float128 xf;
+          if (cache_x) {
+            xf = x_vlm[vc++];
+          } else {
+            const bfloat128 xb = (rem >= 128)
+                ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
+                : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+            xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          }
           if (rem >= 128) {
             a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c, 0, 0, 0}, fn_f32), a0, 0);
             b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32), b0, 0);
@@ -651,8 +668,6 @@ static inline float64 sink_load_mv_m4(tensor mixes_in, int t, int num_parts,
       lo = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 2, 0, 0, 0, MkWrA(2, 0, 0, 0), lo);
       mv = mv + lo;
     }
-    const float64 sum_sq = v_f32_ld_tnsr_b((int5){0, t, 1, 0, 0}, mixes_in);
-    mv = mv * norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
   } else if (num_parts > 0) {
     mv = 0.0f;
     for (int p = 0; p < num_parts; ++p) {
@@ -728,6 +743,29 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
     C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), C01);
     C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 1), C23);
     C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 2), C23);
+  }
+
+  // Batched 8-token SIMD rsqrt for MME-backed prefill (1 rsqrt instead of 8!).
+  if (num_parts < 0) {
+    float64 sq8 = v_f32_ld_tnsr_b((int5){0, t0 + 0, 1, 0, 0}, mixes_in);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 1, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 2, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 3, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 4, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 5, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 6, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), sq8);
+    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 7, 1, 0, 0}, mixes_in),
+                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), sq8);
+    const float64 rs8 = norm_refined_rsqrt(sq8 * inv_D + rms_eps);
+    P   = P   * rs8;
+    C01 = C01 * rs8;
+    C23 = C23 * rs8;
   }
 
   // pre & post for all 8 tokens in one SIMD sigmoid.
@@ -833,8 +871,8 @@ void main(tensor mixes_in, tensor scale, tensor base,
 
   int t = beg[0];
 
-  // Fast 16-token full-256B-store vectorized path for M == 4 (zero VLM spills, 16x-64x faster).
-  if (M == 4 && (t_end - t) >= 16) {
+  // Fast 16-token (+ 8-token tail) vectorized path for M == 4 (zero VLM spills, 16x-64x faster).
+  if (M == 4 && (t_end - t) >= 8) {
     const uint64 lane_mod8 = lid & 7u;
     const uchar256 mask_xor1 = (uchar256)((128u + (lane_mod8 ^ 1u)) * 0x01010101u);
     const uchar256 mask_xor2 = (uchar256)((128u + (lane_mod8 ^ 2u)) * 0x01010101u);
@@ -870,6 +908,17 @@ void main(tensor mixes_in, tensor scale, tensor base,
       v_f32_st_tnsr((int5){t * 16 +  64, 0, 0, 0, 0}, out_comb, a.comb_hi);
       v_f32_st_tnsr((int5){t * 16 + 128, 0, 0, 0, 0}, out_comb, b.comb_lo);
       v_f32_st_tnsr((int5){t * 16 + 192, 0, 0, 0, 0}, out_comb, b.comb_hi);
+    }
+    if (t + 8 <= t_end) {
+      const Sink8Out a = sink_run8_m4(
+          mixes_in, t, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
+          lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
+      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_pre, a.pre32, 31, 0);
+      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_post, a.post32, 31, 0);
+      v_f32_st_tnsr((int5){t * 16 +  0, 0, 0, 0, 0}, out_comb, a.comb_lo);
+      v_f32_st_tnsr((int5){t * 16 + 64, 0, 0, 0, 0}, out_comb, a.comb_hi);
+      t += 8;
     }
     if (t >= t_end) return;
   }
