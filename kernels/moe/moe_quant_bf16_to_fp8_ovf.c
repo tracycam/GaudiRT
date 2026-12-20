@@ -12,14 +12,16 @@ static inline void tpc_ovf_quant_256(tensor dst, int col, int row,
                tpc_pack_bf16x2_to_f8_256(b0, b1, scale, inv_s));
 }
 
-void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale, int conditional) {
+void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale,
+          int conditional, int valid_tokens) {
   if (conditional != 0) {
     const int ovf_groups = s_i32_ld_g(gen_addr((int5){63, 0, 0, 0, 0}, ovf_group_meta));
     if (ovf_groups <= 0) return;
   }
 
   const int H = get_dim_size(x_bf16, 0);
-  const int T = get_dim_size(x_bf16, 1);
+  const int raw_T = get_dim_size(x_bf16, 1);
+  const int T = (valid_tokens > 0 && valid_tokens < raw_T) ? valid_tokens : raw_T;
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int H_512 = H & ~511;

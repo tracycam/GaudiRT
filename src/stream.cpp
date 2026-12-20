@@ -3920,7 +3920,8 @@ void Stream::launch(const GraphExec& exec) {
   //    Fork-Join concurrent pairs + explicit Graph::require_disjoint()) ONCE whenever
   //    bound addresses changed, atomically BEFORE submitting Step 0.
   if (ex.addr_dirty) {
-    detail::HazardEngine::validate_runtime_aliases(ex.alias_pairs, ex.patch_bases);
+    detail::HazardEngine::validate_runtime_aliases(
+        ex.alias_pairs, ex.patch_bases, &ex.patch_srf_vals);
     ex.addr_dirty = false;
   }
 

@@ -14,11 +14,16 @@ void main(tensor topk_ids, tensor mme_tok,
           tensor mme_pair_slot, tensor ovf_pair_map,
           int local_begin, int local_experts, int mme_cap
 #ifdef MOE_PAIR_MAP_VTILE
-          , int init_ovf_map
+          , int init_ovf_map, int valid_tokens
 #endif
           ) {
   const int top_k = get_dim_size(topk_ids, 0);
-  const int num_tokens = get_dim_size(topk_ids, 1);
+  const int raw_T = get_dim_size(topk_ids, 1);
+#ifdef MOE_PAIR_MAP_VTILE
+  const int num_tokens = (valid_tokens > 0 && valid_tokens < raw_T) ? valid_tokens : raw_T;
+#else
+  const int num_tokens = raw_T;
+#endif
   const unsigned u_local_experts = (unsigned)local_experts;
   const int64 lane_ids = (int64)read_lane_id_4b_b();
   const int64 neg1 = (int64)(-1);

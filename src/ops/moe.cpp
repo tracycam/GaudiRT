@@ -112,13 +112,14 @@ void cast_bf16_to_f32_internal(Stream& stream, KernelCache& cache,
 
 void quant_bf16_to_fp8_ws_internal(Stream& stream, KernelCache& cache,
                                    AddrRef in_bf16, AddrRef out_fp8, AddrRef out_scale,
-                                   uint32_t rows, uint32_t cols) {
+                                   uint32_t rows, uint32_t cols,
+                                   SrfArg valid_tokens = SrfArg(0u)) {
   const TpcKernel& k_quant = cache.load_aot("moe/moe_quant_bf16_to_fp8_ovf");
   TpcLaunchParams lp = make_row_launch(rows);
-  lp.srfs = {SrfArg(0u)};  // conditional = 0 (unconditional HBM -> SRAM FP8 stage)
+  lp.srfs = {SrfArg(0u), valid_tokens};  // conditional = 0 (unconditional HBM -> SRAM FP8 stage)
   stream.tpc(k_quant,
-             {TensorDesc::read(in_bf16, DType::BF16, {cols, rows}),
-              TensorDesc::read(in_bf16, DType::BF16, {1u, 1u}),
+             {TensorDesc::read(in_bf16, DType::BF16, {cols, rows}).with_valid_outer_dim(valid_tokens),
+              TensorDesc::read(in_bf16, DType::BF16, {1u, 1u}).with_accessed_bytes(0ull),
               TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
               TensorDesc::write(out_scale, DType::FP32, {1u, rows})},
              lp);
@@ -409,7 +410,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               AddrRef residual, uint32_t res_mode,
                               AddrRef out,
                               bool emit_x_quant = true,
-                              bool emit_mx4_scan = true) {
+                              bool emit_mx4_scan = true,
+                              SrfArg valid_tokens = SrfArg(0u)) {
   const auto& cfg = plan.cfg;
   const auto& lay = plan.layout;
   const uint32_t T = cfg.num_tokens;
@@ -484,7 +486,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   if (uses_fp8_mme) {
     // Pre-quantize x_bf16 ONCE into SRAM Region A (if not already overlapped with Router GEMM)
     if (emit_x_quant) {
-      quant_bf16_to_fp8_ws_internal(stream, cache, x_bf16, ws_mme_x_fp8, ws_x_scale, T, H);
+      quant_bf16_to_fp8_ws_internal(
+          stream, cache, x_bf16, ws_mme_x_fp8, ws_x_scale, T, H, valid_tokens);
     }
     // Pre-scan MXFP4 scales ONCE into Region A tile flags (if not already overlapped with Router GEMM)
     if (is_mxfp4 && emit_mx4_scan) {
@@ -512,9 +515,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       TpcLaunchParams lp{};
       lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E)};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), valid_tokens};
       stream.tpc(k_vt_cnt,
-                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}).with_valid_outer_dim(valid_tokens),
                   TensorDesc::write(ws_part_cnt, DType::INT32, {e_stride, kNumTpcCores}),
                   TensorDesc::write(ws_part_loc, DType::INT32, {e_stride, kNumTpcCores}),
                   TensorDesc::write(ws_part_keys, DType::INT32, {k_stride, kNumTpcCores})},
@@ -550,12 +553,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       TpcLaunchParams lp{};
       lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap), SrfArg(prune_phase3 ? 0u : 1u)};
+      lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap),
+                 SrfArg(prune_phase3 ? 0u : 1u), valid_tokens};
       const TensorDesc ovf_map_desc = prune_phase3
           ? TensorDesc::read(ws_mme_tile_exp, DType::INT32, {1u})
           : TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T});
       stream.tpc(k_vt_pm,
-                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
+                 {TensorDesc::read(topk_ids, DType::INT32, {K, T}).with_valid_outer_dim(valid_tokens),
                   TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, V_max}),
                   TensorDesc::read(ws_part_off, DType::INT32, {e_stride, kNumTpcCores}),
                   TensorDesc::read(ws_exp_plan, DType::INT32, {2u, E}),
@@ -941,6 +945,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
           SrfArg(hb_per_tile),
       };
       if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
+      lp.srfs.push_back(valid_tokens);
       const TensorDesc acc_desc = is_first
           ? TensorDesc::write(ws_out_acc, DType::FP32, {H, T})
           : TensorDesc::read_write(ws_out_acc, DType::FP32, {H, T});
@@ -948,7 +953,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
         stream.tpc(k_sc_acc,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
                     TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}).with_valid_outer_dim(valid_tokens),
                     acc_desc,
                     TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
                     TensorDesc::read(ws_chunk_ce2, DType::FP32, {H, b_len}),
@@ -986,20 +991,21 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       };
       if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
       lp.srfs.push_back(SrfArg(res_mode));
+      lp.srfs.push_back(valid_tokens);
       const TensorDesc acc_desc = is_first
           ? TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull)
           : TensorDesc::read(ws_out_acc, DType::FP32, {H, T});
       const TensorDesc res_desc = (res_mode == 2u)
-          ? TensorDesc::read(residual, cfg.out_dtype, {H, T})
+          ? TensorDesc::read(residual, cfg.out_dtype, {H, T}).with_valid_outer_dim(valid_tokens)
           : TensorDesc::read(ws_chunk_dn, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull);
       const TensorDesc out_desc = (res_mode == 1u)
-          ? TensorDesc::read_write(out, cfg.out_dtype, {H, T})
-          : TensorDesc::write(out, cfg.out_dtype, {H, T});
+          ? TensorDesc::read_write(out, cfg.out_dtype, {H, T}).with_valid_outer_dim(valid_tokens)
+          : TensorDesc::write(out, cfg.out_dtype, {H, T}).with_valid_outer_dim(valid_tokens);
       if (uses_fp8_mme) {
         stream.tpc(k_sc_fin,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
                     TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                    TensorDesc::read(topk_weights, DType::FP32, {K, T}),
+                    TensorDesc::read(topk_weights, DType::FP32, {K, T}).with_valid_outer_dim(valid_tokens),
                     acc_desc,
                     TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
                     TensorDesc::read(ws_chunk_ce2, DType::FP32, {H, b_len}),
@@ -1163,11 +1169,22 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         AddrRef w13, AddrRef w13_scale,
                         AddrRef w2, AddrRef w2_scale,
                         AddrRef out,
-                        AddrRef hbm_workspace) {
+                        AddrRef hbm_workspace,
+                        SrfArg valid_tokens) {
   if (!has_addr(x_bf16) || !has_addr(topk_ids) || !has_addr(topk_weights) || !has_addr(out)) {
     throw std::invalid_argument("moe_routed_experts: null device address");
   }
   validate_moe_weights(plan, w13, w13_scale, w2, w2_scale, "moe_routed_experts");
+  const bool has_valid_tokens = valid_tokens.is_patched() || valid_tokens.value != 0u;
+  if (has_valid_tokens) {
+    const bool uses_fp8 =
+        (plan.cfg.quant_mode == MoeQuantMode::MXFP4 ||
+         plan.cfg.quant_mode == MoeQuantMode::BlockFP8_128);
+    if (plan.resolved_mode != MoeExecMode::HybridMme || !plan.mme_zero_overflow || !uses_fp8) {
+      throw std::invalid_argument(
+          "moe_routed_experts: valid_tokens requires zero-overflow FP8/MXFP4 HybridMme plan");
+    }
+  }
 
   const size_t sram_mark = sram.mark();
   struct SramGuard {
@@ -1183,7 +1200,8 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
     run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
                              topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
-                             AddrRef{}, 0u, out);
+                             AddrRef{}, 0u, out,
+                             /*emit_x_quant=*/true, /*emit_mx4_scan=*/true, valid_tokens);
   } else {
     run_moe_routed_experts_in_ws(stream, cache, plan, ws.cold, x_bf16,
                                  topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,

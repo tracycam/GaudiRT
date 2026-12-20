@@ -29,6 +29,7 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
 #if MOE_SCATTER_MODE != 0
           , int res_mode
 #endif
+          , int valid_tokens
           ) {
 #ifdef MOE_SCATTER_FP8_SCALE
   const int v_max = get_dim_size(mme_tile_exp, 0) - 2;
@@ -45,7 +46,8 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
   const int load_acc = (is_first == 0);
 #endif
   const int H = get_dim_size(chunk_dn, 0);
-  const int T = get_dim_size(topk_weights, 1);
+  const int raw_T = get_dim_size(topk_weights, 1);
+  const int T = (valid_tokens > 0 && valid_tokens < raw_T) ? valid_tokens : raw_T;
   const int K = get_dim_size(topk_weights, 0);
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();

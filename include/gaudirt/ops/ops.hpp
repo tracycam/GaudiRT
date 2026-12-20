@@ -1259,7 +1259,8 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         AddrRef w13, AddrRef w13_scale,
                         AddrRef w2, AddrRef w2_scale,
                         AddrRef out,
-                        AddrRef hbm_workspace = AddrRef{});
+                        AddrRef hbm_workspace = AddrRef{},
+                        SrfArg valid_tokens = SrfArg(0u));
 
 // Full End-to-End MoE Block (Router GEMM -> moe_router_topk -> moe_routed_experts
 // with fused optional residual writeback), recorded cleanly into ONE Stream / GraphExec

@@ -5738,6 +5738,84 @@ int main() {
     std::printf("  PASS [32]: Graph-level Ephemeral HBM->SRAM Promotion Planner, Fail-Closed Guards, WAR Replay & MME Translation Parity\n");
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote) ===\n");
+  // [33] Runtime SRF-Bounded Outer-Dim Alias Span Validation & Profiler Honesty Guard
+  {
+    using namespace gaudirt::detail;
+    auto throws_invalid = [](auto&& fn) -> bool {
+      try {
+        fn();
+        return false;
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+    };
+    // 33a. Contiguous capacity-bucketed [5120, 1024] BF16 (row = 10240 B, full = 10485760 B)
+    constexpr uint32_t kCapT = 1024u;
+    constexpr uint64_t kRowB = 5120ull * 2ull;
+    constexpr size_t kFullB = static_cast<size_t>(kCapT * kRowB);
+    const AddrRef p_x(0ull, 1u, 1u, 0);
+    const AddrRef p_o(0ull, 1u, 2u, 0);
+    const Interval iv_x = Interval::make_srf_bounded(p_x, kFullB, /*srf_pid=*/3u, kCapT, kRowB);
+    const Interval iv_o = Interval::make_srf_bounded(p_o, kFullB, /*srf_pid=*/3u, kCapT, kRowB);
+    const std::vector<UnorderedAliasPair> pairs{{iv_x, iv_o}};
+
+    const uint64_t x_addr = 0x100000000ull;
+    const uint64_t adj_513 = x_addr + 513ull * kRowB;
+    {
+      const std::vector<uint32_t> srf_513{0u, 0u, 0u, 513u};
+      const std::vector<uint32_t> srf_514{0u, 0u, 0u, 514u};
+      const std::vector<uint32_t> srf_0{0u, 0u, 0u, 0u};
+      const std::vector<uint32_t> srf_oob{0u, 0u, 0u, kCapT + 1u};
+      // Adjacent allocation for T=513 PASSES when SRF=513!
+      HazardEngine::validate_runtime_aliases(pairs, {0ull, x_addr, adj_513, 0ull}, &srf_513);
+      // Overlap within [0, 513) MUST throw!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(
+            pairs, {0ull, x_addr, x_addr + 512ull * kRowB, 0ull}, &srf_513);
+      }));
+      // Increasing SRF to 514 causes [x, x+514*row) to overlap adj_513 -> MUST throw!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(pairs, {0ull, x_addr, adj_513, 0ull}, &srf_514);
+      }));
+      // SRF=0 means full cap_T=1024 -> overlaps adj_513 -> MUST throw!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(pairs, {0ull, x_addr, adj_513, 0ull}, &srf_0);
+      }));
+      // SRF > cap_T -> fail-fast MUST throw!
+      CHECK(throws_invalid([&] {
+        HazardEngine::validate_runtime_aliases(
+            pairs, {0ull, x_addr, x_addr + 2ull * kFullB, 0ull}, &srf_oob);
+      }));
+    }
+
+    // 33b. Strided tensor [5120, 1024] with stride {1, 8192} BF16: exact tight span check.
+    constexpr uint64_t kStrB = 8192ull * 2ull;
+    constexpr size_t kStrFullB = static_cast<size_t>((kCapT - 1u) * kStrB + kRowB);
+    const Interval iv_sx = Interval::make_srf_bounded(p_x, kStrFullB, 3u, kCapT, kStrB);
+    const Interval iv_so = Interval::make_srf_bounded(p_o, kStrFullB, 3u, kCapT, kStrB);
+    const std::vector<UnorderedAliasPair> str_pairs{{iv_sx, iv_so}};
+    const std::vector<uint32_t> srf_513{0u, 0u, 0u, 513u};
+    const uint64_t tight_end = x_addr + 512ull * kStrB + kRowB;
+    HazardEngine::validate_runtime_aliases(str_pairs, {0ull, x_addr, tight_end, 0ull}, &srf_513);
+    CHECK(throws_invalid([&] {
+      HazardEngine::validate_runtime_aliases(
+          str_pairs, {0ull, x_addr, tight_end - 2ull, 0ull}, &srf_513);
+    }));
+
+    // 33c. TensorDesc::with_valid_outer_dim automatically marks patched tensors DynamicUnknown
+    //      so profiler never substitutes cap_T for dynamic valid_tokens.
+    const TensorDesc td_static =
+        make_contiguous_tensor_desc(p_x, DType::BF16, Access::Read, {5120u, kCapT})
+            .with_valid_outer_dim(SrfArg(0u));
+    CHECK(td_static.hbm_bytes_mode == HbmBytesMode::DenseDescriptor);
+    const TensorDesc td_dyn =
+        make_contiguous_tensor_desc(p_x, DType::BF16, Access::Read, {5120u, kCapT})
+            .with_valid_outer_dim(SrfArg(0u, 1u, 3u));
+    CHECK(td_dyn.hbm_bytes_mode == HbmBytesMode::DynamicUnknown);
+    CHECK(td_dyn.valid_outer_dim.is_patched());
+    std::printf("  PASS [33]: Runtime SRF-Bounded Outer-Dim Alias Span Validation & Profiler Honesty Guard\n");
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias) ===\n");
   return 0;
 }

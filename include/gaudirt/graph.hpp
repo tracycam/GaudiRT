@@ -47,6 +47,11 @@ struct TensorDesc {
   // substitutes buffer capacity for actual accessed bytes.
   uint64_t accessed_bytes_hint = 0;
   HbmBytesMode hbm_bytes_mode = HbmBytesMode::DenseDescriptor;
+  // Optional dynamic outer-dimension bound driven by a patchable SRF (`valid_outer_dim`).
+  // When patched, the kernel is contracted to access only outer-dim indices in [0, val)
+  // (0 => full static `dims[ndims - 1]`; val > `dims[ndims - 1]` => fail-fast at launch).
+  // L0 resolves the exact runtime byte span during cross-domain alias validation.
+  SrfArg valid_outer_dim{};
 
   TensorDesc with_accessed_bytes(uint64_t bytes) const noexcept {
     TensorDesc copy = *this;
@@ -59,6 +64,16 @@ struct TensorDesc {
     TensorDesc copy = *this;
     copy.accessed_bytes_hint = 0;
     copy.hbm_bytes_mode = HbmBytesMode::DynamicUnknown;
+    return copy;
+  }
+
+  TensorDesc with_valid_outer_dim(SrfArg srf) const noexcept {
+    TensorDesc copy = *this;
+    copy.valid_outer_dim = srf;
+    if (srf.is_patched() && copy.hbm_bytes_mode == HbmBytesMode::DenseDescriptor) {
+      copy.accessed_bytes_hint = 0;
+      copy.hbm_bytes_mode = HbmBytesMode::DynamicUnknown;
+    }
     return copy;
   }
 

@@ -2703,7 +2703,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box  = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(0u)};
+      lp.srfs = {SrfArg(0u), SrfArg(0u)};
       stream.tpc(k_q,
                  {TensorDesc::read(dx.addr(), DType::BF16, {H, 1u}),
                   TensorDesc::read(dx.addr(), DType::BF16, {1u, 1u}),

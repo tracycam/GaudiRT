@@ -1074,6 +1074,37 @@ int32_t grt_op_moe_router_topk_masked(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_moe_routed_experts_v3(grt_context_t* ctx,
+                                     const grt_moe_config_t* cfg,
+                                     uint32_t max_local_pairs,
+                                     grt_addr_t x_bf16,
+                                     grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                     grt_addr_t w13, grt_addr_t w13_scale,
+                                     grt_addr_t w2, grt_addr_t w2_scale,
+                                     grt_addr_t out, grt_addr_t hbm_workspace,
+                                     grt_patch_slot_t valid_tokens_srf,
+                                     uint32_t valid_tokens_initial) {
+  GRT_OP_TRY(ctx, "grt_op_moe_routed_experts_v3")
+  if (!cfg) throw std::invalid_argument("grt_op_moe_routed_experts_v3: null cfg");
+  auto& sram = sram_locked(ctx);
+  auto mcfg = to_moe_cfg(*cfg);
+  mcfg.max_local_pairs = max_local_pairs;
+  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.available_aligned(256u));
+  const gaudirt::SrfArg vt_arg =
+      (valid_tokens_srf.patch_id != 0u)
+          ? gaudirt::SrfArg(valid_tokens_initial, valid_tokens_srf.graph_id,
+                            valid_tokens_srf.patch_id)
+          : gaudirt::SrfArg(valid_tokens_initial);
+  gaudirt::ops::moe_routed_experts(
+      stream_locked(ctx), cache_locked(ctx), sram, plan,
+      to_addr_ref(x_bf16), to_addr_ref(topk_ids), to_addr_ref(topk_weights),
+      to_addr_ref(w13), to_addr_ref(w13_scale),
+      to_addr_ref(w2), to_addr_ref(w2_scale),
+      to_addr_ref(out), to_addr_ref(hbm_workspace),
+      vt_arg);
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_moe_routed_experts_v2(grt_context_t* ctx,
                                      const grt_moe_config_t* cfg,
                                      uint32_t max_local_pairs,
@@ -1082,19 +1113,10 @@ int32_t grt_op_moe_routed_experts_v2(grt_context_t* ctx,
                                      grt_addr_t w13, grt_addr_t w13_scale,
                                      grt_addr_t w2, grt_addr_t w2_scale,
                                      grt_addr_t out, grt_addr_t hbm_workspace) {
-  GRT_OP_TRY(ctx, "grt_op_moe_routed_experts_v2")
-  if (!cfg) throw std::invalid_argument("grt_op_moe_routed_experts_v2: null cfg");
-  auto& sram = sram_locked(ctx);
-  auto mcfg = to_moe_cfg(*cfg);
-  mcfg.max_local_pairs = max_local_pairs;
-  const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.available_aligned(256u));
-  gaudirt::ops::moe_routed_experts(
-      stream_locked(ctx), cache_locked(ctx), sram, plan,
-      to_addr_ref(x_bf16), to_addr_ref(topk_ids), to_addr_ref(topk_weights),
-      to_addr_ref(w13), to_addr_ref(w13_scale),
-      to_addr_ref(w2), to_addr_ref(w2_scale),
-      to_addr_ref(out), to_addr_ref(hbm_workspace));
-  GRT_OP_CATCH()
+  return grt_op_moe_routed_experts_v3(
+      ctx, cfg, max_local_pairs, x_bf16, topk_ids, topk_weights,
+      w13, w13_scale, w2, w2_scale, out, hbm_workspace,
+      grt_patch_slot_t{0ull, 0u, 0u}, 0u);
 }
 
 int32_t grt_op_moe_routed_experts(grt_context_t* ctx,

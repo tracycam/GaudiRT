@@ -653,6 +653,17 @@ int32_t grt_op_moe_routed_experts_v2(grt_context_t* ctx,
                                      grt_addr_t w2, grt_addr_t w2_scale,
                                      grt_addr_t out, grt_addr_t hbm_workspace);
 
+int32_t grt_op_moe_routed_experts_v3(grt_context_t* ctx,
+                                     const grt_moe_config_t* cfg,
+                                     uint32_t max_local_pairs,
+                                     grt_addr_t x_bf16,
+                                     grt_addr_t topk_ids, grt_addr_t topk_weights,
+                                     grt_addr_t w13, grt_addr_t w13_scale,
+                                     grt_addr_t w2, grt_addr_t w2_scale,
+                                     grt_addr_t out, grt_addr_t hbm_workspace,
+                                     grt_patch_slot_t valid_tokens_srf,
+                                     uint32_t valid_tokens_initial);
+
 int32_t grt_op_moe_ep_dispatch_plan(grt_context_t* ctx,
                                     grt_addr_t topk_ids,
                                     grt_addr_t send_meta,

@@ -6,9 +6,10 @@
 // Total work across all 24 cores is O(P) instead of O(24 * P), with strictly 256B-aligned
 // per-core rows -> zero cross-core L1D coherence hazards!
 void main(tensor topk_ids, tensor part_cnt, tensor part_loc, tensor part_keys,
-          int local_begin, int local_experts) {
+          int local_begin, int local_experts, int valid_tokens) {
   const int top_k = get_dim_size(topk_ids, 0);
-  const int num_tokens = get_dim_size(topk_ids, 1);
+  const int raw_T = get_dim_size(topk_ids, 1);
+  const int num_tokens = (valid_tokens > 0 && valid_tokens < raw_T) ? valid_tokens : raw_T;
   const int wid = get_index_space_offset()[0];
   const int t_per_core = (num_tokens + 23) / 24;
   const int t_beg = wid * t_per_core;

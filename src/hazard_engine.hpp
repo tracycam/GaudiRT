@@ -29,6 +29,13 @@ struct Interval {
   uint64_t u_lo = 0;
   int64_t s_lo = 0;
   uint64_t len = 0;
+  // Optional dynamic outer-dimension bound driven by a patchable SRF slot (1-based).
+  // Compile-time same-domain hazard checks conservatively use full `len`; runtime
+  // cross-domain alias checks resolve exact tight span for outer dim in [0, srf_val)
+  // (0 => full static `len`; srf_val > max_outer_dim => fail-fast).
+  uint32_t srf_patch_id = 0;
+  uint32_t max_outer_dim = 0;
+  uint64_t outer_stride_bytes = 0;
 
   static Interval make(const AddrRef& ref, size_t bytes) {
     Interval iv{};
@@ -42,6 +49,24 @@ struct Interval {
       iv.u_lo = ref.addr;
     } else {
       iv.s_lo = ref.patch_offset;
+    }
+    return iv;
+  }
+
+  static Interval make_srf_bounded(const AddrRef& ref, size_t static_bytes,
+                                   uint32_t srf_patch_id, uint32_t max_outer_dim,
+                                   uint64_t outer_stride_bytes) {
+    Interval iv = make(ref, static_bytes);
+    if (srf_patch_id != 0u && max_outer_dim > 0u) {
+      const uint64_t outer_ext =
+          static_cast<uint64_t>(max_outer_dim - 1u) * outer_stride_bytes;
+      if (outer_ext > iv.len) {
+        throw std::invalid_argument(
+            "Interval::make_srf_bounded: outer extent exceeds static byte span");
+      }
+      iv.srf_patch_id = srf_patch_id;
+      iv.max_outer_dim = max_outer_dim;
+      iv.outer_stride_bytes = outer_stride_bytes;
     }
     return iv;
   }
@@ -61,21 +86,46 @@ struct Interval {
   }
 
   bool exact_same(const Interval& o) const {
-    if (domain != o.domain || len != o.len) return false;
+    if (domain != o.domain || len != o.len ||
+        srf_patch_id != o.srf_patch_id ||
+        max_outer_dim != o.max_outer_dim ||
+        outer_stride_bytes != o.outer_stride_bytes) {
+      return false;
+    }
     return domain == 0 ? (u_lo == o.u_lo) : (s_lo == o.s_lo);
   }
 
-  // Resolve concrete [out_lo, out_lo + out_len) given current per-patch-slot bases (1-based).
+  // Resolve concrete [out_lo, out_lo + out_len) given current per-patch-slot bases (1-based)
+  // and optional per-SRF-slot values (1-based).
   bool resolve(const std::vector<uint64_t>& patch_bases,
-               uint64_t& out_lo, uint64_t& out_len) const {
+               uint64_t& out_lo, uint64_t& out_len,
+               const std::vector<uint32_t>* patch_srf_vals = nullptr) const {
     if (empty()) return false;
+    uint64_t eff_len = len;
+    if (srf_patch_id != 0u) {
+      if (patch_srf_vals == nullptr || srf_patch_id >= patch_srf_vals->size()) {
+        throw std::logic_error("Missing SRF PatchSlot " + std::to_string(srf_patch_id) +
+                               " value during alias resolution");
+      }
+      const uint32_t v = (*patch_srf_vals)[srf_patch_id];
+      if (v > max_outer_dim) {
+        throw std::invalid_argument(
+            "Runtime valid_outer_dim SRF (" + std::to_string(v) +
+            ") exceeds TensorDesc outer dimension (" + std::to_string(max_outer_dim) + ")");
+      }
+      if (v > 0u) {
+        const uint64_t inner_span =
+            len - static_cast<uint64_t>(max_outer_dim - 1u) * outer_stride_bytes;
+        eff_len = static_cast<uint64_t>(v - 1u) * outer_stride_bytes + inner_span;
+      }
+    }
     if (domain == 0) {
-      if (u_lo > std::numeric_limits<uint64_t>::max() - len) {
+      if (u_lo > std::numeric_limits<uint64_t>::max() - eff_len) {
         throw std::invalid_argument(
             "Fixed device address interval overflows 64-bit address space");
       }
       out_lo = u_lo;
-      out_len = len;
+      out_len = eff_len;
       return true;
     }
     if (domain >= patch_bases.size() || patch_bases[domain] == 0) {
@@ -98,16 +148,17 @@ struct Interval {
       }
       lo = base + pos;
     }
-    if (lo > std::numeric_limits<uint64_t>::max() - len) {
+    if (lo > std::numeric_limits<uint64_t>::max() - eff_len) {
       throw std::invalid_argument("PatchSlot interval overflows 64-bit address space");
     }
     out_lo = lo;
-    out_len = len;
+    out_len = eff_len;
     return true;
   }
 
   auto key() const {
-    return std::tuple<uint32_t, uint64_t, int64_t, uint64_t>(domain, u_lo, s_lo, len);
+    return std::tuple<uint32_t, uint64_t, int64_t, uint64_t, uint32_t, uint32_t, uint64_t>(
+        domain, u_lo, s_lo, len, srf_patch_id, max_outer_dim, outer_stride_bytes);
   }
 };
 
@@ -536,14 +587,16 @@ class HazardEngine {
   }
 
   // Validate all unordered cross-domain pairs and forced disjoint contracts against
-  // final bound PatchSlot addresses (pure unsigned distance check, zero wraparound UB).
+  // final bound PatchSlot addresses and runtime SRF outer-dim bounds (pure unsigned
+  // distance check, zero wraparound UB).
   static void validate_runtime_aliases(
       const std::vector<UnorderedAliasPair>& pairs,
-      const std::vector<uint64_t>& patch_bases) {
+      const std::vector<uint64_t>& patch_bases,
+      const std::vector<uint32_t>* patch_srf_vals = nullptr) {
     for (const auto& p : pairs) {
       uint64_t a_lo = 0, a_len = 0, b_lo = 0, b_len = 0;
-      if (!p.a.resolve(patch_bases, a_lo, a_len)) continue;
-      if (!p.b.resolve(patch_bases, b_lo, b_len)) continue;
+      if (!p.a.resolve(patch_bases, a_lo, a_len, patch_srf_vals)) continue;
+      if (!p.b.resolve(patch_bases, b_lo, b_len, patch_srf_vals)) continue;
       const bool ov = (a_lo < b_lo) ? ((b_lo - a_lo) < a_len)
                                     : ((a_lo - b_lo) < b_len);
       if (ov) {
