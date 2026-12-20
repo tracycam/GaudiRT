@@ -1399,7 +1399,7 @@ void rms_norm(Stream& stream, KernelCache& cache,
     const uint32_t cl_mult = output_cacheline_row_mult({out_desc});
     TpcLaunchParams lp{};
     if (cl_mult == 1u) {
-      lp = make_row_launch(rows, cols == 128u ? 8u : (cols == 256u ? 4u : 1u));
+      lp = make_row_launch(rows, cols <= 128u ? 8u : (cols <= 5120u ? 4u : 1u));
     } else if (stream.try_require_aligned({out}, 256u)) {
       lp = make_cacheline_row_launch(rows, {out_desc});
     } else {
@@ -1455,7 +1455,7 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
     const uint32_t cl_mult = output_cacheline_row_mult({res_out_desc, norm_out_desc});
     TpcLaunchParams lp{};
     if (cl_mult == 1u) {
-      lp = make_row_launch(rows);
+      lp = make_row_launch(rows, cols <= 5120u ? 4u : 1u);
     } else if (stream.try_require_aligned({residual_out, norm_out}, 256u)) {
       lp = make_cacheline_row_launch(rows, {res_out_desc, norm_out_desc});
     } else {
