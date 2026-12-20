@@ -112,13 +112,13 @@ void main(tensor x,
         if (pair_mode != 0) {
           const int ib_base = (pair_mode == 2) ? (ib << 1) : 0;
           #pragma clang loop unroll(disable)
-          for (int m_base = 0; m_base < m_limit; m_base += 4) {
-            const int cnt = s_i32_min(4, m_limit - m_base);
-            int toks[4];
+          for (int m_base = 0; m_base < m_limit; m_base += 2) {
+            const int cnt = s_i32_min(2, m_limit - m_base);
+            int toks[2];
             for (int m = 0; m < cnt; ++m) {
               toks[m] = s_i32_ld_g(gen_addr((int5){tok_off + m_base + m, g, 0, 0, 0}, group_meta));
             }
-            for (int m = cnt; m < 4; ++m) toks[m] = toks[cnt - 1];
+            if (cnt < 2) toks[1] = toks[0];
 
             #pragma clang loop unroll(disable)
             for (int step = 0; step < n_steps_512; ++step) {
@@ -135,7 +135,7 @@ void main(tensor x,
                 gu_save[34] = pr.lo.v1.v1; gu_save[35] = pr.lo.v1.v2;
                 gu_save[48] = pr.hi.v0.v1; gu_save[49] = pr.hi.v0.v2;
                 gu_save[50] = pr.hi.v1.v1; gu_save[51] = pr.hi.v1.v2;
-              } else if (cnt == 2) {
+              } else {
                 tpc_moe_512x2_t pr = tpc_mxfp4_proj1x512_cnt2(
                     x_f32, x_scale, w13, w13_scale, le, n0, H, toks[0], toks[1], 1);
                 gu_save[32] = pr.lo.t0_0.v1; gu_save[33] = pr.lo.t0_0.v2;
@@ -146,26 +146,6 @@ void main(tensor x,
                 gu_save[50] = pr.hi.t0_1.v1; gu_save[51] = pr.hi.t0_1.v2;
                 gu_save[52] = pr.hi.t1_0.v1; gu_save[53] = pr.hi.t1_0.v2;
                 gu_save[54] = pr.hi.t1_1.v1; gu_save[55] = pr.hi.t1_1.v2;
-              } else {
-                tpc_moe_512x4_t pr = tpc_mxfp4_proj1x512_cnt4(
-                    x_f32, x_scale, w13, w13_scale, le, n0, H,
-                    toks[0], toks[1], toks[2], toks[3], 1);
-                gu_save[32] = pr.lo.t0_0.v1; gu_save[33] = pr.lo.t0_0.v2;
-                gu_save[34] = pr.lo.t0_1.v1; gu_save[35] = pr.lo.t0_1.v2;
-                gu_save[36] = pr.lo.t1_0.v1; gu_save[37] = pr.lo.t1_0.v2;
-                gu_save[38] = pr.lo.t1_1.v1; gu_save[39] = pr.lo.t1_1.v2;
-                gu_save[40] = pr.lo.t2_0.v1; gu_save[41] = pr.lo.t2_0.v2;
-                gu_save[42] = pr.lo.t2_1.v1; gu_save[43] = pr.lo.t2_1.v2;
-                gu_save[44] = pr.lo.t3_0.v1; gu_save[45] = pr.lo.t3_0.v2;
-                gu_save[46] = pr.lo.t3_1.v1; gu_save[47] = pr.lo.t3_1.v2;
-                gu_save[48] = pr.hi.t0_0.v1; gu_save[49] = pr.hi.t0_0.v2;
-                gu_save[50] = pr.hi.t0_1.v1; gu_save[51] = pr.hi.t0_1.v2;
-                gu_save[52] = pr.hi.t1_0.v1; gu_save[53] = pr.hi.t1_0.v2;
-                gu_save[54] = pr.hi.t1_1.v1; gu_save[55] = pr.hi.t1_1.v2;
-                gu_save[56] = pr.hi.t2_0.v1; gu_save[57] = pr.hi.t2_0.v2;
-                gu_save[58] = pr.hi.t2_1.v1; gu_save[59] = pr.hi.t2_1.v2;
-                gu_save[60] = pr.hi.t3_0.v1; gu_save[61] = pr.hi.t3_0.v2;
-                gu_save[62] = pr.hi.t3_1.v1; gu_save[63] = pr.hi.t3_1.v2;
               }
 
               int n_out = 0;

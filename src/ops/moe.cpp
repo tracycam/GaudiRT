@@ -1176,14 +1176,9 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
   }
   validate_moe_weights(plan, w13, w13_scale, w2, w2_scale, "moe_routed_experts");
   const bool has_valid_tokens = valid_tokens.is_patched() || valid_tokens.value != 0u;
-  if (has_valid_tokens) {
-    const bool uses_fp8 =
-        (plan.cfg.quant_mode == MoeQuantMode::MXFP4 ||
-         plan.cfg.quant_mode == MoeQuantMode::BlockFP8_128);
-    if (plan.resolved_mode != MoeExecMode::HybridMme || !plan.mme_zero_overflow || !uses_fp8) {
-      throw std::invalid_argument(
-          "moe_routed_experts: valid_tokens requires zero-overflow FP8/MXFP4 HybridMme plan");
-    }
+  if (has_valid_tokens && !plan.supports_valid_tokens) {
+    throw std::invalid_argument(
+        "moe_routed_experts: valid_tokens requires a plan with supports_valid_tokens");
   }
 
   const size_t sram_mark = sram.mark();

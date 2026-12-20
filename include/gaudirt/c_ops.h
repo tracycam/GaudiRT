@@ -294,6 +294,7 @@ typedef struct grt_moe_plan_info_t {
   size_t sram_workspace_bytes;
   uint32_t fits_in_sram;
   uint32_t uses_split_sram;
+  uint32_t supports_valid_tokens;
 } grt_moe_plan_info_t;
 
 int32_t grt_moe_plan_compute(const grt_moe_config_t* cfg,

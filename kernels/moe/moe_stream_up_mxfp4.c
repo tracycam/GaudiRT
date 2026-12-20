@@ -26,9 +26,10 @@ void main(tensor x_fp8, tensor x_scale,
   const int tasks_512 = active_groups * (n_gu >> 1);
   const int waves_256 = (tasks_256 + num_workers - 1) / num_workers;
   const int waves_512 = (tasks_512 + num_workers - 1) / num_workers;
-  // 512-col coalescing halves L1D cacheline waste (~1.8x per-wave cost vs 1.0x for 256-col);
-  // choose 512-col iff 9 * waves_512 <= 5 * waves_256, otherwise maximize 24-core occupancy.
-  const int use_512 = w13_is_4d && ((n_gu & 1) == 0) && (9 * waves_512 <= 5 * waves_256);
+  // Exact physical dominance: 512-col coalesces both 128B halves of each 256B HBM cacheline
+  // (2x useful weights per cacheline), so 512-col strictly dominates iff 2 * waves_512 <= waves_256
+  // (<= same per-core VPU work with half the HBM cacheline traffic; otherwise maximize 24-core occupancy).
+  const int use_512 = w13_is_4d && ((n_gu & 1) == 0) && ((waves_512 << 1) <= waves_256);
   const int total_tasks = use_512 ? tasks_512 : tasks_256;
 
   const int5 beg = get_index_space_offset();

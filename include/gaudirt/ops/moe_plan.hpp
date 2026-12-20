@@ -183,6 +183,7 @@ struct MoePlan {
   size_t sram_workspace_bytes = 0;  // On-chip SRAM bytes required (== workspace_bytes if fits_in_sram; hot chunk bytes if uses_split_sram; 0 if pure-HBM)
   bool fits_in_sram = false;        // True when complete workspace fits in SRAM (0 HBM workspace needed)
   bool uses_split_sram = false;     // True when !fits_in_sram and Phase 2 hot buffers reside in SRAM while cold T-scaling buffers use hbm_workspace
+  bool supports_valid_tokens = false;  // Single source of truth: true iff dynamic valid_tokens SRF patching is supported
 
   static MoePlan plan(const MoeConfig& cfg,
                       size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);

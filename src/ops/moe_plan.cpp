@@ -935,6 +935,9 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
   p.mme_cap = mme_cap;
   p.mme_num_tiles = mme_num_tiles;
   p.mme_zero_overflow = mme_zero_overflow;
+  p.supports_valid_tokens =
+      mme_zero_overflow &&
+      (cfg.quant_mode == MoeQuantMode::MXFP4 || cfg.quant_mode == MoeQuantMode::BlockFP8_128);
   p.mme_tok_stride = hsched.mme_tok_stride;
   p.mme_pair_stride = hsched.mme_pair_stride;
   p.mme_chunk_experts = hsched.chunk_experts;

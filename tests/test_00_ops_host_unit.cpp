@@ -2896,6 +2896,47 @@ void test_graph_vliw_fusion_planner() {
   }
 }
 
+void test_moe_plan_supports_valid_tokens() {
+  std::printf("--- test_moe_plan_supports_valid_tokens ---\n");
+  using namespace gaudirt::ops;
+  MoeConfig cfg{};
+  cfg.hidden_dim = 5120u;
+  cfg.inter_dim = 2304u;
+  cfg.num_experts = 384u;
+  cfg.local_experts = 48u;
+  cfg.top_k = 6u;
+  cfg.out_dtype = gaudirt::DType::BF16;
+
+  // 1. Decode T=1 MXFP4 -> VpuStreaming with split Gate+Up SRAM buffer, supports_valid_tokens=false
+  cfg.num_tokens = 1u;
+  cfg.quant_mode = MoeQuantMode::MXFP4;
+  cfg.exec_mode = MoeExecMode::Auto;
+  const MoePlan p_dec = MoePlan::plan(cfg);
+  CHECK(p_dec.resolved_mode == MoeExecMode::VpuStreaming, "T=1 MXFP4 selects VpuStreaming");
+  CHECK(p_dec.layout.vpu_gu_f32_off > 0u, "T=1 MXFP4 I=2304 enables split Gate+Up SRAM buffer");
+  CHECK(!p_dec.supports_valid_tokens, "VpuStreaming sets supports_valid_tokens=false");
+
+  // 2. Prefill T=1024 MXFP4 -> zero-overflow HybridMme, supports_valid_tokens=true
+  cfg.num_tokens = 1024u;
+  const MoePlan p_mx4 = MoePlan::plan(cfg);
+  CHECK(p_mx4.resolved_mode == MoeExecMode::HybridMme && p_mx4.mme_zero_overflow,
+        "T=1024 MXFP4 selects zero-overflow HybridMme");
+  CHECK(p_mx4.supports_valid_tokens, "Zero-overflow MXFP4 HybridMme sets supports_valid_tokens=true");
+
+  // 3. Prefill T=1024 BlockFP8 -> zero-overflow HybridMme, supports_valid_tokens=true
+  cfg.quant_mode = MoeQuantMode::BlockFP8_128;
+  const MoePlan p_fp8 = MoePlan::plan(cfg);
+  CHECK(p_fp8.resolved_mode == MoeExecMode::HybridMme && p_fp8.mme_zero_overflow,
+        "T=1024 BlockFP8 selects zero-overflow HybridMme");
+  CHECK(p_fp8.supports_valid_tokens, "Zero-overflow BlockFP8 HybridMme sets supports_valid_tokens=true");
+
+  // 4. Prefill T=1024 BF16 -> HybridMme, supports_valid_tokens=false
+  cfg.quant_mode = MoeQuantMode::BF16;
+  const MoePlan p_bf16 = MoePlan::plan(cfg);
+  CHECK(p_bf16.resolved_mode == MoeExecMode::HybridMme, "T=1024 BF16 selects HybridMme");
+  CHECK(!p_bf16.supports_valid_tokens, "BF16 HybridMme sets supports_valid_tokens=false");
+}
+
 }  // namespace
 
 int main() {
@@ -2915,6 +2956,7 @@ int main() {
   test_kv_format_helpers();
   test_vliw_vlm_row_caching();
   test_graph_vliw_fusion_planner();
+  test_moe_plan_supports_valid_tokens();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

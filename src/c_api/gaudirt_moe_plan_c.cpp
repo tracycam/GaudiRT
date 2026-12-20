@@ -127,6 +127,7 @@ int32_t grt_moe_plan_compute_v2(const grt_moe_config_t* cfg,
     out_plan->sram_workspace_bytes = plan.sram_workspace_bytes;
     out_plan->fits_in_sram = plan.fits_in_sram ? 1u : 0u;
     out_plan->uses_split_sram = plan.uses_split_sram ? 1u : 0u;
+    out_plan->supports_valid_tokens = plan.supports_valid_tokens ? 1u : 0u;
     return GRT_OK;
   } catch (const std::invalid_argument& e) {
     set_plan_err(e.what());
