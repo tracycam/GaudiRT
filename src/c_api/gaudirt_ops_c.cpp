@@ -1379,6 +1379,42 @@ int32_t grt_op_gather_strided_2d(grt_context_t* ctx,
   GRT_OP_CATCH()
 }
 
+int32_t grt_op_paged_block_expand_2d(grt_context_t* ctx,
+                                     grt_addr_t table, grt_addr_t row_ids,
+                                     grt_addr_t blocks, grt_addr_t row_lens,
+                                     grt_addr_t out_slots, grt_addr_t out_cols,
+                                     grt_addr_t out_cand_lens,
+                                     uint32_t batch, uint32_t k_blocks, uint32_t block_size,
+                                     uint32_t max_cols, uint32_t num_table_rows,
+                                     uint32_t table_cols, uint32_t col_stride,
+                                     uint32_t val_shift, uint32_t page_size,
+                                     int32_t invalid_col_val) {
+  GRT_OP_TRY(ctx, "grt_op_paged_block_expand_2d")
+  gaudirt::ops::paged_block_expand_2d(
+      stream_locked(ctx), cache_locked(ctx),
+      to_addr_ref(table), to_addr_ref(row_ids), to_addr_ref(blocks), to_addr_ref(row_lens),
+      to_addr_ref(out_slots), to_addr_ref(out_cols), to_addr_ref(out_cand_lens),
+      batch, k_blocks, block_size, max_cols, num_table_rows, table_cols,
+      col_stride, val_shift, page_size, invalid_col_val);
+  GRT_OP_CATCH()
+}
+
+int32_t grt_op_gather_sort_pairs_i32(grt_context_t* ctx,
+                                     grt_addr_t keys, grt_addr_t vals, grt_addr_t picks,
+                                     grt_addr_t out_vals, grt_addr_t out_keys,
+                                     uint32_t batch, uint32_t in_width, uint32_t k,
+                                     int32_t invalid_key,
+                                     size_t* out_sram_bytes) {
+  GRT_OP_TRY(ctx, "grt_op_gather_sort_pairs_i32")
+  const size_t sb = gaudirt::ops::gather_sort_pairs_i32(
+      stream_locked(ctx), cache_locked(ctx), &sram_locked(ctx),
+      to_addr_ref(keys), to_addr_ref(vals), to_addr_ref(picks),
+      to_addr_ref(out_vals), to_addr_ref(out_keys),
+      batch, in_width, k, invalid_key);
+  if (out_sram_bytes) *out_sram_bytes = sb;
+  GRT_OP_CATCH()
+}
+
 int32_t grt_op_paged_weighted_score_topk(grt_context_t* ctx,
                                          grt_addr_t q, grt_addr_t weights, grt_addr_t k_pool,
                                          grt_addr_t slot_table, grt_addr_t req_rows,

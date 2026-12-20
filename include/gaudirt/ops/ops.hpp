@@ -870,6 +870,34 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
                        uint32_t num_table_rows, uint32_t table_cols,
                        uint32_t col_stride = 1u, uint32_t val_shift = 0u);
 
+// 24-core 0-LUT 2D Paged Block-to-Element Expansion & Table Gather:
+//   table         : [num_table_rows, table_cols] INT32 (num_table_rows == 1 when row_ids is null)
+//   row_ids       : optional [batch] INT32
+//   blocks        : [batch, k_blocks] INT32 (< 0 for invalid)
+//   row_lens      : [batch] INT32
+//   out_slots     : [batch, k_blocks * block_size] INT32 (-1 for invalid)
+//   out_cols      : [batch, k_blocks * block_size] INT32 (invalid_col_val for invalid)
+//   out_cand_lens : optional [batch] INT32 = min(ceil(min(row_lens[b], max_cols) / block_size), k_blocks) * block_size
+void paged_block_expand_2d(Stream& stream, KernelCache& cache,
+                           AddrRef table, AddrRef row_ids, AddrRef blocks, AddrRef row_lens,
+                           AddrRef out_slots, AddrRef out_cols, AddrRef out_cand_lens,
+                           uint32_t batch, uint32_t k_blocks, uint32_t block_size,
+                           uint32_t max_cols, uint32_t num_table_rows, uint32_t table_cols,
+                           uint32_t col_stride = 1u, uint32_t val_shift = 0u,
+                           uint32_t page_size = 0u, int32_t invalid_col_val = -1);
+
+// 24-core 0-LUT 2D Indexed Gather + In-VLM Ascending-Key Bitonic Sort (1 <= k <= 2048):
+//   keys     : [batch, in_width] INT32 (>= invalid_key treated as invalid)
+//   vals     : [batch, in_width] INT32
+//   picks    : optional [batch, k] INT32 (< 0 or >= in_width treated as invalid; null => identity 0..k-1)
+//   out_vals : [batch, k] INT32 (sorted ascending by key, invalid -1 at tail)
+//   out_keys : optional [batch, k] INT32 (INT_MAX at tail)
+size_t gather_sort_pairs_i32(Stream& stream, KernelCache& cache, SramArena* sram,
+                             AddrRef keys, AddrRef vals, AddrRef picks,
+                             AddrRef out_vals, AddrRef out_keys,
+                             uint32_t batch, uint32_t in_width, uint32_t k,
+                             int32_t invalid_key = 0x7fffffff);
+
 // Unified SRAM MME-Tiled Paged Multi-Head Score, Block-Max Reduction, and
 // Online Streaming Top-K with Hardware QMAN Predication (zero [batch, max_cols]
 // score materialization in HBM or SRAM):

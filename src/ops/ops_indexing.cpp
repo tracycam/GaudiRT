@@ -1132,6 +1132,236 @@ void gather_strided_2d(Stream& stream, KernelCache& cache,
   stream.tpc(kern, {tab_d, rid_d, cid_d, len_d, out_d}, lp);
 }
 
+void paged_block_expand_2d(Stream& stream, KernelCache& cache,
+                           AddrRef table, AddrRef row_ids, AddrRef blocks, AddrRef row_lens,
+                           AddrRef out_slots, AddrRef out_cols, AddrRef out_cand_lens,
+                           uint32_t batch, uint32_t k_blocks, uint32_t block_size,
+                           uint32_t max_cols, uint32_t num_table_rows, uint32_t table_cols,
+                           uint32_t col_stride, uint32_t val_shift,
+                           uint32_t page_size, int32_t invalid_col_val) {
+  const char* where = "paged_block_expand_2d";
+  if (batch == 0u || k_blocks == 0u) return;
+  if (!has_addr(table) || !has_addr(blocks) || !has_addr(row_lens) ||
+      !has_addr(out_slots) || !has_addr(out_cols)) {
+    throw std::invalid_argument("paged_block_expand_2d: null device address");
+  }
+  if (block_size == 0u || num_table_rows == 0u || table_cols == 0u || col_stride == 0u) {
+    throw std::invalid_argument("paged_block_expand_2d: invalid dimensions or stride");
+  }
+  if (val_shift >= 31u) {
+    throw std::invalid_argument("paged_block_expand_2d: val_shift must be < 31");
+  }
+  const uint64_t out_width64 = static_cast<uint64_t>(k_blocks) * block_size;
+  const uint64_t blk_stride64 = static_cast<uint64_t>(block_size) * col_stride;
+  if (out_width64 == 0u || out_width64 > 0x7fffffffULL || blk_stride64 > 0x7fffffffULL) {
+    throw std::invalid_argument("paged_block_expand_2d: k_blocks*block_size or block_stride overflow");
+  }
+  const uint32_t out_width = static_cast<uint32_t>(out_width64);
+  check_tpc_dim_i32(batch, where, "batch");
+  check_tpc_dim_i32(k_blocks, where, "k_blocks");
+  check_tpc_dim_i32(block_size, where, "block_size");
+  if (max_cols > 0u) check_tpc_dim_i32(max_cols, where, "max_cols");
+  check_tpc_dim_i32(num_table_rows, where, "num_table_rows");
+  check_tpc_dim_i32(table_cols, where, "table_cols");
+  check_tpc_dim_i32(col_stride, where, "col_stride");
+  if (page_size > 0u) check_tpc_dim_i32(page_size, where, "page_size");
+
+  const bool has_row_ids = has_addr(row_ids);
+  const bool has_cand_lens = has_addr(out_cand_lens);
+  const size_t out_bytes = static_cast<size_t>(batch) * out_width * sizeof(int32_t);
+  const size_t tab_bytes = static_cast<size_t>(num_table_rows) * table_cols * sizeof(int32_t);
+  const size_t blk_bytes = static_cast<size_t>(batch) * k_blocks * sizeof(int32_t);
+  const size_t row_bytes = static_cast<size_t>(batch) * sizeof(int32_t);
+
+  stream.require_disjoint(out_slots, out_bytes, out_cols, out_bytes);
+  stream.require_disjoint(out_slots, out_bytes, table, tab_bytes);
+  stream.require_disjoint(out_cols, out_bytes, table, tab_bytes);
+  stream.require_disjoint(out_slots, out_bytes, blocks, blk_bytes);
+  stream.require_disjoint(out_cols, out_bytes, blocks, blk_bytes);
+  stream.require_disjoint(out_slots, out_bytes, row_lens, row_bytes);
+  stream.require_disjoint(out_cols, out_bytes, row_lens, row_bytes);
+  if (has_row_ids) {
+    stream.require_disjoint(out_slots, out_bytes, row_ids, row_bytes);
+    stream.require_disjoint(out_cols, out_bytes, row_ids, row_bytes);
+  }
+  if (has_cand_lens) {
+    stream.require_disjoint(out_cand_lens, row_bytes, out_slots, out_bytes);
+    stream.require_disjoint(out_cand_lens, row_bytes, out_cols, out_bytes);
+    stream.require_disjoint(out_cand_lens, row_bytes, table, tab_bytes);
+    stream.require_disjoint(out_cand_lens, row_bytes, blocks, blk_bytes);
+    stream.require_disjoint(out_cand_lens, row_bytes, row_lens, row_bytes);
+    if (has_row_ids) {
+      stream.require_disjoint(out_cand_lens, row_bytes, row_ids, row_bytes);
+    }
+  }
+
+  const TpcKernel& kern = cache.load_aot("common/paged_block_expand_2d");
+  const TensorDesc tab_d = TensorDesc::read(table, DType::INT32, {table_cols, num_table_rows})
+                               .with_dynamic_unknown_bytes();
+  const TensorDesc rid_d = has_row_ids
+      ? TensorDesc::read(row_ids, DType::INT32, {batch})
+      : TensorDesc::read(row_lens, DType::INT32, {batch}).with_accessed_bytes(0ull);
+  const TensorDesc blk_d = TensorDesc::read(blocks, DType::INT32, {k_blocks, batch});
+  const TensorDesc len_d = TensorDesc::read(row_lens, DType::INT32, {batch});
+  const TensorDesc out_slots_d = TensorDesc::write(out_slots, DType::INT32, {out_width, batch});
+  const TensorDesc out_cols_d = TensorDesc::write(out_cols, DType::INT32, {out_width, batch});
+  const TensorDesc out_cl_d = has_cand_lens
+      ? TensorDesc::write(out_cand_lens, DType::INT32, {batch})
+      : TensorDesc::read(row_lens, DType::INT32, {batch}).with_accessed_bytes(0ull);
+
+  const bool aligned = stream.try_require_aligned(out_slots, 256u) &&
+                       stream.try_require_aligned(out_cols, 256u) &&
+                       (!has_cand_lens || stream.try_require_aligned(out_cand_lens, 256u));
+  TpcLaunchParams lp{};
+  if (!aligned) {
+    lp.grid = {k_blocks, batch, 1u, 1u, 1u};
+    lp.box = {k_blocks, batch, 1u, 1u, 1u};
+  } else if ((out_width % 64u) == 0u) {
+    uint32_t g = 64u;
+    uint32_t bt = block_size;
+    while (bt != 0u) {
+      const uint32_t t = g % bt;
+      g = bt;
+      bt = t;
+    }
+    const uint32_t blk_mult = 64u / g;
+    const uint32_t n_blk_groups = k_blocks / blk_mult;
+    lp.grid = {k_blocks, batch, 1u, 1u, 1u};
+    if (!has_cand_lens) {
+      const auto tlp = make_2d_tile_launch(n_blk_groups, batch);
+      lp.box = {tlp.box[0] * blk_mult, tlp.box[1], 1u, 1u, 1u};
+    } else if (batch < 64u) {
+      const uint32_t grp_box = div_ceil(n_blk_groups, kNumTpcCores);
+      lp.box = {grp_box * blk_mult, batch, 1u, 1u, 1u};
+    } else {
+      const auto tlp = make_2d_tile_launch(n_blk_groups, div_ceil(batch, 64u));
+      lp.box = {tlp.box[0] * blk_mult, tlp.box[1] * 64u, 1u, 1u, 1u};
+    }
+  } else {
+    std::vector<TensorDesc> outs = {out_slots_d, out_cols_d};
+    if (has_cand_lens) outs.push_back(out_cl_d);
+    const auto rlp = make_cacheline_row_launch(batch, outs);
+    lp.grid = {k_blocks, batch, 1u, 1u, 1u};
+    lp.box = {k_blocks, rlp.box[0], 1u, 1u, 1u};
+  }
+
+  lp.srfs = {
+      SrfArg(batch), SrfArg(k_blocks), SrfArg(block_size), SrfArg(max_cols),
+      SrfArg(num_table_rows), SrfArg(table_cols), SrfArg(col_stride), SrfArg(val_shift),
+      SrfArg(page_size), SrfArg(has_row_ids ? 1u : 0u),
+      SrfArg(static_cast<uint32_t>(invalid_col_val)), SrfArg(has_cand_lens ? 1u : 0u),
+  };
+  stream.tpc(kern, {tab_d, rid_d, blk_d, len_d, out_slots_d, out_cols_d, out_cl_d}, lp);
+}
+
+size_t gather_sort_pairs_i32(Stream& stream, KernelCache& cache, SramArena* sram,
+                             AddrRef keys, AddrRef vals, AddrRef picks,
+                             AddrRef out_vals, AddrRef out_keys,
+                             uint32_t batch, uint32_t in_width, uint32_t k,
+                             int32_t invalid_key) {
+  const char* where = "gather_sort_pairs_i32";
+  if (batch == 0u || k == 0u) return 0u;
+  if (!has_addr(keys) || !has_addr(vals) || !has_addr(out_vals)) {
+    throw std::invalid_argument("gather_sort_pairs_i32: null device address");
+  }
+  if (in_width == 0u) {
+    throw std::invalid_argument("gather_sort_pairs_i32: in_width must be > 0");
+  }
+  if (k > 2048u) {
+    throw std::invalid_argument("gather_sort_pairs_i32: k must be in [1, 2048]");
+  }
+  check_tpc_dim_i32(batch, where, "batch");
+  check_tpc_dim_i32(in_width, where, "in_width");
+  check_tpc_dim_i32(k, where, "k");
+
+  const bool has_picks = has_addr(picks);
+  const bool emit_keys = has_addr(out_keys);
+  const size_t in_bytes = static_cast<size_t>(batch) * in_width * sizeof(int32_t);
+  const size_t out_bytes = static_cast<size_t>(batch) * k * sizeof(int32_t);
+
+  stream.require_disjoint(out_vals, out_bytes, keys, in_bytes);
+  stream.require_disjoint(out_vals, out_bytes, vals, in_bytes);
+  if (has_picks) stream.require_disjoint(out_vals, out_bytes, picks, out_bytes);
+  if (emit_keys) {
+    stream.require_disjoint(out_keys, out_bytes, out_vals, out_bytes);
+    stream.require_disjoint(out_keys, out_bytes, keys, in_bytes);
+    stream.require_disjoint(out_keys, out_bytes, vals, in_bytes);
+    if (has_picks) stream.require_disjoint(out_keys, out_bytes, picks, out_bytes);
+  }
+
+  const TpcKernel& kern = cache.load_aot("common/gather_sort_pairs_i32");
+  const TensorDesc out_vals_d = TensorDesc::write(out_vals, DType::INT32, {k, batch});
+  const TensorDesc out_keys_d = emit_keys
+      ? TensorDesc::write(out_keys, DType::INT32, {k, batch})
+      : TensorDesc::read(keys, DType::INT32, {in_width, batch}).with_accessed_bytes(0ull);
+  std::vector<TensorDesc> outs = {out_vals_d};
+  if (emit_keys) outs.push_back(out_keys_d);
+
+  // When batch < 24 and has_picks with k >= 64, spread the blocking scalar HBM gather across
+  // all 24 TPC cores into tiny 256B-aligned SRAM buffers (4-64 KiB), then sort in-VLM from SRAM!
+  const uint32_t n_cb = div_ceil(k, 64u);
+  const uint32_t k_pad64 = n_cb * 64u;
+  const size_t sram_half = (static_cast<size_t>(batch) * k_pad64 * sizeof(int32_t) + 255u) & ~size_t{255u};
+  const bool use_2phase_sram = has_picks && (sram != nullptr) && (batch < kNumTpcCores) &&
+                               (n_cb >= 2u) && (2u * sram_half <= sram->available_aligned(256u));
+
+  if (use_2phase_sram) {
+    detail::SramReservation reservation(*sram);
+    const SramSlice sbuf = sram->alloc(2u * sram_half, 256u);
+    const AddrRef sk_addr(sbuf);
+    const AddrRef sv_addr = sk_addr + static_cast<int64_t>(sram_half);
+
+    const TensorDesc keys_d = TensorDesc::read(keys, DType::INT32, {in_width, batch})
+                                  .with_dynamic_unknown_bytes();
+    const TensorDesc vals_d = TensorDesc::read(vals, DType::INT32, {in_width, batch})
+                                  .with_dynamic_unknown_bytes();
+    const TensorDesc picks_d = TensorDesc::read(picks, DType::INT32, {k, batch});
+    const TensorDesc sk_w = TensorDesc::write(sk_addr, DType::INT32, {k_pad64, batch});
+    const TensorDesc sv_w = TensorDesc::write(sv_addr, DType::INT32, {k_pad64, batch});
+    const TensorDesc sk_r = TensorDesc::read(sk_addr, DType::INT32, {k_pad64, batch});
+    const TensorDesc sv_r = TensorDesc::read(sv_addr, DType::INT32, {k_pad64, batch});
+    const TensorDesc dummy_p = TensorDesc::read(sk_addr, DType::INT32, {k_pad64, batch}).with_accessed_bytes(0ull);
+
+    stream.run_batched([&] {
+      TpcLaunchParams lp_g = make_2d_tile_launch(n_cb, batch);
+      lp_g.srfs = {
+          SrfArg(batch), SrfArg(in_width), SrfArg(k),
+          SrfArg(2u), SrfArg(0u), SrfArg(static_cast<uint32_t>(invalid_key)),
+      };
+      stream.tpc(kern, {keys_d, vals_d, picks_d, sv_w, sk_w}, lp_g);
+
+      TpcLaunchParams lp_s = make_cacheline_row_launch(batch, outs);
+      lp_s.srfs = {
+          SrfArg(batch), SrfArg(k_pad64), SrfArg(k),
+          SrfArg(0u), SrfArg(emit_keys ? 1u : 0u), SrfArg(static_cast<uint32_t>(invalid_key)),
+      };
+      stream.tpc(kern, {sk_r, sv_r, dummy_p, out_vals_d, out_keys_d}, lp_s);
+    });
+    return reservation.bytes();
+  }
+
+  const uint64_t direct_bytes =
+      static_cast<uint64_t>(batch) * std::min(in_width, k) * sizeof(int32_t);
+  const TensorDesc keys_d = has_picks
+      ? TensorDesc::read(keys, DType::INT32, {in_width, batch}).with_dynamic_unknown_bytes()
+      : TensorDesc::read(keys, DType::INT32, {in_width, batch}).with_accessed_bytes(direct_bytes);
+  const TensorDesc vals_d = has_picks
+      ? TensorDesc::read(vals, DType::INT32, {in_width, batch}).with_dynamic_unknown_bytes()
+      : TensorDesc::read(vals, DType::INT32, {in_width, batch}).with_accessed_bytes(direct_bytes);
+  const TensorDesc picks_d = has_picks
+      ? TensorDesc::read(picks, DType::INT32, {k, batch})
+      : TensorDesc::read(keys, DType::INT32, {in_width, batch}).with_accessed_bytes(0ull);
+
+  TpcLaunchParams lp = make_cacheline_row_launch(batch, outs);
+  lp.srfs = {
+      SrfArg(batch), SrfArg(in_width), SrfArg(k),
+      SrfArg(has_picks ? 1u : 0u), SrfArg(emit_keys ? 1u : 0u),
+      SrfArg(static_cast<uint32_t>(invalid_key)),
+  };
+  stream.tpc(kern, {keys_d, vals_d, picks_d, out_vals_d, out_keys_d}, lp);
+  return 0u;
+}
+
 size_t row_topk_dynamic(Stream& stream, KernelCache& cache, SramArena* sram,
                         AddrRef in, AddrRef row_lens,
                         AddrRef out_values, AddrRef out_indices,
