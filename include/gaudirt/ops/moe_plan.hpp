@@ -108,6 +108,7 @@ struct MoeWorkspaceLayout {
   size_t x_scale_off = 0;      // {1, T} FP32 (hot_base in split-SRAM)
   size_t logits_off = 0;       // Router logits [E, T] FP32 (hot_base in split-SRAM)
   size_t group_scratch_off = 0;// Phase 1 radix routing scratch (hot_base in split-SRAM)
+  size_t vpu_gu_f32_off = 0;   // MXFP4 split Gate+Up FP32 SRAM buffer [2*I, max_pairs] (0 = fused up_act)
   size_t pair_out_off = 0;     // Phase 3 VPU overflow pair outputs (cold_base in split-SRAM)
 
   // HybridMme Phase 2 buffers (lifetime-disjoint from Phase 0/1 & Phase 3 overflow):

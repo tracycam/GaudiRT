@@ -70,9 +70,14 @@ void main(tensor inter_act,
         const int slot_off = compact_layout ? 20 : 6;
         const int m_limit = compact_layout ? cnt_total : s_i32_min(4, cnt_total);
 
+#if MOE_QUANT_MODE == 2
+        const int m_step = use_512 ? 2 : 4;
+#else
+        const int m_step = 4;
+#endif
         #pragma clang loop unroll(disable)
-        for (int m_base = 0; m_base < m_limit; m_base += 4) {
-          const int cnt = s_i32_min(4, m_limit - m_base);
+        for (int m_base = 0; m_base < m_limit; m_base += m_step) {
+          const int cnt = s_i32_min(m_step, m_limit - m_base);
           int rows[4];
           float64 rws[4];
           for (int m = 0; m < cnt; ++m) {
@@ -90,27 +95,13 @@ void main(tensor inter_act,
                   inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], 0);
               tpc_moe_down_scale_store256(pair_out, h0,       rows[0], 256, rws[0], d.lo.v0, d.lo.v1);
               tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[0], 256, rws[0], d.hi.v0, d.hi.v1);
-            } else if (cnt == 2) {
+            } else {
               tpc_moe_512x2_t d = tpc_mxfp4_proj1x512_cnt2(
                   inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], 0);
               tpc_moe_down_scale_store256(pair_out, h0,       rows[0], 256, rws[0], d.lo.t0_0, d.lo.t0_1);
               tpc_moe_down_scale_store256(pair_out, h0,       rows[1], 256, rws[1], d.lo.t1_0, d.lo.t1_1);
               tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[0], 256, rws[0], d.hi.t0_0, d.hi.t0_1);
               tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[1], 256, rws[1], d.hi.t1_0, d.hi.t1_1);
-            } else {
-              tpc_moe_512x4_t d = tpc_mxfp4_proj1x512_cnt4(
-                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter,
-                  rows[0], rows[1], rows[2], rows[3], 0);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[0], 256, rws[0], d.lo.t0_0, d.lo.t0_1);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[1], 256, rws[1], d.lo.t1_0, d.lo.t1_1);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[2], 256, rws[2], d.lo.t2_0, d.lo.t2_1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[0], 256, rws[0], d.hi.t0_0, d.hi.t0_1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[1], 256, rws[1], d.hi.t1_0, d.hi.t1_1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[2], 256, rws[2], d.hi.t2_0, d.hi.t2_1);
-              if (cnt == 4) {
-                tpc_moe_down_scale_store256(pair_out, h0,       rows[3], 256, rws[3], d.lo.t3_0, d.lo.t3_1);
-                tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[3], 256, rws[3], d.hi.t3_0, d.hi.t3_1);
-              }
             }
           } else {
           const int fast_h256 = (valid_h == 256) && w2_is_4d;

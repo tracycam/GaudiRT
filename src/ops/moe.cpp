@@ -243,7 +243,6 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_scratch     = ws_base + static_cast<int64_t>(lay.group_scratch_off);
   const AddrRef ws_pair_out    = ws_base + static_cast<int64_t>(lay.pair_out_off);
 
-  const TpcKernel& k_up   = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
   const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
   const TpcKernel& k_acc  = cache.load_aot(
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
@@ -278,12 +277,47 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
                lp);
   }
 
-  // 3. 24-core cyclic Gate+Up projection + fused gated activation -> inter_act [P, i_pad].
+  // 3. 24-core cyclic Gate+Up projection + gated activation -> inter_act [P, i_pad].
   const uint32_t max_active_e = static_cast<uint32_t>(
       std::min<uint64_t>(E, static_cast<uint64_t>(T) * K));
   const MoeWeightDescs wd = make_moe_weight_descs(
       cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E, max_active_e);
-  {
+  if (is_mxfp4 && lay.vpu_gu_f32_off > 0u) {
+    const AddrRef ws_gu_f32 = ws_base + static_cast<int64_t>(lay.vpu_gu_f32_off);
+    const TpcKernel& k_up_split = cache.load_aot("moe/moe_stream_up_mxfp4");
+    const TpcKernel& k_act_q    = cache.load_aot("moe/moe_vpu_act_quant_mxfp4");
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {SrfArg(kNumTpcCores)};
+      stream.tpc(k_up_split,
+                 {TensorDesc::read(ws_x_buf, DType::FP8_143, {H, T}),
+                  TensorDesc::read(ws_x_scale, DType::FP32, {1u, T}),
+                  wd.w13,
+                  wd.w13_sc,
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_gu_f32, DType::FP32, {2u * I, plan.max_pairs})},
+                 lp);
+    }
+    {
+      TpcLaunchParams lp{};
+      lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
+      lp.box = {1u, 1u, 1u, 1u, 1u};
+      lp.srfs = {
+          SrfArg(static_cast<uint32_t>(cfg.act_mode)),
+          SrfArg::f32(cfg.clamp_limit),
+          SrfArg(kNumTpcCores),
+      };
+      stream.tpc(k_act_q,
+                 {TensorDesc::read(ws_gu_f32, DType::FP32, {2u * I, plan.max_pairs}),
+                  TensorDesc::read(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
+                  TensorDesc::write(ws_inter_act, DType::FP8_143, {plan.i_pad, plan.max_pairs}),
+                  TensorDesc::write(ws_inter_scale, DType::FP32, {1u, n_ib, plan.max_pairs})},
+                 lp);
+    }
+  } else {
+    const TpcKernel& k_up = cache.load_aot(moe_stream_up_kernel_name(cfg.quant_mode));
     TpcLaunchParams lp{};
     lp.grid = {kNumTpcCores, 1u, 1u, 1u, 1u};
     lp.box = {1u, 1u, 1u, 1u, 1u};
