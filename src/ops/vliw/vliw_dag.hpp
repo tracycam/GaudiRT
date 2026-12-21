@@ -41,6 +41,9 @@ enum class AccOp : uint8_t {
   MacSq,
   Max,
   Min,
+  MaxBf16,
+  MinBf16,
+  MacBf16Sq,
 };
 
 class VliwBlock {
@@ -76,6 +79,7 @@ class VliwBlock {
   void s_add_i32(SReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_add_i32_imm(SReg dst, SReg a, int32_t imm, Pred p = Pred::always());
   void s_sub_i32(SReg dst, SReg a, SReg b, Pred p = Pred::always());
+  void s_min_i32(SReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_min_i32_imm(SReg dst, SReg a, int32_t imm, Pred p = Pred::always());
   void s_and_i32_imm(SReg dst, SReg a, uint32_t imm, Pred p = Pred::always());
   void s_shl_i32_imm(SReg dst, SReg a, uint32_t shift, Pred p = Pred::always());
@@ -104,6 +108,13 @@ class VliwBlock {
   VId v_max_f32(VId a, VId b);
   VId v_max_f32_imm(VId a, float imm);
   VId v_abs_f32(VId a);
+
+  VId v_add_bf16(VId a, VId b);
+  VId v_sub_bf16(VId a, VId b);
+  VId v_mul_bf16(VId a, VId b);
+  VId v_min_bf16(VId a, VId b);
+  VId v_max_bf16(VId a, VId b);
+  VId v_abs_bf16(VId a) { return v_and_u32_imm(a, 0x7fff7fffu); }
 
   VId v_add_i32(VId a, VId b);
   VId v_add_i32_imm(VId a, int32_t imm);
@@ -178,6 +189,7 @@ class VliwBlock {
     SAddI32,
     SAddI32Imm,
     SSubI32,
+    SMinI32,
     SMinI32Imm,
     SAndI32Imm,
     SShlI32Imm,
@@ -203,6 +215,11 @@ class VliwBlock {
     VMaxF32,
     VMaxF32Imm,
     VAbsF32,
+    VAddBf16,
+    VSubBf16,
+    VMulBf16,
+    VMinBf16,
+    VMaxBf16,
     VAddI32,
     VAddI32Imm,
     VAddI32S,

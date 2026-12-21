@@ -644,25 +644,35 @@ inline bool try_compose_cluster(
       any_pointwise = true;
     }
   }
-  // Hardware Parallelism Cost Law (24 Gaudi2 TPC cores, 128-elem VRF):
-  //   - Pointwise launches across `min(24, rows * ceil(cols / 128))` cores.
-  //   - RowReduce launches across `min(24, rows)` cores (whole-row ownership).
-  //   - For `cols <= 16384` (<= 128 VRF chunks/row, e.g. BS=1..16 Decode/Verify hidden
-  //     states), folding a Pointwise producer/consumer into an already-running RowReduce
-  //     eliminates an entire TPC launch + barrier + full [rows, cols] HBM/SRAM round-trip
-  //     for <2 us of in-register VPU work, strictly dominating unfused 24-core Pointwise.
-  //   - Reject mixed fusion only when wide rows (`cols > 16384`, e.g. vocab) would serialize
-  //     heavy work onto fewer cores.
+  // Hardware Parallelism Cost Law grounded in HardwareSpec::gaudi2() (zero magic col limits):
+  //   - Pointwise dispatches across `pw_cores = min(hw.tpc_cores, rows * ceil(cols / 128))`.
+  //   - RowReduce dispatches across `rr_cores = min(hw.tpc_cores, rows)` (whole-row ownership).
+  //   - When `rr_cores < pw_cores`, compare the extra serialized 128-elem VPU work per core
+  //     (`extra_chunks * 32 / hw.tpc_clock_hz`) against the eliminated TPC launch+barrier
+  //     latency plus SRAM intermediate round-trip (`2 * inter_bytes / hw.sram_peak_bytes_per_sec`).
   if (any_row_reduce && any_pointwise) {
-    constexpr uint32_t kNumTpcCores = 24u;
-    constexpr uint32_t kMaxSmallRowFuseCols = 16384u;
+    const HardwareSpec hw = HardwareSpec::gaudi2();
     const uint32_t rows = members[0].meta->rows;
     const uint32_t cols = members[0].meta->cols;
-    const uint32_t col_blocks = (cols + 127u) / 128u;
-    const uint64_t pw_work = static_cast<uint64_t>(rows) * static_cast<uint64_t>(col_blocks);
-    const uint32_t pw_cores = static_cast<uint32_t>(std::min<uint64_t>(kNumTpcCores, pw_work));
-    const uint32_t rr_cores = std::min(kNumTpcCores, rows);
-    if (rr_cores < pw_cores && cols > kMaxSmallRowFuseCols) return false;
+    const uint64_t col_blocks = (static_cast<uint64_t>(cols) + 127ull) / 128ull;
+    const uint64_t pw_work = static_cast<uint64_t>(rows) * col_blocks;
+    const uint64_t pw_cores = std::min<uint64_t>(hw.tpc_cores, pw_work);
+    const uint64_t rr_cores = std::min<uint64_t>(hw.tpc_cores, rows);
+    if (rr_cores < pw_cores) {
+      const uint64_t pw_chunks_per_core = (pw_work + pw_cores - 1ull) / pw_cores;
+      const uint64_t rr_rows_per_core = (static_cast<uint64_t>(rows) + rr_cores - 1ull) / rr_cores;
+      const uint64_t rr_chunks_per_core = rr_rows_per_core * col_blocks;
+      const uint64_t extra_chunks =
+          (rr_chunks_per_core > pw_chunks_per_core) ? (rr_chunks_per_core - pw_chunks_per_core) : 0ull;
+      constexpr double kLaunchBarrierSec = 2.5e-6;
+      constexpr double kFusedChunkCycles = 32.0;
+      const double inter_bytes = static_cast<double>(rows) * static_cast<double>(cols) * 2.0;
+      const double extra_compute_s =
+          (static_cast<double>(extra_chunks) * kFusedChunkCycles) / hw.tpc_clock_hz;
+      const double saved_s =
+          kLaunchBarrierSec + (2.0 * inter_bytes) / hw.sram_peak_bytes_per_sec;
+      if (extra_compute_s > saved_s) return false;
+    }
   }
   try {
     bool ok = false;

@@ -3013,6 +3013,43 @@ void test_vliw_fp8_all_lanes_and_pack16to8() {
   CHECK(!bin_pow2.empty() && !bin_gen.empty(), "FP8 VLIW binaries compiled");
   CHECK(bin_pow2.size() < bin_gen.size(),
         "Pow2 exact-BF16 FP8 skips v_round_f32_to_e4m3 and emits smaller code");
+
+  // Verify native BF16 VPU ISA bit-for-bit against tpc-clang -march=gaudi2:
+  //   max.bf16 %V2, %V2, %V1 -> w0=0x0810a000000000fc, w1=0x0000000000000810
+  const VpuSlot max_bf = make::vpu_bin_vv(VpuOp::Max, OpType::BF16, VReg{2}, VReg{2}, VReg{1});
+  const VliwBundle b_max = encode_bundle(LoadSlot{}, SpuSlot{}, max_bf, StoreSlot{});
+  CHECK(b_max.w[0] == 0x0810a000000000fcull && b_max.w[1] == 0x0000000000000810ull,
+        "max.bf16 %V2, %V2, %V1 matches tpc-clang -march=gaudi2 bit-for-bit");
+
+  //   mac.bf16 acc_fp32 %D0, %V2, %V2 -> w0=0x10100000000000fc, w1=0x0000000000800800
+  const VpuSlot mac_bf = make::vpu_bin_vv(
+      VpuOp::Mac, OpType::BF16, VReg{0}, VReg{2}, VReg{2}, vpu_sw::kAccFp32);
+  const VliwBundle b_mac = encode_bundle(LoadSlot{}, SpuSlot{}, mac_bf, StoreSlot{});
+  CHECK(b_mac.w[0] == 0x10100000000000fcull && b_mac.w[1] == 0x0000000000800800ull,
+        "mac.bf16 acc_fp32 %D0, %V2, %V2 matches tpc-clang -march=gaudi2 bit-for-bit");
+
+  // Verify ColVec-hoisted 4x-row-unrolled Pointwise (fp8_linear epilogue) compiles cleanly!
+  PointwiseBuilder b_epi("test_fp8_epi_colvec");
+  Val acc = b_epi.input(DType::FP32, Broadcast::Full2D);
+  Val rs = b_epi.input(DType::FP32, Broadcast::RowVec);
+  Val ws = b_epi.input(DType::FP32, Broadcast::ColVec);
+  Val bias = b_epi.input(DType::BF16, Broadcast::ColVec);
+  Val res = b_epi.input(DType::BF16, Broadcast::Full2D);
+  b_epi.output(b_epi.add(b_epi.add(b_epi.mul(b_epi.mul(acc, rs), ws), bias), res), DType::BF16);
+  const auto bin_epi = compile_codegen_vliw(b_epi.build());
+  CHECK(!bin_epi.empty() && (bin_epi.size() % 32u) == 0u,
+        "ColVec-hoisted 4x-row-unrolled fp8_linear epilogue compiles to 32B-aligned VLIW");
+
+  // Verify 1-slot BF16 VLM + mac.bf16 acc_fp32 + preloaded ColVec RMSNorm compiles cleanly!
+  RowReduceBuilder b_rms("test_rms_bf16_vliw");
+  Val rx = b_rms.input(DType::BF16, Broadcast::Full2D);
+  Val rg = b_rms.input(DType::BF16, Broadcast::ColVec);
+  Val reps = b_rms.scalar_f32();
+  Val rinv = b_rms.rsqrt(b_rms.add(b_rms.mul(b_rms.reduce_sum_sq(rx), b_rms.inv_cols()), reps));
+  b_rms.output_2d(b_rms.mul(b_rms.mul(rx, rinv), rg), DType::BF16);
+  const auto bin_rms = compile_codegen_vliw(b_rms.build());
+  CHECK(!bin_rms.empty() && (bin_rms.size() % 32u) == 0u,
+        "Native mac.bf16 + 1-slot BF16 VLM + ColVec-preloaded RMSNorm compiles cleanly");
 }
 
 }  // namespace

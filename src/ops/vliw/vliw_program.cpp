@@ -1191,6 +1191,47 @@ void VliwProgram::v_max_f32_imm(VReg dst, VReg a, float imm, Pred p) {
 void VliwProgram::v_abs_f32(VReg dst, VReg a, Pred p) {
   emit_vpu_v(make::vpu_abs_f32(dst, a, p), dst, {a});
 }
+void VliwProgram::v_add_bf16(VReg dst, VReg a, VReg b, Pred p) {
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Add, OpType::BF16, dst, a, b, 0u, p), dst, {a, b});
+}
+void VliwProgram::v_sub_bf16(VReg dst, VReg a, VReg b, Pred p) {
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Sub, OpType::BF16, dst, a, b, 0u, p), dst, {a, b});
+}
+void VliwProgram::v_mul_bf16(VReg dst, VReg a, VReg b, Pred p) {
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Mul, OpType::BF16, dst, a, b, 0u, p),
+             dst, {a, b}, lat::kVpuFma);
+}
+void VliwProgram::v_min_bf16(VReg dst, VReg a, VReg b, Pred p) {
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Min, OpType::BF16, dst, a, b, 0u, p), dst, {a, b});
+}
+void VliwProgram::v_max_bf16(VReg dst, VReg a, VReg b, Pred p) {
+  emit_vpu_v(make::vpu_bin_vv(VpuOp::Max, OpType::BF16, dst, a, b, 0u, p), dst, {a, b});
+}
+void VliwProgram::v_mac_bf16_acc32(DReg acc, VReg a, VReg b, Pred p) {
+  make::check_d(acc); make::check_v(a); make::check_v(b);
+  const VpuSlot sl = make::vpu_bin_vv(
+      VpuOp::Mac, OpType::BF16, acc.lo(), a, b, vpu_sw::kAccFp32, p);
+  const uint32_t acc_ready_lo = p.is_always() ? vreg_[acc.lo().idx].ready_alt : vreg_[acc.lo().idx].ready_main;
+  const uint32_t acc_ready_hi = p.is_always() ? vreg_[acc.hi().idx].ready_alt : vreg_[acc.hi().idx].ready_main;
+  const uint32_t min_c = std::max({
+      acc_ready_lo, acc_ready_hi, vreg_[a.idx].ready_main, vreg_[b.idx].ready_main,
+      pred_read_ready(p),
+      min_write_cycle(vreg_[acc.lo().idx], lat::kVpuFma, false),
+      min_write_cycle(vreg_[acc.hi().idx], lat::kVpuFma, false)});
+  const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, p, false);
+  place_vpu(c, sl);
+  record_read(vreg_[a.idx], c); note_loop_read_v(a.idx, c);
+  record_read(vreg_[b.idx], c); note_loop_read_v(b.idx, c);
+  record_read(vreg_[acc.lo().idx], c); note_loop_read_v(acc.lo().idx, c);
+  record_read(vreg_[acc.hi().idx], c); note_loop_read_v(acc.hi().idx, c);
+  record_pred_read(p, c);
+  record_write(vreg_[acc.lo().idx], c, lat::kVpuFma, lat::kVpuMacAccFwd,
+               lat::kToStTnsr, lat::kVpuFma, false);
+  record_write(vreg_[acc.hi().idx], c, lat::kVpuFma, lat::kVpuMacAccFwd,
+               lat::kToStTnsr, lat::kVpuFma, false);
+  note_loop_write_v(acc.lo().idx, c + lat::kVpuFma);
+  note_loop_write_v(acc.hi().idx, c + lat::kVpuFma);
+}
 void VliwProgram::v_add_i32(VReg dst, VReg a, VReg b, Pred p) {
   emit_vpu_v(make::vpu_bin_vv(VpuOp::Add, OpType::I32, dst, a, b, 0u, p), dst, {a, b});
 }

@@ -189,7 +189,7 @@ const CodegenKernelSpec& get_fp8_pow2_quant_spec() {
     Val s_limit = b.scalar_f32();
     Val s_inv_limit = b.scalar_f32();
     Val amax = b.reduce_absmax(vx);
-    // Exact power-of-two ceiling scale in [2^-126, 2^126] (bit-exact with fp8_pow2_quant_bf16):
+    // Exact power-of-two ceiling scale in [2^-126, 2^126]:
     //   raw   = exact_div(amax, limit)
     //   scale = pow2_ceil(raw), inv = pow2_inv(scale) = 2^-e (0 ULP, 0 SFU LUTs)
     //   q     = fp8_e4m3_rhne_clip(x * inv)
@@ -201,6 +201,23 @@ const CodegenKernelSpec& get_fp8_pow2_quant_spec() {
     Val q = b.mul(vx, inv);
     b.output_2d(q, DType::FP8_143);
     b.output_row_scalar(scale, DType::FP32);
+    return b.build();
+  });
+}
+
+const CodegenKernelSpec& get_fp8_linear_epilogue_spec(bool add_bias, DType bias_dtype, bool add_res) {
+  std::string key = "fp8_linear_epilogue_vliw";
+  if (add_bias) key += "_b_" + dtype_tag(bias_dtype);
+  if (add_res) key += "_res";
+  return get_cached_spec(key, [&]() {
+    PointwiseBuilder b(key);
+    Val acc = b.input(DType::FP32, Broadcast::Full2D);
+    Val rs = b.input(DType::FP32, Broadcast::RowVec);
+    Val ws = b.input(DType::FP32, Broadcast::ColVec);
+    Val y = b.mul(b.mul(acc, rs), ws);
+    if (add_bias) y = b.add(y, b.input(bias_dtype, Broadcast::ColVec));
+    if (add_res) y = b.add(y, b.input(DType::BF16, Broadcast::Full2D));
+    b.output(y, DType::BF16);
     return b.build();
   });
 }
@@ -927,8 +944,20 @@ void launch_row_reduce(
   }
   const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
   TpcLaunchParams lp{};
+  bool aligned_for_multicore = true;
+  if (row_mult > 1u) {
+    for (const auto& td : out_2d_descs) {
+      if (!stream.try_require_aligned(td.addr, 256u)) {
+        aligned_for_multicore = false;
+        break;
+      }
+    }
+  }
   if (row_mult == 1u) {
     lp = make_row_launch(rows);
+  } else if (!aligned_for_multicore) {
+    lp.grid = {rows, 1u, 1u, 1u, 1u};
+    lp.box = {rows, 1u, 1u, 1u, 1u};
   } else {
     const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
     const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
@@ -936,7 +965,7 @@ void launch_row_reduce(
     lp.box = {box_r, 1u, 1u, 1u, 1u};
   }
   lp.srfs = srfs;
-  if (stream.is_capturing()) {
+  if (stream.is_capturing() && aligned_for_multicore) {
     uint32_t cols = 0u;
     for (size_t i = 0u; i < inputs.size() && cols == 0u; ++i) {
       const auto kind = spec.input_params[i].kind;
@@ -1429,7 +1458,9 @@ void rms_norm(Stream& stream, KernelCache& cache,
         AddrSpan{"out", out, out_desc.byte_span()},
         AddrSpan{"x", x, x_desc.byte_span()}, where);
   }
-  if (cols <= 8192u) {
+  // Keep 4-row/8-row SIMD-packed AOT only where it dominates single-row VLIW (aligned <=5120 or <=256);
+  // all wider/unaligned shapes route directly to pure-VLIW (2.1x faster than 1-row AOT at K=8192).
+  if (cols <= 5120u && ((cols & 127u) == 0u || cols <= 256u)) {
     const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
     const uint32_t cl_mult = output_cacheline_row_mult({out_desc});
     TpcLaunchParams lp{};
@@ -1481,7 +1512,9 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
       (same_addr(norm_out, x) || same_addr(norm_out, residual)) ? Access::ReadWrite
                                                                 : Access::Write;
 
-  if (cols <= 8192u) {
+  // Keep 4-row SIMD-packed AOT only where it dominates single-row VLIW (aligned <=5120);
+  // all wider/unaligned shapes route directly to pure-VLIW (2.4x faster than 1-row AOT at K=8192).
+  if (cols <= 5120u && (cols & 127u) == 0u) {
     const TpcKernel& kern = cache.load_aot("norm/fused_add_rms_norm_bf16");
     const TensorDesc res_out_desc =
         TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows});
@@ -1733,8 +1766,8 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
   const size_t workspace = slots * slot_bytes;
   detail::SramReservation reservation(sram);
   const AddrRef base(sram.alloc(workspace, 256u));
-  const auto* producer = quantize ? &cache.load_aot("quant/fp8_pow2_quant_bf16") : nullptr;
-  const TpcKernel& epilogue = cache.load_aot("quant/fp8_linear_epilogue");
+  const auto& quant_spec = get_fp8_pow2_quant_spec();
+  const auto& epi_spec = get_fp8_linear_epilogue_spec(add_bias, bias_dtype, add_res);
   const uint32_t count = div_ceil(m, tile);
   auto slot = [&](uint32_t i) { return base + int64_t(i % slots * slot_bytes); };
   auto gemm = [&](uint32_t i) {
@@ -1760,21 +1793,14 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       if (i < count) {
         const auto gp = gemm(i);
         if (quantize) {
-          const auto q = TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M});
-          auto launch = detail::make_cacheline_row_launch(gp.M, {q});
-          launch.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
-          const std::vector<TensorDesc> qts{
-              TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, gp.M}),
-              q,
-              TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})};
-          if (stream.is_capturing()) {
-            // Attach exact Pow2Ceil/Pow2Inv VLIW fusion_meta: unfused calls keep native
-            // 4x-unrolled BF16 AOT, while captured upstream producers (RMSNorm/SwiGLU)
-            // fuse cleanly into a single 256B-packed VLIW kernel in Graph::compile().
-            launch.fusion_meta = make_capture_fusion_meta_f32(
-                get_fp8_pow2_quant_spec(), qts, gp.M, k, {fp8_max, 1.0f / fp8_max});
-          }
-          stream.tpc(*producer, qts, launch);
+          // Pure-VLIW native BF16 Pow2 producer (4x-unrolled absmax + 2x256 BF16->FP8 pack),
+          // automatically fusing with upstream captured producers (RMSNorm/SwiGLU) in Graph::compile().
+          launch_row_reduce(
+              stream, cache, quant_spec,
+              {TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, gp.M})},
+              {TensorDesc::write(gp.addr_a, DType::FP8_143, {k, gp.M}),
+               TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})},
+              gp.M, {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)});
         }
         stream.gemm(gp);
       }
@@ -1786,33 +1812,21 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       const Access dst_access =
           (add_res && same_addr(residual, out)) ? Access::ReadWrite : Access::Write;
       const auto dst = TensorDesc::contiguous(out + offset, DType::BF16, dst_access, {n, rows});
-      // Machine unrolling executes all four stores. Partition in groups
-      // of four so a tail cannot update another core's in-place residual.
-      const uint32_t groups = div_ceil(rows, 4);
-      const uint32_t group = div_ceil(output_cacheline_row_mult({dst}), 4);
-      auto lp = make_2d_tile_launch(div_ceil(n, 128), groups);
-      if (!stream.try_require_aligned(out + offset, 256u)) {
-        lp = {};
-        lp.grid = lp.box = {div_ceil(n, 128), groups, 1, 1, 1};
-      } else if (n % 128) {
-        lp = {};
-        lp.grid = {div_ceil(n, 128), groups, 1, 1, 1};
-        lp.box = {lp.grid[0], div_ceil(groups, group * kNumTpcCores) * group, 1, 1, 1};
-      }
-      lp.srfs = {SrfArg(add_bias ? (bias_dtype == DType::FP32 ? 4u : 2u) : 0u),
-                 SrfArg(add_res ? 1u : 0u)};
-      const auto ws = TensorDesc::read(scales, DType::FP32, {n});
       const auto rs = quantize
           ? TensorDesc::read(slot(t) + int64_t(sc_off), DType::FP32, {64, rows})
-          : TensorDesc::read(x_scales + (scale_count == 1 ? 0 : int64_t(t * tile) * 4),
-                             DType::FP32, {1, scale_count == 1 ? 1u : rows});
-      stream.tpc(epilogue, {
-          TensorDesc::read(gp.addr_c, DType::FP32, {n, gp.M}),
-          rs,
-          ws,
-          add_bias ? TensorDesc::read(bias, bias_dtype, {n}) : ws,
-          add_res ? TensorDesc::read(residual + offset, DType::BF16, {n, rows}) : ws,
-          dst}, lp);
+          : (scale_count == 1u
+                 ? TensorDesc::strided(x_scales, DType::FP32, Access::Read, {1u, rows}, {1u, 0u})
+                 : TensorDesc::read(x_scales + int64_t(t * tile) * 4, DType::FP32, {1u, rows}));
+      std::vector<TensorDesc> epi_in;
+      epi_in.reserve(5u);
+      epi_in.push_back(TensorDesc::read(gp.addr_c, DType::FP32, {n, gp.M}));
+      epi_in.push_back(rs);
+      epi_in.push_back(TensorDesc::read(scales, DType::FP32, {n}));
+      if (add_bias) epi_in.push_back(TensorDesc::read(bias, bias_dtype, {n}));
+      if (add_res) epi_in.push_back(TensorDesc::read(residual + offset, DType::BF16, {n, rows}));
+      // Pure-VLIW ColVec-hoisted 4x-row-unrolled epilogue (zero AOT dual-track; automatically
+      // eligible for downstream Graph::compile() fusion into add/RMSNorm!).
+      launch_pointwise(stream, cache, epi_spec, epi_in, {dst}, rows, n);
     }
   });
   return reservation.bytes();

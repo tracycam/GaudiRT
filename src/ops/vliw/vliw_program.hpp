@@ -149,6 +149,14 @@ class VliwProgram {
   void v_max_f32_imm(VReg dst, VReg a, float imm, Pred p = Pred::always());
   void v_abs_f32(VReg dst, VReg a, Pred p = Pred::always());
 
+  // Native 128-lane BF16 VPU ops & BF16->FP32 dual-register MAC accumulate
+  void v_add_bf16(VReg dst, VReg a, VReg b, Pred p = Pred::always());
+  void v_sub_bf16(VReg dst, VReg a, VReg b, Pred p = Pred::always());
+  void v_mul_bf16(VReg dst, VReg a, VReg b, Pred p = Pred::always());
+  void v_min_bf16(VReg dst, VReg a, VReg b, Pred p = Pred::always());
+  void v_max_bf16(VReg dst, VReg a, VReg b, Pred p = Pred::always());
+  void v_mac_bf16_acc32(DReg acc, VReg a, VReg b, Pred p = Pred::always());
+
   void v_add_i32(VReg dst, VReg a, VReg b, Pred p = Pred::always());
   void v_add_i32_imm(VReg dst, VReg a, int32_t imm, Pred p = Pred::always());
   void v_add_i32_s(VReg dst, VReg a, SReg b, Pred p = Pred::always());

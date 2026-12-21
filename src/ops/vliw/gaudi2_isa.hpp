@@ -327,6 +327,7 @@ constexpr uint16_t kPack16To8 = 0x0010u;  // combined with kPack -> 0x0014 (`pac
 namespace vpu_sw {
 constexpr uint16_t kNone           = 0x000u;
 constexpr uint16_t kMacNeg         = 0x002u;
+constexpr uint16_t kAccFp32        = 0x004u;
 constexpr uint16_t kClipFp         = 0x010u;
 constexpr uint16_t kMovDgSingle    = 0x000u;
 constexpr uint16_t kMovDgAll       = 0x001u;

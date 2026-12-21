@@ -27,17 +27,17 @@ using detail::IrOutput;
 constexpr SReg kSTmp0{31};        // Scratch + prologue CSR temp
 constexpr SReg kSTmp1{30};        // Scratch
 constexpr SReg kSCols{29};        // cols
-constexpr SReg kSRows{28};        // rows
+constexpr SReg kSRows{28};        // rows (dead after s_min_i32(kSREnd, kSRows); reused as kSLoopBound)
+constexpr SReg kSLoopBound{28};   // Aligned inner-loop bound (c_256 / c_512 / r_full4)
 constexpr SReg kSRStart{27};      // r_start
 constexpr SReg kSREnd{26};        // r_end
 constexpr SReg kSCBegin{25};      // Pointwise: c_begin | RowReduce: cols_full
 constexpr SReg kSCEnd{24};        // Pointwise: c_end
 constexpr SReg kSVlmAddr{24};     // RowReduce: dynamic VLM byte offset (c * 4)
 constexpr SReg kSC1{23};          // Tile 1 column index (c + 128) in 2x unrolled loops
-constexpr SReg kSColsF{22};       // RowReduce: (float)cols (when ColsF32/InvColsF32 needed)
+constexpr SReg kSColsF{22};       // RowReduce: (float)cols (unused in Pointwise)
 constexpr SReg kSwLoopR{21};      // Software loop outer counter (only if body > 64 KiB)
 constexpr SReg kSwLoopC{20};      // Software loop inner counter (only if body > 64 KiB)
-constexpr SReg kSC256{19};        // Aligned 256-elem loop bound for full-256B FP8 pack stores
 constexpr uint32_t kMaxDirectVliwSrfs = kCodegenMaxDirectVliwSrfs;
 
 // Fixed IRF assignments (I0 = index_space_offset, I1 = index_space_size).
@@ -197,14 +197,24 @@ constexpr uint32_t kStaticVlmReserveSlots = 32u;
 constexpr uint32_t kTotalVlmSlots = 256u;
 
 struct VlmPassIO {
-  std::vector<int32_t> read_base;   // node_id -> VLM byte base >= 0, or -1
-  std::vector<int32_t> write_base;  // node_id -> VLM byte base >= 0, or -1
+  std::vector<int32_t> read_base;    // node_id -> VLM byte base >= 0, or -1
+  std::vector<int32_t> write_base;   // node_id -> VLM byte base >= 0, or -1
+  std::vector<uint8_t> is_16b_slot;  // node_id -> 1 if 1-slot (256B/128-elem raw BF16/FP16), 0 if 2-slot FP32
+};
+
+struct PreloadColVec {
+  uint32_t node_id = 0;
+  uint32_t tensor_idx = 0;
+  DType dtype = DType::BF16;
+  int32_t vlm_base = 0;
+  bool is_16b = true;
 };
 
 struct VlmCachePlan {
   bool active = false;
   uint32_t max_cached_cols = 0;
-  uint32_t num_banks = 0;
+  uint32_t total_slots_per_tile = 0;
+  std::vector<PreloadColVec> preloads;  // ColVec inputs hoisted into VLM once before row_loop
   VlmPassIO p0;  // Pass 0 (red_s1)
   VlmPassIO p1;  // Pass 1 (red_s2)
   VlmPassIO p2;  // Pass 2 (2D outputs)
@@ -857,8 +867,29 @@ class CodegenVliwCompiler {
 
       const int32_t rbase = (vlm_io && !vlm_io->read_base.empty()) ? vlm_io->read_base[id] : -1;
       const int32_t wbase = (vlm_io && !vlm_io->write_base.empty()) ? vlm_io->write_base[id] : -1;
+      const bool slot_16b = (vlm_io && !vlm_io->is_16b_slot.empty() && vlm_io->is_16b_slot[id] != 0u);
 
       if (rbase >= 0) {
+        if (slot_16b) {
+          // Reload 1-slot (256B/128-elem) raw BF16/FP16 tile from on-chip VLM (0 HBM reads!).
+          const bool is_fp16 = (n.op == IrOp::Input && inputs[n.a].dtype == DType::FP16);
+          blk.s_shl_i32_imm(kSTmp0, c_reg, 1u);
+          blk.s_add_i32_imm(kSTmp1, kSTmp0, rbase);
+          VId raw0 = blk.ld_l_v_s(kSTmp1, Pred::always());
+          VPair p0 = is_fp16 ? blk.v_convert_f16_to_f32_all(raw0)
+                             : blk.v_convert_bf16_to_f32_all(raw0);
+          vec_val[id][0] = p0.lo;
+          vec_val[id][1] = p0.hi;
+          if (n_tiles == 2u) {
+            blk.s_add_i32_imm(kSTmp1, kSTmp0, rbase + 256);
+            VId raw1 = blk.ld_l_v_s(kSTmp1, pred_t1);
+            VPair p1 = is_fp16 ? blk.v_convert_f16_to_f32_all(raw1)
+                               : blk.v_convert_bf16_to_f32_all(raw1);
+            vec_val[id][2] = p1.lo;
+            vec_val[id][3] = p1.hi;
+          }
+          continue;
+        }
         // Reload precomputed FP32 tile(s) directly from 64 KiB on-chip VLM (0 HBM reads!).
         blk.s_add_i32_imm(kSTmp0, kSVlmAddr, rbase);
         blk.s_add_i32_imm(kSTmp1, kSVlmAddr, rbase + 256);
@@ -875,6 +906,33 @@ class CodegenVliwCompiler {
 
       if (n.op == IrOp::Input) {
         const auto& inp = inputs[n.a];
+        if (wbase >= 0 && slot_16b && (inp.dtype == DType::BF16 || inp.dtype == DType::FP16)) {
+          const bool is_fp16 = (inp.dtype == DType::FP16);
+          const IReg c0 = (inp.bcast == Broadcast::ColVec) ? kTile0.col_lo
+                        : (inp.bcast == Broadcast::SplitHalf1) ? kTile0.sh1_lo
+                                                               : kTile0.full_lo;
+          VId raw0 = blk.ld_tnsr(inp.tensor_idx, c0, ld_sw::kUnpack);
+          blk.s_shl_i32_imm(kSTmp0, c_reg, 1u);
+          blk.s_add_i32_imm(kSTmp1, kSTmp0, wbase);
+          blk.st_l_v_s(kSTmp1, raw0, Pred::always());
+          VPair t0 = is_fp16 ? blk.v_convert_f16_to_f32_all(raw0)
+                             : blk.v_convert_bf16_to_f32_all(raw0);
+          vec_val[id][0] = t0.lo;
+          vec_val[id][1] = t0.hi;
+          if (n_tiles == 2u) {
+            const IReg c1 = (inp.bcast == Broadcast::ColVec) ? kTile1.col_lo
+                          : (inp.bcast == Broadcast::SplitHalf1) ? kTile1.sh1_lo
+                                                                 : kTile1.full_lo;
+            VId raw1 = blk.ld_tnsr(inp.tensor_idx, c1, ld_sw::kUnpack);
+            blk.s_add_i32_imm(kSTmp1, kSTmp0, wbase + 256);
+            blk.st_l_v_s(kSTmp1, raw1, pred_t1);
+            VPair t1 = is_fp16 ? blk.v_convert_f16_to_f32_all(raw1)
+                               : blk.v_convert_bf16_to_f32_all(raw1);
+            vec_val[id][2] = t1.lo;
+            vec_val[id][3] = t1.hi;
+          }
+          continue;
+        }
         VPair t0 = emit_vec_load_ssa(blk, inp, kTile0);
         vec_val[id][0] = t0.lo;
         vec_val[id][1] = t0.hi;
@@ -1032,9 +1090,332 @@ class CodegenVliwCompiler {
     blk.emit_to(p_, pool_);
   }
 
+  // Unified 2D output column loop shared by Pointwise and RowReduce:
+  //   - When 2x unrolling + FP8_143 output: aligned 256-elem native hardware pack loop
+  //     (`convert.bf16 all_lanes -> f8_143` + single full 256B `st_tnsr pack PCK_16_TO_8`)
+  //     plus 128-elem remainder loop for trailing `< 256` columns.
+  //   - Otherwise: single 2x (predicated Tile-1) or 1x column loop.
+  void emit_2d_output_col_loop(SReg c_start, bool start_is_zero, SReg c_end,
+                               const std::vector<uint8_t>& out_need,
+                               uint8_t max_stage,
+                               const CoordNeeds& cn,
+                               SReg r_reg,
+                               const VlmPassIO* vlm_io) {
+    init_tile_coord_invariants(kTile0, cn, r_reg);
+    const bool use_2x = should_unroll_2x(out_need, max_stage);
+    bool has_fp8_out = false;
+    for (const auto& o : spec_.ir.outputs) {
+      if (!o.is_row_scalar && o.dtype == DType::FP8_143) {
+        has_fp8_out = true;
+        break;
+      }
+    }
+    if (use_2x && has_fp8_out) {
+      init_tile_coord_invariants(kTile1, cn, r_reg);
+      if (start_is_zero) {
+        p_.s_and_i32_imm(kSLoopBound, c_end, 0xffffff00u);
+      } else {
+        p_.s_sub_i32(kSTmp0, c_end, c_start);
+        p_.s_max_i32_imm(kSTmp0, kSTmp0, 0);
+        p_.s_and_i32_imm(kSTmp0, kSTmp0, 0xffffff00u);
+        p_.s_add_i32(kSLoopBound, c_start, kSTmp0);
+      }
+      const AnyLoop col_loop = start_is_zero
+                                   ? begin_loop_iri(1u, 0, kSLoopBound, 256)
+                                   : begin_loop_rri(1u, c_start, kSLoopBound, 256);
+      emit_vec_pass_block(2u, col_loop.counter, kSLoopBound, out_need, max_stage, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr,
+                          vlm_io, /*full_256_fp8=*/true);
+      end_loop(col_loop);
+
+      const Label lbl_skip_fp8_tail = p_.create_label();
+      p_.s_cmp_geq_i32(kSpCond, kSLoopBound, c_end);
+      p_.jmpr(lbl_skip_fp8_tail, Pred::sp(kSpCond));
+      const AnyLoop tail_loop = begin_loop_rri(1u, kSLoopBound, c_end, 128);
+      emit_vec_pass_block(1u, tail_loop.counter, c_end, out_need, max_stage, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+      end_loop(tail_loop);
+      p_.bind(lbl_skip_fp8_tail);
+    } else if (use_2x) {
+      init_tile_coord_invariants(kTile1, cn, r_reg);
+      const AnyLoop col_loop = start_is_zero
+                                   ? begin_loop_iri(1u, 0, c_end, 256)
+                                   : begin_loop_rri(1u, c_start, c_end, 256);
+      emit_vec_pass_block(2u, col_loop.counter, c_end, out_need, max_stage, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+      end_loop(col_loop);
+    } else {
+      const AnyLoop col_loop = start_is_zero
+                                   ? begin_loop_iri(1u, 0, c_end, 128)
+                                   : begin_loop_rri(1u, c_start, c_end, 128);
+      emit_vec_pass_block(1u, col_loop.counter, c_end, out_need, max_stage, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+      end_loop(col_loop);
+    }
+  }
+
   // ===========================================================================
-  // PointwiseBuilder Lowering (ZERO duplicate remainder loop!)
+  // PointwiseBuilder Lowering:
+  //   1. `c`-outer / `r`-inner `ColVec` Hoisting + 4x Row Unroll (when ColVec
+  //      inputs exist and fit in VRFs: loads col_scale/bias ONCE across all rows!)
+  //   2. Standard `r`-outer / `c`-inner unified 2D output loop otherwise.
   // ===========================================================================
+  void compile_pointwise_colvec_hoisted(const std::vector<uint32_t>& colvec_nodes,
+                                        const CoordNeeds& cn) {
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const auto& outputs = spec_.ir.outputs;
+
+    // Skip entire core if r_start >= r_end (avoids wasted ColVec HBM loads on idle cores).
+    const Label lbl_done = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSRStart, kSREnd);
+    p_.jmpr(lbl_done, Pred::sp(kSpCond));
+
+    // Precompute r_last = r_end - 1 in kSLoopBound (S28) for OOB-safe clamped 4x row loop.
+    p_.s_add_i32_imm(kSLoopBound, kSREnd, -1);
+
+    bool has_row_vec = false;
+    for (uint32_t id = 0; id < nodes.size(); ++id) {
+      if (needed_[id] && !nodes[id].is_vec && nodes[id].op == IrOp::Input) {
+        has_row_vec = true;
+        break;
+      }
+    }
+
+    // 4 disjoint row-tile IRF coordinate sets (dim 0 set once per c strip; dim 1 updated per row).
+    static constexpr std::array<IReg, 4> kRowIrf{IReg{16}, IReg{17}, IReg{18}, IReg{19}};
+    static constexpr std::array<IReg, 4> kFullLo{kIT0FullLo, kIT0Sh1Lo, kIT1FullLo, kIT1Sh1Lo};
+    static constexpr std::array<IReg, 4> kFullHi{kIT0FullHi, kIT0Sh1Hi, kIT1FullHi, kIT1Sh1Hi};
+    for (uint32_t k = 0; k < 4u; ++k) {
+      if (has_row_vec) p_.set_indx_imm(kRowIrf[k], 0x1du, 0u);
+      if (cn.need_full_lo) p_.set_indx_imm(kFullLo[k], 0x1cu, 0u);
+      if (cn.need_full_hi) p_.set_indx_imm(kFullHi[k], 0x1cu, 0u);
+    }
+    if (cn.need_col_lo) p_.set_indx_imm(kTile0.col_lo, 0x1eu, 0u);
+    if (cn.need_col_hi) p_.set_indx_imm(kTile0.col_hi, 0x1eu, 0u);
+
+    const AnyLoop col_loop = begin_loop_rri(0u, kSCBegin, kSCEnd, 128);
+
+    // 1. Set dim 0 (`c` and `c+64`) ONCE for all 4 row-tiles & ColVec coords, then hoist ColVecs!
+    std::vector<std::pair<VReg, VReg>> hoisted_regs;
+    hoisted_regs.reserve(colvec_nodes.size());
+    std::unordered_map<uint32_t, std::pair<VReg, VReg>> colvec_map;
+    for (uint32_t cid : colvec_nodes) {
+      VReg vlo = pool_.alloc_temp();
+      VReg vhi = pool_.alloc_temp();
+      hoisted_regs.push_back({vlo, vhi});
+      colvec_map.emplace(cid, std::make_pair(vlo, vhi));
+    }
+    {
+      VliwBlock b_hoist;
+      if (cn.need_col_lo) b_hoist.set_indx(kTile0.col_lo, 0x01u, col_loop.counter);
+      for (uint32_t k = 0; k < 4u; ++k) {
+        if (cn.need_full_lo) b_hoist.set_indx(kFullLo[k], 0x01u, col_loop.counter);
+      }
+      if (cn.need_col_hi || cn.need_full_hi) {
+        b_hoist.s_add_i32_imm(kSTmp1, col_loop.counter, 64);
+        if (cn.need_col_hi) b_hoist.set_indx(kTile0.col_hi, 0x01u, kSTmp1);
+        for (uint32_t k = 0; k < 4u; ++k) {
+          if (cn.need_full_hi) b_hoist.set_indx(kFullHi[k], 0x01u, kSTmp1);
+        }
+      }
+      for (uint32_t cid : colvec_nodes) {
+        const auto& inp = inputs[nodes[cid].a];
+        VPair p = emit_vec_load_ssa(b_hoist, inp, kTile0);
+        const auto [vlo, vhi] = colvec_map.at(cid);
+        b_hoist.export_to_vreg(vlo, p.lo);
+        b_hoist.export_to_vreg(vhi, p.hi);
+      }
+      b_hoist.emit_to(p_, pool_);
+    }
+
+    auto emit_rows_block = [&](uint32_t n_rows, SReg r0_reg) {
+      VliwBlock blk;
+      // SRegs available inside Pointwise (kSColsF = S22 is unused in Pointwise!):
+      // Clamped + predicated 4x row loop: handles ALL M (including M=2,3,5 Decode!) in
+      // ONE interleaved VliwBlock with ZERO tail loop and ZERO OOB/in-place hazards!
+      static constexpr std::array<SReg, 4> kRowS{kSTmp0, kSTmp1, kSC1, kSColsF};
+      static constexpr std::array<SpReg, 4> kRowSp{SpReg{0}, SpReg{3}, SpReg{4}, SpReg{5}};
+      std::array<SReg, 4> r_s{r0_reg, kRowS[1], kRowS[2], kRowS[3]};
+      std::array<Pred, 4> st_pred{Pred::always(), Pred::always(), Pred::always(), Pred::always()};
+      for (uint32_t k = 1u; k < n_rows; ++k) {
+        blk.s_add_i32_imm(r_s[k], r0_reg, static_cast<int32_t>(k));
+        blk.s_cmp_less_i32(kRowSp[k], r_s[k], kSREnd);
+        blk.s_min_i32(r_s[k], r_s[k], kSLoopBound);
+        st_pred[k] = Pred::sp(kRowSp[k]);
+      }
+      for (uint32_t k = 0u; k < n_rows; ++k) {
+        if (has_row_vec) blk.set_indx(kRowIrf[k], 0x02u, r_s[k]);
+        if (cn.need_full_lo) blk.set_indx(kFullLo[k], 0x02u, r_s[k]);
+        if (cn.need_full_hi) blk.set_indx(kFullHi[k], 0x02u, r_s[k]);
+      }
+
+      // Issue all RowVec gen_addr calls upfront across all n_rows to hide 7-cycle latency!
+      uint8_t next_ad = 0u;
+      std::unordered_map<uint64_t, AdReg> row_ads;
+      if (has_row_vec) {
+        for (uint32_t id = 0; id < nodes.size(); ++id) {
+          if (!needed_[id] || nodes[id].is_vec || nodes[id].op != IrOp::Input) continue;
+          const uint32_t tid = inputs[nodes[id].a].tensor_idx;
+          for (uint32_t k = 0u; k < n_rows; ++k) {
+            if (next_ad < 8u) {
+              AdReg ad{next_ad++};
+              blk.gen_addr(ad, tid, kRowIrf[k]);
+              row_ads.emplace((static_cast<uint64_t>(id) << 2u) | k, ad);
+            }
+          }
+        }
+      }
+
+      // Bind hoisted ColVec VRFs once per block.
+      std::unordered_map<uint32_t, VPair> hoisted_vids;
+      for (const auto& kv : colvec_map) {
+        hoisted_vids.emplace(kv.first, VPair{blk.bind_vreg(kv.second.first),
+                                             blk.bind_vreg(kv.second.second)});
+      }
+
+      std::vector<std::array<VId, 4>> sc_val(nodes.size());
+      std::vector<std::array<VPair, 4>> vec_val(nodes.size());
+
+      auto get_lane = [&](uint32_t nid, uint32_t k, bool is_hi) -> VId {
+        if (!nodes[nid].is_vec) return sc_val[nid][k];
+        return is_hi ? vec_val[nid][k].hi : vec_val[nid][k].lo;
+      };
+
+      for (uint32_t id = 0; id < nodes.size(); ++id) {
+        if (!needed_[id]) continue;
+        const IrNode& n = nodes[id];
+        if (!n.is_vec) {
+          if (n.op == IrOp::Input) {
+            const auto& inp = inputs[n.a];
+            for (uint32_t k = 0u; k < n_rows; ++k) {
+              AdReg ad{static_cast<uint8_t>(k)};
+              const uint64_t key = (static_cast<uint64_t>(id) << 2u) | k;
+              if (auto it = row_ads.find(key); it != row_ads.end()) {
+                ad = it->second;
+              } else {
+                blk.gen_addr(ad, inp.tensor_idx, kRowIrf[k]);
+              }
+              const SReg st = kRowS[k];
+              blk.ld_g(st, ad);
+              if (inp.dtype == DType::BF16) {
+                blk.s_convert_bf16_to_f32(st, st);
+                sc_val[id][k] = blk.v_mov_vs(st, OpType::F32);
+              } else if (inp.dtype == DType::FP16) {
+                blk.s_convert_f16_to_f32(st, st);
+                sc_val[id][k] = blk.v_mov_vs(st, OpType::F32);
+              } else if (inp.dtype == DType::INT32) {
+                sc_val[id][k] = blk.v_convert_i32_to_f32(blk.v_mov_vs(st, OpType::I32));
+              } else if (inp.dtype == DType::UINT8) {
+                blk.s_and_i32_imm(st, st, 0xffu);
+                sc_val[id][k] = blk.v_convert_i32_to_f32(blk.v_mov_vs(st, OpType::I32));
+              } else {
+                sc_val[id][k] = blk.v_mov_vs(st, OpType::F32);
+              }
+            }
+          } else if (n.op == IrOp::ScalarSrf) {
+            VId sv = blk.v_mov_vs(SReg{static_cast<uint8_t>(n.a)}, OpType::F32);
+            for (uint32_t k = 0u; k < n_rows; ++k) sc_val[id][k] = sv;
+          } else if (n.op == IrOp::ConstF32) {
+            VId cv = blk.v_const_f32(n.imm);
+            for (uint32_t k = 0u; k < n_rows; ++k) sc_val[id][k] = cv;
+          } else {
+            const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
+                                n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
+                                n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
+                                n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
+                                n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
+                                n.op == IrOp::Clamp || n.op == IrOp::Where);
+            const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
+            for (uint32_t k = 0u; k < n_rows; ++k) {
+              VId va = sc_val[n.a][k];
+              VId vb = has_b ? sc_val[n.b][k] : va;
+              VId vc = has_c ? sc_val[n.c][k] : va;
+              sc_val[id][k] = emit_ssa_op_single(blk, n.op, va, vb, vc);
+            }
+          }
+          continue;
+        }
+
+        // Vector node
+        if (auto it = hoisted_vids.find(id); it != hoisted_vids.end()) {
+          for (uint32_t k = 0u; k < n_rows; ++k) vec_val[id][k] = it->second;
+          continue;
+        }
+        if (n.op == IrOp::Input) {
+          const auto& inp = inputs[n.a];
+          for (uint32_t k = 0u; k < n_rows; ++k) {
+            TileCoords tc{kFullLo[k], kFullHi[k], kTile0.col_lo, kTile0.col_hi,
+                          kTile0.sh1_lo, kTile0.sh1_hi};
+            vec_val[id][k] = emit_vec_load_ssa(blk, inp, tc);
+          }
+        } else if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
+          const bool is_bf16 = (n.op == IrOp::CastBf16);
+          for (uint32_t k = 0u; k < n_rows; ++k) {
+            VId alo = get_lane(n.a, k, false);
+            VId ahi = get_lane(n.a, k, true);
+            VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(alo, ahi)
+                             : blk.v_convert_f32_to_f16_all(alo, ahi);
+            vec_val[id][k] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
+                                     : blk.v_convert_f16_to_f32_all(pk);
+          }
+        } else {
+          const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
+                              n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
+                              n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
+                              n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
+                              n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
+                              n.op == IrOp::Clamp || n.op == IrOp::Where);
+          const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
+          for (uint32_t k = 0u; k < n_rows; ++k) {
+            VId alo = get_lane(n.a, k, false), ahi = get_lane(n.a, k, true);
+            VId blo = has_b ? get_lane(n.b, k, false) : alo;
+            VId bhi = has_b ? get_lane(n.b, k, true) : ahi;
+            VId clo = has_c ? get_lane(n.c, k, false) : alo;
+            VId chi = has_c ? get_lane(n.c, k, true) : ahi;
+            vec_val[id][k] = VPair{emit_ssa_op_single(blk, n.op, alo, blo, clo),
+                                   emit_ssa_op_single(blk, n.op, ahi, bhi, chi)};
+          }
+        }
+      }
+
+      // Emit all 2D output stores across the n_rows rows.
+      for (uint32_t k = 0u; k < n_rows; ++k) {
+        TileCoords tc{kFullLo[k], kFullHi[k], kTile0.col_lo, kTile0.col_hi,
+                      kTile0.sh1_lo, kTile0.sh1_hi};
+        bool fp8_partial_set = false;
+        for (uint32_t oi = 0u; oi < outputs.size(); ++oi) {
+          const auto& o = outputs[oi];
+          if (o.is_row_scalar) continue;
+          emit_vec_store_ssa(blk, oi, o.dtype, tc,
+                             get_lane(o.val_id, k, false), get_lane(o.val_id, k, true),
+                             col_loop.counter, st_pred[k], fp8_partial_set, true);
+        }
+      }
+
+      blk.emit_to(p_, pool_);
+    };
+
+    const bool use_4x = should_unroll_2x(needed_, /*max_stage=*/0u) && pool_.num_free() >= 18u;
+    if (use_4x) {
+      const AnyLoop r_loop = begin_loop_rri(1u, kSRStart, kSREnd, 4);
+      emit_rows_block(4u, r_loop.counter);
+      end_loop(r_loop);
+    } else {
+      const AnyLoop r_loop = begin_loop_rri(1u, kSRStart, kSREnd, 1);
+      emit_rows_block(1u, r_loop.counter);
+      end_loop(r_loop);
+    }
+
+    for (const auto& kv : hoisted_regs) {
+      pool_.free(kv.first);
+      pool_.free(kv.second);
+    }
+    end_loop(col_loop);
+    p_.bind(lbl_done);
+    pool_.check_no_temp_leaks();
+  }
+
   void compile_pointwise() {
     const uint32_t out0_tid = spec_.num_inputs;
     p_.ld_mmio(kSCols, tensor_dim_mmio_addr(out0_tid, 0u));
@@ -1052,6 +1433,29 @@ class CodegenVliwCompiler {
     p_.s_min_i32(kSCEnd, kSCEnd, kSCols);
 
     const CoordNeeds cn = analyze_coord_needs(needed_, /*include_2d_outputs=*/true);
+
+    // Check eligibility for c-outer / r-inner ColVec hoisting + 4x row unroll:
+    // eliminates M-1 redundant HBM reads of col_scale / bias across all rows!
+    std::vector<uint32_t> colvec_nodes;
+    bool has_split_pair = false;
+    bool has_sub16_out = false;
+    for (uint32_t id = 0; id < spec_.ir.nodes.size(); ++id) {
+      if (!needed_[id] || !spec_.ir.nodes[id].is_vec || spec_.ir.nodes[id].op != IrOp::Input) continue;
+      const auto bcast = spec_.ir.inputs[spec_.ir.nodes[id].a].bcast;
+      if (bcast == Broadcast::ColVec) colvec_nodes.push_back(id);
+      if (bcast == Broadcast::SplitHalf0 || bcast == Broadcast::SplitHalf1) has_split_pair = true;
+    }
+    for (const auto& o : spec_.ir.outputs) {
+      if (!o.is_row_scalar && (o.dtype == DType::FP8_143 || o.dtype == DType::UINT8)) {
+        has_sub16_out = true;
+        break;
+      }
+    }
+    if (!colvec_nodes.empty() && colvec_nodes.size() <= 4u && !has_split_pair && !has_sub16_out) {
+      compile_pointwise_colvec_hoisted(colvec_nodes, cn);
+      return;
+    }
+
     p_.set_indx_imm(kIRow, 0x1du, 0u);
 
     const AnyLoop row_loop = begin_loop_rri(0u, kSRStart, kSREnd, 1);
@@ -1060,45 +1464,8 @@ class CodegenVliwCompiler {
     emit_scalar_stage(0u, false, VReg{0});
     persist_.ensure_headroom(18u);
 
-    init_tile_coord_invariants(kTile0, cn, row_loop.counter);
-    const bool use_2x = should_unroll_2x(needed_, /*max_stage=*/0u);
-    bool has_fp8_out = false;
-    for (const auto& o : spec_.ir.outputs) {
-      if (!o.is_row_scalar && o.dtype == DType::FP8_143) {
-        has_fp8_out = true;
-        break;
-      }
-    }
-    if (use_2x && has_fp8_out) {
-      init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-      p_.s_sub_i32(kSTmp0, kSCEnd, kSCBegin);
-      p_.s_and_i32_imm(kSTmp0, kSTmp0, 0xffffff00u);
-      p_.s_add_i32(kSC256, kSCBegin, kSTmp0);
-      const AnyLoop col_loop = begin_loop_rri(1u, kSCBegin, kSC256, 256);
-      emit_vec_pass_block(2u, col_loop.counter, kSC256, needed_, 0u, cn,
-                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr,
-                          nullptr, /*full_256_fp8=*/true);
-      end_loop(col_loop);
-      const Label lbl_skip_fp8_tail = p_.create_label();
-      p_.s_cmp_geq_i32(kSpCond, kSC256, kSCEnd);
-      p_.jmpr(lbl_skip_fp8_tail, Pred::sp(kSpCond));
-      const AnyLoop tail_loop = begin_loop_rri(1u, kSC256, kSCEnd, 128);
-      emit_vec_pass_block(1u, tail_loop.counter, kSCEnd, needed_, 0u, cn,
-                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
-      end_loop(tail_loop);
-      p_.bind(lbl_skip_fp8_tail);
-    } else if (use_2x) {
-      init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-      const AnyLoop col_loop = begin_loop_rri(1u, kSCBegin, kSCEnd, 256);
-      emit_vec_pass_block(2u, col_loop.counter, kSCEnd, needed_, 0u, cn,
-                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
-      end_loop(col_loop);
-    } else {
-      const AnyLoop col_loop = begin_loop_rri(1u, kSCBegin, kSCEnd, 128);
-      emit_vec_pass_block(1u, col_loop.counter, kSCEnd, needed_, 0u, cn,
-                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
-      end_loop(col_loop);
-    }
+    emit_2d_output_col_loop(kSCBegin, /*start_is_zero=*/false, kSCEnd,
+                            needed_, /*max_stage=*/0u, cn, row_loop.counter, nullptr);
 
     for (uint32_t id = 0; id < scalar_slot_.size(); ++id) {
       if (scalar_slot_[id] != kInvalidSlot) {
@@ -1110,8 +1477,376 @@ class CodegenVliwCompiler {
     pool_.check_no_temp_leaks();
   }
 
+  // Detect single-input BF16 Full2D min/max/absmax reduction eligible for 4x-unrolled
+  // (512 BF16/iter) native BF16 VPU execution (`ld_tnsr(kNone)` + `v_abs/max/min_bf16`).
+  bool is_native_bf16_minmax_reduce(const std::vector<uint32_t>& reds,
+                                    const VlmPassIO* vlm_io) const {
+    if (reds.size() != 1u) return false;
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const IrNode& rn = nodes[reds[0]];
+    if (rn.op != IrOp::ReduceAbsMax && rn.op != IrOp::ReduceMax && rn.op != IrOp::ReduceMin) {
+      return false;
+    }
+    const IrNode& xn = nodes[rn.a];
+    if (xn.op != IrOp::Input || inputs[xn.a].dtype != DType::BF16 ||
+        inputs[xn.a].bcast != Broadcast::Full2D) {
+      return false;
+    }
+    if (vlm_io) {
+      if (!vlm_io->read_base.empty() && vlm_io->read_base[rn.a] >= 0) return false;
+      if (!vlm_io->write_base.empty() && vlm_io->write_base[rn.a] >= 0) return false;
+    }
+    return true;
+  }
+
+  // Detect single-input BF16 Full2D sum-of-squares reduction eligible for native
+  // `mac.bf16 acc_fp32` (1 VPU op / 128 elems instead of convert + 2x mac.f32) with
+  // optional 1-slot raw-BF16 VLM writeback.
+  bool is_native_bf16_sumsq_reduce(const std::vector<uint32_t>& reds,
+                                   const VlmPassIO* vlm_io) const {
+    if (reds.size() != 1u) return false;
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const IrNode& rn = nodes[reds[0]];
+    if (rn.op != IrOp::ReduceSumSq) return false;
+    const IrNode& xn = nodes[rn.a];
+    if (xn.op != IrOp::Input || inputs[xn.a].dtype != DType::BF16 ||
+        inputs[xn.a].bcast != Broadcast::Full2D) {
+      return false;
+    }
+    if (vlm_io) {
+      if (!vlm_io->read_base.empty() && vlm_io->read_base[rn.a] >= 0) return false;
+      if (!vlm_io->write_base.empty() && vlm_io->write_base[rn.a] >= 0) {
+        if (vlm_io->is_16b_slot.empty() || vlm_io->is_16b_slot[rn.a] == 0u) return false;
+      }
+    }
+    return true;
+  }
+
+  // Detect single-2D-output `Mul(Input(BF16, Full2D), Pow2Scalar) -> FP8_143` eligible
+  // for 2x256 (512 BF16->FP8/iter) native BF16 execution (`ld_tnsr(kNone)` + `v_mul_bf16`
+  // + `v_convert_bf16_to_f8_all` + `st_tnsr(kPack | kPack16To8)`).
+  bool is_native_bf16_pow2_fp8_output(const VlmPassIO* vlm_io,
+                                      uint32_t* out_oi = nullptr,
+                                      uint32_t* x_tid = nullptr,
+                                      uint32_t* pow2_scalar_id = nullptr) const {
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const auto& outputs = spec_.ir.outputs;
+    uint32_t found_oi = UINT32_MAX;
+    for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
+      if (outputs[oi].is_row_scalar) continue;
+      if (found_oi != UINT32_MAX || outputs[oi].dtype != DType::FP8_143) return false;
+      found_oi = oi;
+    }
+    if (found_oi == UINT32_MAX) return false;
+    const IrNode& root = nodes[outputs[found_oi].val_id];
+    if (root.op != IrOp::Mul) return false;
+
+    auto match_pair = [&](uint32_t xid, uint32_t sid) -> bool {
+      const IrNode& xn = nodes[xid];
+      const IrNode& sn = nodes[sid];
+      if (xn.op != IrOp::Input || inputs[xn.a].dtype != DType::BF16 ||
+          inputs[xn.a].bcast != Broadcast::Full2D) {
+        return false;
+      }
+      if (sn.is_vec || (sn.op != IrOp::Pow2Inv && sn.op != IrOp::Pow2Ceil)) return false;
+      if (vlm_io && !vlm_io->read_base.empty() && vlm_io->read_base[xid] >= 0) return false;
+      if (out_oi) *out_oi = found_oi;
+      if (x_tid) *x_tid = inputs[xn.a].tensor_idx;
+      if (pow2_scalar_id) *pow2_scalar_id = sid;
+      return true;
+    };
+    return match_pair(root.a, root.b) || match_pair(root.b, root.a);
+  }
+
+  // Emit 4x-unrolled (512 BF16/iter) native BF16 ReduceAbsMax / ReduceMax / ReduceMin!
+  void emit_native_bf16_minmax_reduce(uint32_t rid, SReg r_reg,
+                                      const std::vector<uint8_t>& pass_need,
+                                      uint8_t max_vec_stage,
+                                      const CoordNeeds& cn,
+                                      const ReduceMasks& rmasks) {
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const IrNode& rn = nodes[rid];
+    const uint32_t x_tid = inputs[nodes[rn.a].a].tensor_idx;
+    const bool is_abs = (rn.op == IrOp::ReduceAbsMax);
+    const bool is_min = (rn.op == IrOp::ReduceMin);
+    const AccOp aop = is_min ? AccOp::MinBf16 : AccOp::MaxBf16;
+    const uint32_t init_bf16 = is_abs ? 0x00000000u : (is_min ? 0x7f807f80u : 0xff80ff80u);
+
+    persist_.ensure_headroom(16u);
+    std::array<VReg, 4> acc{pool_.alloc_temp(), pool_.alloc_temp(),
+                            pool_.alloc_temp(), pool_.alloc_temp()};
+    for (uint32_t k = 0; k < 4u; ++k) {
+      p_.mov_vi(acc[k], init_bf16, OpType::I32);
+    }
+
+    static constexpr std::array<IReg, 4> kCoords{
+        kIT0FullLo, kIT0FullHi, kIT1FullLo, kIT1FullHi};
+    for (IReg ir : kCoords) {
+      p_.set_indx_imm(ir, 0x1cu, 0u);
+      p_.set_indx(ir, 0x02u, r_reg);
+    }
+
+    // 1. Main 4x-unrolled 512-BF16/iter native loop (`cols_512 = cols & ~511`).
+    p_.s_and_i32_imm(kSLoopBound, kSCols, 0xfffffe00u);
+    {
+      const AnyLoop loop512 = begin_loop_iri(1u, 0, kSLoopBound, 512);
+      VliwBlock blk;
+      blk.set_indx(kCoords[0], 0x01u, loop512.counter);
+      blk.s_add_i32_imm(kSTmp0, loop512.counter, 128);
+      blk.set_indx(kCoords[1], 0x01u, kSTmp0);
+      blk.s_add_i32_imm(kSTmp1, loop512.counter, 256);
+      blk.set_indx(kCoords[2], 0x01u, kSTmp1);
+      blk.s_add_i32_imm(kSC1, loop512.counter, 384);
+      blk.set_indx(kCoords[3], 0x01u, kSC1);
+      for (uint32_t k = 0; k < 4u; ++k) {
+        VId v = blk.ld_tnsr(x_tid, kCoords[k], ld_sw::kNone);
+        if (is_abs) v = blk.v_abs_bf16(v);
+        blk.acc_update(acc[k], v, aop);
+      }
+      blk.emit_to(p_, pool_);
+      end_loop(loop512);
+    }
+
+    // 2. Remainder 128-BF16/iter loop (`cols_512 .. cols_full`).
+    const Label lbl_skip_rem128 = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSLoopBound, kSCBegin);
+    p_.jmpr(lbl_skip_rem128, Pred::sp(kSpCond));
+    {
+      const AnyLoop loop128 = begin_loop_rri(1u, kSLoopBound, kSCBegin, 128);
+      VliwBlock blk;
+      blk.set_indx(kCoords[0], 0x01u, loop128.counter);
+      VId v = blk.ld_tnsr(x_tid, kCoords[0], ld_sw::kNone);
+      if (is_abs) v = blk.v_abs_bf16(v);
+      blk.acc_update(acc[0], v, aop);
+      blk.emit_to(p_, pool_);
+      end_loop(loop128);
+    }
+    p_.bind(lbl_skip_rem128);
+
+    // 3. Combine 4 BF16 accumulators -> FP32 (acc_lo, acc_hi), merge optional masked tail, reduce!
+    const uint32_t slo = persist_.alloc_slot(/*is_acc=*/true);
+    const uint32_t shi = persist_.alloc_slot(/*is_acc=*/true);
+    {
+      VliwBlock blk;
+      VId a0 = blk.bind_vreg(acc[0]), a1 = blk.bind_vreg(acc[1]);
+      VId a2 = blk.bind_vreg(acc[2]), a3 = blk.bind_vreg(acc[3]);
+      VId m01 = is_min ? blk.v_min_bf16(a0, a1) : blk.v_max_bf16(a0, a1);
+      VId m23 = is_min ? blk.v_min_bf16(a2, a3) : blk.v_max_bf16(a2, a3);
+      VId mall = is_min ? blk.v_min_bf16(m01, m23) : blk.v_max_bf16(m01, m23);
+      VPair fp = blk.v_convert_bf16_to_f32_all(mall);
+      write_persistent(blk, slo, fp.lo);
+      write_persistent(blk, shi, fp.hi);
+      blk.emit_to(p_, pool_);
+    }
+    for (VReg r : acc) pool_.free(r);
+
+    const Label lbl_skip_tail = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSCBegin, kSCols);
+    p_.jmpr(lbl_skip_tail, Pred::sp(kSpCond));
+    init_tile_coord_invariants(kTile0, cn, r_reg);
+    emit_vec_pass_block(1u, kSCBegin, kSCols, pass_need, max_vec_stage, cn,
+                        /*emit_outputs=*/false, {rid}, {{slo, shi}},
+                        /*masked_tail=*/true, &rmasks, nullptr);
+    p_.bind(lbl_skip_tail);
+
+    {
+      VliwBlock b_red;
+      std::unordered_map<uint32_t, VId> pc;
+      VId vlo = read_persistent(b_red, slo, pc);
+      VId vhi = read_persistent(b_red, shi, pc);
+      VId combined = is_min ? v_reduce_nolut_min(b_red, rmasks, b_red.v_min_f32(vlo, vhi))
+                            : v_reduce_nolut_max(b_red, rmasks, b_red.v_max_f32(vlo, vhi));
+      const uint32_t dst_slot = persist_.alloc_slot(/*is_acc=*/false);
+      scalar_slot_[rid] = dst_slot;
+      write_persistent(b_red, dst_slot, combined);
+      b_red.emit_to(p_, pool_);
+    }
+    persist_.release(slo);
+    persist_.release(shi);
+  }
+
+  // Emit 2x-unrolled (256 BF16/iter) native `mac.bf16 acc_fp32` ReduceSumSq with optional
+  // 1-slot raw-BF16 VLM cache writeback (1 VPU op / 128 elems, 2x VLM capacity!).
+  void emit_native_bf16_sumsq_reduce(uint32_t rid, SReg r_reg,
+                                     const ReduceMasks& rmasks,
+                                     const VlmPassIO* vlm_io) {
+    const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
+    const uint32_t xid = nodes[rid].a;
+    const uint32_t x_tid = inputs[nodes[xid].a].tensor_idx;
+    const int32_t wbase = (vlm_io && !vlm_io->write_base.empty()) ? vlm_io->write_base[xid] : -1;
+
+    persist_.ensure_headroom(14u);
+    DReg acc0 = pool_.alloc_temp_pair();
+    DReg acc1 = pool_.alloc_temp_pair();
+    p_.mov_vi(acc0.lo(), 0u, OpType::F32);
+    p_.mov_vi(acc0.hi(), 0u, OpType::F32);
+    p_.mov_vi(acc1.lo(), 0u, OpType::F32);
+    p_.mov_vi(acc1.hi(), 0u, OpType::F32);
+
+    p_.set_indx_imm(kTile0.full_lo, 0x1cu, 0u);
+    p_.set_indx(kTile0.full_lo, 0x02u, r_reg);
+    p_.set_indx_imm(kTile1.full_lo, 0x1cu, 0u);
+    p_.set_indx(kTile1.full_lo, 0x02u, r_reg);
+
+    // 1. Main 2x-unrolled 256-BF16/iter loop (`0 .. cols_full`, step 256).
+    {
+      const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCBegin, 256);
+      VliwBlock blk;
+      blk.set_indx(kTile0.full_lo, 0x01u, col_loop.counter);
+      blk.s_add_i32_imm(kSC1, col_loop.counter, 128);
+      blk.s_cmp_less_i32(kSpCond, kSC1, kSCBegin);
+      const Pred pred_t1 = Pred::sp(kSpCond);
+      blk.set_indx(kTile1.full_lo, 0x01u, kSC1);
+
+      VId raw0 = blk.ld_tnsr(x_tid, kTile0.full_lo, ld_sw::kUnpack);
+      VId raw1 = blk.ld_tnsr(x_tid, kTile1.full_lo, ld_sw::kUnpack);
+      if (wbase >= 0) {
+        blk.s_shl_i32_imm(kSTmp0, col_loop.counter, 1u);
+        blk.s_add_i32_imm(kSTmp1, kSTmp0, wbase);
+        blk.st_l_v_s(kSTmp1, raw0, Pred::always());
+        blk.s_add_i32_imm(kSTmp1, kSTmp0, wbase + 256);
+        blk.st_l_v_s(kSTmp1, raw1, pred_t1);
+      }
+      blk.acc_update(acc0.lo(), raw0, AccOp::MacBf16Sq, Pred::always());
+      blk.acc_update(acc1.lo(), raw1, AccOp::MacBf16Sq, pred_t1);
+      blk.emit_to(p_, pool_);
+      end_loop(col_loop);
+    }
+
+    // 2. Masked FP32 tail if `cols_full < cols` (also caches raw BF16 tile to VLM if wbase >= 0).
+    const Label lbl_skip_tail = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSCBegin, kSCols);
+    p_.jmpr(lbl_skip_tail, Pred::sp(kSpCond));
+    {
+      VliwBlock blk;
+      blk.set_indx(kTile0.full_lo, 0x01u, kSCBegin);
+      VId raw = blk.ld_tnsr(x_tid, kTile0.full_lo, ld_sw::kUnpack);
+      if (wbase >= 0) {
+        blk.s_shl_i32_imm(kSTmp0, kSCBegin, 1u);
+        blk.s_add_i32_imm(kSTmp1, kSTmp0, wbase);
+        blk.st_l_v_s(kSTmp1, raw, Pred::always());
+      }
+      VPair fp = blk.v_convert_bf16_to_f32_all(raw);
+      VId lane_lo = blk.v_add_i32_s(blk.bind_vreg(rmasks.lane_id), kSCBegin);
+      VId lane_hi = blk.v_add_i32_imm(lane_lo, 64);
+      VId vzero = blk.v_const_f32(0.0f);
+      VId mlo = blk.v_sel_s(VpuOp::SelLess, OpType::I32, lane_lo, kSCols, fp.lo, vzero);
+      VId mhi = blk.v_sel_s(VpuOp::SelLess, OpType::I32, lane_hi, kSCols, fp.hi, vzero);
+      blk.acc_update(acc0.lo(), mlo, AccOp::MacSq);
+      blk.acc_update(acc0.hi(), mhi, AccOp::MacSq);
+      blk.emit_to(p_, pool_);
+    }
+    p_.bind(lbl_skip_tail);
+
+    // 3. Horizontal reduction across both DReg accumulators.
+    {
+      VliwBlock b_red;
+      VId s0 = b_red.v_add_f32(b_red.bind_vreg(acc0.lo()), b_red.bind_vreg(acc0.hi()));
+      VId s1 = b_red.v_add_f32(b_red.bind_vreg(acc1.lo()), b_red.bind_vreg(acc1.hi()));
+      VId combined = v_reduce_nolut_add(b_red, rmasks, b_red.v_add_f32(s0, s1));
+      const uint32_t dst_slot = persist_.alloc_slot(/*is_acc=*/false);
+      scalar_slot_[rid] = dst_slot;
+      write_persistent(b_red, dst_slot, combined);
+      b_red.emit_to(p_, pool_);
+    }
+    pool_.free_pair(acc0);
+    pool_.free_pair(acc1);
+  }
+
+  // Emit 2x256 (512 BF16->FP8/iter) native BF16 Pow2 quant output loop + 256 & 128 tails!
+  void emit_native_bf16_pow2_fp8_output(uint32_t out_oi, uint32_t x_tid, uint32_t pow2_scalar_id,
+                                        const std::vector<uint8_t>& out_need,
+                                        const CoordNeeds& cn, SReg r_reg) {
+    const uint32_t out_tid = spec_.num_inputs + out_oi;
+    persist_.ensure_headroom(16u);
+    VReg gain_bf16 = pool_.alloc_temp();
+    {
+      VliwBlock b_gain;
+      std::unordered_map<uint32_t, VId> pc;
+      VId inv = read_persistent(b_gain, scalar_slot_[pow2_scalar_id], pc);
+      b_gain.export_to_vreg(gain_bf16, b_gain.v_convert_f32_to_bf16_all(inv, inv));
+      b_gain.emit_to(p_, pool_);
+    }
+
+    static constexpr std::array<IReg, 8> kCoords{
+        IReg{16}, IReg{17}, IReg{18}, IReg{19}, IReg{20}, IReg{21}, IReg{22}, IReg{23}};
+    for (IReg ir : kCoords) {
+      p_.set_indx_imm(ir, 0x1cu, 0u);
+      p_.set_indx(ir, 0x02u, r_reg);
+    }
+    constexpr uint16_t kPack8 = static_cast<uint16_t>(st_sw::kPack | st_sw::kPack16To8);
+
+    // 1. Main 1024-elem (4 x 256B full-packed store) native BF16 loop (`cols_1024 = cols & ~1023`).
+    //    4 interleaved 256-elem chains completely hide 4-cyc ld_tnsr & 6-cyc mul.bf16 latencies!
+    p_.s_and_i32_imm(kSLoopBound, kSCols, 0xfffffc00u);
+    {
+      const AnyLoop loop1024 = begin_loop_iri(1u, 0, kSLoopBound, 1024);
+      VliwBlock blk;
+      VId g = blk.bind_vreg(gain_bf16);
+      blk.set_indx(kCoords[0], 0x01u, loop1024.counter);
+      static constexpr std::array<SReg, 3> kOffS{kSTmp0, kSTmp1, kSC1};
+      for (uint32_t k = 1u; k < 8u; ++k) {
+        const SReg sr = kOffS[(k - 1u) % 3u];
+        blk.s_add_i32_imm(sr, loop1024.counter, static_cast<int32_t>(k * 128u));
+        blk.set_indx(kCoords[k], 0x01u, sr);
+      }
+      std::array<VId, 8> u{};
+      for (uint32_t k = 0u; k < 8u; ++k) {
+        u[k] = blk.v_mul_bf16(blk.ld_tnsr(x_tid, kCoords[k], ld_sw::kNone), g);
+      }
+      for (uint32_t p = 0u; p < 4u; ++p) {
+        VId q = blk.v_convert_bf16_to_f8_all(u[2u * p], u[2u * p + 1u], /*clip_fp=*/true);
+        blk.st_tnsr(out_tid, kCoords[2u * p], q, kPack8);
+      }
+      blk.emit_to(p_, pool_);
+      end_loop(loop1024);
+    }
+
+    // 2. Remainder 256-elem native BF16 loop (`cols_1024 .. cols_256`, 0..3 iterations).
+    p_.s_and_i32_imm(kSTmp0, kSCols, 0xffffff00u);
+    const Label lbl_skip_256 = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSLoopBound, kSTmp0);
+    p_.jmpr(lbl_skip_256, Pred::sp(kSpCond));
+    {
+      const AnyLoop loop256 = begin_loop_rri(1u, kSLoopBound, kSTmp0, 256);
+      VliwBlock blk;
+      VId g = blk.bind_vreg(gain_bf16);
+      blk.set_indx(kCoords[0], 0x01u, loop256.counter);
+      blk.s_add_i32_imm(kSTmp1, loop256.counter, 128);
+      blk.set_indx(kCoords[1], 0x01u, kSTmp1);
+      VId u0 = blk.v_mul_bf16(blk.ld_tnsr(x_tid, kCoords[0], ld_sw::kNone), g);
+      VId u1 = blk.v_mul_bf16(blk.ld_tnsr(x_tid, kCoords[1], ld_sw::kNone), g);
+      VId q01 = blk.v_convert_bf16_to_f8_all(u0, u1, /*clip_fp=*/true);
+      blk.st_tnsr(out_tid, kCoords[0], q01, kPack8);
+      blk.emit_to(p_, pool_);
+      end_loop(loop256);
+    }
+    p_.bind(lbl_skip_256);
+    pool_.free(gain_bf16);
+
+    // 3. Optional `< 256` partial tail via standard 1x FP8 store path (handles arbitrary cols).
+    p_.s_and_i32_imm(kSLoopBound, kSCols, 0xffffff00u);
+    const Label lbl_skip_tail = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSLoopBound, kSCols);
+    p_.jmpr(lbl_skip_tail, Pred::sp(kSpCond));
+    init_tile_coord_invariants(kTile0, cn, r_reg);
+    {
+      const AnyLoop tail_loop = begin_loop_rri(1u, kSLoopBound, kSCols, 128);
+      emit_vec_pass_block(1u, tail_loop.counter, kSCols, out_need, 2u, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, nullptr);
+      end_loop(tail_loop);
+    }
+    p_.bind(lbl_skip_tail);
+  }
+
   // Compute minimal boundary cut across multi-pass RowReduce DAG and assign
-  // disjoint 256B-aligned VLM banks with liveness-based in-place bank reuse.
+  // compact 1-slot (BF16/FP16) / 2-slot (FP32) VLM banks with liveness reuse
+  // plus one-time ColVec VLM hoisting outside row_loop!
   VlmCachePlan build_vlm_cache_plan(const std::vector<uint32_t>& red_s1,
                                     const std::vector<uint32_t>& red_s2,
                                     bool has_2d_outputs) const {
@@ -1119,7 +1854,16 @@ class CodegenVliwCompiler {
     if (!enable_vlm_cache_ || red_s1.empty() || (red_s2.empty() && !has_2d_outputs)) {
       return plan;
     }
+    // Skip FP32 VLM caching when the entire RowReduce runs native 128-lane BF16 end-to-end
+    // (e.g. fp8_pow2_quant: 4x-unrolled BF16 absmax + 2x256 BF16->FP8 pack!).
+    if (red_s2.empty() && has_2d_outputs &&
+        is_native_bf16_minmax_reduce(red_s1, nullptr) &&
+        is_native_bf16_pow2_fp8_output(nullptr)) {
+      return plan;
+    }
+
     const auto& nodes = spec_.ir.nodes;
+    const auto& inputs = spec_.ir.inputs;
     const auto& outputs = spec_.ir.outputs;
     const size_t n = nodes.size();
 
@@ -1178,72 +1922,153 @@ class CodegenVliwCompiler {
       }
     }
 
-    // Interval coloring into VLM banks:
-    //   - cut0 nodes surviving to Pass 2 (`[0, 2]`) get dedicated banks.
-    //   - cut0 nodes dying at Pass 1 (`[0, 1]`) get banks that cut1 (`[1, 2]`) reuses in-place!
+    // Identify ColVec BF16/FP16 inputs consumed in any pass (hoisted ONCE outside row_loop!).
+    std::vector<uint8_t> is_preload_colvec(n, 0u);
+    for (uint32_t id = 0; id < n; ++id) {
+      if (!needed_[id] || !nodes[id].is_vec || nodes[id].op != IrOp::Input) continue;
+      const auto& inp = inputs[nodes[id].a];
+      if (inp.bcast == Broadcast::ColVec &&
+          (inp.dtype == DType::BF16 || inp.dtype == DType::FP16)) {
+        is_preload_colvec[id] = 1u;
+        // Preloaded ColVec is read directly from its hoisted bank (never a per-row cut write).
+        p0_to_p1[id] = 0u;
+        p0_to_p2[id] = 0u;
+        p1_to_p2[id] = 0u;
+      }
+    }
+
+    auto node_is_16b_bank = [&](uint32_t id) -> bool {
+      if (nodes[id].op != IrOp::Input) return false;
+      const DType dt = inputs[nodes[id].a].dtype;
+      return dt == DType::BF16 || dt == DType::FP16;
+    };
+
+    // Variable-width VLM bank allocation (1 slot = 256B/128-elem for BF16/FP16 inputs;
+    // 2 slots = 512B/128-elem for FP32 cut-vertices) with width-compatible bank reuse!
+    std::vector<uint32_t> bank_width;  // 1 or 2 slots per 128-elem tile
+    std::vector<int32_t> preload_bank(n, -1);
     std::vector<int32_t> cut0_bank(n, -1);
     std::vector<int32_t> cut1_bank(n, -1);
     std::vector<uint32_t> reusable_banks;
-    uint32_t next_bank = 0u;
 
     for (uint32_t id = 0; id < n; ++id) {
+      if (is_preload_colvec[id]) {
+        preload_bank[id] = static_cast<int32_t>(bank_width.size());
+        bank_width.push_back(1u);
+      }
+    }
+    for (uint32_t id = 0; id < n; ++id) {
       if (p0_to_p2[id]) {
-        cut0_bank[id] = static_cast<int32_t>(next_bank++);
+        cut0_bank[id] = static_cast<int32_t>(bank_width.size());
+        bank_width.push_back(node_is_16b_bank(id) ? 1u : 2u);
       }
     }
     for (uint32_t id = 0; id < n; ++id) {
       if (p0_to_p1[id] && !p0_to_p2[id]) {
-        const uint32_t b = next_bank++;
+        const uint32_t b = static_cast<uint32_t>(bank_width.size());
         cut0_bank[id] = static_cast<int32_t>(b);
+        bank_width.push_back(node_is_16b_bank(id) ? 1u : 2u);
         reusable_banks.push_back(b);
       }
     }
-    size_t reuse_idx = 0u;
+    std::vector<uint8_t> reused(reusable_banks.size(), 0u);
     for (uint32_t id = 0; id < n; ++id) {
       if (p1_to_p2[id]) {
-        if (reuse_idx < reusable_banks.size()) {
-          cut1_bank[id] = static_cast<int32_t>(reusable_banks[reuse_idx++]);
+        const uint32_t need_w = node_is_16b_bank(id) ? 1u : 2u;
+        int32_t picked = -1;
+        for (size_t ri = 0; ri < reusable_banks.size(); ++ri) {
+          if (!reused[ri] && bank_width[reusable_banks[ri]] >= need_w) {
+            picked = static_cast<int32_t>(reusable_banks[ri]);
+            reused[ri] = 1u;
+            break;
+          }
+        }
+        if (picked >= 0) {
+          cut1_bank[id] = picked;
         } else {
-          cut1_bank[id] = static_cast<int32_t>(next_bank++);
+          cut1_bank[id] = static_cast<int32_t>(bank_width.size());
+          bank_width.push_back(need_w);
         }
       }
     }
 
-    if (next_bank == 0u) return plan;
+    uint32_t total_slots = 0u;
+    for (uint32_t w : bank_width) total_slots += w;
+    if (total_slots == 0u) return plan;
 
     const uint32_t avail_slots = kTotalVlmSlots - kStaticVlmReserveSlots;  // 224 slots = 56 KiB
-    const uint32_t bank_tiles_128 = avail_slots / (2u * next_bank);
+    const uint32_t bank_tiles_128 = avail_slots / total_slots;
     if (bank_tiles_128 == 0u) return plan;
 
-    const uint32_t bank_bytes = bank_tiles_128 * 512u;  // 128 FP32 elems = 512 B per tile
-    const uint32_t base_off = kStaticVlmReserveSlots * 256u;  // 8192 B
+    std::vector<uint32_t> bank_byte_off(bank_width.size(), 0u);
+    uint32_t cur_off = kStaticVlmReserveSlots * 256u;  // 8192 B
+    for (size_t b = 0; b < bank_width.size(); ++b) {
+      bank_byte_off[b] = cur_off;
+      cur_off += bank_width[b] * bank_tiles_128 * 256u;
+    }
 
     plan.active = true;
-    plan.num_banks = next_bank;
+    plan.total_slots_per_tile = total_slots;
     plan.max_cached_cols = bank_tiles_128 * 128u;
     plan.p0.read_base.assign(n, -1);
     plan.p0.write_base.assign(n, -1);
+    plan.p0.is_16b_slot.assign(n, 0u);
     plan.p1.read_base.assign(n, -1);
     plan.p1.write_base.assign(n, -1);
+    plan.p1.is_16b_slot.assign(n, 0u);
     plan.p2.read_base.assign(n, -1);
     plan.p2.write_base.assign(n, -1);
+    plan.p2.is_16b_slot.assign(n, 0u);
 
     for (uint32_t id = 0; id < n; ++id) {
+      if (preload_bank[id] >= 0) {
+        const int32_t off = static_cast<int32_t>(bank_byte_off[static_cast<size_t>(preload_bank[id])]);
+        const auto& inp = inputs[nodes[id].a];
+        plan.preloads.push_back(PreloadColVec{id, inp.tensor_idx, inp.dtype, off, true});
+        if (need_p0[id]) { plan.p0.read_base[id] = off; plan.p0.is_16b_slot[id] = 1u; }
+        if (need_p1[id]) { plan.p1.read_base[id] = off; plan.p1.is_16b_slot[id] = 1u; }
+        if (need_p2[id]) { plan.p2.read_base[id] = off; plan.p2.is_16b_slot[id] = 1u; }
+      }
       if (cut0_bank[id] >= 0) {
-        const int32_t off = static_cast<int32_t>(
-            base_off + static_cast<uint32_t>(cut0_bank[id]) * bank_bytes);
+        const int32_t off = static_cast<int32_t>(bank_byte_off[static_cast<size_t>(cut0_bank[id])]);
+        const uint8_t s16 = node_is_16b_bank(id) ? 1u : 0u;
         plan.p0.write_base[id] = off;
-        if (p0_to_p1[id]) plan.p1.read_base[id] = off;
-        if (p0_to_p2[id]) plan.p2.read_base[id] = off;
+        plan.p0.is_16b_slot[id] = s16;
+        if (p0_to_p1[id]) { plan.p1.read_base[id] = off; plan.p1.is_16b_slot[id] = s16; }
+        if (p0_to_p2[id]) { plan.p2.read_base[id] = off; plan.p2.is_16b_slot[id] = s16; }
       }
       if (cut1_bank[id] >= 0) {
-        const int32_t off = static_cast<int32_t>(
-            base_off + static_cast<uint32_t>(cut1_bank[id]) * bank_bytes);
+        const int32_t off = static_cast<int32_t>(bank_byte_off[static_cast<size_t>(cut1_bank[id])]);
+        const uint8_t s16 = node_is_16b_bank(id) ? 1u : 0u;
         plan.p1.write_base[id] = off;
+        plan.p1.is_16b_slot[id] = s16;
         plan.p2.read_base[id] = off;
+        plan.p2.is_16b_slot[id] = s16;
       }
     }
     return plan;
+  }
+
+  void emit_preload_colvecs(const VlmCachePlan& plan) {
+    if (plan.preloads.empty()) return;
+    const Label lbl_skip = p_.create_label();
+    p_.s_cmp_geq_i32(kSpCond, kSRStart, kSREnd);
+    p_.jmpr(lbl_skip, Pred::sp(kSpCond));
+    p_.set_indx_imm(kTile0.col_lo, 0x1eu, 0u);
+    const AnyLoop ploop = begin_loop_iri(0u, 0, kSCols, 128);
+    {
+      VliwBlock blk;
+      blk.set_indx(kTile0.col_lo, 0x01u, ploop.counter);
+      blk.s_shl_i32_imm(kSTmp0, ploop.counter, 1u);
+      for (const auto& pc : plan.preloads) {
+        VId raw = blk.ld_tnsr(pc.tensor_idx, kTile0.col_lo, ld_sw::kUnpack);
+        blk.s_add_i32_imm(kSTmp1, kSTmp0, pc.vlm_base);
+        blk.st_l_v_s(kSTmp1, raw, Pred::always());
+      }
+      blk.emit_to(p_, pool_);
+    }
+    end_loop(ploop);
+    p_.bind(lbl_skip);
   }
 
   void emit_row_reduce_loop(const std::vector<uint32_t>& red_s1,
@@ -1253,6 +2078,10 @@ class CodegenVliwCompiler {
                             const VlmCachePlan* cache_plan) {
     const auto& nodes = spec_.ir.nodes;
     const auto& outputs = spec_.ir.outputs;
+
+    if (cache_plan && !cache_plan->preloads.empty()) {
+      emit_preload_colvecs(*cache_plan);
+    }
 
     const AnyLoop row_loop = begin_loop_rri(0u, kSRStart, kSREnd, 1);
     p_.set_indx(kIRow, 0x02u, row_loop.counter);
@@ -1269,6 +2098,16 @@ class CodegenVliwCompiler {
       for (uint32_t rid : reds) mark_deps_rec(nodes, nodes[rid].a, pass_need, stop_bank);
 
       const CoordNeeds cn = analyze_coord_needs(pass_need, /*include_2d_outputs=*/false, stop_bank);
+
+      if (is_native_bf16_minmax_reduce(reds, vlm_io)) {
+        emit_native_bf16_minmax_reduce(reds[0], row_loop.counter, pass_need, max_vec_stage, cn, rmasks);
+        return;
+      }
+      if (is_native_bf16_sumsq_reduce(reds, vlm_io) && pool_.num_free() >= 14u) {
+        emit_native_bf16_sumsq_reduce(reds[0], row_loop.counter, rmasks, vlm_io);
+        return;
+      }
+
       init_tile_coord_invariants(kTile0, cn, row_loop.counter);
 
       // Allocate and initialize persistent accumulators (_acc_lo, _acc_hi) per reduction.
@@ -1380,7 +2219,7 @@ class CodegenVliwCompiler {
       b_sout.emit_to(p_, pool_);
     }
 
-    // Emit 2D outputs pass (single 2x loop with predicated Tile-1 store, zero remainder copy!).
+    // Emit 2D outputs pass (native BF16 Pow2->FP8 fast-path or unified 2D output col loop).
     if (has_2d_outputs) {
       const VlmPassIO* vlm_io = cache_plan ? &cache_plan->p2 : nullptr;
       const std::vector<int32_t>* stop_bank = (vlm_io && !vlm_io->read_base.empty())
@@ -1391,43 +2230,14 @@ class CodegenVliwCompiler {
         if (!o.is_row_scalar) mark_deps_rec(nodes, o.val_id, out_need, stop_bank);
       }
       const CoordNeeds cn = analyze_coord_needs(out_need, /*include_2d_outputs=*/true, stop_bank);
-      init_tile_coord_invariants(kTile0, cn, row_loop.counter);
-      persist_.ensure_headroom(16u);
-      const bool use_2x = should_unroll_2x(out_need, /*max_stage=*/2u);
-      bool has_fp8_out = false;
-      for (const auto& o : outputs) {
-        if (!o.is_row_scalar && o.dtype == DType::FP8_143) {
-          has_fp8_out = true;
-          break;
-        }
-      }
-      if (use_2x && has_fp8_out) {
-        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-        p_.s_and_i32_imm(kSC256, kSCols, 0xffffff00u);
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSC256, 256);
-        emit_vec_pass_block(2u, col_loop.counter, kSC256, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr,
-                            vlm_io, /*full_256_fp8=*/true);
-        end_loop(col_loop);
-        const Label lbl_skip_fp8_tail = p_.create_label();
-        p_.s_cmp_geq_i32(kSpCond, kSC256, kSCols);
-        p_.jmpr(lbl_skip_fp8_tail, Pred::sp(kSpCond));
-        const AnyLoop tail_loop = begin_loop_rri(1u, kSC256, kSCols, 128);
-        emit_vec_pass_block(1u, tail_loop.counter, kSCols, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
-        end_loop(tail_loop);
-        p_.bind(lbl_skip_fp8_tail);
-      } else if (use_2x) {
-        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 256);
-        emit_vec_pass_block(2u, col_loop.counter, kSCols, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
-        end_loop(col_loop);
+      uint32_t pow2_oi = 0u, pow2_xtid = 0u, pow2_sid = 0u;
+      if (is_native_bf16_pow2_fp8_output(vlm_io, &pow2_oi, &pow2_xtid, &pow2_sid)) {
+        emit_native_bf16_pow2_fp8_output(pow2_oi, pow2_xtid, pow2_sid, out_need, cn,
+                                         row_loop.counter);
       } else {
-        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 128);
-        emit_vec_pass_block(1u, col_loop.counter, kSCols, out_need, 2u, cn,
-                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
-        end_loop(col_loop);
+        persist_.ensure_headroom(16u);
+        emit_2d_output_col_loop(SReg{0}, /*start_is_zero=*/true, kSCols,
+                                out_need, /*max_stage=*/2u, cn, row_loop.counter, vlm_io);
       }
     }
 

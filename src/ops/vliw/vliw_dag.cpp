@@ -212,7 +212,11 @@ void VliwBlock::export_to_vreg(VReg dst_phys, VId src) {
 }
 
 void VliwBlock::acc_update(VReg acc_phys, VId val, AccOp kind, Pred p) {
-  make::check_v(acc_phys);
+  if (kind == AccOp::MacBf16Sq) {
+    make::check_d(DReg{acc_phys.idx});
+  } else {
+    make::check_v(acc_phys);
+  }
   DagOp op{};
   op.kind = OpKind::AccUpdate;
   op.slot = PrefSlot::Vpu;
@@ -221,7 +225,8 @@ void VliwBlock::acc_update(VReg acc_phys, VId val, AccOp kind, Pred p) {
   op.v_phys = acc_phys;
   op.acc_op = kind;
   op.pred = p;
-  op.lat_vpu = static_cast<uint8_t>((kind == AccOp::MacSq) ? lat::kVpuFma : lat::kVpuAlu);
+  op.lat_vpu = static_cast<uint8_t>(
+      (kind == AccOp::MacSq || kind == AccOp::MacBf16Sq) ? lat::kVpuFma : lat::kVpuAlu);
   op.lat_alt = static_cast<uint8_t>(lat::kVpuMacAccFwd);
   add_op(op);
 }
@@ -248,6 +253,14 @@ void VliwBlock::s_add_i32_imm(SReg dst, SReg a, int32_t imm, Pred p) {
 void VliwBlock::s_sub_i32(SReg dst, SReg a, SReg b, Pred p) {
   DagOp op{};
   op.kind = OpKind::SSubI32; op.slot = PrefSlot::Spu;
+  op.s_dst = dst; op.s_a = a; op.s_b = b; op.pred = p;
+  op.lat_vpu = static_cast<uint8_t>(lat::kSpuAlu); op.lat_alt = static_cast<uint8_t>(lat::kSpuAlu);
+  add_op(op);
+}
+
+void VliwBlock::s_min_i32(SReg dst, SReg a, SReg b, Pred p) {
+  DagOp op{};
+  op.kind = OpKind::SMinI32; op.slot = PrefSlot::Spu;
   op.s_dst = dst; op.s_a = a; op.s_b = b; op.pred = p;
   op.lat_vpu = static_cast<uint8_t>(lat::kSpuAlu); op.lat_alt = static_cast<uint8_t>(lat::kSpuAlu);
   add_op(op);
@@ -373,6 +386,11 @@ DEFINE_VPU_BIN(v_sub_f32, VSubF32, lat::kVpuAlu)
 DEFINE_VPU_BIN(v_mul_f32, VMulF32, lat::kVpuFma)
 DEFINE_VPU_BIN(v_min_f32, VMinF32, lat::kVpuAlu)
 DEFINE_VPU_BIN(v_max_f32, VMaxF32, lat::kVpuAlu)
+DEFINE_VPU_BIN(v_add_bf16, VAddBf16, lat::kVpuAlu)
+DEFINE_VPU_BIN(v_sub_bf16, VSubBf16, lat::kVpuAlu)
+DEFINE_VPU_BIN(v_mul_bf16, VMulBf16, lat::kVpuFma)
+DEFINE_VPU_BIN(v_min_bf16, VMinBf16, lat::kVpuAlu)
+DEFINE_VPU_BIN(v_max_bf16, VMaxBf16, lat::kVpuAlu)
 DEFINE_VPU_BIN(v_add_i32, VAddI32, lat::kVpuAlu)
 DEFINE_VPU_BIN(v_sub_i32, VSubI32, lat::kVpuAlu)
 DEFINE_VPU_BIN(v_and_u32, VAndU32, lat::kVpuAlu)
@@ -813,6 +831,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::SAddI32:
       case OpKind::SAddI32Imm:
       case OpKind::SSubI32:
+      case OpKind::SMinI32:
       case OpKind::SMinI32Imm:
       case OpKind::SAndI32Imm:
       case OpKind::SShlI32Imm:
@@ -971,16 +990,22 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
         break;
       case OpKind::AccUpdate: {
         // Reads & writes acc_phys in-place; mac-acc forwarding applies when unconditional.
-        const uint8_t acc_lat = (op.acc_op == AccOp::MacSq && op.pred.is_always())
+        const bool is_mac = (op.acc_op == AccOp::MacSq || op.acc_op == AccOp::MacBf16Sq);
+        const uint8_t acc_lat = (is_mac && op.pred.is_always())
                                     ? static_cast<uint8_t>(lat::kVpuMacAccFwd)
                                     : 0u;
+        const uint8_t wr_lat = static_cast<uint8_t>(is_mac ? lat::kVpuFma : lat::kVpuAlu);
         p_read(vphys_trk[op.v_phys.idx], u, acc_lat);
-        p_write(vphys_trk[op.v_phys.idx], u,
-                static_cast<uint8_t>((op.acc_op == AccOp::MacSq) ? lat::kVpuFma : lat::kVpuAlu));
+        p_write(vphys_trk[op.v_phys.idx], u, wr_lat);
+        if (op.acc_op == AccOp::MacBf16Sq) {
+          p_read(vphys_trk[op.v_phys.idx + 1u], u, acc_lat);
+          p_write(vphys_trk[op.v_phys.idx + 1u], u, wr_lat);
+        }
         break;
       }
       case OpKind::SAddI32:
       case OpKind::SSubI32:
+      case OpKind::SMinI32:
         p_read(s_trk[op.s_a.idx], u);
         p_read(s_trk[op.s_b.idx], u);
         p_write(s_trk[op.s_dst.idx], u, static_cast<uint8_t>(lat::kSpuAlu));
@@ -1524,6 +1549,12 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
           prog.v_mac_f32(op.v_phys, sr[0], sr[0], /*neg=*/false, op.pred);
         } else if (op.acc_op == AccOp::Min) {
           prog.v_min_f32(op.v_phys, op.v_phys, sr[0], op.pred);
+        } else if (op.acc_op == AccOp::MaxBf16) {
+          prog.v_max_bf16(op.v_phys, op.v_phys, sr[0], op.pred);
+        } else if (op.acc_op == AccOp::MinBf16) {
+          prog.v_min_bf16(op.v_phys, op.v_phys, sr[0], op.pred);
+        } else if (op.acc_op == AccOp::MacBf16Sq) {
+          prog.v_mac_bf16_acc32(DReg{op.v_phys.idx}, sr[0], sr[0], op.pred);
         } else {
           prog.v_max_f32(op.v_phys, op.v_phys, sr[0], op.pred);
         }
@@ -1532,6 +1563,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::SAddI32Imm:
         prog.s_add_i32_imm(op.s_dst, op.s_a, static_cast<int32_t>(op.u32_a), op.pred); break;
       case OpKind::SSubI32:       prog.s_sub_i32(op.s_dst, op.s_a, op.s_b, op.pred); break;
+      case OpKind::SMinI32:       prog.s_min_i32(op.s_dst, op.s_a, op.s_b, op.pred); break;
       case OpKind::SMinI32Imm:
         prog.s_min_i32_imm(op.s_dst, op.s_a, static_cast<int32_t>(op.u32_a), op.pred); break;
       case OpKind::SAndI32Imm:    prog.s_and_i32_imm(op.s_dst, op.s_a, op.u32_a, op.pred); break;
@@ -1582,6 +1614,11 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
         break;
       }
       case OpKind::VAbsF32:       prog.v_abs_f32(d0, sr[0]); break;
+      case OpKind::VAddBf16:      prog.v_add_bf16(d0, sr[0], sr[1]); break;
+      case OpKind::VSubBf16:      prog.v_sub_bf16(d0, sr[0], sr[1]); break;
+      case OpKind::VMulBf16:      prog.v_mul_bf16(d0, sr[0], sr[1]); break;
+      case OpKind::VMinBf16:      prog.v_min_bf16(d0, sr[0], sr[1]); break;
+      case OpKind::VMaxBf16:      prog.v_max_bf16(d0, sr[0], sr[1]); break;
       case OpKind::VAddI32:       prog.v_add_i32(d0, sr[0], sr[1]); break;
       case OpKind::VAddI32Imm:
         prog.v_add_i32_imm(d0, sr[0], static_cast<int32_t>(op.u32_a)); break;
