@@ -127,6 +127,8 @@ enum class IrOp : uint8_t {
   ReduceAbsMax,
   Sin,
   Cos,
+  Pow2Ceil,
+  Pow2Inv,
 };
 
 struct IrInput {
@@ -234,6 +236,8 @@ class PointwiseBuilder {
   Val softplus(Val a);
   Val sin(Val a);
   Val cos(Val a);
+  Val pow2_ceil(Val a);
+  Val pow2_inv(Val a);
   // Comparisons returning 1.0f (true) or 0.0f (false), and ternary select (`cond != 0 ? x : y`).
   Val cmp_eq(Val a, Val b);
   Val cmp_ne(Val a, Val b);
@@ -305,6 +309,8 @@ class RowReduceBuilder {
   Val softplus(Val a);
   Val sin(Val a);
   Val cos(Val a);
+  Val pow2_ceil(Val a);
+  Val pow2_inv(Val a);
   Val cmp_eq(Val a, Val b);
   Val cmp_ne(Val a, Val b);
   Val cmp_lt(Val a, Val b);

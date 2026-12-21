@@ -182,6 +182,29 @@ const CodegenKernelSpec& get_fp8_row_quant_spec() {
   });
 }
 
+const CodegenKernelSpec& get_fp8_pow2_quant_spec() {
+  return get_cached_spec("fp8_pow2_quant_bf16_vliw", [&]() {
+    RowReduceBuilder b("fp8_pow2_quant_bf16_vliw");
+    Val vx = b.input(DType::BF16, Broadcast::Full2D);
+    Val s_limit = b.scalar_f32();
+    Val s_inv_limit = b.scalar_f32();
+    Val amax = b.reduce_absmax(vx);
+    // Exact power-of-two ceiling scale in [2^-126, 2^126] (bit-exact with fp8_pow2_quant_bf16):
+    //   raw   = exact_div(amax, limit)
+    //   scale = pow2_ceil(raw), inv = pow2_inv(scale) = 2^-e (0 ULP, 0 SFU LUTs)
+    //   q     = fp8_e4m3_rhne_clip(x * inv)
+    Val q_sc = b.mul(amax, s_inv_limit);
+    Val rem_sc = b.sub(amax, b.mul(q_sc, s_limit));
+    Val raw = b.add(q_sc, b.mul(rem_sc, s_inv_limit));
+    Val scale = b.pow2_ceil(raw);
+    Val inv = b.pow2_inv(scale);
+    Val q = b.mul(vx, inv);
+    b.output_2d(q, DType::FP8_143);
+    b.output_row_scalar(scale, DType::FP32);
+    return b.build();
+  });
+}
+
 void accumulate_sram_attention_hw_budget(const AttentionPlan& plan,
                                          size_t& tpc_ops,
                                          size_t& mme_acts,
@@ -841,8 +864,20 @@ void launch_pointwise(
   }
   const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
   TpcLaunchParams lp{};
+  bool aligned_for_multicore = true;
+  if (row_mult > 1u) {
+    for (const auto& td : out_2d_descs) {
+      if (!stream.try_require_aligned(td.addr, 256u)) {
+        aligned_for_multicore = false;
+        break;
+      }
+    }
+  }
   if (row_mult == 1u) {
     lp = make_2d_tile_launch(col_blocks, rows);
+  } else if (!aligned_for_multicore) {
+    lp.grid = {col_blocks, rows, 1u, 1u, 1u};
+    lp.box = {col_blocks, rows, 1u, 1u, 1u};
   } else {
     // Non-256B-aligned row stride: never split a row across cores and align per-core
     // row chunks to `row_mult` so adjacent TPC cores never share a 256B L1 cacheline.
@@ -852,7 +887,7 @@ void launch_pointwise(
     lp.box = {col_blocks, box_r, 1u, 1u, 1u};
   }
   lp.srfs = srfs;
-  if (stream.is_capturing()) {
+  if (stream.is_capturing() && aligned_for_multicore) {
     lp.fusion_meta = make_capture_fusion_meta(spec, tensors, rows, cols, srfs);
   }
   stream.tpc(kern, tensors, lp);
@@ -1518,26 +1553,7 @@ void rms_norm_gated(Stream& stream, KernelCache& cache,
         AddrSpan{"gate", gate, gate_desc.byte_span()}, where);
   }
 
-  if (cols <= 8192u) {
-    const TpcKernel& kern = cache.load_aot(
-        gamma_f32 ? "norm/rms_norm_gated_bf16_wf32" : "norm/rms_norm_gated_bf16");
-    TpcLaunchParams lp = make_row_launch(rows);
-    lp.srfs = {
-        SrfArg::f32(eps),
-        SrfArg(sigmoid_gate ? 1u : 0u),
-        SrfArg(norm_before_gate ? 1u : 0u),
-    };
-    const std::vector<TensorDesc> ts{x_desc, gate_desc, gamma_desc, out_desc};
-    if (stream.is_capturing()) {
-      lp.fusion_meta = make_capture_fusion_meta_f32(
-          get_rms_norm_gated_spec(sigmoid_gate, norm_before_gate, gamma_f32),
-          ts, rows, cols, {eps});
-    }
-    stream.tpc(kern, ts, lp);
-    return;
-  }
-
-  // Seamless wide fallback (cols > 8192) via RowReduceBuilder Codegen.
+  // Unified direct VLIW RowReduce execution (VLM-cached, single-pass gate, graph-fusible).
   const auto& spec = get_rms_norm_gated_spec(sigmoid_gate, norm_before_gate, gamma_f32);
 
   if (x_contig && gate_contig) {
@@ -1562,18 +1578,12 @@ void fp8_row_quant(Stream& stream, KernelCache& cache,
   if (fp8_max <= 0.0f || fp8_max > 240.0f || !std::isfinite(fp8_max)) {
     throw std::invalid_argument("fp8_row_quant: fp8_max must be finite in (0, 240]");
   }
-  const TpcKernel& kern = cache.load_aot("quant/fp8_row_quant_bf16");
-  TpcLaunchParams lp = make_row_launch(rows);
-  lp.srfs = {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)};
-  const std::vector<TensorDesc> ts{
-      TensorDesc::read(x_bf16, DType::BF16, {cols, rows}),
-      TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
-      TensorDesc::write(out_row_scale, DType::FP32, {1u, rows})};
-  if (stream.is_capturing()) {
-    lp.fusion_meta = make_capture_fusion_meta_f32(
-        get_fp8_row_quant_spec(), ts, rows, cols, {fp8_max, 1.0f / fp8_max});
-  }
-  stream.tpc(kern, ts, lp);
+  launch_row_reduce(
+      stream, cache, get_fp8_row_quant_spec(),
+      {TensorDesc::read(x_bf16, DType::BF16, {cols, rows})},
+      {TensorDesc::write(out_fp8, DType::FP8_143, {cols, rows}),
+       TensorDesc::write(out_row_scale, DType::FP32, {1u, rows})},
+      rows, {SrfArg::f32(fp8_max), SrfArg::f32(1.0f / fp8_max)});
 }
 
 size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
@@ -1757,9 +1767,13 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
               TensorDesc::read(x + int64_t(i * tile) * k * 2, DType::BF16, {k, gp.M}),
               q,
               TensorDesc::write(slot(i) + int64_t(sc_off), DType::FP32, {64, gp.M})};
-          // Note: fp8_pow2_quant_bf16 uses exact power-of-two exponent scaling (2^e) in
-          // pure BF16, distinct from arbitrary-scale fp8_row_quant; never substitute a
-          // mismatched CodegenKernelSpec here.
+          if (stream.is_capturing()) {
+            // Attach exact Pow2Ceil/Pow2Inv VLIW fusion_meta: unfused calls keep native
+            // 4x-unrolled BF16 AOT, while captured upstream producers (RMSNorm/SwiGLU)
+            // fuse cleanly into a single 256B-packed VLIW kernel in Graph::compile().
+            launch.fusion_meta = make_capture_fusion_meta_f32(
+                get_fp8_pow2_quant_spec(), qts, gp.M, k, {fp8_max, 1.0f / fp8_max});
+          }
           stream.tpc(*producer, qts, launch);
         }
         stream.gemm(gp);
@@ -1769,7 +1783,9 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       const auto gp = gemm(t);
       const uint32_t rows = gp.M;
       const int64_t offset = int64_t(t * tile) * n * 2;
-      const auto dst = TensorDesc::write(out + offset, DType::BF16, {n, rows});
+      const Access dst_access =
+          (add_res && same_addr(residual, out)) ? Access::ReadWrite : Access::Write;
+      const auto dst = TensorDesc::contiguous(out + offset, DType::BF16, dst_access, {n, rows});
       // Machine unrolling executes all four stores. Partition in groups
       // of four so a tail cannot update another core's in-place residual.
       const uint32_t groups = div_ceil(rows, 4);
@@ -1793,7 +1809,8 @@ size_t fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
       stream.tpc(epilogue, {
           TensorDesc::read(gp.addr_c, DType::FP32, {n, gp.M}),
           rs,
-          ws, add_bias ? TensorDesc::read(bias, bias_dtype, {n}) : ws,
+          ws,
+          add_bias ? TensorDesc::read(bias, bias_dtype, {n}) : ws,
           add_res ? TensorDesc::read(residual + offset, DType::BF16, {n, rows}) : ws,
           dst}, lp);
     }
@@ -2027,7 +2044,8 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
 
   // MME-backed path (num_tokens >= 8): split FP32 proj_weight -> exact dual-BF16 (w_hi, w_lo)
   // in 48 MiB SRAM and run MME FP32-accumulate GEMM overlapped with single-pass TPC sum_sq.
-  // Crossover at T >= 8: below 8 tokens, 24-core split-D TPC avoids k_split + MME launch overhead.
+  // Crossover at T >= 8 (HL-225 silicon verified): below 8 tokens, 24-core split-D TPC avoids
+  // k_split + MME launch overhead (~10us faster at T=5).
   const size_t w_half_bytes = align256(static_cast<size_t>(C) * D * 2u);
   const size_t mme_per_tok = static_cast<size_t>(sram_stride) * 2u * 4u;
   if (num_tokens >= 8u && 2u * w_half_bytes + mme_per_tok <= avail_sram) {

@@ -58,8 +58,13 @@ VId v_round_f32_to_e4m3(VliwBlock& b, VId x, float max_val = 240.0f);
 // Exact FP8_143 linear load unpack & single-rounding linear store pack helpers.
 // `v_fp8_unpack_to_f32`: raw `ld_tnsr(UNPCK_8_TO_16 | unpack)` vector -> linear {lo, hi}.
 VPair v_fp8_unpack_to_f32(VliwBlock& b, VId raw_fp8);
-// `v_f32_pair_pack_to_fp8`: linear {lo, hi} FP32 -> single-rounded packed minifloat256.
-VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi);
+// `v_f32_pair_pack_to_fp8`: linear {lo, hi} FP32 (128 elems) -> packed minifloat256 (low 128B).
+// Set `pre_round_e4m3 = false` only when inputs are mathematically exact BF16 (0 double-rounding).
+VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi, bool pre_round_e4m3 = true);
+// `v_f32_quad_pack_to_fp8_all`: 4 linear FP32 vectors (256 elems) -> hardware `convert.bf16 all_lanes`
+// minifloat256 ready for full 256B `st_tnsr(..., st_sw::kPack | st_sw::kPack16To8)`.
+VId v_f32_quad_pack_to_fp8_all(VliwBlock& b, VId lo0, VId hi0, VId lo1, VId hi1,
+                               bool pre_round_e4m3 = true);
 
 // Exact UINT8 / bool (0..255) linear load unpack & linear store pack helpers (0 new opcodes).
 VPair v_u8_unpack_to_f32(VliwBlock& b, VId raw_u8);

@@ -188,6 +188,7 @@ class VliwProgram {
   void v_convert_f32_to_bf16(VReg dst, VReg src);
   void v_convert_f8_to_bf16(VReg dst, VReg src);
   void v_convert_bf16_to_f8(VReg dst, VReg src, bool clip_fp = true);
+  void v_convert_bf16_to_f8_all(VReg dst, DReg src, bool clip_fp = true);
 
   void v_pack_stride2(OpType dt, VReg dst, VReg src, uint8_t src_group, bool is_second_half);
   void v_unpack_bf16_stride2(VReg dst, VReg src, uint8_t half);

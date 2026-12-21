@@ -317,9 +317,10 @@ constexpr uint8_t kUnpck8To16  = 0x02u;  // combined with kUnpack -> 0x12
 
 // Store `st_tnsr` switches (placed in STORE sw_hi [202..217]).
 namespace st_sw {
-constexpr uint16_t kNone    = 0x0000u;
-constexpr uint16_t kPartial = 0x0001u;
-constexpr uint16_t kPack    = 0x0004u;
+constexpr uint16_t kNone      = 0x0000u;
+constexpr uint16_t kPartial   = 0x0001u;
+constexpr uint16_t kPack      = 0x0004u;
+constexpr uint16_t kPack16To8 = 0x0010u;  // combined with kPack -> 0x0014 (`pack PCK_16_TO_8`)
 }  // namespace st_sw
 
 // VPU switches (placed in VPU sw [85..95]).

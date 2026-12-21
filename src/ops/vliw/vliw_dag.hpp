@@ -136,6 +136,7 @@ class VliwBlock {
   VId v_convert_f32_to_bf16(VId src);
   VId v_convert_f8_to_bf16(VId src);
   VId v_convert_bf16_to_f8(VId src, bool clip_fp = true);
+  VId v_convert_bf16_to_f8_all(VId lo, VId hi, bool clip_fp = true);
 
   // Partial-write SSA chains: first write omits `prev`; subsequent writes pass `prev`.
   VId v_pack_stride2(OpType dt, VId src, uint8_t src_group, VId prev = {});
@@ -231,6 +232,7 @@ class VliwBlock {
     VConvF32ToBf16,
     VConvF8ToBf16,
     VConvBf16ToF8,
+    VConvBf16ToF8All,
     VPackStride2,
     VUnpackBf16Stride2,
     VMovDgAll,

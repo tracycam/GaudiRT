@@ -669,6 +669,24 @@ VId VliwBlock::v_convert_bf16_to_f8(VId src, bool clip_fp) {
   return dst;
 }
 
+VId VliwBlock::v_convert_bf16_to_f8_all(VId lo, VId hi, bool clip_fp) {
+  const uint32_t op_idx = static_cast<uint32_t>(ops_.size());
+  VId dst = new_vid(op_idx);
+  if (lo.id != hi.id && !vids_[lo.id].is_pinned && !vids_[hi.id].is_pinned) {
+    vids_[lo.id].pair_partner = hi.id;
+    vids_[lo.id].pair_is_lo = true;
+    vids_[hi.id].pair_partner = lo.id;
+    vids_[hi.id].pair_is_lo = false;
+  }
+  DagOp op{};
+  op.kind = OpKind::VConvBf16ToF8All; op.slot = PrefSlot::Vpu;
+  op.num_vsrcs = 2u; op.vsrc[0] = lo; op.vsrc[1] = hi;
+  op.dst = dst; op.consumes_pair_01 = true; op.flag_bool = clip_fp;
+  op.lat_vpu = static_cast<uint8_t>(lat::kVpuAlu); op.lat_alt = static_cast<uint8_t>(lat::kVpuAlu);
+  add_op(op);
+  return dst;
+}
+
 VId VliwBlock::v_pack_stride2(OpType dt, VId src, uint8_t src_group, VId prev) {
   const uint32_t op_idx = static_cast<uint32_t>(ops_.size());
   VId dst = new_vid(op_idx);
@@ -1618,6 +1636,20 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::VConvF32ToBf16: prog.v_convert_f32_to_bf16(d0, sr[0]); break;
       case OpKind::VConvF8ToBf16:  prog.v_convert_f8_to_bf16(d0, sr[0]); break;
       case OpKind::VConvBf16ToF8:  prog.v_convert_bf16_to_f8(d0, sr[0], op.flag_bool); break;
+      case OpKind::VConvBf16ToF8All: {
+        if ((sr[0].idx & 1u) == 0u && sr[1].idx == sr[0].idx + 1u) {
+          prog.v_convert_bf16_to_f8_all(d0, DReg{sr[0].idx}, op.flag_bool);
+        } else {
+          const uint32_t prot2 = prot | (1u << d0.idx);
+          DReg tmp = alloc_pair(pos, prot2);
+          prog.mov_vv(tmp.lo(), sr[0]);
+          prog.mov_vv(tmp.hi(), sr[1]);
+          prog.v_convert_bf16_to_f8_all(d0, tmp, op.flag_bool);
+          free_phys(tmp.lo());
+          free_phys(tmp.hi());
+        }
+        break;
+      }
 
       case OpKind::VPackStride2:
         prog.v_pack_stride2(op.dt, d0, op.partial_write ? sr[1] : sr[0],

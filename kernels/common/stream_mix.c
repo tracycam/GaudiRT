@@ -688,10 +688,10 @@ typedef struct {
   float64 comb_hi;
 } Sink8Out;
 
-// Compute 8 tokens in parallel across all 64 FP32 SIMD lanes for M == 4 (pure VRF, 0 VLM spills).
-// Returns pre32 (lanes 0..31), post32 (lanes 0..31), comb_lo (tok 0..3), comb_hi (tok 4..7).
-static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int sinkhorn_iters,
-                                    float inv_D, float rms_eps, float eps,
+// Compute up to 8 tokens (`1 <= n_toks <= 8`) in parallel across all 64 FP32 SIMD lanes for M == 4
+// (pure VRF, 0 VLM spills). Returns pre32/post32 (lanes 0..31), comb_lo (tok 0..3), comb_hi (tok 4..7).
+static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int n_toks, int num_parts,
+                                    int sinkhorn_iters, float inv_D, float rms_eps, float eps,
                                     float64 s_pre_post, float64 s2,
                                     float64 bp_vec, float64 bc01_vec, float64 bc23_vec,
                                     uint64 lid, uint64 lane_mod8,
@@ -699,10 +699,10 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
   Sink8Out res;
   float64 P = 0.0f, C01 = 0.0f, C23 = 0.0f;
 
-  // Pack 8 tokens' [G0=(pre,post), G1=(c0,c1), G2=(c2,c3)] into 3 64-lane vectors (1 group/token).
+  // Pack up to 8 tokens' [G0=(pre,post), G1=(c0,c1), G2=(c2,c3)] into 3 64-lane vectors (1 group/token).
   {
     const float64 a = sink_load_mv_m4(mixes_in, t0 + 0, num_parts, inv_D, rms_eps, lid);
-    const float64 b = sink_load_mv_m4(mixes_in, t0 + 1, num_parts, inv_D, rms_eps, lid);
+    const float64 b = (n_toks > 1) ? sink_load_mv_m4(mixes_in, t0 + 1, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
     const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
     P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), P);
     P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), P);
@@ -711,9 +711,9 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
     C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 1, 0, 0, 0, MkWrA(1, 0, 0, 0), C23);
     C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 1, 0, 0, 0, MkWrA(2, 0, 0, 0), C23);
   }
-  {
+  if (n_toks > 2) {
     const float64 a = sink_load_mv_m4(mixes_in, t0 + 2, num_parts, inv_D, rms_eps, lid);
-    const float64 b = sink_load_mv_m4(mixes_in, t0 + 3, num_parts, inv_D, rms_eps, lid);
+    const float64 b = (n_toks > 3) ? sink_load_mv_m4(mixes_in, t0 + 3, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
     const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
     P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), P);
     P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), P);
@@ -722,9 +722,9 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
     C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 1, 0, 0, MkWrA(0, 1, 0, 0), C23);
     C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 1, 0, 0, MkWrA(0, 2, 0, 0), C23);
   }
-  {
+  if (n_toks > 4) {
     const float64 a = sink_load_mv_m4(mixes_in, t0 + 4, num_parts, inv_D, rms_eps, lid);
-    const float64 b = sink_load_mv_m4(mixes_in, t0 + 5, num_parts, inv_D, rms_eps, lid);
+    const float64 b = (n_toks > 5) ? sink_load_mv_m4(mixes_in, t0 + 5, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
     const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
     P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), P);
     P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), P);
@@ -733,9 +733,9 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
     C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 1, 0), C23);
     C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 2, 0), C23);
   }
-  {
+  if (n_toks > 6) {
     const float64 a = sink_load_mv_m4(mixes_in, t0 + 6, num_parts, inv_D, rms_eps, lid);
-    const float64 b = sink_load_mv_m4(mixes_in, t0 + 7, num_parts, inv_D, rms_eps, lid);
+    const float64 b = (n_toks > 7) ? sink_load_mv_m4(mixes_in, t0 + 7, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
     const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
     P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), P);
     P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), P);
@@ -748,20 +748,13 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int num_parts, int 
   // Batched 8-token SIMD rsqrt for MME-backed prefill (1 rsqrt instead of 8!).
   if (num_parts < 0) {
     float64 sq8 = v_f32_ld_tnsr_b((int5){0, t0 + 0, 1, 0, 0}, mixes_in);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 1, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 2, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 3, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 4, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 5, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 6, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), sq8);
-    sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 7, 1, 0, 0}, mixes_in),
-                                     0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), sq8);
+    if (n_toks > 1) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 1, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), sq8);
+    if (n_toks > 2) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 2, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), sq8);
+    if (n_toks > 3) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 3, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), sq8);
+    if (n_toks > 4) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 4, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), sq8);
+    if (n_toks > 5) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 5, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), sq8);
+    if (n_toks > 6) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 6, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), sq8);
+    if (n_toks > 7) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 7, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), sq8);
     const float64 rs8 = norm_refined_rsqrt(sq8 * inv_D + rms_eps);
     P   = P   * rs8;
     C01 = C01 * rs8;
@@ -870,9 +863,10 @@ void main(tensor mixes_in, tensor scale, tensor base,
   const float64 s2 = (float64)s_f32_ld_g(gen_addr((int5){2, 0, 0, 0, 0}, scale));
 
   int t = beg[0];
+  if (t >= t_end) return;
 
-  // Fast 16-token (+ 8-token tail) vectorized path for M == 4 (zero VLM spills, 16x-64x faster).
-  if (M == 4 && (t_end - t) >= 8) {
+  // Fast vectorized path for M == 4 across ALL token counts (16-tok loop + 8-tok + 1..7-tok tail).
+  if (M == 4) {
     const uint64 lane_mod8 = lid & 7u;
     const uchar256 mask_xor1 = (uchar256)((128u + (lane_mod8 ^ 1u)) * 0x01010101u);
     const uchar256 mask_xor2 = (uchar256)((128u + (lane_mod8 ^ 2u)) * 0x01010101u);
@@ -892,11 +886,11 @@ void main(tensor mixes_in, tensor scale, tensor base,
     #pragma clang loop unroll(disable)
     for (; t + 16 <= t_end; t += 16) {
       const Sink8Out a = sink_run8_m4(
-          mixes_in, t + 0, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          mixes_in, t + 0, 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
           s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
           lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
       const Sink8Out b = sink_run8_m4(
-          mixes_in, t + 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          mixes_in, t + 8, 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
           s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
           lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
 
@@ -909,18 +903,30 @@ void main(tensor mixes_in, tensor scale, tensor base,
       v_f32_st_tnsr((int5){t * 16 + 128, 0, 0, 0, 0}, out_comb, b.comb_lo);
       v_f32_st_tnsr((int5){t * 16 + 192, 0, 0, 0, 0}, out_comb, b.comb_hi);
     }
-    if (t + 8 <= t_end) {
+    #pragma clang loop unroll(disable)
+    for (; t < t_end; t += 8) {
+      const int rem = s_i32_min(8, t_end - t);  // 1..8 tokens vectorized in 1 single pass
       const Sink8Out a = sink_run8_m4(
-          mixes_in, t, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
+          mixes_in, t, rem, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
           s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
           lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
-      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_pre, a.pre32, 31, 0);
-      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_post, a.post32, 31, 0);
-      v_f32_st_tnsr((int5){t * 16 +  0, 0, 0, 0, 0}, out_comb, a.comb_lo);
-      v_f32_st_tnsr((int5){t * 16 + 64, 0, 0, 0, 0}, out_comb, a.comb_hi);
-      t += 8;
+      const char p_cnt = (char)(rem * 4 - 1);
+      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_pre, a.pre32, p_cnt, 0);
+      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_post, a.post32, p_cnt, 0);
+      if (rem <= 4) {
+        v_f32_st_tnsr_partial((int5){t * 16, 0, 0, 0, 0}, out_comb, a.comb_lo,
+                              (char)(rem * 16 - 1), 0);
+      } else {
+        v_f32_st_tnsr((int5){t * 16, 0, 0, 0, 0}, out_comb, a.comb_lo);
+        if (rem == 8) {
+          v_f32_st_tnsr((int5){t * 16 + 64, 0, 0, 0, 0}, out_comb, a.comb_hi);
+        } else {
+          v_f32_st_tnsr_partial((int5){t * 16 + 64, 0, 0, 0, 0}, out_comb, a.comb_hi,
+                                (char)((rem - 4) * 16 - 1), 0);
+        }
+      }
     }
-    if (t >= t_end) return;
+    return;
   }
 
   const float64 base_pre  = v_f32_ld_tnsr_partial_b((int5){0, 0, 0, 0, 0}, base, m_cnt, 0);

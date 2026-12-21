@@ -482,10 +482,11 @@ VPair v_fp8_unpack_to_f32(VliwBlock& b, VId raw_fp8) {
   return b.v_convert_bf16_to_f32_all(lin);
 }
 
-VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi) {
-  // Single-rounding FP32 -> E4M3 -> linear BF16 -> linear minifloat256 (0 double-rounding).
-  VId rlo = b.v_convert_f32_to_bf16(v_round_f32_to_e4m3(b, lo, 240.0f));
-  VId rhi = b.v_convert_f32_to_bf16(v_round_f32_to_e4m3(b, hi, 240.0f));
+namespace {
+
+VId v_f32_pair_pack_to_bf16_linear(VliwBlock& b, VId lo, VId hi, bool pre_round_e4m3) {
+  VId rlo = b.v_convert_f32_to_bf16(pre_round_e4m3 ? v_round_f32_to_e4m3(b, lo, 240.0f) : lo);
+  VId rhi = b.v_convert_f32_to_bf16(pre_round_e4m3 ? v_round_f32_to_e4m3(b, hi, 240.0f) : hi);
 
   VId p0 = b.v_pack_stride2(OpType::BF16, rlo, 0u);
   p0 = b.v_pack_stride2(OpType::BF16, rlo, 1u, p0);
@@ -496,7 +497,13 @@ VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi) {
   b128 = b.v_mov_dg_single(b128, 3, 1, false, true, 0xffffffffu, b128);
   b128 = b.v_mov_dg_all(p1, 1, 3, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, b128);
   b128 = b.v_mov_dg_all(p1, 0, 2, 1, 3, 0, 0, 2, 2, 0xffffffffu, vpu_sw::kMovDgAll, b128);
+  return b128;
+}
 
+}  // namespace
+
+VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi, bool pre_round_e4m3) {
+  VId b128 = v_f32_pair_pack_to_bf16_linear(b, lo, hi, pre_round_e4m3);
   VId f8_raw = b.v_convert_bf16_to_f8(b128, /*clip_fp=*/true);
   VId vz = b.v_const_u32(0u, OpType::I32);
   VId pk = b.v_pack_stride2(OpType::F8_143, f8_raw, 0u);
@@ -506,6 +513,13 @@ VId v_f32_pair_pack_to_fp8(VliwBlock& b, VId lo, VId hi) {
   out = b.v_mov_dg_all(vz, 1, 3, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, out);
   out = b.v_mov_dg_all(vz, 0, 2, 1, 3, 0, 0, 2, 2, 0xffffffffu, vpu_sw::kMovDgAll, out);
   return out;
+}
+
+VId v_f32_quad_pack_to_fp8_all(VliwBlock& b, VId lo0, VId hi0, VId lo1, VId hi1,
+                               bool pre_round_e4m3) {
+  VId b0 = v_f32_pair_pack_to_bf16_linear(b, lo0, hi0, pre_round_e4m3);
+  VId b1 = v_f32_pair_pack_to_bf16_linear(b, lo1, hi1, pre_round_e4m3);
+  return b.v_convert_bf16_to_f8_all(b0, b1, /*clip_fp=*/true);
 }
 
 VPair v_u8_unpack_to_f32(VliwBlock& b, VId raw_u8) {

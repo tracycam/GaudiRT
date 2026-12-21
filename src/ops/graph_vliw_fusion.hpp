@@ -234,6 +234,8 @@ inline Val replay_common_node(Builder& b,
     case IrOp::Softplus:    return b.softplus(vmap[n.a]);
     case IrOp::Sin:         return b.sin(vmap[n.a]);
     case IrOp::Cos:         return b.cos(vmap[n.a]);
+    case IrOp::Pow2Ceil:    return b.pow2_ceil(vmap[n.a]);
+    case IrOp::Pow2Inv:     return b.pow2_inv(vmap[n.a]);
     case IrOp::CmpEq:       return b.cmp_eq(vmap[n.a], vmap[n.b]);
     case IrOp::CmpNe:       return b.cmp_ne(vmap[n.a], vmap[n.b]);
     case IrOp::CmpLt:       return b.cmp_lt(vmap[n.a], vmap[n.b]);
@@ -642,19 +644,25 @@ inline bool try_compose_cluster(
       any_pointwise = true;
     }
   }
-  // Hardware Parallelism Conservation Law (24 Gaudi2 TPC cores, 128-elem VRF):
+  // Hardware Parallelism Cost Law (24 Gaudi2 TPC cores, 128-elem VRF):
   //   - Pointwise launches across `min(24, rows * ceil(cols / 128))` cores.
   //   - RowReduce launches across `min(24, rows)` cores (whole-row ownership).
-  // Never collapse a wide Pointwise op onto fewer TPC cores by fusing it into a RowReduce
-  // at small `rows < 24`; fuse mixed Pointwise+RowReduce iff full core occupancy is preserved.
+  //   - For `cols <= 16384` (<= 128 VRF chunks/row, e.g. BS=1..16 Decode/Verify hidden
+  //     states), folding a Pointwise producer/consumer into an already-running RowReduce
+  //     eliminates an entire TPC launch + barrier + full [rows, cols] HBM/SRAM round-trip
+  //     for <2 us of in-register VPU work, strictly dominating unfused 24-core Pointwise.
+  //   - Reject mixed fusion only when wide rows (`cols > 16384`, e.g. vocab) would serialize
+  //     heavy work onto fewer cores.
   if (any_row_reduce && any_pointwise) {
     constexpr uint32_t kNumTpcCores = 24u;
+    constexpr uint32_t kMaxSmallRowFuseCols = 16384u;
     const uint32_t rows = members[0].meta->rows;
-    const uint32_t col_blocks = (members[0].meta->cols + 127u) / 128u;
+    const uint32_t cols = members[0].meta->cols;
+    const uint32_t col_blocks = (cols + 127u) / 128u;
     const uint64_t pw_work = static_cast<uint64_t>(rows) * static_cast<uint64_t>(col_blocks);
     const uint32_t pw_cores = static_cast<uint32_t>(std::min<uint64_t>(kNumTpcCores, pw_work));
     const uint32_t rr_cores = std::min(kNumTpcCores, rows);
-    if (rr_cores < pw_cores) return false;
+    if (rr_cores < pw_cores && cols > kMaxSmallRowFuseCols) return false;
   }
   try {
     bool ok = false;

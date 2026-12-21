@@ -258,6 +258,7 @@ if(GAUDIRT_BUILD_DEVICE)
 
   set(GAUDIRT_TPC_COMMON_HEADERS
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_math_safe.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_simd_pack.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/tpc_kv_codec.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/norm_math.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/topk_stream_vlm.h"
@@ -434,13 +435,10 @@ if(GAUDIRT_BUILD_DEVICE)
     gaudirt_aot_kernel(kernels/common/paged_mme_reduce_f32.c        common/paged_mme_reduce_f32.o)
     gaudirt_aot_kernel(kernels/norm/rms_norm_bf16.c                 norm/rms_norm_bf16.o)
     gaudirt_aot_kernel(kernels/norm/fused_add_rms_norm_bf16.c       norm/fused_add_rms_norm_bf16.o)
-    gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16.o)
-    gaudirt_aot_kernel(kernels/norm/rms_norm_gated_bf16.c           norm/rms_norm_gated_bf16_wf32.o -DRMS_NORM_W_F32)
-    gaudirt_aot_kernel(kernels/quant/fp8_row_quant_bf16.c           quant/fp8_row_quant_bf16.o)
     gaudirt_aot_kernel(kernels/quant/pack_ue8m0_linear_fp8.c        quant/pack_ue8m0_linear_fp8.o)
     gaudirt_aot_kernel(kernels/quant/fp8_group_quant_bf16.c         quant/fp8_group_quant_bf16.o)
-    gaudirt_aot_kernel(kernels/quant/fp8_pow2_quant_bf16.c              quant/fp8_pow2_quant_bf16.o)
-    gaudirt_aot_kernel(kernels/quant/fp8_linear_epilogue.c               quant/fp8_linear_epilogue.o)
+    gaudirt_aot_kernel(kernels/quant/fp8_pow2_quant_bf16.c          quant/fp8_pow2_quant_bf16.o)
+    gaudirt_aot_kernel(kernels/quant/fp8_linear_epilogue.c          quant/fp8_linear_epilogue.o)
     gaudirt_aot_kernel(kernels/quant/block_fp8_scale_acc.c          quant/block_fp8_scale_acc.o)
     gaudirt_aot_kernel(kernels/quant/transpose_u8_batched.c         quant/transpose_u8_batched.o)
     gaudirt_aot_kernel(kernels/quant/mxfp4_repack_nk_to_kn.c        quant/mxfp4_repack_nk_to_kn.o)

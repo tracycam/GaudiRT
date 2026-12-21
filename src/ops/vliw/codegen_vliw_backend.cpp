@@ -37,6 +37,7 @@ constexpr SReg kSC1{23};          // Tile 1 column index (c + 128) in 2x unrolle
 constexpr SReg kSColsF{22};       // RowReduce: (float)cols (when ColsF32/InvColsF32 needed)
 constexpr SReg kSwLoopR{21};      // Software loop outer counter (only if body > 64 KiB)
 constexpr SReg kSwLoopC{20};      // Software loop inner counter (only if body > 64 KiB)
+constexpr SReg kSC256{19};        // Aligned 256-elem loop bound for full-256B FP8 pack stores
 constexpr uint32_t kMaxDirectVliwSrfs = kCodegenMaxDirectVliwSrfs;
 
 // Fixed IRF assignments (I0 = index_space_offset, I1 = index_space_size).
@@ -501,6 +502,12 @@ class CodegenVliwCompiler {
       case IrOp::Softplus:   return v_softplus_f32_safe(b, a, 1.0f, 20.0f);
       case IrOp::Sin:        return v_sin_f32_safe(b, a);
       case IrOp::Cos:        return v_cos_f32_safe(b, a);
+      case IrOp::Pow2Ceil: {
+        VId bnd = b.v_min_f32(b.v_max_f32_imm(a, 0x1p-126f), b.v_const_f32(0x1p126f));
+        return b.v_and_u32_imm(b.v_add_i32_imm(bnd, 0x7fffff), 0x7f800000u);
+      }
+      case IrOp::Pow2Inv:
+        return b.v_sub_i32(b.v_const_u32(0x7f000000u, OpType::I32), a);
       case IrOp::CmpEq:
         return b.v_sel(VpuOp::SelEq, OpType::F32, a, bv, b.v_const_f32(1.0f), b.v_const_f32(0.0f));
       case IrOp::CmpNe:
@@ -567,9 +574,26 @@ class CodegenVliwCompiler {
     }
   }
 
+  // Returns true iff IR node `id` is mathematically guaranteed to be an exact BF16 value
+  // (7-bit significand, or exact BF16 scaled by exact power-of-two Pow2Inv/Pow2Ceil), so
+  // `f32 -> bf16 -> fp8_143(clip_fp)` is strictly single-rounding without `v_round_f32_to_e4m3`.
+  bool is_exact_bf16_for_fp8(uint32_t id) const {
+    const IrNode& n = spec_.ir.nodes[id];
+    if (n.op == IrOp::CastBf16) return true;
+    if (n.op == IrOp::Input && spec_.ir.inputs[n.a].dtype == DType::BF16) return true;
+    if (n.op == IrOp::Mul) {
+      const IrOp oa = spec_.ir.nodes[n.a].op;
+      const IrOp ob = spec_.ir.nodes[n.b].op;
+      if ((oa == IrOp::Pow2Inv || oa == IrOp::Pow2Ceil) && is_exact_bf16_for_fp8(n.b)) return true;
+      if ((ob == IrOp::Pow2Inv || ob == IrOp::Pow2Ceil) && is_exact_bf16_for_fp8(n.a)) return true;
+    }
+    return false;
+  }
+
   // Emit a 128-element tile store from {lo, hi} virtual VIds (optionally predicated!).
   void emit_vec_store_ssa(VliwBlock& b, uint32_t out_idx, DType dt, const TileCoords& tc,
-                          VId v_lo, VId v_hi, SReg c_reg, Pred pred, bool& fp8_partial_set) {
+                          VId v_lo, VId v_hi, SReg c_reg, Pred pred, bool& fp8_partial_set,
+                          bool fp8_pre_round = true) {
     const uint32_t out_tid = spec_.num_inputs + out_idx;
     switch (dt) {
       case DType::BF16: {
@@ -604,7 +628,7 @@ class CodegenVliwCompiler {
         break;
       }
       case DType::FP8_143: {
-        VId v_fp8 = v_f32_pair_pack_to_fp8(b, v_lo, v_hi);
+        VId v_fp8 = v_f32_pair_pack_to_fp8(b, v_lo, v_hi, fp8_pre_round);
         if (!fp8_partial_set) {
           b.s_sub_i32(kSTmp0, kSCols, c_reg);
           b.s_min_i32_imm(kSTmp0, kSTmp0, 128);
@@ -778,7 +802,8 @@ class CodegenVliwCompiler {
                            const std::vector<std::pair<uint32_t, uint32_t>>& red_acc_slots,
                            bool masked_tail,
                            const ReduceMasks* rmasks,
-                           const VlmPassIO* vlm_io = nullptr) {
+                           const VlmPassIO* vlm_io = nullptr,
+                           bool full_256_fp8 = false) {
     const auto& nodes = spec_.ir.nodes;
     const auto& inputs = spec_.ir.inputs;
     const auto& outputs = spec_.ir.outputs;
@@ -804,9 +829,11 @@ class CodegenVliwCompiler {
     Pred pred_t1 = Pred::always();
     if (n_tiles == 2u) {
       blk.s_add_i32_imm(kSC1, c_reg, 128);
-      blk.s_cmp_less_i32(kSpCond, kSC1, tile1_bound);
+      if (!full_256_fp8) {
+        blk.s_cmp_less_i32(kSpCond, kSC1, tile1_bound);
+        pred_t1 = Pred::sp(kSpCond);
+      }
       emit_tile_col_coords_in_block(blk, kTile1, cn, kSC1);
-      pred_t1 = Pred::sp(kSpCond);
     }
     if (has_vlm_io) {
       // Dynamic VLM byte offset base for Tile 0 (`c * 4`); Tile 1 is `c * 4 + 512`.
@@ -969,6 +996,20 @@ class CodegenVliwCompiler {
     // so hardware ST_PARTIAL_REG is configured ONCE per tile and never clobbered across
     // multiple FP8_143 outputs (Tile-0 unconditional, Tile-1 predicated on SP1 = c+128 < bound).
     if (emit_outputs) {
+      if (full_256_fp8 && n_tiles == 2u) {
+        // Guaranteed full 256-element iteration: emit native 256-elem hardware FP8 pack
+        // (`convert.bf16 all_lanes -> f8_143` + single full 256B `st_tnsr pack PCK_16_TO_8`).
+        for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
+          const auto& o = outputs[oi];
+          if (o.is_row_scalar || o.dtype != DType::FP8_143) continue;
+          std::array<VId, 4> vo{};
+          get_wave(o.val_id, vo);
+          const bool pre_round = !is_exact_bf16_for_fp8(o.val_id);
+          VId q256 = v_f32_quad_pack_to_fp8_all(blk, vo[0], vo[1], vo[2], vo[3], pre_round);
+          blk.st_tnsr(spec_.num_inputs + oi, kTile0.full_lo, q256,
+                      static_cast<uint16_t>(st_sw::kPack | st_sw::kPack16To8), Pred::always());
+        }
+      }
       for (uint32_t t = 0; t < n_tiles; ++t) {
         const TileCoords& tc = (t == 0u) ? kTile0 : kTile1;
         const SReg c_tile = (t == 0u) ? c_reg : kSC1;
@@ -977,10 +1018,12 @@ class CodegenVliwCompiler {
         for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
           const auto& o = outputs[oi];
           if (o.is_row_scalar) continue;
+          if (full_256_fp8 && n_tiles == 2u && o.dtype == DType::FP8_143) continue;
           std::array<VId, 4> vo{};
           get_wave(o.val_id, vo);
+          const bool pre_round = (o.dtype == DType::FP8_143) ? !is_exact_bf16_for_fp8(o.val_id) : true;
           emit_vec_store_ssa(blk, oi, o.dtype, tc, vo[2u * t], vo[2u * t + 1u],
-                             c_tile, pred, fp8_partial_set);
+                             c_tile, pred, fp8_partial_set, pre_round);
         }
       }
     }
@@ -1019,7 +1062,32 @@ class CodegenVliwCompiler {
 
     init_tile_coord_invariants(kTile0, cn, row_loop.counter);
     const bool use_2x = should_unroll_2x(needed_, /*max_stage=*/0u);
-    if (use_2x) {
+    bool has_fp8_out = false;
+    for (const auto& o : spec_.ir.outputs) {
+      if (!o.is_row_scalar && o.dtype == DType::FP8_143) {
+        has_fp8_out = true;
+        break;
+      }
+    }
+    if (use_2x && has_fp8_out) {
+      init_tile_coord_invariants(kTile1, cn, row_loop.counter);
+      p_.s_sub_i32(kSTmp0, kSCEnd, kSCBegin);
+      p_.s_and_i32_imm(kSTmp0, kSTmp0, 0xffffff00u);
+      p_.s_add_i32(kSC256, kSCBegin, kSTmp0);
+      const AnyLoop col_loop = begin_loop_rri(1u, kSCBegin, kSC256, 256);
+      emit_vec_pass_block(2u, col_loop.counter, kSC256, needed_, 0u, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr,
+                          nullptr, /*full_256_fp8=*/true);
+      end_loop(col_loop);
+      const Label lbl_skip_fp8_tail = p_.create_label();
+      p_.s_cmp_geq_i32(kSpCond, kSC256, kSCEnd);
+      p_.jmpr(lbl_skip_fp8_tail, Pred::sp(kSpCond));
+      const AnyLoop tail_loop = begin_loop_rri(1u, kSC256, kSCEnd, 128);
+      emit_vec_pass_block(1u, tail_loop.counter, kSCEnd, needed_, 0u, cn,
+                          /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr);
+      end_loop(tail_loop);
+      p_.bind(lbl_skip_fp8_tail);
+    } else if (use_2x) {
       init_tile_coord_invariants(kTile1, cn, row_loop.counter);
       const AnyLoop col_loop = begin_loop_rri(1u, kSCBegin, kSCEnd, 256);
       emit_vec_pass_block(2u, col_loop.counter, kSCEnd, needed_, 0u, cn,
@@ -1326,7 +1394,30 @@ class CodegenVliwCompiler {
       init_tile_coord_invariants(kTile0, cn, row_loop.counter);
       persist_.ensure_headroom(16u);
       const bool use_2x = should_unroll_2x(out_need, /*max_stage=*/2u);
-      if (use_2x) {
+      bool has_fp8_out = false;
+      for (const auto& o : outputs) {
+        if (!o.is_row_scalar && o.dtype == DType::FP8_143) {
+          has_fp8_out = true;
+          break;
+        }
+      }
+      if (use_2x && has_fp8_out) {
+        init_tile_coord_invariants(kTile1, cn, row_loop.counter);
+        p_.s_and_i32_imm(kSC256, kSCols, 0xffffff00u);
+        const AnyLoop col_loop = begin_loop_iri(1u, 0, kSC256, 256);
+        emit_vec_pass_block(2u, col_loop.counter, kSC256, out_need, 2u, cn,
+                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr,
+                            vlm_io, /*full_256_fp8=*/true);
+        end_loop(col_loop);
+        const Label lbl_skip_fp8_tail = p_.create_label();
+        p_.s_cmp_geq_i32(kSpCond, kSC256, kSCols);
+        p_.jmpr(lbl_skip_fp8_tail, Pred::sp(kSpCond));
+        const AnyLoop tail_loop = begin_loop_rri(1u, kSC256, kSCols, 128);
+        emit_vec_pass_block(1u, tail_loop.counter, kSCols, out_need, 2u, cn,
+                            /*emit_outputs=*/true, {}, {}, /*masked_tail=*/false, nullptr, vlm_io);
+        end_loop(tail_loop);
+        p_.bind(lbl_skip_fp8_tail);
+      } else if (use_2x) {
         init_tile_coord_invariants(kTile1, cn, row_loop.counter);
         const AnyLoop col_loop = begin_loop_iri(1u, 0, kSCols, 256);
         emit_vec_pass_block(2u, col_loop.counter, kSCols, out_need, 2u, cn,

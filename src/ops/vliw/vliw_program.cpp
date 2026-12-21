@@ -1322,6 +1322,12 @@ void VliwProgram::v_convert_bf16_to_f8(VReg dst, VReg src, bool clip_fp) {
                                clip_fp ? vpu_sw::kClipFp : vpu_sw::kNone),
              dst, {src});
 }
+void VliwProgram::v_convert_bf16_to_f8_all(VReg dst, DReg src, bool clip_fp) {
+  make::check_v(dst); make::check_d(src);
+  emit_vpu_v(make::vpu_convert(OpType::BF16, OpType::F8_143, true, dst.idx, src.idx,
+                               clip_fp ? vpu_sw::kClipFp : vpu_sw::kNone),
+             dst, {src.lo(), src.hi()});
+}
 
 void VliwProgram::v_pack_stride2(OpType dt, VReg dst, VReg src, uint8_t src_group,
                                  bool is_second_half) {

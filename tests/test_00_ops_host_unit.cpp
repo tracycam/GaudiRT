@@ -2745,7 +2745,8 @@ void test_graph_vliw_fusion_planner() {
   }
 
   // (b) SwiGLU (SplitPair, Pointwise) + FP8RowQuant (RowReduce):
-  //     - At R=4, C=512 (pw_cores=16 > rr_cores=4): Parallelism Conservation rejects collapse!
+  //     - At R=4, C=512 (<= 16384): fuses to 1 VLM RowReduce kernel (eliminating HBM roundtrip + barrier)!
+  //     - At R=4, C=32768 (> 16384, pw_cores=24 > rr_cores=4): parallelism cost law rejects collapse!
   //     - At R=24, C=512 (pw_cores=24 == rr_cores=24): fuses to 1 VLM RowReduce kernel!
   {
     const std::vector<TensorDesc> t0_small{
@@ -2762,8 +2763,42 @@ void test_graph_vliw_fusion_planner() {
     std::vector<GraphOpFootprint> fps_small{make_fp(10u, t0_small), make_fp(11u, t1_small)};
     std::vector<GraphEphemeralWindow> eph_small{{kBuf + 0x20000, R * C * 2u, 10u, 12u}};
     auto plans_small = plan_graph_tpc_fusions(ops_small, fps_small, eph_small, vliw_ok);
-    CHECK(plans_small.empty(),
-          "Parallelism conservation blocks Pointwise+RowReduce collapse when rows<24 & cols>128");
+    CHECK(plans_small.size() == 1u && plans_small[0].spec.kind == CodegenKind::RowReduce,
+          "SwiGLU + FP8RowQuant fuses at R=4, C=512 (<= 16384) eliminating launch+barrier+HBM roundtrip");
+
+    constexpr uint32_t CWide = 32768u;
+    const std::vector<TensorDesc> t0_wide{
+        make_td(kBuf, DType::BF16, Access::Read, {2u * CWide, R}),
+        make_td(kBuf + 0x200000, DType::BF16, Access::Write, {CWide, R})};
+    const std::vector<TensorDesc> t1_wide{
+        make_td(kBuf + 0x200000, DType::BF16, Access::Read, {CWide, R}),
+        make_td(kBuf + 0x400000, DType::FP8_143, Access::Write, {CWide, R}),
+        make_td(kBuf + 0x600000, DType::FP32, Access::Write, {64u, R})};
+    std::vector<GraphTpcFusionOp> ops_wide(2);
+    ops_wide[0] = {0u, 10u, make_meta(spec_swiglu, R, CWide, {}), t0_wide, {}, false, true, false, true};
+    ops_wide[1] = {1u, 11u, make_meta(spec_q, R, CWide, {240.0f, 1.0f / 240.0f}), t1_wide,
+                   {SrfArg::f32(240.0f), SrfArg::f32(1.0f / 240.0f)}, false, true, false, true};
+    std::vector<GraphOpFootprint> fps_wide{make_fp(10u, t0_wide), make_fp(11u, t1_wide)};
+    std::vector<GraphEphemeralWindow> eph_wide{{kBuf + 0x200000, R * CWide * 2u, 10u, 12u}};
+    auto plans_wide = plan_graph_tpc_fusions(ops_wide, fps_wide, eph_wide, vliw_ok);
+    CHECK(plans_wide.empty(),
+          "Parallelism cost law still blocks Pointwise+RowReduce collapse when rows<24 & cols>16384");
+
+    // Verify Pow2Ceil / Pow2Inv VLIW codegen + fusion compilation
+    RowReduceBuilder bp2("test_fp8_pow2_quant");
+    {
+      Val x = bp2.input(DType::BF16, Broadcast::Full2D);
+      Val lim = bp2.scalar_f32();
+      Val inv_lim = bp2.scalar_f32();
+      Val amax = bp2.reduce_absmax(x);
+      Val q_sc = bp2.mul(amax, inv_lim);
+      Val raw = bp2.add(q_sc, bp2.mul(bp2.sub(amax, bp2.mul(q_sc, lim)), inv_lim));
+      Val sc = bp2.pow2_ceil(raw);
+      bp2.output_2d(bp2.mul(x, bp2.pow2_inv(sc)), DType::FP8_143);
+      bp2.output_row_scalar(sc, DType::FP32);
+    }
+    const auto spec_pow2 = bp2.build();
+    CHECK(vliw_ok(spec_pow2), "Pow2Ceil/Pow2Inv RowReduce spec compiles directly to Gaudi2 VLIW");
 
     constexpr uint32_t R24 = 24u;
     const std::vector<TensorDesc> t0{
@@ -2937,6 +2972,49 @@ void test_moe_plan_supports_valid_tokens() {
   CHECK(!p_bf16.supports_valid_tokens, "BF16 HybridMme sets supports_valid_tokens=false");
 }
 
+void test_vliw_fp8_all_lanes_and_pack16to8() {
+  using namespace gaudirt::ops::vliw;
+  // Verify bit-for-bit encoding against tpc-clang -march=gaudi2:
+  //   convert.bf16 all_lanes target_type=f8_143 rhne clip_fp %V0, %D0
+  const VpuSlot cvt = make::vpu_convert(OpType::BF16, OpType::F8_143, /*all_lanes=*/true,
+                                        /*dst=*/0u, /*src=*/0u, vpu_sw::kClipFp);
+  const VliwBundle b_cvt = encode_bundle(LoadSlot{}, SpuSlot{}, cvt, StoreSlot{});
+  CHECK(b_cvt.w[0] == 0x6802c000000000fcull, "convert.bf16 all_lanes->f8 w0 matches tpc-clang");
+  CHECK(b_cvt.w[1] == 0x0000000002000800ull, "convert.bf16 all_lanes->f8 w1 matches tpc-clang");
+
+  //   st_tnsr pack PCK_16_TO_8 0x1, %I2, %V0
+  const StoreSlot st = make::st_tnsr(/*tid=*/1u, IReg{2}, VReg{0},
+                                     static_cast<uint16_t>(st_sw::kPack | st_sw::kPack16To8));
+  const VliwBundle b_st = encode_bundle(LoadSlot{}, SpuSlot{}, VpuSlot{}, st);
+  CHECK(b_st.w[2] == 0x60304000007c0000ull, "st_tnsr pack PCK_16_TO_8 w2 matches tpc-clang");
+  CHECK(b_st.w[3] == 0x0000000000005001ull, "st_tnsr pack PCK_16_TO_8 w3 matches tpc-clang");
+
+  // Verify Pow2-scaled BF16 -> FP8_143 compiles strictly more compactly than general FP32 -> FP8_143
+  // (exact-BF16 proof skips 4x v_round_f32_to_e4m3 in the 256-elem loop).
+  RowReduceBuilder b_pow2("test_pow2_fp8");
+  Val x_bf16 = b_pow2.input(DType::BF16, Broadcast::Full2D);
+  Val s_inv = b_pow2.scalar_f32();
+  Val amax = b_pow2.reduce_absmax(x_bf16);
+  Val sc = b_pow2.pow2_ceil(b_pow2.mul(amax, s_inv));
+  Val inv = b_pow2.pow2_inv(sc);
+  b_pow2.output_2d(b_pow2.mul(x_bf16, inv), DType::FP8_143);
+  b_pow2.output_row_scalar(sc, DType::FP32);
+  const auto bin_pow2 = compile_codegen_vliw(b_pow2.build());
+
+  RowReduceBuilder b_gen("test_gen_fp8");
+  Val xg = b_gen.input(DType::BF16, Broadcast::Full2D);
+  Val sg_inv = b_gen.scalar_f32();
+  Val amax_g = b_gen.reduce_absmax(xg);
+  Val sc_g = b_gen.max(b_gen.mul(amax_g, sg_inv), b_gen.constant(1e-12f));
+  b_gen.output_2d(b_gen.div(xg, sc_g), DType::FP8_143);
+  b_gen.output_row_scalar(sc_g, DType::FP32);
+  const auto bin_gen = compile_codegen_vliw(b_gen.build());
+
+  CHECK(!bin_pow2.empty() && !bin_gen.empty(), "FP8 VLIW binaries compiled");
+  CHECK(bin_pow2.size() < bin_gen.size(),
+        "Pow2 exact-BF16 FP8 skips v_round_f32_to_e4m3 and emits smaller code");
+}
+
 }  // namespace
 
 int main() {
@@ -2957,6 +3035,7 @@ int main() {
   test_vliw_vlm_row_caching();
   test_graph_vliw_fusion_planner();
   test_moe_plan_supports_valid_tokens();
+  test_vliw_fp8_all_lanes_and_pack16to8();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");
