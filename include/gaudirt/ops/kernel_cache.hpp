@@ -70,7 +70,7 @@ class KernelCache {
   KernelCache(const KernelCache&) = delete;
   KernelCache& operator=(const KernelCache&) = delete;
 
-  // Load a precompiled AOT kernel (e.g. "norm/rms_norm_bf16" -> <aot_dir>/norm/rms_norm_bf16.o).
+  // Load a precompiled AOT kernel (e.g. "common/embedding_bf16" -> <aot_dir>/common/embedding_bf16.o).
   const TpcKernel& load_aot(const std::string& rel_name);
 
   // Compile (or fetch cached) TPC-C source for Gaudi2 and load onto Device.

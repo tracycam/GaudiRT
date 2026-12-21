@@ -210,7 +210,7 @@ class VliwProgram {
                        bool wr_lg, bool wr_ug, uint32_t lane_mask = 0xffffffffu,
                        bool partial_write = false);
   void v_mov_g(VReg dst, VReg src, uint8_t g_en, uint8_t dg_en,
-               uint32_t lane_mask = 0xffffffffu);
+               uint32_t lane_mask = 0xffffffffu, bool partial_write = false);
   void v_shuffle_f32(VReg dst, VReg src, VReg idx_vec);
 
   // Finalize all jumps/loops (with optional Gaudi2 128-bit pair compression) and

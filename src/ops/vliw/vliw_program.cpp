@@ -1394,8 +1394,9 @@ void VliwProgram::v_mov_dg_single(VReg dst, VReg src, uint8_t src_dg, uint8_t ds
              dst, {src}, lat::kVpuMovDg, partial_write);
 }
 void VliwProgram::v_mov_g(VReg dst, VReg src, uint8_t g_en, uint8_t dg_en,
-                          uint32_t lane_mask) {
-  emit_vpu_v(make::vpu_mov_g(dst, src, g_en, dg_en, lane_mask), dst, {src}, lat::kVpuPerm);
+                          uint32_t lane_mask, bool partial_write) {
+  emit_vpu_v(make::vpu_mov_g(dst, src, g_en, dg_en, lane_mask),
+             dst, {src}, lat::kVpuPerm, partial_write);
 }
 void VliwProgram::v_shuffle_f32(VReg dst, VReg src, VReg idx_vec) {
   emit_vpu_v(make::vpu_shuffle_f32(dst, src, idx_vec), dst, {src, idx_vec}, lat::kVpuPerm);

@@ -120,6 +120,74 @@ VId v_reduce_nolut_min(VliwBlock& b, const ReduceMasks& m, VId src) {
   return v;
 }
 
+namespace {
+
+inline VId pack_combine(VliwBlock& b, PackReduceOp op, VId x, VId y) {
+  if (op == PackReduceOp::Add) return b.v_add_f32(x, y);
+  if (op == PackReduceOp::Min) return b.v_min_f32(x, y);
+  return b.v_max_f32(x, y);
+}
+
+inline VId pack4_reduce_dg(VliwBlock& b, const ReduceMasks& m, PackReduceOp op,
+                           VId s0, VId s1, VId s2, VId s3) {
+  VId a[4] = {s0, s1, s2, s3};
+  for (int i = 0; i < 4; ++i) {
+    a[i] = pack_combine(b, op, a[i], b.v_mov_dg_all(a[i], 1, 0, 3, 2, 3, 3, 3, 3));
+  }
+  for (int i = 0; i < 4; ++i) {
+    a[i] = pack_combine(b, op, a[i], b.v_mov_dg_all(a[i], 2, 3, 0, 1, 3, 3, 3, 3));
+  }
+  // Pack row 0..3 into DG0..DG3 of one vector, then finish intra-DG (16-lane) reduction once!
+  VId p = a[0];
+  p = b.v_mov_dg_all(a[1], 0, 0, 0, 0, 0, 3, 0, 0, 0xffffffffu, vpu_sw::kMovDgAll, p);
+  p = b.v_mov_dg_all(a[2], 0, 0, 0, 0, 0, 0, 3, 0, 0xffffffffu, vpu_sw::kMovDgAll, p);
+  p = b.v_mov_dg_all(a[3], 0, 0, 0, 0, 0, 0, 0, 3, 0xffffffffu, vpu_sw::kMovDgAll, p);
+  p = pack_combine(b, op, p, b.v_mov_g(p, 0x3u, 0xfu));
+  p = pack_combine(b, op, p, b.v_shuffle_f32(p, b.bind_vreg(m.shuf1)));
+  p = pack_combine(b, op, p, b.v_shuffle_f32(p, b.bind_vreg(m.shuf2)));
+  p = pack_combine(b, op, p, b.v_shuffle_f32(p, b.bind_vreg(m.shuf4)));
+  return p;
+}
+
+}  // namespace
+
+VId v_pack4_reduce(VliwBlock& b, const ReduceMasks& m, PackReduceOp op,
+                   VId s0, VId s1, VId s2, VId s3) {
+  if (!m.has_reduce_masks) {
+    throw std::logic_error("v_pack4_reduce: ReduceMasks not initialized for reduction");
+  }
+  return pack4_reduce_dg(b, m, op, s0, s1, s2, s3);
+}
+
+std::array<VId, 4> v_unpack_dg4(VliwBlock& b, VId packed) {
+  return {
+      b.v_mov_dg_all(packed, 0, 0, 0, 0, 3, 3, 3, 3),
+      b.v_mov_dg_all(packed, 1, 1, 1, 1, 3, 3, 3, 3),
+      b.v_mov_dg_all(packed, 2, 2, 2, 2, 3, 3, 3, 3),
+      b.v_mov_dg_all(packed, 3, 3, 3, 3, 3, 3, 3, 3),
+  };
+}
+
+VId v_pack8_reduce(VliwBlock& b, const ReduceMasks& m, PackReduceOp op,
+                   const std::array<VId, 8>& s) {
+  if (!m.has_reduce_masks) {
+    throw std::logic_error("v_pack8_reduce: ReduceMasks not initialized for reduction");
+  }
+  VId p0 = pack4_reduce_dg(b, m, op, s[0], s[1], s[2], s[3]);
+  VId p1 = pack4_reduce_dg(b, m, op, s[4], s[5], s[6], s[7]);
+  // Merge p1's Group 0 (rows 4..7) into Group 1 while preserving p0's Group 0 (rows 0..3).
+  return b.v_mov_g(p1, 0x2u, 0xfu, 0xffffffffu, p0);
+}
+
+std::array<VId, 8> v_unpack_dg8(VliwBlock& b, VId packed) {
+  // Broadcast Group 0 (rows 0..3) into both groups, and Group 1 (rows 4..7) into both groups.
+  VId lo = b.v_mov_g(packed, 0x2u, 0xfu, 0xffffffffu, packed);
+  VId hi = b.v_mov_g(packed, 0x1u, 0xfu, 0xffffffffu, packed);
+  auto r0 = v_unpack_dg4(b, lo);
+  auto r1 = v_unpack_dg4(b, hi);
+  return {r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3]};
+}
+
 // =============================================================================
 // Exact 0-LUT Pure-VPU Single-Vector SSA Math Primitives
 // =============================================================================

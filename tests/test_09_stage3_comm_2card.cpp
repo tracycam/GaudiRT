@@ -377,7 +377,7 @@ void run_test1b_cross_device_handle_guards(const Device& dev0, const Device& dev
   }
 
   // 2. Cross-device TpcKernel guards: Eager Stream::tpc, Capture Stream::tpc, & Graph::compile(dev1)
-  const TpcKernel& kern_dev0 = cache0.load_aot("norm/rms_norm_bf16");
+  const TpcKernel& kern_dev0 = cache0.load_aot("common/embedding_bf16");
   (void)cache1;
   const std::vector<TensorDesc> dummy_tds = {
       TensorDesc::read(d0_x.addr(), DType::BF16, {H, T, 1u, 1u, 1u}),

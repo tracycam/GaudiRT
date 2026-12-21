@@ -24,6 +24,20 @@ static inline float64 rope_shuf_g8(float64 x, uchar256 mask) {
   return v_f32_mov_group_b(s1, 0xffffffff, ROPE_SW_G1, s0);
 }
 
+static inline float128 rope_prep_cs(tensor freqs_cos_sin, int c, int pos, int rem,
+                                    uint64 odd, uchar256 swap_idx, int inverse) {
+  const float64 cs = (rem >= 64)
+      ? v_f32_ld_tnsr_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin)
+      : v_f32_ld_tnsr_partial_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin, (char)(rem - 1), 0);
+  const float64 cs_sw = rope_shuf_g8(cs, swap_idx);
+  const float64 c_rep = v_f32_sel_eq_u32_b(odd, 0u, cs, cs_sw);
+  const float64 s_rep = v_f32_sel_eq_u32_b(odd, 0u, cs_sw, cs);
+  const float64 s_sgn = (inverse != 0)
+      ? v_f32_sel_eq_u32_b(odd, 0u, s_rep, -s_rep)
+      : v_f32_sel_eq_u32_b(odd, 0u, -s_rep, s_rep);
+  return (float128){c_rep, s_sgn};
+}
+
 void main(tensor x, tensor freqs_cos_sin, tensor positions, tensor out,
           int head_dim, int rope_dim, int num_heads, int num_tokens,
           int max_pos, int inverse, int inplace, int positions_are_i64) {
@@ -41,15 +55,15 @@ void main(tensor x, tensor freqs_cos_sin, tensor positions, tensor out,
   const int r0 = beg[0];
   if (r0 >= r_end) return;
 
-  // Incremental (t, h) tracking eliminates per-head integer division and caches
-  // positions[t] + up to 2 chunks (rope_dim <= 128) of shuffled cos/sin once per token.
+  // Incremental (t, h) tracking eliminates per-head integer division and hoists
+  // positions[t] + cos/sin into pure VRFs (zero VLM array spills!) for rope_dim <= 128.
   int t = r0 / num_heads;
   int h = r0 - t * num_heads;
   int cached_t = -1;
   int pos = 0;
   const int hoist_cs = (rope_dim <= 128);
-  float64 c_rep_cache[2] = {0.0f, 0.0f};
-  float64 s_sgn_cache[2] = {0.0f, 0.0f};
+  float128 cs_pair0 = {0.0f, 0.0f};
+  float128 cs_pair1 = {0.0f, 0.0f};
 
   for (int row = r0; row < r_end; ++row) {
     if (t != cached_t) {
@@ -59,17 +73,11 @@ void main(tensor x, tensor freqs_cos_sin, tensor positions, tensor out,
           : s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, positions));
       pos = s_i32_max(0, s_i32_min(pos, max_pos - 1));
       if (hoist_cs) {
-        for (int c = 0, ci = 0; c < rope_dim; c += 64, ++ci) {
-          const int rem = s_i32_min(64, rope_dim - c);
-          const float64 cs = (rem >= 64)
-              ? v_f32_ld_tnsr_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin)
-              : v_f32_ld_tnsr_partial_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin, (char)(rem - 1), 0);
-          const float64 cs_sw = rope_shuf_g8(cs, swap_idx);
-          c_rep_cache[ci] = v_f32_sel_eq_u32_b(odd, 0u, cs, cs_sw);
-          const float64 s_rep = v_f32_sel_eq_u32_b(odd, 0u, cs_sw, cs);
-          s_sgn_cache[ci] = (inverse != 0)
-              ? v_f32_sel_eq_u32_b(odd, 0u, s_rep, -s_rep)
-              : v_f32_sel_eq_u32_b(odd, 0u, -s_rep, s_rep);
+        cs_pair0 = rope_prep_cs(freqs_cos_sin, 0, pos, s_i32_min(64, rope_dim),
+                                odd, swap_idx, inverse);
+        if (rope_dim > 64) {
+          cs_pair1 = rope_prep_cs(freqs_cos_sin, 64, pos, rope_dim - 64,
+                                  odd, swap_idx, inverse);
         }
       }
     }
@@ -92,27 +100,15 @@ void main(tensor x, tensor freqs_cos_sin, tensor positions, tensor out,
 
     // Rotate tail [rope_off .. head_dim) in 64-element (32 complex pair) FP32 chunks.
     #pragma clang loop unroll(disable)
-    for (int c = 0, ci = 0; c < rope_dim; c += 64, ++ci) {
+    for (int c = 0; c < rope_dim; c += 64) {
       const int rem = s_i32_min(64, rope_dim - c);
       const char cnt = (char)(rem - 1);
       const bfloat128 xb = v_bf16_ld_tnsr_partial_b((int5){rope_off + c, h, t, 0, 0}, x, cnt, 0);
       const float64 xf = convert_bfloat128_to_float128(xb, SW_LINEAR).v1;
-      float64 c_rep, s_sgn;
-      if (hoist_cs) {
-        c_rep = c_rep_cache[ci];
-        s_sgn = s_sgn_cache[ci];
-      } else {
-        const float64 cs = (rem >= 64)
-            ? v_f32_ld_tnsr_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin)
-            : v_f32_ld_tnsr_partial_b((int5){c, pos, 0, 0, 0}, freqs_cos_sin, cnt, 0);
-        const float64 cs_sw = rope_shuf_g8(cs, swap_idx);
-        c_rep = v_f32_sel_eq_u32_b(odd, 0u, cs, cs_sw);
-        const float64 s_rep = v_f32_sel_eq_u32_b(odd, 0u, cs_sw, cs);
-        s_sgn = (inverse != 0)
-            ? v_f32_sel_eq_u32_b(odd, 0u, s_rep, -s_rep)
-            : v_f32_sel_eq_u32_b(odd, 0u, -s_rep, s_rep);
-      }
-      const float64 yf = v_f32_mac_b(rope_shuf_g8(xf, swap_idx), s_sgn, xf * c_rep, 0);
+      const float128 cp = hoist_cs
+          ? ((c == 0) ? cs_pair0 : cs_pair1)
+          : rope_prep_cs(freqs_cos_sin, c, pos, rem, odd, swap_idx, inverse);
+      const float64 yf = v_f32_mac_b(rope_shuf_g8(xf, swap_idx), cp.v2, xf * cp.v1, 0);
       const bfloat128 yb = convert_float128_to_bfloat128((float128){yf, (float64)0.0f},
                                                          SW_LINEAR | SW_RHNE);
       v_bf16_st_tnsr_partial((int5){rope_off + c, h, t, 0, 0}, out, yb, cnt, 0);

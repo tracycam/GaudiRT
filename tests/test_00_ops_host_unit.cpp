@@ -2020,6 +2020,48 @@ void test_vliw_extended_codegen_and_indexing() {
           "Extended RowReduce (reduce_min/log_softmax/UINT8+INT32 row scalars) emits valid VLIW");
   }
 
+  // 8b-packed. Generic 8-row reg + 4-row VLM SIMD-packed RowReduce (rms_norm, fused_add_rms_norm, rms_norm_gated)
+  {
+    RowReduceBuilder rb_rms("packed_rms_norm");
+    Val x = rb_rms.input(DType::BF16, Broadcast::Full2D);
+    Val w = rb_rms.input(DType::BF16, Broadcast::ColVec);
+    Val eps = rb_rms.scalar_f32();
+    Val woff = rb_rms.scalar_f32();
+    Val inv = rb_rms.rsqrt(rb_rms.add(rb_rms.mul(rb_rms.reduce_sum_sq(x), rb_rms.inv_cols()), eps));
+    rb_rms.output_2d(rb_rms.mul(rb_rms.mul(x, inv), rb_rms.add(w, woff)), DType::BF16);
+    const auto b_rms = compile_codegen_vliw(rb_rms.build());
+    CHECK(!b_rms.empty() && (b_rms.size() % 32u) == 0u,
+          "Packed 8-row/4-row pure-VLIW rms_norm compiles cleanly");
+
+    RowReduceBuilder rb_farn("packed_fused_add_rms_norm");
+    Val fx = rb_farn.input(DType::BF16, Broadcast::Full2D);
+    Val fr = rb_farn.input(DType::BF16, Broadcast::Full2D);
+    Val fw = rb_farn.input(DType::BF16, Broadcast::ColVec);
+    Val feps = rb_farn.scalar_f32();
+    Val fwoff = rb_farn.scalar_f32();
+    Val fsum = rb_farn.cast(rb_farn.add(fx, fr), DType::BF16);
+    Val finv = rb_farn.rsqrt(
+        rb_farn.add(rb_farn.mul(rb_farn.reduce_sum_sq(fsum), rb_farn.inv_cols()), feps));
+    rb_farn.output_2d(fsum, DType::BF16);
+    rb_farn.output_2d(rb_farn.mul(rb_farn.mul(fsum, finv), rb_farn.add(fw, fwoff)), DType::BF16);
+    const auto b_farn = compile_codegen_vliw(rb_farn.build());
+    CHECK(!b_farn.empty() && (b_farn.size() % 32u) == 0u,
+          "Packed 8-row/4-row pure-VLIW fused_add_rms_norm compiles cleanly");
+
+    RowReduceBuilder rb_gated("packed_rms_norm_gated");
+    Val gx = rb_gated.input(DType::BF16, Broadcast::Full2D);
+    Val gg = rb_gated.input(DType::BF16, Broadcast::Full2D);
+    Val gw = rb_gated.input(DType::BF16, Broadcast::ColVec);
+    Val geps = rb_gated.scalar_f32();
+    Val ginv = rb_gated.rsqrt(
+        rb_gated.add(rb_gated.mul(rb_gated.reduce_sum_sq(gx), rb_gated.inv_cols()), geps));
+    rb_gated.output_2d(rb_gated.mul(rb_gated.mul(rb_gated.mul(gx, ginv), gw), rb_gated.silu(gg)),
+                       DType::BF16);
+    const auto b_gated = compile_codegen_vliw(rb_gated.build());
+    CHECK(!b_gated.empty() && (b_gated.size() % 32u) == 0u,
+          "Packed 8-row/4-row pure-VLIW rms_norm_gated compiles cleanly");
+  }
+
   // 8c. All 6 pure-VLIW indexing & sequence primitives across parameter matrix (including check_oob)
   for (uint32_t epv : {64u, 128u, 256u}) {
     for (bool i64 : {false, true}) {

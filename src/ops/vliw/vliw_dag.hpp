@@ -162,7 +162,8 @@ class VliwBlock {
                       bool wr_lg, bool wr_ug,
                       uint32_t lane_mask = 0xffffffffu,
                       VId prev = {});
-  VId v_mov_g(VId src, uint8_t g_en, uint8_t dg_en, uint32_t lane_mask = 0xffffffffu);
+  VId v_mov_g(VId src, uint8_t g_en, uint8_t dg_en,
+              uint32_t lane_mask = 0xffffffffu, VId prev = {});
   VId v_shuffle_f32(VId src, VId idx_vec);
 
   // Compile, list-schedule, allocate VRFs (with VLM spill fallback), and emit into `prog`.

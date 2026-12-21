@@ -1458,32 +1458,7 @@ void rms_norm(Stream& stream, KernelCache& cache,
         AddrSpan{"out", out, out_desc.byte_span()},
         AddrSpan{"x", x, x_desc.byte_span()}, where);
   }
-  // Keep 4-row/8-row SIMD-packed AOT only where it dominates single-row VLIW (aligned <=5120 or <=256);
-  // all wider/unaligned shapes route directly to pure-VLIW (2.1x faster than 1-row AOT at K=8192).
-  if (cols <= 5120u && ((cols & 127u) == 0u || cols <= 256u)) {
-    const TpcKernel& kern = cache.load_aot("norm/rms_norm_bf16");
-    const uint32_t cl_mult = output_cacheline_row_mult({out_desc});
-    TpcLaunchParams lp{};
-    if (cl_mult == 1u) {
-      lp = make_row_launch(rows, cols <= 128u ? 8u : (cols <= 5120u ? 4u : 1u));
-    } else if (stream.try_require_aligned({out}, 256u)) {
-      lp = make_cacheline_row_launch(rows, {out_desc});
-    } else {
-      lp.grid = {rows, 1u, 1u, 1u, 1u};
-      lp.box = {rows, 1u, 1u, 1u, 1u};
-    }
-    lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
-    const std::vector<TensorDesc> ts{x_desc, g_desc, out_desc};
-    if (stream.is_capturing()) {
-      lp.fusion_meta = make_capture_fusion_meta_f32(
-          get_rms_norm_spec(), ts, rows, cols, {eps, weight_offset});
-    }
-    stream.tpc(kern, ts, lp);
-    return;
-  }
-
   const auto& spec = get_rms_norm_spec();
-
   if (x_contig) {
     launch_row_reduce(
         stream, cache, spec, {x, gamma}, {out}, rows, cols,
@@ -1505,49 +1480,8 @@ void fused_add_rms_norm(Stream& stream, KernelCache& cache,
                         float eps, float weight_offset) {
   check_tpc_dim_i32(rows, "fused_add_rms_norm", "rows");
   check_tpc_dim_i32(cols, "fused_add_rms_norm", "cols");
-  const Access res_access =
-      (same_addr(residual_out, residual) || same_addr(residual_out, x)) ? Access::ReadWrite
-                                                                        : Access::Write;
-  const Access norm_access =
-      (same_addr(norm_out, x) || same_addr(norm_out, residual)) ? Access::ReadWrite
-                                                                : Access::Write;
-
-  // Keep 4-row SIMD-packed AOT only where it dominates single-row VLIW (aligned <=5120);
-  // all wider/unaligned shapes route directly to pure-VLIW (2.4x faster than 1-row AOT at K=8192).
-  if (cols <= 5120u && (cols & 127u) == 0u) {
-    const TpcKernel& kern = cache.load_aot("norm/fused_add_rms_norm_bf16");
-    const TensorDesc res_out_desc =
-        TensorDesc::contiguous(residual_out, DType::BF16, res_access, {cols, rows});
-    const TensorDesc norm_out_desc =
-        TensorDesc::contiguous(norm_out, DType::BF16, norm_access, {cols, rows});
-    const uint32_t cl_mult = output_cacheline_row_mult({res_out_desc, norm_out_desc});
-    TpcLaunchParams lp{};
-    if (cl_mult == 1u) {
-      lp = make_row_launch(rows, cols <= 5120u ? 4u : 1u);
-    } else if (stream.try_require_aligned({residual_out, norm_out}, 256u)) {
-      lp = make_cacheline_row_launch(rows, {res_out_desc, norm_out_desc});
-    } else {
-      lp.grid = {rows, 1u, 1u, 1u, 1u};
-      lp.box = {rows, 1u, 1u, 1u, 1u};
-    }
-    lp.srfs = {SrfArg::f32(eps), SrfArg::f32(weight_offset)};
-    const std::vector<TensorDesc> ts{
-        TensorDesc::read(x, DType::BF16, {cols, rows}),
-        TensorDesc::read(residual, DType::BF16, {cols, rows}),
-        TensorDesc::read(gamma, DType::BF16, {cols}),
-        res_out_desc,
-        norm_out_desc};
-    if (stream.is_capturing()) {
-      lp.fusion_meta = make_capture_fusion_meta_f32(
-          get_fused_add_rms_norm_spec(), ts, rows, cols, {eps, weight_offset});
-    }
-    stream.tpc(kern, ts, lp);
-    return;
-  }
-
-  // Exact contract parity with AOT: explicitly round sum to BF16 before sum_sq and norm!
+  // Exact BF16 residual boundary contract: round sum to BF16 before sum_sq and norm.
   const auto& spec = get_fused_add_rms_norm_spec();
-
   launch_row_reduce(
       stream, cache, spec, {x, residual, gamma}, {residual_out, norm_out}, rows, cols,
       {SrfArg::f32(eps), SrfArg::f32(weight_offset)});

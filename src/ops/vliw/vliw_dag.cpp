@@ -784,14 +784,20 @@ VId VliwBlock::v_mov_dg_single(VId src, uint8_t src_dg, uint8_t dst_dg,
   return dst;
 }
 
-VId VliwBlock::v_mov_g(VId src, uint8_t g_en, uint8_t dg_en, uint32_t lane_mask) {
+VId VliwBlock::v_mov_g(VId src, uint8_t g_en, uint8_t dg_en, uint32_t lane_mask, VId prev) {
   const uint32_t op_idx = static_cast<uint32_t>(ops_.size());
   VId dst = new_vid(op_idx);
   DagOp op{};
   op.kind = OpKind::VMovG; op.slot = PrefSlot::Vpu;
-  op.num_vsrcs = 1u; op.vsrc[0] = src; op.dst = dst;
+  op.dst = dst;
   op.u8_a = g_en; op.u8_b = dg_en;
   op.u32_a = lane_mask; op.has_imm = true; op.imm = lane_mask;
+  if (prev.valid()) {
+    op.num_vsrcs = 2u; op.vsrc[0] = prev; op.vsrc[1] = src;
+    op.in_place_src = 0; op.partial_write = true;
+  } else {
+    op.num_vsrcs = 1u; op.vsrc[0] = src;
+  }
   op.lat_vpu = static_cast<uint8_t>(lat::kVpuPerm); op.lat_alt = static_cast<uint8_t>(lat::kVpuPerm);
   add_op(op);
   return dst;
@@ -1707,7 +1713,8 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
                              op.u32_a, op.partial_write);
         break;
       case OpKind::VMovG:
-        prog.v_mov_g(d0, sr[0], op.u8_a, op.u8_b, op.u32_a);
+        prog.v_mov_g(d0, op.partial_write ? sr[1] : sr[0],
+                     op.u8_a, op.u8_b, op.u32_a, op.partial_write);
         break;
       case OpKind::VShuffleF32:
         prog.v_shuffle_f32(d0, sr[0], sr[1]);

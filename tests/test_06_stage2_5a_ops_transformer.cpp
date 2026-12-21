@@ -2347,7 +2347,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
       fail_msg("2j. SFU-LUT ELF fail-fast guard", "expected exception rejecting SFU LUT kernel");
     }
 
-    const TpcKernel& dummy_k = cache.load_aot("norm/rms_norm_bf16");
+    const TpcKernel& dummy_k = cache.load_aot("common/embedding_bf16");
     auto d_dummy = dev.alloc_hbm(4096);
     TpcLaunchParams bad_lp{};
     bad_lp.grid = {1u, 25u, 1u, 1u, 1u};

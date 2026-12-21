@@ -38,6 +38,17 @@ VId v_reduce_nolut_add(VliwBlock& b, const ReduceMasks& m, VId src);
 VId v_reduce_nolut_max(VliwBlock& b, const ReduceMasks& m, VId src);
 VId v_reduce_nolut_min(VliwBlock& b, const ReduceMasks& m, VId src);
 
+// Exact 0-LUT 4-row & 8-row SIMD-packed horizontal reductions + broadcast unpackers:
+// packs 4 rows into DG0..DG3 (or 8 rows into G0/G1 x DG0..DG3) of ONE 64-lane vector so
+// downstream rsqrt / rcp / exp / pow2 executes 4x or 8x rows in parallel in a single VPU chain!
+enum class PackReduceOp : uint8_t { Add = 0, Max = 1, Min = 2 };
+VId v_pack4_reduce(VliwBlock& b, const ReduceMasks& m, PackReduceOp op,
+                   VId s0, VId s1, VId s2, VId s3);
+std::array<VId, 4> v_unpack_dg4(VliwBlock& b, VId packed);
+VId v_pack8_reduce(VliwBlock& b, const ReduceMasks& m, PackReduceOp op,
+                   const std::array<VId, 8>& s);
+std::array<VId, 8> v_unpack_dg8(VliwBlock& b, VId packed);
+
 // Exact 0-LUT single-vector SSA VPU math primitives.
 VId v_exp_f32_safe(VliwBlock& b, VId x);
 VId v_log_f32_safe(VliwBlock& b, VId x);
