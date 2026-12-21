@@ -165,6 +165,8 @@ struct MoePlan {
   uint32_t h_pad = 0;         // hidden_dim rounded up to multiple of 64
   uint32_t scratch_elems = 0; // INT32 elements for grouping/routing scratch
   bool uses_slm_grouping = false;
+  uint32_t vpu_up_split_k_max = 1;    // Max SRAM K-split slices for MXFP4 VpuStreaming Gate+Up
+  uint32_t vpu_down_split_k_max = 1;  // Max SRAM K-split slices for MXFP4 VpuStreaming Down
 
   // HybridMme schedule parameters (0 in VpuStreaming mode)
   uint32_t mme_cap = 0;           // Per-tile MME row height tile_m (overflow runs on 24xTPC VPU if !mme_zero_overflow)

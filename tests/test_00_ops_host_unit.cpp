@@ -2991,6 +2991,18 @@ void test_moe_plan_supports_valid_tokens() {
   const MoePlan p_dec = MoePlan::plan(cfg);
   CHECK(p_dec.resolved_mode == MoeExecMode::VpuStreaming, "T=1 MXFP4 selects VpuStreaming");
   CHECK(p_dec.layout.vpu_gu_f32_off > 0u, "T=1 MXFP4 I=2304 enables split Gate+Up SRAM buffer");
+  CHECK(p_dec.vpu_up_split_k_max == 4u && p_dec.vpu_down_split_k_max == 4u,
+        "T=1 MXFP4 SRAM enables up/down Split-K up to 4");
+  {
+    const MoePlan p_hbm = MoePlan::plan(cfg, 0u);
+    CHECK(p_hbm.vpu_up_split_k_max == 1u && p_hbm.vpu_down_split_k_max == 1u,
+          "0-byte SRAM disables VPU Split-K cleanly");
+    MoeConfig cfg_h768 = cfg;
+    cfg_h768.hidden_dim = 768u;
+    const MoePlan p_h768 = MoePlan::plan(cfg_h768);
+    CHECK(p_h768.vpu_up_split_k_max == 4u && p_h768.vpu_down_split_k_max == 1u,
+          "H % 512 != 0 keeps Down Split-K at 1 while preserving Up Split-K");
+  }
   CHECK(!p_dec.supports_valid_tokens, "VpuStreaming sets supports_valid_tokens=false");
 
   // 2. Prefill T=1024 MXFP4 -> zero-overflow HybridMme, supports_valid_tokens=true

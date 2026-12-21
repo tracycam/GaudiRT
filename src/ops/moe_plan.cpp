@@ -284,6 +284,8 @@ struct VpuLayoutResult {
   MoeWorkspaceLayout layout{};
   uint32_t scratch_elems = 0;
   bool uses_slm = false;
+  uint32_t up_split_k_max = 1;
+  uint32_t down_split_k_max = 1;
 };
 
 VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
@@ -347,23 +349,53 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
   res.layout.group_scratch_off = place_pre(static_cast<size_t>(res.scratch_elems) * sizeof(int32_t));
 
   res.layout.pair_out_off = region_c_base;
-  const size_t post_end = region_c_base + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+  const size_t single_pair_out_bytes = static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
+  size_t post_end = region_c_base + single_pair_out_bytes;
 
   // MXFP4 split Gate+Up SRAM staging (lifetime-disjoint from logits/scratch and pair_out):
-  // doubles small-batch core parallelism and unlocks 512-col coalescing for all I % 256 == 0.
+  // enables 100% L1D-coalesced 512-col reads for all I % 256 == 0 and adaptive SRAM Split-K
+  // (up to 4 slices when fits in SRAM) to eliminate 24-core wave tail underutilization.
   size_t gu_end = 0u;
+  uint32_t up_sk_max = 1u;
+  uint32_t dn_sk_max = 1u;
   if (is_mxfp4 && (cfg.inter_dim % 256u) == 0u && cfg.inter_dim >= 256u) {
-    const size_t cand_gu_end =
-        x_live_end + static_cast<size_t>(max_pairs) * (2u * cfg.inter_dim) * sizeof(float);
+    const size_t single_gu_bytes =
+        static_cast<size_t>(max_pairs) * (2u * cfg.inter_dim) * sizeof(float);
+    const size_t cand_gu_end = x_live_end + single_gu_bytes;
     const size_t cand_total = align_up(std::max({pre_cur, cand_gu_end, post_end}), kAlign);
     const size_t base_total = align_up(std::max(pre_cur, post_end), kAlign);
     if (sram_capacity_bytes == 0u || cand_total <= sram_capacity_bytes ||
         cand_total <= base_total) {
       res.layout.vpu_gu_f32_off = x_live_end;
       gu_end = cand_gu_end;
+      if (sram_capacity_bytes > 0u && cfg.hidden_dim >= 512u) {
+        for (uint32_t s = 4u; s >= 2u; --s) {
+          const size_t sk_gu_end = x_live_end + static_cast<size_t>(s) * single_gu_bytes;
+          const size_t sk_total = align_up(std::max({pre_cur, sk_gu_end, post_end}), kAlign);
+          if (sk_total <= sram_capacity_bytes) {
+            up_sk_max = s;
+            gu_end = sk_gu_end;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (is_mxfp4 && sram_capacity_bytes > 0u &&
+      (cfg.hidden_dim % 512u) == 0u && cfg.hidden_dim >= 512u && cfg.inter_dim >= 512u) {
+    for (uint32_t s = 4u; s >= 2u; --s) {
+      const size_t sk_post_end = region_c_base + static_cast<size_t>(s) * single_pair_out_bytes;
+      const size_t sk_total = align_up(std::max({pre_cur, gu_end, sk_post_end}), kAlign);
+      if (sk_total <= sram_capacity_bytes) {
+        dn_sk_max = s;
+        post_end = sk_post_end;
+        break;
+      }
     }
   }
 
+  res.up_split_k_max = up_sk_max;
+  res.down_split_k_max = dn_sk_max;
   res.layout.total_bytes = align_up(std::max({pre_cur, gu_end, post_end}), kAlign);
   return res;
 }
@@ -930,6 +962,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
         cfg, local_e, raw_pairs, max_pairs, max_groups, i_pad, h_pad, sram_capacity_bytes);
     p.scratch_elems = vpu.scratch_elems;
     p.uses_slm_grouping = vpu.uses_slm;
+    p.vpu_up_split_k_max = vpu.up_split_k_max;
+    p.vpu_down_split_k_max = vpu.down_split_k_max;
     p.layout = vpu.layout;
     p.workspace_bytes = p.layout.total_bytes;
     p.fits_in_sram = (p.workspace_bytes <= sram_capacity_bytes);

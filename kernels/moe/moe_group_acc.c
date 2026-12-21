@@ -8,10 +8,40 @@
 //   1: in-place additive out_buf += sum(pair_out) (residual == out OR HybridMme overflow merge);
 //      tokens with zero valid pair_map entries skip touching out_buf completely.
 //   2: separate residual out_buf = res_buf + sum(pair_out)
-void main(tensor pair_out, tensor pair_map, tensor res_buf, tensor out_buf,
-          int h_blocks_per_tile, int res_mode, int top_k) {
+static inline int moe_acc_choose_split_k(int base_tasks, int k_groups,
+                                         int max_split_k, int num_workers) {
+  if (max_split_k <= 1 || base_tasks <= 0 || k_groups < 16) return 1;
+  int best_s = 1;
+  int best_w = (base_tasks + num_workers - 1) / num_workers;
+  for (int s = 2; s <= max_split_k; ++s) {
+    if (k_groups < (s << 3)) break;
+    const int tot = base_tasks * s;
+    const int w = (tot + num_workers - 1) / num_workers;
+    if (w * best_s < best_w * s) {
+      best_s = s;
+      best_w = w;
+    }
+  }
+  return best_s;
+}
+
+void main(tensor pair_out, tensor pair_map, tensor res_buf, tensor out_buf, tensor group_meta,
+          int h_blocks_per_tile, int res_mode, int top_k,
+          int max_split_k, int valid_inter, int max_pairs, int num_workers) {
   const int hidden = get_dim_size(out_buf, 0);
   const int num_tokens = get_dim_size(out_buf, 1);
+  int split_k = 1;
+  if (max_split_k > 1 && (hidden & 511) == 0 && hidden >= 512) {
+    const int max_groups = get_dim_size(group_meta, 1);
+    const int compact_layout = s_i32_ld_g(gen_addr((int5){62, 0, 0, 0, 0}, group_meta));
+    const int raw_groups = s_i32_ld_g(gen_addr((int5){compact_layout ? 63 : 15, 0, 0, 0, 0},
+                                               group_meta));
+    const int active_groups = s_i32_min(max_groups, raw_groups);
+    if (active_groups > 0) {
+      split_k = moe_acc_choose_split_k(
+          active_groups * (hidden >> 9), valid_inter >> 5, max_split_k, num_workers);
+    }
+  }
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
 
   for (int tok = begin[1]; tok < end[1]; ++tok) {
@@ -66,13 +96,16 @@ void main(tensor pair_out, tensor pair_map, tensor res_buf, tensor out_buf,
             a0 = e0.v1; a1 = e0.v2; a2 = e1.v1; a3 = e1.v2;
 #endif
           }
-          #pragma clang loop unroll_count(2)
-          for (int i = 0; i < n_hit; ++i) {
-            const int r = rows[i];
-            a0 += v_f32_ld_tnsr_b((int5){h0, r, 0, 0, 0}, pair_out);
-            a1 += v_f32_ld_tnsr_b((int5){h0 + 64, r, 0, 0, 0}, pair_out);
-            a2 += v_f32_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, pair_out);
-            a3 += v_f32_ld_tnsr_b((int5){h0 + 192, r, 0, 0, 0}, pair_out);
+          for (int ks = 0; ks < split_k; ++ks) {
+            const int row_off = ks * max_pairs;
+            #pragma clang loop unroll_count(2)
+            for (int i = 0; i < n_hit; ++i) {
+              const int r = rows[i] + row_off;
+              a0 += v_f32_ld_tnsr_b((int5){h0, r, 0, 0, 0}, pair_out);
+              a1 += v_f32_ld_tnsr_b((int5){h0 + 64, r, 0, 0, 0}, pair_out);
+              a2 += v_f32_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, pair_out);
+              a3 += v_f32_ld_tnsr_b((int5){h0 + 192, r, 0, 0, 0}, pair_out);
+            }
           }
 #ifdef MOE_ACC_F32
           v_f32_st_tnsr((int5){h0, tok, 0, 0, 0}, out_buf, a0);

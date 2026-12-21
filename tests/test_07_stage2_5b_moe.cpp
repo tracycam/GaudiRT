@@ -2845,6 +2845,41 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       }
     }
   }
+
+  // 4a-6: Adaptive SRAM Split-K + 2-bucket max_cnt=2 skew (cnt=[3,2,2,1]) + H=768 3D fallback
+  {
+    auto run_sk_case = [&](const char* label, uint32_t T, uint32_t H, uint32_t I,
+                           uint32_t E, uint32_t K, const std::vector<int32_t>& hids,
+                           const std::vector<float>& hws) {
+      XorShift64 r(0x517Bu ^ H ^ I);
+      std::vector<uint16_t> hx(static_cast<size_t>(T) * H);
+      for (auto& v : hx) v = f32_to_bf16(r.uniform(0.6f));
+      std::vector<uint8_t> hw13(static_cast<size_t>(I) * H * E);
+      std::vector<uint8_t> hsc13(static_cast<size_t>(2u * I) * (H / 32u) * E);
+      std::vector<uint8_t> hw2(static_cast<size_t>(H / 2u) * I * E);
+      std::vector<uint8_t> hsc2(static_cast<size_t>(H) * (I / 32u) * E);
+      for (auto& b : hw13) b = static_cast<uint8_t>(r.next() & 0xFFu);
+      for (auto& b : hw2)  b = static_cast<uint8_t>(r.next() & 0xFFu);
+      for (auto& b : hsc13) b = static_cast<uint8_t>(117u + (r.next() % 3u));
+      for (auto& b : hsc2)  b = static_cast<uint8_t>(117u + (r.next() % 3u));
+      run_exact_mxfp4_check(label, T, H, I, E, K, MoeExecMode::VpuStreaming, DType::BF16,
+                            hx, hids, hws, hw13, hsc13, hw2, hsc2, 0.25, 0.15);
+    };
+    // (a) H=1024, I=512 (both % 512 == 0 -> up_sk_max=4, dn_sk_max=4), skewed counts [3,2,2,1]
+    {
+      const uint32_t T = 5u, K = 2u;
+      std::vector<int32_t> hids = {0, 1,  0, 2,  0, 1,  2, 3,  4, 5};  // e0:3, e1:2, e2:2, e3:1, e4:1, e5:1
+      std::vector<float> hws(T * K, 0.5f);
+      run_sk_case("4a-6a. MXFP4 Split-K + 2-bucket skew (3,2,2,1)", T, 1024u, 512u, 8u, K, hids, hws);
+    }
+    // (b) H=768 (H % 512 != 0 -> 3D Down fallback, Split-K=1), I=512 (Up Split-K=4)
+    {
+      const uint32_t T = 4u, K = 2u;
+      std::vector<int32_t> hids = {0, 1,  0, 2,  1, 2,  3, 0};  // e0:3, e1:2, e2:2, e3:1
+      std::vector<float> hws(T * K, 0.5f);
+      run_sk_case("4a-6b. MXFP4 H=768 3D-Down + Up-Split-K skew", T, 768u, 512u, 6u, K, hids, hws);
+    }
+  }
 }
 
 }  // namespace

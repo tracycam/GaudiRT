@@ -87,35 +87,84 @@ void main(tensor topk_ids, tensor scratch, tensor group_meta, tensor pair_map,
     int g = 0;
     if (layout_mode) {
       int row_base = 0;
-      for (int le = 0; le < local_experts; ++le) {
-        int cur = head[le];
-        while (cur >= 0 && g < max_groups) {
-          int cnt = 0;
-          int5 gm_t = {4, g, 0, 0, 0};
-          int5 gm_s = {20, g, 0, 0, 0};
-          while (cur >= 0 && cnt < max_cnt) {
-            const int node = nodes[cur];
-            const int sl = node & 63;
-            const int tk = (node >> 6) & 2047;
-            int __global__* pt = gen_addr(gm_t, group_meta);
-            int __global__* ps = gen_addr(gm_s, group_meta);
-            int __global__* pp = gen_addr((int5){sl, tk, 0, 0, 0}, pair_map);
-            s_i32_st_g(pt, tk);
-            s_i32_st_g(ps, sl);
-            s_i32_st_g(pp, row_base + cnt);
-            gm_t[0] += 1;
-            gm_s[0] += 1;
-            cnt += 1;
-            cur = (node >> 17) - 1;
+      if (max_cnt == 2) {
+        // Two-pass deterministic emit: full cnt==2 groups first, then cnt==1 groups.
+        // Paired with g-outer cyclic scheduling across 24 cores, this guarantees exact
+        // min-max work balance for any routing skew with zero gcd(24, G) hotspot pinning.
+        int single_e[SLM_MAX_EXPERTS];
+        int single_node[SLM_MAX_EXPERTS];
+        int n_single = 0;
+        for (int le = 0; le < local_experts; ++le) {
+          int cur = head[le];
+          while (cur >= 0 && g < max_groups) {
+            const int n0 = nodes[cur];
+            const int next0 = (n0 >> 17) - 1;
+            if (next0 < 0) {
+              single_e[n_single] = le;
+              single_node[n_single] = n0;
+              n_single += 1;
+              break;
+            }
+            const int n1 = nodes[next0];
+            const int sl0 = n0 & 63, tk0 = (n0 >> 6) & 2047;
+            const int sl1 = n1 & 63, tk1 = (n1 >> 6) & 2047;
+            s_i32_st_g(gen_addr((int5){4, g, 0, 0, 0}, group_meta), tk0);
+            s_i32_st_g(gen_addr((int5){5, g, 0, 0, 0}, group_meta), tk1);
+            s_i32_st_g(gen_addr((int5){20, g, 0, 0, 0}, group_meta), sl0);
+            s_i32_st_g(gen_addr((int5){21, g, 0, 0, 0}, group_meta), sl1);
+            s_i32_st_g(gen_addr((int5){sl0, tk0, 0, 0, 0}, pair_map), row_base);
+            s_i32_st_g(gen_addr((int5){sl1, tk1, 0, 0, 0}, pair_map), row_base + 1);
+            s_i32_st_g(gen_addr((int5){0, g, 0, 0, 0}, group_meta), le);
+            s_i32_st_g(gen_addr((int5){1, g, 0, 0, 0}, group_meta), 2);
+            s_i32_st_g(gen_addr((int5){2, g, 0, 0, 0}, group_meta), row_base);
+            row_base += 2;
+            g += 1;
+            cur = (n1 >> 17) - 1;
           }
-          int __global__* p0 = gen_addr((int5){0, g, 0, 0, 0}, group_meta);
-          int __global__* p1 = gen_addr((int5){1, g, 0, 0, 0}, group_meta);
-          int __global__* p2 = gen_addr((int5){2, g, 0, 0, 0}, group_meta);
-          s_i32_st_g(p0, le);
-          s_i32_st_g(p1, cnt);
-          s_i32_st_g(p2, row_base);
-          row_base += cnt;
+        }
+        for (int i = 0; i < n_single && g < max_groups; ++i) {
+          const int n0 = single_node[i];
+          const int sl0 = n0 & 63, tk0 = (n0 >> 6) & 2047;
+          s_i32_st_g(gen_addr((int5){4, g, 0, 0, 0}, group_meta), tk0);
+          s_i32_st_g(gen_addr((int5){20, g, 0, 0, 0}, group_meta), sl0);
+          s_i32_st_g(gen_addr((int5){sl0, tk0, 0, 0, 0}, pair_map), row_base);
+          s_i32_st_g(gen_addr((int5){0, g, 0, 0, 0}, group_meta), single_e[i]);
+          s_i32_st_g(gen_addr((int5){1, g, 0, 0, 0}, group_meta), 1);
+          s_i32_st_g(gen_addr((int5){2, g, 0, 0, 0}, group_meta), row_base);
+          row_base += 1;
           g += 1;
+        }
+      } else {
+        for (int le = 0; le < local_experts; ++le) {
+          int cur = head[le];
+          while (cur >= 0 && g < max_groups) {
+            int cnt = 0;
+            int5 gm_t = {4, g, 0, 0, 0};
+            int5 gm_s = {20, g, 0, 0, 0};
+            while (cur >= 0 && cnt < max_cnt) {
+              const int node = nodes[cur];
+              const int sl = node & 63;
+              const int tk = (node >> 6) & 2047;
+              int __global__* pt = gen_addr(gm_t, group_meta);
+              int __global__* ps = gen_addr(gm_s, group_meta);
+              int __global__* pp = gen_addr((int5){sl, tk, 0, 0, 0}, pair_map);
+              s_i32_st_g(pt, tk);
+              s_i32_st_g(ps, sl);
+              s_i32_st_g(pp, row_base + cnt);
+              gm_t[0] += 1;
+              gm_s[0] += 1;
+              cnt += 1;
+              cur = (node >> 17) - 1;
+            }
+            int __global__* p0 = gen_addr((int5){0, g, 0, 0, 0}, group_meta);
+            int __global__* p1 = gen_addr((int5){1, g, 0, 0, 0}, group_meta);
+            int __global__* p2 = gen_addr((int5){2, g, 0, 0, 0}, group_meta);
+            s_i32_st_g(p0, le);
+            s_i32_st_g(p1, cnt);
+            s_i32_st_g(p2, row_base);
+            row_base += cnt;
+            g += 1;
+          }
         }
       }
       s_i32_st_g(gen_addr((int5){62, 0, 0, 0, 0}, group_meta), 1);

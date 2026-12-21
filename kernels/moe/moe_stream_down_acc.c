@@ -17,12 +17,16 @@ void main(tensor inter_act,
           tensor inter_scale,
 #endif
           tensor w2, tensor w2_scale, tensor group_meta, tensor topk_weights,
-          tensor pair_out, int valid_inter, int num_workers) {
+          tensor pair_out, int valid_inter, int num_workers
+#if MOE_QUANT_MODE == 2
+          , int max_split_k, int max_pairs
+#endif
+          ) {
   const tensor topk_w = topk_weights;
 #if MOE_QUANT_MODE == 2
-  // w2_scale is always 3D {H, I/32, E} (w2 may be 4D {128, H/256, I, E} when H > 256 && H%256==0).
+  // w2_scale is always 3D {H, I/32, E}; w2 is 4D {128, H/256, I, E} iff H >= 512 && H % 512 == 0.
   const int H = get_dim_size(w2_scale, 0);
-  const int w2_is_4d = (get_dim_size(w2, 0) == 128) && ((H >> 1) > 128);
+  const int w2_is_4d = (get_dim_size(w2, 0) == 128) && ((H & 511) == 0) && (H >= 512);
 #else
   const int H = get_dim_size(w2, 0);
 #endif
@@ -36,8 +40,14 @@ void main(tensor inter_act,
 
   const int n_hb = (H + 255) >> 8;
 #if MOE_QUANT_MODE == 2
-  const int use_512 = w2_is_4d && ((n_hb & 1) == 0) && (active_groups * n_hb > num_workers);
-  const int total_tasks = active_groups * (use_512 ? (n_hb >> 1) : n_hb);
+  const int use_512 = w2_is_4d;
+  const int n_blk = use_512 ? (n_hb >> 1) : n_hb;
+  const int k_groups = valid_inter >> 5;
+  const int split_k = use_512
+      ? tpc_moe_choose_split_k(active_groups * n_blk, k_groups, max_split_k, num_workers)
+      : 1;
+  const int per_g = n_blk * split_k;
+  const int total_tasks = active_groups * per_g;
 #else
   const int total_tasks = active_groups * n_hb;
 #endif
@@ -46,12 +56,27 @@ void main(tensor inter_act,
   const int w_end = beg[0] + sz[0];
 
   for (int wid = beg[0]; wid < w_end; ++wid) {
+#if MOE_QUANT_MODE == 2
+    int g = 0;
+    int rem = wid;
+    while (rem >= per_g) {
+      rem -= per_g;
+      g += 1;
+    }
+    int hb = 0;
+    int ks = rem;
+    while (ks >= split_k) {
+      ks -= split_k;
+      hb += 1;
+    }
+#else
     int hb = 0;
     int g = wid;
     while (g >= active_groups) {
       g -= active_groups;
       hb += 1;
     }
+#endif
 
     for (int task = wid; task < total_tasks; task += num_workers) {
       const int le = s_i32_ld_g(gen_addr((int5){0, g, 0, 0, 0}, group_meta));
@@ -59,6 +84,9 @@ void main(tensor inter_act,
       if (le >= 0 && cnt_total > 0) {
 #if MOE_QUANT_MODE == 2
         const int h0 = use_512 ? (hb << 9) : (hb << 8);
+        const int kg_beg = (ks * k_groups) / split_k;
+        const int kg_end = ((ks + 1) * k_groups) / split_k;
+        const int slice_row_off = ks * max_pairs;
 #else
         const int h0 = hb << 8;
 #endif
@@ -90,52 +118,43 @@ void main(tensor inter_act,
 
 #if MOE_QUANT_MODE == 2
           if (use_512) {
+            const int out_r0 = rows[0] + slice_row_off;
             if (cnt == 1) {
-              tpc_moe_512_t d = tpc_mxfp4_proj1x512_cnt1(
-                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], 0);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[0], 256, rws[0], d.lo.v0, d.lo.v1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[0], 256, rws[0], d.hi.v0, d.hi.v1);
+              tpc_moe_512_t d = tpc_mxfp4_proj1x512_cnt1_krange(
+                  inter_act, inter_scale, w2, w2_scale, le, h0, kg_beg, kg_end, rows[0], 0);
+              tpc_moe_down_scale_store256(pair_out, h0,       out_r0, 256, rws[0], d.lo.v0, d.lo.v1);
+              tpc_moe_down_scale_store256(pair_out, h0 + 256, out_r0, 256, rws[0], d.hi.v0, d.hi.v1);
             } else {
-              tpc_moe_512x2_t d = tpc_mxfp4_proj1x512_cnt2(
-                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], 0);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[0], 256, rws[0], d.lo.t0_0, d.lo.t0_1);
-              tpc_moe_down_scale_store256(pair_out, h0,       rows[1], 256, rws[1], d.lo.t1_0, d.lo.t1_1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[0], 256, rws[0], d.hi.t0_0, d.hi.t0_1);
-              tpc_moe_down_scale_store256(pair_out, h0 + 256, rows[1], 256, rws[1], d.hi.t1_0, d.hi.t1_1);
+              const int out_r1 = rows[1] + slice_row_off;
+              tpc_moe_512x2_t d = tpc_mxfp4_proj1x512_cnt2_krange(
+                  inter_act, inter_scale, w2, w2_scale, le, h0, kg_beg, kg_end, rows[0], rows[1], 0);
+              tpc_moe_down_scale_store256(pair_out, h0,       out_r0, 256, rws[0], d.lo.t0_0, d.lo.t0_1);
+              tpc_moe_down_scale_store256(pair_out, h0,       out_r1, 256, rws[1], d.lo.t1_0, d.lo.t1_1);
+              tpc_moe_down_scale_store256(pair_out, h0 + 256, out_r0, 256, rws[0], d.hi.t0_0, d.hi.t0_1);
+              tpc_moe_down_scale_store256(pair_out, h0 + 256, out_r1, 256, rws[1], d.hi.t1_0, d.hi.t1_1);
             }
           } else {
-          const int fast_h256 = (valid_h == 256) && w2_is_4d;
+            #pragma clang loop unroll(disable)
+            for (int m = 0; m < cnt; ++m) {
+              tpc_moe_256_t d = tpc_mxfp4_proj1x256_3d_cnt1(
+                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[m], 0);
+              tpc_moe_down_scale_store256(pair_out, h0, rows[m], valid_h, rws[m], d.v0, d.v1);
+            }
+          }
 #else
           const int fast_h256 = (valid_h == 256);
-#endif
           if (fast_h256 && cnt == 1) {
-#if MOE_QUANT_MODE == 2
-            tpc_moe_256_t d = tpc_mxfp4_proj1x256_cnt1(
-                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], 0);
-#else
             tpc_moe_256_t d = tpc_moe_proj1x256_cnt1(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0]);
-#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.v0, d.v1);
           } else if (fast_h256 && cnt == 2) {
-#if MOE_QUANT_MODE == 2
-            tpc_moe_256x2_t d = tpc_mxfp4_proj1x256_cnt2(
-                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], 0);
-#else
             tpc_moe_256x2_t d = tpc_moe_proj1x256_cnt2(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1]);
-#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.t0_0, d.t0_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[1], 256, rws[1], d.t1_0, d.t1_1);
           } else if (fast_h256) {
-#if MOE_QUANT_MODE == 2
-            tpc_moe_256x4_t d = tpc_mxfp4_proj1x256_cnt4(
-                inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter,
-                rows[0], rows[1], rows[2], rows[3], 0);
-#else
             tpc_moe_256x4_t d = tpc_moe_proj1x256_cnt4(
                 inter_act, w2, w2_scale, le, h0, valid_inter, rows[0], rows[1], rows[2], rows[3]);
-#endif
             tpc_moe_down_scale_store256(pair_out, h0, rows[0], 256, rws[0], d.t0_0, d.t0_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[1], 256, rws[1], d.t1_0, d.t1_1);
             tpc_moe_down_scale_store256(pair_out, h0, rows[2], 256, rws[2], d.t2_0, d.t2_1);
@@ -145,27 +164,32 @@ void main(tensor inter_act,
           } else {
             #pragma clang loop unroll(disable)
             for (int m = 0; m < cnt; ++m) {
-#if MOE_QUANT_MODE == 2
-              tpc_moe_256_t d = tpc_mxfp4_proj1x256_3d_cnt1(
-                  inter_act, inter_scale, w2, w2_scale, le, h0, valid_inter, rows[m], 0);
-#else
               tpc_moe_256_t d = tpc_moe_proj1x256_tail_cnt1(
                   inter_act, w2, w2_scale, le, h0, valid_h, valid_inter, rows[m]);
-#endif
               tpc_moe_down_scale_store256(pair_out, h0, rows[m], valid_h, rws[m], d.v0, d.v1);
             }
-          }
-#if MOE_QUANT_MODE == 2
           }
 #endif
         }
       }
 
+#if MOE_QUANT_MODE == 2
+      ks += num_workers;
+      while (ks >= split_k) {
+        ks -= split_k;
+        hb += 1;
+        if (hb >= n_blk) {
+          hb -= n_blk;
+          g += 1;
+        }
+      }
+#else
       g += num_workers;
       while (g >= active_groups) {
         g -= active_groups;
         hb += 1;
       }
+#endif
     }
   }
 }

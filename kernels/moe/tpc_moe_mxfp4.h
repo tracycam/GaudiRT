@@ -479,72 +479,196 @@ typedef struct {
   tpc_moe_256x2_t hi;
 } tpc_moe_512x2_t;
 
-// 1 x 512-col projection for cnt == 1: lockstep (nb0, nb1) sharing 1 activation load per k.
-// 24 VRFs live -> 0 spills, 100% L1D hit on nb1, 6 VPU ops / 256B HBM cache line!
-static inline tpc_moe_512_t tpc_mxfp4_proj1x512_cnt1(
+// Exact integer wave-optimal Split-K selector: picks smallest s in [1..max_split_k]
+// minimizing effective wave time ceil(base_tasks * s / W) / s with >= 8 k_groups/slice.
+static inline int tpc_moe_choose_split_k(int base_tasks, int k_groups,
+                                         int max_split_k, int num_workers) {
+  if (max_split_k <= 1 || base_tasks <= 0 || k_groups < 16) return 1;
+  int best_s = 1;
+  int best_w = (base_tasks + num_workers - 1) / num_workers;
+  for (int s = 2; s <= max_split_k; ++s) {
+    if (k_groups < (s << 3)) break;
+    const int tot = base_tasks * s;
+    const int w = (tot + num_workers - 1) / num_workers;
+    if (w * best_s < best_w * s) {
+      best_s = s;
+      best_w = w;
+    }
+  }
+  return best_s;
+}
+
+// Zero-sel_eq.u32, 100% exact OCP E8M0 [0..255] split unpack with folded scalar exp (c1_v, c2_v):
+//   c1 = 64 + ex1 in [2..127], c2 = 63 + ex2 in [1..126] -> a+c1 in [2..254], b+c2 in [1..253]
+//   (strictly normal FP32 for all u in [0..254], zero DAZ, zero intermediate overflow!).
+//   For u == 255: e1 = 255 (+Inf), e2 = 0 (0.0f) -> (g * 0.0f) * (+Inf) == qNaN in hardware!
+#define TPC_MXFP4_UNPACK_E8M0_FOLDED(sraw, c1_v, c2_v,                                             \
+                                     p1_e0, p1_o0, p1_e1, p1_o1, p2_e0, p2_o0, p2_e1, p2_o1)       \
+  do {                                                                                             \
+    const uchar256 _a8 = (sraw) >> (uchar256)1;                                                    \
+    const uchar256 _b8 = (sraw) - _a8;                                                             \
+    const uchar256 _e1 = v_u8_sel_eq_u8_b((sraw), (uchar256)255, (uchar256)255, _a8 + (c1_v));     \
+    const uchar256 _e2 = v_u8_sel_eq_u8_b((sraw), (uchar256)255, (uchar256)0,   _b8 + (c2_v));     \
+    const ushort256 _u1 = convert_uchar256_to_ushort256(_e1, 0);                                   \
+    const ushort256 _u2 = convert_uchar256_to_ushort256(_e2, 0);                                   \
+    const uint128 _1e = convert_ushort128_to_uint128(_u1.v1, 0);                                   \
+    const uint128 _1o = convert_ushort128_to_uint128(_u1.v2, 0);                                   \
+    const uint128 _2e = convert_ushort128_to_uint128(_u2.v1, 0);                                   \
+    const uint128 _2o = convert_ushort128_to_uint128(_u2.v2, 0);                                   \
+    (p1_e0) = (float64)(_1e.v1 << 23);                                                             \
+    (p1_o0) = (float64)(_1o.v1 << 23);                                                             \
+    (p1_e1) = (float64)(_1e.v2 << 23);                                                             \
+    (p1_o1) = (float64)(_1o.v2 << 23);                                                             \
+    (p2_e0) = (float64)(_2e.v1 << 23);                                                             \
+    (p2_o0) = (float64)(_2o.v1 << 23);                                                             \
+    (p2_e1) = (float64)(_2e.v2 << 23);                                                             \
+    (p2_o1) = (float64)(_2o.v2 << 23);                                                             \
+  } while (0)
+
+// Decompose arbitrary FP32 scalar x_scale bits into folded normal exponent offsets (c1, c2)
+// and remainder scalar FP32 bits `rem_bits` (0x3F800000 == 1.0f for all pow2 scales in [2^-124..2^126]).
+typedef struct {
+  unsigned c1;
+  unsigned c2;
+  unsigned rem_bits;
+} tpc_mxfp4_xsc_t;
+
+static inline tpc_mxfp4_xsc_t tpc_mxfp4_decompose_xsc(unsigned xb_u) {
+  tpc_mxfp4_xsc_t r;
+  const unsigned exp_u = (xb_u >> 23) & 0xFFu;
+  if (exp_u == 0u || exp_u == 255u) {
+    r.c1 = 64u;
+    r.c2 = 63u;
+    r.rem_bits = (exp_u == 0u) ? 0u : xb_u;
+    return r;
+  }
+  const int raw_ex = (int)exp_u - 127;
+  const int clamped_ex = s_i32_max(-124, s_i32_min(126, raw_ex));
+  const int ex1 = clamped_ex >> 1;
+  const int ex2 = clamped_ex - ex1;
+  r.c1 = (unsigned)(64 + ex1);
+  r.c2 = (unsigned)(63 + ex2);
+  r.rem_bits = (xb_u & 0x807FFFFFu) | ((unsigned)(127 + (raw_ex - clamped_ex)) << 23);
+  return r;
+}
+
+// 1 x 512-col K-sliced projection for cnt == 1:
+// 3-stage software-pipelined inner loop (ld_tnsr -> or/shuffle -> mac.f8, 0 inner spills)
+// + zero-sel_eq.u32 folded E8M0 unpack.
+// Note: per_row_scale is a compile-time constant (1 for Gate+Up, 0 for Down) so the compiler
+// eliminates the unused branch completely (0 branches inside the kg loop -> 0 branch-drain NOPs!).
+static inline tpc_moe_512_t tpc_mxfp4_proj1x512_cnt1_krange(
     tensor x, tensor x_scale, tensor w, tensor w_scale,
-    int le, int n0, int K, int r0, int per_row_scale) {
+    int le, int n0, int kg_beg, int kg_end, int r0, int per_row_scale) {
   const uchar256 lut = tpc_mxfp4_make_fp8_lut64();
-  const int k_groups = K >> 5;
   float64 tlo0 = (float64)0.0f, tlo1 = (float64)0.0f, tlo2 = (float64)0.0f, tlo3 = (float64)0.0f;
   float64 thi0 = (float64)0.0f, thi1 = (float64)0.0f, thi2 = (float64)0.0f, thi3 = (float64)0.0f;
-  float64 xsc = per_row_scale
-      ? v_f32_ld_g(gen_addr((int5){0, r0, 0, 0, 0}, x_scale))
-      : (float64)0.0f;
+
+  uchar256 c1_v = (uchar256)64;
+  uchar256 c2_v = (uchar256)63;
+  unsigned rem_bits = 0x3F800000u;
+  float64 xsc_rem = (float64)1.0f;
+  float64 xsc = (float64)0.0f;
+  if (per_row_scale) {
+    const unsigned xb_u = s_u32_ld_g(gen_addr((int5){0, r0, 0, 0, 0}, x_scale));
+    const tpc_mxfp4_xsc_t d = tpc_mxfp4_decompose_xsc(xb_u);
+    c1_v = (uchar256)d.c1;
+    c2_v = (uchar256)d.c2;
+    rem_bits = d.rem_bits;
+    xsc_rem = (float64)(*(const float*)&rem_bits);
+  }
 
   const int nb0 = n0 >> 8;
-  int5 wp0 = {0, nb0,     0, le, 0};
-  int5 wp1 = {0, nb0 + 1, 0, le, 0};
-  int5 sp0 = {n0,       0, le, 0, 0};
-  int5 sp1 = {n0 + 256, 0, le, 0, 0};
-  int5 xp  = {0, r0, 0, 0, 0};
+  const int k0 = kg_beg << 5;
+  int5 wp0 = {0, nb0,     k0, le, 0};
+  int5 wp1 = {0, nb0 + 1, k0, le, 0};
+  int5 sp0 = {n0,       kg_beg, le, 0, 0};
+  int5 sp1 = {n0 + 256, kg_beg, le, 0, 0};
+  int5 xp  = {k0, r0, 0, 0, 0};
 
   #pragma clang loop unroll(disable)
-  for (int kg = 0; kg < k_groups; ++kg) {
-    if (!per_row_scale && (kg & 7) == 0) {
+  for (int kg = kg_beg; kg < kg_end; ++kg) {
+    if (!per_row_scale && (kg == kg_beg || (kg & 7) == 0)) {
       xsc = v_f32_ld_g(gen_addr((int5){0, kg >> 3, r0, 0, 0}, x_scale));
     }
     float256 glo = {(float64)0.0f, (float64)0.0f, (float64)0.0f, (float64)0.0f};
     float256 ghi = {(float64)0.0f, (float64)0.0f, (float64)0.0f, (float64)0.0f};
 
-    uchar256 ra0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-    uchar256 ra1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+    uchar256 r0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+    uchar256 r1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
     minifloat256 xa = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
+
+    uchar256 r2 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+    uchar256 r3 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+    minifloat256 xb = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
+
+    minifloat256 w0 = (minifloat256)v_u8_shuffle_b(lut, r0 | (uchar256)0x80, 0, r0 | (uchar256)0x80);
+    minifloat256 w1 = (minifloat256)v_u8_shuffle_b(lut, r1 | (uchar256)0x80, 0, r1 | (uchar256)0x80);
 
     #pragma clang loop unroll(disable)
     for (int j = 0; j < 15; ++j) {
-      const uchar256 rb0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-      const uchar256 rb1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
-      const minifloat256 xb = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
-      TPC_MXFP4_F8_BODY_1X256_CNT1_PAIR(lut, ra0, ra1, xa, xa, glo, ghi);
+      r0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+      r1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+      const uchar256 i2 = r2 | (uchar256)0x80;
+      const uchar256 i3 = r3 | (uchar256)0x80;
+      glo = v_f8_mac_acc32_b(w0, xa, glo, 0);
+      ghi = v_f8_mac_acc32_b(w1, xa, ghi, 0);
+      xa = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
+      const minifloat256 w2 = (minifloat256)v_u8_shuffle_b(lut, i2, 0, i2);
+      const minifloat256 w3 = (minifloat256)v_u8_shuffle_b(lut, i3, 0, i3);
 
-      ra0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-      ra1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
-      xa  = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
-      TPC_MXFP4_F8_BODY_1X256_CNT1_PAIR(lut, rb0, rb1, xb, xb, glo, ghi);
+      r2 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+      r3 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+      const uchar256 i0 = r0 | (uchar256)0x80;
+      const uchar256 i1 = r1 | (uchar256)0x80;
+      glo = v_f8_mac_acc32_b(w2, xb, glo, 0);
+      ghi = v_f8_mac_acc32_b(w3, xb, ghi, 0);
+      xb = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
+      w0 = (minifloat256)v_u8_shuffle_b(lut, i0, 0, i0);
+      w1 = (minifloat256)v_u8_shuffle_b(lut, i1, 0, i1);
     }
-
-    const uchar256 rb0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-    const uchar256 rb1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
-    const minifloat256 xb = TPC_MXFP4_LD_ACT_F8(x, xp); xp[0] += 1;
-    TPC_MXFP4_F8_BODY_1X256_CNT1_PAIR(lut, ra0, ra1, xa, xa, glo, ghi);
 
     const uchar256 sraw0 = v_u8_ld_tnsr_b(sp0, w_scale); sp0[1] += 1;
     const uchar256 sraw1 = v_u8_ld_tnsr_b(sp1, w_scale); sp1[1] += 1;
-    TPC_MXFP4_F8_BODY_1X256_CNT1_PAIR(lut, rb0, rb1, xb, xb, glo, ghi);
+    const uchar256 i2 = r2 | (uchar256)0x80;
+    const uchar256 i3 = r3 | (uchar256)0x80;
+    glo = v_f8_mac_acc32_b(w0, xa, glo, 0);
+    ghi = v_f8_mac_acc32_b(w1, xa, ghi, 0);
+    const minifloat256 w2 = (minifloat256)v_u8_shuffle_b(lut, i2, 0, i2);
+    const minifloat256 w3 = (minifloat256)v_u8_shuffle_b(lut, i3, 0, i3);
+    glo = v_f8_mac_acc32_b(w2, xb, glo, 0);
+    ghi = v_f8_mac_acc32_b(w3, xb, ghi, 0);
 
     float64 p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3;
-    TPC_MXFP4_UNPACK_E8M0_SPLIT(sraw0, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
-    tlo0 = v_f32_mac_b(glo.v1 * p2_0, xsc * p1_0, tlo0, 0);
-    tlo1 = v_f32_mac_b(glo.v2 * p2_1, xsc * p1_1, tlo1, 0);
-    tlo2 = v_f32_mac_b(glo.v3 * p2_2, xsc * p1_2, tlo2, 0);
-    tlo3 = v_f32_mac_b(glo.v4 * p2_3, xsc * p1_3, tlo3, 0);
+    TPC_MXFP4_UNPACK_E8M0_FOLDED(sraw0, c1_v, c2_v, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
+    if (per_row_scale) {
+      tlo0 = v_f32_mac_b(glo.v1 * p2_0, p1_0, tlo0, 0);
+      tlo1 = v_f32_mac_b(glo.v2 * p2_1, p1_1, tlo1, 0);
+      tlo2 = v_f32_mac_b(glo.v3 * p2_2, p1_2, tlo2, 0);
+      tlo3 = v_f32_mac_b(glo.v4 * p2_3, p1_3, tlo3, 0);
+    } else {
+      tlo0 = v_f32_mac_b(glo.v1 * p2_0, xsc * p1_0, tlo0, 0);
+      tlo1 = v_f32_mac_b(glo.v2 * p2_1, xsc * p1_1, tlo1, 0);
+      tlo2 = v_f32_mac_b(glo.v3 * p2_2, xsc * p1_2, tlo2, 0);
+      tlo3 = v_f32_mac_b(glo.v4 * p2_3, xsc * p1_3, tlo3, 0);
+    }
 
-    TPC_MXFP4_UNPACK_E8M0_SPLIT(sraw1, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
-    thi0 = v_f32_mac_b(ghi.v1 * p2_0, xsc * p1_0, thi0, 0);
-    thi1 = v_f32_mac_b(ghi.v2 * p2_1, xsc * p1_1, thi1, 0);
-    thi2 = v_f32_mac_b(ghi.v3 * p2_2, xsc * p1_2, thi2, 0);
-    thi3 = v_f32_mac_b(ghi.v4 * p2_3, xsc * p1_3, thi3, 0);
+    TPC_MXFP4_UNPACK_E8M0_FOLDED(sraw1, c1_v, c2_v, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
+    if (per_row_scale) {
+      thi0 = v_f32_mac_b(ghi.v1 * p2_0, p1_0, thi0, 0);
+      thi1 = v_f32_mac_b(ghi.v2 * p2_1, p1_1, thi1, 0);
+      thi2 = v_f32_mac_b(ghi.v3 * p2_2, p1_2, thi2, 0);
+      thi3 = v_f32_mac_b(ghi.v4 * p2_3, p1_3, thi3, 0);
+    } else {
+      thi0 = v_f32_mac_b(ghi.v1 * p2_0, xsc * p1_0, thi0, 0);
+      thi1 = v_f32_mac_b(ghi.v2 * p2_1, xsc * p1_1, thi1, 0);
+      thi2 = v_f32_mac_b(ghi.v3 * p2_2, xsc * p1_2, thi2, 0);
+      thi3 = v_f32_mac_b(ghi.v4 * p2_3, xsc * p1_3, thi3, 0);
+    }
+  }
+  if (per_row_scale && rem_bits != 0x3F800000u) {
+    tlo0 = tlo0 * xsc_rem; tlo1 = tlo1 * xsc_rem; tlo2 = tlo2 * xsc_rem; tlo3 = tlo3 * xsc_rem;
+    thi0 = thi0 * xsc_rem; thi1 = thi1 * xsc_rem; thi2 = thi2 * xsc_rem; thi3 = thi3 * xsc_rem;
   }
   tpc_moe_512_t out;
   out.lo = tpc_mxfp4_deinterleave_f256((float256){tlo0, tlo1, tlo2, tlo3});
@@ -552,13 +676,21 @@ static inline tpc_moe_512_t tpc_mxfp4_proj1x512_cnt1(
   return out;
 }
 
-// 1 x 512-col projection for cnt == 2: lockstep (nb0, nb1) sharing (x0, x1) per k.
-// Running totals stay in VLM (touched 1x per 32 K-rows); 25 live VRFs in inner loop -> 0 inner spills!
-static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
+static inline tpc_moe_512_t tpc_mxfp4_proj1x512_cnt1(
     tensor x, tensor x_scale, tensor w, tensor w_scale,
-    int le, int n0, int K, int r0, int r1, int per_row_scale) {
+    int le, int n0, int K, int r0, int per_row_scale) {
+  return tpc_mxfp4_proj1x512_cnt1_krange(x, x_scale, w, w_scale, le, n0, 0, K >> 5, r0, per_row_scale);
+}
+
+// 1 x 512-col K-sliced projection for cnt == 2: lockstep (nb0, nb1) sharing (x0, x1) per k.
+// Running totals stay in VLM (touched 1x per 32 K-rows); 25 live VRFs in inner loop -> 0 inner spills!
+// Uses zero-sel_eq.u32 folded E8M0 unpack (c1=64, c2=63, u==255 -> 0.0f*(+Inf)=qNaN) shared by both tokens.
+static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2_krange(
+    tensor x, tensor x_scale, tensor w, tensor w_scale,
+    int le, int n0, int kg_beg, int kg_end, int r0, int r1, int per_row_scale) {
   const uchar256 lut = tpc_mxfp4_make_fp8_lut64();
-  const int k_groups = K >> 5;
+  const uchar256 c1_v = (uchar256)64;
+  const uchar256 c2_v = (uchar256)63;
   float64 tot_lo[8], tot_hi[8];
   for (int i = 0; i < 8; ++i) {
     tot_lo[i] = (float64)0.0f;
@@ -572,15 +704,16 @@ static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
       : (float64)0.0f;
 
   const int nb0 = n0 >> 8;
-  int5 wp0 = {0, nb0,     0, le, 0};
-  int5 wp1 = {0, nb0 + 1, 0, le, 0};
-  int5 sp0 = {n0,       0, le, 0, 0};
-  int5 sp1 = {n0 + 256, 0, le, 0, 0};
-  int5 xp0 = {0, r0, 0, 0, 0}, xp1 = {0, r1, 0, 0, 0};
+  const int k0 = kg_beg << 5;
+  int5 wp0 = {0, nb0,     k0, le, 0};
+  int5 wp1 = {0, nb0 + 1, k0, le, 0};
+  int5 sp0 = {n0,       kg_beg, le, 0, 0};
+  int5 sp1 = {n0 + 256, kg_beg, le, 0, 0};
+  int5 xp0 = {k0, r0, 0, 0, 0}, xp1 = {k0, r1, 0, 0, 0};
 
   #pragma clang loop unroll(disable)
-  for (int kg = 0; kg < k_groups; ++kg) {
-    if (!per_row_scale && (kg & 7) == 0) {
+  for (int kg = kg_beg; kg < kg_end; ++kg) {
+    if (!per_row_scale && (kg == kg_beg || (kg & 7) == 0)) {
       xsc0 = v_f32_ld_g(gen_addr((int5){0, kg >> 3, r0, 0, 0}, x_scale));
       xsc1 = v_f32_ld_g(gen_addr((int5){0, kg >> 3, r1, 0, 0}, x_scale));
     }
@@ -589,42 +722,65 @@ static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
     float256 g0_hi = {(float64)0.0f, (float64)0.0f, (float64)0.0f, (float64)0.0f};
     float256 g1_hi = {(float64)0.0f, (float64)0.0f, (float64)0.0f, (float64)0.0f};
 
-    uchar256 ra0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-    uchar256 ra1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+    uchar256 r0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+    uchar256 r1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
     minifloat256 xa0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
     minifloat256 xa1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
 
+    uchar256 r2 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+    uchar256 r3 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+    minifloat256 xb0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
+    minifloat256 xb1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
+
+    minifloat256 w0 = (minifloat256)v_u8_shuffle_b(lut, r0 | (uchar256)0x80, 0, r0 | (uchar256)0x80);
+    minifloat256 w1 = (minifloat256)v_u8_shuffle_b(lut, r1 | (uchar256)0x80, 0, r1 | (uchar256)0x80);
+
     #pragma clang loop unroll(disable)
     for (int j = 0; j < 15; ++j) {
-      const uchar256 rb0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-      const uchar256 rb1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
-      const minifloat256 xb0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
-      const minifloat256 xb1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
-      TPC_MXFP4_F8_BODY_1X256_CNT2(lut, ra0, xa0, xa1, g0_lo, g1_lo);
-      TPC_MXFP4_F8_BODY_1X256_CNT2(lut, ra1, xa0, xa1, g0_hi, g1_hi);
-
-      ra0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-      ra1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+      r0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+      r1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+      const uchar256 i2 = r2 | (uchar256)0x80;
+      const uchar256 i3 = r3 | (uchar256)0x80;
+      g0_lo = v_f8_mac_acc32_b(w0, xa0, g0_lo, 0);
+      g1_lo = v_f8_mac_acc32_b(w0, xa1, g1_lo, 0);
+      g0_hi = v_f8_mac_acc32_b(w1, xa0, g0_hi, 0);
+      g1_hi = v_f8_mac_acc32_b(w1, xa1, g1_hi, 0);
       xa0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
       xa1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
-      TPC_MXFP4_F8_BODY_1X256_CNT2(lut, rb0, xb0, xb1, g0_lo, g1_lo);
-      TPC_MXFP4_F8_BODY_1X256_CNT2(lut, rb1, xb0, xb1, g0_hi, g1_hi);
-    }
+      const minifloat256 w2 = (minifloat256)v_u8_shuffle_b(lut, i2, 0, i2);
+      const minifloat256 w3 = (minifloat256)v_u8_shuffle_b(lut, i3, 0, i3);
 
-    const uchar256 rb0 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
-    const uchar256 rb1 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
-    const minifloat256 xb0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
-    const minifloat256 xb1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
-    TPC_MXFP4_F8_BODY_1X256_CNT2(lut, ra0, xa0, xa1, g0_lo, g1_lo);
-    TPC_MXFP4_F8_BODY_1X256_CNT2(lut, ra1, xa0, xa1, g0_hi, g1_hi);
+      r2 = TPC_MXFP4_LD_W_U4(w, wp0); wp0[2] += 1;
+      r3 = TPC_MXFP4_LD_W_U4(w, wp1); wp1[2] += 1;
+      const uchar256 i0 = r0 | (uchar256)0x80;
+      const uchar256 i1 = r1 | (uchar256)0x80;
+      g0_lo = v_f8_mac_acc32_b(w2, xb0, g0_lo, 0);
+      g1_lo = v_f8_mac_acc32_b(w2, xb1, g1_lo, 0);
+      g0_hi = v_f8_mac_acc32_b(w3, xb0, g0_hi, 0);
+      g1_hi = v_f8_mac_acc32_b(w3, xb1, g1_hi, 0);
+      xb0 = TPC_MXFP4_LD_ACT_F8(x, xp0); xp0[0] += 1;
+      xb1 = TPC_MXFP4_LD_ACT_F8(x, xp1); xp1[0] += 1;
+      w0 = (minifloat256)v_u8_shuffle_b(lut, i0, 0, i0);
+      w1 = (minifloat256)v_u8_shuffle_b(lut, i1, 0, i1);
+    }
 
     const uchar256 sraw0 = v_u8_ld_tnsr_b(sp0, w_scale); sp0[1] += 1;
     const uchar256 sraw1 = v_u8_ld_tnsr_b(sp1, w_scale); sp1[1] += 1;
-    TPC_MXFP4_F8_BODY_1X256_CNT2(lut, rb0, xb0, xb1, g0_lo, g1_lo);
-    TPC_MXFP4_F8_BODY_1X256_CNT2(lut, rb1, xb0, xb1, g0_hi, g1_hi);
+    const uchar256 i2 = r2 | (uchar256)0x80;
+    const uchar256 i3 = r3 | (uchar256)0x80;
+    g0_lo = v_f8_mac_acc32_b(w0, xa0, g0_lo, 0);
+    g1_lo = v_f8_mac_acc32_b(w0, xa1, g1_lo, 0);
+    g0_hi = v_f8_mac_acc32_b(w1, xa0, g0_hi, 0);
+    g1_hi = v_f8_mac_acc32_b(w1, xa1, g1_hi, 0);
+    const minifloat256 w2 = (minifloat256)v_u8_shuffle_b(lut, i2, 0, i2);
+    const minifloat256 w3 = (minifloat256)v_u8_shuffle_b(lut, i3, 0, i3);
+    g0_lo = v_f8_mac_acc32_b(w2, xb0, g0_lo, 0);
+    g1_lo = v_f8_mac_acc32_b(w2, xb1, g1_lo, 0);
+    g0_hi = v_f8_mac_acc32_b(w3, xb0, g0_hi, 0);
+    g1_hi = v_f8_mac_acc32_b(w3, xb1, g1_hi, 0);
 
     float64 p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3;
-    TPC_MXFP4_UNPACK_E8M0_SPLIT(sraw0, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
+    TPC_MXFP4_UNPACK_E8M0_FOLDED(sraw0, c1_v, c2_v, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
     tot_lo[0] = v_f32_mac_b(g0_lo.v1 * p2_0, xsc0 * p1_0, tot_lo[0], 0);
     tot_lo[1] = v_f32_mac_b(g0_lo.v2 * p2_1, xsc0 * p1_1, tot_lo[1], 0);
     tot_lo[2] = v_f32_mac_b(g0_lo.v3 * p2_2, xsc0 * p1_2, tot_lo[2], 0);
@@ -634,7 +790,7 @@ static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
     tot_lo[6] = v_f32_mac_b(g1_lo.v3 * p2_2, xsc1 * p1_2, tot_lo[6], 0);
     tot_lo[7] = v_f32_mac_b(g1_lo.v4 * p2_3, xsc1 * p1_3, tot_lo[7], 0);
 
-    TPC_MXFP4_UNPACK_E8M0_SPLIT(sraw1, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
+    TPC_MXFP4_UNPACK_E8M0_FOLDED(sraw1, c1_v, c2_v, p1_0, p1_1, p1_2, p1_3, p2_0, p2_1, p2_2, p2_3);
     tot_hi[0] = v_f32_mac_b(g0_hi.v1 * p2_0, xsc0 * p1_0, tot_hi[0], 0);
     tot_hi[1] = v_f32_mac_b(g0_hi.v2 * p2_1, xsc0 * p1_1, tot_hi[1], 0);
     tot_hi[2] = v_f32_mac_b(g0_hi.v3 * p2_2, xsc0 * p1_2, tot_hi[2], 0);
@@ -654,6 +810,12 @@ static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
   res.hi.t0_0 = dhi0.v0; res.hi.t0_1 = dhi0.v1;
   res.hi.t1_0 = dhi1.v0; res.hi.t1_1 = dhi1.v1;
   return res;
+}
+
+static inline tpc_moe_512x2_t tpc_mxfp4_proj1x512_cnt2(
+    tensor x, tensor x_scale, tensor w, tensor w_scale,
+    int le, int n0, int K, int r0, int r1, int per_row_scale) {
+  return tpc_mxfp4_proj1x512_cnt2_krange(x, x_scale, w, w_scale, le, n0, 0, K >> 5, r0, r1, per_row_scale);
 }
 
 #endif  // defined(MOE_QUANT_MODE) && (MOE_QUANT_MODE == 2)
