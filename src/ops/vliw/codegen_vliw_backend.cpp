@@ -112,81 +112,50 @@ bool is_transcendental_op(IrOp op) {
   }
 }
 
+uint8_t ir_op_arity(IrOp op) {
+  switch (op) {
+    case IrOp::Input:
+    case IrOp::ScalarSrf:
+    case IrOp::ConstF32:
+    case IrOp::ColsF32:
+    case IrOp::InvColsF32:
+      return 0u;
+    case IrOp::Add:
+    case IrOp::Sub:
+    case IrOp::Mul:
+    case IrOp::Div:
+    case IrOp::Min:
+    case IrOp::Max:
+    case IrOp::CmpEq:
+    case IrOp::CmpNe:
+    case IrOp::CmpLt:
+    case IrOp::CmpLe:
+    case IrOp::CmpGt:
+    case IrOp::CmpGe:
+      return 2u;
+    case IrOp::Clamp:
+    case IrOp::Where:
+      return 3u;
+    default:
+      return 1u;
+  }
+}
+
+template <typename Fn>
+void for_each_ir_child(const IrNode& n, Fn&& fn) {
+  const uint8_t ar = ir_op_arity(n.op);
+  if (ar >= 1u) fn(n.a);
+  if (ar >= 2u) fn(n.b);
+  if (ar >= 3u) fn(n.c);
+}
+
 void mark_deps_rec(const std::vector<IrNode>& nodes, uint32_t id,
                    std::vector<uint8_t>& needed,
                    const std::vector<int32_t>* stop_bank = nullptr) {
   if (needed[id]) return;
   needed[id] = 1u;
   if (stop_bank && !stop_bank->empty() && (*stop_bank)[id] >= 0) return;
-  const IrNode& n = nodes[id];
-  switch (n.op) {
-    case IrOp::Input:
-    case IrOp::ScalarSrf:
-    case IrOp::ConstF32:
-    case IrOp::ColsF32:
-    case IrOp::InvColsF32:
-      return;
-    case IrOp::Add:
-    case IrOp::Sub:
-    case IrOp::Mul:
-    case IrOp::Div:
-    case IrOp::Min:
-    case IrOp::Max:
-    case IrOp::CmpEq:
-    case IrOp::CmpNe:
-    case IrOp::CmpLt:
-    case IrOp::CmpLe:
-    case IrOp::CmpGt:
-    case IrOp::CmpGe:
-      mark_deps_rec(nodes, n.a, needed, stop_bank);
-      mark_deps_rec(nodes, n.b, needed, stop_bank);
-      return;
-    case IrOp::Clamp:
-    case IrOp::Where:
-      mark_deps_rec(nodes, n.a, needed, stop_bank);
-      mark_deps_rec(nodes, n.b, needed, stop_bank);
-      mark_deps_rec(nodes, n.c, needed, stop_bank);
-      return;
-    default:
-      mark_deps_rec(nodes, n.a, needed, stop_bank);
-      return;
-  }
-}
-
-template <typename Fn>
-void for_each_ir_child(const IrNode& n, Fn&& fn) {
-  switch (n.op) {
-    case IrOp::Input:
-    case IrOp::ScalarSrf:
-    case IrOp::ConstF32:
-    case IrOp::ColsF32:
-    case IrOp::InvColsF32:
-      return;
-    case IrOp::Add:
-    case IrOp::Sub:
-    case IrOp::Mul:
-    case IrOp::Div:
-    case IrOp::Min:
-    case IrOp::Max:
-    case IrOp::CmpEq:
-    case IrOp::CmpNe:
-    case IrOp::CmpLt:
-    case IrOp::CmpLe:
-    case IrOp::CmpGt:
-    case IrOp::CmpGe:
-      fn(n.a);
-      fn(n.b);
-      return;
-    case IrOp::Clamp:
-    case IrOp::Where:
-      fn(n.a);
-      fn(n.b);
-      fn(n.c);
-      return;
-    default:
-      fn(n.a);
-      return;
-  }
+  for_each_ir_child(nodes[id], [&](uint32_t ch) { mark_deps_rec(nodes, ch, needed, stop_bank); });
 }
 
 // Reserve 32 × 256B = 8 KiB at the bottom of Gaudi2's 64 KiB VLM for static
@@ -546,6 +515,33 @@ class CodegenVliwCompiler {
     }
   }
 
+  // Single-source SSA node evaluation helpers (scalar single-vector & 128-elem {lo, hi} pair).
+  template <typename GetSingle>
+  VId emit_ssa_node_single(VliwBlock& b, const IrNode& n, GetSingle&& get_s) {
+    const uint8_t ar = ir_op_arity(n.op);
+    VId va = get_s(n.a);
+    VId vb = (ar >= 2u) ? get_s(n.b) : va;
+    VId vc = (ar >= 3u) ? get_s(n.c) : va;
+    return emit_ssa_op_single(b, n.op, va, vb, vc);
+  }
+
+  template <typename GetPair>
+  VPair emit_ssa_node_pair(VliwBlock& b, const IrNode& n, GetPair&& get_p) {
+    const uint8_t ar = ir_op_arity(n.op);
+    VPair va = get_p(n.a);
+    if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
+      const bool is_bf16 = (n.op == IrOp::CastBf16);
+      VId pk = is_bf16 ? b.v_convert_f32_to_bf16_all(va.lo, va.hi)
+                       : b.v_convert_f32_to_f16_all(va.lo, va.hi);
+      return is_bf16 ? b.v_convert_bf16_to_f32_all(pk)
+                     : b.v_convert_f16_to_f32_all(pk);
+    }
+    VPair vb = (ar >= 2u) ? get_p(n.b) : va;
+    VPair vc = (ar >= 3u) ? get_p(n.c) : va;
+    return VPair{emit_ssa_op_single(b, n.op, va.lo, vb.lo, vc.lo),
+                 emit_ssa_op_single(b, n.op, va.hi, vb.hi, vc.hi)};
+  }
+
   // Emit a 128-element tile load into {lo, hi} virtual VIds.
   VPair emit_vec_load_ssa(VliwBlock& b, const IrInput& inp, const TileCoords& tc) {
     IReg c_lo = tc.full_lo;
@@ -762,17 +758,7 @@ class CodegenVliwCompiler {
         if (!has_inv_cols) throw std::logic_error("CodegenVliwBackend: InvColsF32 not initialized");
         res = blk.bind_vreg(inv_cols_reg);
       } else {
-        const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                            n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                            n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                            n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                            n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                            n.op == IrOp::Clamp || n.op == IrOp::Where);
-        const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
-        VId va = get_scalar(n.a);
-        VId vb = has_b ? get_scalar(n.b) : va;
-        VId vc = has_c ? get_scalar(n.c) : va;
-        res = emit_ssa_op_single(blk, n.op, va, vb, vc);
+        res = emit_ssa_node_single(blk, n, get_scalar);
       }
 
       stage_val[id] = res;
@@ -978,17 +964,11 @@ class CodegenVliwCompiler {
           vec_val[id][3] = t1.hi;
         }
       } else {
-        const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                            n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                            n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                            n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                            n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                            n.op == IrOp::Clamp || n.op == IrOp::Where);
-        const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
+        const uint8_t ar = ir_op_arity(n.op);
         std::array<VId, 4> va{}, vb{}, vc{};
         get_wave(n.a, va);
-        if (has_b) get_wave(n.b, vb);
-        if (has_c) get_wave(n.c, vc);
+        if (ar >= 2u) get_wave(n.b, vb);
+        if (ar >= 3u) get_wave(n.c, vc);
 
         if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
           const bool is_bf16 = (n.op == IrOp::CastBf16);
@@ -1011,8 +991,8 @@ class CodegenVliwCompiler {
         } else {
           for (uint32_t k = 0; k < w; ++k) {
             vec_val[id][k] = emit_ssa_op_single(blk, n.op, va[k],
-                                                has_b ? vb[k] : va[k],
-                                                has_c ? vc[k] : va[k]);
+                                                (ar >= 2u) ? vb[k] : va[k],
+                                                (ar >= 3u) ? vc[k] : va[k]);
           }
         }
       }
@@ -1382,18 +1362,8 @@ class CodegenVliwCompiler {
               VId cv = blk.v_const_f32(n.imm);
               for (uint32_t k = 0u; k < n_rows; ++k) sc_val[id][k] = cv;
             } else {
-              const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                                  n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                                  n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                                  n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                                  n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                                  n.op == IrOp::Clamp || n.op == IrOp::Where);
-              const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
               for (uint32_t k = 0u; k < n_rows; ++k) {
-                VId va = sc_val[n.a][k];
-                VId vb = has_b ? sc_val[n.b][k] : va;
-                VId vc = has_c ? sc_val[n.c][k] : va;
-                sc_val[id][k] = emit_ssa_op_single(blk, n.op, va, vb, vc);
+                sc_val[id][k] = emit_ssa_node_single(blk, n, [&](uint32_t nid) { return sc_val[nid][k]; });
               }
             }
             continue;
@@ -1411,32 +1381,11 @@ class CodegenVliwCompiler {
                             kTile0.sh1_lo, kTile0.sh1_hi};
               vec_val[id][k] = emit_vec_load_ssa(blk, inp, tc);
             }
-          } else if (n.op == IrOp::CastBf16 || n.op == IrOp::CastFp16) {
-            const bool is_bf16 = (n.op == IrOp::CastBf16);
-            for (uint32_t k = 0u; k < n_rows; ++k) {
-              VId alo = get_lane(n.a, k, false);
-              VId ahi = get_lane(n.a, k, true);
-              VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(alo, ahi)
-                               : blk.v_convert_f32_to_f16_all(alo, ahi);
-              vec_val[id][k] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                                       : blk.v_convert_f16_to_f32_all(pk);
-            }
           } else {
-            const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                                n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                                n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                                n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                                n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                                n.op == IrOp::Clamp || n.op == IrOp::Where);
-            const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
             for (uint32_t k = 0u; k < n_rows; ++k) {
-              VId alo = get_lane(n.a, k, false), ahi = get_lane(n.a, k, true);
-              VId blo = has_b ? get_lane(n.b, k, false) : alo;
-              VId bhi = has_b ? get_lane(n.b, k, true) : ahi;
-              VId clo = has_c ? get_lane(n.c, k, false) : alo;
-              VId chi = has_c ? get_lane(n.c, k, true) : ahi;
-              vec_val[id][k] = VPair{emit_ssa_op_single(blk, n.op, alo, blo, clo),
-                                     emit_ssa_op_single(blk, n.op, ahi, bhi, chi)};
+              vec_val[id][k] = emit_ssa_node_pair(blk, n, [&](uint32_t nid) {
+                return VPair{get_lane(nid, k, false), get_lane(nid, k, true)};
+              });
             }
           }
         }
@@ -2341,6 +2290,8 @@ class CodegenVliwCompiler {
   // ===========================================================================
   struct PackedMultiRowPlan {
     bool active = false;
+    bool allow_8reg = true;
+    bool p2_needs_cut_f32 = false;
     uint32_t rid = 0;
     PackReduceOp pack_op = PackReduceOp::Add;
     uint32_t cut_id = 0;
@@ -2555,6 +2506,26 @@ class CodegenVliwCompiler {
     }
     plan.zero_preserving_p0 = zp;
 
+    // Code-size guard: disable 8-row pure-VRF unroll when Pass 0/2 contain heavy math or
+    // multiple transcendentals (keeps fused mega-DAGs inside Gaudi2's 64 KiB hw-loop limit).
+    uint32_t n_trans_p02 = 0u;
+    for (uint32_t id = 0; id < n; ++id) {
+      if (!needed_[id] || !nodes[id].is_vec) continue;
+      if (is_heavy_math_op(nodes[id].op)) plan.allow_8reg = false;
+      if (is_transcendental_op(nodes[id].op)) ++n_trans_p02;
+    }
+    if (n_trans_p02 > 1u) plan.allow_8reg = false;
+
+    for (uint32_t id = 0; id < n; ++id) {
+      if (!plan.need_p2[id] || !nodes[id].is_vec || plan.need_p0[id] || plan.is_row_inv[id]) continue;
+      for_each_ir_child(nodes[id], [&](uint32_t ch) {
+        if (ch == plan.cut_id) plan.p2_needs_cut_f32 = true;
+      });
+    }
+    for (const auto& o : outputs) {
+      if (o.val_id == plan.cut_id && o.dtype != plan.cut_dtype) plan.p2_needs_cut_f32 = true;
+    }
+
     // 4-row VLM bank layout: `preloads.size()` 1-slot ColVec banks + 4 1-slot row cut banks.
     const uint32_t total_slots = static_cast<uint32_t>(preload_ids.size()) + 4u;
     const uint32_t avail_slots = kTotalVlmSlots - kStaticVlmReserveSlots;  // 224 slots = 56 KiB
@@ -2592,18 +2563,7 @@ class CodegenVliwCompiler {
 
     for (uint32_t id = 0; id < nodes.size(); ++id) {
       if (!needed_[id] || nodes[id].is_vec || nodes[id].stage != 1u || id == rid) continue;
-      const IrNode& n = nodes[id];
-      const bool has_b = (n.op == IrOp::Add || n.op == IrOp::Sub || n.op == IrOp::Mul ||
-                          n.op == IrOp::Div || n.op == IrOp::Min || n.op == IrOp::Max ||
-                          n.op == IrOp::CmpEq || n.op == IrOp::CmpNe ||
-                          n.op == IrOp::CmpLt || n.op == IrOp::CmpLe ||
-                          n.op == IrOp::CmpGt || n.op == IrOp::CmpGe ||
-                          n.op == IrOp::Clamp || n.op == IrOp::Where);
-      const bool has_c = (n.op == IrOp::Clamp || n.op == IrOp::Where);
-      VId va = get_s(n.a);
-      VId vb = has_b ? get_s(n.b) : va;
-      VId vc = has_c ? get_s(n.c) : va;
-      sval[id] = emit_ssa_op_single(blk, n.op, va, vb, vc);
+      sval[id] = emit_ssa_node_single(blk, nodes[id], get_s);
     }
     return sval[target_id];
   }
@@ -2642,26 +2602,7 @@ class CodegenVliwCompiler {
         if (nd.op == IrOp::Input) {
           inv_val[id] = emit_vec_load_ssa(b_hoist, inputs[nd.a], kTile0);
         } else {
-          const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                              nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                              nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                              nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                              nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                              nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-          const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-          VPair va = get_inv(nd.a);
-          VPair vb = has_b ? get_inv(nd.b) : va;
-          VPair vc = has_c ? get_inv(nd.c) : va;
-          if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-            VId pk = (nd.op == IrOp::CastBf16) ? b_hoist.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                                               : b_hoist.v_convert_f32_to_f16_all(va.lo, va.hi);
-            inv_val[id] = (nd.op == IrOp::CastBf16) ? b_hoist.v_convert_bf16_to_f32_all(pk)
-                                                    : b_hoist.v_convert_f16_to_f32_all(pk);
-          } else {
-            inv_val[id] = VPair{
-                emit_ssa_op_single(b_hoist, nd.op, va.lo, vb.lo, vc.lo),
-                emit_ssa_op_single(b_hoist, nd.op, va.hi, vb.hi, vc.hi)};
-          }
+          inv_val[id] = emit_ssa_node_pair(b_hoist, nd, get_inv);
         }
       }
       for (uint32_t fid : plan.hoist_frontier) {
@@ -2696,18 +2637,6 @@ class CodegenVliwCompiler {
         p_.set_indx_imm(kFullHi[k], 0x1cu, 0u);
         p_.set_indx_imm(kFullHi[k], 0x01u, 64u);
       }
-    }
-
-    // Check whether Pass 2 needs FP32 conversion of `cut_id`.
-    bool p2_needs_cut_f32 = false;
-    for (uint32_t id = 0; id < n; ++id) {
-      if (!plan.need_p2[id] || !nodes[id].is_vec || plan.need_p0[id] || plan.is_row_inv[id]) continue;
-      for_each_ir_child(nodes[id], [&](uint32_t ch) {
-        if (ch == plan.cut_id) p2_needs_cut_f32 = true;
-      });
-    }
-    for (const auto& o : outputs) {
-      if (o.val_id == plan.cut_id && o.dtype != plan.cut_dtype) p2_needs_cut_f32 = true;
     }
 
     const IrOp rop = nodes[plan.rid].op;
@@ -2771,29 +2700,16 @@ class CodegenVliwCompiler {
                                                      : blk.v_convert_bf16_to_f32_all(raw);
           } else if (nd.op == IrOp::Input) {
             v0[id] = emit_vec_load_ssa(blk, inputs[nd.a], tc);
-          } else {
-            const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                                nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                                nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                                nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                                nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                                nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
+          } else if (id == plan.cut_id && (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16)) {
+            const bool is_bf16 = (nd.op == IrOp::CastBf16);
             VPair va = get_v0(nd.a);
-            VPair vb = has_b ? get_v0(nd.b) : va;
-            VPair vc = has_c ? get_v0(nd.c) : va;
-            if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-              const bool is_bf16 = (nd.op == IrOp::CastBf16);
-              VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                               : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
-              if (id == plan.cut_id) raw_cut[k] = pk;
-              v0[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                               : blk.v_convert_f16_to_f32_all(pk);
-            } else {
-              v0[id] = VPair{
-                  emit_ssa_op_single(blk, nd.op, va.lo, vb.lo, vc.lo),
-                  emit_ssa_op_single(blk, nd.op, va.hi, vb.hi, vc.hi)};
-            }
+            VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
+                             : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
+            raw_cut[k] = pk;
+            v0[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
+                             : blk.v_convert_f16_to_f32_all(pk);
+          } else {
+            v0[id] = emit_ssa_node_pair(blk, nd, get_v0);
           }
         }
         VPair rv = get_v0(nodes[plan.rid].a);
@@ -2824,7 +2740,7 @@ class CodegenVliwCompiler {
         const TileCoords tc{kFullLo[k], kFullHi[k], kTile0.col_lo, kTile0.col_hi,
                             kTile0.sh1_lo, kTile0.sh1_hi};
         std::vector<VPair> v2(n);
-        if (p2_needs_cut_f32) {
+        if (plan.p2_needs_cut_f32) {
           v2[plan.cut_id] = (plan.cut_dtype == DType::FP16)
                                 ? blk.v_convert_f16_to_f32_all(raw_cut[k])
                                 : blk.v_convert_bf16_to_f32_all(raw_cut[k]);
@@ -2844,31 +2760,8 @@ class CodegenVliwCompiler {
             continue;
           }
           const IrNode& nd = nodes[id];
-          if (nd.op == IrOp::Input) {
-            v2[id] = emit_vec_load_ssa(blk, inputs[nd.a], tc);
-          } else {
-            const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                                nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                                nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                                nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                                nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                                nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            VPair va = get_v2(nd.a);
-            VPair vb = has_b ? get_v2(nd.b) : va;
-            VPair vc = has_c ? get_v2(nd.c) : va;
-            if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-              const bool is_bf16 = (nd.op == IrOp::CastBf16);
-              VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                               : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
-              v2[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                               : blk.v_convert_f16_to_f32_all(pk);
-            } else {
-              v2[id] = VPair{
-                  emit_ssa_op_single(blk, nd.op, va.lo, vb.lo, vc.lo),
-                  emit_ssa_op_single(blk, nd.op, va.hi, vb.hi, vc.hi)};
-            }
-          }
+          v2[id] = (nd.op == IrOp::Input) ? emit_vec_load_ssa(blk, inputs[nd.a], tc)
+                                          : emit_ssa_node_pair(blk, nd, get_v2);
         }
         bool fp8_dummy = false;
         for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
@@ -2933,18 +2826,6 @@ class CodegenVliwCompiler {
     for (uint32_t k = 0; k < 4u; ++k) {
       p_.set_indx_imm(kFullLo[k], 0x1cu, 0u);  // dims 2,3,4 = 0
       if (plan.need_full_hi) p_.set_indx_imm(kFullHi[k], 0x1cu, 0u);
-    }
-
-    // Check whether Pass 2 needs FP32 conversion of `cut_id`.
-    bool p2_needs_cut_f32 = false;
-    for (uint32_t id = 0; id < n; ++id) {
-      if (!plan.need_p2[id] || !nodes[id].is_vec || plan.need_p0[id] || plan.is_row_inv[id]) continue;
-      for_each_ir_child(nodes[id], [&](uint32_t ch) {
-        if (ch == plan.cut_id) p2_needs_cut_f32 = true;
-      });
-    }
-    for (const auto& o : outputs) {
-      if (o.val_id == plan.cut_id && o.dtype != plan.cut_dtype) p2_needs_cut_f32 = true;
     }
 
     const IrOp rop = nodes[plan.rid].op;
@@ -3038,35 +2919,20 @@ class CodegenVliwCompiler {
             }
           } else if (nd.op == IrOp::Input) {
             v0[id] = emit_vec_load_ssa(blk, inputs[nd.a], tc);
-          } else {
-            const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                                nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                                nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                                nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                                nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                                nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
+          } else if (id == plan.cut_id && (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16)) {
+            const bool is_bf16 = (nd.op == IrOp::CastBf16);
             VPair va = get_v0(nd.a);
-            VPair vb = has_b ? get_v0(nd.b) : va;
-            VPair vc = has_c ? get_v0(nd.c) : va;
-            if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-              const bool is_bf16 = (nd.op == IrOp::CastBf16);
-              VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                               : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
-              if (id == plan.cut_id) {
-                raw_cut = pk;
-                blk.s_add_i32_imm(kSTmp0, kSVlmAddr, plan.cut_vlm_base[k]);
-                blk.st_l_v_s(kSTmp0, raw_cut, Pred::always());
-              }
-              if (!(id == plan.cut_id && use_mac_bf16)) {
-                v0[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                                 : blk.v_convert_f16_to_f32_all(pk);
-              }
-            } else {
-              v0[id] = VPair{
-                  emit_ssa_op_single(blk, nd.op, va.lo, vb.lo, vc.lo),
-                  emit_ssa_op_single(blk, nd.op, va.hi, vb.hi, vc.hi)};
+            VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
+                             : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
+            raw_cut = pk;
+            blk.s_add_i32_imm(kSTmp0, kSVlmAddr, plan.cut_vlm_base[k]);
+            blk.st_l_v_s(kSTmp0, raw_cut, Pred::always());
+            if (!use_mac_bf16) {
+              v0[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
+                               : blk.v_convert_f16_to_f32_all(pk);
             }
+          } else {
+            v0[id] = emit_ssa_node_pair(blk, nd, get_v0);
           }
         }
         if (use_mac_bf16) {
@@ -3160,27 +3026,7 @@ class CodegenVliwCompiler {
           inv_val[id] = (preload_dtype[id] == DType::FP16) ? blk.v_convert_f16_to_f32_all(raw_w)
                                                            : blk.v_convert_bf16_to_f32_all(raw_w);
         } else {
-          const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                              nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                              nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                              nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                              nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                              nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-          const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-          VPair va = get_inv(nd.a);
-          VPair vb = has_b ? get_inv(nd.b) : va;
-          VPair vc = has_c ? get_inv(nd.c) : va;
-          if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-            const bool is_bf16 = (nd.op == IrOp::CastBf16);
-            VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                             : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
-            inv_val[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                                  : blk.v_convert_f16_to_f32_all(pk);
-          } else {
-            inv_val[id] = VPair{
-                emit_ssa_op_single(blk, nd.op, va.lo, vb.lo, vc.lo),
-                emit_ssa_op_single(blk, nd.op, va.hi, vb.hi, vc.hi)};
-          }
+          inv_val[id] = emit_ssa_node_pair(blk, nd, get_inv);
         }
       }
 
@@ -3194,7 +3040,7 @@ class CodegenVliwCompiler {
         VId raw_cut = blk.ld_l_v_s(kSTmp0, Pred::always());
 
         std::vector<VPair> v2(n);
-        if (p2_needs_cut_f32) {
+        if (plan.p2_needs_cut_f32) {
           v2[plan.cut_id] = (plan.cut_dtype == DType::FP16)
                                 ? blk.v_convert_f16_to_f32_all(raw_cut)
                                 : blk.v_convert_bf16_to_f32_all(raw_cut);
@@ -3215,31 +3061,8 @@ class CodegenVliwCompiler {
             continue;
           }
           const IrNode& nd = nodes[id];
-          if (nd.op == IrOp::Input) {
-            v2[id] = emit_vec_load_ssa(blk, inputs[nd.a], tc);
-          } else {
-            const bool has_b = (nd.op == IrOp::Add || nd.op == IrOp::Sub || nd.op == IrOp::Mul ||
-                                nd.op == IrOp::Div || nd.op == IrOp::Min || nd.op == IrOp::Max ||
-                                nd.op == IrOp::CmpEq || nd.op == IrOp::CmpNe ||
-                                nd.op == IrOp::CmpLt || nd.op == IrOp::CmpLe ||
-                                nd.op == IrOp::CmpGt || nd.op == IrOp::CmpGe ||
-                                nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            const bool has_c = (nd.op == IrOp::Clamp || nd.op == IrOp::Where);
-            VPair va = get_v2(nd.a);
-            VPair vb = has_b ? get_v2(nd.b) : va;
-            VPair vc = has_c ? get_v2(nd.c) : va;
-            if (nd.op == IrOp::CastBf16 || nd.op == IrOp::CastFp16) {
-              const bool is_bf16 = (nd.op == IrOp::CastBf16);
-              VId pk = is_bf16 ? blk.v_convert_f32_to_bf16_all(va.lo, va.hi)
-                               : blk.v_convert_f32_to_f16_all(va.lo, va.hi);
-              v2[id] = is_bf16 ? blk.v_convert_bf16_to_f32_all(pk)
-                               : blk.v_convert_f16_to_f32_all(pk);
-            } else {
-              v2[id] = VPair{
-                  emit_ssa_op_single(blk, nd.op, va.lo, vb.lo, vc.lo),
-                  emit_ssa_op_single(blk, nd.op, va.hi, vb.hi, vc.hi)};
-            }
-          }
+          v2[id] = (nd.op == IrOp::Input) ? emit_vec_load_ssa(blk, inputs[nd.a], tc)
+                                          : emit_ssa_node_pair(blk, nd, get_v2);
         }
         bool fp8_dummy = false;
         for (uint32_t oi = 0; oi < outputs.size(); ++oi) {
@@ -3366,20 +3189,22 @@ class CodegenVliwCompiler {
     const uint32_t saved_vlm_slots = pool_.vlm_slots_used();
 
     if (packed_plan.active) {
-      // Tier 1: cols <= 128 -> 8-row pure-VRF SIMD-packed (0 VLM).
-      const Label lbl_tier2 = p_.create_label();
-      p_.s_mov_i32_imm(kSTmp0, 129u);
-      p_.s_cmp_geq_i32(kSpCond, kSCols, kSTmp0);
-      p_.jmpr(lbl_tier2, Pred::sp(kSpCond));
-      pool_.reset_vlm_slots(saved_vlm_slots);
-      pool_.set_max_vlm_slots(kTotalVlmSlots);
-      emit_row_reduce_packed_8reg(packed_plan, has_inv_cols, inv_cols_reg, rmasks);
-      p_.jmpr(lbl_done);
+      if (packed_plan.allow_8reg) {
+        // Tier 1: cols <= 128 -> 8-row pure-VRF SIMD-packed (0 VLM).
+        const Label lbl_tier2 = p_.create_label();
+        p_.s_mov_i32_imm(kSTmp0, 129u);
+        p_.s_cmp_geq_i32(kSpCond, kSCols, kSTmp0);
+        p_.jmpr(lbl_tier2, Pred::sp(kSpCond));
+        pool_.reset_vlm_slots(saved_vlm_slots);
+        pool_.set_max_vlm_slots(kTotalVlmSlots);
+        emit_row_reduce_packed_8reg(packed_plan, has_inv_cols, inv_cols_reg, rmasks);
+        p_.jmpr(lbl_done);
+        p_.bind(lbl_tier2);
+      }
 
       // Tier 2: 128 < cols <= max_4row_cols && rows_per_core >= 2 -> 4-row 1-slot VLM SIMD-packed.
       // Single-row cores (rows_per_core == 1, e.g. Decode M <= 24) skip directly to Tier 3 (1-row VLM)
       // to avoid executing 4x duplicate work for a single row!
-      p_.bind(lbl_tier2);
       const Label lbl_tier3 = p_.create_label();
       p_.s_mov_i32_imm(kSTmp0, packed_plan.max_4row_cols + 1u);
       p_.s_cmp_geq_i32(kSpCond, kSCols, kSTmp0);
