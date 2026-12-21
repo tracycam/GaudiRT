@@ -1554,15 +1554,17 @@ struct Stream::Impl {
 
       const bool multi_compute =
           switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
-      // Prefix-closed visibility (P0-4 / P1-G5): always submit this Compute queue before
-      // publishing its LongSO to `scq.arbiter` so a concurrently created Compute stream or
-      // sibling Comm stream can never observe an unsubmitted Compute target.
+      // Prefix-closed visibility (P0-4 / P1-G5): submit immediately when requested or when
+      // multiple Compute streams share `scq.arbiter`. When single-stream and `do_submit=false`
+      // (inside wave-batched GraphExec::launch or EagerBatch), defer the SCAL submit to the
+      // caller's wave/batch flush so adjacent Compute/StaticPredCompute segments coalesce.
+      const bool must_submit_now = do_submit || multi_compute;
       submit_via_cb = multi_compute && !do_submit && (flush_cb != nullptr);
       target = bump_target(1, /*set_ctr_now=*/false);
       tguard.finalize_fields(target, pi);
-      // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard so a sibling Comm
-      // flush failure can never roll back Compute or skip arbiter/ticket publication.
-      submit();
+      if (must_submit_now) {
+        submit();
+      }
       tx.commit();
       tguard.commit(target, pi);
       scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
@@ -1979,15 +1981,18 @@ struct Stream::Impl {
         push_fence_wait(hw_wait_fence_id, 1u);
         const bool multi_compute =
             switched || (scq.active_compute_streams.load(std::memory_order_acquire) > 1u);
-        // Prefix-closed visibility (P0-4 / P1-G5): always submit this Compute queue before
-        // publishing its LongSO to `scq.arbiter` so no sibling stream observes an unsubmitted target.
+        // Prefix-closed visibility (P0-4 / P1-G5): submit immediately when requested, when
+        // multiple Compute streams share `scq.arbiter`, or when Pass-2 predicate snapshot
+        // EDMA immediately follows. Otherwise honor `do_submit=false` for wave batching.
+        const bool must_submit_now = do_submit || multi_compute || need_snap;
         submit_via_cb = multi_compute && !do_submit && (flush_cb != nullptr);
         // Structurally non-blocking: CCB space (including 512 B barrier) was reserved above.
-        // Submit ONLY this Compute queue inside CcbTxGuard/ScqLockGuard.
         target = emit_empty_barrier_prereserved(/*do_submit=*/false, /*set_ctr_now=*/false);
         tguard.finalize_fields(target, pi);
         const uint64_t pre_ns = (profiler != nullptr) ? detail::monotonic_now_ns() : 0ull;
-        submit();
+        if (must_submit_now) {
+          submit();
+        }
         tx.commit();
         tguard.commit(target, pi);
         scq.arbiter.publish_epoch(owned_slot, current_long_so(), configured_mons);
@@ -4035,13 +4040,14 @@ void Stream::launch(const GraphExec& exec) {
             comm_sp, step.comm_step.kind, sa, ra, s_bytes, r_bytes,
             step.comm_step.dtype, step.comm_step.op, require_registered);
       } else {
-        const bool require_registered =
-            !step.comm_step.use_small_inbox && !step.comm_step.use_small_broadcast &&
-            is_patched_comm;
+        const bool is_inbox_op =
+            step.comm_step.use_small_inbox || step.comm_step.use_small_broadcast;
+        const bool require_registered = !is_inbox_op && is_patched_comm;
         CommInternalAccess::validate_comm_step_addrs(
             comm_sp, step.comm_step.kind, sa, ra,
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
-            step.comm_step.root, require_registered);
+            step.comm_step.root, require_registered,
+            /*skip_reg_table_check=*/is_inbox_op);
       }
       bool seen = false;
       for (size_t k = 0; k < num_unique_comms; ++k) {
@@ -4174,6 +4180,18 @@ void Stream::launch(const GraphExec& exec) {
       (s.profiler != nullptr) ? s.profiler->last_submit_idx() : -1;
 
   ProfilerReplayGuard replay_guard(s.profiler, ex.graph_id);
+  // Wave-batched Compute+Comm submission for single-Compute-stream composite graphs:
+  //   - Wave 0 flushes immediately after the first CommLaunch so MME/TPC/NIC start
+  //     within ~20 us (zero startup bubble).
+  //   - Subsequent waves batch up to `kLaunchWaveSteps` steps (Compute + Comm CCBs) and
+  //     flush atomically via `flush_ctx.flush()` (Compute CCB first, Comm CCB second ->
+  //     strictly prefix-closed and deadlock-free; capacity drain also calls `flush_ctx`).
+  //   - When multiple Compute streams share `static_cq.arbiter`, fall back to per-step flush.
+  constexpr size_t kLaunchWaveSteps = 16u;
+  const bool wave_batch_ok =
+      (s.dev.impl().static_cq.active_compute_streams.load(std::memory_order_acquire) <= 1u);
+  bool wave0_flushed = false;
+  size_t steps_in_wave = 0u;
   for (size_t i = 0; i < nsteps; ++i) {
     const auto& step = ex.steps[i];
     if (step.kind == GraphStep::Kind::Compute) {
@@ -4197,6 +4215,7 @@ void Stream::launch(const GraphExec& exec) {
       }
       step_long_so[i] = s.current_long_so();
       record_inbox_consumers(i);
+      ++steps_in_wave;
     } else if (step.kind == GraphStep::Kind::StaticPredCompute) {
       int32_t sidx = -1;
       s.dispatch_static_pred_seg(*step.static_pred_seg, exec_sp, {}, {},
@@ -4206,6 +4225,7 @@ void Stream::launch(const GraphExec& exec) {
       step_submit_idx[i] = sidx;
       step_long_so[i] = s.current_long_so();
       record_inbox_consumers(i);
+      ++steps_in_wave;
     } else if (step.kind == GraphStep::Kind::CommLaunch) {
       detail::LongSoFrontier<detail::kNumPhysicalQueueSlots> wait_refs;
       bool waits_on_in_graph_compute = false;
@@ -4220,19 +4240,19 @@ void Stream::launch(const GraphExec& exec) {
       if (!waits_on_in_graph_compute) {
         wait_refs.merge_from(entry_frontier);
       }
-      // Prefix-closed visibility (P0-4): never expose an unsubmitted Compute target (either
-      // in-graph or from `entry_frontier`) to a shared `comm_stream` another thread may flush.
-      if (s.pi != s.submitted_pi) {
+      const bool next_same_comm =
+          (i + 1u < nsteps &&
+           ex.steps[i + 1u].kind == GraphStep::Kind::CommLaunch &&
+           resolved_comms[i + 1u].comm_sp.get() == resolved_comms[i].comm_sp.get());
+      const bool wave_boundary =
+          !wave_batch_ok || (!wave0_flushed && !next_same_comm) ||
+          (steps_in_wave >= kLaunchWaveSteps && !next_same_comm);
+      // Prefix-closed visibility (P0-4): whenever flushing this Comm step, submit Compute
+      // first so no sibling Comm stream ever observes an unsubmitted Compute target.
+      if (wave_boundary && s.pi != s.submitted_pi) {
         s.submit();
       }
-      // Symmetric prefix-closed visibility: submit Comm immediately unless the very next
-      // step is another CommLaunch on the same Comm (coalescing back-to-back launches),
-      // so the NIC starts immediately and Compute never stalls at WAIT(unsubmitted comm)
-      // while the host encodes remaining segments of a large composite graph.
-      const bool submit_comm =
-          !(i + 1u < nsteps &&
-            ex.steps[i + 1u].kind == GraphStep::Kind::CommLaunch &&
-            resolved_comms[i + 1u].comm_sp.get() == resolved_comms[i].comm_sp.get());
+      const bool submit_comm = wave_boundary && !next_same_comm;
       Event ev_comm;
       if (step.comm_step.use_small_inbox) {
         ev_comm = CommInternalAccess::enqueue_small_inbox_async(
@@ -4241,7 +4261,8 @@ void Stream::launch(const GraphExec& exec) {
             step.comm_step.count, step.comm_step.dtype, step.comm_step.op,
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
-            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx,
+            /*prevalidated=*/true);
         attach_inbox_consumer(i);
       } else if (step.comm_step.use_small_broadcast) {
         ev_comm = CommInternalAccess::enqueue_small_broadcast_async(
@@ -4250,7 +4271,8 @@ void Stream::launch(const GraphExec& exec) {
             step.comm_step.count, step.comm_step.dtype, step.comm_step.root,
             wait_refs.data(), wait_refs.size(),
             static_cast<int32_t>(step.comm_step.small_inbox_slot),
-            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx,
+            /*prevalidated=*/true);
         if (CommInternalAccess::comm_rank(resolved_comms[i].comm_sp) != step.comm_step.root) {
           attach_inbox_consumer(i);
         }
@@ -4278,7 +4300,8 @@ void Stream::launch(const GraphExec& exec) {
             can_cache_vas ? &step.comm_step.has_cached_peer_vas : nullptr,
             can_cache_vas ? step.comm_step.cached_peer_recv_vas.data() : nullptr,
             allow_dyn_va,
-            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx,
+            /*prevalidated=*/true);
       } else {
         const bool is_patched_comm =
             step.comm_step.send.is_patched() || step.comm_step.recv.is_patched();
@@ -4291,7 +4314,18 @@ void Stream::launch(const GraphExec& exec) {
             is_patched_comm ? nullptr : &step.comm_step.has_cached_peer_vas,
             is_patched_comm ? nullptr : step.comm_step.cached_peer_recv_vas.data(),
             /*allow_dynamic_va_exchange=*/!is_patched_comm,
-            submit_comm, &CompositeFlushCtx::callback, &flush_ctx);
+            submit_comm, &CompositeFlushCtx::callback, &flush_ctx,
+            /*prevalidated=*/true);
+      }
+      if (submit_comm) {
+        if (num_unique_comms > 1u) {
+          // Ensure any other deferred Comms in this wave also flush in canonical order.
+          flush_ctx.flush();
+        }
+        wave0_flushed = true;
+        steps_in_wave = 0u;
+      } else {
+        ++steps_in_wave;
       }
       step_long_so[i] = StreamInternalAccess::event_long_so(ev_comm);
       step_comm_ev[i] = std::move(ev_comm);

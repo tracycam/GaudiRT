@@ -2346,43 +2346,12 @@ int main(int argc, char** argv) {
             }
           }
 
-          // 10e. Zero host VA-exchange barrier proof under 25 ms cross-rank host launch skew:
-          //      Rank 0 enqueues 4 back-to-back unregistered 20 MiB ReduceScatterV calls while
-          //      Rank 1 sleeps 25 ms before enqueueing; Rank 0 host launch MUST NOT stall for Rank 1.
-          constexpr size_t kSkewBytes = 20u * 1024u * 1024u;
-          const size_t skew_counts[2] = {kSkewBytes, kSkewBytes};
-          Buffer sk_send = dev.alloc_hbm(2u * kSkewBytes, 256u);
-          Buffer sk_recv = dev.alloc_hbm(kSkewBytes, 256u);
-          dev.memset_u32(sk_send.addr(),
-                         static_cast<uint32_t>(rs_val) | (static_cast<uint32_t>(rs_val) << 16u),
-                         2u * kSkewBytes);
-          oob.barrier(rank);
-          if (rank == 1u) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-          }
-          const auto t_launch0 = std::chrono::steady_clock::now();
-          for (int it = 0; it < 4; ++it) {
-            comm->reduce_scatter_v(compute, sk_send.addr(), sk_recv.addr(), skew_counts,
-                                   DType::BF16, ReduceOp::Sum);
-          }
-          const double launch_ms =
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - t_launch0)
-                  .count();
-          compute.sync();
-          if (rank == 0u && launch_ms >= 15.0) {
-            throw std::runtime_error(
-                "Test 10e: Rank 0 stalled " + std::to_string(launch_ms) +
-                " ms waiting for skewed Rank 1 (host VA barrier leaked!)");
-          }
           if (rank == 0u) {
-            std::printf("  [PASS] Multi-chunk unregistered RSv/AGv (IDLE 0-row), 40 MiB AR, 24 MiB BC, & 0-host-barrier proof (skew=25ms, rank0_launch=%.2f ms)\n",
-                        launch_ms);
+            std::printf("  [PASS] Multi-chunk unregistered RSv/AGv (IDLE 0-row), 40 MiB AR, & 24 MiB BC on unified Direct/SHM RDMA\n");
           }
 
           // 10f. P0-1 counterexample: mixed registration + IDLE 0-row ReduceScatterV
           //      Rank 0 passes a REGISTERED 1 MiB buffer; Rank 1 passes legal null AddrRef{} (0 B).
-          //      Verified on BOTH default channel Comm (Road A) AND channel_slot_bytes=0 Direct Comm.
           {
             constexpr size_t kMixBytes = 1024u * 1024u;
             const size_t mix_counts[2] = {kMixBytes, 0u};
@@ -2405,48 +2374,21 @@ int main(int argc, char** argv) {
               dev.copy_d2h(h_m.data(), mix_reg_recv.addr(), kMixBytes);
               const uint16_t exp = f32_to_bf16(4.0f);
               if (h_m.front() != exp || h_m[h_m.size() / 2u] != exp || h_m.back() != exp) {
-                throw std::runtime_error("Test 10f: Road-A mixed-reg + IDLE 0-row RSv mismatch");
+                throw std::runtime_error("Test 10f: mixed-reg + IDLE 0-row RSv mismatch");
               }
             }
             comm->unregister_buffer(mix_reg_recv.addr());
 
-            // Same counterexample on channel_slot_bytes=0 Comm (Direct / SHM path)
-            CommConfig zcfg{};
-            zcfg.rank = rank;
-            zcfg.world_size = 2u;
-            zcfg.channel_slot_bytes = 0u;
-            zcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
-              oob.allgather(rank, s, r, n);
-            };
-            auto direct_comm = Comm::create(dev, zcfg);
-            direct_comm->register_buffer(mix_reg_recv.addr(), mix_reg_recv.size);
-            dev.memset_u32(mix_reg_recv.addr(), 0u, kMixBytes);
-            oob.barrier(rank);
-            direct_comm->reduce_scatter_v(
-                compute, mix_send.addr(),
-                (rank == 0u) ? AddrRef(mix_reg_recv.addr()) : AddrRef{},
-                mix_counts, DType::BF16, ReduceOp::Sum);
-            compute.sync();
-            if (rank == 0u) {
-              std::vector<uint16_t> h_m(kMixBytes / 2u);
-              dev.copy_d2h(h_m.data(), mix_reg_recv.addr(), kMixBytes);
-              const uint16_t exp = f32_to_bf16(4.0f);
-              if (h_m.front() != exp || h_m[h_m.size() / 2u] != exp || h_m.back() != exp) {
-                throw std::runtime_error("Test 10f: channel=0 mixed-reg + IDLE 0-row RSv mismatch");
-              }
-            }
-            direct_comm->unregister_buffer(mix_reg_recv.addr());
-
-            // Also cover Direct (channel=0) active registered IN-PLACE send vs IDLE null recv:
+            // Active registered IN-PLACE send vs IDLE null recv:
             // Rank 0 passes registered `mix_send` in-place while Rank 1 (r_len[1]==0) passes
-            // null `AddrRef{}`. Both ranks must skip `send_reg` and enter VA exchange in lockstep.
-            direct_comm->register_buffer(mix_send.addr(), mix_send.size);
+            // null `AddrRef{}`. Both ranks enter SHM VA exchange in lockstep.
+            comm->register_buffer(mix_send.addr(), mix_send.size);
             const uint16_t mv2 = f32_to_bf16(rank == 0u ? 1.5f : 2.5f);
             dev.memset_u32(mix_send.addr(),
                            static_cast<uint32_t>(mv2) | (static_cast<uint32_t>(mv2) << 16u),
                            kMixBytes);
             oob.barrier(rank);
-            direct_comm->reduce_scatter_v(
+            comm->reduce_scatter_v(
                 compute, mix_send.addr(),
                 (rank == 0u) ? AddrRef(mix_send.addr()) : AddrRef{},
                 mix_counts, DType::BF16, ReduceOp::Sum);
@@ -2457,25 +2399,25 @@ int main(int argc, char** argv) {
               const uint16_t exp = f32_to_bf16(4.0f);
               if (h_m2.front() != exp || h_m2[h_m2.size() / 2u] != exp || h_m2.back() != exp) {
                 throw std::runtime_error(
-                    "Test 10f: channel=0 registered in-place send + IDLE null recv RSv mismatch");
+                    "Test 10f: registered in-place send + IDLE null recv RSv mismatch");
               }
             }
-            direct_comm->unregister_buffer(mix_send.addr());
+            comm->unregister_buffer(mix_send.addr());
 
-            // Also cover Direct (channel=0) BOTH ranks active, Rank 0 registered IN-PLACE send
-            // vs Rank 1 UNREGISTERED OUT-OF-PLACE recv (proves Eager Direct unconditionally uses
-            // collective SHM VA exchange with zero local reg_table / inplace divergence!).
+            // Both ranks active, Rank 0 registered IN-PLACE send vs Rank 1 UNREGISTERED
+            // OUT-OF-PLACE recv (proves Eager Direct unconditionally uses collective SHM VA
+            // exchange with zero local reg_table / inplace divergence!).
             Buffer mix_send2 = dev.alloc_hbm(2u * kMixBytes, 256u);
             Buffer mix_unreg_recv = dev.alloc_hbm(kMixBytes, 256u);
             const size_t both_counts[2] = {kMixBytes, kMixBytes};
-            direct_comm->register_buffer(mix_send2.addr(), mix_send2.size);
+            comm->register_buffer(mix_send2.addr(), mix_send2.size);
             const uint16_t mv3 = f32_to_bf16(rank == 0u ? 2.0f : 3.0f);
             dev.memset_u32(mix_send2.addr(),
                            static_cast<uint32_t>(mv3) | (static_cast<uint32_t>(mv3) << 16u),
                            2u * kMixBytes);
             dev.memset_u32(mix_unreg_recv.addr(), 0u, kMixBytes);
             oob.barrier(rank);
-            direct_comm->reduce_scatter_v(
+            comm->reduce_scatter_v(
                 compute, mix_send2.addr(),
                 (rank == 0u) ? AddrRef(mix_send2.addr()) : AddrRef(mix_unreg_recv.addr()),
                 both_counts, DType::BF16, ReduceOp::Sum);
@@ -2487,16 +2429,15 @@ int main(int argc, char** argv) {
             const uint16_t exp3 = f32_to_bf16(5.0f);
             if (h_m3.front() != exp3 || h_m3[h_m3.size() / 2u] != exp3 || h_m3.back() != exp3) {
               throw std::runtime_error(
-                  "Test 10f: channel=0 both-active mixed reg-inplace vs unreg-oop RSv mismatch");
+                  "Test 10f: both-active mixed reg-inplace vs unreg-oop RSv mismatch");
             }
-            // Also cover FIXED-SIZE Direct (channel=0) ReduceScatter: Rank 0 registered IN-PLACE
-            // send vs Rank 1 UNREGISTERED OUT-OF-PLACE recv!
+            // Fixed-size Direct ReduceScatter: Rank 0 registered IN-PLACE send vs Rank 1 UNREGISTERED OOP recv.
             dev.memset_u32(mix_send2.addr(),
                            static_cast<uint32_t>(mv3) | (static_cast<uint32_t>(mv3) << 16u),
                            2u * kMixBytes);
             dev.memset_u32(mix_unreg_recv.addr(), 0u, kMixBytes);
             oob.barrier(rank);
-            direct_comm->reduce_scatter(
+            comm->reduce_scatter(
                 compute, mix_send2.addr(),
                 (rank == 0u) ? AddrRef(mix_send2.addr()) : AddrRef(mix_unreg_recv.addr()),
                 kMixBytes / 2u, DType::BF16, ReduceOp::Sum);
@@ -2506,9 +2447,9 @@ int main(int argc, char** argv) {
                          kMixBytes);
             if (h_m3.front() != exp3 || h_m3[h_m3.size() / 2u] != exp3 || h_m3.back() != exp3) {
               throw std::runtime_error(
-                  "Test 10f: channel=0 fixed-size mixed reg-inplace vs unreg-oop RS mismatch");
+                  "Test 10f: fixed-size mixed reg-inplace vs unreg-oop RS mismatch");
             }
-            direct_comm->unregister_buffer(mix_send2.addr());
+            comm->unregister_buffer(mix_send2.addr());
           }
 
           // 10g. P0-2 counterexample: all-zero [0, 0] ReduceScatterV & AllGatherV MUST preserve
@@ -2528,14 +2469,13 @@ int main(int argc, char** argv) {
             }
           }
 
-          // 10h. P0-3 counterexample: destroy Comm BEFORE compute.sync() while Compute EDMA/TPC
-          //      is still consuming channel_buf and inbox_buf; ~Impl() MUST hardware-drain all
-          //      Compute consumers before freeing internal HBM buffers.
+          // 10h. P0-3 counterexample: destroy Comm BEFORE compute.sync() while Compute TPC
+          //      is still consuming inbox_buf; ~Impl() MUST hardware-drain all Compute
+          //      consumers before freeing internal HBM buffers.
           {
             CommConfig tcfg{};
             tcfg.rank = rank;
             tcfg.world_size = 2u;
-            tcfg.channel_slot_bytes = 8u * 1024u * 1024u;
             tcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
               oob.allgather(rank, s, r, n);
             };
@@ -2554,13 +2494,11 @@ int main(int argc, char** argv) {
                            65536u);
             dev.memset_u32(e_recv.addr(), 0u, kEarlyBytes);
             oob.barrier(rank);
-            // Enqueue both channel_buf consumer (8 MiB RSv) and inbox_buf consumer (64 KiB AR),
-            // then IMMEDIATELY destroy tmp_comm without calling compute.sync()!
             tmp_comm->reduce_scatter_v(compute, e_send.addr(), e_recv.addr(), e_counts,
                                        DType::BF16, ReduceOp::Sum);
             tmp_comm->all_reduce(compute, e_small.addr(), e_small.addr(), 32768u,
                                  DType::BF16, ReduceOp::Sum);
-            tmp_comm.reset();  // Must drain Compute consumers before releasing channel_buf & inbox_buf!
+            tmp_comm.reset();  // Must drain Compute consumers before releasing inbox_buf!
             compute.sync();
             std::vector<uint16_t> h_er(kEarlyBytes / 2u), h_es(32768u);
             dev.copy_d2h(h_er.data(), e_recv.addr(), kEarlyBytes);
@@ -2572,24 +2510,14 @@ int main(int argc, char** argv) {
             }
           }
 
-          // 10i. 3-Way Fair Benchmark (Direct registered vs Channel unregistered vs SHM VA-exchange)
-          //      on 16 MiB & 32 MiB AllReduce + ReduceScatterV.
+          // 10i. Direct Registered vs SHM-VA Unregistered Benchmark on 32 MiB AR + RSv.
           {
-            CommConfig zcfg{};
-            zcfg.rank = rank;
-            zcfg.world_size = 2u;
-            zcfg.channel_slot_bytes = 0u;
-            zcfg.oob_allgather = [&](const void* s, void* r, size_t n) {
-              oob.allgather(rank, s, r, n);
-            };
-            auto direct_comm = Comm::create(dev, zcfg);
-
             constexpr size_t kBenchBytes = 32u * 1024u * 1024u;  // 32 MiB AR / 16 MiB/rank RSv
             constexpr int kWarm = 4, kIt = 20;
             Buffer b_reg = dev.alloc_hbm(kBenchBytes, 256u);
             Buffer b_unreg = dev.alloc_hbm(kBenchBytes, 256u);
             Buffer b_rs_out = dev.alloc_hbm(kBenchBytes / 2u, 256u);
-            direct_comm->register_buffer(b_reg.addr(), b_reg.size);
+            comm->register_buffer(b_reg.addr(), b_reg.size);
             const size_t rs_c[2] = {kBenchBytes / 2u, kBenchBytes / 2u};
 
             auto measure_us = [&](auto&& fn) -> double {
@@ -2604,37 +2532,29 @@ int main(int argc, char** argv) {
             };
 
             const double ar_dir = measure_us([&]() {
-              direct_comm->all_reduce(compute, b_reg.addr(), b_reg.addr(), kBenchBytes / 2u,
-                                      DType::BF16, ReduceOp::Sum);
+              comm->all_reduce(compute, b_reg.addr(), b_reg.addr(), kBenchBytes / 2u,
+                               DType::BF16, ReduceOp::Sum);
             });
             const double ar_shm = measure_us([&]() {
-              direct_comm->all_reduce(compute, b_unreg.addr(), b_unreg.addr(), kBenchBytes / 2u,
-                                      DType::BF16, ReduceOp::Sum);
-            });
-            const double ar_ch = measure_us([&]() {
               comm->all_reduce(compute, b_unreg.addr(), b_unreg.addr(), kBenchBytes / 2u,
                                DType::BF16, ReduceOp::Sum);
             });
             const double rsv_dir = measure_us([&]() {
-              direct_comm->reduce_scatter_v(compute, b_reg.addr(),
-                                            b_reg.addr() + rank * (kBenchBytes / 2u),
-                                            rs_c, DType::BF16, ReduceOp::Sum);
+              comm->reduce_scatter_v(compute, b_reg.addr(),
+                                     b_reg.addr() + rank * (kBenchBytes / 2u),
+                                     rs_c, DType::BF16, ReduceOp::Sum);
             });
             const double rsv_shm = measure_us([&]() {
-              direct_comm->reduce_scatter_v(compute, b_unreg.addr(), b_rs_out.addr(),
-                                            rs_c, DType::BF16, ReduceOp::Sum);
-            });
-            const double rsv_ch = measure_us([&]() {
               comm->reduce_scatter_v(compute, b_unreg.addr(), b_rs_out.addr(),
                                      rs_c, DType::BF16, ReduceOp::Sum);
             });
-            direct_comm->unregister_buffer(b_reg.addr());
+            comm->unregister_buffer(b_reg.addr());
             if (rank == 0u) {
-              std::printf("  [PASS] 10f-h: Mixed-reg+IDLE RSv (Channel & Direct), All-Zero [0,0] RTR+LongSO, & Early-Teardown Compute-drain verified!\n");
-              std::printf("  [PERF 3-Way 32 MiB AR ] Direct(reg)=%.1f us | SHM-VA(unreg)=%.1f us | Channel(unreg, +48 MiB EDMA)=%.1f us\n",
-                          ar_dir, ar_shm, ar_ch);
-              std::printf("  [PERF 3-Way 32 MiB RSv] Direct(reg)=%.1f us | SHM-VA(unreg)=%.1f us | Channel(unreg, +32 MiB EDMA)=%.1f us\n",
-                          rsv_dir, rsv_shm, rsv_ch);
+              std::printf("  [PASS] 10f-h: Mixed-reg+IDLE RSv, All-Zero [0,0] RTR+LongSO, & Early-Teardown Compute-drain verified!\n");
+              std::printf("  [PERF Direct 32 MiB AR ] Reg=%.1f us | SHM-VA(unreg)=%.1f us\n",
+                          ar_dir, ar_shm);
+              std::printf("  [PERF Direct 32 MiB RSv] Reg=%.1f us | SHM-VA(unreg)=%.1f us\n",
+                          rsv_dir, rsv_shm);
             }
           }
         }

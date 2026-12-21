@@ -695,31 +695,6 @@ class RegisteredBufferTable {
   std::vector<Entry> entries_;
 };
 
-// Validates explicit CommConfig::channel_slot_bytes (0 = disabled; otherwise 256B-aligned
-// and large enough to give each of `world_size` ranks at least one 256B cache line).
-inline void validate_channel_slot_bytes(size_t channel_slot_bytes, uint32_t world_size) {
-  if (channel_slot_bytes == 0u) return;
-  if ((channel_slot_bytes % 256u) != 0u) {
-    throw std::invalid_argument(
-        "Comm::create: channel_slot_bytes must be 0 or a multiple of 256 bytes");
-  }
-  const size_t min_slot = static_cast<size_t>(world_size) * 256u;
-  if (channel_slot_bytes < min_slot) {
-    throw std::invalid_argument(
-        "Comm::create: channel_slot_bytes (" + std::to_string(channel_slot_bytes) +
-        ") must be >= world_size * 256 (" + std::to_string(min_slot) + ")");
-  }
-}
-
-// Rank-invariant transport selection for synchronous Eager Compute collectives (> 256 KiB).
-// Depends STRICTLY on collective-verified `channel_slot_bytes` and op kind — NEVER on local
-// `RegisteredBufferTable` lookups — so two ranks can NEVER diverge onto different protocols
-// even under mixed registration or 0-byte IDLE ranks.
-inline bool eager_compute_uses_channel(size_t channel_slot_bytes,
-                                       bool is_all_to_all_v) noexcept {
-  return (channel_slot_bytes > 0u) && !is_all_to_all_v;
-}
-
 // Single source of truth for Direct RDMA peer recv VA resolution mode across ALL fixed-size
 // and variable-size collectives (AllReduce, ReduceScatter, AllGather, Broadcast, AllGatherV,
 // ReduceScatterV). Depends STRICTLY on collective execution mode — NEVER on local `reg_table`

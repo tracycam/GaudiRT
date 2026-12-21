@@ -1221,16 +1221,22 @@ void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexce
       }
     }
 
-    // Pre-reserve ALL containers before popping staged_comm_hw so bad_alloc is lossless.
+    // Pre-reserve ALL containers before swapping staged_comm_hw so bad_alloc is lossless,
+    // reusing persistent scratch buffers on PHw (0 heap allocations per flush).
     hw.comm_hw_recs.reserve(hw.comm_hw_recs.size() + match_count + stale_count);
-    std::vector<StagedCommHw> batch;
-    std::vector<StagedCommHw> remain;
+    auto& batch = hw.flush_batch_scratch;
+    auto& remain = hw.flush_remain_scratch;
+    auto& obs_refs = hw.flush_obs_refs_scratch;
+    auto& obs_targets = hw.flush_obs_targets_scratch;
+    auto& ref_offsets = hw.flush_ref_offsets_scratch;
+    batch.clear();
+    remain.clear();
+    obs_refs.clear();
+    ref_offsets.clear();
     batch.reserve(match_count);
     remain.reserve(hw.staged_comm_hw.size());
-    std::vector<LongSoRef> obs_refs;
     obs_refs.reserve(total_refs_needed);
-    std::vector<uint64_t> obs_targets(total_refs_needed, 0ull);
-    std::vector<size_t> ref_offsets;
+    obs_targets.assign(total_refs_needed, 0ull);
     ref_offsets.reserve(match_count);
 
     for (const auto& iv : hw.staged_comm_hw) {
@@ -1246,7 +1252,8 @@ void profiler_flush_comm_hw_intervals(const Device& dev, uint32_t so_idx) noexce
             iv.tx_bytes, (iv.rtr_end_target != 0ull), false});
       }
     }
-    hw.staged_comm_hw = std::move(remain);
+    hw.staged_comm_hw.swap(remain);
+    remain.clear();
     hw.has_staged_comm.store(!hw.staged_comm_hw.empty(), std::memory_order_release);
     if (batch.empty()) return;
 

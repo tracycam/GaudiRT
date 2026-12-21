@@ -5479,33 +5479,14 @@ int main() {
     std::printf("  PASS [30]: Gate 0 recursive *_ms null-gating, P1-M2/M3, timeline, _gbs units & alias guard\n");
   }
 
-  // [31] Comm Road-A rank-invariant transport & IDLE-rank recv_reg safety guards
+  // [31] Comm DirectVaMode rank-invariant protocol selection guards
   {
-    auto throws_invalid = [](auto&& fn) -> bool {
-      try {
-        fn();
-        return false;
-      } catch (const std::invalid_argument&) {
-        return true;
-      }
-    };
-    validate_channel_slot_bytes(0u, 8u);
-    validate_channel_slot_bytes(16u * 1024u * 1024u, 8u);
-    validate_channel_slot_bytes(2048u, 8u);
-    CHECK(throws_invalid([&]() { validate_channel_slot_bytes(100u, 8u); }));    // unaligned
-    CHECK(throws_invalid([&]() { validate_channel_slot_bytes(1024u, 8u); }));   // < 8 * 256
-
-    // Road A: transport depends strictly on collective channel_slot_bytes & op kind, NEVER reg_table.
-    CHECK(eager_compute_uses_channel(16u * 1024u * 1024u, /*is_all_to_all_v=*/false));
-    CHECK(!eager_compute_uses_channel(16u * 1024u * 1024u, /*is_all_to_all_v=*/true));
-    CHECK(!eager_compute_uses_channel(0u, /*is_all_to_all_v=*/false));
-
     // Direct VA mode SSOT: depends strictly on collective execution mode, never local reg_table/inplace.
     CHECK(select_direct_va_mode(/*allow_dynamic=*/false, /*cached=*/false) == DirectVaMode::RegTable);
     CHECK(select_direct_va_mode(/*allow_dynamic=*/false, /*cached=*/true)  == DirectVaMode::RegTable);
     CHECK(select_direct_va_mode(/*allow_dynamic=*/true,  /*cached=*/true)  == DirectVaMode::Cached);
     CHECK(select_direct_va_mode(/*allow_dynamic=*/true,  /*cached=*/false) == DirectVaMode::DynamicExchange);
-    std::printf("  PASS [31]: Comm Road-A channel_slot_bytes & rank-invariant protocol selection guards\n");
+    std::printf("  PASS [31]: Comm DirectVaMode rank-invariant protocol selection guards\n");
   }
 
   // [32] Graph-Level Ephemeral HBM -> 48 MiB SRAM Promotion Planner & MME Translation Parity

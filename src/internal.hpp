@@ -431,7 +431,8 @@ struct CommInternalAccess {
                                        CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
                                        size_t count, DType dtype, ReduceOp op,
-                                       uint32_t root, bool require_registered);
+                                       uint32_t root, bool require_registered,
+                                       bool skip_reg_table_check = false);
   static Event enqueue_comm_step_async(const std::shared_ptr<Comm::Impl>& impl,
                                        CommOpKind kind,
                                        uint64_t send_addr, uint64_t recv_addr,
@@ -444,7 +445,8 @@ struct CommInternalAccess {
                                        bool allow_dynamic_va_exchange,
                                        bool submit_now = true,
                                        void (*flush_cb)(void*) = nullptr,
-                                       void* flush_ctx = nullptr);
+                                       void* flush_ctx = nullptr,
+                                       bool prevalidated = false);
   static Event enqueue_small_inbox_async(const std::shared_ptr<Comm::Impl>& impl,
                                          uint64_t send_addr, uint64_t recv_addr,
                                          size_t count, DType dtype, ReduceOp op,
@@ -453,7 +455,8 @@ struct CommInternalAccess {
                                          int32_t fixed_slot,
                                          bool submit_now = true,
                                          void (*flush_cb)(void*) = nullptr,
-                                         void* flush_ctx = nullptr);
+                                         void* flush_ctx = nullptr,
+                                         bool prevalidated = false);
   static Event enqueue_small_broadcast_async(const std::shared_ptr<Comm::Impl>& impl,
                                              uint64_t buf_addr,
                                              size_t count, DType dtype, uint32_t root,
@@ -462,7 +465,8 @@ struct CommInternalAccess {
                                              int32_t fixed_slot,
                                              bool submit_now = true,
                                              void (*flush_cb)(void*) = nullptr,
-                                             void* flush_ctx = nullptr);
+                                             void* flush_ctx = nullptr,
+                                             bool prevalidated = false);
   static void flush_comm_stream(const std::shared_ptr<Comm::Impl>& impl);
   static bool comm_stream_dirty_or_faulted(const std::shared_ptr<Comm::Impl>& impl) noexcept;
   static void fault_comm_stream(const std::shared_ptr<Comm::Impl>& impl) noexcept;
@@ -489,14 +493,8 @@ struct CommInternalAccess {
                                          bool allow_dynamic_va_exchange,
                                          bool submit_now = true,
                                          void (*flush_cb)(void*) = nullptr,
-                                         void* flush_ctx = nullptr);
-  static Event launch_comm_step(const std::shared_ptr<Comm::Impl>& impl,
-                                Stream& compute_stream,
-                                CommOpKind kind,
-                                uint64_t send_addr, uint64_t recv_addr,
-                                size_t count, DType dtype, ReduceOp op,
-                                uint32_t root,
-                                bool defer_compute_wait_submit);
+                                         void* flush_ctx = nullptr,
+                                         bool prevalidated = false);
 };
 
 struct PackedGraph;
@@ -678,6 +676,12 @@ struct Device::Impl {
     std::vector<StagedCommHw> staged_comm_hw;
     std::vector<CommHwRec> comm_hw_recs;
     std::vector<std::pair<uint64_t, uint64_t>> comm_overflow_by_session;
+    // Reusable scratch buffers for profiler_flush_comm_hw_intervals (0 per-flush heap allocs).
+    std::vector<StagedCommHw> flush_batch_scratch;
+    std::vector<StagedCommHw> flush_remain_scratch;
+    std::vector<detail::LongSoRef> flush_obs_refs_scratch;
+    std::vector<uint64_t> flush_obs_targets_scratch;
+    std::vector<size_t> flush_ref_offsets_scratch;
   };
   mutable ProfilerHw profiler_hw;
 
