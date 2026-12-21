@@ -2301,6 +2301,138 @@ void run_strided_view_parity_tests(Device& dev, Stream& stream, KernelCache& cac
   check_exact_bytes("4e. delta_rule_prefill_wy strided ssm", d_s1, d_s2, ssm_bytes);
 }
 
+void run_stream_mix_stats_tests(Device& dev, Stream& stream, KernelCache& cache) {
+  std::printf("\n--- Section 5: stream_mix_stats Weight-Stationary Split-D & MME Crossover ---\n");
+  SramArena sram = dev.sram_arena();
+
+  auto check_case = [&](const char* label, uint32_t T, uint32_t M, uint32_t H) {
+    const uint32_t D = M * H;
+    const uint32_t C = (2u + M) * M;
+    const uint32_t siters = 20u;
+    const float rms_eps = 1e-20f, eps = 1e-6f;
+
+    std::vector<uint16_t> hx(static_cast<size_t>(T) * D);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = f32_to_bf16(det_val(i, 911u + T, 0.8f));
+    std::vector<float> hw(static_cast<size_t>(C) * D);
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = det_val(i, 947u + M, 0.03f);
+    const std::vector<float> hsc = {0.10f, 0.15f, 0.20f};
+    std::vector<float> hb(C);
+    for (uint32_t i = 0; i < C; ++i) hb[i] = det_val(i, 977u, 0.05f);
+
+    auto d_x    = dev.alloc_hbm(std::max<size_t>(hx.size() * 2u, 256u), 256);
+    auto d_w    = dev.alloc_hbm(std::max<size_t>(hw.size() * 4u, 256u), 256);
+    auto d_sc   = dev.alloc_hbm(256u, 256);
+    auto d_b    = dev.alloc_hbm(std::max<size_t>(C * 4u, 256u), 256);
+    auto d_pre  = dev.alloc_hbm(std::max<size_t>(T * M * 4u, 256u), 256);
+    auto d_post = dev.alloc_hbm(std::max<size_t>(T * M * 4u, 256u), 256);
+    auto d_comb = dev.alloc_hbm(std::max<size_t>(T * M * M * 4u, 256u), 256);
+
+    if (!hx.empty()) dev.copy_h2d(d_x.dev_addr, hx.data(), hx.size() * 2u);
+    dev.copy_h2d(d_w.dev_addr, hw.data(), hw.size() * 4u);
+    dev.copy_h2d(d_sc.dev_addr, hsc.data(), hsc.size() * 4u);
+    dev.copy_h2d(d_b.dev_addr, hb.data(), hb.size() * 4u);
+
+    if (T == 0u) {
+      bool threw = false;
+      try {
+        stream_mix_stats(stream, cache, sram,
+                         d_x.addr(), d_w.addr(), d_sc.addr(), d_b.addr(),
+                         d_pre.addr(), d_post.addr(), d_comb.addr(),
+                         0u, M, H, siters, rms_eps, eps);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      if (!threw) {
+        std::printf("  [FAIL] %s: expected std::invalid_argument on T=0\n", label);
+        ++g_fails;
+      } else {
+        std::printf("  [PASS] %s (T=0 rejected cleanly)\n", label);
+      }
+      return;
+    }
+
+    stream_mix_stats(stream, cache, sram,
+                     d_x.addr(), d_w.addr(), d_sc.addr(), d_b.addr(),
+                     d_pre.addr(), d_post.addr(), d_comb.addr(),
+                     T, M, H, siters, rms_eps, eps);
+    stream.sync();
+
+    std::vector<float> g_pre(T * M), g_post(T * M), g_comb(T * M * M);
+    dev.copy_d2h(g_pre.data(),  d_pre.dev_addr,  g_pre.size() * 4u);
+    dev.copy_d2h(g_post.data(), d_post.dev_addr, g_post.size() * 4u);
+    dev.copy_d2h(g_comb.data(), d_comb.dev_addr, g_comb.size() * 4u);
+
+    std::vector<double> r_pre(T * M), r_post(T * M), r_comb(T * M * M);
+    for (uint32_t t = 0; t < T; ++t) {
+      double ssq = 0.0;
+      for (uint32_t d = 0; d < D; ++d) {
+        const double v = static_cast<double>(bf16_to_f32(hx[static_cast<size_t>(t) * D + d]));
+        ssq += v * v;
+      }
+      const double inv_rms = 1.0 / std::sqrt(ssq / static_cast<double>(D) + static_cast<double>(rms_eps));
+      std::vector<double> proj(C, 0.0);
+      for (uint32_t c = 0; c < C; ++c) {
+        double acc = 0.0;
+        for (uint32_t d = 0; d < D; ++d) {
+          acc += static_cast<double>(bf16_to_f32(hx[static_cast<size_t>(t) * D + d])) *
+                 static_cast<double>(hw[static_cast<size_t>(c) * D + d]);
+        }
+        proj[c] = acc * inv_rms;
+      }
+      auto sigmoid = [](double z) { return 1.0 / (1.0 + std::exp(-z)); };
+      for (uint32_t m = 0; m < M; ++m) {
+        r_pre[t * M + m]  = sigmoid(proj[m] * hsc[0] + hb[m]) + eps;
+        r_post[t * M + m] = 2.0 * sigmoid(proj[M + m] * hsc[1] + hb[M + m]);
+      }
+      std::vector<double> p(M * M, 0.0);
+      for (uint32_t r = 0; r < M; ++r) {
+        double rmax = -1e300;
+        for (uint32_t k = 0; k < M; ++k) {
+          const double l = proj[2u * M + r * M + k] * hsc[2] + hb[2u * M + r * M + k];
+          p[r * M + k] = l;
+          if (l > rmax) rmax = l;
+        }
+        double rsum = 0.0;
+        for (uint32_t k = 0; k < M; ++k) { p[r * M + k] = std::exp(p[r * M + k] - rmax); rsum += p[r * M + k]; }
+        for (uint32_t k = 0; k < M; ++k) p[r * M + k] = p[r * M + k] / rsum + eps;
+      }
+      for (uint32_t it = 0; it < siters; ++it) {
+        if (it > 0u) {
+          for (uint32_t r = 0; r < M; ++r) {
+            double rsum = 0.0;
+            for (uint32_t k = 0; k < M; ++k) rsum += p[r * M + k];
+            for (uint32_t k = 0; k < M; ++k) p[r * M + k] /= (rsum + eps);
+          }
+        }
+        for (uint32_t k = 0; k < M; ++k) {
+          double csum = 0.0;
+          for (uint32_t r = 0; r < M; ++r) csum += p[r * M + k];
+          for (uint32_t r = 0; r < M; ++r) p[r * M + k] /= (csum + eps);
+        }
+      }
+      for (uint32_t idx = 0; idx < M * M; ++idx) r_comb[t * M * M + idx] = p[idx];
+    }
+
+    const std::string sp = std::string(label) + " [pre]";
+    const std::string sq = std::string(label) + " [post]";
+    const std::string sc = std::string(label) + " [comb]";
+    check_f32_vs_f64(sp.c_str(), g_pre,  r_pre,  5e-4, 5e-4);
+    check_f32_vs_f64(sq.c_str(), g_post, r_post, 5e-4, 5e-4);
+    check_f32_vs_f64(sc.c_str(), g_comb, r_comb, 5e-4, 5e-4);
+  };
+
+  check_case("5a. stream_mix_stats T=0 M=4 H=5120",   0u, 4u, 5120u);
+  check_case("5b. stream_mix_stats T=1 M=4 H=5120",   1u, 4u, 5120u);
+  check_case("5c. stream_mix_stats T=4 M=4 H=5120",   4u, 4u, 5120u);
+  check_case("5d. stream_mix_stats T=5 M=4 H=5120",   5u, 4u, 5120u);
+  check_case("5e. stream_mix_stats T=8 M=4 H=5120",   8u, 4u, 5120u);
+  check_case("5f. stream_mix_stats T=9 M=4 H=5120",   9u, 4u, 5120u);
+  check_case("5g. stream_mix_stats T=16 M=4 H=5120", 16u, 4u, 5120u);
+  check_case("5h. stream_mix_stats T=20 M=4 H=5120", 20u, 4u, 5120u);
+  check_case("5i. stream_mix_stats T=5 M=4 H=197 (tail-D)", 5u, 4u, 197u);
+  check_case("5j. stream_mix_stats T=3 M=8 H=256 (need_hi)", 3u, 8u, 256u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2315,6 +2447,7 @@ int main(int argc, char** argv) {
   run_delta_recurrent_tests(*dev, stream, cache);
   run_delta_wy_prefill_tests(*dev, stream, cache);
   run_strided_view_parity_tests(*dev, stream, cache);
+  run_stream_mix_stats_tests(*dev, stream, cache);
 
   if (g_fails != 0) {
     std::printf("\n=== TEST 08 FAILED (%d failures) ===\n", g_fails);

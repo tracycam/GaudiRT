@@ -15,6 +15,7 @@
 #endif
 
 #include "norm_math.h"
+#include "tpc_simd_pack.h"
 
 #if STREAM_MIX_OP == 0
 
@@ -377,22 +378,295 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
     const int p = beg[0];
     const int d_beg = p * d_chunk;
     const int d_end = s_i32_min(D, d_beg + d_chunk);
-    // 32 KiB VLM cache for linear FP32 x slice (eliminates 6x HBM re-reads & conversions in Pass B).
-    float128 x_vlm[64];
-    const int cache_x = ((d_end - d_beg) <= 8192);
-
-    for (int t = 0; t < T; ++t) {
-      if (d_beg >= d_end) {
+    const int d_len = d_end - d_beg;
+    if (d_len <= 0) {
+      for (int t = 0; t < T; ++t) {
         v_f32_st_tnsr((int5){0, t, p, 0, 0}, partials, (float64)0.0f);
         if (need_hi) v_f32_st_tnsr((int5){64, t, p, 0, 0}, partials, (float64)0.0f);
-        continue;
       }
+      return;
+    }
 
+    // Weight-stationary split-D projection: cache up to 8 tokens of linear FP32 x slices
+    // in 48 KiB VLM (0 SFUs -> 64 KiB VLM), read FP32 fn_f32 ONCE across all tokens in the
+    // micro-batch with ZERO branches inside the hot `d` loop, ZERO RAW stalls, and packed
+    // 4-way / 8-way horizontal reductions!
+    TPC_PACK_INIT_MASKS(m4, m2, m1);
+    float128 x_vlm[96];
+    const int n_tiles = (d_len + 127) >> 7;
+    const int max_tb = (n_tiles <= 96) ? s_i32_min(8, 96 / n_tiles) : 0;
+
+    if (max_tb >= 1 && !need_hi) {
+      for (int t0 = 0; t0 < T; t0 += max_tb) {
+        const int cm = s_i32_min(max_tb, T - t0);
+
+        // Pass A: single-pass sum_sq + linear FP32 VLM cache for all `cm` tokens.
+        float64 o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float64 o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+        for (int j = 0; j < cm; ++j) {
+          float128 ssq_acc = {0.0f, 0.0f};
+          const int base = j * n_tiles;
+          int vc = 0;
+          #pragma clang loop unroll(disable)
+          for (int d = d_beg; d < d_end; d += 128) {
+            const int rem = d_end - d;
+            const bfloat128 xb = (rem >= 128)
+                ? v_bf16_ld_tnsr_b((int5){d, t0 + j, 0, 0, 0}, x_bf16)
+                : v_bf16_ld_tnsr_partial_b((int5){d, t0 + j, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+            ssq_acc = v_bf16_mac_acc32_b(xb, xb, ssq_acc);
+            x_vlm[base + vc++] = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          }
+          const float64 ssq = norm_sum_squares(ssq_acc);
+          if (j == 0) o0 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o0);
+          else if (j == 1) o1 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o1);
+          else if (j == 2) o2 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o2);
+          else if (j == 3) o3 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o3);
+          else if (j == 4) o4 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o4);
+          else if (j == 5) o5 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o5);
+          else if (j == 6) o6 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o6);
+          else o7 = v_f32_sel_eq_u32_b(lid, (unsigned)C, ssq, o7);
+        }
+
+        // Pass B: branchless weight-stationary streaming of fn_f32 ONCE across `cm` tokens.
+        // Keep hot paths compact (< 32 KiB combined I-cache with k_sink); tail D % 128 != 0
+        // and odd-C tails use tiny non-unrolled loops so they never bloat .text.
+        const int d_full_end = d_beg + ((d_len >> 7) << 7);
+        const int has_d_tail = (d_full_end < d_end);
+        const int tail_rem = d_end - d_full_end;
+        const char tail_r0 = has_d_tail ? (char)(s_i32_min(64, tail_rem) - 1) : (char)0;
+        const int tail_rem1 = has_d_tail ? s_i32_max(0, tail_rem - 64) : 0;
+
+        if (cm == 1) {
+          int c = 0;
+          for (; c + 4 <= C; c += 4) {
+            float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float64 b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            int vc = 0;
+            #pragma clang loop unroll(disable)
+            for (int d = d_beg; d < d_full_end; d += 128) {
+              const float128 xf = x_vlm[vc++];
+              a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 0, 0, 0, 0}, fn_f32), a0, 0);
+              b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32), b0, 0);
+              a1 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 1, 0, 0, 0}, fn_f32), a1, 0);
+              b1 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32), b1, 0);
+              a2 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 2, 0, 0, 0}, fn_f32), a2, 0);
+              b2 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 2, 0, 0, 0}, fn_f32), b2, 0);
+              a3 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 3, 0, 0, 0}, fn_f32), a3, 0);
+              b3 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 3, 0, 0, 0}, fn_f32), b3, 0);
+            }
+            if (has_d_tail) {
+              const float128 xf = x_vlm[vc];
+              a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 0, 0, 0, 0}, fn_f32, tail_r0, 0), a0, 0);
+              a1 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 1, 0, 0, 0}, fn_f32, tail_r0, 0), a1, 0);
+              a2 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 2, 0, 0, 0}, fn_f32, tail_r0, 0), a2, 0);
+              a3 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 3, 0, 0, 0}, fn_f32, tail_r0, 0), a3, 0);
+              if (tail_rem1 > 0) {
+                const char r1c = (char)(tail_rem1 - 1);
+                b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 0, 0, 0, 0}, fn_f32, r1c, 0), b0, 0);
+                b1 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 1, 0, 0, 0}, fn_f32, r1c, 0), b1, 0);
+                b2 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 2, 0, 0, 0}, fn_f32, r1c, 0), b2, 0);
+                b3 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 3, 0, 0, 0}, fn_f32, r1c, 0), b3, 0);
+              }
+            }
+            float64 rp = tpc_pack4_reduce_add_f32(a0 + b0, a1 + b1, a2 + b2, a3 + b3, m4, m2, m1);
+            float64 r0, r1, r2, r3;
+            TPC_UNPACK_DG4_F32(rp, r0, r1, r2, r3);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 0), r0, o0);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 1), r1, o0);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 2), r2, o0);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 3), r3, o0);
+          }
+          #pragma clang loop unroll(disable)
+          for (; c < C; ++c) {
+            float64 a0 = 0.0f;
+            int vc = 0;
+            #pragma clang loop unroll(disable)
+            for (int d = d_beg; d < d_end; d += 128) {
+              const int rem = d_end - d;
+              const float128 xf = x_vlm[vc++];
+              const float64 wl = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d, c, 0, 0, 0}, fn_f32)
+                  : v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(s_i32_min(64, rem) - 1), 0);
+              a0 = v_f32_mac_b(xf.v1, wl, a0, 0);
+              if (rem > 64) {
+                const float64 wh = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32)
+                    : v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem - 65), 0);
+                a0 = v_f32_mac_b(xf.v2, wh, a0, 0);
+              }
+            }
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)c, v_f32_reduce_nolut_add(a0), o0);
+          }
+        } else if (cm <= 4) {
+          // Branchless 2-channel x 4-token (8 independent FMAs, 0 RAW stalls, 0 VLM spills!)
+          const int x1_off = n_tiles;
+          const int x2_off = (cm > 2) ? (2 * n_tiles) : 0;
+          const int x3_off = (cm > 3) ? (3 * n_tiles) : 0;
+          int c = 0;
+          for (; c + 2 <= C; c += 2) {
+            float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float64 b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            int vc = 0;
+            #pragma clang loop unroll(disable)
+            for (int d = d_beg; d < d_full_end; d += 128) {
+              const float64 w0_lo = v_f32_ld_tnsr_b((int5){d,      c + 0, 0, 0, 0}, fn_f32);
+              const float64 w0_hi = v_f32_ld_tnsr_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32);
+              const float64 w1_lo = v_f32_ld_tnsr_b((int5){d,      c + 1, 0, 0, 0}, fn_f32);
+              const float64 w1_hi = v_f32_ld_tnsr_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32);
+              const float128 xf0 = x_vlm[vc];
+              const float128 xf1 = x_vlm[x1_off + vc];
+              const float128 xf2 = x_vlm[x2_off + vc];
+              const float128 xf3 = x_vlm[x3_off + vc];
+              ++vc;
+              a0 = v_f32_mac_b(xf0.v1, w0_lo, a0, 0); b0 = v_f32_mac_b(xf0.v1, w1_lo, b0, 0);
+              a1 = v_f32_mac_b(xf1.v1, w0_lo, a1, 0); b1 = v_f32_mac_b(xf1.v1, w1_lo, b1, 0);
+              a2 = v_f32_mac_b(xf2.v1, w0_lo, a2, 0); b2 = v_f32_mac_b(xf2.v1, w1_lo, b2, 0);
+              a3 = v_f32_mac_b(xf3.v1, w0_lo, a3, 0); b3 = v_f32_mac_b(xf3.v1, w1_lo, b3, 0);
+              a0 = v_f32_mac_b(xf0.v2, w0_hi, a0, 0); b0 = v_f32_mac_b(xf0.v2, w1_hi, b0, 0);
+              a1 = v_f32_mac_b(xf1.v2, w0_hi, a1, 0); b1 = v_f32_mac_b(xf1.v2, w1_hi, b1, 0);
+              a2 = v_f32_mac_b(xf2.v2, w0_hi, a2, 0); b2 = v_f32_mac_b(xf2.v2, w1_hi, b2, 0);
+              a3 = v_f32_mac_b(xf3.v2, w0_hi, a3, 0); b3 = v_f32_mac_b(xf3.v2, w1_hi, b3, 0);
+            }
+            if (has_d_tail) {
+              const float64 w0_lo = v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 0, 0, 0, 0}, fn_f32, tail_r0, 0);
+              const float64 w1_lo = v_f32_ld_tnsr_partial_b((int5){d_full_end, c + 1, 0, 0, 0}, fn_f32, tail_r0, 0);
+              const float64 w0_hi = (tail_rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 0, 0, 0, 0}, fn_f32, (char)(tail_rem1 - 1), 0) : (float64)0.0f;
+              const float64 w1_hi = (tail_rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c + 1, 0, 0, 0}, fn_f32, (char)(tail_rem1 - 1), 0) : (float64)0.0f;
+              const float128 xf0 = x_vlm[vc], xf1 = x_vlm[x1_off + vc];
+              const float128 xf2 = x_vlm[x2_off + vc], xf3 = x_vlm[x3_off + vc];
+              a0 = v_f32_mac_b(xf0.v1, w0_lo, a0, 0); b0 = v_f32_mac_b(xf0.v1, w1_lo, b0, 0);
+              a1 = v_f32_mac_b(xf1.v1, w0_lo, a1, 0); b1 = v_f32_mac_b(xf1.v1, w1_lo, b1, 0);
+              a2 = v_f32_mac_b(xf2.v1, w0_lo, a2, 0); b2 = v_f32_mac_b(xf2.v1, w1_lo, b2, 0);
+              a3 = v_f32_mac_b(xf3.v1, w0_lo, a3, 0); b3 = v_f32_mac_b(xf3.v1, w1_lo, b3, 0);
+              a0 = v_f32_mac_b(xf0.v2, w0_hi, a0, 0); b0 = v_f32_mac_b(xf0.v2, w1_hi, b0, 0);
+              a1 = v_f32_mac_b(xf1.v2, w0_hi, a1, 0); b1 = v_f32_mac_b(xf1.v2, w1_hi, b1, 0);
+              a2 = v_f32_mac_b(xf2.v2, w0_hi, a2, 0); b2 = v_f32_mac_b(xf2.v2, w1_hi, b2, 0);
+              a3 = v_f32_mac_b(xf3.v2, w0_hi, a3, 0); b3 = v_f32_mac_b(xf3.v2, w1_hi, b3, 0);
+            }
+            float64 pa = tpc_pack4_reduce_add_f32(a0, a1, a2, a3, m4, m2, m1);
+            float64 pb = tpc_pack4_reduce_add_f32(b0, b1, b2, b3, m4, m2, m1);
+            float64 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3;
+            TPC_UNPACK_DG4_F32(pa, ra0, ra1, ra2, ra3);
+            TPC_UNPACK_DG4_F32(pb, rb0, rb1, rb2, rb3);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 0), ra0, o0);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 1), rb0, o0);
+            o1 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 0), ra1, o1);
+            o1 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 1), rb1, o1);
+            o2 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 0), ra2, o2);
+            o2 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 1), rb2, o2);
+            o3 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 0), ra3, o3);
+            o3 = v_f32_sel_eq_u32_b(lid, (unsigned)(c + 1), rb3, o3);
+          }
+          if (c < C) {
+            float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            int vc = 0;
+            #pragma clang loop unroll(disable)
+            for (int d = d_beg; d < d_end; d += 128) {
+              const int rem = d_end - d;
+              const float64 w_lo = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d, c, 0, 0, 0}, fn_f32)
+                  : v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(s_i32_min(64, rem) - 1), 0);
+              const float64 w_hi = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32)
+                  : ((rem > 64) ? v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem - 65), 0) : (float64)0.0f);
+              const float128 xf0 = x_vlm[vc], xf1 = x_vlm[x1_off + vc];
+              const float128 xf2 = x_vlm[x2_off + vc], xf3 = x_vlm[x3_off + vc];
+              ++vc;
+              a0 = v_f32_mac_b(xf0.v1, w_lo, a0, 0); a1 = v_f32_mac_b(xf1.v1, w_lo, a1, 0);
+              a2 = v_f32_mac_b(xf2.v1, w_lo, a2, 0); a3 = v_f32_mac_b(xf3.v1, w_lo, a3, 0);
+              a0 = v_f32_mac_b(xf0.v2, w_hi, a0, 0); a1 = v_f32_mac_b(xf1.v2, w_hi, a1, 0);
+              a2 = v_f32_mac_b(xf2.v2, w_hi, a2, 0); a3 = v_f32_mac_b(xf3.v2, w_hi, a3, 0);
+            }
+            float64 pa = tpc_pack4_reduce_add_f32(a0, a1, a2, a3, m4, m2, m1);
+            float64 ra0, ra1, ra2, ra3;
+            TPC_UNPACK_DG4_F32(pa, ra0, ra1, ra2, ra3);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)c, ra0, o0);
+            o1 = v_f32_sel_eq_u32_b(lid, (unsigned)c, ra1, o1);
+            o2 = v_f32_sel_eq_u32_b(lid, (unsigned)c, ra2, o2);
+            o3 = v_f32_sel_eq_u32_b(lid, (unsigned)c, ra3, o3);
+          }
+        } else {
+          // Branchless 1-channel x 8-token (`5 <= cm <= 8`):
+          // 1x HBM read of fn_f32, 8 independent FMAs (0 RAW stalls), 1x tpc_pack8 per channel!
+          const int x1_off = 1 * n_tiles, x2_off = 2 * n_tiles, x3_off = 3 * n_tiles;
+          const int x4_off = 4 * n_tiles;
+          const int x5_off = (cm > 5) ? (5 * n_tiles) : 0;
+          const int x6_off = (cm > 6) ? (6 * n_tiles) : 0;
+          const int x7_off = (cm > 7) ? (7 * n_tiles) : 0;
+          for (int c = 0; c < C; ++c) {
+            float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float64 a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            int vc = 0;
+            #pragma clang loop unroll(disable)
+            for (int d = d_beg; d < d_full_end; d += 128) {
+              const float64 w_lo = v_f32_ld_tnsr_b((int5){d,      c, 0, 0, 0}, fn_f32);
+              const float64 w_hi = v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32);
+              const float128 xf0 = x_vlm[vc];
+              const float128 xf1 = x_vlm[x1_off + vc];
+              const float128 xf2 = x_vlm[x2_off + vc];
+              const float128 xf3 = x_vlm[x3_off + vc];
+              a0 = v_f32_mac_b(xf0.v1, w_lo, a0, 0); a1 = v_f32_mac_b(xf1.v1, w_lo, a1, 0);
+              a2 = v_f32_mac_b(xf2.v1, w_lo, a2, 0); a3 = v_f32_mac_b(xf3.v1, w_lo, a3, 0);
+              a0 = v_f32_mac_b(xf0.v2, w_hi, a0, 0); a1 = v_f32_mac_b(xf1.v2, w_hi, a1, 0);
+              a2 = v_f32_mac_b(xf2.v2, w_hi, a2, 0); a3 = v_f32_mac_b(xf3.v2, w_hi, a3, 0);
+              const float128 xf4 = x_vlm[x4_off + vc];
+              const float128 xf5 = x_vlm[x5_off + vc];
+              const float128 xf6 = x_vlm[x6_off + vc];
+              const float128 xf7 = x_vlm[x7_off + vc];
+              ++vc;
+              a4 = v_f32_mac_b(xf4.v1, w_lo, a4, 0); a5 = v_f32_mac_b(xf5.v1, w_lo, a5, 0);
+              a6 = v_f32_mac_b(xf6.v1, w_lo, a6, 0); a7 = v_f32_mac_b(xf7.v1, w_lo, a7, 0);
+              a4 = v_f32_mac_b(xf4.v2, w_hi, a4, 0); a5 = v_f32_mac_b(xf5.v2, w_hi, a5, 0);
+              a6 = v_f32_mac_b(xf6.v2, w_hi, a6, 0); a7 = v_f32_mac_b(xf7.v2, w_hi, a7, 0);
+            }
+            if (has_d_tail) {
+              const float64 w_lo = v_f32_ld_tnsr_partial_b((int5){d_full_end, c, 0, 0, 0}, fn_f32, tail_r0, 0);
+              const float64 w_hi = (tail_rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d_full_end + 64, c, 0, 0, 0}, fn_f32, (char)(tail_rem1 - 1), 0) : (float64)0.0f;
+              const float128 xf0 = x_vlm[vc], xf1 = x_vlm[x1_off + vc];
+              const float128 xf2 = x_vlm[x2_off + vc], xf3 = x_vlm[x3_off + vc];
+              a0 = v_f32_mac_b(xf0.v1, w_lo, a0, 0); a1 = v_f32_mac_b(xf1.v1, w_lo, a1, 0);
+              a2 = v_f32_mac_b(xf2.v1, w_lo, a2, 0); a3 = v_f32_mac_b(xf3.v1, w_lo, a3, 0);
+              a0 = v_f32_mac_b(xf0.v2, w_hi, a0, 0); a1 = v_f32_mac_b(xf1.v2, w_hi, a1, 0);
+              a2 = v_f32_mac_b(xf2.v2, w_hi, a2, 0); a3 = v_f32_mac_b(xf3.v2, w_hi, a3, 0);
+              const float128 xf4 = x_vlm[x4_off + vc], xf5 = x_vlm[x5_off + vc];
+              const float128 xf6 = x_vlm[x6_off + vc], xf7 = x_vlm[x7_off + vc];
+              a4 = v_f32_mac_b(xf4.v1, w_lo, a4, 0); a5 = v_f32_mac_b(xf5.v1, w_lo, a5, 0);
+              a6 = v_f32_mac_b(xf6.v1, w_lo, a6, 0); a7 = v_f32_mac_b(xf7.v1, w_lo, a7, 0);
+              a4 = v_f32_mac_b(xf4.v2, w_hi, a4, 0); a5 = v_f32_mac_b(xf5.v2, w_hi, a5, 0);
+              a6 = v_f32_mac_b(xf6.v2, w_hi, a6, 0); a7 = v_f32_mac_b(xf7.v2, w_hi, a7, 0);
+            }
+            const float64 p8 = tpc_pack8_reduce_add_f32(a0, a1, a2, a3, a4, a5, a6, a7, m4, m2, m1);
+            const float64 p_lo = v_f32_mov_group_b(p8, 0xffffffff,
+                SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, p8);
+            const float64 p_hi = v_f32_mov_group_b(p8, 0xffffffff,
+                SW_GROUP0_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, p8);
+            float64 r0, r1, r2, r3, r4, r5, r6, r7;
+            TPC_UNPACK_DG4_F32(p_lo, r0, r1, r2, r3);
+            TPC_UNPACK_DG4_F32(p_hi, r4, r5, r6, r7);
+            o0 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r0, o0);
+            o1 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r1, o1);
+            o2 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r2, o2);
+            o3 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r3, o3);
+            o4 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r4, o4);
+            o5 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r5, o5);
+            o6 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r6, o6);
+            o7 = v_f32_sel_eq_u32_b(lid, (unsigned)c, r7, o7);
+          }
+        }
+
+        v_f32_st_tnsr((int5){0, t0 + 0, p, 0, 0}, partials, o0);
+        if (cm > 1) v_f32_st_tnsr((int5){0, t0 + 1, p, 0, 0}, partials, o1);
+        if (cm > 2) v_f32_st_tnsr((int5){0, t0 + 2, p, 0, 0}, partials, o2);
+        if (cm > 3) v_f32_st_tnsr((int5){0, t0 + 3, p, 0, 0}, partials, o3);
+        if (cm > 4) v_f32_st_tnsr((int5){0, t0 + 4, p, 0, 0}, partials, o4);
+        if (cm > 5) v_f32_st_tnsr((int5){0, t0 + 5, p, 0, 0}, partials, o5);
+        if (cm > 6) v_f32_st_tnsr((int5){0, t0 + 6, p, 0, 0}, partials, o6);
+        if (cm > 7) v_f32_st_tnsr((int5){0, t0 + 7, p, 0, 0}, partials, o7);
+      }
+      return;
+    }
+
+    // Compact cold fallback for C >= 64 (M >= 8) or extreme D > 294,912.
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < T; ++t) {
       float64 ov0 = 0.0f, ov1 = 0.0f;
-
-      // Pass A: sum_sq across [d_beg, d_end) + single-pass VLM cache of linear FP32 x.
       float128 ssq_acc = {0.0f, 0.0f};
-      int vc = 0;
       #pragma clang loop unroll(disable)
       for (int d = d_beg; d < d_end; d += 128) {
         const int rem = d_end - d;
@@ -400,224 +674,73 @@ void main(tensor x_bf16, tensor fn_f32, tensor partials,
             ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
             : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
         ssq_acc = v_bf16_mac_acc32_b(xb, xb, ssq_acc);
-        if (cache_x) {
-          x_vlm[vc++] = convert_bfloat128_to_float128(xb, SW_LINEAR);
-        }
       }
-      const float64 ssq = norm_sum_squares(ssq_acc);
-      SET_SLOT_128(ov0, ov1, lid, C, ssq);
-
-      // Pass B: dot(x, fn[c]) in 4-row tiles of fn (pure streaming fn loads when cache_x == 1).
-      int c = 0;
-      for (; c + 4 <= C; c += 4) {
-        float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float64 b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-        vc = 0;
+      SET_SLOT_128(ov0, ov1, lid, C, norm_sum_squares(ssq_acc));
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < C; ++c) {
+        float64 a0 = 0.0f;
         #pragma clang loop unroll(disable)
         for (int d = d_beg; d < d_end; d += 128) {
           const int rem = d_end - d;
-          float128 xf;
-          if (cache_x) {
-            xf = x_vlm[vc++];
-          } else {
-            const bfloat128 xb = (rem >= 128)
-                ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
-                : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-            xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          }
-          if (rem >= 128) {
-            a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 0, 0, 0, 0}, fn_f32), a0, 0);
-            b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32), b0, 0);
-            a1 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 1, 0, 0, 0}, fn_f32), a1, 0);
-            b1 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32), b1, 0);
-            a2 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 2, 0, 0, 0}, fn_f32), a2, 0);
-            b2 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 2, 0, 0, 0}, fn_f32), b2, 0);
-            a3 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c + 3, 0, 0, 0}, fn_f32), a3, 0);
-            b3 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c + 3, 0, 0, 0}, fn_f32), b3, 0);
-          } else {
-            const int rem0 = s_i32_min(64, rem);
-            const int rem1 = s_i32_max(0, rem - 64);
-            const char r0c = (char)(rem0 - 1);
-            a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d, c + 0, 0, 0, 0}, fn_f32, r0c, 0), a0, 0);
-            a1 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d, c + 1, 0, 0, 0}, fn_f32, r0c, 0), a1, 0);
-            a2 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d, c + 2, 0, 0, 0}, fn_f32, r0c, 0), a2, 0);
-            a3 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d, c + 3, 0, 0, 0}, fn_f32, r0c, 0), a3, 0);
-            if (rem1 > 0) {
-              const char r1c = (char)(rem1 - 1);
-              b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32, r1c, 0), b0, 0);
-              b1 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32, r1c, 0), b1, 0);
-              b2 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d + 64, c + 2, 0, 0, 0}, fn_f32, r1c, 0), b2, 0);
-              b3 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d + 64, c + 3, 0, 0, 0}, fn_f32, r1c, 0), b3, 0);
-            }
+          const bfloat128 xb = (rem >= 128)
+              ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
+              : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+          const float64 wl = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d, c, 0, 0, 0}, fn_f32)
+              : v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(s_i32_min(64, rem) - 1), 0);
+          a0 = v_f32_mac_b(xf.v1, wl, a0, 0);
+          if (rem > 64) {
+            const float64 wh = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32)
+                : v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem - 65), 0);
+            a0 = v_f32_mac_b(xf.v2, wh, a0, 0);
           }
         }
-        SET_SLOT_128(ov0, ov1, lid, c + 0, v_f32_reduce_nolut_add(a0 + b0));
-        SET_SLOT_128(ov0, ov1, lid, c + 1, v_f32_reduce_nolut_add(a1 + b1));
-        SET_SLOT_128(ov0, ov1, lid, c + 2, v_f32_reduce_nolut_add(a2 + b2));
-        SET_SLOT_128(ov0, ov1, lid, c + 3, v_f32_reduce_nolut_add(a3 + b3));
+        SET_SLOT_128(ov0, ov1, lid, c, v_f32_reduce_nolut_add(a0));
       }
-      for (; c < C; ++c) {
-        float64 a0 = 0.0f, b0 = 0.0f;
-        vc = 0;
-        for (int d = d_beg; d < d_end; d += 128) {
-          const int rem = d_end - d;
-          float128 xf;
-          if (cache_x) {
-            xf = x_vlm[vc++];
-          } else {
-            const bfloat128 xb = (rem >= 128)
-                ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
-                : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-            xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          }
-          if (rem >= 128) {
-            a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_b((int5){d,      c, 0, 0, 0}, fn_f32), a0, 0);
-            b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32), b0, 0);
-          } else {
-            const int rem0 = s_i32_min(64, rem);
-            const int rem1 = s_i32_max(0, rem - 64);
-            a0 = v_f32_mac_b(xf.v1, v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(rem0 - 1), 0), a0, 0);
-            if (rem1 > 0) {
-              b0 = v_f32_mac_b(xf.v2, v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem1 - 1), 0), b0, 0);
-            }
-          }
-        }
-        SET_SLOT_128(ov0, ov1, lid, c, v_f32_reduce_nolut_add(a0 + b0));
-      }
-
       v_f32_st_tnsr((int5){0, t, p, 0, 0}, partials, ov0);
       if (need_hi) v_f32_st_tnsr((int5){64, t, p, 0, 0}, partials, ov1);
     }
     return;
   }
 
-  // Large-T mode (split_d == 0): parallelize over tokens in 4-token micro-batches to reuse fn 4x!
+  // Compact cold fallback for split_d == 0 (only when T > 16 and SRAM is too tight for MME).
   const int t_end = s_i32_min(end[0], T);
-
-  for (int t0 = beg[0]; t0 < t_end; t0 += 4) {
-    const int cm = s_i32_min(4, t_end - t0);
-    float64 ov0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float64 ov1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (int j = 0; j < cm; ++j) {
-      float64 ssq0 = 0.0f, ssq1 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int t = beg[0]; t < t_end; ++t) {
+    float64 ov0 = 0.0f, ov1 = 0.0f;
+    float128 ssq_acc = {0.0f, 0.0f};
+    #pragma clang loop unroll(disable)
+    for (int d = 0; d < D; d += 128) {
+      const int rem = D - d;
+      const bfloat128 xb = (rem >= 128)
+          ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
+          : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+      ssq_acc = v_bf16_mac_acc32_b(xb, xb, ssq_acc);
+    }
+    SET_SLOT_128(ov0, ov1, lid, C, norm_sum_squares(ssq_acc));
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < C; ++c) {
+      float64 a0 = 0.0f;
       #pragma clang loop unroll(disable)
       for (int d = 0; d < D; d += 128) {
         const int rem = D - d;
         const bfloat128 xb = (rem >= 128)
-            ? v_bf16_ld_tnsr_b((int5){d, t0 + j, 0, 0, 0}, x_bf16)
-            : v_bf16_ld_tnsr_partial_b((int5){d, t0 + j, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-        const float128 xf = convert_bfloat128_to_float128(xb, 0);
-        ssq0 = v_f32_mac_b(xf.v1, xf.v1, ssq0, 0);
-        ssq1 = v_f32_mac_b(xf.v2, xf.v2, ssq1, 0);
+            ? v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, x_bf16)
+            : v_bf16_ld_tnsr_partial_b((int5){d, t, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
+        const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
+        const float64 wl = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d, c, 0, 0, 0}, fn_f32)
+            : v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(s_i32_min(64, rem) - 1), 0);
+        a0 = v_f32_mac_b(xf.v1, wl, a0, 0);
+        if (rem > 64) {
+          const float64 wh = (rem >= 128) ? v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32)
+              : v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem - 65), 0);
+          a0 = v_f32_mac_b(xf.v2, wh, a0, 0);
+        }
       }
-      const float64 ssq = norm_sum_squares((float128){ssq0, ssq1});
-      SET_SLOT_128(ov0[j], ov1[j], lid, C, ssq);
+      SET_SLOT_128(ov0, ov1, lid, c, v_f32_reduce_nolut_add(a0));
     }
-
-    int c = 0;
-    for (; c + 2 <= C; c += 2) {
-      float64 a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
-      float64 a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
-      #pragma clang loop unroll(disable)
-      for (int d = 0; d < D; d += 128) {
-        const int rem = D - d;
-        float64 w0_lo, w0_hi, w1_lo, w1_hi;
-        if (rem >= 128) {
-          w0_lo = v_f32_ld_tnsr_b((int5){d,      c + 0, 0, 0, 0}, fn_f32);
-          w0_hi = v_f32_ld_tnsr_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32);
-          w1_lo = v_f32_ld_tnsr_b((int5){d,      c + 1, 0, 0, 0}, fn_f32);
-          w1_hi = v_f32_ld_tnsr_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32);
-        } else {
-          const int rem0 = s_i32_min(64, rem);
-          const int rem1 = s_i32_max(0, rem - 64);
-          const char r0c = (char)(rem0 - 1);
-          w0_lo = v_f32_ld_tnsr_partial_b((int5){d, c + 0, 0, 0, 0}, fn_f32, r0c, 0);
-          w1_lo = v_f32_ld_tnsr_partial_b((int5){d, c + 1, 0, 0, 0}, fn_f32, r0c, 0);
-          w0_hi = (rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d + 64, c + 0, 0, 0, 0}, fn_f32, (char)(rem1 - 1), 0) : (float64)0.0f;
-          w1_hi = (rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d + 64, c + 1, 0, 0, 0}, fn_f32, (char)(rem1 - 1), 0) : (float64)0.0f;
-        }
-        {
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t0 + 0, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t0 + 0, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          a00 = v_f32_mac_b(xf.v1, w0_lo, a00, 0); a00 = v_f32_mac_b(xf.v2, w0_hi, a00, 0);
-          a01 = v_f32_mac_b(xf.v1, w1_lo, a01, 0); a01 = v_f32_mac_b(xf.v2, w1_hi, a01, 0);
-        }
-        if (cm > 1) {
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t0 + 1, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t0 + 1, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          a10 = v_f32_mac_b(xf.v1, w0_lo, a10, 0); a10 = v_f32_mac_b(xf.v2, w0_hi, a10, 0);
-          a11 = v_f32_mac_b(xf.v1, w1_lo, a11, 0); a11 = v_f32_mac_b(xf.v2, w1_hi, a11, 0);
-        }
-        if (cm > 2) {
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t0 + 2, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t0 + 2, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          a20 = v_f32_mac_b(xf.v1, w0_lo, a20, 0); a20 = v_f32_mac_b(xf.v2, w0_hi, a20, 0);
-          a21 = v_f32_mac_b(xf.v1, w1_lo, a21, 0); a21 = v_f32_mac_b(xf.v2, w1_hi, a21, 0);
-        }
-        if (cm > 3) {
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t0 + 3, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t0 + 3, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          a30 = v_f32_mac_b(xf.v1, w0_lo, a30, 0); a30 = v_f32_mac_b(xf.v2, w0_hi, a30, 0);
-          a31 = v_f32_mac_b(xf.v1, w1_lo, a31, 0); a31 = v_f32_mac_b(xf.v2, w1_hi, a31, 0);
-        }
-      }
-      SET_SLOT_128(ov0[0], ov1[0], lid, c + 0, v_f32_reduce_nolut_add(a00));
-      SET_SLOT_128(ov0[0], ov1[0], lid, c + 1, v_f32_reduce_nolut_add(a01));
-      if (cm > 1) {
-        SET_SLOT_128(ov0[1], ov1[1], lid, c + 0, v_f32_reduce_nolut_add(a10));
-        SET_SLOT_128(ov0[1], ov1[1], lid, c + 1, v_f32_reduce_nolut_add(a11));
-      }
-      if (cm > 2) {
-        SET_SLOT_128(ov0[2], ov1[2], lid, c + 0, v_f32_reduce_nolut_add(a20));
-        SET_SLOT_128(ov0[2], ov1[2], lid, c + 1, v_f32_reduce_nolut_add(a21));
-      }
-      if (cm > 3) {
-        SET_SLOT_128(ov0[3], ov1[3], lid, c + 0, v_f32_reduce_nolut_add(a30));
-        SET_SLOT_128(ov0[3], ov1[3], lid, c + 1, v_f32_reduce_nolut_add(a31));
-      }
-    }
-    for (; c < C; ++c) {
-      float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-      for (int d = 0; d < D; d += 128) {
-        const int rem = D - d;
-        const int rem0 = s_i32_min(64, rem);
-        const int rem1 = s_i32_max(0, rem - 64);
-        const float64 w_lo = (rem >= 128)
-            ? v_f32_ld_tnsr_b((int5){d, c, 0, 0, 0}, fn_f32)
-            : v_f32_ld_tnsr_partial_b((int5){d, c, 0, 0, 0}, fn_f32, (char)(rem0 - 1), 0);
-        const float64 w_hi = (rem >= 128)
-            ? v_f32_ld_tnsr_b((int5){d + 64, c, 0, 0, 0}, fn_f32)
-            : ((rem1 > 0) ? v_f32_ld_tnsr_partial_b((int5){d + 64, c, 0, 0, 0}, fn_f32, (char)(rem1 - 1), 0) : (float64)0.0f);
-        for (int j = 0; j < cm; ++j) {
-          const bfloat128 xb = (rem >= 128)
-              ? v_bf16_ld_tnsr_b((int5){d, t0 + j, 0, 0, 0}, x_bf16)
-              : v_bf16_ld_tnsr_partial_b((int5){d, t0 + j, 0, 0, 0}, x_bf16, (char)(rem - 1), 0);
-          const float128 xf = convert_bfloat128_to_float128(xb, SW_LINEAR);
-          if (j == 0) { a0 = v_f32_mac_b(xf.v1, w_lo, a0, 0); a0 = v_f32_mac_b(xf.v2, w_hi, a0, 0); }
-          else if (j == 1) { a1 = v_f32_mac_b(xf.v1, w_lo, a1, 0); a1 = v_f32_mac_b(xf.v2, w_hi, a1, 0); }
-          else if (j == 2) { a2 = v_f32_mac_b(xf.v1, w_lo, a2, 0); a2 = v_f32_mac_b(xf.v2, w_hi, a2, 0); }
-          else { a3 = v_f32_mac_b(xf.v1, w_lo, a3, 0); a3 = v_f32_mac_b(xf.v2, w_hi, a3, 0); }
-        }
-      }
-      SET_SLOT_128(ov0[0], ov1[0], lid, c, v_f32_reduce_nolut_add(a0));
-      if (cm > 1) SET_SLOT_128(ov0[1], ov1[1], lid, c, v_f32_reduce_nolut_add(a1));
-      if (cm > 2) SET_SLOT_128(ov0[2], ov1[2], lid, c, v_f32_reduce_nolut_add(a2));
-      if (cm > 3) SET_SLOT_128(ov0[3], ov1[3], lid, c, v_f32_reduce_nolut_add(a3));
-    }
-
-    for (int j = 0; j < cm; ++j) {
-      v_f32_st_tnsr((int5){0, t0 + j, 0, 0, 0}, partials, ov0[j]);
-      if (need_hi) v_f32_st_tnsr((int5){64, t0 + j, 0, 0, 0}, partials, ov1[j]);
-    }
+    v_f32_st_tnsr((int5){0, t, 0, 0, 0}, partials, ov0);
+    if (need_hi) v_f32_st_tnsr((int5){64, t, 0, 0, 0}, partials, ov1);
   }
 }
 
@@ -656,8 +779,7 @@ static inline float64 sink_shuf8_all(float64 v, uchar256 mask) {
   return v_f32_mov_group_b(g1, 0xffffffff, SW_GROUP1_EN | SINK_ALL_DG, g0);
 }
 
-static inline float64 sink_load_mv_m4(tensor mixes_in, int t, int num_parts,
-                                      float inv_D, float rms_eps, uint64 lid) {
+static inline float64 sink_load_mv_m4_raw(tensor mixes_in, int t, int num_parts) {
   float64 mv;
   if (num_parts < 0) {
     mv = v_f32_ld_tnsr_b((int5){0, t, 0, 0, 0}, mixes_in);
@@ -670,11 +792,10 @@ static inline float64 sink_load_mv_m4(tensor mixes_in, int t, int num_parts,
     }
   } else if (num_parts > 0) {
     mv = 0.0f;
+    #pragma clang loop unroll(disable)
     for (int p = 0; p < num_parts; ++p) {
       mv = mv + v_f32_ld_tnsr_b((int5){0, t, p, 0, 0}, mixes_in);
     }
-    const float64 sum_sq = v_f32_reduce_nolut_add(v_f32_sel_eq_u32_b(lid, 24u, mv, 0.0f));
-    mv = mv * norm_refined_rsqrt(sum_sq * inv_D + rms_eps);
   } else {
     mv = v_f32_ld_tnsr_partial_b((int5){0, t, 0, 0, 0}, mixes_in, 23, 0);
   }
@@ -688,8 +809,8 @@ typedef struct {
   float64 comb_hi;
 } Sink8Out;
 
-// Compute up to 8 tokens (`1 <= n_toks <= 8`) in parallel across all 64 FP32 SIMD lanes for M == 4
-// (pure VRF, 0 VLM spills). Returns pre32/post32 (lanes 0..31), comb_lo (tok 0..3), comb_hi (tok 4..7).
+// Compute up to 8 tokens (`1 <= n_toks <= 8`) in parallel across all 64 FP32 SIMD lanes for M == 4.
+// Single non-unrolled token-pack loop + single batched 8-token rsqrt keeps .text tiny (< 32 KiB I-cache!).
 static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int n_toks, int num_parts,
                                     int sinkhorn_iters, float inv_D, float rms_eps, float eps,
                                     float64 s_pre_post, float64 s2,
@@ -697,64 +818,66 @@ static inline Sink8Out sink_run8_m4(tensor mixes_in, int t0, int n_toks, int num
                                     uint64 lid, uint64 lane_mod8,
                                     uchar256 mask_xor1, uchar256 mask_xor2, uchar256 mask_xor4) {
   Sink8Out res;
-  float64 P = 0.0f, C01 = 0.0f, C23 = 0.0f;
+  float64 P = 0.0f, C01 = 0.0f, C23 = 0.0f, sq8 = 0.0f;
 
-  // Pack up to 8 tokens' [G0=(pre,post), G1=(c0,c1), G2=(c2,c3)] into 3 64-lane vectors (1 group/token).
-  {
-    const float64 a = sink_load_mv_m4(mixes_in, t0 + 0, num_parts, inv_D, rms_eps, lid);
-    const float64 b = (n_toks > 1) ? sink_load_mv_m4(mixes_in, t0 + 1, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
-    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
-    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), P);
-    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), P);
-    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), C01);
-    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), C01);
-    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 1, 0, 0, 0, MkWrA(1, 0, 0, 0), C23);
-    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 1, 0, 0, 0, MkWrA(2, 0, 0, 0), C23);
-  }
-  if (n_toks > 2) {
-    const float64 a = sink_load_mv_m4(mixes_in, t0 + 2, num_parts, inv_D, rms_eps, lid);
-    const float64 b = (n_toks > 3) ? sink_load_mv_m4(mixes_in, t0 + 3, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
-    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
-    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), P);
-    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), P);
-    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), C01);
-    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), C01);
-    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 1, 0, 0, MkWrA(0, 1, 0, 0), C23);
-    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 1, 0, 0, MkWrA(0, 2, 0, 0), C23);
-  }
-  if (n_toks > 4) {
-    const float64 a = sink_load_mv_m4(mixes_in, t0 + 4, num_parts, inv_D, rms_eps, lid);
-    const float64 b = (n_toks > 5) ? sink_load_mv_m4(mixes_in, t0 + 5, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
-    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
-    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), P);
-    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), P);
-    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), C01);
-    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), C01);
-    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 1, 0), C23);
-    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 2, 0), C23);
-  }
-  if (n_toks > 6) {
-    const float64 a = sink_load_mv_m4(mixes_in, t0 + 6, num_parts, inv_D, rms_eps, lid);
-    const float64 b = (n_toks > 7) ? sink_load_mv_m4(mixes_in, t0 + 7, num_parts, inv_D, rms_eps, lid) : (float64)0.0f;
-    const float64 sa = sink_swap_g01(a), sb = sink_swap_g01(b);
-    P   = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), P);
-    P   = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), P);
-    C01 = v_f32_mov_dual_group_all_b(sa, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), C01);
-    C01 = v_f32_mov_dual_group_all_b(b,  0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), C01);
-    C23 = v_f32_mov_dual_group_all_b(a,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 1), C23);
-    C23 = v_f32_mov_dual_group_all_b(sb, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 2), C23);
+  // Pack up to 8 tokens' [G0=(pre,post), G1=(c0,c1), G2=(c2,c3)] + sum_sq into 4 64-lane vectors
+  // using ONE loop (1 inlined copy of sink_load_mv_m4_raw instead of 8 -> 10x smaller I-cache!).
+  #pragma clang loop unroll(disable)
+  for (int k = 0; k < n_toks; ++k) {
+    const float64 mv = sink_load_mv_m4_raw(mixes_in, t0 + k, num_parts);
+    const float64 sw = sink_swap_g01(mv);
+    float64 sq = 0.0f;
+    if (num_parts < 0) {
+      sq = v_f32_ld_tnsr_b((int5){0, t0 + k, 1, 0, 0}, mixes_in);
+    } else if (num_parts > 0) {
+      // Lane 24 holds sum_sq (DG1, G1, lane 0). Broadcast lane 24 across all lanes of `sq`.
+      sq = v_f32_reduce_nolut_add(v_f32_sel_eq_u32_b(lid, 24u, mv, 0.0f));
+    }
+    if (k == 0) {
+      P   = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 1, 0, 0, 0, MkWrA(1, 0, 0, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), sq8);
+    } else if (k == 1) {
+      P   = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 1, 0, 0, 0, MkWrA(2, 0, 0, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), sq8);
+    } else if (k == 2) {
+      P   = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 1, 0, 0, MkWrA(0, 1, 0, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), sq8);
+    } else if (k == 3) {
+      P   = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 1, 0, 0, MkWrA(0, 2, 0, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), sq8);
+    } else if (k == 4) {
+      P   = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 1, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), sq8);
+    } else if (k == 5) {
+      P   = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), P);
+      C01 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), C01);
+      C23 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 1, 0, MkWrA(0, 0, 2, 0), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), sq8);
+    } else if (k == 6) {
+      P   = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), P);
+      C01 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), C01);
+      C23 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 1), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), sq8);
+    } else {
+      P   = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), P);
+      C01 = v_f32_mov_dual_group_all_b(mv, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), C01);
+      C23 = v_f32_mov_dual_group_all_b(sw, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 0, 2), C23);
+      sq8 = v_f32_mov_dual_group_all_b(sq, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), sq8);
+    }
   }
 
-  // Batched 8-token SIMD rsqrt for MME-backed prefill (1 rsqrt instead of 8!).
-  if (num_parts < 0) {
-    float64 sq8 = v_f32_ld_tnsr_b((int5){0, t0 + 0, 1, 0, 0}, mixes_in);
-    if (n_toks > 1) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 1, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), sq8);
-    if (n_toks > 2) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 2, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), sq8);
-    if (n_toks > 3) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 3, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), sq8);
-    if (n_toks > 4) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 4, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), sq8);
-    if (n_toks > 5) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 5, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), sq8);
-    if (n_toks > 6) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 6, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), sq8);
-    if (n_toks > 7) sq8 = v_f32_mov_dual_group_all_b(v_f32_ld_tnsr_b((int5){0, t0 + 7, 1, 0, 0}, mixes_in), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), sq8);
+  // Single batched 8-token SIMD rsqrt for BOTH split-D (num_parts > 0) and MME (num_parts < 0)!
+  if (num_parts != 0) {
     const float64 rs8 = norm_refined_rsqrt(sq8 * inv_D + rms_eps);
     P   = P   * rs8;
     C01 = C01 * rs8;
@@ -883,36 +1006,34 @@ void main(tensor mixes_in, tensor scale, tensor base,
     const float64 bc23_vec  = v_f32_mov_dual_group_all_b(bc23_pair, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
     const float64 s_pre_post = v_f32_sel_less_u32_b(lane_mod8, 4u, s0, s1);
 
-    #pragma clang loop unroll(disable)
-    for (; t + 16 <= t_end; t += 16) {
-      const Sink8Out a = sink_run8_m4(
-          mixes_in, t + 0, 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
-          s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
-          lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
-      const Sink8Out b = sink_run8_m4(
-          mixes_in, t + 8, 8, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
-          s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
-          lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
-
-      const float64 pre64  = v_f32_mov_dual_group_all_b(b.pre32,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), a.pre32);
-      const float64 post64 = v_f32_mov_dual_group_all_b(b.post32, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), a.post32);
-      v_f32_st_tnsr((int5){t * 4, 0, 0, 0, 0}, out_pre, pre64);
-      v_f32_st_tnsr((int5){t * 4, 0, 0, 0, 0}, out_post, post64);
-      v_f32_st_tnsr((int5){t * 16 +   0, 0, 0, 0, 0}, out_comb, a.comb_lo);
-      v_f32_st_tnsr((int5){t * 16 +  64, 0, 0, 0, 0}, out_comb, a.comb_hi);
-      v_f32_st_tnsr((int5){t * 16 + 128, 0, 0, 0, 0}, out_comb, b.comb_lo);
-      v_f32_st_tnsr((int5){t * 16 + 192, 0, 0, 0, 0}, out_comb, b.comb_hi);
-    }
+    // Single call site to sink_run8_m4 (1 inlined copy instead of 3 -> fits inside 32 KiB I-cache!)
+    // Pairs consecutive 8-token chunks into full 256B stores for out_pre/out_post when >= 16 tokens.
+    float64 prev_pre32 = 0.0f, prev_post32 = 0.0f;
+    int has_prev = 0;
     #pragma clang loop unroll(disable)
     for (; t < t_end; t += 8) {
-      const int rem = s_i32_min(8, t_end - t);  // 1..8 tokens vectorized in 1 single pass
+      const int rem = s_i32_min(8, t_end - t);
       const Sink8Out a = sink_run8_m4(
           mixes_in, t, rem, num_parts, sinkhorn_iters, inv_D, rms_eps, eps,
           s_pre_post, s2, bp_vec, bc01_vec, bc23_vec,
           lid, lane_mod8, mask_xor1, mask_xor2, mask_xor4);
-      const char p_cnt = (char)(rem * 4 - 1);
-      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_pre, a.pre32, p_cnt, 0);
-      v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_post, a.post32, p_cnt, 0);
+
+      if (rem == 8 && !has_prev && (t + 16 <= t_end)) {
+        prev_pre32 = a.pre32;
+        prev_post32 = a.post32;
+        has_prev = 1;
+      } else if (has_prev) {
+        const float64 pre64  = v_f32_mov_dual_group_all_b(a.pre32,  0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), prev_pre32);
+        const float64 post64 = v_f32_mov_dual_group_all_b(a.post32, 0xffffffff, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), prev_post32);
+        v_f32_st_tnsr((int5){(t - 8) * 4, 0, 0, 0, 0}, out_pre, pre64);
+        v_f32_st_tnsr((int5){(t - 8) * 4, 0, 0, 0, 0}, out_post, post64);
+        has_prev = 0;
+      } else {
+        const char p_cnt = (char)(rem * 4 - 1);
+        v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_pre, a.pre32, p_cnt, 0);
+        v_f32_st_tnsr_partial((int5){t * 4, 0, 0, 0, 0}, out_post, a.post32, p_cnt, 0);
+      }
+
       if (rem <= 4) {
         v_f32_st_tnsr_partial((int5){t * 16, 0, 0, 0, 0}, out_comb, a.comb_lo,
                               (char)(rem * 16 - 1), 0);

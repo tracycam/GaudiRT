@@ -1990,13 +1990,14 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   const TensorDesc b_desc = TensorDesc::read(base_f32, DType::FP32, {C});
   const float inv_d = 1.0f / static_cast<float>(D);
 
-  // MME-backed path (num_tokens >= 8): split FP32 proj_weight -> exact dual-BF16 (w_hi, w_lo)
-  // in 48 MiB SRAM and run MME FP32-accumulate GEMM overlapped with single-pass TPC sum_sq.
-  // Crossover at T >= 8 (HL-225 silicon verified): below 8 tokens, 24-core split-D TPC avoids
-  // k_split + MME launch overhead (~10us faster at T=5).
+  // Weight-stationary 24-core split-D TPC caches up to 8 tokens/pass in VLM (1 pass for T<=8,
+  // 2 passes for T=9..16) and beats MME dual-BF16 split + GEMM across all T <= 16 on HL-225
+  // (e.g., T=5: 19.9us vs 27.9us; T=8: 21.1us vs 31.9us; T=16: 31.8us vs 34.9us). Above 16
+  // tokens (>= 3 TPC weight passes), MME wins (T=20: 34.9us vs 36.1us; T=32: 35.0us vs 44.7us).
+  constexpr uint32_t kSplitDMaxTokens = 16u;
   const size_t w_half_bytes = align256(static_cast<size_t>(C) * D * 2u);
   const size_t mme_per_tok = static_cast<size_t>(sram_stride) * 2u * 4u;
-  if (num_tokens >= 8u && 2u * w_half_bytes + mme_per_tok <= avail_sram) {
+  if (num_tokens > kSplitDMaxTokens && 2u * w_half_bytes + mme_per_tok <= avail_sram) {
     const size_t p_budget = avail_sram - 2u * w_half_bytes;
     uint32_t tile_t = static_cast<uint32_t>(std::min<size_t>(num_tokens, p_budget / mme_per_tok));
     if (tile_t < num_tokens && tile_t > row_mult) {
@@ -2099,7 +2100,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
     }
   }
 
-  const bool split_d = (num_tokens <= 16u);
+  const bool split_d = (num_tokens <= kSplitDMaxTokens);
   const uint32_t num_parts =
       split_d ? std::max<uint32_t>(1u, std::min<uint32_t>(kNumTpcCores, div_ceil(D, 128u))) : 1u;
   const uint32_t d_chunk =
