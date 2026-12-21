@@ -3055,8 +3055,7 @@ struct Comm::Impl {
                                   AddrRef recv,
                                   size_t count,
                                   DType dtype,
-                                  ReduceOp op,
-                                  bool force_comm_stream) {
+                                  ReduceOp op) {
     const char* name = "Comm::all_reduce_async";
     if (StreamInternalAccess::device(compute_stream).impl().device_uid != dev.impl().device_uid) {
       throw std::invalid_argument(std::string(name) + ": Stream belongs to a different Device");
@@ -3070,9 +3069,10 @@ struct Comm::Impl {
     if (count == 0u) return Event{};
 
     const size_t send_bytes = checked_mul_bytes(count, 2u, name);
-    const bool use_compute =
-        (!force_comm_stream && send_bytes <= kSmallArMaxBytes) || (count < world_size);
-    if (use_compute) {
+    // Explicit async Fork-Join NEVER silently downgrades <= kSmallArMaxBytes to synchronous
+    // compute_stream; only count < world_size (cannot shard across ranks for 2-phase In-NIC
+    // RS+AG) falls back to compute_stream Direct-Inbox.
+    if (count < world_size) {
       dispatch_public_collective(self_sp, compute_stream, CommOpKind::AllReduce,
                                  send, recv, count, dtype, op);
       return Event{};
@@ -3163,11 +3163,6 @@ struct Comm::Impl {
       throw std::invalid_argument("Comm::broadcast_async: root rank out of [0, world_size)");
     }
     if (total_bytes == 0u) return Event{};
-    if (total_bytes <= kSmallArMaxBytes) {
-      dispatch_public_collective(self_sp, compute_stream, CommOpKind::Broadcast,
-                                 buf, buf, total_bytes, DType::UINT8, ReduceOp::Sum, root);
-      return Event{};
-    }
 
     validate_static_wqe_budget(CommOpKind::Broadcast, total_bytes, DType::UINT8, root);
     const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
@@ -4709,11 +4704,10 @@ void Comm::all_to_all_v(Stream& stream, AddrRef send, AddrRef recv,
 }
 
 Event Comm::all_reduce_async(Stream& compute_stream, AddrRef send, AddrRef recv,
-                             size_t count, DType dtype, ReduceOp op,
-                             bool force_comm_stream) {
+                             size_t count, DType dtype, ReduceOp op) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
   return impl_->dispatch_async_all_reduce(
-      impl_, compute_stream, send, recv, count, dtype, op, force_comm_stream);
+      impl_, compute_stream, send, recv, count, dtype, op);
 }
 
 Event Comm::broadcast_async(Stream& compute_stream, AddrRef buf,

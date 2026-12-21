@@ -1361,6 +1361,71 @@ int main(int argc, char** argv) {
             }
           }
 
+          // 6b-small: Small-payload (<= 256 KiB) all_reduce_async & broadcast_async MUST NOT
+          // silently downgrade to synchronous compute_stream (must return a valid comm_stream Join Event!).
+          {
+            constexpr size_t kSmallElems = 30720u;  // 61,440 B (<= 256 KiB kSmallArMaxBytes)
+            Buffer d_sm_ar = dev.alloc_hbm(kSmallElems * 2u, 256u);
+            Buffer d_sm_bc = dev.alloc_hbm(kSmallElems * 2u, 256u);
+            const auto h_sm = make_bf16_data(kSmallElems, 1700u + rank, 0.25f);
+            dev.copy_h2d(d_sm_ar.addr(), h_sm.data(), d_sm_ar.size);
+            dev.copy_h2d(d_sm_bc.addr(), h_sm.data(), d_sm_bc.size);
+            oob.barrier(rank);
+
+            // Eager small async: both MUST return valid Join events
+            Event ev_ar_e = comm->all_reduce_async(
+                compute, d_sm_ar.addr(), d_sm_ar.addr(), kSmallElems, DType::BF16, ReduceOp::Sum);
+            if (!ev_ar_e.valid()) {
+              throw std::runtime_error("Test 6b-small: Eager 60 KiB all_reduce_async silently downgraded to sync!");
+            }
+            compute.wait(ev_ar_e);
+            Event ev_bc_e = comm->broadcast_async(compute, d_sm_bc.addr(), d_sm_bc.size, 0u);
+            if (!ev_bc_e.valid()) {
+              throw std::runtime_error("Test 6b-small: Eager 60 KiB broadcast_async silently downgraded to sync!");
+            }
+            compute.wait(ev_bc_e);
+            compute.sync();
+
+            // Capture small async Fork-Join: both MUST return valid Join events
+            compute.begin_capture();
+            Event ev_ar_g = comm->all_reduce_async(
+                compute, d_sm_ar.addr(), d_sm_ar.addr(), kSmallElems, DType::BF16, ReduceOp::Sum);
+            if (!ev_ar_g.valid()) {
+              throw std::runtime_error("Test 6b-small: Capture 60 KiB all_reduce_async silently downgraded to sync!");
+            }
+            compute.gemm(g1);
+            compute.wait(ev_ar_g);
+            Event ev_bc_g = comm->broadcast_async(compute, d_sm_bc.addr(), d_sm_bc.size, 0u);
+            if (!ev_bc_g.valid()) {
+              throw std::runtime_error("Test 6b-small: Capture 60 KiB broadcast_async silently downgraded to sync!");
+            }
+            compute.wait(ev_bc_g);
+            GraphExec g_sm_async = compute.end_capture();
+
+            dev.copy_h2d(d_sm_ar.addr(), h_sm.data(), d_sm_ar.size);
+            dev.copy_h2d(d_sm_bc.addr(), h_sm.data(), d_sm_bc.size);
+            oob.barrier(rank);
+            compute.launch(g_sm_async);
+            compute.sync();
+
+            std::vector<uint16_t> got_ar(kSmallElems), got_bc(kSmallElems);
+            dev.copy_d2h(got_ar.data(), d_sm_ar.addr(), d_sm_ar.size);
+            dev.copy_d2h(got_bc.data(), d_sm_bc.addr(), d_sm_bc.size);
+            const auto h_r0 = make_bf16_data(kSmallElems, 1700u, 0.25f);
+            const auto h_r1 = make_bf16_data(kSmallElems, 1701u, 0.25f);
+            std::vector<uint16_t> exp_ar(kSmallElems);
+            for (size_t i = 0; i < kSmallElems; ++i) {
+              exp_ar[i] = f32_to_bf16(bf16_to_f32(h_r0[i]) + bf16_to_f32(h_r1[i]));
+            }
+            if (count_bit_diffs(got_ar, exp_ar) != 0 || count_bit_diffs(got_bc, h_r0) != 0) {
+              throw std::runtime_error("Test 6b-small: 60 KiB async all_reduce/broadcast numeric mismatch!");
+            }
+            if (rank == 0) {
+              std::printf("  [PASS] 6b-small: 60 KiB (<=256 KiB) all_reduce_async & broadcast_async "
+                          "execute truly async on comm_stream (Eager + Capture, 0 bit diffs)!\n");
+            }
+          }
+
           // 6c: Compile-time fixed concurrent race rejection + Unjoined-Fork rejection
           {
             // Fixed concurrent race: GEMM_1 writes d_c0 concurrently with 16 MiB AR on d_c0!

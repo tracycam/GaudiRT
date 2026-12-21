@@ -4982,8 +4982,9 @@ int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
                                            grt_addr_t send_addr,
                                            grt_addr_t recv_addr,
                                            size_t count,
-                                           uint32_t force_comm_stream,
+                                           uint32_t reserved_flags,
                                            grt_event_t** out_join_event) {
+  (void)reserved_flags;
   if (!comm || !comm->comm) {
     set_last_error("grt_comm_all_reduce_bf16_sum_async: null comm");
     return GRT_ERR_INVALID_ARG;
@@ -4995,8 +4996,7 @@ int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
         "grt_comm_all_reduce_bf16_sum_async",
         [&](gaudirt::Stream& st, gaudirt::AddrRef s, gaudirt::AddrRef r) {
           return comm->comm->all_reduce_async(
-              st, s, r, count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum,
-              force_comm_stream != 0u);
+              st, s, r, count, gaudirt::DType::BF16, gaudirt::ReduceOp::Sum);
         });
   } catch (const std::exception& e) {
     return translate_exception(e);

@@ -232,19 +232,17 @@ class Comm {
                     const CommSliceArg& slices);
 
   // Single-source L1 async Fork-Join collectives (Eager & Capture, including CommSliceArg):
-  //   Owns transport selection (e.g. Direct-Inbox vs comm.stream()), local static or
-  //   CommSlice-linked dynamic self-copy on `compute_stream`, Compute -> Comm hardware Fork,
-  //   and peer RDMA on `comm.stream()`.
-  //   Returns a valid Comm Join Event when work runs on `comm.stream()` (caller calls
-  //   `compute_stream.wait(ev)` before consuming results), or an invalid Event when L1
-  //   executed directly on `compute_stream` (no cross-stream join required).
+  //   Always executes asynchronously on `comm.stream()` with hardware Compute -> Comm Fork
+  //   (and local static/dynamic self-copy on `compute_stream` when out-of-place), returning a
+  //   valid Comm Join Event (`compute_stream.wait(ev)` before consuming results).
+  //   Only zero-length payloads or AllReduce with `count < world_size` (cannot shard across
+  //   ranks for 2-phase In-NIC RS+AG) run on `compute_stream` and return an invalid Event.
   Event all_reduce_async(Stream& compute_stream,
                          AddrRef send,
                          AddrRef recv,
                          size_t count,
                          DType dtype = DType::BF16,
-                         ReduceOp op = ReduceOp::Sum,
-                         bool force_comm_stream = false);
+                         ReduceOp op = ReduceOp::Sum);
 
   Event broadcast_async(Stream& compute_stream,
                         AddrRef buf,

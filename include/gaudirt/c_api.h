@@ -761,15 +761,17 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
                               grt_patch_slot_t slice_slot);
 
 // Single-source L1 async Fork-Join collectives (Eager & Capture, including CommSlices slots):
-//   Sets `*out_join_event` to a Comm Join event when executed on `comm.stream()` (caller calls
-//   `grt_stream_wait_event(ctx, ev)` before consuming results), or NULL when L1 executed
-//   directly on `ctx`'s Compute stream (e.g. Direct-Inbox small payload or zero length).
+//   Always executes asynchronously on `comm.stream()` and sets `*out_join_event` to a Comm Join
+//   event (caller calls `grt_stream_wait_event(ctx, ev)` before consuming results). Sets
+//   `*out_join_event = NULL` only for zero-length payloads or AllReduce with `count < world_size`
+//   (which cannot shard across ranks for 2-phase In-NIC RS+AG). `reserved_flags` is retained for
+//   C11 ABI v20001 compatibility and ignored (pass 0).
 int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
                                            grt_context_t* ctx,
                                            grt_addr_t send_addr,
                                            grt_addr_t recv_addr,
                                            size_t count,
-                                           uint32_t force_comm_stream,
+                                           uint32_t reserved_flags,
                                            grt_event_t** out_join_event);
 
 int32_t grt_comm_broadcast_async(grt_comm_t* comm,
