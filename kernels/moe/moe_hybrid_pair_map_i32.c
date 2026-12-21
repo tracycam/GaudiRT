@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Stage 1d (24-core parallel, 0-LUT): Token-partitioned MME slot lookup & pair_map init.
-// Each core owns disjoint tokens and writes 256B-aligned rows {64, T} of `mme_pair_slot` and
-// `ovf_pair_map` via single vector stores (zero L1D false sharing).
-// In MOE_PAIR_MAP_VTILE mode (for E <= 512), reads per-core exclusive prefix offsets `part_off`
-// from Stage 1b and computes exact virtual-tile slot indices in O(1) per pair (zero mme_tok scan,
-// zero division inside the token loop!).
+// Stage 1d (24-core parallel, 0-LUT): Cacheline-packed MME slot lookup & pair_map init.
+// Packs `toks_per_cl = 64 / next_pow2(top_k)` tokens per 256B vector store into compact
+// Hot-SRAM `mme_pair_slot {64, n_cl}` (aliased as `{next_pow2(top_k), T_pad}` by consumers),
+// cutting metadata footprint 8x for K=6..8 while keeping 100% 24-core cacheline disjointness.
 #include "tpc_math_safe.h"
 
 void main(tensor topk_ids, tensor mme_tok,
@@ -28,13 +26,19 @@ void main(tensor topk_ids, tensor mme_tok,
   const int64 lane_ids = (int64)read_lane_id_4b_b();
   const int64 neg1 = (int64)(-1);
 
+  int k_shift = 0;
+  while ((1 << k_shift) < top_k) ++k_shift;
+  const int cl_shift = 6 - k_shift;
+  const int toks_per_cl = 1 << cl_shift;
+  const int n_cl = (num_tokens + toks_per_cl - 1) >> cl_shift;
+
 #ifdef MOE_PAIR_MAP_VTILE
-  // Exact same 24-core [t_beg..t_end) token partition as Stage 1a (vtile_count).
+  // Exact same 24-core cacheline-aligned token partition as Stage 1a (vtile_count).
   const int wid = get_index_space_offset()[0];
-  const int t_per_core = (num_tokens + 23) / 24;
-  const int t_beg = wid * t_per_core;
-  const int t_end = s_i32_min(num_tokens, t_beg + t_per_core);
-  if (t_beg >= t_end) return;
+  const int cl_per_core = (n_cl + 23) / 24;
+  const int cl_beg = wid * cl_per_core;
+  const int cl_end = s_i32_min(n_cl, cl_beg + cl_per_core);
+  if (cl_beg >= cl_end) return;
 
   if (local_experts <= 512) {
     int cur_ti[512];
@@ -65,7 +69,7 @@ void main(tensor topk_ids, tensor mme_tok,
       exp_p1[e] = s_i32_ld_g(gen_addr((int5){1, e, 0, 0, 0}, exp_plan));
     }
 
-    #define MAP_EID_O1(eid_val, k_idx)                                                            \
+    #define MAP_EID_O1(eid_val, lane_pos)                                                         \
       do {                                                                                        \
         const int _le = (eid_val) - local_begin;                                                  \
         if ((unsigned)_le < u_local_experts) {                                                    \
@@ -80,50 +84,36 @@ void main(tensor topk_ids, tensor mme_tok,
           const int _mt = _fc + (_rv >= 0 ? 1 : 0);                                               \
           if (_ti < _mt) {                                                                        \
             const int _dv = (_ti < _fc) ? ((_p0 & 0xFFFF) + _ti) : _rv;                           \
-            v_slots = v_i32_sel_eq_i32_b(lane_ids, (int64)(k_idx),                                \
-                                         (int64)(_dv * mme_cap + _s), v_slots);                   \
+            v_cl = v_i32_sel_eq_i32_b(lane_ids, (int64)(lane_pos),                                \
+                                      (int64)(_dv * mme_cap + _s), v_cl);                         \
           }                                                                                       \
         }                                                                                         \
       } while (0)
 
-    if (top_k == 8) {
-      for (int tok = t_beg; tok < t_end; ++tok) {
-        int64 v_slots = neg1;
-        const int e0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, topk_ids));
-        const int e1 = s_i32_ld_g(gen_addr((int5){1, tok, 0, 0, 0}, topk_ids));
-        const int e2 = s_i32_ld_g(gen_addr((int5){2, tok, 0, 0, 0}, topk_ids));
-        const int e3 = s_i32_ld_g(gen_addr((int5){3, tok, 0, 0, 0}, topk_ids));
-        const int e4 = s_i32_ld_g(gen_addr((int5){4, tok, 0, 0, 0}, topk_ids));
-        const int e5 = s_i32_ld_g(gen_addr((int5){5, tok, 0, 0, 0}, topk_ids));
-        const int e6 = s_i32_ld_g(gen_addr((int5){6, tok, 0, 0, 0}, topk_ids));
-        const int e7 = s_i32_ld_g(gen_addr((int5){7, tok, 0, 0, 0}, topk_ids));
-        MAP_EID_O1(e0, 0); MAP_EID_O1(e1, 1); MAP_EID_O1(e2, 2); MAP_EID_O1(e3, 3);
-        MAP_EID_O1(e4, 4); MAP_EID_O1(e5, 5); MAP_EID_O1(e6, 6); MAP_EID_O1(e7, 7);
-        v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-        if (init_ovf_map != 0) {
-          v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
-        }
-      }
-    } else {
-      for (int tok = t_beg; tok < t_end; ++tok) {
-        int64 v_slots = neg1;
+    for (int cl = cl_beg; cl < cl_end; ++cl) {
+      int64 v_cl = neg1;
+      const int tok_base = cl << cl_shift;
+      const int dt_end = s_i32_min(toks_per_cl, num_tokens - tok_base);
+      for (int dt = 0; dt < dt_end; ++dt) {
+        const int tok = tok_base + dt;
+        const int lb = dt << k_shift;
         int k = 0;
         for (; k + 4 <= top_k; k += 4) {
           const int e0 = s_i32_ld_g(gen_addr((int5){k + 0, tok, 0, 0, 0}, topk_ids));
           const int e1 = s_i32_ld_g(gen_addr((int5){k + 1, tok, 0, 0, 0}, topk_ids));
           const int e2 = s_i32_ld_g(gen_addr((int5){k + 2, tok, 0, 0, 0}, topk_ids));
           const int e3 = s_i32_ld_g(gen_addr((int5){k + 3, tok, 0, 0, 0}, topk_ids));
-          MAP_EID_O1(e0, k + 0); MAP_EID_O1(e1, k + 1);
-          MAP_EID_O1(e2, k + 2); MAP_EID_O1(e3, k + 3);
+          MAP_EID_O1(e0, lb + k + 0); MAP_EID_O1(e1, lb + k + 1);
+          MAP_EID_O1(e2, lb + k + 2); MAP_EID_O1(e3, lb + k + 3);
         }
         for (; k < top_k; ++k) {
           const int e0 = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, topk_ids));
-          MAP_EID_O1(e0, k);
+          MAP_EID_O1(e0, lb + k);
         }
-        v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-        if (init_ovf_map != 0) {
-          v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
-        }
+      }
+      v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, mme_pair_slot, v_cl);
+      if (init_ovf_map != 0) {
+        v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, ovf_pair_map, neg1);
       }
     }
     #undef MAP_EID_O1
@@ -132,30 +122,36 @@ void main(tensor topk_ids, tensor mme_tok,
 
   // Fallback for E > 512 (Stage 1b assigns <= 1 tile per active expert in exp_plan[1, le]).
   const int64 cap_v = (int64)mme_cap;
-  for (int tok = t_beg; tok < t_end; ++tok) {
-    int64 v_slots = neg1;
-    for (int k = 0; k < top_k; ++k) {
-      const int eid = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, topk_ids));
-      const int le = eid - local_begin;
-      if ((unsigned)le < u_local_experts) {
-        const int rem_v = s_i32_ld_g(gen_addr((int5){1, le, 0, 0, 0}, exp_plan));
-        if (rem_v >= 0) {
-          const int64 key_v = (int64)((tok << 6) | k);
-          int64 found_v = cap_v;
-          for (int s0 = 0; s0 < mme_cap; s0 += 64) {
-            int64 v = v_i32_ld_tnsr_b((int5){s0, rem_v, 0, 0, 0}, mme_tok);
-            int64 m = v_i32_sel_eq_i32_b(v, key_v, lane_ids + (int64)s0, cap_v);
-            found_v = v_i32_min_b(found_v, v_i32_reduce_nolut_min(m));
+  for (int cl = cl_beg; cl < cl_end; ++cl) {
+    int64 v_cl = neg1;
+    const int tok_base = cl << cl_shift;
+    const int dt_end = s_i32_min(toks_per_cl, num_tokens - tok_base);
+    for (int dt = 0; dt < dt_end; ++dt) {
+      const int tok = tok_base + dt;
+      const int lb = dt << k_shift;
+      for (int k = 0; k < top_k; ++k) {
+        const int eid = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, topk_ids));
+        const int le = eid - local_begin;
+        if ((unsigned)le < u_local_experts) {
+          const int rem_v = s_i32_ld_g(gen_addr((int5){1, le, 0, 0, 0}, exp_plan));
+          if (rem_v >= 0) {
+            const int64 key_v = (int64)((tok << 6) | k);
+            int64 found_v = cap_v;
+            for (int s0 = 0; s0 < mme_cap; s0 += 64) {
+              int64 v = v_i32_ld_tnsr_b((int5){s0, rem_v, 0, 0, 0}, mme_tok);
+              int64 m = v_i32_sel_eq_i32_b(v, key_v, lane_ids + (int64)s0, cap_v);
+              found_v = v_i32_min_b(found_v, v_i32_reduce_nolut_min(m));
+            }
+            int64 slot_val = v_i32_sel_less_i32_b(found_v, cap_v,
+                                                  (int64)(rem_v * mme_cap) + found_v, neg1);
+            v_cl = v_i32_sel_eq_i32_b(lane_ids, (int64)(lb + k), slot_val, v_cl);
           }
-          int64 slot_val = v_i32_sel_less_i32_b(found_v, cap_v,
-                                                (int64)(rem_v * mme_cap) + found_v, neg1);
-          v_slots = v_i32_sel_eq_i32_b(lane_ids, (int64)k, slot_val, v_slots);
         }
       }
     }
-    v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
+    v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, mme_pair_slot, v_cl);
     if (init_ovf_map != 0) {
-      v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+      v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, ovf_pair_map, neg1);
     }
   }
 #else
@@ -163,32 +159,37 @@ void main(tensor topk_ids, tensor mme_tok,
   const int5 end = beg + get_index_space_size();
   const int64 cap_v = (int64)mme_cap;
 
-  for (int tok = beg[0]; tok < end[0]; ++tok) {
-    if (tok >= num_tokens) break;
-    int64 v_slots = neg1;
-    int5 rp = {0, tok, 0, 0, 0};
-
-    for (int k = 0; k < top_k; ++k) {
-      const int eid = s_i32_ld_g(gen_addr(rp, topk_ids));
-      rp[0] += 1;
-      const int le = eid - local_begin;
-      if ((unsigned)le < u_local_experts) {
-        const int64 key_v = (int64)((tok << 6) | k);
-        int64 found_v = cap_v;
-        for (int s0 = 0; s0 < mme_cap; s0 += 64) {
-          int64 v = v_i32_ld_tnsr_b((int5){s0, le, 0, 0, 0}, mme_tok);
-          int64 m = v_i32_sel_eq_i32_b(v, key_v, lane_ids + (int64)s0, cap_v);
-          found_v = v_i32_min_b(found_v, v_i32_reduce_nolut_min(m));
+  for (int cl = beg[0]; cl < end[0]; ++cl) {
+    if (cl >= n_cl) break;
+    int64 v_cl = neg1;
+    const int tok_base = cl << cl_shift;
+    const int dt_end = s_i32_min(toks_per_cl, num_tokens - tok_base);
+    for (int dt = 0; dt < dt_end; ++dt) {
+      const int tok = tok_base + dt;
+      const int lb = dt << k_shift;
+      int5 rp = {0, tok, 0, 0, 0};
+      for (int k = 0; k < top_k; ++k) {
+        const int eid = s_i32_ld_g(gen_addr(rp, topk_ids));
+        rp[0] += 1;
+        const int le = eid - local_begin;
+        if ((unsigned)le < u_local_experts) {
+          const int64 key_v = (int64)((tok << 6) | k);
+          int64 found_v = cap_v;
+          for (int s0 = 0; s0 < mme_cap; s0 += 64) {
+            int64 v = v_i32_ld_tnsr_b((int5){s0, le, 0, 0, 0}, mme_tok);
+            int64 m = v_i32_sel_eq_i32_b(v, key_v, lane_ids + (int64)s0, cap_v);
+            found_v = v_i32_min_b(found_v, v_i32_reduce_nolut_min(m));
+          }
+          int64 slot_val = v_i32_sel_less_i32_b(found_v, cap_v,
+                                                (int64)(le * mme_cap) + found_v, neg1);
+          v_cl = v_i32_sel_eq_i32_b(lane_ids, (int64)(lb + k), slot_val, v_cl);
         }
-        int64 slot_val = v_i32_sel_less_i32_b(found_v, cap_v,
-                                              (int64)(le * mme_cap) + found_v, neg1);
-        v_slots = v_i32_sel_eq_i32_b(lane_ids, (int64)k, slot_val, v_slots);
       }
     }
 
-    // 2 single 256B vector stores per token (zero scalar store stalls, zero false sharing)!
-    v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, mme_pair_slot, v_slots);
-    v_i32_st_tnsr((int5){0, tok, 0, 0, 0}, ovf_pair_map, neg1);
+    // 2 single 256B vector stores per cacheline (zero scalar store stalls, zero false sharing)!
+    v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, mme_pair_slot, v_cl);
+    v_i32_st_tnsr((int5){0, cl, 0, 0, 0}, ovf_pair_map, neg1);
   }
 #endif
 }

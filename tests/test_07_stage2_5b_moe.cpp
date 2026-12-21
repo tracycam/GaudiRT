@@ -2682,14 +2682,15 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
     run_fp8_extreme("4a-4b. BlockFP8 w2=2^127 + act_sc=4.27 Hybrid",  MoeExecMode::HybridMme,    true);
   }
 
-  // 4a-5: MoE FP8 Activation Single-Rounding Regression (BF16 0x3b5a, row_max=0.75 -> 0x39, NOT 0x38!)
-  //       Verifies moe_quant_bf16_to_fp8_ovf, moe_router_gemv_t1_bf16, and moe_mme_act_f32_to_fp8
-  //       all use single-rounding IEEE-143 RHNE (zero f32->bf16->fp8 double rounding).
+  // 4a-5: MoE Pow2 FP8 Activation Single-Rounding + Clamped 4-way SiLU Regression
+  //       row_max = 0.75 -> pow2 scale = 2^-8 (inv_scale = 256.0):
+  //         - hx[0] = 0.75 -> 192.0 -> 0x74 exact
+  //         - hx[1] = 0x3b5a (109*2^-15) -> * 256 = 109*2^-7 = 0.8515625 > 0.84375 -> 0x36 (0.875) exact!
   {
     constexpr uint32_t H = 256u;
     std::vector<uint16_t> hx(H, f32_to_bf16(0.0f));
     hx[0] = f32_to_bf16(0.75f);
-    hx[1] = 0x3b5au;  // 109 * 2^-15 -> / (0.75/240) = 1.064453125 > 1.0625 -> exact RHNE 0x39!
+    hx[1] = 0x3b5au;
 
     auto dx = dev.alloc_hbm(H * 2u);
     auto dfp8 = dev.alloc_hbm(H);
@@ -2712,15 +2713,17 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                  lp);
       stream.sync();
       std::vector<uint8_t> got(H);
+      float got_sc = 0.0f;
       dev.copy_d2h(got.data(), dfp8.addr(), H);
-      if (got[0] == 0x77u && got[1] == 0x39u) {
-        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
-                    "4a-5a. Single-Round moe_quant_bf16_to_fp8_ovf", got[1]);
+      dev.copy_d2h(&got_sc, dsc.addr(), 4u);
+      if (got[0] == 0x74u && got[1] == 0x36u && got_sc == std::ldexp(1.0f, -8)) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x, sc=2^-8 exact pow2)\n",
+                    "4a-5a. Pow2 Single-Round moe_quant_bf16_to_fp8", got[1]);
       } else {
-        char msg[96];
-        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
-                      got[0], got[1]);
-        fail_msg("4a-5a. Single-Round moe_quant_bf16_to_fp8_ovf", msg);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (0x74) got[1]=0x%02x (0x36) sc=%g",
+                      got[0], got[1], got_sc);
+        fail_msg("4a-5a. Pow2 Single-Round moe_quant_bf16_to_fp8", msg);
       }
     }
 
@@ -2747,19 +2750,21 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                  lp);
       stream.sync();
       std::vector<uint8_t> got(H);
+      float got_sc = 0.0f;
       dev.copy_d2h(got.data(), dfp8.addr(), H);
-      if (got[0] == 0x77u && got[1] == 0x39u) {
-        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
-                    "4a-5b. Single-Round moe_router_gemv_t1_bf16", got[1]);
+      dev.copy_d2h(&got_sc, dsc.addr(), 4u);
+      if (got[0] == 0x74u && got[1] == 0x36u && got_sc == std::ldexp(1.0f, -8)) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x, sc=2^-8 exact pow2)\n",
+                    "4a-5b. Pow2 Single-Round moe_router_gemv_t1", got[1]);
       } else {
-        char msg[96];
-        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
-                      got[0], got[1]);
-        fail_msg("4a-5b. Single-Round moe_router_gemv_t1_bf16", msg);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (0x74) got[1]=0x%02x (0x36) sc=%g",
+                      got[0], got[1], got_sc);
+        fail_msg("4a-5b. Pow2 Single-Round moe_router_gemv_t1", msg);
       }
     }
 
-    // (3) moe_mme_act_f32_to_fp8 (fast_silu path: gate=32.0 -> silu(32)=32 exact, up=val/32 exact!)
+    // (3) moe_mme_act_f32_to_fp8 (fast_silu path: both clamp=0 pow2 exact & clamp=10.0 4-way fast path)
     {
       constexpr uint32_t I = 256u;
       std::vector<float> hgu(2u * I, 0.0f);
@@ -2783,7 +2788,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box  = {1u, 1u, 1u, 1u, 1u};
-      lp.srfs = {SrfArg(0u), SrfArg(0.0f), SrfArg(1u), SrfArg(0u)};  // act=SiLU, clamp=0, cap=1, v_start=0
+      lp.srfs = {SrfArg(0u), SrfArg::f32(0.0f), SrfArg(1u), SrfArg(0u)};  // act=SiLU, clamp=0
       stream.tpc(k_act,
                  {TensorDesc::read(dgu.addr(), DType::FP32, {2u * I, 1u}),
                   TensorDesc::read(dxsc.addr(), DType::FP32, {1u, 1u}),
@@ -2794,15 +2799,49 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
                  lp);
       stream.sync();
       std::vector<uint8_t> got(I);
+      float got_sc = 0.0f;
       dev.copy_d2h(got.data(), dfp8.addr(), I);
-      if (got[0] == 0x77u && got[1] == 0x39u) {
-        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x exact single-rounding)\n",
-                    "4a-5c. Single-Round moe_mme_act_f32_to_fp8", got[1]);
+      dev.copy_d2h(&got_sc, dsc.addr(), 4u);
+      if (got[0] == 0x74u && got[1] == 0x36u && got_sc == std::ldexp(1.0f, -8)) {
+        std::printf("  [PASS] %-46s (0x3b5a -> 0x%02x, sc=2^-8 exact pow2)\n",
+                    "4a-5c. Pow2 Single-Round moe_mme_act_f32_to_fp8", got[1]);
       } else {
-        char msg[96];
-        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (exp 0x77), got[1]=0x%02x (exp 0x39)",
-                      got[0], got[1]);
-        fail_msg("4a-5c. Single-Round moe_mme_act_f32_to_fp8", msg);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "got[0]=0x%02x (0x74) got[1]=0x%02x (0x36) sc=%g",
+                      got[0], got[1], got_sc);
+        fail_msg("4a-5c. Pow2 Single-Round moe_mme_act_f32_to_fp8", msg);
+      }
+
+      // (4) Clamped 4-way 256-col SiLU fast path (clamp_limit = 10.0f: g=20->10, u=15->10, u=-15->-10)
+      std::fill(hgu.begin(), hgu.end(), 0.0f);
+      hgu[0] = 20.0f;  hgu[I + 0] =  15.0f;   // silu(10) * 10 = +99.9955 -> pow2 sc = 0.5, val ~ 200
+      hgu[1] = 20.0f;  hgu[I + 1] = -15.0f;   // silu(10) * -10 = -99.9955
+      hgu[2] = -20.0f; hgu[I + 2] =  15.0f;   // gate not lower-clamped: silu(-20) ~ 0
+      dev.copy_h2d(dgu.addr(), hgu.data(), hgu.size() * 4u);
+      dev.memset_u32(dfp8.addr(), 0u, I);
+      lp.srfs = {SrfArg(0u), SrfArg::f32(10.0f), SrfArg(1u), SrfArg(0u)};
+      stream.tpc(k_act,
+                 {TensorDesc::read(dgu.addr(), DType::FP32, {2u * I, 1u}),
+                  TensorDesc::read(dxsc.addr(), DType::FP32, {1u, 1u}),
+                  TensorDesc::read(dcs13.addr(), DType::FP32, {2u * I, 1u}),
+                  TensorDesc::read(dtmap.addr(), DType::INT32, {3u}),
+                  TensorDesc::write(dfp8.addr(), DType::FP8_143, {I, 1u}),
+                  TensorDesc::write(dsc.addr(), DType::FP32, {1u, 1u})},
+                 lp);
+      stream.sync();
+      dev.copy_d2h(got.data(), dfp8.addr(), I);
+      dev.copy_d2h(&got_sc, dsc.addr(), 4u);
+      const float v0 = kFp8Lut.val[got[0]] * got_sc;
+      const float v1 = kFp8Lut.val[got[1]] * got_sc;
+      const float v2 = kFp8Lut.val[got[2]] * got_sc;
+      if (got_sc == 0.5f && std::abs(v0 - 100.0f) <= 4.0f &&
+          std::abs(v1 + 100.0f) <= 4.0f && std::abs(v2) < 1e-3f) {
+        std::printf("  [PASS] %-46s (clamp=10: v0=%.1f v1=%.1f v2=%.4f sc=%.2f)\n",
+                    "4a-5d. Clamped 4-way moe_mme_act_f32_to_fp8", v0, v1, v2, got_sc);
+      } else {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "v0=%g v1=%g v2=%g sc=%g", v0, v1, v2, got_sc);
+        fail_msg("4a-5d. Clamped 4-way moe_mme_act_f32_to_fp8", msg);
       }
     }
   }

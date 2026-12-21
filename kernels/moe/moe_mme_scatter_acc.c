@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Deterministic 24-core token-parallel weighted scatter-accumulate for Hybrid MME chunks.
 // Compile modes via -DMOE_SCATTER_MODE:
-//   0: intermediate chunk -> updates out_acc [H, T] FP32 (is_first=1 starts from 0.0)
-//   1: final chunk -> reads out_acc (unless is_first=1) + chunk_dn (+ optional residual) -> out [H, T] BF16
-//   2: final chunk -> reads out_acc (unless is_first=1) + chunk_dn (+ optional residual) -> out [H, T] FP32
+//   0: intermediate chunk -> updates out_acc [H, T] FP32 (lazy: skips 0-hit tokens; loads out_acc iff has_prev)
+//   1: final chunk -> reads out_acc (iff has_prev) + chunk_dn (+ optional residual) -> out [H, T] BF16
+//   2: final chunk -> reads out_acc (iff has_prev) + chunk_dn (+ optional residual) -> out [H, T] FP32
 // Optional -DMOE_SCATTER_FP8_SCALE (shared by MXFP4 & BlockFP8_128):
 //   Applies overflow/DAZ-immune split-exponent scaling: (d * p2) * (topk_w * act_scale) * p1
 //   where chunk_cs2[h, b_id] = p1 * p2 is exact normal FP32 col_scale.
@@ -22,7 +22,7 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
 #if MOE_SCATTER_MODE != 0
           tensor res_buf, tensor out_buf,
 #endif
-          int slot_begin, int slot_end, int is_first, int hb_per_tile
+          int slot_begin, int slot_end, int hb_per_tile
 #ifdef MOE_SCATTER_FP8_SCALE
           , int mme_cap
 #endif
@@ -37,13 +37,12 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
   const int active_end = v_used * mme_cap;
   const int chunk_empty = (slot_begin >= active_end);
 #if MOE_SCATTER_MODE == 0
-  if (chunk_empty && is_first == 0) return;
+  if (chunk_empty) return;
 #endif
-  // When v_used == 0, chunk 0's scatter_acc was hardware-predicated off; never read
-  // uninitialized out_acc in scatter_final (emit 0 + residual cleanly).
-  const int load_acc = (is_first == 0) && (v_used > 0);
+  const int scan_slots = (v_used > 0);
 #else
-  const int load_acc = (is_first == 0);
+  const int chunk_empty = 0;
+  const int scan_slots = 1;
 #endif
   const int H = get_dim_size(chunk_dn, 0);
   const int raw_T = get_dim_size(topk_weights, 1);
@@ -71,15 +70,20 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
 #endif
     float local_ws[64];
     int n_hit = 0;
+    int has_prev = 0;
 
     #define RECORD_HIT(sl_val, k_idx)                                                              \
       do {                                                                                         \
-        if ((sl_val) >= slot_begin && (sl_val) < slot_end) {                                       \
-          const int _lr = (sl_val) - slot_begin;                                                   \
-          local_rows[n_hit] = _lr;                                                                 \
-          const float _tw = s_f32_ld_g(gen_addr((int5){(k_idx), tok, 0, 0, 0}, topk_weights));     \
-          RECORD_HIT_SCALE(_lr, _tw);                                                              \
-          n_hit += 1;                                                                              \
+        if ((sl_val) >= 0) {                                                                       \
+          if ((sl_val) < slot_begin) {                                                             \
+            has_prev = 1;                                                                          \
+          } else if (!chunk_empty && (sl_val) < slot_end) {                                        \
+            const int _lr = (sl_val) - slot_begin;                                                 \
+            local_rows[n_hit] = _lr;                                                               \
+            const float _tw = s_f32_ld_g(gen_addr((int5){(k_idx), tok, 0, 0, 0}, topk_weights));   \
+            RECORD_HIT_SCALE(_lr, _tw);                                                            \
+            n_hit += 1;                                                                            \
+          }                                                                                        \
         }                                                                                          \
       } while (0)
 
@@ -104,36 +108,30 @@ void main(tensor chunk_dn, tensor mme_pair_slot, tensor topk_weights,
     #define RECORD_HIT_SCALE(lr_val, tw_val) do { local_ws[n_hit] = (tw_val); } while (0)
 #endif
 
-#ifdef MOE_SCATTER_FP8_SCALE
-    if (!chunk_empty) {
-#endif
-    if (K == 8) {
-      // 8-way overlapped scalar loads hide SRAM mme_pair_slot latency!
-      const int s0 = s_i32_ld_g(gen_addr((int5){0, tok, 0, 0, 0}, mme_pair_slot));
-      const int s1 = s_i32_ld_g(gen_addr((int5){1, tok, 0, 0, 0}, mme_pair_slot));
-      const int s2 = s_i32_ld_g(gen_addr((int5){2, tok, 0, 0, 0}, mme_pair_slot));
-      const int s3 = s_i32_ld_g(gen_addr((int5){3, tok, 0, 0, 0}, mme_pair_slot));
-      const int s4 = s_i32_ld_g(gen_addr((int5){4, tok, 0, 0, 0}, mme_pair_slot));
-      const int s5 = s_i32_ld_g(gen_addr((int5){5, tok, 0, 0, 0}, mme_pair_slot));
-      const int s6 = s_i32_ld_g(gen_addr((int5){6, tok, 0, 0, 0}, mme_pair_slot));
-      const int s7 = s_i32_ld_g(gen_addr((int5){7, tok, 0, 0, 0}, mme_pair_slot));
-      RECORD_HIT(s0, 0); RECORD_HIT(s1, 1); RECORD_HIT(s2, 2); RECORD_HIT(s3, 3);
-      RECORD_HIT(s4, 4); RECORD_HIT(s5, 5); RECORD_HIT(s6, 6); RECORD_HIT(s7, 7);
-    } else {
-      for (int k = 0; k < K; ++k) {
+    if (scan_slots) {
+      int k = 0;
+      for (; k + 4 <= K; k += 4) {
+        const int s0 = s_i32_ld_g(gen_addr((int5){k + 0, tok, 0, 0, 0}, mme_pair_slot));
+        const int s1 = s_i32_ld_g(gen_addr((int5){k + 1, tok, 0, 0, 0}, mme_pair_slot));
+        const int s2 = s_i32_ld_g(gen_addr((int5){k + 2, tok, 0, 0, 0}, mme_pair_slot));
+        const int s3 = s_i32_ld_g(gen_addr((int5){k + 3, tok, 0, 0, 0}, mme_pair_slot));
+        RECORD_HIT(s0, k + 0); RECORD_HIT(s1, k + 1);
+        RECORD_HIT(s2, k + 2); RECORD_HIT(s3, k + 3);
+      }
+      for (; k < K; ++k) {
         const int sl = s_i32_ld_g(gen_addr((int5){k, tok, 0, 0, 0}, mme_pair_slot));
         RECORD_HIT(sl, k);
       }
     }
-#ifdef MOE_SCATTER_FP8_SCALE
-    }
-#endif
     #undef RECORD_HIT_SCALE
     #undef RECORD_HIT
 
 #if MOE_SCATTER_MODE == 0
-    if (n_hit == 0 && is_first == 0) continue;
+    // Exact lazy out_acc materialization: skip writing tokens with 0 hits in this chunk (even
+    // when is_first == 1); downstream chunks check `has_prev` before reading out_acc[tok]!
+    if (n_hit == 0) continue;
 #endif
+    const int load_acc = has_prev;
 
     for (int hb_tile = beg[0]; hb_tile < end[0]; ++hb_tile) {
       const int b_start = hb_tile * hb_per_tile;

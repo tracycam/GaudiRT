@@ -28,6 +28,12 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
   return (a + b - 1u) / b;
 }
 
+uint32_t next_pow2_u32(uint32_t v) {
+  uint32_t p = 1u;
+  while (p < v) p <<= 1u;
+  return p;
+}
+
 // Standard normal upper quantile Phi^{-1}(p) for p in (0.5, 1.0) via Newton refinement.
 // Used for order-statistic max-rank load approximation (clamped to exact pigeonhole bounds)
 // and physical newsvendor EP tile-budgeting (zero empirical skew constants).
@@ -394,8 +400,12 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const uint32_t num_chunks = div_ceil_u32(num_tiles, B);
   const uint32_t rows_c = B * mme_cap;
 
+  const uint32_t mme_pair_stride = next_pow2_u32(cfg.top_k);  // {1,2,4,8,16,32,64}
+  const uint32_t toks_per_cl = 64u / mme_pair_stride;
+  const uint32_t n_pair_cl = div_ceil_u32(cfg.num_tokens, toks_per_cl);
+  const uint32_t t_pair_pad = n_pair_cl * toks_per_cl;
   const uint32_t e_stride = align_up_u32(local_e, 64u);
-  const uint32_t t_per_core = div_ceil_u32(cfg.num_tokens, 24u);
+  const uint32_t t_per_core = div_ceil_u32(n_pair_cl, 24u) * toks_per_cl;
   const uint32_t k_stride = align_up_u32(std::max(1u, t_per_core * cfg.top_k), 64u);
   const uint64_t vtile_scratch64 =
       uses_fp8_mme
@@ -413,7 +423,6 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   // separate part_cnt in group_scratch so mme_tok only stores [0..mme_cap-1].
   const uint32_t mme_tok_stride =
       uses_fp8_mme ? align_up_u32(mme_cap, 64u) : align_up_u32(mme_cap + 1u, 64u);
-  const uint32_t mme_pair_stride = 64u;  // 256B per token (top_k <= 64) for 24-core disjointness
 
   HybridSchedule sc{};
   sc.chunk_experts = B;
@@ -452,12 +461,12 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   // (e.g. T=8192..32768 under EP=8) keeps the 2-slot FP8 weight ping-pong inside 48 MiB SRAM.
   if (!prune_p3) {
     sc.layout.group_meta_off  = place_cold(static_cast<size_t>(max_groups) * 64u * sizeof(int32_t));
-    sc.layout.pair_map_off    = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+    sc.layout.pair_map_off    = place_cold(static_cast<size_t>(t_pair_pad) * mme_pair_stride * sizeof(int32_t));
   }
   sc.layout.topk_weights_off  = place_cold(static_cast<size_t>(raw_pairs) * sizeof(float));
   sc.layout.topk_ids_off      = place_cold(static_cast<size_t>(raw_pairs) * sizeof(int32_t));
   sc.layout.mme_tok_off       = place_hot(static_cast<size_t>(num_tiles) * mme_tok_stride * sizeof(int32_t));
-  sc.layout.mme_pair_slot_off = place_cold(static_cast<size_t>(cfg.num_tokens) * mme_pair_stride * sizeof(int32_t));
+  sc.layout.mme_pair_slot_off = place_hot(static_cast<size_t>(t_pair_pad) * mme_pair_stride * sizeof(int32_t));
   if (uses_fp8_mme) {
     // [0..V_max-1] = virtual tile -> local expert id (-1 unused), [V_max] = any_ovf, [V_max+1] = v_used
     sc.layout.mme_tile_exp_off = place_hot(static_cast<size_t>(num_tiles + 2u) * sizeof(int32_t));

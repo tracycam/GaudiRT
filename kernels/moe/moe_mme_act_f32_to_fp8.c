@@ -87,9 +87,9 @@ static inline tpc_f32_4x64_t tpc_silu4_only_fp8(
 
 static inline void tpc_store_fp8_quad(tensor dst, int col, int row,
                                       float64 y0, float64 y1, float64 y2, float64 y3,
-                                      float64 scale, float64 inv_s) {
+                                      float64 inv_s) {
   v_f8_st_tnsr((int5){col, row, 0, 0, 0}, dst,
-               tpc_pack_f32x4_to_f8_256(y0, y1, y2, y3, scale, inv_s));
+               tpc_pack_f32x4_pow2_to_f8_256(y0, y1, y2, y3, inv_s));
 }
 
 void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_tile_exp,
@@ -104,7 +104,10 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int64 lane = (int64)read_lane_id_4b_b();
-  const int fast_silu = (act_mode == 0 && clamp_limit <= 0.0f);
+  const int fast_silu = (act_mode == 0);
+  const int has_clamp = (clamp_limit > 0.0f);
+  const float64 v_lim = (float64)clamp_limit;
+  const float64 v_nlim = (float64)(-clamp_limit);
 
   float64 y_buf[128];
 
@@ -152,10 +155,16 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
           const float64 cg1 = v_f32_ld_tnsr_b((int5){c + 64,  b, 0, 0, 0}, chunk_cs13);
           const float64 cg2 = v_f32_ld_tnsr_b((int5){c + 128, b, 0, 0, 0}, chunk_cs13);
           const float64 cg3 = v_f32_ld_tnsr_b((int5){c + 192, b, 0, 0, 0}, chunk_cs13);
-          const float64 g0 = (rg0 * x_sc) * cg0;
-          const float64 g1 = (rg1 * x_sc) * cg1;
-          const float64 g2 = (rg2 * x_sc) * cg2;
-          const float64 g3 = (rg3 * x_sc) * cg3;
+          float64 g0 = (rg0 * x_sc) * cg0;
+          float64 g1 = (rg1 * x_sc) * cg1;
+          float64 g2 = (rg2 * x_sc) * cg2;
+          float64 g3 = (rg3 * x_sc) * cg3;
+          if (has_clamp) {
+            g0 = v_f32_min_b(g0, v_lim);
+            g1 = v_f32_min_b(g1, v_lim);
+            g2 = v_f32_min_b(g2, v_lim);
+            g3 = v_f32_min_b(g3, v_lim);
+          }
 
           tpc_f32_4x64_t sg = tpc_silu4_only_fp8(g0, g1, g2, g3);
 
@@ -167,10 +176,20 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
           const float64 cu1 = v_f32_ld_tnsr_b((int5){I + c + 64,  b, 0, 0, 0}, chunk_cs13);
           const float64 cu2 = v_f32_ld_tnsr_b((int5){I + c + 128, b, 0, 0, 0}, chunk_cs13);
           const float64 cu3 = v_f32_ld_tnsr_b((int5){I + c + 192, b, 0, 0, 0}, chunk_cs13);
-          const float64 y0 = sg.v0 * ((ru0 * x_sc) * cu0);
-          const float64 y1 = sg.v1 * ((ru1 * x_sc) * cu1);
-          const float64 y2 = sg.v2 * ((ru2 * x_sc) * cu2);
-          const float64 y3 = sg.v3 * ((ru3 * x_sc) * cu3);
+          float64 u0 = (ru0 * x_sc) * cu0;
+          float64 u1 = (ru1 * x_sc) * cu1;
+          float64 u2 = (ru2 * x_sc) * cu2;
+          float64 u3 = (ru3 * x_sc) * cu3;
+          if (has_clamp) {
+            u0 = v_f32_min_b(v_f32_max_b(u0, v_nlim), v_lim);
+            u1 = v_f32_min_b(v_f32_max_b(u1, v_nlim), v_lim);
+            u2 = v_f32_min_b(v_f32_max_b(u2, v_nlim), v_lim);
+            u3 = v_f32_min_b(v_f32_max_b(u3, v_nlim), v_lim);
+          }
+          const float64 y0 = sg.v0 * u0;
+          const float64 y1 = sg.v1 * u1;
+          const float64 y2 = sg.v2 * u2;
+          const float64 y3 = sg.v3 * u3;
 
           y_buf[n_vec]     = y0;
           y_buf[n_vec + 1] = y1;
@@ -199,7 +218,7 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
 
       const float64 row_max = v_f32_reduce_nolut_max(
           v_f32_max_b(v_f32_max_b(vmax0, vmax1), v_f32_max_b(vmax2, vmax3)));
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, sc.v1);
 
       int q = 0;
@@ -208,7 +227,7 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
         const float64 y1 = (q + 1 < n_vec) ? y_buf[q + 1] : (float64)0.0f;
         const float64 y2 = (q + 2 < n_vec) ? y_buf[q + 2] : (float64)0.0f;
         const float64 y3 = (q + 3 < n_vec) ? y_buf[q + 3] : (float64)0.0f;
-        tpc_store_fp8_quad(chunk_act_fp8, co, r, y0, y1, y2, y3, sc.v1, sc.v2);
+        tpc_store_fp8_quad(chunk_act_fp8, co, r, y0, y1, y2, y3, sc.v2);
         q += 4;
       }
     } else {
@@ -225,7 +244,7 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
         vmax0 = v_f32_max_b(vmax0, v_f32_abs_b(y));
       }
       const float64 row_max = v_f32_reduce_nolut_max(vmax0);
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, chunk_act_scale, sc.v1);
 
       for (int c = 0; c < I; c += 256) {
@@ -244,7 +263,7 @@ void main(tensor chunk_gu, tensor chunk_x_scale, tensor chunk_cs13, tensor mme_t
           if (valid < 64) y = v_f32_sel_less_i32_b(lane, valid, y, 0.0f);
           ys[k] = y;
         }
-        tpc_store_fp8_quad(chunk_act_fp8, c, r, ys[0], ys[1], ys[2], ys[3], sc.v1, sc.v2);
+        tpc_store_fp8_quad(chunk_act_fp8, c, r, ys[0], ys[1], ys[2], ys[3], sc.v2);
       }
     }
   }

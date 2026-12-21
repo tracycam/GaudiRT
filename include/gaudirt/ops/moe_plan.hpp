@@ -171,7 +171,7 @@ struct MoePlan {
   uint32_t mme_num_tiles = 0;     // Total virtual MME tiles V_max (decoupled from local_experts on FP8/MXFP4)
   bool mme_zero_overflow = false; // True when proven zero-overflow (prunes Phase 3 overflow layout & ops)
   uint32_t mme_tok_stride = 0;    // 256B-aligned row stride of mme_tok for cache-line disjointness
-  uint32_t mme_pair_stride = 0;   // align_up(top_k, 64) = 64 for 256B cache-line disjointness
+  uint32_t mme_pair_stride = 0;   // next_pow2(top_k) packed toks_per_cl = 64/stride per 256B cacheline
   uint32_t mme_chunk_experts = 0; // Virtual tiles processed per chunk (amortizes TPC gather/act/scatter)
   uint32_t mme_deq_w13_grp = 0;   // Tiles per SRAM dequant ping-pong slot for w13 (BlockFP8/MXFP4)
   uint32_t mme_deq_w2_grp = 0;    // Tiles per SRAM dequant ping-pong slot for w2  (BlockFP8/MXFP4)

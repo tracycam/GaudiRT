@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// 24-core BF16 -> IEEE-143 FP8 (max 240.0) per-row dynamic quantizer into SRAM workspace.
-//   - conditional == 0: unconditional (MXFP4 VpuStreaming HBM -> SRAM x_fp8 + x_scale)
+// 24-core BF16 -> IEEE-143 FP8 (max 240.0) per-row power-of-two dynamic quantizer (3 VPU ops/256).
+//   - conditional == 0: unconditional (MXFP4/BlockFP8 x_fp8 + x_scale staging)
 //   - conditional != 0: early-exits when ovf_group_meta[63, 0] <= 0 (HybridMme Phase 3 backup
 //                       emitted BEFORE scatter_final overwrites `out`, preserving x == res == out!)
 #include "tpc_math_safe.h"
-
-static inline void tpc_ovf_quant_256(tensor dst, int col, int row,
-                                     bfloat128 b0, bfloat128 b1,
-                                     float64 scale, float64 inv_s) {
-  v_f8_st_tnsr((int5){col, row, 0, 0, 0}, dst,
-               tpc_pack_bf16x2_to_f8_256(b0, b1, scale, inv_s));
-}
 
 void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale,
           int conditional, int valid_tokens) {
@@ -63,19 +56,35 @@ void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale,
                                              v_bf16_max_b(vmax2, vmax3));
       const float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
+      const bfloat128 gain = convert_float128_to_bfloat128((float128){sc.v2, sc.v2}, SW_RHNE);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, x_scale, sc.v1);
 
       int q = 0;
       int c = 0;
       #pragma clang loop unroll(disable)
+      for (; c < H_512; c += 512) {
+        const bfloat128 u0 = x_buf[q]     * gain;
+        const bfloat128 u1 = x_buf[q + 1] * gain;
+        const bfloat128 u2 = x_buf[q + 2] * gain;
+        const bfloat128 u3 = x_buf[q + 3] * gain;
+        const minifloat256 m0 = convert_bfloat256_to_minifloat256(
+            (bfloat256){u0, u1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+        const minifloat256 m1 = convert_bfloat256_to_minifloat256(
+            (bfloat256){u2, u3}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+        v_f8_st_tnsr((int5){c,       r, 0, 0, 0}, x_fp8, m0);
+        v_f8_st_tnsr((int5){c + 256, r, 0, 0, 0}, x_fp8, m1);
+        q += 4;
+      }
       for (; c + 256 <= H; c += 256) {
-        tpc_ovf_quant_256(x_fp8, c, r, x_buf[q], x_buf[q + 1], sc.v1, sc.v2);
+        v_f8_st_tnsr((int5){c, r, 0, 0, 0}, x_fp8,
+                     tpc_pack_bf16x2_pow2_to_f8_256(x_buf[q], x_buf[q + 1], gain));
         q += 2;
       }
       if (c < H) {
         const bfloat128 b1 = (c + 128 < H) ? x_buf[q + 1] : (bfloat128)(bf16)0.0f;
-        tpc_ovf_quant_256(x_fp8, c, r, x_buf[q], b1, sc.v1, sc.v2);
+        v_f8_st_tnsr((int5){c, r, 0, 0, 0}, x_fp8,
+                     tpc_pack_bf16x2_pow2_to_f8_256(x_buf[q], b1, gain));
       }
     } else {
       int5 sp = {0, r, 0, 0, 0};
@@ -92,7 +101,8 @@ void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale,
                                              v_bf16_max_b(vmax2, vmax3));
       const float128 vf = convert_bfloat128_to_float128(vmax_bf, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
+      const bfloat128 gain = convert_float128_to_bfloat128((float128){sc.v2, sc.v2}, SW_RHNE);
       v_f32_st_tnsr((int5){0, r, 0, 0, 0}, x_scale, sc.v1);
 
       sp[0] = 0;
@@ -100,12 +110,14 @@ void main(tensor x_bf16, tensor ovf_group_meta, tensor x_fp8, tensor x_scale,
       for (; c + 256 <= H; c += 256) {
         const bfloat128 b0 = v_bf16_ld_tnsr_b(sp, x_bf16); sp[0] += 128;
         const bfloat128 b1 = v_bf16_ld_tnsr_b(sp, x_bf16); sp[0] += 128;
-        tpc_ovf_quant_256(x_fp8, c, r, b0, b1, sc.v1, sc.v2);
+        v_f8_st_tnsr((int5){c, r, 0, 0, 0}, x_fp8,
+                     tpc_pack_bf16x2_pow2_to_f8_256(b0, b1, gain));
       }
       if (c < H) {
         const bfloat128 b0 = v_bf16_ld_tnsr_b(sp, x_bf16); sp[0] += 128;
         const bfloat128 b1 = (c + 128 < H) ? v_bf16_ld_tnsr_b(sp, x_bf16) : (bfloat128)(bf16)0.0f;
-        tpc_ovf_quant_256(x_fp8, c, r, b0, b1, sc.v1, sc.v2);
+        v_f8_st_tnsr((int5){c, r, 0, 0, 0}, x_fp8,
+                     tpc_pack_bf16x2_pow2_to_f8_256(b0, b1, gain));
       }
     }
   }

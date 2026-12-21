@@ -423,6 +423,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const uint32_t M_cap = plan.mme_cap;
   const uint32_t tok_stride = plan.mme_tok_stride;
   const uint32_t pair_stride = plan.mme_pair_stride;
+  const uint32_t toks_per_cl = 64u / pair_stride;
+  const uint32_t n_pair_cl = div_ceil(T, toks_per_cl);
+  const uint32_t t_pair_pad = n_pair_cl * toks_per_cl;
   const uint32_t V_max = plan.mme_num_tiles;
   const uint32_t B = plan.mme_chunk_experts;
   const uint32_t n_ib = div_ceil(I, 256u);
@@ -435,6 +438,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
 
   // Hot SRAM buffers (latency-sensitive routing tables, scales, Phase 1 scratch, Phase 2 weight slots)
   const AddrRef ws_mme_tok         = hot_base + static_cast<int64_t>(lay.mme_tok_off);
+  const AddrRef ws_mme_pair_slot   = hot_base + static_cast<int64_t>(lay.mme_pair_slot_off);
   const AddrRef ws_mme_tile_exp    = hot_base + static_cast<int64_t>(lay.mme_tile_exp_off);
   const AddrRef ws_mx4_flags13     = hot_base + static_cast<int64_t>(lay.mme_mx4_flags13_off);
   const AddrRef ws_mx4_flags2      = hot_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
@@ -453,7 +457,6 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   // Cold HBM linear-streaming & Phase-3-only buffers (equals hot_base in single-domain SRAM or pure-HBM mode)
   const AddrRef ws_group_meta    = cold_base + static_cast<int64_t>(lay.group_meta_off);
   const AddrRef ws_pair_map      = cold_base + static_cast<int64_t>(lay.pair_map_off);
-  const AddrRef ws_mme_pair_slot = cold_base + static_cast<int64_t>(lay.mme_pair_slot_off);
   const AddrRef ws_mme_x_fp8     = cold_base + static_cast<int64_t>(lay.mme_x_fp8_off);
   const AddrRef ws_out_acc     = cold_base + static_cast<int64_t>(lay.mme_out_acc_off);
   const AddrRef ws_chunk_act   = cold_base + static_cast<int64_t>(lay.mme_chunk_act_off);
@@ -502,7 +505,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const TpcKernel& k_vt_sct = cache.load_aot("moe/moe_hybrid_vtile_scatter_i32");
     const TpcKernel& k_vt_pm  = cache.load_aot("moe/moe_hybrid_pair_map_vtile_i32");
     const uint32_t e_stride   = ((E + 63u) & ~63u);
-    const uint32_t t_per_core = div_ceil(T, kNumTpcCores);
+    const uint32_t t_per_core = div_ceil(n_pair_cl, kNumTpcCores) * toks_per_cl;
     const uint32_t k_stride   = ((std::max(1u, t_per_core * K) + 63u) & ~63u);
     const int64_t part_bytes  = static_cast<int64_t>(e_stride) * kNumTpcCores * 4ll;
     const int64_t plan_bytes  = static_cast<int64_t>(((2u * E + 63u) & ~63u)) * 4ll;
@@ -557,13 +560,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                  SrfArg(prune_phase3 ? 0u : 1u), valid_tokens};
       const TensorDesc ovf_map_desc = prune_phase3
           ? TensorDesc::read(ws_mme_tile_exp, DType::INT32, {1u})
-          : TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T});
+          : TensorDesc::write(ws_pair_map, DType::INT32, {64u, n_pair_cl});
       stream.tpc(k_vt_pm,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}).with_valid_outer_dim(valid_tokens),
                   TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, V_max}),
                   TensorDesc::read(ws_part_off, DType::INT32, {e_stride, kNumTpcCores}),
                   TensorDesc::read(ws_exp_plan, DType::INT32, {2u, E}),
-                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {64u, n_pair_cl}),
                   ovf_map_desc},
                  lp);
     }
@@ -607,10 +610,10 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       stream.tpc(k_vt_ovf,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
                   TensorDesc::read(ws_mme_tile_exp, DType::INT32, {V_max + 2u}),
-                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                   TensorDesc::write(ws_scratch, DType::INT32, {plan.scratch_elems}),
                   TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, t_pair_pad})},
                  lp);
     }
   } else {
@@ -628,13 +631,13 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                  lp);
     }
     {
-      TpcLaunchParams lp = make_row_launch(T);
+      TpcLaunchParams lp = make_row_launch(n_pair_cl);
       lp.srfs = {SrfArg(cfg.local_begin), SrfArg(E), SrfArg(M_cap)};
       stream.tpc(k_rt_pm,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
                   TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
-                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
-                  TensorDesc::write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                  TensorDesc::write(ws_mme_pair_slot, DType::INT32, {64u, n_pair_cl}),
+                  TensorDesc::write(ws_pair_map, DType::INT32, {64u, n_pair_cl})},
                  lp);
     }
     {
@@ -667,10 +670,10 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       stream.tpc(k_rt_ovf,
                  {TensorDesc::read(topk_ids, DType::INT32, {K, T}),
                   TensorDesc::read(ws_mme_tok, DType::INT32, {tok_stride, E}),
-                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                  TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                   TensorDesc::write(ws_scratch, DType::INT32, {plan.scratch_elems}),
                   TensorDesc::write(ws_group_meta, DType::INT32, {64u, plan.max_groups}),
-                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, T})},
+                  TensorDesc::read_write(ws_pair_map, DType::INT32, {pair_stride, t_pair_pad})},
                  lp);
     }
   }
@@ -937,11 +940,10 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     const bool is_last  = (e0 + b_len >= V_max);
     if (!is_last) {
       TpcLaunchParams lp = make_2d_tile_launch(n_hb_tiles, T);
-      lp.predicate = (!uses_fp8_mme && is_first) ? pred_finalize : p_chunk;
+      lp.predicate = p_chunk;
       lp.srfs = {
           SrfArg(e0 * M_cap),
           SrfArg((e0 + b_len) * M_cap),
-          SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
       };
       if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
@@ -952,7 +954,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       if (uses_fp8_mme) {
         stream.tpc(k_sc_acc,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                     TensorDesc::read(topk_weights, DType::FP32, {K, T}).with_valid_outer_dim(valid_tokens),
                     acc_desc,
                     TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
@@ -962,7 +964,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       } else {
         stream.tpc(k_sc_acc,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                     TensorDesc::read(topk_weights, DType::FP32, {K, T}),
                     acc_desc},
                    lp);
@@ -986,7 +988,6 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       lp.srfs = {
           SrfArg(e0 * M_cap),
           SrfArg((e0 + b_len) * M_cap),
-          SrfArg(is_first ? 1u : 0u),
           SrfArg(hb_per_tile),
       };
       if (uses_fp8_mme) lp.srfs.push_back(SrfArg(M_cap));
@@ -1004,7 +1005,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       if (uses_fp8_mme) {
         stream.tpc(k_sc_fin,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                     TensorDesc::read(topk_weights, DType::FP32, {K, T}).with_valid_outer_dim(valid_tokens),
                     acc_desc,
                     TensorDesc::read(ws_chunk_act_scale, DType::FP32, {1u, rows_c}),
@@ -1016,7 +1017,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       } else {
         stream.tpc(k_sc_fin,
                    {TensorDesc::read(ws_chunk_dn, DType::FP32, {H, rows_c}),
-                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, T}),
+                    TensorDesc::read(ws_mme_pair_slot, DType::INT32, {pair_stride, t_pair_pad}),
                     TensorDesc::read(topk_weights, DType::FP32, {K, T}),
                     acc_desc,
                     res_desc,
@@ -1100,7 +1101,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     lp.srfs = {SrfArg(hb_per_tile), SrfArg(1u), SrfArg(K)};  // res_mode = 1 (in-place additive overflow merge)
     stream.tpc(k_acc,
                {TensorDesc::read(ws_pair_out, DType::FP32, {plan.h_pad, plan.max_pairs}),
-                TensorDesc::read(ws_pair_map, DType::INT32, {pair_stride, T}),
+                TensorDesc::read(ws_pair_map, DType::INT32, {pair_stride, t_pair_pad}),
                 TensorDesc::read(ws_pair_out, DType::FP32, {1u, 1u}).with_accessed_bytes(0ull),
                 TensorDesc::read_write(out, cfg.out_dtype, {H, T})},
                lp);

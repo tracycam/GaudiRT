@@ -115,11 +115,11 @@ static inline void tpc_mxfp4_quant_store_fp8_256(
   const float64 m01 = v_f32_max_b(v_f32_abs_b(y0), v_f32_abs_b(y1));
   const float64 m23 = v_f32_max_b(v_f32_abs_b(y2), v_f32_abs_b(y3));
   const float64 blk_max = v_f32_reduce_nolut_max(v_f32_max_b(m01, m23));
-  const float128 sc = tpc_fp8_row_scale_240(blk_max);
+  const float128 sc = tpc_fp8_pow2_scale_240(blk_max);
 
   v_f32_st_tnsr((int5){0, ib, row, 0, 0}, dst_scale, sc.v1);
 
-  const minifloat256 m = tpc_pack_f32x4_to_f8_256(y0, y1, y2, y3, sc.v1, sc.v2);
+  const minifloat256 m = tpc_pack_f32x4_pow2_to_f8_256(y0, y1, y2, y3, sc.v2);
   v_f8_st_tnsr((int5){i0, row, 0, 0, 0}, dst, m);
 }
 

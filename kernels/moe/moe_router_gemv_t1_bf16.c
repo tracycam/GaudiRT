@@ -37,13 +37,14 @@ void main(tensor x_bf16, tensor w_router_bf16, tensor logits,
     if (wid == 0 && fuse_x_mode == 1) {
       const float128 vf = convert_bfloat128_to_float128(vmax, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
+      const bfloat128 gain = convert_float128_to_bfloat128((float128){sc.v2, sc.v2}, SW_RHNE);
       v_f32_st_tnsr((int5){0, 0, 0, 0, 0}, x_scale, sc.v1);
 
       for (int v = 0; v < n_vec; v += 2) {
         const bfloat128 b1 = (v + 1 < n_vec) ? x_buf[v + 1] : (bfloat128)(bf16)0.0f;
         v_f8_st_tnsr((int5){v << 7, 0, 0, 0, 0}, x_dst,
-                     tpc_pack_bf16x2_to_f8_256(x_buf[v], b1, sc.v1, sc.v2));
+                     tpc_pack_bf16x2_pow2_to_f8_256(x_buf[v], b1, gain));
       }
     } else if (wid == 0 && fuse_x_mode == 2) {
       for (int v = 0; v < n_vec; ++v) {
@@ -87,7 +88,8 @@ void main(tensor x_bf16, tensor w_router_bf16, tensor logits,
       }
       const float128 vf = convert_bfloat128_to_float128(vmax, 0);
       const float64 row_max = v_f32_reduce_nolut_max(v_f32_max_b(vf.v1, vf.v2));
-      const float128 sc = tpc_fp8_row_scale_240(row_max);
+      const float128 sc = tpc_fp8_pow2_scale_240(row_max);
+      const bfloat128 gain = convert_float128_to_bfloat128((float128){sc.v2, sc.v2}, SW_RHNE);
       v_f32_st_tnsr((int5){0, 0, 0, 0, 0}, x_scale, sc.v1);
 
       xp[0] = 0;
@@ -96,7 +98,7 @@ void main(tensor x_bf16, tensor w_router_bf16, tensor logits,
         const bfloat128 b1 = (c + 128 < H) ? v_bf16_ld_tnsr_b(xp, x_bf16) : (bfloat128)(bf16)0.0f;
         xp[0] += 128;
         v_f8_st_tnsr((int5){c, 0, 0, 0, 0}, x_dst,
-                     tpc_pack_bf16x2_to_f8_256(b0, b1, sc.v1, sc.v2));
+                     tpc_pack_bf16x2_pow2_to_f8_256(b0, b1, gain));
       }
     } else if (wid == 0 && fuse_x_mode == 2) {
       int5 xp = {0, 0, 0, 0, 0};
