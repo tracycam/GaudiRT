@@ -1366,34 +1366,34 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
       //       mixed init={0,1}, zero-len seqs (init=0 & init=1), pad_slot=5, neg/OOB slots!
       {"3a-1 Scalar WY varlen GQA(2->4) 128x128 FP32", 2, 4, 128, 128, DType::FP32, true,
        std::nullopt, {70, 15, 135, 0, 0, 5, 3, 2}, {2, 0, 4, 1, 6, 5, -1, 9},
-       {0, 1, 1, 0, 1, 0, 0, 0}, 8, 5, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+       {0, 1, 1, 0, 1, 0, 0, 0}, 8, 5, kDefaultDataSramCapacityBytes, 0.025, 0.025, 0.025, 0.025},
       // 3a-2: Same multi-seq varlen with BF16 state
       {"3a-2 Scalar WY varlen GQA(2->4) 128x128 BF16", 2, 4, 128, 128, DType::BF16, true,
        std::nullopt, {70, 15, 135, 0, 5}, {2, 0, 4, 1, 5},
-       {0, 1, 1, 0, 0}, 6, 5, 48ull * 1024 * 1024, 0.04, 0.04, 0.04, 0.04},
+       {0, 1, 1, 0, 0}, 6, 5, kDefaultDataSramCapacityBytes, 0.04, 0.04, 0.04, 0.04},
       // 3a-3: Partial dims K=64, V=70 (non-multiple of 8 V, non-128 K), GQA(2->4)
       {"3a-3 Scalar WY partial K=64 V=70 FP32", 2, 4, 64, 70, DType::FP32, true,
-       std::nullopt, {68, 12, 65}, {0, 2, 1}, {0, 1, 0}, 4, -1, 48ull * 1024 * 1024,
+       std::nullopt, {68, 12, 65}, {0, 2, 1}, {0, 1, 0}, 4, -1, kDefaultDataSramCapacityBytes,
        0.025, 0.025, 0.025, 0.025},
       // 3a-4: l2_norm=false with explicit custom q_scale=0.125f
       {"3a-4 Scalar WY l2_norm=false custom q_scale", 2, 2, 128, 128, DType::FP32, false,
-       0.125f, {72, 10}, {1, 0}, {0, 1}, 3, -1, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+       0.125f, {72, 10}, {1, 0}, {0, 1}, 3, -1, kDefaultDataSramCapacityBytes, 0.025, 0.025, 0.025, 0.025},
       // 3a-5: Explicit q_scale=0.0f -> out MUST be exact 0.0bf while ssm_state updates cleanly!
       {"3a-5 Scalar WY explicit q_scale=0.0f", 2, 4, 128, 128, DType::FP32, true,
-       0.0f, {70, 19}, {0, 2}, {0, 1}, 4, -1, 48ull * 1024 * 1024, 0.0, 0.0, 0.025, 0.025},
+       0.0f, {70, 19}, {0, 2}, {0, 1}, 4, -1, kDefaultDataSramCapacityBytes, 0.0, 0.0, 0.025, 0.025},
       // 3a-6: Forced 2D multi-chunk striping (sram_cap=768 KiB -> stripe_k=1, stripe_chunks=2,
       //       num_chunk_stripes=2) proving inter-chunk-stripe eff_init state handoff!
       {"3a-6 Scalar WY forced 2D chunk-striping FP32", 2, 4, 128, 128, DType::FP32, true,
        std::nullopt, {195, 30}, {1, 0}, {1, 0}, 3, -1, 768ull * 1024, 0.025, 0.025, 0.025, 0.025},
       // 3a-7: MME-Scan (B=1) partial dims K=64 V=70 with has_init=1 & untouched canary slots!
       {"3a-7 Scalar WY MME-Scan partial K=64 V=70 FP32", 2, 4, 64, 70, DType::FP32, true,
-       std::nullopt, {145}, {1}, {1}, 3, 2, 48ull * 1024 * 1024, 0.025, 0.025, 0.025, 0.025},
+       std::nullopt, {145}, {1}, {1}, 3, 2, kDefaultDataSramCapacityBytes, 0.025, 0.025, 0.025, 0.025},
       // 3a-8: MME-Scan (B=1) forced multi-chunk-stripe (persistent SRAM state across stripes!)
       {"3a-8 Scalar WY MME-Scan multi-chunk-stripe FP32", 2, 4, 128, 128, DType::FP32, true,
        std::nullopt, {195}, {1}, {1}, 3, 2, 1600ull * 1024, 0.025, 0.025, 0.025, 0.025},
       // 3a-9: MME-Scan (B=1) pad_slot sentinel -> out exact 0, all canary state slots untouched!
       {"3a-9 Scalar WY MME-Scan pad_slot sentinel", 2, 4, 128, 128, DType::FP32, true,
-       std::nullopt, {75}, {2}, {1}, 3, 2, 48ull * 1024 * 1024, 0.0, 0.0, 0.0, 0.0},
+       std::nullopt, {75}, {2}, {1}, 3, 2, kDefaultDataSramCapacityBytes, 0.0, 0.0, 0.0, 0.0},
   };
 
   for (size_t ci = 0; ci < cases.size(); ++ci) {

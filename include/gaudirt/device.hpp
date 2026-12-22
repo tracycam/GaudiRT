@@ -165,11 +165,15 @@ class SramArena {
 };
 
 struct SramCodePoolStats {
-  uint32_t capacity_bytes = 0;
-  uint32_t used_bytes = 0;
-  uint32_t peak_bytes = 0;
-  uint64_t hbm_spill_count = 0;
-  uint64_t hbm_spill_bytes = 0;
+  uint32_t capacity_bytes = 0;         // Total reserved on-chip SRAM code pool capacity
+  uint32_t used_bytes = 0;             // Current live SRAM bytes occupied by unique TPC kernels
+  uint32_t peak_bytes = 0;             // High-water mark of live SRAM bytes
+  uint32_t live_unique_kernels = 0;    // Current live unique TPC kernels (SRAM + HBM)
+  uint32_t live_hbm_spill_count = 0;   // Current live unique kernels spilled to HBM
+  uint64_t live_hbm_spill_bytes = 0;   // Current live HBM bytes of spilled kernels
+  uint64_t total_hbm_spill_count = 0;  // Cumulative HBM spill allocations over Device lifetime
+  uint64_t total_hbm_spill_bytes = 0;  // Cumulative HBM spill bytes over Device lifetime
+  uint64_t dedup_hits = 0;             // Cumulative content-addressed dedup hits (0 alloc, 0 H2D)
 };
 
 struct DeviceProps {

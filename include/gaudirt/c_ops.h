@@ -308,6 +308,8 @@ int32_t grt_moe_plan_compute_v2(const grt_moe_config_t* cfg,
 
 uint32_t grt_kv_format_data_dim0(uint32_t kv_format, uint32_t head_dim);
 size_t grt_argmax_workspace_bytes(uint32_t rows, uint32_t cols);
+// Single source of truth for default on-chip data SRAM capacity (excludes resident TPC code pool).
+uint64_t grt_default_data_sram_capacity(void);
 
 // =============================================================================
 // L2 Indexing, Integer, Reduction, Scan, Transpose & Quantization Primitives

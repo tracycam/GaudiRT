@@ -483,43 +483,70 @@ Buffer Device::Impl::alloc_hbm_within_4g(size_t bytes, size_t alignment,
   return alloc_from_pool_within_4g(pool_hbm, bytes, alignment, track_external);
 }
 
-std::shared_ptr<Buffer> Device::Impl::alloc_tpc_code_buffer(size_t bytes) const {
-  if (sram_code_pool) {
-    const uint64_t sram_addr = sram_code_pool->try_alloc(bytes);
-    if (sram_addr != 0ull) {
-      struct SramSliceGuard {
-        detail::SramCodePool* pool;
-        uint64_t addr;
-        size_t size;
-        ~SramSliceGuard() noexcept {
-          if (pool && addr != 0ull) pool->free(addr, size);
-        }
-      } guard{sram_code_pool.get(), sram_addr, bytes};
-
-      auto raw = std::make_unique<Buffer>();
-      raw->dev_addr = sram_addr;
-      raw->size = bytes;
-      raw->device_uid_ = device_uid;
-      auto pool = sram_code_pool;
-      auto life = lifetime;
-      Buffer* ptr = raw.release();
-      // Quarantine SRAM slice if Device entered fail-stop so in-flight PDMA/TPC never aliases.
-      std::shared_ptr<Buffer> sp(
-          ptr, [pool = std::move(pool), life = std::move(life)](Buffer* b) noexcept {
-            if (b) {
-              if (b->dev_addr != 0ull && (!life || !life->is_faulted())) {
-                pool->free(b->dev_addr, b->size);
-              }
-              delete b;
-            }
-          });
-      guard.pool = nullptr;
-      return sp;
+TpcCodeAlloc::~TpcCodeAlloc() noexcept {
+  if (dedup_id != 0ull) {
+    if (auto tbl = dedup_table.lock()) {
+      tbl->erase(dedup_hash, dedup_id);
     }
-    sram_code_pool->record_spill(bytes);
   }
-  return std::make_shared<Buffer>(
-      alloc_hbm_within_4g(bytes, detail::kSramCodePoolAlign, /*track_external=*/false));
+  const bool faulted = lifetime && lifetime->is_faulted();
+  if (in_sram) {
+    // Quarantine SRAM slice if Device entered fail-stop so in-flight PDMA/TPC never aliases.
+    if (sram_pool && dev_addr != 0ull && !faulted) {
+      sram_pool->free(dev_addr, size);
+    }
+    return;
+  }
+  if (sram_pool && size > 0u) {
+    sram_pool->release_hbm_spill(size);
+  }
+  if (hbm_buf && faulted) {
+    BufferAccess::release_without_free(hbm_buf);
+    lifetime->retired_buffers.fetch_add(1u, std::memory_order_relaxed);
+  }
+}
+
+std::shared_ptr<TpcCodeAlloc> Device::Impl::load_or_get_tpc_code(
+    const Device& dev, std::vector<uint8_t> padded) const {
+  const uint64_t hash = detail::hash_tpc_code_bytes(padded.data(), padded.size());
+  if (code_dedup) {
+    if (auto hit = code_dedup->find_live(hash, padded.data(), padded.size())) {
+      return hit;
+    }
+  }
+
+  auto alloc = std::make_shared<TpcCodeAlloc>();
+  alloc->size = padded.size();
+  alloc->sram_pool = sram_code_pool;
+  alloc->lifetime = lifetime;
+
+  const uint64_t sram_addr =
+      sram_code_pool ? sram_code_pool->try_alloc(padded.size()) : 0ull;
+  if (sram_addr != 0ull) {
+    alloc->dev_addr = sram_addr;
+    alloc->in_sram = true;
+  } else {
+    alloc->hbm_buf =
+        alloc_hbm_within_4g(padded.size(), detail::kSramCodePoolAlign, /*track_external=*/false);
+    alloc->dev_addr = alloc->hbm_buf.dev_addr;
+    alloc->in_sram = false;
+    if (sram_code_pool) {
+      sram_code_pool->record_hbm_spill(padded.size());
+    }
+  }
+
+  // On DMA fault, `alloc` is never published to `code_dedup`, and `~TpcCodeAlloc()`
+  // atomically quarantines either the SRAM slice or the fallback HBM Buffer.
+  dev.copy_h2d(alloc->dev_addr, padded.data(), padded.size());
+
+  if (!code_dedup) return alloc;
+  return code_dedup->publish_or_get(
+      hash, std::move(padded), alloc,
+      [&](uint64_t id) noexcept {
+        alloc->dedup_table = code_dedup;
+        alloc->dedup_hash = hash;
+        alloc->dedup_id = id;
+      });
 }
 
 Buffer Device::Impl::alloc_hbm_shared(size_t bytes, size_t alignment,
@@ -713,6 +740,8 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   impl->props.sram_code_pool_size = sram_plan.code_size;
   impl->sram_code_pool =
       std::make_shared<detail::SramCodePool>(sram_plan.code_base, sram_plan.code_size);
+  impl->code_dedup =
+      std::make_shared<detail::TpcCodeDedupTable<TpcCodeAlloc>>();
   impl->props.tpc_mask = hw_ip.tpc_enabled_mask_ext;
 
   if (scal_get_pool_handle_by_name(impl->scal, "global_hbm",
@@ -950,8 +979,14 @@ SramCodePoolStats Device::sram_code_pool_stats() const {
     st.capacity_bytes = static_cast<uint32_t>(impl_->sram_code_pool->capacity());
     st.used_bytes = static_cast<uint32_t>(impl_->sram_code_pool->used());
     st.peak_bytes = static_cast<uint32_t>(impl_->sram_code_pool->peak_used());
-    st.hbm_spill_count = impl_->sram_code_pool->spill_count();
-    st.hbm_spill_bytes = impl_->sram_code_pool->spill_bytes();
+    st.live_hbm_spill_count = impl_->sram_code_pool->live_spill_count();
+    st.live_hbm_spill_bytes = impl_->sram_code_pool->live_spill_bytes();
+    st.total_hbm_spill_count = impl_->sram_code_pool->total_spill_count();
+    st.total_hbm_spill_bytes = impl_->sram_code_pool->total_spill_bytes();
+  }
+  if (impl_->code_dedup) {
+    st.live_unique_kernels = impl_->code_dedup->live_count();
+    st.dedup_hits = impl_->code_dedup->dedup_hits();
   }
   return st;
 }

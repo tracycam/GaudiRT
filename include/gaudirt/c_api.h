@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define GRT_C_API_VERSION 30004u
+#define GRT_C_API_VERSION 30005u
 
 typedef enum grt_status_t {
   GRT_OK = 0,
@@ -86,6 +86,18 @@ typedef struct grt_graph_fusion_stats_t {
   uint64_t fused_tpc_clusters;
   uint64_t fused_tpc_ops_eliminated;
 } grt_graph_fusion_stats_t;
+
+typedef struct grt_sram_code_pool_stats_t {
+  uint32_t capacity_bytes;
+  uint32_t used_bytes;
+  uint32_t peak_bytes;
+  uint32_t live_unique_kernels;
+  uint32_t live_hbm_spill_count;
+  uint64_t live_hbm_spill_bytes;
+  uint64_t total_hbm_spill_count;
+  uint64_t total_hbm_spill_bytes;
+  uint64_t dedup_hits;
+} grt_sram_code_pool_stats_t;
 
 typedef struct grt_context_t grt_context_t;
 typedef struct grt_buffer_t grt_buffer_t;
@@ -191,6 +203,8 @@ uint64_t grt_context_poll_completed_seq(grt_context_t* ctx);
 
 uint64_t grt_context_sram_capacity(const grt_context_t* ctx);
 uint64_t grt_context_sram_used(const grt_context_t* ctx);
+int32_t grt_context_sram_code_pool_stats(const grt_context_t* ctx,
+                                         grt_sram_code_pool_stats_t* out_stats);
 // Explicit RAII-friendly on-chip SRAM scope mark/restore & 5xEDMA HBM->SRAM prefetch
 // (overlaps concurrently with Comm::*_async RDMA; works in Eager and Capture).
 int32_t grt_sram_mark(const grt_context_t* ctx, size_t* out_mark);

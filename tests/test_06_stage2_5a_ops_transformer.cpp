@@ -2379,7 +2379,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
   auto sram = dev.sram_arena();
 
   auto run_dense_attn_case = [&](const char* label, const AttentionConfig& cfg,
-                                 size_t sram_cap = 48ull * 1024 * 1024) {
+                                 size_t sram_cap = kDefaultDataSramCapacityBytes) {
     const auto plan = AttentionPlan::plan(cfg, sram_cap);
     std::vector<float> rq(static_cast<size_t>(cfg.num_q_heads) * cfg.q_len * cfg.head_dim);
     std::vector<float> rk(static_cast<size_t>(cfg.num_kv_heads) * cfg.kv_len * cfg.head_dim);

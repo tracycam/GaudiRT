@@ -153,6 +153,10 @@ uint32_t grt_kv_format_data_dim0(uint32_t kv_format, uint32_t head_dim) {
   }
 }
 
+uint64_t grt_default_data_sram_capacity(void) {
+  return static_cast<uint64_t>(gaudirt::kDefaultDataSramCapacityBytes);
+}
+
 size_t grt_argmax_workspace_bytes(uint32_t rows, uint32_t cols) {
   return gaudirt::ops::argmax_workspace_bytes(rows, cols);
 }

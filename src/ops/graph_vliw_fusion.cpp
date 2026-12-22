@@ -2,6 +2,7 @@
 #include "graph_vliw_fusion.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <unordered_map>
 
 #include "gaudirt/tpc_elf.hpp"
@@ -58,23 +59,43 @@ TpcLaunchParams make_fused_launch_params(const FusedTpcClusterPlan& plan) {
   return lp;
 }
 
+// Pure-host memoization for deterministic `compile_codegen_vliw(spec)`.
+// Holds ONLY immutable machine-code bytes (zero Device / Stream / hardware handles),
+// eliminating redundant host VLIW compilation across segments and graph buckets while
+// L0 `Device::Impl::load_or_get_tpc_code()` deduplicates device SRAM residency & PCs.
+std::shared_ptr<const std::vector<uint8_t>> compile_or_get_fused_vliw_text(
+    const CodegenKernelSpec& spec) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::shared_ptr<const std::vector<uint8_t>>> cache;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(spec.canonical_hash);
+    if (it != cache.end()) return it->second;
+  }
+  std::vector<uint8_t> text = compile_codegen_vliw(spec);
+  if (text.empty()) return {};
+  auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(text));
+  std::lock_guard<std::mutex> lk(mu);
+  auto [it, inserted] = cache.emplace(spec.canonical_hash, shared);
+  return it->second;
+}
+
 // L1 Graph TPC Fusion pass registered into L0 Graph::compile().
-// Compiled VLIW machine code and device TpcKernel handles are deduplicated by canonical_hash
-// strictly within a single Graph::compile() invocation — zero global device state, zero
-// cross-device lifetime leaks, and O(unique fused patterns) compilation time across all layers.
+// Host VLIW compilation is memoized purely by `canonical_hash` (stateless host bytes),
+// while L0 `Device` content-addresses resident SRAM `.text` across all segments and graphs.
 std::vector<gaudirt::graph_pass::GraphTpcFusionReplacement> run_graph_tpc_fusion_pass(
     const Device& dev,
     const std::vector<gaudirt::graph_pass::GraphTpcFusionOp>& seg_tpc_ops,
     const std::vector<gaudirt::graph_pass::GraphOpFootprint>& all_graph_ops,
     const std::vector<gaudirt::graph_pass::GraphEphemeralWindow>& ephemerals) {
-  std::unordered_map<std::string, std::vector<uint8_t>> compiled_text_cache;
+  std::unordered_map<std::string, std::shared_ptr<const std::vector<uint8_t>>> seg_text_cache;
   auto vliw_validator = [&](const CodegenKernelSpec& spec) -> bool {
     if (spec.num_srfs > 20u) return false;
-    if (compiled_text_cache.count(spec.canonical_hash)) return true;
+    if (seg_text_cache.count(spec.canonical_hash)) return true;
     try {
-      auto text = compile_codegen_vliw(spec);
-      if (text.empty()) return false;
-      compiled_text_cache.emplace(spec.canonical_hash, std::move(text));
+      auto text = compile_or_get_fused_vliw_text(spec);
+      if (!text || text->empty()) return false;
+      seg_text_cache.emplace(spec.canonical_hash, std::move(text));
       return true;
     } catch (const std::exception&) {
       return false;
@@ -89,12 +110,12 @@ std::vector<gaudirt::graph_pass::GraphTpcFusionReplacement> run_graph_tpc_fusion
   reps.reserve(plans.size());
 
   for (auto& plan : plans) {
-    auto tit = compiled_text_cache.find(plan.spec.canonical_hash);
-    if (tit == compiled_text_cache.end()) {
+    auto tit = seg_text_cache.find(plan.spec.canonical_hash);
+    if (tit == seg_text_cache.end()) {
       try {
-        auto text = compile_codegen_vliw(plan.spec);
-        if (text.empty()) continue;
-        tit = compiled_text_cache.emplace(plan.spec.canonical_hash, std::move(text)).first;
+        auto text = compile_or_get_fused_vliw_text(plan.spec);
+        if (!text || text->empty()) continue;
+        tit = seg_text_cache.emplace(plan.spec.canonical_hash, std::move(text)).first;
       } catch (const std::exception&) {
         continue;
       }
@@ -103,7 +124,7 @@ std::vector<gaudirt::graph_pass::GraphTpcFusionReplacement> run_graph_tpc_fusion
     auto kit = loaded_kernels.find(plan.spec.canonical_hash);
     if (kit == loaded_kernels.end()) {
       auto k = std::make_shared<TpcKernel>(
-          TpcKernel::load_raw_text(dev, tit->second.data(), tit->second.size(), plan.small_vlm));
+          TpcKernel::load_raw_text(dev, tit->second->data(), tit->second->size(), plan.small_vlm));
       kit = loaded_kernels.emplace(plan.spec.canonical_hash, std::move(k)).first;
     }
 

@@ -2903,7 +2903,7 @@ struct Graph::Impl {
   size_t sealed_mme_ops = 0;
   size_t sealed_tpc_ops = 0;
   size_t sealed_edma_ops = 0;
-  std::vector<std::shared_ptr<Buffer>> kernel_refs;
+  std::vector<std::shared_ptr<TpcCodeAlloc>> kernel_refs;
 
   uint32_t next_patch_id = 1;
   std::vector<PatchSlotKind> slot_kinds{PatchSlotKind::None};
@@ -3057,12 +3057,12 @@ struct Graph::Impl {
     if (srf.is_patched()) patch_required[srf.patch_id] = 1u;
   }
 
-  void retain_kernel(const std::shared_ptr<Buffer>& buf) {
-    if (!buf) return;
+  void retain_kernel(const std::shared_ptr<TpcCodeAlloc>& code) {
+    if (!code) return;
     for (const auto& existing : kernel_refs) {
-      if (existing.get() == buf.get()) return;
+      if (existing.get() == code.get()) return;
     }
-    kernel_refs.push_back(buf);
+    kernel_refs.push_back(code);
   }
 
   void bind_or_check_device(uint64_t uid, const char* err_msg) {
@@ -3833,7 +3833,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
     if (params.predicate.active()) impl_->mark_addr_used(params.predicate.line);
     impl_->bind_or_check_device(k_uid,
         "Graph::add_tpc(): TpcKernel belongs to a different Device than previously recorded ops");
-    impl_->retain_kernel(TpcKernelAccess::code_buf(kernel));
+    impl_->retain_kernel(TpcKernelAccess::code_alloc(kernel));
 
     StaticPredOpRec rec{};
     rec.is_mme = false;
@@ -3862,7 +3862,7 @@ void Graph::add_tpc(const TpcKernel& kernel,
   for (const auto& s : params.srfs) impl_->mark_srf_used(s);
   impl_->bind_or_check_device(k_uid,
       "Graph::add_tpc(): TpcKernel belongs to a different Device than previously recorded ops");
-  impl_->retain_kernel(TpcKernelAccess::code_buf(kernel));
+  impl_->retain_kernel(TpcKernelAccess::code_alloc(kernel));
 
   const uint32_t tpc_start = static_cast<uint32_t>(impl_->tpc_ops.size());
   TpcOpRec op{};
@@ -3987,7 +3987,7 @@ std::shared_ptr<GraphExec::Impl> compile_compute_segment(
     const std::vector<TpcOpRec>& tpc_ops,
     const std::vector<EdmaOpRec>& edma_ops,
     const detail::HazardEngine& hazard,
-    const std::vector<std::shared_ptr<Buffer>>& kernel_refs,
+    const std::vector<std::shared_ptr<TpcCodeAlloc>>& kernel_refs,
     const std::vector<PatchSlotKind>& slot_kinds,
     const std::vector<uint8_t>& patch_required,
     const std::vector<uint8_t>& patch_initially_bound,
@@ -4772,7 +4772,7 @@ GraphFusionApplyResult apply_graph_tpc_fusion(
     graph_pass::GraphTpcFusionPassFn pass_fn,
     std::vector<RecordedSegment>& segs,
     const std::vector<detail::EphemeralCandidate>& candidates,
-    std::vector<std::shared_ptr<Buffer>>& extra_kernel_refs) {
+    std::vector<std::shared_ptr<TpcCodeAlloc>>& extra_kernel_refs) {
   GraphFusionApplyResult total{};
   if (!pass_fn) return total;
 
@@ -4887,12 +4887,21 @@ GraphFusionApplyResult apply_graph_tpc_fusion(
         continue;  // Non-anchor fused member dropped.
       }
       auto& rep = replacements[it->second];
-      auto code_buf = TpcKernelAccess::code_buf(*rep.kernel);
-      if (!code_buf) continue;
-      extra_kernel_refs.push_back(code_buf);
+      auto code_alloc = TpcKernelAccess::code_alloc(*rep.kernel);
+      if (!code_alloc) continue;
+      bool already_retained = false;
+      for (const auto& existing : extra_kernel_refs) {
+        if (existing.get() == code_alloc.get()) {
+          already_retained = true;
+          break;
+        }
+      }
+      if (!already_retained) {
+        extra_kernel_refs.push_back(code_alloc);
+      }
 
       TpcOpRec fused{};
-      fused.kernel_addr = code_buf->dev_addr;
+      fused.kernel_addr = code_alloc->dev_addr;
       fused.tensors = std::move(rep.tensors);
       fused.params = std::move(rep.launch_params);
       fused.params.fusion_meta.reset();
@@ -4979,7 +4988,7 @@ GraphExec Graph::compile(const Device& dev) const {
   const bool may_promote = !impl_->ephemeral_candidates.empty() && dev.props().sram_size > 0u;
 
   std::vector<RecordedSegment> working_segs;
-  std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;
+  std::vector<std::shared_ptr<TpcCodeAlloc>> extra_kernel_refs;
   GraphFusionApplyResult fusion_res{};
   detail::SramPromotionPlan promo_plan{};
   bool use_working_segs = false;
@@ -5019,15 +5028,23 @@ GraphExec Graph::compile(const Device& dev) const {
     }
   }
 
-  std::vector<std::shared_ptr<Buffer>> merged_kernel_refs;
-  const std::vector<std::shared_ptr<Buffer>>& eff_kernel_refs = [&]()
-      -> const std::vector<std::shared_ptr<Buffer>>& {
+  std::vector<std::shared_ptr<TpcCodeAlloc>> merged_kernel_refs;
+  const std::vector<std::shared_ptr<TpcCodeAlloc>>& eff_kernel_refs = [&]()
+      -> const std::vector<std::shared_ptr<TpcCodeAlloc>>& {
     if (extra_kernel_refs.empty()) return impl_->kernel_refs;
     merged_kernel_refs.reserve(impl_->kernel_refs.size() + extra_kernel_refs.size());
     merged_kernel_refs.insert(merged_kernel_refs.end(),
                               impl_->kernel_refs.begin(), impl_->kernel_refs.end());
-    merged_kernel_refs.insert(merged_kernel_refs.end(),
-                              extra_kernel_refs.begin(), extra_kernel_refs.end());
+    for (const auto& extra : extra_kernel_refs) {
+      bool dup = false;
+      for (const auto& existing : merged_kernel_refs) {
+        if (existing.get() == extra.get()) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) merged_kernel_refs.push_back(extra);
+    }
     return merged_kernel_refs;
   }();
 

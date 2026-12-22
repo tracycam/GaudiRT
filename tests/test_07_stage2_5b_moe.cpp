@@ -1754,7 +1754,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       // Phase 3 elision & Hot-SRAM/Cold-HBM split!
       const bool prune_ok =
           plan4k.mme_zero_overflow && plan4k.uses_split_sram && !plan4k.fits_in_sram &&
-          plan4k.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+          plan4k.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
           plan4k.layout.group_meta_off == 0u && plan4k.layout.pair_map_off == 0u &&
           plan4k.layout.inter_act_off == 0u && plan4k.layout.pair_out_off == 0u &&
           ex4k.num_tpc_ops() == 107u;
@@ -1894,7 +1894,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       auto ex4k_fp8 = stream.end_capture();
       if (p4k_fp8.mme_zero_overflow && p4k_fp8.uses_split_sram &&
           ex4k_fp8.num_tpc_ops() == 106u &&
-          p4k_fp8.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
+          p4k_fp8.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
           p4k_fp8.layout.group_meta_off == 0u && p4k_fp8.layout.pair_map_off == 0u &&
           p4k_fp8.layout.inter_act_off == 0u && p4k_fp8.layout.pair_out_off == 0u &&
           p4k_fp8.layout.x_buf_off == 0u) {

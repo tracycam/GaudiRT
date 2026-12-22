@@ -5836,8 +5836,12 @@ int main() {
     CHECK(pool.used() == 1024u && pool.peak_used() == 1024u &&
           pool.free_bytes() == 0u && pool.free_block_count() == 0u);
     CHECK(pool.try_alloc(256u) == 0ull);  // full -> returns 0 for HBM fallback
-    pool.record_spill(256u);
-    CHECK(pool.spill_count() == 1u && pool.spill_bytes() == 256u);
+    pool.record_hbm_spill(256u);
+    CHECK(pool.live_spill_count() == 1u && pool.live_spill_bytes() == 256u &&
+          pool.total_spill_count() == 1u && pool.total_spill_bytes() == 256u);
+    pool.release_hbm_spill(256u);
+    CHECK(pool.live_spill_count() == 0u && pool.live_spill_bytes() == 0u &&
+          pool.total_spill_count() == 1u && pool.total_spill_bytes() == 256u);
 
     // Free outer blocks [0..256) and [512..1024), then free middle [256..512) -> single coalesced 1024B block!
     pool.free(a, 256u);
@@ -5855,7 +5859,52 @@ int main() {
     CHECK(full == p48.code_base && pool.used() == 1024u);
     pool.free(full, 1024u);
     CHECK(pool.used() == 0u && pool.free_block_count() == 1u);
-    std::printf("  PASS [34]: On-Chip SRAM TPC Kernel Code Pool Plan & Coalescing Free-List\n");
+
+    // Content-addressed weak_ptr deduplication table: hit, exact-byte match, race winner, auto-evict.
+    struct DummyAlloc {
+      uint64_t addr = 0;
+      uint64_t hash = 0;
+      uint64_t id = 0;
+      std::weak_ptr<TpcCodeDedupTable<DummyAlloc>> tbl;
+      ~DummyAlloc() {
+        if (id != 0ull) {
+          if (auto t = tbl.lock()) t->erase(hash, id);
+        }
+      }
+    };
+    auto dedup = std::make_shared<TpcCodeDedupTable<DummyAlloc>>();
+    const std::vector<uint8_t> code_a(256u, 0xA5u);
+    const std::vector<uint8_t> code_b(256u, 0x5Au);
+    const uint64_t ha = hash_tpc_code_bytes(code_a.data(), code_a.size());
+    const uint64_t hb = hash_tpc_code_bytes(code_b.data(), code_b.size());
+    CHECK(ha != hb);
+    CHECK(!dedup->find_live(ha, code_a.data(), code_a.size()));
+    {
+      auto cand1 = std::make_shared<DummyAlloc>();
+      cand1->addr = 0x1000u;
+      auto pub1 = dedup->publish_or_get(ha, code_a, cand1, [&](uint64_t id) {
+        cand1->tbl = dedup; cand1->hash = ha; cand1->id = id;
+      });
+      CHECK(pub1.get() == cand1.get() && dedup->live_count() == 1u && dedup->dedup_hits() == 0u);
+      // Exact hit returns same pointer and increments dedup_hits.
+      auto hit = dedup->find_live(ha, code_a.data(), code_a.size());
+      CHECK(hit.get() == cand1.get() && dedup->dedup_hits() == 1u);
+      // Forced same-bucket different bytes must NOT match (exact byte comparison).
+      CHECK(!dedup->find_live(ha, code_b.data(), code_b.size()));
+      // Racing publish_or_get for identical bytes returns existing winner and drops loser cleanly.
+      auto cand_race = std::make_shared<DummyAlloc>();
+      cand_race->addr = 0x2000u;
+      bool race_inserted = false;
+      auto winner = dedup->publish_or_get(ha, code_a, cand_race, [&](uint64_t) {
+        race_inserted = true;
+      });
+      CHECK(!race_inserted && winner.get() == cand1.get() &&
+            dedup->live_count() == 1u && dedup->dedup_hits() == 2u);
+    }
+    // Dropping last strong ref auto-evicts from dedup table.
+    CHECK(dedup->live_count() == 0u);
+    CHECK(!dedup->find_live(ha, code_a.data(), code_a.size()));
+    std::printf("  PASS [34]: On-Chip SRAM TPC Kernel Code Pool Plan, Free-List & Content Dedup\n");
   }
 
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias + SramCodePool) ===\n");

@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gaudirt/types.hpp"
@@ -39,7 +43,7 @@ inline SramCodePoolPlan compute_sram_code_pool_plan(
   }
   constexpr uint32_t kAlignMask = static_cast<uint32_t>(kSramCodePoolAlign - 1u);
   const uint32_t raw_aligned = raw_sram_size & ~kAlignMask;
-  // Never reserve more than 25% of total SRAM (on 48 MiB Gaudi2, cap is 12 MiB >= 4 MiB).
+  // Never reserve more than 25% of total SRAM (on 48 MiB Gaudi2, cap is 12 MiB >= 2 MiB).
   const uint32_t max_code = (raw_aligned / 4u) & ~kAlignMask;
   const uint32_t code_size = std::min(target_code_bytes & ~kAlignMask, max_code);
   if (code_size == 0u || code_size >= raw_aligned) {
@@ -81,20 +85,39 @@ class SramCodePool {
     return peak_used_;
   }
 
-  uint64_t spill_count() const noexcept {
+  uint32_t live_spill_count() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    return spill_count_;
+    return live_spill_count_;
   }
 
-  uint64_t spill_bytes() const noexcept {
+  uint64_t live_spill_bytes() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    return spill_bytes_;
+    return live_spill_bytes_;
   }
 
-  void record_spill(size_t bytes) noexcept {
+  uint64_t total_spill_count() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    ++spill_count_;
-    spill_bytes_ += static_cast<uint64_t>(bytes);
+    return total_spill_count_;
+  }
+
+  uint64_t total_spill_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_spill_bytes_;
+  }
+
+  void record_hbm_spill(size_t bytes) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++live_spill_count_;
+    live_spill_bytes_ += static_cast<uint64_t>(bytes);
+    ++total_spill_count_;
+    total_spill_bytes_ += static_cast<uint64_t>(bytes);
+  }
+
+  void release_hbm_spill(size_t bytes) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (live_spill_count_ > 0u) --live_spill_count_;
+    const uint64_t b = static_cast<uint64_t>(bytes);
+    live_spill_bytes_ = (live_spill_bytes_ >= b) ? (live_spill_bytes_ - b) : 0ull;
   }
 
   size_t free_bytes() const noexcept {
@@ -191,9 +214,118 @@ class SramCodePool {
   mutable std::mutex mu_;
   size_t used_ = 0u;
   size_t peak_used_ = 0u;
-  uint64_t spill_count_ = 0ull;
-  uint64_t spill_bytes_ = 0ull;
+  uint32_t live_spill_count_ = 0u;
+  uint64_t live_spill_bytes_ = 0ull;
+  uint64_t total_spill_count_ = 0ull;
+  uint64_t total_spill_bytes_ = 0ull;
   std::vector<Block> free_blocks_;
+};
+
+// Fast 64-bit FNV-1a + splitmix64 finalizer for TPC .text bucket hashing.
+// Exact byte equality is always checked on lookup, so hash collisions are impossible.
+inline uint64_t hash_tpc_code_bytes(const uint8_t* data, size_t size) noexcept {
+  uint64_t h = 14695981039346656037ull ^ static_cast<uint64_t>(size);
+  if (data) {
+    for (size_t i = 0u; i < size; ++i) {
+      h ^= static_cast<uint64_t>(data[i]);
+      h *= 1099511628211ull;
+    }
+  }
+  h ^= h >> 30u;
+  h *= 0xbf58476d1ce4e5b9ull;
+  h ^= h >> 27u;
+  h *= 0x94d049bb133111ebull;
+  h ^= h >> 31u;
+  return h;
+}
+
+// Thread-safe, content-addressed weak-reference deduplication table for Device-resident
+// TPC machine code. Ensures identical `.text` payloads loaded via AOT, Eager VLIW, Graph
+// Fusion, or Comm share a single physical PC address (maximizing 64 KiB I-cache reuse and
+// minimizing 2 MiB SRAM pool footprint) and self-evict when the last owner drops.
+template <typename Alloc>
+class TpcCodeDedupTable {
+ public:
+  std::shared_ptr<Alloc> find_live(uint64_t hash, const uint8_t* data, size_t size) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = buckets_.find(hash);
+    if (it == buckets_.end()) return {};
+    for (const auto& entry : it->second) {
+      if (entry.bytes.size() == size &&
+          (size == 0u || std::memcmp(entry.bytes.data(), data, size) == 0)) {
+        if (auto live = entry.weak.lock()) {
+          ++dedup_hits_;
+          return live;
+        }
+      }
+    }
+    return {};
+  }
+
+  // Publishes `candidate` if no live identical entry raced ahead; otherwise returns the winner.
+  // `on_inserted(id)` is invoked under `mu_` only when `candidate` is newly published.
+  template <typename OnInsertedFn>
+  std::shared_ptr<Alloc> publish_or_get(uint64_t hash,
+                                        std::vector<uint8_t> bytes,
+                                        const std::shared_ptr<Alloc>& candidate,
+                                        OnInsertedFn&& on_inserted) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& vec = buckets_[hash];
+    for (const auto& entry : vec) {
+      if (entry.bytes.size() == bytes.size() &&
+          (bytes.empty() || std::memcmp(entry.bytes.data(), bytes.data(), bytes.size()) == 0)) {
+        if (auto live = entry.weak.lock()) {
+          ++dedup_hits_;
+          return live;
+        }
+      }
+    }
+    const uint64_t id = ++next_id_;
+    on_inserted(id);
+    vec.push_back(Entry{id, std::move(bytes), candidate});
+    ++live_entries_;
+    return candidate;
+  }
+
+  void erase(uint64_t hash, uint64_t id) noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = buckets_.find(hash);
+    if (it == buckets_.end()) return;
+    auto& vec = it->second;
+    for (auto eit = vec.begin(); eit != vec.end(); ++eit) {
+      if (eit->id == id) {
+        vec.erase(eit);
+        if (live_entries_ > 0u) --live_entries_;
+        break;
+      }
+    }
+    if (vec.empty()) {
+      buckets_.erase(it);
+    }
+  }
+
+  uint32_t live_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return live_entries_;
+  }
+
+  uint64_t dedup_hits() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dedup_hits_;
+  }
+
+ private:
+  struct Entry {
+    uint64_t id = 0ull;
+    std::vector<uint8_t> bytes;
+    std::weak_ptr<Alloc> weak;
+  };
+
+  mutable std::mutex mu_;
+  uint64_t next_id_ = 0ull;
+  uint32_t live_entries_ = 0u;
+  uint64_t dedup_hits_ = 0ull;
+  std::unordered_map<uint64_t, std::vector<Entry>> buckets_;
 };
 
 }  // namespace gaudirt::detail

@@ -119,9 +119,28 @@ struct HostMappingAccess {
   }
 };
 
+// Owned physical TPC machine-code allocation (either an on-chip SRAM code-pool slice
+// or a 4 GiB-aligned HBM fallback Buffer), shared via `std::shared_ptr` across
+// `TpcKernel`, `GraphExec`, and in-flight `Stream` tickets. Unifies normal release,
+// dedup-table eviction, and fail-stop quarantine in one destructor without fabricating
+// invalid `Buffer` handles.
+struct TpcCodeAlloc {
+  uint64_t dev_addr = 0;
+  size_t size = 0;
+  bool in_sram = false;
+  std::shared_ptr<detail::SramCodePool> sram_pool;
+  std::shared_ptr<DeviceLifetimeState> lifetime;
+  Buffer hbm_buf;
+  std::weak_ptr<detail::TpcCodeDedupTable<TpcCodeAlloc>> dedup_table;
+  uint64_t dedup_hash = 0;
+  uint64_t dedup_id = 0;
+
+  ~TpcCodeAlloc() noexcept;
+};
+
 struct TpcKernelAccess {
-  static std::shared_ptr<Buffer> code_buf(const TpcKernel& k) {
-    return k.code_buf_;
+  static std::shared_ptr<TpcCodeAlloc> code_alloc(const TpcKernel& k) {
+    return k.code_;
   }
   static uint64_t device_uid(const TpcKernel& k) {
     return k.device_uid_;
@@ -542,8 +561,8 @@ struct InflightTicket {
   uint32_t ccb_pi_start = 0;  // Stream CCB PI right before this submission's commands
   uint32_t ccb_pi_end = 0;    // Stream CCB PI right after this submission's commands
   std::shared_ptr<GraphExec::Impl> graph_ref;
-  std::shared_ptr<Buffer> kernel_ref;
-  std::vector<std::shared_ptr<Buffer>> extra_kernel_refs;
+  std::shared_ptr<TpcCodeAlloc> kernel_ref;
+  std::vector<std::shared_ptr<TpcCodeAlloc>> extra_kernel_refs;
 };
 
 // Persistent per-physical-SCAL-queue CCB & monotonic producer index state owned
@@ -594,6 +613,7 @@ struct Device::Impl {
   scal_pool_handle_t pool_host_shared = nullptr;
   DeviceProps props{};
   std::shared_ptr<detail::SramCodePool> sram_code_pool;
+  std::shared_ptr<detail::TpcCodeDedupTable<TpcCodeAlloc>> code_dedup;
 
   // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
@@ -826,7 +846,8 @@ struct Device::Impl {
                                    size_t alignment, bool track_external = false) const;
   Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256,
                              bool track_external = false) const;
-  std::shared_ptr<Buffer> alloc_tpc_code_buffer(size_t bytes) const;
+  std::shared_ptr<TpcCodeAlloc> load_or_get_tpc_code(
+      const Device& dev, std::vector<uint8_t> padded) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256,
                           bool track_external = false) const;
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256,
@@ -893,7 +914,7 @@ struct PackedEagerSeg {
 
 struct PackedEagerBatch {
   std::vector<PackedEagerSeg> segments;
-  std::vector<std::shared_ptr<Buffer>> kernel_refs;
+  std::vector<std::shared_ptr<TpcCodeAlloc>> kernel_refs;
 };
 
 struct DispatchMeta {
@@ -935,7 +956,7 @@ struct GraphExec::Impl {
   Buffer edma_hbm_shared_imm_buf;   // hbm_shared base[0] when EDMA has both immutable & patched ops
   Buffer dynamic_wd_buf;            // hbm_shared (base[2])
   Buffer ecb_buf;                   // hbm_shared
-  std::vector<std::shared_ptr<Buffer>> kernel_refs;  // keeps TPC .text alive until HW done
+  std::vector<std::shared_ptr<TpcCodeAlloc>> kernel_refs;  // keeps TPC .text alive until HW done
 
   // Host templates of ONLY patched ops per engine group (0 = MME, 1 = TPC, 2 = EDMA):
   //   - [Mme], [Tpc] -> single zero-PDMA host_shared Stream ring reservation per launch

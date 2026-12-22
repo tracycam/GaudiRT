@@ -1581,8 +1581,8 @@ struct Stream::Impl {
   // Supports both single-op Eager dispatches and HazardEngine-scheduled multi-op
   // Eager batches across any combination of MME, TPC, and EDMA engines.
   void dispatch_eager_packed(const PackedGraph& packed,
-                             std::shared_ptr<Buffer> single_kernel_ref,
-                             std::vector<std::shared_ptr<Buffer>> extra_kernel_refs,
+                             std::shared_ptr<TpcCodeAlloc> single_kernel_ref,
+                             std::vector<std::shared_ptr<TpcCodeAlloc>> extra_kernel_refs,
                              bool do_submit = true,
                              bool notify_profiler = true,
                              void (*flush_cb)(void*) = nullptr,
@@ -1694,7 +1694,7 @@ struct Stream::Impl {
   }
 
   void dispatch_eager(const PackedGraph& packed,
-                      std::shared_ptr<Buffer> kernel_ref) {
+                      std::shared_ptr<TpcCodeAlloc> kernel_ref) {
     dispatch_eager_packed(packed, std::move(kernel_ref), {});
   }
 
@@ -1723,8 +1723,8 @@ struct Stream::Impl {
 
   void dispatch_static_pred_seg(const StaticPredSegment& seg,
                                 std::shared_ptr<GraphExec::Impl> keep_graph,
-                                std::shared_ptr<Buffer> single_kernel_ref,
-                                std::vector<std::shared_ptr<Buffer>> extra_kernel_refs,
+                                std::shared_ptr<TpcCodeAlloc> single_kernel_ref,
+                                std::vector<std::shared_ptr<TpcCodeAlloc>> extra_kernel_refs,
                                 bool do_submit,
                                 void (*flush_cb)(void*) = nullptr,
                                 void* flush_ctx = nullptr,
@@ -2184,8 +2184,8 @@ struct Stream::Impl {
     const size_t n_seg = batch.segments.size();
     for (size_t i = 0u; i < n_seg; ++i) {
       const bool is_last = (i + 1u == n_seg);
-      std::shared_ptr<Buffer> first;
-      std::vector<std::shared_ptr<Buffer>> extras;
+      std::shared_ptr<TpcCodeAlloc> first;
+      std::vector<std::shared_ptr<TpcCodeAlloc>> extras;
       if (is_last) {
         if (!batch.kernel_refs.empty()) {
           first = std::move(batch.kernel_refs.back());
@@ -3619,12 +3619,12 @@ void Stream::tpc(const TpcKernel& kernel,
   }
   if (params.predicate.active() || !params.core_range.is_full()) {
     s.dispatch_static_pred_seg(pack_single_static_tpc(s.dev, kernel, tensors, params),
-                               {}, TpcKernelAccess::code_buf(kernel), {}, /*do_submit=*/true);
+                               {}, TpcKernelAccess::code_alloc(kernel), {}, /*do_submit=*/true);
     return;
   }
   s.dispatch_eager(pack_single_tpc(kernel, tensors, params,
                                    s.dev.props().sram_base, s.dev.props().sram_size),
-                   TpcKernelAccess::code_buf(kernel));
+                   TpcKernelAccess::code_alloc(kernel));
 }
 
 void Stream::edma_copy(AddrRef dst, AddrRef src, size_t bytes) {

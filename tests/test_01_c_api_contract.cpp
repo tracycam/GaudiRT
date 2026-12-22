@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Silicon regression test for L0-27 / F6 C-ABI contract consistency.
 #include "gaudirt/c_api.h"
+#include "gaudirt/c_ops.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -29,10 +30,18 @@ int main(int argc, char** argv) {
   printf("=== Test 01 C-ABI Contract (mod=%u) ===\n", module_id);
 
   CHECK(grt_c_api_version() == GRT_C_API_VERSION);
+  CHECK(grt_default_data_sram_capacity() == 46ull * 1024ull * 1024ull);
 
   grt_context_t* ctx = NULL;
   CHECK(grt_context_create(module_id, NULL, NULL, NULL, &ctx) == GRT_OK);
   CHECK(ctx != NULL);
+  grt_sram_code_pool_stats_t cp_st;
+  memset(&cp_st, 0, sizeof(cp_st));
+  CHECK(grt_context_sram_code_pool_stats(NULL, &cp_st) == GRT_ERR_INVALID_ARG);
+  CHECK(grt_context_sram_code_pool_stats(ctx, NULL) == GRT_ERR_INVALID_ARG);
+  CHECK(grt_context_sram_code_pool_stats(ctx, &cp_st) == GRT_OK);
+  CHECK(cp_st.capacity_bytes == 2u * 1024u * 1024u);
+  CHECK(grt_context_sram_capacity(ctx) <= grt_default_data_sram_capacity());
 
   // 1. Zero-length copy/memset calls accept null device/host pointers uniformly
   //    and invoke supplied pin release callbacks exactly once on GRT_OK.

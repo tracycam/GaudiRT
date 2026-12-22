@@ -1637,83 +1637,108 @@ int main() {
     auto sram = dev->sram_arena();
     CHECK(sram.base() == props.sram_base && sram.capacity() == props.sram_size);
 
-    std::vector<uint8_t> k1m(1024u * 1024u, 0x11u);
-    // 1. First kernel lands inside [code_lo, code_hi), strictly disjoint from SramArena.
+    std::vector<uint8_t> k1m_a(1024u * 1024u, 0x11u);
+    std::vector<uint8_t> k1m_b(1024u * 1024u, 0x22u);
+    std::vector<uint8_t> k1m_c(1024u * 1024u, 0x33u);
+    std::vector<uint8_t> k1m_d(1024u * 1024u, 0x44u);
+    // 1. First kernel lands inside [code_lo, code_hi); identical second load content-dedups to exact same PC!
     uint64_t first_addr = 0;
     {
-      TpcKernel k = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
-      CHECK(static_cast<bool>(k));
-      first_addr = k.code_addr();
+      TpcKernel k1 = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
+      CHECK(static_cast<bool>(k1));
+      first_addr = k1.code_addr();
       CHECK(first_addr == code_lo);
       CHECK(first_addr >= props.sram_base + props.sram_size && first_addr < code_hi);
+      // Loading identical bytes again reuses exact PC with zero extra SRAM allocation!
+      TpcKernel k2 = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
+      CHECK(static_cast<bool>(k2) && k2.code_addr() == first_addr);
       const auto st = dev->sram_code_pool_stats();
       CHECK(st.capacity_bytes == 2u * 1024u * 1024u &&
             st.used_bytes == 1024u * 1024u && st.peak_bytes == 1024u * 1024u &&
-            st.hbm_spill_count == 0u && st.hbm_spill_bytes == 0u);
+            st.live_unique_kernels == 1u && st.dedup_hits == 1u &&
+            st.live_hbm_spill_count == 0u && st.live_hbm_spill_bytes == 0u &&
+            st.total_hbm_spill_count == 0u && st.total_hbm_spill_bytes == 0u);
     }
-    // 2. Destroying `k` returns its 1 MiB slice -> next load reuses exact same SRAM address.
+    // 2. Destroying both owners returns the 1 MiB slice -> next load reuses exact same SRAM address.
     {
       const auto st0 = dev->sram_code_pool_stats();
-      CHECK(st0.used_bytes == 0u && st0.peak_bytes == 1024u * 1024u);
-      TpcKernel k_reuse = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
+      CHECK(st0.used_bytes == 0u && st0.peak_bytes == 1024u * 1024u && st0.live_unique_kernels == 0u);
+      TpcKernel k_reuse = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
       CHECK(k_reuse.code_addr() == first_addr);
     }
-    // 3. GraphExec retains the SRAM slice even after TpcKernel is destroyed; slice returns once GraphExec dies.
+    // 3. GraphExec retains the SRAM slice even after TpcKernel is destroyed; identical code still dedups
+    //    to GraphExec's live slice, while distinct code takes slot 1; slice returns once GraphExec dies.
     {
       auto buf = dev->alloc_hbm(4096u, 256u);
       Graph g;
       {
-        TpcKernel k_tmp = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
+        TpcKernel k_tmp = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
         CHECK(k_tmp.code_addr() == code_lo);
         TpcLaunchParams lp{};
         lp.grid = {1u, 1u, 1u, 1u, 1u};
         g.add_tpc(k_tmp, {TensorDesc::write(buf.addr(), DType::FP32, {64u})}, lp);
       }
-      // `k_tmp` is gone, but `g` still holds `code_buf_` -> next load MUST get `code_lo + 1 MiB`!
+      // `k_tmp` is gone, but `g` + `ex` still retain `code_lo`:
+      //   - identical `k1m_a` hits dedup at `code_lo`!
+      //   - distinct `k1m_b` allocates slot 1 (`code_lo + 1 MiB`)!
       GraphExec ex = g.compile(*dev);
       {
-        TpcKernel k_next = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
-        CHECK(k_next.code_addr() == code_lo + 1024u * 1024u);
+        TpcKernel k_same = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
+        CHECK(k_same.code_addr() == code_lo);
+        TpcKernel k_distinct = TpcKernel::load_raw_text(*dev, k1m_b.data(), k1m_b.size());
+        CHECK(k_distinct.code_addr() == code_lo + 1024u * 1024u);
       }
       ex = GraphExec{};
       g = Graph{};
       // Now both `g` and `ex` are destroyed -> `code_lo` is free again!
-      TpcKernel k_after = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
+      TpcKernel k_after = TpcKernel::load_raw_text(*dev, k1m_b.data(), k1m_b.size());
       CHECK(k_after.code_addr() == code_lo);
     }
-    // 4. Fill all 2 MiB of SRAM code pool, then verify 3rd 1 MiB kernel transparently falls back to HBM.
+    // 4. Fill all 2 MiB with 2 distinct kernels, then verify 3rd distinct kernel spills cleanly to HBM
+    //    and reports live vs cumulative spill counters accurately on acquire & release.
     {
-      std::vector<TpcKernel> ks;
-      for (int i = 0; i < 2; ++i) {
-        ks.push_back(TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size()));
-        CHECK(static_cast<bool>(ks.back()));
-        CHECK(ks.back().code_addr() == code_lo + static_cast<uint64_t>(i) * 1024u * 1024u);
+      TpcKernel ka = TpcKernel::load_raw_text(*dev, k1m_a.data(), k1m_a.size());
+      TpcKernel kb = TpcKernel::load_raw_text(*dev, k1m_b.data(), k1m_b.size());
+      CHECK(ka.code_addr() == code_lo && kb.code_addr() == code_lo + 1024u * 1024u);
+      {
+        TpcKernel k_hbm = TpcKernel::load_raw_text(*dev, k1m_c.data(), k1m_c.size());
+        CHECK(static_cast<bool>(k_hbm));
+        CHECK(k_hbm.code_addr() < code_lo || k_hbm.code_addr() >= code_hi);
+        // Duplicate load of an HBM-spilled kernel also content-dedups without spilling a 2nd time!
+        TpcKernel k_hbm_dup = TpcKernel::load_raw_text(*dev, k1m_c.data(), k1m_c.size());
+        CHECK(k_hbm_dup.code_addr() == k_hbm.code_addr());
+        const auto st_sp = dev->sram_code_pool_stats();
+        CHECK(st_sp.used_bytes == 2u * 1024u * 1024u &&
+              st_sp.peak_bytes == 2u * 1024u * 1024u &&
+              st_sp.live_unique_kernels == 3u &&
+              st_sp.live_hbm_spill_count == 1u &&
+              st_sp.live_hbm_spill_bytes == 1024u * 1024u &&
+              st_sp.total_hbm_spill_count == 1u &&
+              st_sp.total_hbm_spill_bytes == 1024u * 1024u);
       }
-      TpcKernel k_hbm = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
-      CHECK(static_cast<bool>(k_hbm));
-      CHECK(k_hbm.code_addr() < code_lo || k_hbm.code_addr() >= code_hi);
-      const auto st_sp = dev->sram_code_pool_stats();
-      CHECK(st_sp.used_bytes == 2u * 1024u * 1024u &&
-            st_sp.peak_bytes == 2u * 1024u * 1024u &&
-            st_sp.hbm_spill_count == 1u &&
-            st_sp.hbm_spill_bytes == 1024u * 1024u);
-      // Free slot 1 and reload -> re-enters SRAM at exact slot 1!
-      ks[1] = TpcKernel{};
-      TpcKernel k_refill = TpcKernel::load_raw_text(*dev, k1m.data(), k1m.size());
+      // Once spilled HBM kernel drops, live_hbm_spill resets to 0 while total_hbm_spill remains 1.
+      const auto st_post = dev->sram_code_pool_stats();
+      CHECK(st_post.live_hbm_spill_count == 0u && st_post.live_hbm_spill_bytes == 0u &&
+            st_post.total_hbm_spill_count == 1u && st_post.live_unique_kernels == 2u);
+      // Free slot 1 and load distinct `k1m_d` -> re-enters SRAM at exact slot 1!
+      kb = TpcKernel{};
+      TpcKernel k_refill = TpcKernel::load_raw_text(*dev, k1m_d.data(), k1m_d.size());
       CHECK(k_refill.code_addr() == code_lo + 1024u * 1024u);
     }
-    // 5. DMA fault during TpcKernel::load_raw_text triggers fail-stop cleanly without crashing.
+    // 5. DMA fault during TpcKernel::load_raw_text triggers fail-stop cleanly without publishing
+    //    or crashing, and quarantines the allocated slice.
     ctrl->fail_submit_after = 0;
     ctrl->fail_submit_rc = -2;
     bool load_threw = false;
     try {
-      (void)TpcKernel::load_raw_text(*dev, k1m.data(), 256u);
+      (void)TpcKernel::load_raw_text(*dev, k1m_a.data(), 256u);
     } catch (const std::runtime_error&) {
       load_threw = true;
     }
     CHECK(load_threw && dev->is_faulted());
+    CHECK(dev->sram_code_pool_stats().live_unique_kernels == 0u);
     dev->close();
-    std::printf("  PASS [CE19]: 2 MiB SRAM Kernel Code Pool (disjoint, reuse, GraphExec pin, HBM fallback + stats, fault quarantine)\n");
+    std::printf("  PASS [CE19]: 2 MiB SRAM Kernel Code Pool (disjoint, content-dedup, GraphExec pin, HBM fallback + stats, fault quarantine)\n");
   }
 
   std::printf("=== TEST 00 L0 MOCK FAULT INJECTION PASSED (ALL 19 COUNTEREXAMPLES) ===\n");

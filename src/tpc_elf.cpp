@@ -17,8 +17,9 @@ TpcKernel::TpcKernel() noexcept = default;
 TpcKernel::~TpcKernel() noexcept { reset(); }
 
 TpcKernel::TpcKernel(TpcKernel&& other) noexcept
-    : code_buf_(std::move(other.code_buf_)),
+    : code_(std::move(other.code_)),
       lifetime_(std::move(other.lifetime_)),
+      code_addr_(std::exchange(other.code_addr_, 0ull)),
       device_uid_(std::exchange(other.device_uid_, 0u)),
       code_size_(std::exchange(other.code_size_, 0u)),
       small_vlm_(std::exchange(other.small_vlm_, false)) {}
@@ -26,8 +27,9 @@ TpcKernel::TpcKernel(TpcKernel&& other) noexcept
 TpcKernel& TpcKernel::operator=(TpcKernel&& other) noexcept {
   if (this != &other) {
     reset();
-    code_buf_ = std::move(other.code_buf_);
+    code_ = std::move(other.code_);
     lifetime_ = std::move(other.lifetime_);
+    code_addr_ = std::exchange(other.code_addr_, 0ull);
     device_uid_ = std::exchange(other.device_uid_, 0u);
     code_size_ = std::exchange(other.code_size_, 0u);
     small_vlm_ = std::exchange(other.small_vlm_, false);
@@ -36,11 +38,12 @@ TpcKernel& TpcKernel::operator=(TpcKernel&& other) noexcept {
 }
 
 void TpcKernel::reset() noexcept {
-  code_buf_.reset();
+  code_.reset();
   if (lifetime_) {
     lifetime_->release_external(DeviceResourceKind::TpcKernel);
     lifetime_.reset();
   }
+  code_addr_ = 0ull;
   device_uid_ = 0u;
   code_size_ = 0u;
   small_vlm_ = false;
@@ -88,8 +91,8 @@ TpcKernel TpcKernelAccess::load_raw_text_internal(const Device& dev,
   kern.device_uid_ = dev.impl().device_uid;
   kern.code_size_ = text_size;
   kern.small_vlm_ = small_vlm;
-  kern.code_buf_ = dev.impl().alloc_tpc_code_buffer(padded_size);
-  dev.impl().copy_h2d_with_dst_quarantine(dev, *kern.code_buf_, padded.data(), padded_size);
+  kern.code_ = dev.impl().load_or_get_tpc_code(dev, std::move(padded));
+  kern.code_addr_ = kern.code_->dev_addr;
   return kern;
 }
 

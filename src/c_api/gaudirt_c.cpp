@@ -2192,6 +2192,30 @@ uint64_t grt_context_sram_used(const grt_context_t* ctx) {
   return static_cast<uint64_t>(ctx->impl->sram.used());
 }
 
+int32_t grt_context_sram_code_pool_stats(const grt_context_t* ctx,
+                                         grt_sram_code_pool_stats_t* out_stats) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !out_stats) {
+    set_last_error("grt_context_sram_code_pool_stats: null argument");
+    return GRT_ERR_INVALID_ARG;
+  }
+  try {
+    const auto st = ctx->impl->dev->sram_code_pool_stats();
+    out_stats->capacity_bytes = st.capacity_bytes;
+    out_stats->used_bytes = st.used_bytes;
+    out_stats->peak_bytes = st.peak_bytes;
+    out_stats->live_unique_kernels = st.live_unique_kernels;
+    out_stats->live_hbm_spill_count = st.live_hbm_spill_count;
+    out_stats->live_hbm_spill_bytes = st.live_hbm_spill_bytes;
+    out_stats->total_hbm_spill_count = st.total_hbm_spill_count;
+    out_stats->total_hbm_spill_bytes = st.total_hbm_spill_bytes;
+    out_stats->dedup_hits = st.dedup_hits;
+    return GRT_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 int32_t grt_sram_mark(const grt_context_t* ctx, size_t* out_mark) {
   clear_last_error();
   if (!ctx || !ctx->impl || !out_mark) {
