@@ -158,7 +158,11 @@ uint64_t grt_default_data_sram_capacity(void) {
 }
 
 size_t grt_argmax_workspace_bytes(uint32_t rows, uint32_t cols) {
-  return gaudirt::ops::argmax_workspace_bytes(rows, cols);
+  try {
+    return gaudirt::ops::argmax_workspace_bytes(rows, cols);
+  } catch (...) {
+    return 0u;
+  }
 }
 
 }  // extern "C"

@@ -45,6 +45,66 @@ gaudirt::ops::KvFormat to_kv_format(uint32_t v) {
   throw std::invalid_argument("GaudiRT C-ABI: invalid grt_kv_format_t");
 }
 
+gaudirt::ops::MoeQuantMode to_moe_quant_mode(uint32_t v) {
+  switch (v) {
+    case GRT_MOE_QUANT_BF16:         return gaudirt::ops::MoeQuantMode::BF16;
+    case GRT_MOE_QUANT_BLOCKFP8_128: return gaudirt::ops::MoeQuantMode::BlockFP8_128;
+    case GRT_MOE_QUANT_MXFP4:        return gaudirt::ops::MoeQuantMode::MXFP4;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_moe_quant_mode_t");
+  }
+}
+
+gaudirt::ops::MoeScoringMode to_moe_scoring_mode(uint32_t v) {
+  switch (v) {
+    case GRT_MOE_SCORE_SOFTMAX:       return gaudirt::ops::MoeScoringMode::Softmax;
+    case GRT_MOE_SCORE_SIGMOID:       return gaudirt::ops::MoeScoringMode::Sigmoid;
+    case GRT_MOE_SCORE_SQRT_SOFTPLUS: return gaudirt::ops::MoeScoringMode::SqrtSoftplus;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_moe_scoring_mode_t");
+  }
+}
+
+gaudirt::ops::MoeActMode to_moe_act_mode(uint32_t v) {
+  switch (v) {
+    case GRT_MOE_ACT_SILU:      return gaudirt::ops::MoeActMode::SiLU;
+    case GRT_MOE_ACT_SILU_OAI:  return gaudirt::ops::MoeActMode::SiLUOai;
+    case GRT_MOE_ACT_GELU_TANH: return gaudirt::ops::MoeActMode::GeLUTanh;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_moe_act_mode_t");
+  }
+}
+
+gaudirt::ops::MoeExecMode to_moe_exec_mode(uint32_t v) {
+  switch (v) {
+    case GRT_MOE_EXEC_AUTO:          return gaudirt::ops::MoeExecMode::Auto;
+    case GRT_MOE_EXEC_VPU_STREAMING: return gaudirt::ops::MoeExecMode::VpuStreaming;
+    case GRT_MOE_EXEC_HYBRID_MME:    return gaudirt::ops::MoeExecMode::HybridMme;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_moe_exec_mode_t");
+  }
+}
+
+gaudirt::ops::TableQuantMode to_table_quant_mode(uint32_t v) {
+  switch (v) {
+    case GRT_TABLE_QUANT_BF16:             return gaudirt::ops::TableQuantMode::BF16;
+    case GRT_TABLE_QUANT_FP8_E4M3_UE8M0:   return gaudirt::ops::TableQuantMode::FP8_E4M3_UE8M0;
+    case GRT_TABLE_QUANT_MXFP4_UE8M0:      return gaudirt::ops::TableQuantMode::MXFP4_UE8M0;
+    case GRT_TABLE_QUANT_FP8_E4M3FN_UE8M0: return gaudirt::ops::TableQuantMode::FP8_E4M3FN_UE8M0;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_table_quant_mode_t");
+  }
+}
+
+gaudirt::ops::DeltaDecayMode to_delta_decay_mode(uint32_t v) {
+  switch (v) {
+    case GRT_DELTA_DECAY_SCALAR:  return gaudirt::ops::DeltaDecayMode::Scalar;
+    case GRT_DELTA_DECAY_PER_KEY: return gaudirt::ops::DeltaDecayMode::PerKey;
+    default:
+      throw std::invalid_argument("GaudiRT C-ABI: invalid grt_delta_decay_mode_t");
+  }
+}
+
 gaudirt::ops::MoeConfig to_moe_cfg(const grt_moe_config_t& c) {
   gaudirt::ops::MoeConfig m{};
   m.num_tokens = c.num_tokens;
@@ -54,10 +114,10 @@ gaudirt::ops::MoeConfig to_moe_cfg(const grt_moe_config_t& c) {
   m.top_k = c.top_k;
   m.local_begin = c.local_begin;
   m.local_experts = c.local_experts;
-  m.quant_mode = static_cast<gaudirt::ops::MoeQuantMode>(c.quant_mode);
-  m.scoring_mode = static_cast<gaudirt::ops::MoeScoringMode>(c.scoring_mode);
-  m.act_mode = static_cast<gaudirt::ops::MoeActMode>(c.act_mode);
-  m.exec_mode = static_cast<gaudirt::ops::MoeExecMode>(c.exec_mode);
+  m.quant_mode = to_moe_quant_mode(c.quant_mode);
+  m.scoring_mode = to_moe_scoring_mode(c.scoring_mode);
+  m.act_mode = to_moe_act_mode(c.act_mode);
+  m.exec_mode = to_moe_exec_mode(c.exec_mode);
   m.mme_capacity = c.mme_capacity;
   m.renormalize = (c.renormalize != 0u);
   m.routed_scale = c.routed_scale;
@@ -85,9 +145,7 @@ gaudirt::ops::DeltaRuleConfig to_delta_cfg(const grt_delta_rule_cfg_t& c) {
   out.head_k_dim = c.head_k_dim;
   out.head_v_dim = c.head_v_dim;
   out.num_slots = c.num_slots;
-  out.decay_mode = (c.decay_mode == GRT_DELTA_DECAY_PER_KEY)
-                       ? gaudirt::ops::DeltaDecayMode::PerKey
-                       : gaudirt::ops::DeltaDecayMode::Scalar;
+  out.decay_mode = to_delta_decay_mode(c.decay_mode);
   out.state_dtype = to_dtype(c.state_dtype);
   out.l2_norm_qk = (c.l2_norm_qk != 0u);
   if (c.has_q_scale != 0u) out.q_scale = c.q_scale;
@@ -188,6 +246,9 @@ void emit_cg_common_op(Builder& b,
     return GRT_OK; \
   } catch (const std::exception& e) { \
     return translate_exc(e); \
+  } catch (...) { \
+    set_error("GaudiRT C-ABI: unknown non-standard exception"); \
+    return GRT_ERR_RUNTIME; \
   }
 
 extern "C" {
@@ -275,6 +336,9 @@ int32_t grt_codegen_build(const char* name,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exc(e);
+  } catch (...) {
+    set_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -360,7 +424,7 @@ int32_t grt_op_quantized_embedding_gather(grt_context_t* ctx,
   q.num_indices = cfg->num_indices;
   q.dim = cfg->dim;
   q.block_size = cfg->block_size;
-  q.mode = static_cast<gaudirt::ops::TableQuantMode>(cfg->mode);
+  q.mode = to_table_quant_mode(cfg->mode);
   q.indices_are_i64 = (cfg->indices_are_i64 != 0u);
   gaudirt::ops::quantized_embedding_gather(
       stream_locked(ctx), cache_locked(ctx),
@@ -1050,7 +1114,7 @@ int32_t grt_op_moe_router_topk(grt_context_t* ctx,
       to_addr_ref(logits), to_addr_ref(correction_bias),
       to_addr_ref(out_weights), to_addr_ref(out_ids),
       rows, num_experts, top_k,
-      static_cast<gaudirt::ops::MoeScoringMode>(scoring_mode),
+      to_moe_scoring_mode(scoring_mode),
       renormalize != 0u, routed_scale, to_dtype(logits_dtype));
   GRT_OP_CATCH()
 }
@@ -1068,7 +1132,7 @@ int32_t grt_op_moe_router_topk_masked(grt_context_t* ctx,
       to_addr_ref(logits), to_addr_ref(correction_bias),
       to_addr_ref(out_weights), to_addr_ref(out_ids),
       rows, num_experts, top_k,
-      static_cast<gaudirt::ops::MoeScoringMode>(scoring_mode),
+      to_moe_scoring_mode(scoring_mode),
       renormalize != 0u, routed_scale, to_dtype(logits_dtype),
       to_addr_ref(valid_rows), valid_rows_is_i64 != 0u);
   GRT_OP_CATCH()

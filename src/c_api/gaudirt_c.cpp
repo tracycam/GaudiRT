@@ -637,7 +637,8 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
   std::list<PendingD2H> deferred_pending_d2h;
   std::list<InflightSubmission> deferred_inflight;
 
-  std::unique_ptr<gaudirt::Device> dev;
+  std::shared_ptr<gaudirt::Device> dev;
+  uint64_t cached_device_uid = 0ull;
   std::unique_ptr<gaudirt::Stream> stream;
   std::unique_ptr<gaudirt::StreamProfiler> profiler;
   std::atomic<bool> profiler_enabled{false};
@@ -719,6 +720,7 @@ struct GrtContextImpl : public std::enable_shared_from_this<GrtContextImpl> {
       : context_id(g_next_context_id.fetch_add(1ull, std::memory_order_relaxed)),
         module_id(mod_id),
         dev(gaudirt::Device::open(mod_id)),
+        cached_device_uid(dev ? dev->uid() : 0ull),
         stream(std::make_unique<gaudirt::Stream>(*dev, gaudirt::StreamKind::Compute, 0u)),
         cache(std::make_unique<gaudirt::ops::KernelCache>(*dev, std::move(opts))),
         sram(dev->sram_arena()),
@@ -1578,6 +1580,8 @@ struct grt_comm_t {
   std::shared_ptr<GrtContextImpl> owner;
   HandleLink link;
   std::shared_ptr<gaudirt::Comm> comm;
+  uint32_t rank = 0u;
+  uint32_t world_size = 0u;
   // Keeps managed grt_buffer_t allocations alive while registered on this Comm so
   // remote peers can never reference a freed HBM mapping.
   std::unordered_map<uint64_t, std::shared_ptr<GrtBufferImpl>> registered_bufs;
@@ -1984,6 +1988,9 @@ int32_t grt_context_create(uint32_t module_id,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2016,6 +2023,9 @@ int32_t grt_context_retain(grt_context_t* ctx, grt_context_t** out_ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2110,6 +2120,9 @@ int32_t grt_context_sync(grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2152,6 +2165,9 @@ int32_t grt_context_check_and_clear_oob(grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2200,6 +2216,8 @@ int32_t grt_context_sram_code_pool_stats(const grt_context_t* ctx,
     return GRT_ERR_INVALID_ARG;
   }
   try {
+    CtxLockGuard lk(ctx->impl);
+    ctx->impl->require_open("grt_context_sram_code_pool_stats");
     const auto st = ctx->impl->dev->sram_code_pool_stats();
     out_stats->capacity_bytes = st.capacity_bytes;
     out_stats->used_bytes = st.used_bytes;
@@ -2213,6 +2231,9 @@ int32_t grt_context_sram_code_pool_stats(const grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("grt_context_sram_code_pool_stats: unknown exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2239,6 +2260,9 @@ int32_t grt_sram_restore(grt_context_t* ctx, size_t mark) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2276,6 +2300,9 @@ int32_t grt_sram_prefetch(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2311,6 +2338,9 @@ int32_t grt_context_hbm_mem_info(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2334,8 +2364,9 @@ uint64_t grt_context_capture_id(const grt_context_t* ctx) {
 }
 
 uint64_t grt_context_capture_op_index(const grt_context_t* ctx) {
-  if (!ctx || !ctx->impl ||
-      ctx->impl->active_capture_id.load(std::memory_order_acquire) == 0ull ||
+  if (!ctx || !ctx->impl) return 0ull;
+  CtxLockGuard lk(ctx->impl);
+  if (ctx->impl->active_capture_id.load(std::memory_order_acquire) == 0ull ||
       !ctx->impl->stream) {
     return 0ull;
   }
@@ -2391,6 +2422,9 @@ int32_t grt_context_pin_external(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2433,6 +2467,9 @@ int32_t grt_context_prepare_op(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2468,6 +2505,9 @@ int32_t grt_context_commit_op(grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2503,6 +2543,9 @@ int32_t grt_capture_record_sram_bytes(grt_context_t* ctx, size_t op_sram_bytes) 
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2534,6 +2577,9 @@ int32_t grt_buffer_alloc(grt_context_t* ctx, size_t bytes, grt_buffer_t** out_bu
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2589,6 +2635,9 @@ int32_t grt_copy_h2d(grt_context_t* ctx, uint64_t dst_addr, const void* src, siz
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2614,6 +2663,9 @@ int32_t grt_copy_d2h(grt_context_t* ctx, void* dst, uint64_t src_addr, size_t by
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2655,6 +2707,9 @@ int32_t grt_copy_h2d_async(grt_context_t* ctx, uint64_t dst_addr, const void* sr
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2674,6 +2729,9 @@ int32_t grt_copy_h2d_batch_async(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2705,6 +2763,9 @@ int32_t grt_copy_d2h_async(grt_context_t* ctx,
         "and is unsupported; use grt_copy_d2h() or grt_copy_d2h_pinned_async_v2()");
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2734,6 +2795,9 @@ int32_t grt_memset_u32(grt_context_t* ctx, uint64_t dst_addr, uint32_t value, si
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2796,6 +2860,9 @@ int32_t grt_copy_d2d(grt_context_t* ctx, uint64_t dst_addr, uint64_t src_addr, s
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2830,6 +2897,9 @@ int32_t grt_host_register(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -2952,6 +3022,9 @@ int32_t grt_host_alloc_pinned(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3116,6 +3189,9 @@ int32_t copy_h2d_pinned_async_impl(grt_context_t* ctx,
     return GRT_ERR_RUNTIME;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3219,6 +3295,9 @@ int32_t copy_d2h_pinned_async_impl(grt_context_t* ctx,
     return GRT_ERR_RUNTIME;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3308,6 +3387,9 @@ int32_t grt_lease_create(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3334,6 +3416,9 @@ int32_t grt_lease_update(grt_lease_t* lease, size_t new_bytes, uint32_t bump_epo
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3365,6 +3450,9 @@ int32_t grt_lease_wait_and_copy_h2d(grt_lease_t* lease,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3390,6 +3478,9 @@ int32_t grt_lease_attach_to_capture(grt_context_t* ctx, grt_lease_t* lease) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3417,6 +3508,9 @@ int32_t grt_capture_begin(grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3448,6 +3542,9 @@ int32_t grt_capture_param_addr(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3470,6 +3567,9 @@ int32_t grt_capture_param_srf(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3492,6 +3592,9 @@ int32_t grt_capture_param_edma_bytes(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3526,6 +3629,9 @@ int32_t grt_capture_edma_copy_dynamic(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3552,6 +3658,9 @@ int32_t grt_capture_param_comm_slices(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3582,6 +3691,9 @@ int32_t grt_capture_comm_slice_bounds(const grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3606,6 +3718,9 @@ int32_t grt_capture_mark_ephemeral(grt_context_t* ctx,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3619,37 +3734,45 @@ int32_t grt_capture_end(grt_context_t* ctx, grt_graph_t** out_graph) {
   try {
     auto& c = *ctx->impl;
     ActiveCaptureState cap;
-    CtxLockGuard lk(c);
-    c.require_open("grt_capture_end");
-    cap = std::move(c.capture);
-    c.capture.reset();
-    gaudirt::GraphExec exec;
-    try {
-      exec = c.stream->end_capture();
-      c.active_capture_id.store(0ull, std::memory_order_release);
-    } catch (...) {
-      if (!c.stream->is_capturing()) {
-        c.active_capture_id.store(0ull, std::memory_order_release);
-      }
-      throw;
-    }
-
-    auto g = std::make_unique<grt_graph_t>();
-    g->owner = ctx->impl;
-    g->exec = std::move(exec);
-    g->peak_capture_sram_bytes = cap.peak_sram_bytes;
-    g->fixed_refs = cap.finalize_fixed_refs();
-    g->recorded_leases = std::move(cap.recorded_leases);
-    g->patches = std::move(cap.patches);
-    g->uses_oob_flag = cap.uses_oob_flag;
+    std::unique_ptr<grt_graph_t> g;
     {
-      std::lock_guard<std::mutex> hlk(c.handles_mu);
-      c.live_graphs.push_back(g->link, g.get());
+      CtxLockGuard lk(c);
+      c.require_open("grt_capture_end");
+      cap = std::move(c.capture);
+      c.capture.reset();
+      gaudirt::GraphExec exec;
+      try {
+        exec = c.stream->end_capture();
+        c.active_capture_id.store(0ull, std::memory_order_release);
+      } catch (...) {
+        if (!c.stream->is_capturing()) {
+          c.active_capture_id.store(0ull, std::memory_order_release);
+        } else {
+          c.capture = std::move(cap);
+        }
+        throw;
+      }
+
+      g = std::make_unique<grt_graph_t>();
+      g->owner = ctx->impl;
+      g->exec = std::move(exec);
+      g->peak_capture_sram_bytes = cap.peak_sram_bytes;
+      g->fixed_refs = cap.finalize_fixed_refs();
+      g->recorded_leases = std::move(cap.recorded_leases);
+      g->patches = std::move(cap.patches);
+      g->uses_oob_flag = cap.uses_oob_flag;
+      {
+        std::lock_guard<std::mutex> hlk(c.handles_mu);
+        c.live_graphs.push_back(g->link, g.get());
+      }
+      *out_graph = g.release();
     }
-    *out_graph = g.release();
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3772,6 +3895,9 @@ int32_t grt_graph_set_addr_checked(grt_graph_t* graph,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3792,6 +3918,9 @@ int32_t grt_graph_set_srf(grt_graph_t* graph, grt_patch_slot_t slot, uint32_t ne
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3810,6 +3939,9 @@ int32_t grt_graph_set_edma_bytes(grt_graph_t* graph,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3830,6 +3962,9 @@ int32_t grt_graph_set_comm_slices(grt_graph_t* graph,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3922,6 +4057,9 @@ int32_t grt_graph_launch(grt_context_t* ctx, grt_graph_t* graph) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3938,6 +4076,9 @@ int32_t grt_stream_require_aligned(grt_context_t* ctx, grt_addr_t addr, size_t a
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3954,6 +4095,9 @@ int32_t grt_graph_set_addr_raw(grt_graph_t* graph, grt_addr_t param, uint64_t ne
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -3982,6 +4126,9 @@ int32_t grt_graph_launch_raw(grt_context_t* ctx, grt_graph_t* graph) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4013,6 +4160,9 @@ int32_t grt_stream_gemm(grt_context_t* ctx, const grt_gemm_params_t* params) {
     p.lda = params->lda;
     p.ldb = params->ldb;
     p.ldc = params->ldc;
+    if (params->geometry > static_cast<uint32_t>(gaudirt::MmeGeometry::G_1w4h)) {
+      throw std::invalid_argument("grt_stream_gemm: invalid MmeGeometry enum value");
+    }
     p.geometry = static_cast<gaudirt::MmeGeometry>(params->geometry);
     p.fp8_bias_a = params->fp8_bias_a ? params->fp8_bias_a : 7u;
     p.fp8_bias_b = params->fp8_bias_b ? params->fp8_bias_b : 7u;
@@ -4021,6 +4171,9 @@ int32_t grt_stream_gemm(grt_context_t* ctx, const grt_gemm_params_t* params) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4038,6 +4191,9 @@ int32_t grt_stream_edma_copy(grt_context_t* ctx, grt_addr_t dst, grt_addr_t src,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4061,6 +4217,9 @@ int32_t grt_stream_edma_copy_2d(grt_context_t* ctx, const grt_edma_copy_2d_param
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4147,19 +4306,35 @@ int32_t grt_comm_create(grt_context_t* ctx,
                                  std::to_string(rc) + ")");
       }
     };
-    ctx->impl->require_open("grt_comm_create");
-    auto c = gaudirt::Comm::create(*ctx->impl->dev, cfg);
+    auto owner = ctx->impl;
+    std::shared_ptr<gaudirt::Device> dev_sp;
+    {
+      CtxLockGuard lk(owner);
+      owner->require_open("grt_comm_create");
+      dev_sp = owner->dev;
+    }
+    if (!dev_sp) {
+      throw std::runtime_error("grt_comm_create: device is closed");
+    }
+    auto c = gaudirt::Comm::create(*dev_sp, cfg);
     auto h = std::make_unique<grt_comm_t>();
-    h->owner = ctx->impl;
+    h->owner = owner;
+    h->rank = rank;
+    h->world_size = world_size;
     h->comm = std::shared_ptr<gaudirt::Comm>(std::move(c));
     {
-      std::lock_guard<std::mutex> hlk(ctx->impl->handles_mu);
-      ctx->impl->live_comms.push_back(h->link, h.get());
+      CtxLockGuard lk(owner);
+      owner->require_open("grt_comm_create");
+      std::lock_guard<std::mutex> hlk(owner->handles_mu);
+      owner->live_comms.push_back(h->link, h.get());
     }
     *out_comm = h.release();
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4200,13 +4375,16 @@ int32_t grt_comm_register_buffer(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
 int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
                                    uint64_t dev_addr) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull) {
+  if (!comm || !comm->owner || dev_addr == 0ull) {
     set_last_error("grt_comm_unregister_buffer: invalid argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4224,15 +4402,23 @@ int32_t grt_comm_unregister_buffer(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
 int32_t grt_comm_is_registered(const grt_comm_t* comm,
                                uint64_t dev_addr,
                                size_t bytes) {
-  if (!comm || !comm->owner || !comm->comm || dev_addr == 0ull || bytes == 0u) return 0;
-  CtxLockGuard lk(comm->owner);
-  return comm->comm->is_registered(dev_addr, bytes) ? 1 : 0;
+  if (!comm || !comm->owner || dev_addr == 0ull || bytes == 0u) return 0;
+  try {
+    CtxLockGuard lk(comm->owner);
+    if (!comm->comm) return 0;
+    return comm->comm->is_registered(dev_addr, bytes) ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
 }
 
 int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
@@ -4241,7 +4427,7 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
                                      grt_addr_t recv_addr,
                                      size_t count) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_reduce_bf16_sum: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4261,6 +4447,7 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open("grt_comm_all_reduce_bf16_sum");
+    if (!comm->comm) throw std::runtime_error("grt_comm_all_reduce_bf16_sum: comm is closed");
     auto& comm_stream = comm->comm->stream();
     const grt_operand_span_t rd{send_addr, bytes};
     const grt_operand_span_t wr{recv_addr, bytes};
@@ -4296,6 +4483,9 @@ int32_t grt_comm_all_reduce_bf16_sum(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4318,12 +4508,15 @@ int32_t grt_event_record_compute(grt_context_t* ctx, grt_event_t** out_event) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
 int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !out_event) {
+  if (!comm || !comm->owner || !out_event) {
     set_last_error("grt_event_record_comm: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4331,11 +4524,15 @@ int32_t grt_event_record_comm(grt_comm_t* comm, grt_event_t** out_event) {
   try {
     CtxLockGuard lk(comm->owner);
     comm->owner->require_open("grt_event_record_comm");
+    if (!comm->comm) throw std::runtime_error("grt_event_record_comm: comm is closed");
     gaudirt::Event ev = comm->comm->stream().record();
     *out_event = new grt_event_t{comm->owner, std::move(ev), {}, {}};
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4350,8 +4547,9 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
     // Cross-device waits block on the host; sync outside consumer ctx_mu to avoid
     // holding ctx_mu across blocking hardware waits (L0-21c).
     if (event->owner && event->owner.get() != &c &&
-        event->owner->dev && c.dev &&
-        event->owner->dev->uid() != c.dev->uid()) {
+        event->owner->cached_device_uid != 0ull &&
+        c.cached_device_uid != 0ull &&
+        event->owner->cached_device_uid != c.cached_device_uid) {
       if (event->ev.valid()) event->ev.sync();
       if (event->h2d_ev.valid()) event->h2d_ev.sync();
       if (event->d2h_ev.valid()) event->d2h_ev.sync();
@@ -4367,22 +4565,29 @@ int32_t grt_stream_wait_event(grt_context_t* ctx, const grt_event_t* event) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
 int32_t grt_comm_wait_event(grt_comm_t* comm, const grt_event_t* event) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !event) {
+  if (!comm || !comm->owner || !event) {
     set_last_error("grt_comm_wait_event: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     CtxLockGuard lk(comm->owner);
     comm->owner->require_open("grt_comm_wait_event");
+    if (!comm->comm) throw std::runtime_error("grt_comm_wait_event: comm is closed");
     comm->comm->stream().wait(event->ev);
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4409,6 +4614,9 @@ int32_t grt_event_sync(const grt_event_t* event) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4435,6 +4643,9 @@ int32_t grt_event_query(const grt_event_t* event) {
     return 1;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4448,7 +4659,7 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
                                                     grt_addr_t recv_addr,
                                                     size_t count) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_reduce_bf16_sum_on_comm_stream: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4465,6 +4676,7 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open("grt_comm_all_reduce_bf16_sum_on_comm_stream");
+    if (!comm->comm) throw std::runtime_error("grt_comm_all_reduce_bf16_sum_on_comm_stream: comm is closed");
     auto& comm_stream = comm->comm->stream();
     const bool ctx_cap = c.stream->is_capturing();
     const bool comm_cap = comm_stream.is_capturing();
@@ -4494,6 +4706,9 @@ int32_t grt_comm_all_reduce_bf16_sum_on_comm_stream(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4519,7 +4734,7 @@ int32_t run_comm_collective(grt_comm_t* comm,
                             const char* what,
                             Fn&& fn) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error(std::string(what) + ": null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4532,6 +4747,9 @@ int32_t run_comm_collective(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open(what);
+    if (!comm->comm) {
+      throw std::runtime_error(std::string(what) + ": comm is closed");
+    }
     auto& target_stream = on_comm_stream ? comm->comm->stream() : *c.stream;
     const bool ctx_cap = c.stream->is_capturing();
     if (!ctx_cap && on_comm_stream) {
@@ -4601,6 +4819,9 @@ int32_t run_comm_collective(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4615,7 +4836,7 @@ int32_t run_comm_async_collective(grt_comm_t* comm,
                                   const char* what,
                                   Fn&& fn) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_join_event) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl || !out_join_event) {
     set_last_error(std::string(what) + ": null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4689,6 +4910,9 @@ int32_t run_comm_async_collective(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4702,14 +4926,14 @@ int32_t grt_comm_reduce_scatter_bf16_sum(grt_comm_t* comm,
                                          grt_addr_t recv_addr,
                                          size_t recv_count,
                                          uint32_t on_comm_stream) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_reduce_scatter_bf16_sum: null comm");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     const size_t recv_bytes = checked_mul_comm_sz(recv_count, 2u, "grt_comm_reduce_scatter_bf16_sum");
     const size_t send_bytes = checked_mul_comm_sz(
-        recv_bytes, comm->comm->world_size(), "grt_comm_reduce_scatter_bf16_sum");
+        recv_bytes, comm->world_size, "grt_comm_reduce_scatter_bf16_sum");
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         on_comm_stream != 0u, "grt_comm_reduce_scatter_bf16_sum",
@@ -4719,6 +4943,9 @@ int32_t grt_comm_reduce_scatter_bf16_sum(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4728,7 +4955,7 @@ int32_t grt_comm_all_reduce_deterministic_fp32(grt_comm_t* comm,
                                                grt_addr_t recv_addr,
                                                size_t count,
                                                uint32_t is_fp32) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_all_reduce_deterministic_fp32: null comm");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4746,6 +4973,9 @@ int32_t grt_comm_all_reduce_deterministic_fp32(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4755,7 +4985,7 @@ int32_t grt_comm_reduce_scatter_deterministic_fp32(grt_comm_t* comm,
                                                    grt_addr_t recv_addr,
                                                    size_t recv_count,
                                                    uint32_t is_fp32) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_reduce_scatter_deterministic_fp32: null comm");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4765,7 +4995,7 @@ int32_t grt_comm_reduce_scatter_deterministic_fp32(grt_comm_t* comm,
     const size_t recv_bytes =
         checked_mul_comm_sz(recv_count, eb, "grt_comm_reduce_scatter_deterministic_fp32");
     const size_t send_bytes = checked_mul_comm_sz(
-        recv_bytes, comm->comm->world_size(), "grt_comm_reduce_scatter_deterministic_fp32");
+        recv_bytes, comm->world_size, "grt_comm_reduce_scatter_deterministic_fp32");
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         /*on_comm_stream=*/false, "grt_comm_reduce_scatter_deterministic_fp32",
@@ -4775,6 +5005,9 @@ int32_t grt_comm_reduce_scatter_deterministic_fp32(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4784,13 +5017,13 @@ int32_t grt_comm_all_gather(grt_comm_t* comm,
                             grt_addr_t recv_addr,
                             size_t send_bytes,
                             uint32_t on_comm_stream) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_all_gather: null comm");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     const size_t recv_bytes = checked_mul_comm_sz(
-        send_bytes, comm->comm->world_size(), "grt_comm_all_gather");
+        send_bytes, comm->world_size, "grt_comm_all_gather");
     return run_comm_collective(
         comm, ctx, send_addr, send_bytes, recv_addr, recv_bytes,
         on_comm_stream != 0u, "grt_comm_all_gather",
@@ -4799,6 +5032,9 @@ int32_t grt_comm_all_gather(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4807,13 +5043,13 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
                             grt_addr_t send_addr,
                             grt_addr_t recv_addr,
                             size_t chunk_bytes) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_all_to_all: null comm");
     return GRT_ERR_INVALID_ARG;
   }
   try {
     const size_t total_bytes = checked_mul_comm_sz(
-        chunk_bytes, comm->comm->world_size(), "grt_comm_all_to_all");
+        chunk_bytes, comm->world_size, "grt_comm_all_to_all");
     return run_comm_collective(
         comm, ctx, send_addr, total_bytes, recv_addr, total_bytes,
         /*on_comm_stream=*/false, "grt_comm_all_to_all",
@@ -4822,6 +5058,9 @@ int32_t grt_comm_all_to_all(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4831,7 +5070,7 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
                            size_t total_bytes,
                            uint32_t root,
                            uint32_t on_comm_stream) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_broadcast: null comm");
     return GRT_ERR_INVALID_ARG;
   }
@@ -4844,6 +5083,9 @@ int32_t grt_comm_broadcast(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4854,13 +5096,13 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
                               const size_t* byte_counts,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_gather_v: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
-    const uint32_t rk = comm->comm->rank();
+    const uint32_t ws = comm->world_size;
+    const uint32_t rk = comm->rank;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = byte_counts;
@@ -4893,6 +5135,9 @@ int32_t grt_comm_all_gather_v(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4903,13 +5148,13 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
                                            const size_t* recv_bytes_arr,
                                            uint32_t on_comm_stream,
                                            grt_patch_slot_t slice_slot) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_reduce_scatter_v_bf16_sum: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
-    const uint32_t rk = comm->comm->rank();
+    const uint32_t ws = comm->world_size;
+    const uint32_t rk = comm->rank;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = recv_bytes_arr;
@@ -4946,6 +5191,9 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -4957,12 +5205,12 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
                               const size_t* recv_bytes_arr,
                               uint32_t on_comm_stream,
                               grt_patch_slot_t slice_slot) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_to_all_v: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
+    const uint32_t ws = comm->world_size;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_send = send_bytes_arr;
@@ -4998,6 +5246,9 @@ int32_t grt_comm_all_to_all_v(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5009,7 +5260,7 @@ int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
                                            uint32_t reserved_flags,
                                            grt_event_t** out_join_event) {
   (void)reserved_flags;
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_all_reduce_bf16_sum_async: null comm");
     return GRT_ERR_INVALID_ARG;
   }
@@ -5024,6 +5275,9 @@ int32_t grt_comm_all_reduce_bf16_sum_async(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5033,7 +5287,7 @@ int32_t grt_comm_broadcast_async(grt_comm_t* comm,
                                  size_t total_bytes,
                                  uint32_t root,
                                  grt_event_t** out_join_event) {
-  if (!comm || !comm->comm) {
+  if (!comm || !comm->owner) {
     set_last_error("grt_comm_broadcast_async: null comm");
     return GRT_ERR_INVALID_ARG;
   }
@@ -5046,6 +5300,9 @@ int32_t grt_comm_broadcast_async(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5056,13 +5313,13 @@ int32_t grt_comm_all_gather_v_async(grt_comm_t* comm,
                                     const size_t* byte_counts,
                                     grt_patch_slot_t slice_slot,
                                     grt_event_t** out_join_event) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_gather_v_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
-    const uint32_t rk = comm->comm->rank();
+    const uint32_t ws = comm->world_size;
+    const uint32_t rk = comm->rank;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = byte_counts;
@@ -5094,6 +5351,9 @@ int32_t grt_comm_all_gather_v_async(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5104,13 +5364,13 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum_async(grt_comm_t* comm,
                                                  const size_t* recv_bytes_arr,
                                                  grt_patch_slot_t slice_slot,
                                                  grt_event_t** out_join_event) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_reduce_scatter_v_bf16_sum_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
-    const uint32_t rk = comm->comm->rank();
+    const uint32_t ws = comm->world_size;
+    const uint32_t rk = comm->rank;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_bytes = recv_bytes_arr;
@@ -5147,6 +5407,9 @@ int32_t grt_comm_reduce_scatter_v_bf16_sum_async(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5158,12 +5421,12 @@ int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
                                     const size_t* recv_bytes_arr,
                                     grt_patch_slot_t slice_slot,
                                     grt_event_t** out_join_event) {
-  if (!comm || !comm->comm || !ctx || !ctx->impl) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl) {
     set_last_error("grt_comm_all_to_all_v_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
   try {
-    const uint32_t ws = comm->comm->world_size();
+    const uint32_t ws = comm->world_size;
     gaudirt::CommSliceArg slice_arg{};
     const bool use_slot = (slice_slot.patch_id != 0u);
     const size_t* eff_send = send_bytes_arr;
@@ -5198,6 +5461,9 @@ int32_t grt_comm_all_to_all_v_async(grt_comm_t* comm,
         });
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5207,7 +5473,7 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
                                  size_t count,
                                  grt_event_t** out_join_event) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_join_event) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl || !out_join_event) {
     set_last_error("grt_comm_p2p_batch_async: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -5227,7 +5493,8 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open("grt_comm_p2p_batch_async");
-    const uint32_t my_rank = comm->comm->rank();
+    if (!comm->comm) throw std::runtime_error("grt_comm_p2p_batch_async: comm is closed");
+    const uint32_t my_rank = comm->rank;
     std::vector<gaudirt::P2pOp> cpp_ops;
     cpp_ops.reserve(count);
     std::vector<grt_operand_span_t> comm_reads;
@@ -5295,6 +5562,9 @@ int32_t grt_comm_p2p_batch_async(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5304,7 +5574,7 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
                                   size_t count,
                                   grt_p2p_work_t** out_work) {
   clear_last_error();
-  if (!comm || !comm->owner || !comm->comm || !ctx || !ctx->impl || !out_work) {
+  if (!comm || !comm->owner || !ctx || !ctx->impl || !out_work) {
     set_last_error("grt_comm_p2p_batch_submit: null argument");
     return GRT_ERR_INVALID_ARG;
   }
@@ -5324,7 +5594,8 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
     CtxLockGuard lk(c);
     auto& bag = lk.bag();
     c.require_open("grt_comm_p2p_batch_submit");
-    const uint32_t my_rank = comm->comm->rank();
+    if (!comm->comm) throw std::runtime_error("grt_comm_p2p_batch_submit: comm is closed");
+    const uint32_t my_rank = comm->rank;
     std::vector<gaudirt::P2pOp> cpp_ops;
     cpp_ops.reserve(count);
     std::vector<grt_operand_span_t> comm_reads;
@@ -5397,6 +5668,9 @@ int32_t grt_comm_p2p_batch_submit(grt_comm_t* comm,
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5415,6 +5689,9 @@ int32_t grt_p2p_work_is_completed(grt_p2p_work_t* work, int32_t* out_completed) 
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5433,6 +5710,9 @@ int32_t grt_p2p_work_is_success(grt_p2p_work_t* work, int32_t* out_success) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5460,6 +5740,9 @@ int32_t grt_p2p_work_wait_compute(grt_p2p_work_t* work, grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5473,6 +5756,9 @@ int32_t grt_p2p_work_wait_host(grt_p2p_work_t* work) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5505,6 +5791,9 @@ int32_t grt_profiler_set_enabled(grt_context_t* ctx, uint32_t enabled) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5550,6 +5839,9 @@ int32_t grt_profiler_reset(grt_context_t* ctx) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5637,6 +5929,9 @@ int32_t grt_profiler_export_json(grt_context_t* ctx, char** out_json) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
@@ -5659,6 +5954,9 @@ int32_t grt_profiler_empty_report_json(char** out_json) {
     return GRT_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
+  } catch (...) {
+    set_last_error("GaudiRT C-ABI: unknown non-standard exception");
+    return GRT_ERR_RUNTIME;
   }
 }
 
