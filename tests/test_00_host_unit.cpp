@@ -5907,6 +5907,140 @@ int main() {
     std::printf("  PASS [34]: On-Chip SRAM TPC Kernel Code Pool Plan, Free-List & Content Dedup\n");
   }
 
+  // [35] Phase G2 L0 Safety Regressions: SyncPool underflow OOB, TPC ELF bounds/NUL/metadata,
+  //      SramCodePool single-lock snapshot, and SramPromote live-in / live-out / patched SRAM.
+  {
+    // 35a. SyncPool::Bitmap::free unsigned underflow when hw_idx >= base + capacity.
+    SyncPool sp;
+    sp.init_mock(0xDEADBEEFull);
+    const SobRef s0 = sp.alloc_sob(SyncDomain::ComputeDcore0, 1u);
+    CHECK(s0.valid());
+    bool threw_oob = false;
+    try {
+      SobRef bogus = s0;
+      bogus.sm_idx += 50000u;  // Far past base_idx + capacity -> must NOT underflow!
+      sp.free_sob(bogus);
+    } catch (const std::invalid_argument&) {
+      threw_oob = true;
+    }
+    CHECK(threw_oob);
+    sp.free_sob(s0);
+
+    // 35b. TPC ELF parser: sh_offset + sh_size overflow, unterminated .shstrtab, truncated .tpc_metadata.
+    auto make_minimal_elf64 = [](uint64_t shstr_off, uint64_t shstr_sz,
+                                 const char* shstr_bytes, size_t shstr_len,
+                                 uint32_t s1_name, uint64_t s1_off, uint64_t s1_sz) {
+      std::vector<uint8_t> buf(512u, 0u);
+      Elf64_Ehdr eh{};
+      std::memcpy(eh.e_ident, ELFMAG, SELFMAG);
+      eh.e_ident[EI_CLASS] = ELFCLASS64;
+      eh.e_shoff = 128u;
+      eh.e_shentsize = sizeof(Elf64_Shdr);
+      eh.e_shnum = 3u;
+      eh.e_shstrndx = 2u;
+      std::memcpy(buf.data(), &eh, sizeof(eh));
+
+      Elf64_Shdr sh1{};
+      sh1.sh_name = s1_name;
+      sh1.sh_offset = s1_off;
+      sh1.sh_size = s1_sz;
+      std::memcpy(buf.data() + 128u + sizeof(Elf64_Shdr) * 1u, &sh1, sizeof(sh1));
+
+      Elf64_Shdr sh2{};
+      sh2.sh_name = 0u;
+      sh2.sh_offset = shstr_off;
+      sh2.sh_size = shstr_sz;
+      std::memcpy(buf.data() + 128u + sizeof(Elf64_Shdr) * 2u, &sh2, sizeof(sh2));
+
+      if (shstr_bytes && shstr_len > 0u && shstr_off + shstr_len <= buf.size()) {
+        std::memcpy(buf.data() + shstr_off, shstr_bytes, shstr_len);
+      }
+      return buf;
+    };
+
+    // Unterminated .shstrtab -> must throw (no OOB strcmp).
+    {
+      const char bad_str[6] = {'.', 't', 'e', 'x', 't', 'X'};
+      auto elf = make_minimal_elf64(400u, 6u, bad_str, 6u, 0u, 350u, 32u);
+      bool threw = false;
+      try {
+        (void)parse_tpc_elf_bytes(elf.data(), elf.size());
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+    // Overflowing .text sh_offset + sh_size -> must throw.
+    {
+      const char ok_str[] = "\0.text";
+      auto elf = make_minimal_elf64(400u, sizeof(ok_str), ok_str, sizeof(ok_str),
+                                    1u, std::numeric_limits<uint64_t>::max() - 16ull, 32u);
+      bool threw = false;
+      try {
+        (void)parse_tpc_elf_bytes(elf.data(), elf.size());
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+    // Truncated .tpc_metadata (<16B) -> must fail-closed instead of bypassing SFU check.
+    {
+      const char meta_str[] = "\0.tpc_metadata";
+      auto elf = make_minimal_elf64(400u, sizeof(meta_str), meta_str, sizeof(meta_str),
+                                    1u, 350u, 8u);
+      bool threw = false;
+      try {
+        (void)parse_tpc_elf_bytes(elf.data(), elf.size());
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+
+    // 35c. SramCodePool max-fragmentation free() stays allocation-free and snapshot() is consistent.
+    {
+      SramCodePool p(0x100000ull, 4096u);
+      std::vector<uint64_t> addrs;
+      for (int i = 0; i < 16; ++i) addrs.push_back(p.try_alloc(256u));
+      for (int i = 0; i < 16; i += 2) p.free(addrs[i], 256u);  // 8 disjoint free blocks (max!)
+      CHECK(p.free_block_count() == 8u);
+      const auto snap = p.snapshot();
+      CHECK(snap.capacity_bytes == 4096u && snap.used_bytes == 2048u && snap.peak_bytes == 4096u);
+      for (int i = 1; i < 16; i += 2) p.free(addrs[i], 256u);
+      CHECK(p.free_block_count() == 1u && p.used() == 0u);
+    }
+
+    // 35d. SramPromote preserves persistent live-in SRAM, live-out SRAM, and forbidden SRAM slices.
+    {
+      constexpr uint64_t kSb = 0x1000000000000ull;
+      constexpr uint64_t kSz = 4u * 1024u * 1024u;
+      constexpr uint64_t kHb = 0x1001000000000ull;
+      constexpr uint64_t kMiB = 1024u * 1024u;
+      auto mk_w = [](uint64_t addr, uint64_t bytes) {
+        return SramPromoteOperand{addr, bytes, bytes, false, true, true, false, false};
+      };
+      auto mk_r = [](uint64_t addr, uint64_t bytes) {
+        return SramPromoteOperand{addr, bytes, bytes, true, false, false, false, false};
+      };
+      // Op 0 reads live-in SRAM [0, 1MiB) (never overwritten in graph).
+      // Op 1 writes live-out SRAM [1MiB, 2MiB) (never read inside graph).
+      // Forbidden SRAM [2MiB, 3MiB) simulates an initially-bound SRAM PatchSlot.
+      // Op 2..3 ephemeral HBM h0 (1MiB) MUST land at [3MiB, 4MiB), avoiding all three!
+      std::vector<SramPromoteOp> ops = {
+          {0u, false, false, {mk_r(kSb, kMiB)}},
+          {1u, false, false, {mk_w(kSb + kMiB, kMiB)}},
+          {2u, false, false, {mk_w(kHb, kMiB)}},
+          {3u, false, false, {mk_r(kHb, kMiB)}},
+      };
+      std::vector<EphemeralCandidate> cands = {{kHb, kMiB, 2u, 4u}};
+      std::vector<SramForbiddenRange> forb = {{kSb + 2u * kMiB, kSb + 3u * kMiB}};
+      const auto plan = plan_sram_promotions(ops, cands, kSb, kSz, forb);
+      CHECK(plan.promoted.size() == 1u);
+      CHECK(plan.promoted[0].sram_addr == kSb + 3u * kMiB);
+    }
+    std::printf("  PASS [35]: Phase G2 L0 Safety Regressions (SyncPool OOB, TPC ELF, SramCodePool, SramPromote)\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias + SramCodePool) ===\n");
   return 0;
 }

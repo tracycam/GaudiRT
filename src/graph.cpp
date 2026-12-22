@@ -2911,6 +2911,14 @@ struct Graph::Impl {
   std::vector<uint8_t> patch_initially_bound{1};
   std::vector<uint64_t> patch_initial_bases{0};
   std::vector<uint32_t> patch_initial_srf_vals{0u};
+  std::vector<uint32_t> patch_srf_max_vals{0u};
+
+  void record_srf_max_val(uint32_t pid, uint32_t max_val) {
+    if (pid == 0u || max_val == 0u || pid >= patch_srf_max_vals.size()) return;
+    if (patch_srf_max_vals[pid] == 0u || max_val < patch_srf_max_vals[pid]) {
+      patch_srf_max_vals[pid] = max_val;
+    }
+  }
   // Offset bounds for non-Compute-op references (Comm steps & explicit require_disjoint()).
   std::vector<detail::SlotOffsetBounds> extra_addr_bounds{detail::SlotOffsetBounds{}};
   // Graph-wide per-PatchSlot congruence alignment constraints (require_aligned / try_require_aligned).
@@ -3446,6 +3454,7 @@ AddrRef Graph::param_addr(uint64_t initial_addr) {
   impl_->patch_initially_bound.push_back(initial_addr != 0 ? 1u : 0u);
   impl_->patch_initial_bases.push_back(initial_addr);
   impl_->patch_initial_srf_vals.push_back(0u);
+  impl_->patch_srf_max_vals.push_back(0u);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   impl_->edma_slot_max_bytes.push_back(0u);
@@ -3460,6 +3469,7 @@ SrfArg Graph::param_srf(uint32_t initial_val) {
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
   impl_->patch_initial_srf_vals.push_back(initial_val);
+  impl_->patch_srf_max_vals.push_back(0u);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   impl_->edma_slot_max_bytes.push_back(0u);
@@ -3485,6 +3495,7 @@ EdmaBytesArg Graph::param_edma_bytes(size_t max_bytes) {
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
   impl_->patch_initial_srf_vals.push_back(0u);
+  impl_->patch_srf_max_vals.push_back(0u);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   impl_->edma_slot_max_bytes.push_back(static_cast<uint32_t>(max_bytes));
@@ -3520,6 +3531,7 @@ CommSliceArg Graph::param_comm_slices(uint32_t world_size,
   impl_->patch_initially_bound.push_back(1u);
   impl_->patch_initial_bases.push_back(0ull);
   impl_->patch_initial_srf_vals.push_back(0u);
+  impl_->patch_srf_max_vals.push_back(0u);
   impl_->extra_addr_bounds.push_back(detail::SlotOffsetBounds{});
   impl_->addr_slot_aligns.push_back(detail::SlotAlignmentConstraint{});
   impl_->edma_slot_max_bytes.push_back(0u);
@@ -3745,15 +3757,19 @@ detail::Interval make_tpc_tensor_interval(const TensorDesc& td, size_t span) {
   if (td.valid_outer_dim.value != 0u) {
     const uint32_t od = td.ndims - 1u;
     const uint32_t max_d = td.dims[od];
-    if (td.valid_outer_dim.value > max_d) {
+    if (max_d == 0u || td.valid_outer_dim.value > max_d) {
       throw std::invalid_argument(
           "TensorDesc::valid_outer_dim (" + std::to_string(td.valid_outer_dim.value) +
           ") exceeds outer dimension (" + std::to_string(max_d) + ")");
     }
     const uint64_t os =
         static_cast<uint64_t>(td.strides[od]) * static_cast<uint64_t>(dtype_size(td.dtype));
-    const uint64_t inner =
-        static_cast<uint64_t>(span) - static_cast<uint64_t>(max_d - 1u) * os;
+    const uint64_t outer_ext = static_cast<uint64_t>(max_d - 1u) * os;
+    if (outer_ext > static_cast<uint64_t>(span)) {
+      throw std::invalid_argument(
+          "TensorDesc::valid_outer_dim: outer extent exceeds descriptor byte span");
+    }
+    const uint64_t inner = static_cast<uint64_t>(span) - outer_ext;
     const uint64_t eff =
         static_cast<uint64_t>(td.valid_outer_dim.value - 1u) * os + inner;
     return detail::Interval::make(td.addr, static_cast<size_t>(eff));
@@ -3827,7 +3843,10 @@ void Graph::add_tpc(const TpcKernel& kernel,
 
     for (const auto& t : tensors) {
       impl_->mark_addr_used(t.addr);
-      if (t.valid_outer_dim.is_patched()) impl_->mark_srf_used(t.valid_outer_dim);
+      if (t.valid_outer_dim.is_patched()) {
+        impl_->mark_srf_used(t.valid_outer_dim);
+        impl_->record_srf_max_val(t.valid_outer_dim.patch_id, t.dims[t.ndims - 1u]);
+      }
     }
     for (const auto& s : params.srfs) impl_->mark_srf_used(s);
     if (params.predicate.active()) impl_->mark_addr_used(params.predicate.line);
@@ -4226,6 +4245,22 @@ uint64_t tpc_dense_logical_bytes(const TensorDesc& td) noexcept {
   return elems * esz;
 }
 
+bool tpc_is_contiguous_dense(const TensorDesc& td) noexcept {
+  if (td.valid_outer_dim.is_patched() || td.valid_outer_dim.value != 0u) return false;
+  const uint32_t nd = std::clamp<uint32_t>(td.ndims, 1u, 5u);
+  if (td.strides[0] != 1u) return false;
+  uint64_t expected_stride = td.dims[0];
+  for (uint32_t d = 1u; d < nd; ++d) {
+    if (td.dims[d] == 0u) return false;
+    if (td.dims[d] > 1u && static_cast<uint64_t>(td.strides[d]) != expected_stride) {
+      return false;
+    }
+    if (expected_stride > std::numeric_limits<uint64_t>::max() / td.dims[d]) return false;
+    expected_stride *= td.dims[d];
+  }
+  return true;
+}
+
 detail::SramPromoteOperand make_tpc_promote_operand(const TensorDesc& td,
                                                     bool is_predicated) {
   const size_t span = detail::validate_tpc_tensor_desc(td);
@@ -4247,8 +4282,8 @@ detail::SramPromoteOperand make_tpc_promote_operand(const TensorDesc& td,
   const bool is_write = (td.access == Access::Write || td.access == Access::ReadWrite);
   const bool is_dense_init =
       (!is_predicated) && (td.access == Access::Write) &&
-      ((td.hbm_bytes_mode == HbmBytesMode::DenseDescriptor && logical == span) ||
-       (td.hbm_bytes_mode == HbmBytesMode::ExactHint && td.accessed_bytes_hint >= span));
+      (td.hbm_bytes_mode == HbmBytesMode::DenseDescriptor) &&
+      tpc_is_contiguous_dense(td) && (logical == span);
   return detail::SramPromoteOperand{
       td.addr.addr,
       static_cast<uint64_t>(span),
@@ -4833,7 +4868,12 @@ GraphFusionApplyResult apply_graph_tpc_fusion(
     bool valid = true;
     for (size_t ri = 0u; ri < replacements.size() && valid; ++ri) {
       const auto& rep = replacements[ri];
-      if (rep.member_tpc_indices.size() < 2u || !rep.kernel || !(*rep.kernel) || rep.tensors.empty()) {
+      if (rep.member_tpc_indices.size() < 2u || !rep.kernel || !(*rep.kernel) ||
+          rep.tensors.empty() || rep.tensors.size() > 16u ||
+          rep.launch_params.srfs.size() > 32u ||
+          rep.launch_params.predicate.active() ||
+          !rep.launch_params.core_range.is_full() ||
+          !TpcKernelAccess::code_alloc(*rep.kernel)) {
         valid = false;
         break;
       }
@@ -4905,6 +4945,7 @@ GraphFusionApplyResult apply_graph_tpc_fusion(
       fused.tensors = std::move(rep.tensors);
       fused.params = std::move(rep.launch_params);
       fused.params.fusion_meta.reset();
+      fused.small_vlm = rep.kernel->small_vlm();
 
       ProgOpRef np{};
       np.kind = ProgOpRef::Kind::Tpc;
@@ -5064,6 +5105,10 @@ GraphExec Graph::compile(const Device& dev) const {
     ex->promoted_ephemeral_count = promo_plan.promoted.size();
     ex->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
     ex->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
+    if (!promo_plan.promoted.empty() && promo_plan.peak_sram_bytes > 0ull) {
+      ex->promoted_sram_base = dev.props().sram_base;
+      ex->promoted_sram_end = dev.props().sram_base + promo_plan.peak_sram_bytes;
+    }
     ex->fused_tpc_clusters = fusion_res.fused_clusters;
     ex->fused_tpc_ops_eliminated = fusion_res.ops_eliminated;
     merge_slot_bounds(ex->addr_slot_bounds, impl_->extra_addr_bounds);
@@ -5072,6 +5117,16 @@ GraphExec Graph::compile(const Device& dev) const {
     ex->comm_slice_slots = impl_->comm_slice_slots;
     ex->linked_comm_self_copies = impl_->linked_comm_self_copies;
     ex->patch_srf_vals = impl_->patch_initial_srf_vals;
+    ex->patch_srf_max_vals = impl_->patch_srf_max_vals;
+    for (size_t pid = 1; pid < ex->patch_srf_max_vals.size(); ++pid) {
+      if (ex->patch_srf_max_vals[pid] != 0u &&
+          ex->patch_srf_vals[pid] > ex->patch_srf_max_vals[pid]) {
+        throw std::invalid_argument(
+            "Graph::compile: initial valid_outer_dim SRF (" +
+            std::to_string(ex->patch_srf_vals[pid]) + ") exceeds outer dimension (" +
+            std::to_string(ex->patch_srf_max_vals[pid]) + ")");
+      }
+    }
     for (size_t pid = 1; pid < ex->addr_slot_aligns.size(); ++pid) {
       if (ex->patch_bound[pid]) {
         if (ex->addr_slot_bounds[pid].has_targets) {
@@ -5285,6 +5340,10 @@ GraphExec Graph::compile(const Device& dev) const {
   top->promoted_ephemeral_count = promo_plan.promoted.size();
   top->promoted_hbm_bytes_saved = static_cast<size_t>(promo_plan.total_hbm_bytes_saved);
   top->promoted_peak_sram_bytes = static_cast<size_t>(promo_plan.peak_sram_bytes);
+  if (!promo_plan.promoted.empty() && promo_plan.peak_sram_bytes > 0ull) {
+    top->promoted_sram_base = dev.props().sram_base;
+    top->promoted_sram_end = dev.props().sram_base + promo_plan.peak_sram_bytes;
+  }
   top->fused_tpc_clusters = fusion_res.fused_clusters;
   top->fused_tpc_ops_eliminated = fusion_res.ops_eliminated;
   top->kernel_refs = eff_kernel_refs;
@@ -5293,6 +5352,16 @@ GraphExec Graph::compile(const Device& dev) const {
   top->patch_bound = impl_->patch_initially_bound;
   top->patch_bases = impl_->patch_initial_bases;
   top->patch_srf_vals = impl_->patch_initial_srf_vals;
+  top->patch_srf_max_vals = impl_->patch_srf_max_vals;
+  for (size_t pid = 1; pid < top->patch_srf_max_vals.size(); ++pid) {
+    if (top->patch_srf_max_vals[pid] != 0u &&
+        top->patch_srf_vals[pid] > top->patch_srf_max_vals[pid]) {
+      throw std::invalid_argument(
+          "Graph::compile: initial valid_outer_dim SRF (" +
+          std::to_string(top->patch_srf_vals[pid]) + ") exceeds outer dimension (" +
+          std::to_string(top->patch_srf_max_vals[pid]) + ")");
+    }
+  }
   top->addr_slot_bounds = impl_->extra_addr_bounds;
   top->addr_slot_aligns = impl_->addr_slot_aligns;
   top->edma_slot_max_bytes = impl_->edma_slot_max_bytes;
@@ -5498,6 +5567,14 @@ void validate_addr_slot_update(const GraphExec::Impl& ex, uint32_t pid, uint64_t
   }
   if (ex.patch_required[pid] && ex.addr_slot_bounds[pid].has_targets) {
     detail::validate_addr_slot_bounds(new_base_addr, ex.addr_slot_bounds[pid]);
+    if (ex.promoted_sram_end > ex.promoted_sram_base) {
+      const uint64_t lo = detail::apply_signed_offset(new_base_addr, ex.addr_slot_bounds[pid].min_offset);
+      const uint64_t hi_inc = detail::apply_signed_offset(new_base_addr, ex.addr_slot_bounds[pid].max_offset);
+      if (lo < ex.promoted_sram_end && hi_inc >= ex.promoted_sram_base) {
+        throw std::invalid_argument(
+            "GraphExec::set_addr: patched address overlaps SRAM region reserved by graph SRAM promotion");
+      }
+    }
   }
 }
 
@@ -5678,6 +5755,13 @@ void GraphExec::set_srf(PatchSlot slot, uint32_t new_val) {
   if (impl_->slot_kinds[slot.id] != PatchSlotKind::Srf) {
     throw std::invalid_argument(
         "PatchSlot is not an SRF slot in set_srf()");
+  }
+  if (slot.id < impl_->patch_srf_max_vals.size() &&
+      impl_->patch_srf_max_vals[slot.id] != 0u &&
+      new_val > impl_->patch_srf_max_vals[slot.id]) {
+    throw std::invalid_argument(
+        "GraphExec::set_srf: valid_outer_dim SRF (" + std::to_string(new_val) +
+        ") exceeds outer dimension (" + std::to_string(impl_->patch_srf_max_vals[slot.id]) + ")");
   }
   if (slot.id < impl_->patch_srf_vals.size()) {
     impl_->patch_srf_vals[slot.id] = new_val;

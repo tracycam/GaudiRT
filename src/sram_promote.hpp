@@ -176,8 +176,15 @@ inline SramPromotionPlan plan_sram_promotions(
     uint64_t lo = 0;
     uint64_t hi = 0;
     bool may_skip = false;
+    bool ever_read = false;
+  };
+  struct LiveInSramRec {
+    uint64_t first_read_op = 0;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
   };
   std::vector<SramWriteRec> sram_writes;
+  std::vector<LiveInSramRec> live_in_reads;
   std::vector<SramObstacle> obstacles;
   auto push_sram_obstacle = [&](uint64_t t_lo, uint64_t t_hi, uint64_t raw_lo, uint64_t raw_hi) {
     const uint64_t clo = std::max(raw_lo, sram_base);
@@ -191,6 +198,15 @@ inline SramPromotionPlan plan_sram_promotions(
       obstacles.push_back(SramObstacle{t_lo, t_hi, alo, ahi});
     }
   };
+
+  // Any forbidden range that already overlaps SRAM (e.g. an initially-bound PatchSlot in SRAM)
+  // blocks promotion into those SRAM bytes for the entire graph lifetime.
+  constexpr uint64_t kMaxOpTime = std::numeric_limits<uint64_t>::max();
+  for (const auto& f : forbidden_ranges) {
+    if (f.lo < f.hi && intervals_overlap(f.lo, f.hi, sram_base, sram_end)) {
+      push_sram_obstacle(0ull, kMaxOpTime, f.lo, f.hi);
+    }
+  }
 
   for (const auto& op : ops) {
     if (op.is_comm) continue;
@@ -207,7 +223,7 @@ inline SramPromotionPlan plan_sram_promotions(
         push_sram_obstacle(op.op_index, op.op_index, s_lo, s_hi);
         std::vector<ByteRange> uncovered{ByteRange{s_lo, s_hi}};
         for (size_t wi = sram_writes.size(); wi-- > 0u && !uncovered.empty();) {
-          const auto& w = sram_writes[wi];
+          auto& w = sram_writes[wi];
           if (w.op_index >= op.op_index) continue;
           bool any_hit = false;
           for (const auto& u : uncovered) {
@@ -218,19 +234,55 @@ inline SramPromotionPlan plan_sram_promotions(
               any_hit = true;
             }
           }
-          if (any_hit && !w.may_skip) {
-            subtract_range(uncovered, w.lo, w.hi);
+          if (any_hit) {
+            w.ever_read = true;
+            if (!w.may_skip) {
+              subtract_range(uncovered, w.lo, w.hi);
+            }
           }
         }
         for (const auto& u : uncovered) {
           push_sram_obstacle(0ull, op.op_index, u.lo, u.hi);
+          live_in_reads.push_back(LiveInSramRec{op.op_index, u.lo, u.hi});
         }
       }
       if (opr.is_write) {
         push_sram_obstacle(op.op_index, op.op_index, s_lo, s_hi);
         sram_writes.push_back(SramWriteRec{
-            op.op_index, s_lo, s_hi, op.is_predicated || !opr.is_dense_init});
+            op.op_index, s_lo, s_hi, op.is_predicated || !opr.is_dense_init, false});
       }
+    }
+  }
+
+  // Preserve persistent live-in SRAM slices across graph replays whenever the graph itself
+  // never overwrites them with a subsequent unconditional dense SRAM write.
+  for (const auto& li : live_in_reads) {
+    std::vector<ByteRange> preserved{ByteRange{li.lo, li.hi}};
+    for (const auto& w : sram_writes) {
+      if (w.op_index > li.first_read_op && !w.may_skip) {
+        subtract_range(preserved, w.lo, w.hi);
+        if (preserved.empty()) break;
+      }
+    }
+    for (const auto& p : preserved) {
+      push_sram_obstacle(0ull, kMaxOpTime, p.lo, p.hi);
+    }
+  }
+
+  // Preserve live-out SRAM writes (written inside the graph, never consumed by any later op
+  // in the graph, and not overwritten by a later dense write) so promotions never clobber them.
+  for (size_t wi = 0u; wi < sram_writes.size(); ++wi) {
+    const auto& w = sram_writes[wi];
+    if (w.ever_read) continue;
+    std::vector<ByteRange> live_out{ByteRange{w.lo, w.hi}};
+    for (size_t wj = wi + 1u; wj < sram_writes.size() && !live_out.empty(); ++wj) {
+      const auto& w2 = sram_writes[wj];
+      if (w2.op_index > w.op_index && !w2.may_skip) {
+        subtract_range(live_out, w2.lo, w2.hi);
+      }
+    }
+    for (const auto& lo : live_out) {
+      push_sram_obstacle(w.op_index, kMaxOpTime, lo.lo, lo.hi);
     }
   }
 

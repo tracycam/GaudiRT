@@ -68,8 +68,36 @@ class SramCodePool {
  public:
   SramCodePool(uint64_t base, size_t capacity) : base_(base), capacity_(capacity) {
     if (base_ != 0ull && capacity_ > 0u) {
+      // Every allocation is >= kSramCodePoolAlign and adjacent free blocks are always coalesced,
+      // so the number of free blocks can never exceed capacity / (2 * align) + 1. Pre-reserving
+      // guarantees `free()` never reallocates or throws inside `noexcept`.
+      const size_t max_free_blocks = (capacity_ / (2u * kSramCodePoolAlign)) + 2u;
+      free_blocks_.reserve(max_free_blocks);
       free_blocks_.push_back(Block{0u, capacity_});
     }
+  }
+
+  struct Snapshot {
+    uint32_t capacity_bytes = 0u;
+    uint32_t used_bytes = 0u;
+    uint32_t peak_bytes = 0u;
+    uint32_t live_hbm_spill_count = 0u;
+    uint64_t live_hbm_spill_bytes = 0ull;
+    uint64_t total_hbm_spill_count = 0ull;
+    uint64_t total_hbm_spill_bytes = 0ull;
+  };
+
+  Snapshot snapshot() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    Snapshot s{};
+    s.capacity_bytes = static_cast<uint32_t>(capacity_);
+    s.used_bytes = static_cast<uint32_t>(used_);
+    s.peak_bytes = static_cast<uint32_t>(peak_used_);
+    s.live_hbm_spill_count = live_spill_count_;
+    s.live_hbm_spill_bytes = live_spill_bytes_;
+    s.total_hbm_spill_count = total_spill_count_;
+    s.total_hbm_spill_bytes = total_spill_bytes_;
+    return s;
   }
 
   uint64_t base() const noexcept { return base_; }
@@ -302,6 +330,16 @@ class TpcCodeDedupTable {
     if (vec.empty()) {
       buckets_.erase(it);
     }
+  }
+
+  struct DedupSnapshot {
+    uint32_t live_unique_kernels = 0u;
+    uint64_t dedup_hits = 0ull;
+  };
+
+  DedupSnapshot snapshot() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return DedupSnapshot{live_entries_, dedup_hits_};
   }
 
   uint32_t live_count() const noexcept {

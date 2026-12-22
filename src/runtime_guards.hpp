@@ -756,6 +756,8 @@ struct DeviceLifetimeState {
   uint64_t device_uid = 0;
   std::atomic<uint8_t> exec_state{static_cast<uint8_t>(DeviceExecState::Healthy)};
   std::atomic<uint8_t> life_state{static_cast<uint8_t>(DeviceLifeState::Open)};
+  std::atomic<bool> scal_destroyed{false};
+  std::atomic<bool> fd_closed{false};
   std::array<std::atomic<size_t>, kDeviceResourceKindCount> counts{};
   RetireList retire_list;
   std::atomic<size_t> retired_buffers{0u};

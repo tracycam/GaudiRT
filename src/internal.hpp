@@ -128,6 +128,7 @@ struct TpcCodeAlloc {
   uint64_t dev_addr = 0;
   size_t size = 0;
   bool in_sram = false;
+  bool spill_recorded = false;
   std::shared_ptr<detail::SramCodePool> sram_pool;
   std::shared_ptr<DeviceLifetimeState> lifetime;
   Buffer hbm_buf;
@@ -975,6 +976,8 @@ struct GraphExec::Impl {
   size_t promoted_ephemeral_count = 0;
   size_t promoted_hbm_bytes_saved = 0;
   size_t promoted_peak_sram_bytes = 0;
+  uint64_t promoted_sram_base = 0;
+  uint64_t promoted_sram_end = 0;
   size_t fused_tpc_clusters = 0;
   size_t fused_tpc_ops_eliminated = 0;
   detail::HwWorkMetrics work{};
@@ -993,6 +996,7 @@ struct GraphExec::Impl {
   std::vector<uint8_t> patch_bound;        // 1 iff non-zero address bound
   std::vector<uint64_t> patch_bases;       // current base address per addr PatchSlot
   std::vector<uint32_t> patch_srf_vals;    // current value per SRF PatchSlot (1-based)
+  std::vector<uint32_t> patch_srf_max_vals; // max allowed valid_outer_dim per SRF slot (0 = unbounded)
   // Unified graph-wide non-aliasing contract (all Compute segments + Fork-Join
   // concurrent pairs + explicit Graph::require_disjoint()), validated once atomically
   // before Step 0 whenever bound PatchSlot addresses change.

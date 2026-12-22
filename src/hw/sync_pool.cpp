@@ -153,7 +153,8 @@ uint32_t SyncPool::Bitmap::alloc(uint32_t count, uint32_t align,
 void SyncPool::Bitmap::free(uint32_t hw_idx, uint32_t count,
                             const char* kind_name) {
   if (count == 0u) return;
-  if (hw_idx < base_idx || count > capacity - (hw_idx - base_idx)) {
+  if (hw_idx < base_idx || hw_idx - base_idx >= capacity ||
+      count > capacity - (hw_idx - base_idx)) {
     throw std::invalid_argument(std::string("SyncPool: out-of-range ") + kind_name + " free");
   }
   const uint32_t pos = hw_idx - base_idx;

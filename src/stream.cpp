@@ -1084,6 +1084,8 @@ struct Stream::Impl {
       if (obs > completed_target) mark_completed(obs);
     }
     if (target <= completed_target) return true;
+    // Never query SCAL completion group for an unsubmitted target (wave-batched launch).
+    if (target > submitted_expected_target) return false;
     require_healthy("Stream::poll_target");
     if (kind == StreamKind::Comm) {
       uint64_t cur = 0u;
@@ -1118,7 +1120,12 @@ struct Stream::Impl {
     }
     if (inflight_tickets.empty()) return;
     if (kind == StreamKind::Comm) {
-      mark_completed(read_comm_long_so());
+      try {
+        mark_completed(read_comm_long_so());
+      } catch (...) {
+        quarantine_after_drain_failure();
+        throw;
+      }
       return;
     }
     if (inflight_tickets.front().target > submitted_expected_target) return;
@@ -1743,13 +1750,9 @@ struct Stream::Impl {
     }
 
     // Hardware barrier against any prior in-flight Dynamic-WD Compute work on this stream
-    // before issuing Static-CQ programs (e.g. pred-line producer -> consumer).
-    if (expected_target > completed_target) {
-      ensure_ccb_space(512u, flush_cb, flush_ctx);
-      CcbTxGuard tx(*this);
-      emit_wait_long_so(current_long_so(), hw_wait_fence_id, /*do_submit=*/false);
-      tx.commit();
-    }
+    // before issuing Static-CQ programs (e.g. pred-line producer -> consumer, or Pass-2
+    // profiler EDMA snapshots between multi-epoch sub-segments).
+    bool need_dyn_barrier = (expected_target > completed_target);
 
     struct alignas(4) UpdateBase1Cmd {
       sched_arc_cmd_update_recipe_base_v2_t hdr;
@@ -1795,6 +1798,14 @@ struct Stream::Impl {
       const auto& sub = seg.sub_segs[si];
       const bool is_last = (si + 1u == n_sub);
       if (sub.chunks.empty()) continue;
+
+      if (need_dyn_barrier) {
+        ensure_ccb_space(512u, flush_cb, flush_ctx);
+        CcbTxGuard tx(*this);
+        emit_wait_long_so(current_long_so(), hw_wait_fence_id, /*do_submit=*/false);
+        tx.commit();
+        need_dyn_barrier = false;
+      }
 
       const bool tpc_code_on_ring = sub.has_tpc && !sub.tpc_code_cpu.empty();
       const bool mme_code_on_ring = sub.has_mme && !sub.mme_code_cpu.empty();
@@ -2083,6 +2094,7 @@ struct Stream::Impl {
           submit();
         }
         if (any_snap_dispatched) {
+          need_dyn_barrier = true;
           (void)profiler->on_hw_submit(
               expected_target, 0u, 0u, 0u, /*is_comm=*/false, 0u,
               /*graph_step_idx=*/-1, submitted_expected_target,
@@ -3605,7 +3617,7 @@ void Stream::tpc(const TpcKernel& kernel,
       throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
     }
     for (const auto& t : tensors) {
-      if (t.addr.is_patched()) {
+      if (t.addr.is_patched() || t.valid_outer_dim.is_patched()) {
         throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
       }
     }
@@ -3616,6 +3628,11 @@ void Stream::tpc(const TpcKernel& kernel,
     }
     s.require_eager_batch_graph().add_tpc(kernel, tensors, params);
     return;
+  }
+  for (const auto& t : tensors) {
+    if (t.valid_outer_dim.is_patched()) {
+      throw std::invalid_argument("Cannot use patched valid_outer_dim in Eager mode; use begin_capture()");
+    }
   }
   if (params.predicate.active() || !params.core_range.is_full()) {
     s.dispatch_static_pred_seg(pack_single_static_tpc(s.dev, kernel, tensors, params),

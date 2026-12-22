@@ -58,8 +58,13 @@ struct Interval {
                                    uint64_t outer_stride_bytes) {
     Interval iv = make(ref, static_bytes);
     if (srf_patch_id != 0u && max_outer_dim > 0u) {
-      const uint64_t outer_ext =
-          static_cast<uint64_t>(max_outer_dim - 1u) * outer_stride_bytes;
+      const uint64_t outer_steps = static_cast<uint64_t>(max_outer_dim - 1u);
+      if (outer_stride_bytes != 0ull &&
+          outer_steps > std::numeric_limits<uint64_t>::max() / outer_stride_bytes) {
+        throw std::invalid_argument(
+            "Interval::make_srf_bounded: outer extent overflows 64-bit byte span");
+      }
+      const uint64_t outer_ext = outer_steps * outer_stride_bytes;
       if (outer_ext > iv.len) {
         throw std::invalid_argument(
             "Interval::make_srf_bounded: outer extent exceeds static byte span");

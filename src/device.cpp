@@ -113,9 +113,11 @@ struct HostBufRetireNode final : RetireNode {
 void Buffer::reset() noexcept {
   if (handle_) {
     const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
+    const bool scal_gone =
+        lifetime_ && lifetime_->scal_destroyed.load(std::memory_order_acquire);
     const bool can_free =
-        (life == DeviceLifeState::Open) ||
-        (life == DeviceLifeState::Closing && !tracked_external_);
+        !scal_gone &&
+        (life == DeviceLifeState::Open || life == DeviceLifeState::Closing);
     if (can_free) {
       const int rc = scal_free_buffer(static_cast<scal_buffer_handle_t>(handle_));
       if (rc != SCAL_SUCCESS && lifetime_) {
@@ -175,9 +177,11 @@ void HostBuffer::reset() noexcept {
   const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
   bool free_host_now = false;
   if (fd_ >= 0 && dev_addr != 0) {
+    const bool fd_gone =
+        lifetime_ && lifetime_->fd_closed.load(std::memory_order_acquire);
     const bool can_unmap =
-        (life == DeviceLifeState::Open) ||
-        (life == DeviceLifeState::Closing && !tracked_external_);
+        !fd_gone &&
+        (life == DeviceLifeState::Open || life == DeviceLifeState::Closing);
     if (can_unmap) {
       const int rc = hlthunk_memory_unmap(fd_, dev_addr);
       if (rc == 0) {
@@ -266,9 +270,11 @@ HostMapping::~HostMapping() noexcept { reset(); }
 void HostMapping::reset() noexcept {
   if (fd_ >= 0 && unmap_dev_addr_ != 0) {
     const auto life = lifetime_ ? lifetime_->life() : DeviceLifeState::Open;
+    const bool fd_gone =
+        lifetime_ && lifetime_->fd_closed.load(std::memory_order_acquire);
     const bool can_unmap =
-        (life == DeviceLifeState::Open) ||
-        (life == DeviceLifeState::Closing && !tracked_external_);
+        !fd_gone &&
+        (life == DeviceLifeState::Open || life == DeviceLifeState::Closing);
     if (can_unmap) {
       const int rc = hlthunk_memory_unmap(fd_, unmap_dev_addr_);
       if (rc != 0 && lifetime_) {
@@ -497,7 +503,7 @@ TpcCodeAlloc::~TpcCodeAlloc() noexcept {
     }
     return;
   }
-  if (sram_pool && size > 0u) {
+  if (sram_pool && spill_recorded && size > 0u) {
     sram_pool->release_hbm_spill(size);
   }
   if (hbm_buf && faulted) {
@@ -532,6 +538,7 @@ std::shared_ptr<TpcCodeAlloc> Device::Impl::load_or_get_tpc_code(
     alloc->in_sram = false;
     if (sram_code_pool) {
       sram_code_pool->record_hbm_spill(padded.size());
+      alloc->spill_recorded = true;
     }
   }
 
@@ -730,6 +737,24 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
     throw_rc("scal_init(:/default.json)", rc);
   }
 
+  // RAII guard ensures scal_destroy() and hlthunk_close() always run on any exception
+  // thrown during post-scal_init setup (e.g. bad_alloc or cluster query failure).
+  struct OpenCleanupGuard {
+    Device::Impl* impl = nullptr;
+    bool armed = true;
+    ~OpenCleanupGuard() noexcept {
+      if (!armed || !impl) return;
+      if (impl->scal) {
+        scal_destroy(impl->scal);
+        impl->scal = nullptr;
+      }
+      if (impl->fd >= 0) {
+        hlthunk_close(impl->fd);
+        impl->fd = -1;
+      }
+    }
+  } open_guard{impl.get(), true};
+
   impl->props.dram_base = hw_ip.dram_base_address;
   impl->props.dram_size = hw_ip.dram_size;
   impl->props.sram_base = hw_ip.sram_base_address;
@@ -750,8 +775,6 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
                                    &impl->pool_hbm_shared) != SCAL_SUCCESS ||
       scal_get_pool_handle_by_name(impl->scal, "host_shared",
                                    &impl->pool_host_shared) != SCAL_SUCCESS) {
-    scal_destroy(impl->scal);
-    hlthunk_close(impl->fd);
     throw std::runtime_error("Failed to query SCAL memory pools");
   }
 
@@ -759,19 +782,11 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
     scal_cluster_handle_t cl = nullptr;
     const int qrc = scal_get_cluster_handle_by_name(impl->scal, name, &cl);
     if (qrc != SCAL_SUCCESS || !cl) {
-      scal_destroy(impl->scal);
-      hlthunk_close(impl->fd);
-      impl->scal = nullptr;
-      impl->fd = -1;
       throw_rc((std::string("scal_get_cluster_handle_by_name(") + name + ")").c_str(), qrc);
     }
     scal_cluster_info_t info{};
     const int irc = scal_cluster_get_info(cl, &info);
     if (irc != SCAL_SUCCESS) {
-      scal_destroy(impl->scal);
-      hlthunk_close(impl->fd);
-      impl->scal = nullptr;
-      impl->fd = -1;
       throw_rc((std::string("scal_cluster_get_info(") + name + ")").c_str(), irc);
     }
     eng = info.numEngines;
@@ -787,14 +802,12 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
       impl->props.num_mme_completions + tpc_comp + edma_comp + rtr_comp;
   if (impl->props.num_tpc == 0u || impl->props.num_mme == 0u ||
       impl->props.num_edma == 0u || impl->props.barrier_target_all == 0u) {
-    scal_destroy(impl->scal);
-    hlthunk_close(impl->fd);
-    impl->scal = nullptr;
-    impl->fd = -1;
     throw std::runtime_error("Device::open: invalid zero-engine SCAL cluster geometry");
   }
 
-  return std::unique_ptr<Device>(new Device(std::move(impl)));
+  auto dev = std::unique_ptr<Device>(new Device(std::move(impl)));
+  open_guard.armed = false;
+  return dev;
 }
 
 bool Device::Impl::teardown_locked() noexcept {
@@ -861,6 +874,9 @@ bool Device::Impl::teardown_locked() noexcept {
   static_cq.arbiter.reset();
   sync_pool_ptr.reset();
   if (scal) {
+    if (lifetime) {
+      lifetime->scal_destroyed.store(true, std::memory_order_release);
+    }
     scal_destroy(scal);
     scal = nullptr;
   }
@@ -883,6 +899,9 @@ bool Device::Impl::teardown_locked() noexcept {
   detail::profiler_hw_unmap_pools(*this);
   bool fd_ok = true;
   if (fd >= 0) {
+    if (lifetime) {
+      lifetime->fd_closed.store(true, std::memory_order_release);
+    }
     fd_ok = (hlthunk_close(fd) == 0);
     fd = -1;
   }
@@ -946,6 +965,8 @@ void Device::retire(Buffer&& buf) const {
   if (!impl_ || buf.device_uid() != impl_->device_uid) {
     throw std::invalid_argument("Device::retire(Buffer): handle belongs to a different Device");
   }
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::retire(Buffer)");
   impl_->retire_buffer_unchecked(buf);
 }
 
@@ -954,6 +975,8 @@ void Device::retire(HostBuffer&& buf) const {
   if (!impl_ || buf.device_uid() != impl_->device_uid) {
     throw std::invalid_argument("Device::retire(HostBuffer): handle belongs to a different Device");
   }
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::retire(HostBuffer)");
   impl_->retire_host_buffer_unchecked(buf);
 }
 
@@ -962,6 +985,8 @@ void Device::retire(HostMapping&& mapping) const {
   if (!impl_ || mapping.device_uid() != impl_->device_uid) {
     throw std::invalid_argument("Device::retire(HostMapping): handle belongs to a different Device");
   }
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::retire(HostMapping)");
   impl_->retire_host_mapping_unchecked(mapping);
 }
 
@@ -976,17 +1001,19 @@ SramCodePoolStats Device::sram_code_pool_stats() const {
       impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::sram_code_pool_stats");
   SramCodePoolStats st{};
   if (impl_->sram_code_pool) {
-    st.capacity_bytes = static_cast<uint32_t>(impl_->sram_code_pool->capacity());
-    st.used_bytes = static_cast<uint32_t>(impl_->sram_code_pool->used());
-    st.peak_bytes = static_cast<uint32_t>(impl_->sram_code_pool->peak_used());
-    st.live_hbm_spill_count = impl_->sram_code_pool->live_spill_count();
-    st.live_hbm_spill_bytes = impl_->sram_code_pool->live_spill_bytes();
-    st.total_hbm_spill_count = impl_->sram_code_pool->total_spill_count();
-    st.total_hbm_spill_bytes = impl_->sram_code_pool->total_spill_bytes();
+    const auto snap = impl_->sram_code_pool->snapshot();
+    st.capacity_bytes = snap.capacity_bytes;
+    st.used_bytes = snap.used_bytes;
+    st.peak_bytes = snap.peak_bytes;
+    st.live_hbm_spill_count = snap.live_hbm_spill_count;
+    st.live_hbm_spill_bytes = snap.live_hbm_spill_bytes;
+    st.total_hbm_spill_count = snap.total_hbm_spill_count;
+    st.total_hbm_spill_bytes = snap.total_hbm_spill_bytes;
   }
   if (impl_->code_dedup) {
-    st.live_unique_kernels = impl_->code_dedup->live_count();
-    st.dedup_hits = impl_->code_dedup->dedup_hits();
+    const auto dsnap = impl_->code_dedup->snapshot();
+    st.live_unique_kernels = dsnap.live_unique_kernels;
+    st.dedup_hits = dsnap.dedup_hits;
   }
   return st;
 }
