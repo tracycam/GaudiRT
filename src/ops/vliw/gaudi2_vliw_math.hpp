@@ -2,7 +2,7 @@
 #pragma once
 
 #include "vliw_dag.hpp"
-#include "vliw_program.hpp"
+#include "../../hw/vliw/vliw_program.hpp"
 
 #include <cstdint>
 

@@ -42,7 +42,7 @@ add_executable(test_00_host_unit
   src/sram_arena.cpp
   src/mme_desc.cpp
   src/hw/sync_pool.cpp
-  src/ops/vliw/vliw_program.cpp
+  src/hw/vliw/vliw_program.cpp
 )
 target_include_directories(test_00_host_unit PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -61,7 +61,7 @@ add_executable(test_00_ops_host_unit
   src/mme_desc.cpp
   src/ops/sha256.cpp
   src/ops/codegen.cpp
-  src/ops/vliw/vliw_program.cpp
+  src/hw/vliw/vliw_program.cpp
   src/ops/vliw/vliw_dag.cpp
   src/ops/vliw/gaudi2_vliw_math.cpp
   src/ops/vliw/codegen_vliw_backend.cpp
@@ -124,7 +124,7 @@ if(GAUDIRT_BUILD_DEVICE)
     src/mme_desc.cpp
     src/graph.cpp
     src/hw/sync_pool.cpp
-    src/ops/vliw/vliw_program.cpp
+    src/hw/vliw/vliw_program.cpp
     src/comm/hbl_transport.cpp
     src/comm/comm.cpp
   )
@@ -266,6 +266,7 @@ if(GAUDIRT_BUILD_DEVICE)
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/tpc_transpose_u8_common.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_n128_mac.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_mxfp4.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/moe/tpc_moe_splitk.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/conv1d/causal_conv1d_common.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/linear_attn/tpc_delta_common.h"
   )

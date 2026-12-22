@@ -589,23 +589,16 @@ const TpcKernel& KernelCache::compile_or_get_vliw(
 }
 
 const TpcKernel& KernelCache::compile_or_get_codegen(const CodegenKernelSpec& spec) {
-  const char* env_be = std::getenv("GAUDIRT_CODEGEN_BACKEND");
-  const bool force_clang = (env_be != nullptr && std::string_view(env_be) == "tpc-clang");
-  if (force_clang) {
-    return compile_or_get(spec.name + "_" + spec.canonical_hash, spec.source);
-  }
   if (spec.ir.outputs.size() != spec.num_outputs) {
     throw std::invalid_argument(
         "KernelCache::compile_or_get_codegen: incomplete CodegenKernelSpec IR "
         "(ir.outputs.size()=" + std::to_string(spec.ir.outputs.size()) +
-        " != num_outputs=" + std::to_string(spec.num_outputs) +
-        "; silent tpc-clang fallback is disabled; set GAUDIRT_CODEGEN_BACKEND=tpc-clang explicitly)");
+        " != num_outputs=" + std::to_string(spec.num_outputs) + ")");
   }
-  if (spec.num_srfs > 20u) {
+  if (spec.num_srfs > kCodegenMaxDirectVliwSrfs) {
     throw std::invalid_argument(
         "KernelCache::compile_or_get_codegen: num_srfs=" + std::to_string(spec.num_srfs) +
-        " exceeds native VLIW JIT limit of 20 "
-        "(silent tpc-clang fallback is disabled; set GAUDIRT_CODEGEN_BACKEND=tpc-clang explicitly)");
+        " exceeds native VLIW JIT limit of " + std::to_string(kCodegenMaxDirectVliwSrfs));
   }
   return compile_or_get_vliw(
       spec.canonical_hash,

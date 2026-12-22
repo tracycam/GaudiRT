@@ -627,15 +627,6 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
 
         uint64 nlo = lo_u, nhi = hi_u;
         int64 ngt = gt_hi_cnt;
-        #define UPD_TOPK_PIVOT(TK, MK) \
-          do { \
-            int64 _ge = v_i32_sel_geq_i32_b((TK), eff_top_k, 1, 0); \
-            nlo = v_u32_sel_eq_i32_b(_ge, 1, (MK), nlo); \
-            nhi = v_u32_sel_eq_i32_b(_ge, 0, (MK) - 1u, nhi); \
-            ngt = v_i32_sel_eq_i32_b(_ge, 0, (TK), ngt); \
-          } while (0)
-        // Walk from highest to lowest for nhi/ngt, lowest to highest for nlo:
-        // Wait: walk 7 down to 1 cleanly:
         int64 ge7 = v_i32_sel_geq_i32_b(t7, eff_top_k, 1, 0);
         int64 ge6 = v_i32_sel_geq_i32_b(t6, eff_top_k, 1, 0);
         int64 ge5 = v_i32_sel_geq_i32_b(t5, eff_top_k, 1, 0);
@@ -643,7 +634,6 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         int64 ge3 = v_i32_sel_geq_i32_b(t3, eff_top_k, 1, 0);
         int64 ge2 = v_i32_sel_geq_i32_b(t2, eff_top_k, 1, 0);
         int64 ge1 = v_i32_sel_geq_i32_b(t1, eff_top_k, 1, 0);
-        #undef UPD_TOPK_PIVOT
 
         nlo = v_u32_sel_eq_i32_b(ge7, 1, m7,
                 v_u32_sel_eq_i32_b(ge6, 1, m6,

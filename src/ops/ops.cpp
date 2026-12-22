@@ -3619,29 +3619,6 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
              lp);
 }
 
-void kv_gather_3d(Stream& stream, KernelCache& cache,
-                  AddrRef pool, AddrRef indices, AddrRef out,
-                  uint32_t head_dim, uint32_t capacity,
-                  uint32_t kv_len, uint32_t batch) {
-  if (head_dim != 64u && head_dim != 128u && head_dim != 256u) {
-    throw std::invalid_argument("kv_gather_3d: head_dim must be 64, 128, or 256");
-  }
-  check_tpc_dim_i32(capacity, "kv_gather_3d", "capacity");
-  check_tpc_dim_i32(kv_len, "kv_gather_3d", "kv_len");
-  check_tpc_dim_i32(batch, "kv_gather_3d", "batch");
-  if ((kv_len % 64u) != 0u) {
-    throw std::invalid_argument("kv_gather_3d: kv_len must be a multiple of 64");
-  }
-  const TpcKernel& kern = cache.load_aot("attention/kv_gather_3d_bf16");
-  TpcLaunchParams lp = make_2d_tile_launch(kv_len / 64u, batch);
-  stream.tpc(kern,
-             {TensorDesc::read(pool, DType::BF16, {head_dim, capacity})
-                  .with_accessed_bytes(static_cast<uint64_t>(batch) * kv_len * head_dim * 2ull),
-              TensorDesc::read(indices, DType::INT32, {kv_len, batch}),
-              TensorDesc::write(out, DType::BF16, {head_dim, kv_len, batch})},
-             lp);
-}
-
 static void emit_argmax(Stream& stream, KernelCache& cache,
             AddrRef logits, AddrRef workspace, AddrRef out_indices,
             uint32_t rows, uint32_t cols, DType dtype,
@@ -4946,12 +4923,6 @@ void transpose_batched(Stream& stream, KernelCache& cache,
              lp);
 }
 
-void transpose_u8_batched(Stream& stream, KernelCache& cache,
-                          AddrRef src, AddrRef dst,
-                          uint32_t batch, uint32_t rows, uint32_t cols) {
-  transpose_batched(stream, cache, src, dst, batch, rows, cols, 1u);
-}
-
 void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
                            AddrRef w_nk, AddrRef w_kn,
                            uint32_t batch, uint32_t N, uint32_t K,
@@ -5026,7 +4997,7 @@ void repack_mxfp4_nk_to_kn(Stream& stream, KernelCache& cache,
                {TensorDesc::read(w_nk, DType::UINT8, {half_k, N, batch}),
                 TensorDesc::write(w_kn, DType::UINT8, {half_n, K, batch})},
                lp_w);
-    transpose_u8_batched(stream, cache, s_nk, s_kn, batch, N, k_blocks);
+    transpose_batched(stream, cache, s_nk, s_kn, batch, N, k_blocks, 1u);
   });
 }
 

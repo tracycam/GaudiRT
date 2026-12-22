@@ -2,7 +2,7 @@
 #include "indexing_vliw.hpp"
 #include "gaudi2_vliw_math.hpp"
 #include "vliw_dag.hpp"
-#include "vliw_program.hpp"
+#include "../../hw/vliw/vliw_program.hpp"
 
 #include <cstdint>
 #include <stdexcept>

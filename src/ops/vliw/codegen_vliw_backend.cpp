@@ -2,7 +2,7 @@
 #include "gaudirt/ops/codegen.hpp"
 #include "gaudi2_vliw_math.hpp"
 #include "vliw_dag.hpp"
-#include "vliw_program.hpp"
+#include "../../hw/vliw/vliw_program.hpp"
 
 #include <algorithm>
 #include <array>

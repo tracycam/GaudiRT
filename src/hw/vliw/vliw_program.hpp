@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace gaudirt::ops::vliw {
+namespace gaudirt::hw::vliw {
 
 // =============================================================================
 // Gaudi2VliwAsm Layer 1: Latency-Aware 4-Slot VLIW Scheduler + VRF/VLM Pool
@@ -445,4 +445,4 @@ class ScopedVReg {
   bool owned_ = false;
 };
 
-}  // namespace gaudirt::ops::vliw
+}  // namespace gaudirt::hw::vliw

@@ -598,12 +598,7 @@ void transpose_batched(Stream& stream, KernelCache& cache,
                        uint32_t batch, uint32_t rows, uint32_t cols,
                        uint32_t elem_bytes);
 
-// General 3D batched 1-byte last-2-dim transpose (convenience wrapper over `transpose_batched(..., 1)`):
-//   src : [batch, rows, cols] UINT8  (FCD-first {cols, rows, batch})
-//   dst : [batch, cols, rows] UINT8  (FCD-first {rows, cols, batch}; must not alias src)
-void transpose_u8_batched(Stream& stream, KernelCache& cache,
-                          AddrRef src, AddrRef dst,
-                          uint32_t batch, uint32_t rows, uint32_t cols);
+// General 3D batched last-2-dim transpose (1/2/4/8/16-byte elements) -> see `transpose_batched`.
 
 // Pure on-device OCP MXFP4 weight + UE8M0 scale repacking (NK -> canonical KN, zero D2H/H2D):
 //   w_nk : [batch, N, K/2] UINT8 (lo=even k, hi=odd k; N and K must be even >= 2)
@@ -982,14 +977,7 @@ void kv_store_inplace(Stream& stream, KernelCache& cache,
                       AddrRef k_scale_cache = AddrRef{},
                       AddrRef v_scale_cache = AddrRef{});
 
-// 3D Head-major KV gather: pool[capacity, head_dim] + indices[batch, kv_len] -> out[batch, kv_len, head_dim].
-// `kv_len` must be a multiple of 64; `head_dim` in {64, 128, 256}.
-void kv_gather_3d(Stream& stream, KernelCache& cache,
-                  AddrRef pool, AddrRef indices, AddrRef out,
-                  uint32_t head_dim, uint32_t capacity,
-                  uint32_t kv_len, uint32_t batch);
-
-// Two-stage exact Argmax (PyTorch first-tie and first-NaN semantics).
+// Two-stage exact Argmax (first-tie and first-NaN semantics).
 // `workspace` must hold at least `argmax_workspace_bytes(rows, cols)` bytes.
 void argmax(Stream& stream, KernelCache& cache,
             AddrRef logits, AddrRef workspace, AddrRef out_indices,

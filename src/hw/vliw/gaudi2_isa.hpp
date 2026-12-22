@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace gaudirt::ops::vliw {
+namespace gaudirt::hw::vliw {
 
 // =============================================================================
 // Gaudi2 (HL-225) 256-bit Uncompressed 4-Slot VLIW ISA Encoder (Pure Host)
@@ -1391,4 +1391,4 @@ inline StoreSlot st_set_indx_imm(IReg dst, uint8_t mask, uint32_t imm,
 
 }  // namespace make
 
-}  // namespace gaudirt::ops::vliw
+}  // namespace gaudirt::hw::vliw

@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "gaudirt/types.hpp"
-#include "ops/vliw/vliw_program.hpp"
+#include "hw/vliw/vliw_program.hpp"
 
 namespace gaudirt::detail {
 
@@ -28,7 +28,7 @@ inline constexpr uint32_t peer_slot_for(uint32_t dst_rank, uint32_t src_rank) no
 // before rounding once to BF16 -> 0-bit diff across all ranks, Eager vs Graph, and runs.
 inline std::vector<uint8_t> emit_comm_inbox_reduce_bf16_vliw(
     uint32_t world_size, uint32_t rank, bool inplace) {
-  using namespace gaudirt::ops::vliw;
+  using namespace gaudirt::hw::vliw;
   if (world_size < 2u || world_size > 8u || rank >= world_size) {
     throw std::invalid_argument("emit_comm_inbox_reduce_bf16_vliw: invalid rank/world_size");
   }
@@ -112,7 +112,7 @@ inline std::vector<uint8_t> emit_comm_inbox_reduce_bf16_vliw(
 // Accumulates strictly in ascending rank order 0, 1, ..., world_size - 1 inside FP32 VRF
 // -> bit-identical across all ranks, runs, Eager, GraphExec, and PatchSlot replays.
 inline std::vector<uint8_t> emit_comm_reduce_2d_vliw(DType dt, uint32_t world_size) {
-  using namespace gaudirt::ops::vliw;
+  using namespace gaudirt::hw::vliw;
   if (world_size < 2u || world_size > 8u) {
     throw std::invalid_argument("emit_comm_reduce_2d_vliw: world_size must be in [2, 8]");
   }

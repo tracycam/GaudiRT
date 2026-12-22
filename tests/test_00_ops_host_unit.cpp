@@ -36,10 +36,10 @@
 #include "streaming_plan.hpp"
 #include "fp8_linear_plan.hpp"
 #include "quantized_gather_plan.hpp"
-#include "vliw/gaudi2_isa.hpp"
+#include "hw/vliw/gaudi2_isa.hpp"
 #include "vliw/indexing_vliw.hpp"
 #include "vliw/vliw_dag.hpp"
-#include "vliw/vliw_program.hpp"
+#include "hw/vliw/vliw_program.hpp"
 
 // Pure-host stubs for Device / Buffer / TpcKernel so this unit test exercises
 // the real KernelCache::compile_or_get() & run_process_io() without hl-thunk/SCAL.
@@ -182,20 +182,15 @@ void test_pointwise_codegen() {
 
   CHECK(s1.canonical_hash == s2.canonical_hash, "SwiGLU hash deterministic");
   CHECK(s1.canonical_hash != s3.canonical_hash, "DType change alters canonical hash");
-  CHECK(s1.source == s2.source, "SwiGLU emitted TPC-C deterministic");
   CHECK(s1.num_inputs == 1u && s1.num_outputs == 1u && s1.num_srfs == 0u,
         "SplitHalf pair uses 1 tensor descriptor");
-  CHECK(s1.source.find("#include \"tpc_math_safe.h\"") != std::string::npos,
-        "Includes 0-LUT tpc_math_safe.h");
-  CHECK(s1.source.find("_cg_sqrt_f32") == std::string::npos &&
-            s1.source.find("_cg_rcp_f32") == std::string::npos,
-        "No parallel private math helpers in preamble");
-  CHECK(s1.source.find("v_f32_exp") == std::string::npos,
-        "Must never emit SFU LUT exp");
-  CHECK(s1.source.find("SW_LINEAR") == std::string::npos,
-        "Pure-BF16 PointwiseBuilder omits unnecessary SW_LINEAR shuffles");
-  CHECK(s3.source.find("SW_LINEAR") == std::string::npos,
-        "Pure-FP16 PointwiseBuilder omits unnecessary SW_LINEAR shuffles");
+  const auto b1 = compile_codegen_vliw(s1);
+  const auto b2 = compile_codegen_vliw(s2);
+  const auto b3 = compile_codegen_vliw(s3);
+  CHECK(!b1.empty() && b1 == b2 && (b1.size() % 32u) == 0u,
+        "SwiGLU direct VLIW emission is deterministic and 32B-aligned");
+  CHECK(!b3.empty() && b3 != b1 && (b3.size() % 32u) == 0u,
+        "FP16 SwiGLU direct VLIW emission compiles cleanly");
 
   // Single-source sqrt, rcp, cast(BF16), and single-rounding FP8_143 store
   PointwiseBuilder ep("epilogue_fp8");
@@ -208,27 +203,20 @@ void test_pointwise_codegen() {
   const auto ep_spec = ep.build();
   CHECK(ep_spec.num_inputs == 3u && ep_spec.num_outputs == 1u && ep_spec.num_srfs == 1u,
         "Epilogue tensor/SRF counts");
-  CHECK(ep_spec.source.find("tpc_sqrt_f32_safe") != std::string::npos,
-        "Uses canonical IEEE tpc_sqrt_f32_safe");
-  CHECK(ep_spec.source.find("tpc_rcp_f32_safe") != std::string::npos,
-        "Uses canonical NaN-preserving tpc_rcp_f32_safe");
-  CHECK(ep_spec.source.find("tpc_round_f32_to_e4m3") != std::string::npos,
-        "Uses single-rounding E4M3 writeback (zero FP32->BF16->E4M3 double rounding)");
-  CHECK(ep_spec.source.find("s_i32_min(128, cols - c) - 1") != std::string::npos,
-        "FP8 store bounds-checks partial tail");
-  CHECK(ep_spec.source.find("convert_float128_to_bfloat128((float128){v") != std::string::npos &&
-            ep_spec.source.find("}, SW_RHNE), 0);") != std::string::npos,
-        "CastBf16 omits SW_LINEAR on exact-inverse round-trip");
+  const auto ep_bin = compile_codegen_vliw(ep_spec);
+  CHECK(!ep_bin.empty() && (ep_bin.size() % 32u) == 0u,
+        "Mixed FP32/RowVec/ColVec/CastBf16/FP8_143 epilogue compiles via direct VLIW");
 
-  // Mixed FP32 + BF16 MUST retain SW_LINEAR on BF16 loads/stores to align lanes with linear FP32.
+  // Mixed FP32 + BF16 compiles cleanly via direct VLIW.
   {
     PointwiseBuilder mix("mixed_f32_bf16");
     Val a = mix.input(DType::BF16, Broadcast::Full2D);
     Val b = mix.input(DType::FP32, Broadcast::ColVec);
     mix.output(mix.mul(a, b), DType::BF16);
     const auto mspec = mix.build();
-    CHECK(mspec.source.find("SW_LINEAR") != std::string::npos,
-          "Mixed BF16+FP32 PointwiseBuilder retains SW_LINEAR for lane alignment");
+    const auto mbin = compile_codegen_vliw(mspec);
+    CHECK(!mbin.empty() && (mbin.size() % 32u) == 0u,
+          "Mixed BF16+FP32 PointwiseBuilder compiles via direct VLIW");
   }
 
   // Cross-Builder Val handle safety & default Val{} rejection!
@@ -271,9 +259,9 @@ void test_pointwise_codegen() {
         "Reject > 16 TPC tensors");
   CHECK(expect_throws([] {
           PointwiseBuilder b("too_many_srfs");
-          for (int i = 0; i < 33; ++i) (void)b.scalar_f32();
+          for (uint32_t i = 0; i <= kCodegenMaxDirectVliwSrfs; ++i) (void)b.scalar_f32();
         }),
-        "Reject > 32 TPC SRFs");
+        "Reject > kCodegenMaxDirectVliwSrfs (20) direct-VLIW SRFs");
 }
 
 void test_row_reduce_codegen() {
@@ -289,16 +277,9 @@ void test_row_reduce_codegen() {
   f.output_2d(sum_bf, DType::BF16);
   f.output_2d(f.mul(f.mul(sum_bf, inv), g), DType::BF16);
   const auto fspec = f.build();
-  CHECK(fspec.source.find("convert_float128_to_bfloat128") != std::string::npos,
-        "RowReduce cast(BF16) emits explicit BF16 rounding before reduction");
-  CHECK(fspec.source.find("v_f32_reduce_nolut_add") != std::string::npos &&
-            fspec.source.find("_cg_reduce_add") == std::string::npos,
-        "RowReduce uses built-in 0-LUT v_f32_reduce_nolut_add");
-  CHECK(fspec.source.find("SW_LINEAR") == std::string::npos,
-        "Pure-BF16 RowReduceBuilder omits SW_LINEAR");
-  CHECK(fspec.source.find("(lanes << 1) + c") != std::string::npos &&
-            fspec.source.find("(lanes << 1) + (c + 1)") != std::string::npos,
-        "Pure-BF16 RowReduceBuilder uses exact interleaved tail masks");
+  const auto fbin = compile_codegen_vliw(fspec);
+  CHECK(!fbin.empty() && (fbin.size() % 32u) == 0u,
+        "RowReduce cast(BF16) + 2-output compiles via direct VLIW");
 
   // 2-stage: Fused RMSNorm + FP8 Row Quantize
   RowReduceBuilder b("rms_fp8");
@@ -314,12 +295,9 @@ void test_row_reduce_codegen() {
   b.output_2d(q, DType::FP8_143);
   b.output_row_scalar(scale, DType::FP32);
   const auto spec = b.build();
-  CHECK(spec.source.find("v_f32_reduce_nolut_max") != std::string::npos &&
-            spec.source.find("tpc_round_f32_to_e4m3") != std::string::npos,
-        "2-stage RowReduce emits built-in 0-LUT max + single-rounding E4M3");
-  CHECK(spec.source.find("SW_LINEAR") != std::string::npos &&
-            spec.source.find("lanes + (c + 64)") != std::string::npos,
-        "Mixed BF16->FP8 RowReduceBuilder retains SW_LINEAR and linear tail masks");
+  const auto rbin = compile_codegen_vliw(spec);
+  CHECK(!rbin.empty() && (rbin.size() % 32u) == 0u,
+        "2-stage RowReduce RMSNorm+FP8 compiles via direct VLIW");
 
   // Cross-builder Val rejection in RowReduceBuilder
   CHECK(expect_throws([] {
@@ -1510,9 +1488,9 @@ void test_delta_rule_plan() {
           "Fixed vs patched defer aliasing to L0 launch-time guard");
   }
 
-  // 7. PointwiseBuilder::softplus emits single-source 0-LUT tpc_softplus_f32_safe.
+  // 7. PointwiseBuilder::softplus compiles via direct 0-LUT VLIW backend.
   {
-    PointwiseBuilder pb("test_gdn_gates");
+    PointwiseBuilder pb("test_delta_gates");
     Val a = pb.input(DType::FP32, Broadcast::Full2D);
     Val b = pb.input(DType::FP32, Broadcast::Full2D);
     Val alog = pb.input(DType::BF16, Broadcast::ColVec);
@@ -1520,10 +1498,10 @@ void test_delta_rule_plan() {
     pb.output(pb.mul(pb.neg(pb.exp(alog)), pb.softplus(pb.add(a, dtb))), DType::FP32);
     pb.output(pb.sigmoid(b), DType::FP32);
     const auto spec = pb.build();
+    const auto bin = compile_codegen_vliw(spec);
     CHECK(spec.num_inputs == 4u && spec.num_outputs == 2u &&
-              spec.source.find("tpc_softplus_f32_safe") != std::string::npos &&
-              spec.source.find("tpc_sigmoid_f32_safe") != std::string::npos,
-          "PointwiseBuilder::softplus emits 0-LUT GDN gate kernel");
+              !bin.empty() && (bin.size() % 32u) == 0u,
+          "PointwiseBuilder::softplus compiles 0-LUT gate kernel via direct VLIW");
   }
 }
 

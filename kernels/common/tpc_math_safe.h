@@ -551,23 +551,4 @@ static inline float64 tpc_sincos_f32_safe(float64 x, int is_cos) {
 static inline float64 tpc_sin_f32_safe(float64 x) { return tpc_sincos_f32_safe(x, 0); }
 static inline float64 tpc_cos_f32_safe(float64 x) { return tpc_sincos_f32_safe(x, 1); }
 
-// Pure-SPU scalar Cody-Waite + 6-degree Estrin exp_f32 (0 LUTs, 0 VRF usage).
-static inline float tpc_scalar_exp_f32_safe(float x) {
-  if (x != x) return x;
-  float xc = s_f32_max(s_f32_min(x, 88.37626266f), -103.97207708f);
-  int ni = s_convert_f32_to_i32(xc * 1.4426950408889634f, SW_RHNE);
-  float nf = s_convert_i32_to_f32(ni, SW_RHNE);
-  float r = xc - nf * 0.693145751953125f - nf * 1.428606765330187e-6f;
-  float r2 = r * r, r4 = r2 * r2;
-  float p = (1.0f + r) + r2 * (0.5f + 0.1666666716337204f * r) +
-            r4 * (0.0416666679084301f + (0.008333333767950535f + 0.0013888889225199819f * r) * r);
-  union {
-    float f;
-    int i;
-  } u;
-  u.f = p;
-  u.i += (ni << 23);
-  return (x < -103.27893f) ? 0.0f : u.f;
-}
-
 #endif

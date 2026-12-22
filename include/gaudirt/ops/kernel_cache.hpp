@@ -80,8 +80,7 @@ class KernelCache {
       const std::vector<std::string>& extra_flags = {});
 
   // Compile (or fetch cached) a CodegenKernelSpec using the in-memory direct
-  // VLIW machine-code backend (zero tpc-clang subprocess, zero disk I/O).
-  // Set env `GAUDIRT_CODEGEN_BACKEND=tpc-clang` to route through `compile_or_get()`.
+  // VLIW machine-code backend (zero subprocesses, zero disk I/O).
   const TpcKernel& compile_or_get_codegen(const CodegenKernelSpec& spec);
 
   // Compile (or fetch cached) a pure in-memory Gaudi2 VLIW machine-code kernel

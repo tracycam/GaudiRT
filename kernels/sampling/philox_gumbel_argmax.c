@@ -118,21 +118,6 @@ static inline float64 pg_apply_gumbel(float64 val, uint64 bits, float temp, floa
   return scaled - tpc_log_f32_safe(exp_noise);
 }
 
-static inline float64 pg_round_step(float64 v, int step_is_bf16) {
-  if (!step_is_bf16) return v;
-  const bfloat128 b = convert_float128_to_bfloat128((float128){v, (float64)0.0f}, SW_LINEAR | SW_RHNE);
-  return convert_bfloat128_to_float128(b, SW_LINEAR).v1;
-}
-
-static inline float64 pg_load_vec64(tensor t, int c0, int r, int is_bf16) {
-  if (is_bf16) {
-    return convert_bfloat128_to_float128(
-               v_bf16_ld_tnsr_b((int5){c0, r, 0, 0, 0}, t), SW_LINEAR)
-        .v1;
-  }
-  return v_f32_ld_tnsr_b((int5){c0, r, 0, 0, 0}, t);
-}
-
 void main(tensor base_logits, tensor bias, tensor temperatures, tensor offset_buf,
           tensor logits_out, tensor partials,
           int rows, int width, int padded, int vocab_start, int blocks_per_part,

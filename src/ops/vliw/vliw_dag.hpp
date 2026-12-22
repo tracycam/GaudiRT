@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "vliw_program.hpp"
+#include "../../hw/vliw/vliw_program.hpp"
 
 #include <array>
 #include <cstdint>
@@ -10,6 +10,8 @@
 #include <vector>
 
 namespace gaudirt::ops::vliw {
+
+using namespace gaudirt::hw::vliw;
 
 // =============================================================================
 // Gaudi2VliwAsm Layer 1b: Virtual-VRF SSA Basic-Block DAG Compiler

@@ -170,8 +170,7 @@ TensorDesc make_mxfp4_weight_desc(AddrRef w, uint32_t N, uint32_t K, uint32_t E,
 MoeWeightDescs make_moe_weight_descs(MoeQuantMode qmode,
                                      AddrRef w13, AddrRef w13_scale,
                                      AddrRef w2, AddrRef w2_scale,
-                                     uint32_t H, uint32_t I, uint32_t E,
-                                     uint32_t /*max_active_e*/ = 0u) {
+                                     uint32_t H, uint32_t I, uint32_t E) {
   const uint32_t N13 = 2u * I;
   // Dynamically routed MoE activates an unknown runtime subset of [0, E) experts; mark
   // expert weight pools DynamicUnknown so the profiler never fabricates upper-bound traffic.
@@ -334,10 +333,8 @@ void run_moe_routed_experts_in_ws(Stream& stream, KernelCache& cache,
   }
 
   // 3. 24-core cyclic Gate+Up projection + gated activation -> inter_act [P, i_pad].
-  const uint32_t max_active_e = static_cast<uint32_t>(
-      std::min<uint64_t>(E, static_cast<uint64_t>(T) * K));
   const MoeWeightDescs wd = make_moe_weight_descs(
-      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E, max_active_e);
+      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
   if (is_mxfp4) {
     const AddrRef ws_gu_f32 = ws_base + static_cast<int64_t>(lay.vpu_gu_f32_off);
     emit_mxfp4_vpu_up_act(stream, cache, plan, wd, ws_x_buf, ws_x_scale,
@@ -1061,10 +1058,8 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const TpcKernel& k_down = cache.load_aot(moe_stream_down_kernel_name(cfg.quant_mode));
   const TpcKernel& k_acc = cache.load_aot(
       cfg.out_dtype == DType::FP32 ? "moe/moe_group_acc_f32" : "moe/moe_group_acc_bf16");
-  const uint32_t max_active_e = static_cast<uint32_t>(
-      std::min<uint64_t>(E, static_cast<uint64_t>(T) * K));
   const MoeWeightDescs wd = make_moe_weight_descs(
-      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E, max_active_e);
+      cfg.quant_mode, w13, w13_scale, w2, w2_scale, H, I, E);
   if (is_mxfp4) {
     const AddrRef ws_gu_f32 = cold_base + static_cast<int64_t>(lay.vpu_gu_f32_off);
     emit_mxfp4_vpu_up_act(stream, cache, plan, wd, ws_x_buf, ws_x_scale,

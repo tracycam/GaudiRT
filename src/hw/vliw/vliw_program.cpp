@@ -5,7 +5,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace gaudirt::ops::vliw {
+namespace gaudirt::hw::vliw {
 
 namespace {
 
@@ -1576,4 +1576,4 @@ void VrfPool::check_no_temp_leaks() const {
   }
 }
 
-}  // namespace gaudirt::ops::vliw
+}  // namespace gaudirt::hw::vliw

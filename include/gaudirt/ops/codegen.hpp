@@ -17,7 +17,7 @@ inline constexpr uint32_t kCodegenMaxTensors = GRT_CODEGEN_MAX_TENSORS;
 inline constexpr uint32_t kCodegenMaxDirectVliwSrfs = GRT_CODEGEN_MAX_SRFS;
 inline constexpr uint32_t kCodegenMaxReduceStages = GRT_CODEGEN_MAX_REDUCE_STAGES;
 
-// Pure-host TPC-C Fusion Codegen for Gaudi2 24xTPC (zero Device / SCAL deps).
+// Pure-host direct-VLIW Fusion Codegen for Gaudi2 24xTPC (zero Device / SCAL deps).
 // Supports two composable vector templates in FP32 VRF (128-wide bfloat128 / 2x float64):
 //   1. PointwiseBuilder: arbitrary N-in / M-out elementwise DAG with Full2D,
 //      RowVec [rows], ColVec [cols], and SplitHalf [rows, 2*cols] broadcast.
@@ -163,12 +163,11 @@ struct CodegenIr {
 
 // Pure-host compiled specification returned by PointwiseBuilder::build() or
 // RowReduceBuilder::build(). Pass directly to KernelCache::compile_or_get_codegen()
-// (direct in-memory VLIW emission, zero tpc-clang subprocess) or compile_or_get().
+// (direct in-memory VLIW emission, zero subprocesses).
 struct CodegenKernelSpec {
   std::string name;
   CodegenKind kind = CodegenKind::Pointwise;
   std::string canonical_hash;  // SHA-256 of canonical IR + template version
-  std::string source;          // Self-contained TPC-C source code (reference / fallback)
   uint32_t num_inputs = 0;
   uint32_t num_outputs = 0;
   uint32_t num_srfs = 0;
