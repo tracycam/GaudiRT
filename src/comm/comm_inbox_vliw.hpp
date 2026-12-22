@@ -36,9 +36,9 @@ inline std::vector<uint8_t> emit_comm_inbox_reduce_bf16_vliw(
   VliwProgram p;
   constexpr SReg kSlotBase{0};   // SRF[0] = slot * (world_size - 1)
   constexpr SReg kSTmp{10};
-  constexpr SReg kSCount{11};
-  constexpr SReg kSCBegin{12};
-  constexpr SReg kSCEnd{13};
+  constexpr SReg kSTBegin{11};
+  constexpr SReg kSTEnd{12};
+  constexpr SReg kSC{13};
   constexpr SReg kSRow{14};
 
   constexpr IReg kIEnd{2};
@@ -47,24 +47,20 @@ inline std::vector<uint8_t> emit_comm_inbox_reduce_bf16_vliw(
 
   p.emit_prologue(kSTmp);
 
-  // Read `count` directly from tid 0 tensor descriptor dim 0.
-  p.ld_mmio(kSCount, tensor_dim_mmio_addr(/*tid=*/0u, /*dim=*/0u));
-
-  // Distribute 128-BF16 chunks across all TPC cores via hardware index_space [I0, I0 + I1).
+  // Distribute 128-BF16 tiles across all TPC cores via hardware index_space [I0, I0 + I1).
+  // Looping in tile indices (step=1, max <= ceil(INT32_MAX / 128)) avoids signed 32-bit overflow.
   p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
-  p.s_mov_irf_dim(kSCBegin, kIrfOffset, 0u);
-  p.s_mov_irf_dim(kSCEnd, kIEnd, 0u);
-  p.s_shl_i32_imm(kSCBegin, kSCBegin, 7u);
-  p.s_shl_i32_imm(kSCEnd, kSCEnd, 7u);
-  p.s_min_i32(kSCEnd, kSCEnd, kSCount);
+  p.s_mov_irf_dim(kSTBegin, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSTEnd, kIEnd, 0u);
 
   p.set_indx_imm(kISend, 0x1fu, 0u);
   p.set_indx_imm(kIInbox, 0x1fu, 0u);
 
-  const LoopHandle lh = p.loop_begin_rri(kSCBegin, kSCEnd, 128, LoopCmp::Lt);
-  const SReg c_reg{32};  // Depth-0 hardware loop counter S32
-  p.set_indx(kISend, 0x01u, c_reg);
-  p.set_indx(kIInbox, 0x01u, c_reg);
+  const LoopHandle lh = p.loop_begin_rri(kSTBegin, kSTEnd, 1, LoopCmp::Lt);
+  const SReg t_reg{32};  // Depth-0 hardware loop counter S32 (tile index)
+  p.s_shl_i32_imm(kSC, t_reg, 7u);
+  p.set_indx(kISend, 0x01u, kSC);
+  p.set_indx(kIInbox, 0x01u, kSC);
 
   constexpr DReg kDAcc{2};       // (V2, V3) FP32 accumulator pair
   constexpr DReg kDCur{4};       // (V4, V5) FP32 incoming pair
@@ -122,35 +118,33 @@ inline std::vector<uint8_t> emit_comm_reduce_2d_vliw(DType dt, uint32_t world_si
 
   VliwProgram p;
   constexpr SReg kSTmp{10};
-  constexpr SReg kSCount{11};
-  constexpr SReg kSCBegin{12};
-  constexpr SReg kSCEnd{13};
+  constexpr SReg kSTBegin{11};
+  constexpr SReg kSTEnd{12};
+  constexpr SReg kSC{13};
 
   constexpr IReg kIEnd{2};
   constexpr IReg kISrc{3};  // {c, r, 0, 0, 0}
   constexpr IReg kIDst{4};  // {c, 0, 0, 0, 0}
 
   p.emit_prologue(kSTmp);
-  p.ld_mmio(kSCount, tensor_dim_mmio_addr(/*tid=*/1u, /*dim=*/0u));
 
   const bool is_bf16 = (dt == DType::BF16);
   const uint32_t shift = is_bf16 ? 7u : 6u;
-  const int32_t step = is_bf16 ? 128 : 64;
 
+  // Iterate by tile index (step=1, max <= ceil(INT32_MAX / 64)) so loop counter can never
+  // overflow signed int32 even when count approaches INT32_MAX.
   p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
-  p.s_mov_irf_dim(kSCBegin, kIrfOffset, 0u);
-  p.s_mov_irf_dim(kSCEnd, kIEnd, 0u);
-  p.s_shl_i32_imm(kSCBegin, kSCBegin, shift);
-  p.s_shl_i32_imm(kSCEnd, kSCEnd, shift);
-  p.s_min_i32(kSCEnd, kSCEnd, kSCount);
+  p.s_mov_irf_dim(kSTBegin, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSTEnd, kIEnd, 0u);
 
   p.set_indx_imm(kISrc, 0x1fu, 0u);
   p.set_indx_imm(kIDst, 0x1fu, 0u);
 
-  const LoopHandle lh = p.loop_begin_rri(kSCBegin, kSCEnd, step, LoopCmp::Lt);
-  const SReg c_reg{32};
-  p.set_indx(kISrc, 0x01u, c_reg);
-  p.set_indx(kIDst, 0x01u, c_reg);
+  const LoopHandle lh = p.loop_begin_rri(kSTBegin, kSTEnd, 1, LoopCmp::Lt);
+  const SReg t_reg{32};
+  p.s_shl_i32_imm(kSC, t_reg, shift);
+  p.set_indx(kISrc, 0x01u, kSC);
+  p.set_indx(kIDst, 0x01u, kSC);
 
   if (is_bf16) {
     constexpr DReg kDAcc{2};  // (V2, V3) FP32 accumulator pair

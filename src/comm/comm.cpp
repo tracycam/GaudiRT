@@ -615,12 +615,31 @@ struct Comm::Impl {
     return flush_comm_stream_with_profiler_locked();
   }
 
+  static uint32_t compute_round_ccb_bytes(
+      const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes,
+      uint32_t ws, uint32_t self_rank) noexcept {
+    uint64_t total_wqes = 0ull;
+    for (uint32_t p = 0u; p < ws; ++p) {
+      if (p == self_rank) continue;
+      total_wqes += static_cast<uint64_t>(need_wqes[p][0]) +
+                    static_cast<uint64_t>(need_wqes[p][1]) +
+                    static_cast<uint64_t>(need_wqes[p][2]);
+    }
+    // Each WQE doorbell emits 2x LBW writes (<= 64B upper bound) plus base sync/wait cmds.
+    const uint64_t bytes = static_cast<uint64_t>(kMaxRoundCcbBytes) + total_wqes * 64ull;
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(bytes, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+  }
+
   void ensure_wqe_and_ccb_capacity_locked(
       std::unique_lock<std::mutex>& lk,
       const std::array<std::array<uint32_t, 3>, kMaxWorldSize>& need_wqes,
       void (*flush_cb)(void*) = nullptr,
       void* flush_ctx = nullptr,
-      uint32_t need_ccb_bytes = kMaxRoundCcbBytes) {
+      uint32_t need_ccb_bytes = 0u) {
+    if (need_ccb_bytes == 0u) {
+      need_ccb_bytes = compute_round_ccb_bytes(need_wqes, world_size, rank);
+    }
     const uint32_t ccb_sz = StreamInternalAccess::ccb_size(comm_stream);
     const uint32_t margin = detail::kCcbSafetyMarginBytes;
     if (static_cast<uint64_t>(need_ccb_bytes) + margin >= ccb_sz) {
@@ -963,10 +982,12 @@ struct Comm::Impl {
     size_t send_bytes = 0u, recv_bytes = 0u;
     bool allowed_inplace = false;
     if (kind == CommOpKind::AllReduce) {
-      size_t off[8]{}, len[8]{};
-      detail::split_chunks_bf16(count, world_size, off, len);
       send_bytes = checked_mul_bytes(count, eb, name);
       recv_bytes = send_bytes;
+      if (send_bytes > kSmallArMaxBytes) {
+        size_t off[8]{}, len[8]{};
+        detail::split_chunks_bf16(count, world_size, off, len);
+      }
       allowed_inplace = (send_addr == recv_addr);
     } else if (kind == CommOpKind::ReduceScatter) {
       const size_t chunk_bytes = checked_mul_bytes(count, eb, name);
@@ -1200,12 +1221,22 @@ struct Comm::Impl {
     if (op != ReduceOp::Sum) {
       throw std::invalid_argument(std::string(name) + ": supports ReduceOp::Sum only");
     }
-    if (count == 0u) return;
+    if (count == 0u) {
+      if (!stream.is_capturing() && (send.is_patched() || recv.is_patched())) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (StreamInternalAccess::is_comm_capture_attached(comm_stream) && !stream.is_capturing()) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute collective while this Comm's stream() is attached to an active capture");
+      }
+      return;
+    }
 
-    // Small BF16 AllReduce (<= 64 KiB, count >= world_size): 1-RTT Direct-Inbox already uses
-    // pure RDMA-Write (red_op=0) + 24-TPC canonical ascending-rank FP32 reduction!
+    // Small BF16 AllReduce (<= kSmallArMaxBytes, including 0 < count < world_size): 1-RTT
+    // Direct-Inbox already uses pure RDMA-Write (red_op=0) + 24-TPC canonical FP32 reduction!
     if (kind == CommOpKind::AllReduce && dtype == DType::BF16 &&
-        count >= world_size && count <= kSmallArMaxBytes / 2u) {
+        count <= kSmallArMaxBytes / 2u) {
       dispatch_public_collective(self_sp, stream, CommOpKind::AllReduce,
                                  send, recv, count, dtype, op);
       return;
@@ -2114,21 +2145,23 @@ struct Comm::Impl {
           }
         }
       }
-      if (kind == CommOpKind::ReduceScatterV && s_tot > 0u && recv_bytes == 0u &&
-          recv_addr != 0u && require_registered) {
+      if (kind == CommOpKind::ReduceScatterV && s_tot > 0u && require_registered) {
         size_t max_peer_recv = 0u;
         for (uint32_t p = 0u; p < world_size; ++p) {
           if (r_len[p] > max_peer_recv) max_peer_recv = r_len[p];
         }
         const bool inplace_rs =
-            (recv_addr == send_addr + s_off[rank] && reg_table.is_registered(send_addr, s_tot));
-        if (max_peer_recv > 0u && !inplace_rs &&
-            reg_table.try_resolve_all_peer_vas(
-                recv_addr, max_peer_recv, world_size, tmp_vas) != Lookup::Hit) {
-          throw std::invalid_argument(
-              std::string(name) +
-              ": hot-patched PatchSlot recv buffer must be registered for max peer slice "
-              "via Comm::register_buffer()");
+            (recv_addr != 0u && recv_addr == send_addr + s_off[rank] &&
+             reg_table.is_registered(send_addr, s_tot));
+        if (max_peer_recv > 0u && !inplace_rs) {
+          if (recv_addr == 0u ||
+              reg_table.try_resolve_all_peer_vas(
+                  recv_addr, max_peer_recv, world_size, tmp_vas) != Lookup::Hit) {
+            throw std::invalid_argument(
+                std::string(name) +
+                ": hot-patched PatchSlot recv buffer must be registered for max peer slice "
+                "via Comm::register_buffer()");
+          }
         }
       }
     }
@@ -2322,6 +2355,10 @@ struct Comm::Impl {
     size_t chunk_len[8]{};
     bool is_two_phase = false;
     if (kind == CommOpKind::AllReduce) {
+      const size_t total_bytes = checked_mul_bytes(count, eb, name);
+      if (total_bytes <= kSmallArMaxBytes) {
+        return;  // Direct-Inbox uses 1..3 WQEs/peer and handles 0 < count < world_size.
+      }
       size_t off[8]{};
       detail::split_chunks_bf16(count, world_size, off, chunk_len);
       is_two_phase = true;
@@ -2367,20 +2404,35 @@ struct Comm::Impl {
     if (kind == CommOpKind::Broadcast && root >= world_size) {
       throw std::invalid_argument("Comm::broadcast: root rank out of [0, world_size)");
     }
-    if (count == 0u) return;
+    if (count == 0u) {
+      if (!stream.is_capturing() && (send.is_patched() || recv.is_patched())) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      if (stream.kind() == StreamKind::Comm &&
+          StreamInternalAccess::is_comm_capture_attached(comm_stream)) {
+        throw std::logic_error(
+            std::string(name) +
+            ": cannot execute collective while this Comm's stream() is attached to an active capture");
+      }
+      return;
+    }
 
     size_t send_bytes = 0u, recv_bytes = 0u;
     size_t self_src_off = 0u, self_dst_off = 0u, self_copy_bytes = 0u;
     bool is_canonical_inplace = false;
 
     if (kind == CommOpKind::AllReduce) {
-      size_t off[8]{}, len[8]{};
-      detail::split_chunks_bf16(count, world_size, off, len);
       send_bytes = checked_mul_bytes(count, eb, name);
       recv_bytes = send_bytes;
-      self_src_off = off[rank];
-      self_dst_off = off[rank];
-      self_copy_bytes = len[rank];
+      const bool use_small_inbox =
+          (stream.kind() == StreamKind::Compute && send_bytes <= kSmallArMaxBytes);
+      if (!use_small_inbox) {
+        size_t off[8]{}, len[8]{};
+        detail::split_chunks_bf16(count, world_size, off, len);
+        self_src_off = off[rank];
+        self_dst_off = off[rank];
+        self_copy_bytes = len[rank];
+      }
       is_canonical_inplace = same_addr_ref(send, recv);
     } else if (kind == CommOpKind::ReduceScatter) {
       const size_t chunk_bytes = checked_mul_bytes(count, eb, name);
@@ -3066,7 +3118,12 @@ struct Comm::Impl {
     if (dtype != DType::BF16 || op != ReduceOp::Sum) {
       throw std::invalid_argument(std::string(name) + ": supports DType::BF16 ReduceOp::Sum only");
     }
-    if (count == 0u) return Event{};
+    if (count == 0u) {
+      if (!compute_stream.is_capturing() && (send.is_patched() || recv.is_patched())) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      return Event{};
+    }
 
     const size_t send_bytes = checked_mul_bytes(count, 2u, name);
     // Explicit async Fork-Join NEVER silently downgrades <= kSmallArMaxBytes to synchronous
@@ -3162,7 +3219,12 @@ struct Comm::Impl {
     if (root >= world_size) {
       throw std::invalid_argument("Comm::broadcast_async: root rank out of [0, world_size)");
     }
-    if (total_bytes == 0u) return Event{};
+    if (total_bytes == 0u) {
+      if (!compute_stream.is_capturing() && buf.is_patched()) {
+        throw std::invalid_argument("Cannot use PatchSlot in Eager mode; use begin_capture()");
+      }
+      return Event{};
+    }
 
     validate_static_wqe_budget(CommOpKind::Broadcast, total_bytes, DType::UINT8, root);
     const uint64_t comm_att_gid = StreamInternalAccess::comm_attached_graph_id(comm_stream);
@@ -3369,27 +3431,45 @@ struct Comm::Impl {
 
   bool try_acquire_free_p2p_slot(bool is_send, size_t& out_slot) {
     // Non-blocking acquisition from the strictly disjoint Send (TX-ACK) or Recv (RX-done)
-    // hardware SOB pool. Never blocks `p2p_thread` inside `wait_target()` so other messages
-    // always continue progressing.
+    // hardware SOB pool. Snapshots {busy, targets} under `p2p_mu`, polls hardware targets
+    // under `comm_mu` (never nesting locks), and CAS-verifies `targets[s]` did not change
+    // before claiming `busy[s]`.
     auto& busy = is_send ? p2p_send_slot_busy : p2p_recv_slot_busy;
     auto& targets = is_send ? inflight_p2p_send_target : inflight_p2p_recv_target;
     auto& rr = is_send ? p2p_send_slot_rr : p2p_recv_slot_rr;
 
-    // First snapshot which slots' previous HW target has already retired on `comm_stream`.
-    std::array<uint8_t, kNumP2pSlots> hw_ready{};
+    std::array<bool, kNumP2pSlots> snap_busy{};
+    std::array<uint64_t, kNumP2pSlots> snap_targets{};
     {
+      std::lock_guard<std::mutex> lk(p2p_mu);
+      snap_busy = busy;
+      snap_targets = targets;
+    }
+
+    std::array<uint8_t, kNumP2pSlots> hw_ready{};
+    bool need_poll = false;
+    for (size_t s = 0u; s < kNumP2pSlots; ++s) {
+      if (snap_busy[s]) continue;
+      if (snap_targets[s] == 0u) {
+        hw_ready[s] = 1u;
+      } else {
+        need_poll = true;
+      }
+    }
+    if (need_poll) {
       std::lock_guard<std::mutex> clk(comm_mu);
       for (size_t s = 0u; s < kNumP2pSlots; ++s) {
-        const uint64_t t = targets[s];
-        if (t == 0u || StreamInternalAccess::poll_target(comm_stream, t)) {
+        if (!snap_busy[s] && snap_targets[s] != 0u &&
+            StreamInternalAccess::poll_target(comm_stream, snap_targets[s])) {
           hw_ready[s] = 1u;
         }
       }
     }
+
     std::lock_guard<std::mutex> lk(p2p_mu);
     for (size_t i = 0u; i < kNumP2pSlots; ++i) {
       const size_t s = static_cast<size_t>((rr + i) % kNumP2pSlots);
-      if (!busy[s] && hw_ready[s] != 0u) {
+      if (!busy[s] && hw_ready[s] != 0u && targets[s] == snap_targets[s]) {
         busy[s] = true;
         ++rr;
         out_slot = s;
@@ -3399,11 +3479,14 @@ struct Comm::Impl {
     return false;
   }
 
-  void release_p2p_slot_locked(const std::shared_ptr<PendingP2pState>& b) {
+  void release_p2p_slot_locked(const std::shared_ptr<PendingP2pState>& b,
+                               uint64_t hw_target = 0u) {
     if (!b->has_slot) return;
     if (b->slot_is_send) {
+      if (hw_target != 0u) inflight_p2p_send_target[b->slot] = hw_target;
       p2p_send_slot_busy[b->slot] = false;
     } else {
+      if (hw_target != 0u) inflight_p2p_recv_target[b->slot] = hw_target;
       p2p_recv_slot_busy[b->slot] = false;
     }
     b->has_slot = false;
@@ -3414,23 +3497,22 @@ struct Comm::Impl {
       std::lock_guard<std::mutex> lk(p2p_mu);
       for (auto& s : b->rem_sends) {
         if (s.matched) {
+          // Only release our local claim; never clobber the peer's SHM slot on failure.
           p2p_peer_recv_claimed[s.peer][s.peer_slot_idx] = 0u;
-          shm_page->p2p_recv[rank][s.peer][s.peer_slot_idx].state.store(
-              0u, std::memory_order_release);
           s.matched = false;
+        } else if (s.my_seq != 0u) {
+          shm_page->p2p_send[rank][s.peer][s.my_slot_idx].state.store(
+              0u, std::memory_order_release);
         }
-        shm_page->p2p_send[rank][s.peer][s.my_slot_idx].state.store(
-            0u, std::memory_order_release);
       }
       for (auto& r : b->rem_recvs) {
         if (r.matched) {
           p2p_peer_send_claimed[r.peer][r.peer_slot_idx] = 0u;
-          shm_page->p2p_send[r.peer][rank][r.peer_slot_idx].state.store(
-              0u, std::memory_order_release);
           r.matched = false;
+        } else if (r.my_seq != 0u) {
+          shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].state.store(
+              0u, std::memory_order_release);
         }
-        shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].state.store(
-            0u, std::memory_order_release);
       }
       release_p2p_slot_locked(b);
     }
@@ -3637,7 +3719,8 @@ struct Comm::Impl {
         if (sob == 0u) return false;
         s.peer_done_sob = sob;
       }
-      if (b->ev_fork.valid() && !b->ev_fork.is_complete()) return false;
+      // Hardware Compute -> Comm LongSO wait runs on comm_stream before RDMA-WRITE doorbells
+      // (zero CPU polling of ev_fork on the Send path!).
       if (s.bytes > 0u && !b->has_slot) {
         size_t slot = 0u;
         if (!try_acquire_free_p2p_slot(/*is_send=*/true, slot)) return false;
@@ -3672,6 +3755,7 @@ struct Comm::Impl {
 
     // Emit RDMA WQEs (Send) or GP SOB wait (Recv) on comm_stream under `comm_mu`.
     Event ev_join{};
+    uint64_t submitted_hw_target = 0u;
     try {
       if (b->exp_done > 0u) {
         std::unique_lock<std::mutex> clk(comm_mu);
@@ -3689,7 +3773,16 @@ struct Comm::Impl {
         }
         CommEnqueueGuard enq_guard(comm_stream);
 
-        emit_comm_wait_frontier(/*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
+        if (!b->rem_sends.empty() && b->ev_fork.valid()) {
+          const detail::LongSoRef fork_lso = StreamInternalAccess::event_long_so(b->ev_fork);
+          if (fork_lso.valid()) {
+            emit_comm_wait_frontier(&fork_lso, 1u);
+          } else {
+            emit_comm_wait_frontier(nullptr, 0u);
+          }
+        } else {
+          emit_comm_wait_frontier(/*wait_refs=*/nullptr, /*num_wait_refs=*/0u);
+        }
 
         const uint32_t round_pi_start = StreamInternalAccess::ccb_pi(comm_stream);
         std::vector<PendingDb> dbs_data;
@@ -3754,11 +3847,7 @@ struct Comm::Impl {
         }
         inflight_rounds.push_back(RoundRecord{target, round_pi_start, posted_wqes});
         enq_guard.committed = true;
-        if (b->slot_is_send) {
-          inflight_p2p_send_target[b->slot] = target;
-        } else {
-          inflight_p2p_recv_target[b->slot] = target;
-        }
+        submitted_hw_target = target;
         stats.num_collectives += 1u;
         StreamInternalAccess::note_comm_stream_bytes(comm_stream, b->total_tx_bytes);
         ev_join = StreamInternalAccess::record_no_flush(comm_stream);
@@ -3776,7 +3865,7 @@ struct Comm::Impl {
 
     if (b->has_slot) {
       std::lock_guard<std::mutex> lk(p2p_mu);
-      release_p2p_slot_locked(b);
+      release_p2p_slot_locked(b, submitted_hw_target);
     }
     {
       std::lock_guard<std::mutex> blk(b->mu);
@@ -3788,8 +3877,9 @@ struct Comm::Impl {
   }
 
   void run_p2p_progress_loop() {
+    std::vector<std::shared_ptr<PendingP2pState>> snap;
     while (true) {
-      std::vector<std::shared_ptr<PendingP2pState>> snap;
+      snap.clear();
       {
         std::unique_lock<std::mutex> lk(p2p_mu);
         p2p_cv.wait(lk, [&]() { return p2p_stop || !pending_p2p_batches.empty(); });
@@ -3855,6 +3945,9 @@ struct Comm::Impl {
 
     for (size_t i = 0u; i < count; ++i) {
       const P2pOp& op = ops[i];
+      if (op.kind != P2pOpKind::Send && op.kind != P2pOpKind::Recv) {
+        throw std::invalid_argument(std::string(name) + ": invalid P2pOpKind enum value");
+      }
       if (op.peer >= world_size) {
         throw std::invalid_argument(
             std::string(name) + ": peer rank " + std::to_string(op.peer) +
@@ -3918,6 +4011,11 @@ struct Comm::Impl {
             std::to_string(s.bytes) + " vs " + std::to_string(r.bytes) +
             ") for tag=" + std::to_string(r.tag));
       }
+      if (s.bytes > 0u && s.addr != r.addr &&
+          intervals_overlap_u64(s.addr, s.bytes, r.addr, r.bytes)) {
+        throw std::invalid_argument(
+            std::string(name) + ": self-copy send and recv buffers partially overlap");
+      }
       matched_self_pairs.emplace_back(s, r);
     }
 
@@ -3978,6 +4076,7 @@ struct Comm::Impl {
     }
 
     // Execute tag-matched self-copies via Compute EDMA (after draining prior async comm).
+    bool emitted_self_edma = false;
     if (!matched_self_pairs.empty()) {
       Event comm_ev{};
       {
@@ -3990,11 +4089,18 @@ struct Comm::Impl {
           compute_stream.edma_copy(AddrRef(kv.second.addr),
                                    AddrRef(kv.first.addr),
                                    kv.first.bytes);
+          emitted_self_edma = true;
         }
       }
     }
     if (rem_sends.empty() && rem_recvs.empty()) {
-      return {};
+      if (!emitted_self_edma) {
+        return {};
+      }
+      auto self_state = std::make_shared<PendingP2pState>();
+      self_state->ev_join = compute_stream.record();
+      self_state->stage.store(PendingP2pState::Submitted, std::memory_order_release);
+      return {std::move(self_state)};
     }
 
     // Record Compute -> Comm fork event immediately on the calling thread BEFORE publishing.
@@ -4038,10 +4144,9 @@ struct Comm::Impl {
     }
 
     // Phase A (Non-blocking SHM publish with tag + monotonic FIFO seq; holds 0 hardware SOBs).
-    // Enqueue all per-message states into `pending_p2p_batches` immediately so FIFO ordering
-    // checks across same-(peer, tag) ops in the same or earlier calls are globally consistent.
+    // Never spin while holding `p2p_mu` so `p2p_thread` can always progress and free slots.
     {
-      std::lock_guard<std::mutex> lk(p2p_mu);
+      std::unique_lock<std::mutex> lk(p2p_mu);
       const auto pub_t0 = std::chrono::steady_clock::now();
       auto find_free_send_slot = [&](uint32_t peer) -> size_t {
         while (true) {
@@ -4057,7 +4162,9 @@ struct Comm::Impl {
             throw std::runtime_error(
                 "Comm::p2p_batch_async: timed out waiting for free P2P send SHM slot");
           }
+          lk.unlock();
           std::this_thread::yield();
+          lk.lock();
         }
       };
       auto find_free_recv_slot = [&](uint32_t peer) -> size_t {
@@ -4074,39 +4181,69 @@ struct Comm::Impl {
             throw std::runtime_error(
                 "Comm::p2p_batch_async: timed out waiting for free P2P recv SHM slot");
           }
+          lk.unlock();
           std::this_thread::yield();
+          lk.lock();
         }
       };
 
-      for (auto& b : states) {
-        for (auto& s : b->rem_sends) {
-          const size_t idx = find_free_send_slot(s.peer);
-          auto& desc = shm_page->p2p_send[rank][s.peer][idx];
-          desc.bytes = static_cast<uint64_t>(s.bytes);
-          desc.rtr_sob_addr.store(0u, std::memory_order_relaxed);
-          const uint64_t seq_val = ++p2p_send_seq[s.peer];
-          desc.seq = seq_val;
-          desc.tag = s.tag;
-          desc.state.store(1u, std::memory_order_release);
-          shm_page->p2p_send_pub_seq[rank][s.peer].store(seq_val, std::memory_order_release);
-          s.my_slot_idx = idx;
-          s.my_seq = seq_val;
+      size_t published_count = 0u;
+      try {
+        for (auto& b : states) {
+          for (auto& s : b->rem_sends) {
+            const size_t idx = find_free_send_slot(s.peer);
+            auto& desc = shm_page->p2p_send[rank][s.peer][idx];
+            desc.bytes = static_cast<uint64_t>(s.bytes);
+            desc.rtr_sob_addr.store(0u, std::memory_order_relaxed);
+            const uint64_t seq_val = ++p2p_send_seq[s.peer];
+            desc.seq = seq_val;
+            desc.tag = s.tag;
+            desc.state.store(1u, std::memory_order_release);
+            shm_page->p2p_send_pub_seq[rank][s.peer].store(seq_val, std::memory_order_release);
+            s.my_slot_idx = idx;
+            s.my_seq = seq_val;
+          }
+          for (auto& r : b->rem_recvs) {
+            const size_t idx = find_free_recv_slot(r.peer);
+            auto& desc = shm_page->p2p_recv[r.peer][rank][idx];
+            desc.recv_va = r.rva;
+            desc.bytes = static_cast<uint64_t>(r.bytes);
+            desc.done_sob_addr.store(0u, std::memory_order_relaxed);
+            const uint64_t seq_val = ++p2p_recv_seq[r.peer];
+            desc.seq = seq_val;
+            desc.tag = r.tag;
+            desc.state.store(1u, std::memory_order_release);
+            shm_page->p2p_recv_pub_seq[r.peer][rank].store(seq_val, std::memory_order_release);
+            r.my_slot_idx = idx;
+            r.my_seq = seq_val;
+          }
+          pending_p2p_batches.push_back(b);
+          ++published_count;
         }
-        for (auto& r : b->rem_recvs) {
-          const size_t idx = find_free_recv_slot(r.peer);
-          auto& desc = shm_page->p2p_recv[r.peer][rank][idx];
-          desc.recv_va = r.rva;
-          desc.bytes = static_cast<uint64_t>(r.bytes);
-          desc.done_sob_addr.store(0u, std::memory_order_relaxed);
-          const uint64_t seq_val = ++p2p_recv_seq[r.peer];
-          desc.seq = seq_val;
-          desc.tag = r.tag;
-          desc.state.store(1u, std::memory_order_release);
-          shm_page->p2p_recv_pub_seq[r.peer][rank].store(seq_val, std::memory_order_release);
-          r.my_slot_idx = idx;
-          r.my_seq = seq_val;
+      } catch (...) {
+        // Roll back any SHM slots published earlier in this batch before rethrowing.
+        for (size_t i = 0u; i < published_count; ++i) {
+          auto& b = states[i];
+          for (auto& s : b->rem_sends) {
+            if (s.my_seq != 0u) {
+              shm_page->p2p_send[rank][s.peer][s.my_slot_idx].state.store(
+                  0u, std::memory_order_release);
+            }
+          }
+          for (auto& r : b->rem_recvs) {
+            if (r.my_seq != 0u) {
+              shm_page->p2p_recv[r.peer][rank][r.my_slot_idx].state.store(
+                  0u, std::memory_order_release);
+            }
+          }
+          for (auto it = pending_p2p_batches.begin(); it != pending_p2p_batches.end(); ++it) {
+            if (*it == b) {
+              pending_p2p_batches.erase(it);
+              break;
+            }
+          }
         }
-        pending_p2p_batches.push_back(b);
+        throw;
       }
     }
 
@@ -4469,6 +4606,15 @@ std::unique_ptr<Comm> Comm::create(const Device& dev, const CommConfig& cfg) {
     }
   }
 
+  struct ShmUnlinkGuard {
+    std::string* path = nullptr;
+    ~ShmUnlinkGuard() noexcept {
+      if (path && !path->empty()) {
+        ::unlink(path->c_str());
+      }
+    }
+  } shm_unlink_guard{&created_shm_path};
+
   std::vector<HandshakePacket> all_hs(cfg.world_size);
   impl->oob_allgather(&my_hs, all_hs.data(), sizeof(HandshakePacket));
 
@@ -4613,6 +4759,9 @@ bool Comm::is_registered(uint64_t dev_addr, size_t bytes) const {
 void Comm::all_reduce(Stream& stream, AddrRef send, AddrRef recv,
                       size_t count, DType dtype, ReduceOp op, ReduceMode mode) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  if (mode != ReduceMode::HardwareNic && mode != ReduceMode::DeterministicFp32) {
+    throw std::invalid_argument("Comm::all_reduce: invalid ReduceMode enum value");
+  }
   if (mode == ReduceMode::DeterministicFp32 || dtype == DType::FP32) {
     impl_->dispatch_deterministic_reduce(impl_, stream, CommOpKind::AllReduce,
                                          send, recv, count, dtype, op);
@@ -4625,6 +4774,9 @@ void Comm::all_reduce(Stream& stream, AddrRef send, AddrRef recv,
 void Comm::reduce_scatter(Stream& stream, AddrRef send, AddrRef recv,
                           size_t recv_count, DType dtype, ReduceOp op, ReduceMode mode) {
   if (!impl_) throw std::logic_error("Operation on moved-from Comm");
+  if (mode != ReduceMode::HardwareNic && mode != ReduceMode::DeterministicFp32) {
+    throw std::invalid_argument("Comm::reduce_scatter: invalid ReduceMode enum value");
+  }
   if (mode == ReduceMode::DeterministicFp32 || dtype == DType::FP32) {
     impl_->dispatch_deterministic_reduce(impl_, stream, CommOpKind::ReduceScatter,
                                          send, recv, recv_count, dtype, op);

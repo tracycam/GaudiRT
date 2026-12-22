@@ -6041,6 +6041,59 @@ int main() {
     std::printf("  PASS [35]: Phase G2 L0 Safety Regressions (SyncPool OOB, TPC ELF, SramCodePool, SramPromote)\n");
   }
 
+  // [36] Phase G3 L1 MME & Comm Protocol Regressions:
+  //      fp8_bias/geometry bounds, symmetric Broadcast WQE budget on non-root, and tile-loop VLIW.
+  {
+    // 36a. MME descriptor rejects out-of-range fp8_bias and geometry instead of bitmask wrapping.
+    GemmParams gp{};
+    gp.M = 128u; gp.N = 128u; gp.K = 128u;
+    gp.dtype_in = DType::FP8_143;
+    gp.dtype_out = DType::BF16;
+    gp.fp8_bias_a = 16u;  // > 15 must throw!
+    bool threw = false;
+    try { (void)resolve_gemm_layout(gp); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    gp.fp8_bias_a = 7u;
+    gp.dtype_out = DType::FP8_143;
+    gp.fp8_bias_out = 32u;  // > 31 must throw!
+    threw = false;
+    try { (void)resolve_gemm_layout(gp); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    gp.fp8_bias_out = 7u;
+    gp.geometry = static_cast<MmeGeometry>(99u);
+    threw = false;
+    try { (void)resolve_gemm_layout(gp); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+
+    // 36b. Symmetric Broadcast WQE budget: non-root rejects same oversize message as root.
+    int nlinks[8]{};
+    uint32_t wq[8]{};
+    for (int i = 0; i < 8; ++i) { nlinks[i] = 3; wq[i] = 2048u; }
+    // 5000 * kSuMaxWqeBytes on 8 cards: 5000 WQEs/peer -> 7 * 5000 = 35000 > 0x7FFF GP SOB limit.
+    // 7000 * kSuMaxWqeBytes on 8 cards: 2334 WQEs/link >= wq_cap - 4 (2044) QP depth limit.
+    for (size_t oversize : {5000ull * static_cast<size_t>(kSuMaxWqeBytes),
+                            7000ull * static_cast<size_t>(kSuMaxWqeBytes)}) {
+      bool root_threw = false, nonroot_threw = false;
+      try {
+        validate_static_broadcast_wqe_budget(0u, 8u, 0u, oversize, nlinks, wq);
+      } catch (const std::invalid_argument&) { root_threw = true; }
+      try {
+        validate_static_broadcast_wqe_budget(1u, 8u, 0u, oversize, nlinks, wq);
+      } catch (const std::invalid_argument&) { nonroot_threw = true; }
+      CHECK(root_threw && nonroot_threw);
+    }
+
+    // 36c. Tile-index Comm VLIW kernels compile cleanly (zero signed int32 step overflow).
+    const auto bin_inbox = emit_comm_inbox_reduce_bf16_vliw(8u, 0u, /*inplace=*/true);
+    const auto bin_2d_bf16 = emit_comm_reduce_2d_vliw(DType::BF16, 8u);
+    const auto bin_2d_f32 = emit_comm_reduce_2d_vliw(DType::FP32, 8u);
+    CHECK(!bin_inbox.empty() && (bin_inbox.size() % 32u) == 0u);
+    CHECK(!bin_2d_bf16.empty() && (bin_2d_bf16.size() % 32u) == 0u);
+    CHECK(!bin_2d_f32.empty() && (bin_2d_f32.size() % 32u) == 0u);
+
+    std::printf("  PASS [36]: Phase G3 L1 MME & Comm Regressions (fp8_bias/geom, Broadcast symmetry, tile-loop VLIW)\n");
+  }
+
   std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias + SramCodePool) ===\n");
   return 0;
 }

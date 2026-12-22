@@ -557,9 +557,18 @@ inline void validate_static_broadcast_wqe_budget(
     const int nl = stripe_bytes(bytes, nlinks, off, len);
     uint64_t p1_rx = 0ull;
     for (int l = 0; l < nl; ++l) {
-      p1_rx += ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+      const uint64_t nw = ceil_div_u64(static_cast<uint64_t>(len[l]), max_wqe_bytes);
+      if (nw >= static_cast<uint64_t>(wq_cap - 4u)) {
+        throw std::invalid_argument(
+            "Comm::broadcast: message requires more WQEs (" + std::to_string(nw) +
+            ") than QP depth (" + std::to_string(wq_cap) + ")");
+      }
+      p1_rx += nw;
     }
-    if (p1_rx == 0ull || p1_rx > 0x7FFFull) {
+    // Enforce the same total root TX GP SOB budget symmetrically on non-root ranks so
+    // non-root never enters an orphaned collective wait when root rejects the message.
+    const uint64_t est_root_tx = p1_rx * static_cast<uint64_t>(world_size - 1u);
+    if (p1_rx == 0ull || p1_rx > 0x7FFFull || est_root_tx > 0x7FFFull) {
       throw std::invalid_argument(
           "Comm::broadcast: message exceeds 15-bit GP SOB WQE count");
     }

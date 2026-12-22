@@ -900,6 +900,15 @@ GemmResolvedLayout resolve_gemm_layout(const GemmParams& p) {
   }
   validate_mme_input_dtype(p.dtype_in);
   (void)to_mme_hw_dtype(p.dtype_out);
+  if (static_cast<uint8_t>(p.geometry) > static_cast<uint8_t>(MmeGeometry::G_1w4h)) {
+    throw std::invalid_argument("GEMM geometry enum value is out of range");
+  }
+  if (p.dtype_in == DType::FP8_143 && (p.fp8_bias_a > 15u || p.fp8_bias_b > 15u)) {
+    throw std::invalid_argument("GEMM FP8_143 input bias must be in [0, 15]");
+  }
+  if (p.dtype_out == DType::FP8_143 && p.fp8_bias_out > 31u) {
+    throw std::invalid_argument("GEMM FP8_143 output bias must be in [0, 31]");
+  }
   if (p.accumulate) {
     (void)to_mme_reduction_dtype(p.dtype_out);
   }
