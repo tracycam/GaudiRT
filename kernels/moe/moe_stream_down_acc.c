@@ -32,9 +32,7 @@ void main(tensor inter_act,
 #endif
   const int max_groups = get_dim_size(group_meta, 1);
 
-  const int compact_layout = s_i32_ld_g(gen_addr((int5){62, 0, 0, 0, 0}, group_meta));
-  const int raw_groups = s_i32_ld_g(gen_addr((int5){compact_layout ? 63 : 15, 0, 0, 0, 0},
-                                             group_meta));
+  const int raw_groups = s_i32_ld_g(gen_addr((int5){63, 0, 0, 0, 0}, group_meta));
   const int active_groups = s_i32_min(max_groups, raw_groups);
   if (active_groups <= 0) return;
 
@@ -91,12 +89,7 @@ void main(tensor inter_act,
         const int h0 = hb << 8;
 #endif
         const int valid_h = s_i32_min(256, H - h0);
-        const int row_base = compact_layout
-                                 ? s_i32_ld_g(gen_addr((int5){2, g, 0, 0, 0}, group_meta))
-                                 : (g << 2);
-        const int tok_off = compact_layout ? 4 : 2;
-        const int slot_off = compact_layout ? 20 : 6;
-        const int m_limit = compact_layout ? cnt_total : s_i32_min(4, cnt_total);
+        const int row_base = s_i32_ld_g(gen_addr((int5){2, g, 0, 0, 0}, group_meta));
 
 #if MOE_QUANT_MODE == 2
         const int m_step = use_512 ? 2 : 4;
@@ -104,13 +97,13 @@ void main(tensor inter_act,
         const int m_step = 4;
 #endif
         #pragma clang loop unroll(disable)
-        for (int m_base = 0; m_base < m_limit; m_base += m_step) {
-          const int cnt = s_i32_min(m_step, m_limit - m_base);
+        for (int m_base = 0; m_base < cnt_total; m_base += m_step) {
+          const int cnt = s_i32_min(m_step, cnt_total - m_base);
           int rows[4];
           float64 rws[4];
           for (int m = 0; m < cnt; ++m) {
-            const int tk = s_i32_ld_g(gen_addr((int5){tok_off + m_base + m, g, 0, 0, 0}, group_meta));
-            const int sl = s_i32_ld_g(gen_addr((int5){slot_off + m_base + m, g, 0, 0, 0}, group_meta));
+            const int tk = s_i32_ld_g(gen_addr((int5){4 + m_base + m, g, 0, 0, 0}, group_meta));
+            const int sl = s_i32_ld_g(gen_addr((int5){20 + m_base + m, g, 0, 0, 0}, group_meta));
             rows[m] = row_base + m_base + m;
             rws[m] = v_f32_ld_g(gen_addr((int5){sl, tk, 0, 0, 0}, topk_w));
           }

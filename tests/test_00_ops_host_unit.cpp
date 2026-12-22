@@ -3002,6 +3002,11 @@ void test_moe_plan_supports_valid_tokens() {
     const MoePlan p_h768 = MoePlan::plan(cfg_h768);
     CHECK(p_h768.vpu_up_split_k_max == 4u && p_h768.vpu_down_split_k_max == 1u,
           "H % 512 != 0 keeps Down Split-K at 1 while preserving Up Split-K");
+    MoeConfig cfg_i384 = cfg;
+    cfg_i384.inter_dim = 384u;
+    const MoePlan p_i384 = MoePlan::plan(cfg_i384);
+    CHECK(p_i384.layout.vpu_gu_f32_off > 0u && p_i384.vpu_up_split_k_max == 1u,
+          "I % 256 != 0 uses unified split Gate+Up staging with Up Split-K == 1");
   }
   CHECK(!p_dec.supports_valid_tokens, "VpuStreaming sets supports_valid_tokens=false");
 

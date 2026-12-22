@@ -352,31 +352,26 @@ VpuLayoutResult build_vpu_layout(const MoeConfig& cfg, uint32_t local_e,
   const size_t single_pair_out_bytes = static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
   size_t post_end = region_c_base + single_pair_out_bytes;
 
-  // MXFP4 split Gate+Up SRAM staging (lifetime-disjoint from logits/scratch and pair_out):
-  // enables 100% L1D-coalesced 512-col reads for all I % 256 == 0 and adaptive SRAM Split-K
-  // (up to 4 slices when fits in SRAM) to eliminate 24-core wave tail underutilization.
+  // MXFP4 split Gate+Up staging (lifetime-disjoint from logits/scratch and pair_out):
+  // unified single path for all MXFP4 shapes (512-col + adaptive SRAM Split-K up to 4 when
+  // I % 256 == 0 and fits in SRAM; 3D 256-col fallback otherwise).
   size_t gu_end = 0u;
   uint32_t up_sk_max = 1u;
   uint32_t dn_sk_max = 1u;
-  if (is_mxfp4 && (cfg.inter_dim % 256u) == 0u && cfg.inter_dim >= 256u) {
+  if (is_mxfp4) {
     const size_t single_gu_bytes =
         static_cast<size_t>(max_pairs) * (2u * cfg.inter_dim) * sizeof(float);
-    const size_t cand_gu_end = x_live_end + single_gu_bytes;
-    const size_t cand_total = align_up(std::max({pre_cur, cand_gu_end, post_end}), kAlign);
-    const size_t base_total = align_up(std::max(pre_cur, post_end), kAlign);
-    if (sram_capacity_bytes == 0u || cand_total <= sram_capacity_bytes ||
-        cand_total <= base_total) {
-      res.layout.vpu_gu_f32_off = x_live_end;
-      gu_end = cand_gu_end;
-      if (sram_capacity_bytes > 0u && cfg.hidden_dim >= 512u) {
-        for (uint32_t s = 4u; s >= 2u; --s) {
-          const size_t sk_gu_end = x_live_end + static_cast<size_t>(s) * single_gu_bytes;
-          const size_t sk_total = align_up(std::max({pre_cur, sk_gu_end, post_end}), kAlign);
-          if (sk_total <= sram_capacity_bytes) {
-            up_sk_max = s;
-            gu_end = sk_gu_end;
-            break;
-          }
+    res.layout.vpu_gu_f32_off = x_live_end;
+    gu_end = x_live_end + single_gu_bytes;
+    if (sram_capacity_bytes > 0u &&
+        (cfg.inter_dim % 256u) == 0u && cfg.inter_dim >= 256u && cfg.hidden_dim >= 512u) {
+      for (uint32_t s = 4u; s >= 2u; --s) {
+        const size_t sk_gu_end = x_live_end + static_cast<size_t>(s) * single_gu_bytes;
+        const size_t sk_total = align_up(std::max({pre_cur, sk_gu_end, post_end}), kAlign);
+        if (sk_total <= sram_capacity_bytes) {
+          up_sk_max = s;
+          gu_end = sk_gu_end;
+          break;
         }
       }
     }
@@ -630,7 +625,14 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     sc.layout.pair_out_off = inter_cur;
     const size_t pair_out_end =
         sc.layout.pair_out_off + static_cast<size_t>(max_pairs) * h_pad * sizeof(float);
-    p3_end = align_up(std::max(x_cur, pair_out_end), kAlign);
+    size_t gu_f32_end = inter_cur;
+    if (is_mxfp4) {
+      // Phase 3 MXFP4 split Gate+Up staging is lifetime-disjoint from pair_out (up -> act -> down).
+      sc.layout.vpu_gu_f32_off = inter_cur;
+      gu_f32_end = sc.layout.vpu_gu_f32_off +
+                   static_cast<size_t>(max_pairs) * (2u * cfg.inter_dim) * sizeof(float);
+    }
+    p3_end = align_up(std::max({x_cur, pair_out_end, gu_f32_end}), kAlign);
   }
 
   if (split_sram) {
@@ -650,7 +652,7 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
     }
   }
   const uint32_t base_tpc_ops = uses_fp8_mme
-      ? (prune_p3 ? (is_mxfp4 ? 8u : 7u) : 12u)
+      ? (prune_p3 ? (is_mxfp4 ? 8u : 7u) : (is_mxfp4 ? 13u : 12u))
       : 9u;
   sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
   sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
