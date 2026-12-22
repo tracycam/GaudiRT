@@ -370,12 +370,74 @@ inline bool check_move_legality(
   return true;
 }
 
+// Fail-closed dead-buffer proof before a specific intervening op `before_op`:
+// returns true iff buffer [lo, hi) written at `last_write_op` (< before_op) is strictly dead
+// before `before_op` executes (either its EphemeralWindow ended <= before_op with no intervening
+// non-member read, or an unconditional non-member dense write overwrote it <= before_op with
+// no non-member read at or before that overwrite).
+inline bool is_buffer_proven_dead_before_op(
+    uint64_t lo,
+    uint64_t hi,
+    uint64_t last_write_op,
+    uint64_t before_op,
+    const std::unordered_set<uint64_t>& member_op_set,
+    const std::vector<gaudirt::graph_pass::GraphOpFootprint>& all_graph_ops,
+    const std::vector<gaudirt::graph_pass::GraphEphemeralWindow>& ephemerals) noexcept {
+  if (lo == 0ull || lo >= hi || last_write_op >= before_op) return false;
+  for (const auto& w : ephemerals) {
+    if (w.hbm_addr == 0ull || w.bytes == 0u) continue;
+    const uint64_t w_lo = w.hbm_addr;
+    const uint64_t w_hi = (w_lo <= std::numeric_limits<uint64_t>::max() - w.bytes)
+                              ? (w_lo + w.bytes)
+                              : std::numeric_limits<uint64_t>::max();
+    if (w_lo <= lo && hi <= w_hi &&
+        w.op_begin <= last_write_op && last_write_op < w.op_end &&
+        w.op_end <= before_op) {
+      bool any_read = false;
+      for (const auto& fp : all_graph_ops) {
+        if (member_op_set.count(fp.op_index)) continue;
+        if (fp.op_index <= last_write_op || fp.op_index >= w.op_end) continue;
+        for (const auto& r : fp.reads) {
+          if (r.is_patched || spans_overlap(r.lo, r.hi, lo, hi)) {
+            any_read = true;
+            break;
+          }
+        }
+        if (any_read) break;
+      }
+      if (!any_read) return true;
+    }
+  }
+  uint64_t first_overwrite = std::numeric_limits<uint64_t>::max();
+  for (const auto& fp : all_graph_ops) {
+    if (member_op_set.count(fp.op_index)) continue;
+    if (fp.op_index <= last_write_op || fp.op_index > before_op) continue;
+    if (!fp.is_predicated) {
+      for (const auto& w : fp.writes) {
+        if (!w.is_patched && w.is_dense_write && w.lo <= lo && hi <= w.hi) {
+          first_overwrite = std::min(first_overwrite, fp.op_index);
+        }
+      }
+    }
+  }
+  if (first_overwrite == std::numeric_limits<uint64_t>::max()) return false;
+  for (const auto& fp : all_graph_ops) {
+    if (member_op_set.count(fp.op_index)) continue;
+    if (fp.op_index <= last_write_op || fp.op_index > first_overwrite) continue;
+    for (const auto& r : fp.reads) {
+      if (r.is_patched || spans_overlap(r.lo, r.hi, lo, hi)) return false;
+    }
+  }
+  return true;
+}
+
 struct LiveOutputEntry {
   BufKey key;
   Val val{};
   TensorDesc desc;
   uint64_t last_write_op = 0;
   bool is_row_scalar = false;
+  bool killed = false;
 };
 
 // Compose a sequence of >= 2 eligible ops into a single CodegenKernelSpec + physical tensors/SRFs.
@@ -425,7 +487,63 @@ inline bool build_composed_spec(
     return false;
   };
 
-  for (const auto& mem : members) {
+  std::unordered_set<uint64_t> member_op_set;
+  member_op_set.reserve(members.size());
+  for (const auto& m : members) {
+    member_op_set.insert(m.op_index);
+  }
+
+  for (size_t mi = 0u; mi < members.size(); ++mi) {
+    const auto& mem = members[mi];
+    // Handle any intervening non-member ops between members[mi - 1] and members[mi]:
+    // if an intervening op writes a span (e.g., pool-reused ephemeral address), invalidate
+    // stale forwarded values in `live_vals`, reject WAR against external inputs when the
+    // cluster runs after the intervening op, and retire dead earlier outputs cleanly.
+    if (mi > 0u) {
+      const uint64_t prev_op = members[mi - 1u].op_index;
+      if (mem.op_index <= prev_op) return false;
+      for (const auto& fp : all_graph_ops) {
+        if (fp.op_index <= prev_op || fp.op_index >= mem.op_index) continue;
+        if (member_op_set.count(fp.op_index)) continue;
+        for (const auto& w : fp.writes) {
+          if (fp.op_index < anchor_op_index) {
+            for (const auto& kv : ext_input_spans) {
+              if (w.is_patched || spans_overlap(w.lo, w.hi, kv.second.lo, kv.second.hi)) {
+                return false;
+              }
+            }
+          }
+          for (auto lit = live_vals.begin(); lit != live_vals.end();) {
+            const uint64_t l_lo = lit->first.addr;
+            const uint64_t l_hi = l_lo + lit->first.span;
+            if (w.is_patched || spans_overlap(w.lo, w.hi, l_lo, l_hi)) {
+              lit = live_vals.erase(lit);
+            } else {
+              ++lit;
+            }
+          }
+          if (fp.op_index < anchor_op_index) {
+            for (auto& o : outputs) {
+              if (o.killed) continue;
+              const uint64_t o_lo = o.key.addr;
+              const uint64_t o_hi = o_lo + o.key.span;
+              if (w.is_patched || spans_overlap(w.lo, w.hi, o_lo, o_hi)) {
+                if (!is_buffer_proven_dead_before_op(o_lo, o_hi, o.last_write_op, fp.op_index,
+                                                     member_op_set, all_graph_ops, ephemerals)) {
+                  return false;
+                }
+                o.killed = true;
+                output_idx.erase(o.key);
+                written_spans.erase(
+                    std::remove_if(written_spans.begin(), written_spans.end(),
+                                   [&](const auto& kv) { return kv.first == o.key; }),
+                    written_spans.end());
+              }
+            }
+          }
+        }
+      }
+    }
     const auto& gop = seg_tpc_ops[mem.seg_pos];
     const auto& spec = *mem.meta->spec;
     const auto& ir = spec.ir;
@@ -564,14 +682,10 @@ inline bool build_composed_spec(
   if (!any_edge_fused) return false;
 
   // 5. Prune dead intermediate outputs proven dead across the entire graph.
-  std::unordered_set<uint64_t> member_op_set;
-  for (const auto& m : members) {
-    member_op_set.insert(m.op_index);
-  }
-
   std::vector<LiveOutputEntry> live_outputs;
   live_outputs.reserve(outputs.size());
   for (const auto& o : outputs) {
+    if (o.killed) continue;
     const bool is_dead = is_buffer_proven_dead_after_cluster(
         o.key.addr, o.key.addr + o.key.span, o.last_write_op, anchor_op_index,
         member_op_set, all_graph_ops, ephemerals);

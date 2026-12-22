@@ -2952,6 +2952,60 @@ void test_graph_vliw_fusion_planner() {
     CHECK(rplans.size() == 1u && rplans[0].member_tpc_indices.size() == 2u,
           "3 chained dependent RowReduces cap cleanly at 2 stages without throwing");
   }
+
+  // (e) Pool-allocator ephemeral address reuse across an intervening non-member op:
+  //     op0: t0(ADDR_A) = a + b;  op1: t1(ADDR_B) = t0 + c;  (ADDR_A freed at op_end=2)
+  //     op2: t2(ADDR_A) = silu(d);  (non-member overwrites ADDR_A!)
+  //     op3: out(ADDR_C) = t1 + t2(ADDR_A).
+  //     When {op0, op1, op3} fuse at anchor=op3, op3 MUST bind ADDR_A as a fresh external
+  //     input (4 inputs: a, b, c, ADDR_A) instead of forwarding stale op0->t0!
+  {
+    const uint64_t addr_a = kBuf + 0x10000;
+    const uint64_t addr_b = kBuf + 0x20000;
+    const uint64_t addr_c = kBuf + 0x30000;
+    const uint64_t addr_d = kBuf + 0x40000;
+    const uint64_t addr_t0 = kBuf + 0x50000;  // reused by op2!
+    const uint64_t addr_t1 = kBuf + 0x60000;
+    const uint64_t addr_out = kBuf + 0x70000;
+    const std::vector<TensorDesc> t0{
+        make_td(addr_a, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_b, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_t0, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t1{
+        make_td(addr_t0, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_c, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_t1, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t2{
+        make_td(addr_d, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_t0, DType::BF16, Access::Write, {C, R})};
+    const std::vector<TensorDesc> t3{
+        make_td(addr_t1, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_t0, DType::BF16, Access::Read, {C, R}),
+        make_td(addr_out, DType::BF16, Access::Write, {C, R})};
+    std::vector<GraphTpcFusionOp> ops(4);
+    ops[0] = {0u, 0u, make_meta(spec_add, R, C, {}), t0, {}, false, true, false, true};
+    ops[1] = {1u, 1u, make_meta(spec_add, R, C, {}), t1, {}, false, true, false, true};
+    ops[2] = {2u, 2u, make_meta(spec_silu, R, C, {}), t2, {}, false, true, false, true};
+    ops[3] = {3u, 3u, make_meta(spec_add, R, C, {}), t3, {}, false, true, false, true};
+    std::vector<GraphOpFootprint> fps{make_fp(0u, t0), make_fp(1u, t1), make_fp(2u, t2), make_fp(3u, t3)};
+    std::vector<GraphEphemeralWindow> eph{
+        {addr_t0, R * C * 2u, 0u, 2u},
+        {addr_t1, R * C * 2u, 1u, 4u},
+        {addr_t0, R * C * 2u, 2u, 4u},
+    };
+    auto plans = plan_graph_tpc_fusions(ops, fps, eph, vliw_ok);
+    bool saw_addr_t0_as_ext_in = false;
+    if (!plans.empty()) {
+      for (uint32_t ti = 0u; ti < plans[0].spec.num_inputs; ++ti) {
+        if (plans[0].tensors[ti].addr.addr == addr_t0) saw_addr_t0_as_ext_in = true;
+      }
+    }
+    CHECK(plans.size() == 1u && plans[0].member_tpc_indices.size() == 3u &&
+              plans[0].anchor_op_index == 3u &&
+              plans[0].spec.num_inputs == 4u && plans[0].spec.num_outputs == 1u &&
+              saw_addr_t0_as_ext_in,
+          "Intervening pool-reused write kills stale live_vals so downstream op binds fresh external input");
+  }
 }
 
 void test_moe_plan_supports_valid_tokens() {

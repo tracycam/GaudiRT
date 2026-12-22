@@ -68,8 +68,8 @@ gaudirt::ops::MoeScoringMode to_moe_scoring_mode(uint32_t v) {
 gaudirt::ops::MoeActMode to_moe_act_mode(uint32_t v) {
   switch (v) {
     case GRT_MOE_ACT_SILU:      return gaudirt::ops::MoeActMode::SiLU;
-    case GRT_MOE_ACT_SILU_OAI:  return gaudirt::ops::MoeActMode::SiLUOai;
-    case GRT_MOE_ACT_GELU_TANH: return gaudirt::ops::MoeActMode::GeLUTanh;
+    case GRT_MOE_ACT_SILU_OAI:  return gaudirt::ops::MoeActMode::SiLU_OAI;
+    case GRT_MOE_ACT_GELU_TANH: return gaudirt::ops::MoeActMode::GeLU_Tanh;
     default:
       throw std::invalid_argument("GaudiRT C-ABI: invalid grt_moe_act_mode_t");
   }

@@ -2333,20 +2333,26 @@ void run_stream_mix_stats_tests(Device& dev, Stream& stream, KernelCache& cache)
     dev.copy_h2d(d_b.dev_addr, hb.data(), hb.size() * 4u);
 
     if (T == 0u) {
-      bool threw = false;
+      const size_t sram_used = stream_mix_stats(
+          stream, cache, sram,
+          d_x.addr(), d_w.addr(), d_sc.addr(), d_b.addr(),
+          d_pre.addr(), d_post.addr(), d_comb.addr(),
+          0u, M, H, siters, rms_eps, eps);
+      bool bad_m_threw = false;
       try {
         stream_mix_stats(stream, cache, sram,
                          d_x.addr(), d_w.addr(), d_sc.addr(), d_b.addr(),
                          d_pre.addr(), d_post.addr(), d_comb.addr(),
-                         0u, M, H, siters, rms_eps, eps);
+                         1u, 0u, H, siters, rms_eps, eps);
       } catch (const std::invalid_argument&) {
-        threw = true;
+        bad_m_threw = true;
       }
-      if (!threw) {
-        std::printf("  [FAIL] %s: expected std::invalid_argument on T=0\n", label);
+      if (sram_used != 0u || !bad_m_threw) {
+        std::printf("  [FAIL] %s: expected T=0 no-op (0 SRAM) and M=0 rejection (sram=%zu, bad_m_threw=%d)\n",
+                    label, sram_used, bad_m_threw ? 1 : 0);
         ++g_fails;
       } else {
-        std::printf("  [PASS] %s (T=0 rejected cleanly)\n", label);
+        std::printf("  [PASS] %s (T=0 no-op returns 0 SRAM; M=0 rejected cleanly)\n", label);
       }
       return;
     }

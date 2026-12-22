@@ -4945,7 +4945,7 @@ GraphFusionApplyResult apply_graph_tpc_fusion(
       fused.tensors = std::move(rep.tensors);
       fused.params = std::move(rep.launch_params);
       fused.params.fusion_meta.reset();
-      fused.small_vlm = rep.kernel->small_vlm();
+      fused.params.small_vlm = rep.kernel->small_vlm();
 
       ProgOpRef np{};
       np.kind = ProgOpRef::Kind::Tpc;

@@ -52,9 +52,11 @@ TpcLaunchParams make_fused_launch_params(const FusedTpcClusterPlan& plan) {
       const auto tlp = make_2d_tile_launch(col_blocks / 2u, plan.rows);
       lp.grid = {col_blocks, plan.rows, 1u, 1u, 1u};
       lp.box = {tlp.box[0] * 2u, tlp.box[1], 1u, 1u, 1u};
+      // make_2d_tile_launch only enables two-box balancing on dim1 (never dim0),
+      // so dim0 stays an even number of 128B blocks (256B-aligned per core).
       lp.enable_two_boxes = tlp.enable_two_boxes;
-      lp.box2 = {tlp.box2[0] * 2u, tlp.box2[1], 1u, 1u, 1u};
-      lp.box2_start_core = tlp.box2_start_core;
+      lp.two_box_dim = tlp.two_box_dim;
+      lp.two_box_tpc_idx = tlp.two_box_tpc_idx;
     } else if (!all_256b_base_aligned && row_mult == 1u) {
       // Unaligned base address: keep full rows intact (1 core if rows == 1, or single core if row bytes < 256).
       lp.grid = {col_blocks, plan.rows, 1u, 1u, 1u};

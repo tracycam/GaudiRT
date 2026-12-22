@@ -767,9 +767,10 @@ struct Stream::Impl {
     }
     submitted_pi = pi;
     ++submit_epoch;
-    submitted_expected_atomic.store(
-        (kind == StreamKind::Comm) ? expected_target : submitted_expected_target,
-        std::memory_order_release);
+    if (kind == StreamKind::Comm) {
+      submitted_expected_target = expected_target;
+    }
+    submitted_expected_atomic.store(submitted_expected_target, std::memory_order_release);
     if (profiler != nullptr && kind == StreamKind::Compute) {
       try {
         profiler->flush_pending_timestamps(submitted_expected_target);
