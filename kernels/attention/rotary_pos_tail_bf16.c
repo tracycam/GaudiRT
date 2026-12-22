@@ -68,10 +68,20 @@ void main(tensor x, tensor freqs_cos_sin, tensor positions, tensor out,
   for (int row = r0; row < r_end; ++row) {
     if (t != cached_t) {
       cached_t = t;
-      pos = (positions_are_i64 != 0)
-          ? s_i32_ld_g(gen_addr((int5){0, t, 0, 0, 0}, positions))
-          : s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, positions));
-      pos = s_i32_max(0, s_i32_min(pos, max_pos - 1));
+      if (positions_are_i64 != 0) {
+        const int lo = s_i32_ld_g(gen_addr((int5){0, t, 0, 0, 0}, positions));
+        const int hi = s_i32_ld_g(gen_addr((int5){1, t, 0, 0, 0}, positions));
+        if (hi < 0) {
+          pos = 0;
+        } else if (hi > 0 || lo < 0) {
+          pos = max_pos - 1;
+        } else {
+          pos = s_i32_min(lo, max_pos - 1);
+        }
+      } else {
+        pos = s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, positions));
+        pos = s_i32_max(0, s_i32_min(pos, max_pos - 1));
+      }
       if (hoist_cs) {
         cs_pair0 = rope_prep_cs(freqs_cos_sin, 0, pos, s_i32_min(64, rope_dim),
                                 odd, swap_idx, inverse);

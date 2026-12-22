@@ -2300,7 +2300,7 @@ void rotary_pos(Stream& stream, KernelCache& cache,
         AddrSpan{"key", key, k_desc.byte_span()}, where);
   }
 
-  TpcLaunchParams lp = make_row_launch(num_tokens);
+  TpcLaunchParams lp = make_cacheline_row_launch(stream, num_tokens, {q_out_desc, k_out_desc});
   lp.srfs = {SrfArg(head_dim), SrfArg(rotary_dim), SrfArg(is_neox ? 1u : 0u)};
   stream.tpc(kern,
              {q_desc,
@@ -2355,9 +2355,8 @@ void rotary_pos_tail(Stream& stream, KernelCache& cache,
       {head_dim, num_heads, num_tokens});
 
   const uint32_t total_rows = static_cast<uint32_t>(total_rows64);
-  const uint32_t row_mult = output_cacheline_row_mult(
-      {TensorDesc::write(out, DType::BF16, {head_dim, total_rows})});
-  TpcLaunchParams lp = make_row_launch(total_rows, row_mult);
+  TpcLaunchParams lp = make_cacheline_row_launch(
+      stream, total_rows, {TensorDesc::write(out, DType::BF16, {head_dim, total_rows})});
   lp.srfs = {
       SrfArg(head_dim),
       SrfArg(rope_dim),
@@ -3653,13 +3652,16 @@ static void emit_argmax(Stream& stream, KernelCache& cache,
                lp);
   }
   {
-    TpcLaunchParams lp = make_row_launch(rows);
+    // argmax_finish_i32 writes 4B/8B per row via scalar s_i32_st_g (L1D write-back);
+    // enforce strict 256B cacheline isolation across cores (64 rows for i32, 32 for wide i64).
+    const TensorDesc out_desc = TensorDesc::write(out_indices, DType::INT32, {words, rows});
+    TpcLaunchParams lp = make_cacheline_row_launch(stream, rows, {out_desc});
     lp.srfs = {SrfArg(plan.parts)};
     stream.tpc(k_finish,
                {TensorDesc::read(maxima_addr, DType::FP32, {1u, plan.parts, rows}),
                 TensorDesc::read(indices_addr, DType::INT32, {1u, plan.parts, rows}),
                 TensorDesc::read(nan_addr, DType::INT32, {1u, plan.parts, rows}),
-                TensorDesc::write(out_indices, DType::INT32, {words, rows})},
+                out_desc},
                lp);
   }
   });
@@ -3704,8 +3706,26 @@ void apply_vocab_bitmask(Stream& stream, KernelCache& cache,
   if (total_chunks > static_cast<uint64_t>(kMaxTpcDimI32)) {
     throw std::invalid_argument("apply_vocab_bitmask: rows * chunks exceeds signed int32");
   }
-  const uint32_t num_workers = static_cast<uint32_t>(
-      std::max<uint64_t>(1ull, std::min<uint64_t>(kNumTpcCores, total_chunks)));
+  const bool out_aligned = stream.try_require_aligned(logits_out, 256u);
+  uint32_t num_workers = 1u;
+  if (out_aligned) {
+    if ((vocab_size % step) == 0u || rows == 1u) {
+      num_workers = static_cast<uint32_t>(
+          std::max<uint64_t>(1ull, std::min<uint64_t>(kNumTpcCores, total_chunks)));
+    } else {
+      const uint32_t row_mult = detail::cacheline_row_mult_for_stride(
+          static_cast<uint64_t>(vocab_size) * dtype_size(dtype));
+      if ((rows % row_mult) == 0u) {
+        const uint32_t groups = rows / row_mult;
+        for (uint32_t w = std::min(kNumTpcCores, groups); w >= 1u; --w) {
+          if ((groups % w) == 0u) {
+            num_workers = w;
+            break;
+          }
+        }
+      }
+    }
+  }
   const Access out_access =
       same_addr(logits_out, logits_in) ? Access::ReadWrite : Access::Write;
 

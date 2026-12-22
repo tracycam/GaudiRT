@@ -35,16 +35,21 @@ void validate_conv1d_config(const CausalConv1dConfig& cfg, const char* where) {
   }
 }
 
-TpcLaunchParams make_conv1d_launch(uint32_t dim, uint32_t batch_size) {
+TpcLaunchParams make_conv1d_launch(uint32_t dim, uint32_t batch_size,
+                                   uint32_t batch_mult, bool base_aligned) {
   const uint32_t n_ch_blocks = div_ceil(dim, 128u);
-  if ((dim % 128u) == 0u) {
+  if ((dim % 128u) == 0u && base_aligned) {
     return make_2d_tile_launch(n_ch_blocks, batch_size);
   }
-  // When dim is not 256B-aligned (128 BF16), keep all channel blocks of a sequence
-  // inside one TPC box so no slot's conv_state is split across cores.
-  TpcLaunchParams lp = make_2d_tile_launch(1u, batch_size);
-  lp.grid[0] = n_ch_blocks;
-  lp.box[0] = n_ch_blocks;
+  TpcLaunchParams lp{};
+  lp.grid = {n_ch_blocks, batch_size, 1u, 1u, 1u};
+  if (!base_aligned || batch_mult == 0u) {
+    lp.box = {n_ch_blocks, batch_size, 1u, 1u, 1u};
+    return lp;
+  }
+  const TpcLaunchParams row_lp =
+      detail::make_aligned_row_launch(batch_size, batch_mult, /*base_aligned=*/true);
+  lp.box = {n_ch_blocks, row_lp.box[0], 1u, 1u, 1u};
   return lp;
 }
 
@@ -104,7 +109,11 @@ void causal_conv1d_prefill(Stream& stream, KernelCache& cache,
       ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
       : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u}).with_accessed_bytes(0ull);
 
-  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
+  const bool base_aligned =
+      stream.try_require_aligned(out, 256u) && stream.try_require_aligned(conv_state, 256u);
+  // Prefill has variable query_start_loc[b] and dynamic cache_indices[b]: when dim % 128 != 0,
+  // sequence boundaries can fall mid-cacheline, so serialize onto 1 core (batch_mult = 0).
+  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size, /*batch_mult=*/0u, base_aligned);
   lp.srfs = {
       SrfArg(has_bias ? 1u : 0u),
       SrfArg(cfg.apply_silu ? 1u : 0u),
@@ -172,7 +181,14 @@ void causal_conv1d_update(Stream& stream, KernelCache& cache,
       ? TensorDesc::read(bias, cfg.weight_dtype, {cfg.dim, 1u})
       : TensorDesc::read(weight, cfg.weight_dtype, {1u, 1u}).with_accessed_bytes(0ull);
 
-  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
+  const bool base_aligned =
+      stream.try_require_aligned(out, 256u) && stream.try_require_aligned(conv_state, 256u);
+  // Dynamic state_indices[b] require 256B-aligned conv_state slots when dim % 128 != 0.
+  const uint64_t slot_bytes = static_cast<uint64_t>(cfg.state_len) * cfg.dim * 2ull;
+  const uint32_t batch_mult = ((slot_bytes % 256ull) == 0ull)
+      ? detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(cfg.dim) * 2ull)
+      : 0u;
+  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size, batch_mult, base_aligned);
   lp.srfs = {
       SrfArg(has_bias ? 1u : 0u),
       SrfArg(cfg.apply_silu ? 1u : 0u),
@@ -265,7 +281,14 @@ void causal_conv1d_verify(Stream& stream, KernelCache& cache,
       TensorDesc::write(inter_conv, DType::BF16, {cfg.dim, cfg.state_len, inter_flat})
           .with_dynamic_unknown_bytes();
 
-  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size);
+  const bool base_aligned =
+      stream.try_require_aligned(out, 256u) && stream.try_require_aligned(inter_conv, 256u);
+  const uint64_t out_b_bytes = static_cast<uint64_t>(draft_tokens) * cfg.dim * 2ull;
+  const uint64_t inter_b_bytes = out_b_bytes * cfg.state_len;
+  const uint32_t batch_mult = std::lcm(
+      detail::cacheline_row_mult_for_stride(out_b_bytes),
+      detail::cacheline_row_mult_for_stride(inter_b_bytes));
+  TpcLaunchParams lp = make_conv1d_launch(cfg.dim, batch_size, batch_mult, base_aligned);
   lp.srfs = {
       SrfArg(has_bias ? 1u : 0u),
       SrfArg(cfg.apply_silu ? 1u : 0u),

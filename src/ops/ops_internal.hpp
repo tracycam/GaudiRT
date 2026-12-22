@@ -192,31 +192,66 @@ inline TpcLaunchParams make_2d_tile_launch(uint32_t dim0, uint32_t dim1) {
   return lp;
 }
 
+inline uint32_t cacheline_row_mult_for_stride(uint64_t row_bytes) {
+  if (row_bytes == 0ull) return 1u;
+  const uint32_t g = static_cast<uint32_t>(std::gcd<uint64_t>(256ull, row_bytes));
+  return 256u / std::max(1u, g);
+}
+
 inline uint32_t output_cacheline_row_mult(const std::vector<TensorDesc>& outputs) {
   uint32_t mult = 1u;
   for (const auto& t : outputs) {
-    if (t.ndims < 2u || t.dims[0] == 0u) continue;
-    const uint64_t row_bytes = static_cast<uint64_t>(t.dims[0]) * dtype_size(t.dtype);
-    const uint32_t g = static_cast<uint32_t>(std::gcd<uint64_t>(256ull, row_bytes));
-    const uint32_t m = 256u / std::max(1u, g);
+    if (t.ndims == 0u || t.dims[0] == 0u) continue;
+    // 1D row-indexed outputs (e.g. `{rows}` INT32) have 1-element stride per row;
+    // >=2D outputs have `dims[0]` elements per row.
+    const uint64_t row_bytes = (t.ndims == 1u)
+        ? static_cast<uint64_t>(dtype_size(t.dtype))
+        : static_cast<uint64_t>(t.dims[0]) * dtype_size(t.dtype);
+    const uint32_t m = cacheline_row_mult_for_stride(row_bytes);
     mult = std::lcm(mult, m);
     if (mult >= 256u) return 256u;
   }
   return mult;
 }
 
-inline TpcLaunchParams make_cacheline_row_launch(uint32_t rows,
-                                                 const std::vector<TensorDesc>& outputs) {
-  const uint32_t row_mult = output_cacheline_row_mult(outputs);
-  if (row_mult == 1u) {
+inline bool outputs_aligned_256(Stream& stream, const std::vector<TensorDesc>& outputs) {
+  for (const auto& t : outputs) {
+    if (!stream.try_require_aligned(t.addr, 256u)) return false;
+  }
+  return true;
+}
+
+// Strict 256B-isolated row launch: never drops `row_mult` for small `rows` (unlike
+// `make_row_launch`'s advisory `prefer_mult`). When `row_mult > 1` and `!base_aligned`,
+// falls back to a single TPC core (`box[0] = rows`) to eliminate cross-core write tearing.
+inline TpcLaunchParams make_aligned_row_launch(uint32_t rows, uint32_t row_mult,
+                                               bool base_aligned = true) {
+  if (row_mult <= 1u) {
     return make_row_launch(rows);
+  }
+  TpcLaunchParams lp{};
+  lp.grid = {rows, 1u, 1u, 1u, 1u};
+  if (!base_aligned) {
+    lp.box = {rows, 1u, 1u, 1u, 1u};
+    return lp;
   }
   const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
   const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
-  TpcLaunchParams lp{};
-  lp.grid = {rows, 1u, 1u, 1u, 1u};
   lp.box = {box_r, 1u, 1u, 1u, 1u};
   return lp;
+}
+
+inline TpcLaunchParams make_cacheline_row_launch(uint32_t rows,
+                                                 const std::vector<TensorDesc>& outputs) {
+  return make_aligned_row_launch(rows, output_cacheline_row_mult(outputs), /*base_aligned=*/true);
+}
+
+inline TpcLaunchParams make_cacheline_row_launch(Stream& stream,
+                                                 uint32_t rows,
+                                                 const std::vector<TensorDesc>& outputs) {
+  const uint32_t row_mult = output_cacheline_row_mult(outputs);
+  const bool aligned = (row_mult <= 1u) || outputs_aligned_256(stream, outputs);
+  return make_aligned_row_launch(rows, row_mult, aligned);
 }
 
 inline std::string dtype_tag(DType dt) {

@@ -262,7 +262,24 @@ void delta_rule_recurrent(Stream& stream, KernelCache& cache,
   const TpcKernel& kern = cache.load_aot(
       delta_recurrent_kernel_name(cfg.decay_mode, cfg.state_dtype));
 
-  TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+  const uint32_t state_esz = static_cast<uint32_t>(dtype_size(cfg.state_dtype));
+  const uint64_t out_row_bytes = static_cast<uint64_t>(cfg.head_v_dim) * 2ull;
+  const uint64_t out_tok_bytes = out_row_bytes * cfg.num_v_heads;
+  const uint64_t ssm_row_bytes = static_cast<uint64_t>(cfg.head_k_dim) * cfg.head_v_dim * state_esz;
+  const uint64_t ssm_slot_bytes = ssm_row_bytes * cfg.num_v_heads;
+  uint32_t work_mult = 1u;
+  bool work_aligned = true;
+  if (v_blocks == 1u && (cfg.head_v_dim % 128u) != 0u) {
+    work_mult = std::lcm(detail::cacheline_row_mult_for_stride(out_row_bytes),
+                         detail::cacheline_row_mult_for_stride(ssm_row_bytes));
+    const bool dynamic_slots_safe = (batch_size == 1u) || ((ssm_slot_bytes % 256ull) == 0ull);
+    work_aligned = dynamic_slots_safe &&
+                   stream.try_require_aligned(out, 256u) &&
+                   stream.try_require_aligned(ssm_state, 256u) &&
+                   ((out_tok_bytes % 256ull) == 0ull);
+  }
+  TpcLaunchParams lp = detail::make_aligned_row_launch(
+      static_cast<uint32_t>(total_work64), work_mult, work_aligned);
   lp.srfs = {
       SrfArg(cfg.l2_norm_qk ? 1u : 0u),
       SrfArg::f32(eff_q_scale),
@@ -534,7 +551,9 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
     // 0. Load initial ssm_state ONCE into persistent SRAM S_f32 & S_bf16 [H_v, V, K].
     {
       const uint32_t rows = H_v * V;
-      TpcLaunchParams lp = make_row_launch(rows);
+      const TensorDesc d_s_f32 = TensorDesc::write(a_s_f32, DType::FP32, {K, V, H_v});
+      const TensorDesc d_s_bf16 = TensorDesc::write(a_s_bf16, DType::BF16, {K, V, H_v});
+      TpcLaunchParams lp = detail::make_cacheline_row_launch(stream, rows, {d_s_f32, d_s_bf16});
       lp.srfs = {
           SrfArg(cfg.num_slots),
           SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
@@ -546,8 +565,8 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
       stream.tpc(kern_state_io,
                  {TensorDesc::read(ssm_state, cfg.state_dtype, {K, V, H_v, cfg.num_slots})
                       .with_dynamic_unknown_bytes(),
-                  TensorDesc::write(a_s_f32, DType::FP32, {K, V, H_v}),
-                  TensorDesc::write(a_s_bf16, DType::BF16, {K, V, H_v}),
+                  d_s_f32,
+                  d_s_bf16,
                   d_cid, d_ini},
                  lp);
     }
@@ -607,7 +626,12 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
         // 5c. Post-chunk epilogue: coalesced out store + VRF/VLM 64x64 transpose d_t_bf16 + S_f32 *= exp(g_end)
         {
           const uint32_t post_tiles = H_v * v_blks;
-          TpcLaunchParams lp = make_row_launch(post_tiles);
+          const uint32_t tile_mult = ((V % 128u) == 0u)
+              ? 2u
+              : detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(V) * 2ull) * v_blks;
+          const bool post_aligned = stream.try_require_aligned(out, 256u) &&
+                                    (((static_cast<uint64_t>(V) * H_v * 2ull) % 256ull) == 0ull);
+          TpcLaunchParams lp = detail::make_aligned_row_launch(post_tiles, tile_mult, post_aligned);
           lp.srfs = {
               SrfArg(cfg.num_slots),
               SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
@@ -648,7 +672,13 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
     // 6. Store final SRAM S_f32 back to HBM ssm_state[slot] ONCE!
     {
       const uint32_t rows = H_v * V;
-      TpcLaunchParams lp = make_row_launch(rows);
+      const uint64_t row_bytes = static_cast<uint64_t>(K) * dtype_size(cfg.state_dtype);
+      const uint64_t slot_bytes = row_bytes * V * H_v;
+      const uint32_t row_mult = detail::cacheline_row_mult_for_stride(row_bytes);
+      const bool ssm_aligned = (row_mult <= 1u) ||
+                               (stream.try_require_aligned(ssm_state, 256u) &&
+                                ((slot_bytes % 256ull) == 0ull));
+      TpcLaunchParams lp = detail::make_aligned_row_launch(rows, row_mult, ssm_aligned);
       lp.srfs = {
           SrfArg(cfg.num_slots),
           SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
@@ -685,7 +715,17 @@ void delta_rule_prefill_wy(Stream& stream, KernelCache& cache, SramArena& sram,
       // Stage 5: TPC VRF-resident inter-chunk scan across [c_begin, c_begin + c_cnt)
       {
         const uint32_t total_work = hv_cnt * v_tiles;
-        TpcLaunchParams lp = make_row_launch(total_work);
+        const uint32_t st_esz = static_cast<uint32_t>(dtype_size(cfg.state_dtype));
+        const uint32_t tile_mult = ((V % 128u) == 0u)
+            ? std::lcm(16u, detail::cacheline_row_mult_for_stride(8ull * K * st_esz))
+            : std::lcm(detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(V) * 2ull),
+                       detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(V) * K * st_esz)) * v_tiles;
+        const uint64_t ssm_slot_bytes = static_cast<uint64_t>(K) * V * H_v * st_esz;
+        const bool scan_aligned = stream.try_require_aligned(out, 256u) &&
+                                  stream.try_require_aligned(ssm_state, 256u) &&
+                                  (((static_cast<uint64_t>(V) * H_v * 2ull) % 256ull) == 0ull) &&
+                                  ((B == 1u) || ((ssm_slot_bytes % 256ull) == 0ull));
+        TpcLaunchParams lp = detail::make_aligned_row_launch(total_work, tile_mult, scan_aligned);
         lp.srfs = {
             SrfArg(B),
             SrfArg(static_cast<uint32_t>(cfg.pad_slot_id)),
@@ -820,7 +860,20 @@ void delta_rule_verify(Stream& stream, KernelCache& cache,
               : "linear_attn/delta_rule_verify_scalar_f32");
   const TpcKernel& kern = cache.load_aot(kname);
 
-  TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+  uint32_t verify_mult = 1u;
+  bool verify_aligned = true;
+  if (v_blocks == 1u && (cfg.head_v_dim % 128u) != 0u) {
+    const uint64_t st_esz = dtype_size(cfg.state_dtype);
+    verify_mult = std::lcm(
+        detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(cfg.head_v_dim) * 2ull),
+        detail::cacheline_row_mult_for_stride(static_cast<uint64_t>(cfg.head_v_dim) * cfg.head_k_dim * st_esz));
+    verify_aligned = stream.try_require_aligned(out, 256u) &&
+                     stream.try_require_aligned(inter_ssm, 256u) &&
+                     (((static_cast<uint64_t>(cfg.head_v_dim) * cfg.num_v_heads * 2ull) % 256ull) == 0ull) &&
+                     (((static_cast<uint64_t>(cfg.head_v_dim) * cfg.head_k_dim * cfg.num_v_heads * st_esz) % 256ull) == 0ull);
+  }
+  TpcLaunchParams lp = detail::make_aligned_row_launch(
+      static_cast<uint32_t>(total_work64), verify_mult, verify_aligned);
   lp.srfs = {
       SrfArg(cfg.l2_norm_qk ? 1u : 0u),
       SrfArg::f32(eff_q_scale),
@@ -931,7 +984,21 @@ void state_pool_spec_commit(Stream& stream, KernelCache& cache,
         static_cast<uint64_t>(l_cnt) * batch_size * chunks_per_state;
     check_tpc_dim_i32(total_work64, where, "total_work");
 
-    TpcLaunchParams lp = make_row_launch(static_cast<uint32_t>(total_work64));
+    TpcLaunchParams lp{};
+    if ((state_u32 % 64u) == 0u && stream.try_require_aligned(dst_pool, 256u)) {
+      lp = make_row_launch(static_cast<uint32_t>(total_work64));
+    } else {
+      // Dynamic dst_slots[b] can map adjacent batches onto the same 256B cacheline when
+      // state_bytes is not 256B-aligned; keep all batches of each cacheline-aligned layer group together.
+      const uint32_t layer_mult = detail::cacheline_row_mult_for_stride(layer_dst_bytes);
+      const uint64_t work_mult64 = static_cast<uint64_t>(batch_size) * chunks_per_state * layer_mult;
+      const uint32_t work_mult = (work_mult64 > total_work64)
+          ? static_cast<uint32_t>(total_work64)
+          : static_cast<uint32_t>(work_mult64);
+      lp = detail::make_aligned_row_launch(
+          static_cast<uint32_t>(total_work64), work_mult,
+          stream.try_require_aligned(dst_pool, 256u));
+    }
     lp.srfs = {
         SrfArg(batch_size),
         SrfArg(draft_tokens),

@@ -33,6 +33,7 @@
 #include "graph_vliw_fusion.hpp"
 #include "moe_residual.hpp"
 #include "indexing_plan.hpp"
+#include "ops_internal.hpp"
 #include "streaming_plan.hpp"
 #include "fp8_linear_plan.hpp"
 #include "quantized_gather_plan.hpp"
@@ -3150,6 +3151,43 @@ void test_vliw_phase4a_safety_regressions() {
     p_same_tid.st_tnsr(0u, IReg{3}, VReg{7});
     CHECK(p_same_tid.num_bundles() == 2u,
           "ld_tnsr -> st_tnsr sharing tid enforces 1-cycle WAR separation");
+  }
+
+  // 4. Unified 256B cacheline isolation helpers (1D outputs & small-row strict row_mult).
+  {
+    using gaudirt::ops::detail::cacheline_row_mult_for_stride;
+    using gaudirt::ops::detail::make_aligned_row_launch;
+    using gaudirt::ops::detail::output_cacheline_row_mult;
+
+    // 1D INT32 output (4B/row) -> 64 rows per 256B cacheline (e.g. paged_block_expand_2d out_cand_lens).
+    TensorDesc out_1d{};
+    out_1d.addr = AddrRef(0x1000ull);
+    out_1d.dtype = DType::INT32;
+    out_1d.ndims = 1u;
+    out_1d.dims[0] = 128u;
+    CHECK(output_cacheline_row_mult({out_1d}) == 64u,
+          "output_cacheline_row_mult handles 1D INT32 output (mult == 64)");
+    // 2D wide argmax output ({2, rows} INT32 = 8B/row) -> 32 rows per 256B cacheline.
+    TensorDesc out_wide{};
+    out_wide.addr = AddrRef(0x1000ull);
+    out_wide.dtype = DType::INT32;
+    out_wide.ndims = 2u;
+    out_wide.dims[0] = 2u;
+    out_wide.dims[1] = 128u;
+    CHECK(output_cacheline_row_mult({out_wide}) == 32u,
+          "output_cacheline_row_mult handles wide {2, rows} INT32 output (mult == 32)");
+    // Small-row strict alignment MUST NEVER drop row_mult even when rows < row_mult * 24.
+    const auto lp_small = make_aligned_row_launch(/*rows=*/10u, /*row_mult=*/64u, /*base_aligned=*/true);
+    CHECK(lp_small.box[0] == 64u && !lp_small.enable_two_boxes,
+          "make_aligned_row_launch preserves row_mult == 64 for small rows == 10");
+    // Unaligned base must fall back to single-core box[0] == rows.
+    const auto lp_unal = make_aligned_row_launch(/*rows=*/256u, /*row_mult=*/64u, /*base_aligned=*/false);
+    CHECK(lp_unal.box[0] == 256u,
+          "make_aligned_row_launch falls back to single core when base is unaligned");
+    CHECK(cacheline_row_mult_for_stride(16ull) == 16u &&
+              cacheline_row_mult_for_stride(128ull) == 2u &&
+              cacheline_row_mult_for_stride(256ull) == 1u,
+          "cacheline_row_mult_for_stride exact for 16B/128B/256B strides");
   }
 }
 

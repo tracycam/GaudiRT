@@ -97,11 +97,14 @@ void main(tensor src, tensor scale, tensor dst, tensor channel, int bn, int bk, 
       e_norm = v_i16_sel_eq_i16_b(a, 0, (short128)(short)(-1000), e_norm);
 
       const short128 es = load_es_vec_128(scale, sr, k, bk, kb, sb_large, lid);
-      const short128 ev = v_i16_sel_eq_i16_b(a, 0, (short128)(short)(-1000), e_norm + es);
+      // Exclude zero (a == 0) and NaN inputs (E4M3FN a == 0x7F or UE8M0 es == 255) from max_e_v.
+      short128 ev = v_i16_sel_eq_i16_b(a, 0, (short128)(short)(-1000), e_norm + es);
+      ev = v_i16_sel_eq_i16_b(a, 0x7F, (short128)(short)(-1000), ev);
+      ev = v_i16_sel_eq_i16_b(es, 255, (short128)(short)(-1000), ev);
       vmax = v_i16_max_b(vmax, ev);
     }
 
-    // Reduce short128 vmax -> exact broadcast int64 max_e_v (all lanes identical, in [-1000, 270]).
+    // Reduce short128 vmax -> exact broadcast int64 max_e_v (all lanes identical, in [-1000, 269]).
     const int64 vmax_i32 = (int64)vmax;
     const int64 lo_i32 = (vmax_i32 << 16) >> 16;
     const int64 hi_i32 = vmax_i32 >> 16;
@@ -109,7 +112,9 @@ void main(tensor src, tensor scale, tensor dst, tensor channel, int bn, int bk, 
     const float64 mf = v_f32_reduce_nolut_max(v_convert_i32_to_f32_b(vm, SW_RHNE));
     const int64 max_e_v = v_convert_f32_to_i32_b(mf, SW_RHNE);
 
-    const int64 e_ch_nz = v_i32_max_b(max_e_v - 141, -126);
+    // Clamp e_ch_nz to [-126, 127] so `(e_ch_nz + 127) << 23` stays finite FP32 (max 2^127),
+    // preventing es == 254 (e_norm == 15 -> max_e_v == 269) from overflowing channel scale to +Inf.
+    const int64 e_ch_nz = v_i32_min_b(v_i32_max_b(max_e_v - 141, -126), 127);
     const int64 e_ch_v = v_i32_sel_grt_i32_b(max_e_v, -500, e_ch_nz, 0);
     const uint64 ch_bits_nz = ((uint64)(e_ch_nz + 127)) << 23u;
     const uint64 ch_bits_v = v_u32_sel_grt_i32_b(max_e_v, -500, ch_bits_nz, 0x3F800000u);
@@ -147,8 +152,10 @@ void main(tensor src, tensor scale, tensor dst, tensor channel, int bn, int bk, 
       const short128 es = load_es_vec_128(scale, sr, k, bk, kb, sb_large, lid);
       const short128 e_new = e_norm + (es - ch_bias);
 
-      // Normal path (e_new >= 1): exact zero-loss shift (e_new <= 14 guaranteed).
-      const short128 mag_norm = (e_new << 3) | m_norm;
+      // Normal path (e_new >= 1): saturate e_new >= 15 (only possible at es==254, e_ch==127)
+      // to max finite IEEE-143 magnitude 0x77 (240.0) so finite values never spill to Inf/NaN.
+      const short128 mag_norm = v_i16_sel_grt_i16_b(
+          e_new, 14, (short128)(short)0x77, (e_new << 3) | m_norm);
 
       // Subnormal/underflow path (e_new <= 0, sh = 1 - e_new >= 1): exact RNE rounding.
       const short128 sig = m_norm + (short128)(short)8;
@@ -174,6 +181,9 @@ void main(tensor src, tensor scale, tensor dst, tensor channel, int bn, int bk, 
 
       short128 mag_out = v_i16_sel_grt_i16_b(e_new, 0, mag_norm, mag_sub);
       mag_out = v_i16_sel_eq_i16_b(a, 0, (short128)(short)0, mag_out);
+      // Preserve E4M3FN NaN (a == 0x7F) and UE8M0 NaN (es == 255) as IEEE-143 NaN (0x7F).
+      mag_out = v_i16_sel_eq_i16_b(a, 0x7F, (short128)(short)0x7F, mag_out);
+      mag_out = v_i16_sel_eq_i16_b(es, 255, (short128)(short)0x7F, mag_out);
       const short128 out128 = sign | mag_out;
 
       v_u16_st_tnsr((int5){k, r, 0, 0, 0}, dst, (ushort128)out128, SW_PACK | SW_PCK_16_TO_8);

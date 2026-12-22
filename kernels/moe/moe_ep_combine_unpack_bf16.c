@@ -51,9 +51,9 @@ void main(tensor sent_out, tensor send_meta, tensor tok_rank_slot, tensor out_bu
           for (int i = 0; i < n_hit; ++i) {
             const int r = rows[i];
             const float128 e0 = convert_bfloat128_to_float128(
-                v_bf16_ld_tnsr_b((int5){h0, r, 0, 0, 0}, sent_out), SW_LINEAR);
+                v_bf16_ld_tnsr_b((int5){h0, r, 0, 0, 0}, sent_out), 0);
             const float128 e1 = convert_bfloat128_to_float128(
-                v_bf16_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, sent_out), SW_LINEAR);
+                v_bf16_ld_tnsr_b((int5){h0 + 128, r, 0, 0, 0}, sent_out), 0);
             a0 += e0.v1;
             a1 += e0.v2;
             a2 += e1.v1;
@@ -62,9 +62,9 @@ void main(tensor sent_out, tensor send_meta, tensor tok_rank_slot, tensor out_bu
           const float128 p0 = {a0, a1};
           const float128 p1 = {a2, a3};
           v_bf16_st_tnsr((int5){h0, tok, 0, 0, 0}, out_buf,
-                         convert_float128_to_bfloat128(p0, SW_LINEAR | SW_RHNE));
+                         convert_float128_to_bfloat128(p0, SW_RHNE));
           v_bf16_st_tnsr((int5){h0 + 128, tok, 0, 0, 0}, out_buf,
-                         convert_float128_to_bfloat128(p1, SW_LINEAR | SW_RHNE));
+                         convert_float128_to_bfloat128(p1, SW_RHNE));
         } else {
           for (int sub = 0; sub < valid_h; sub += 128) {
             const int col = h0 + sub;
@@ -74,12 +74,12 @@ void main(tensor sent_out, tensor send_meta, tensor tok_rank_slot, tensor out_bu
             for (int i = 0; i < n_hit; ++i) {
               const int r = rows[i];
               const float128 e0 = convert_bfloat128_to_float128(
-                  v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, sent_out), SW_LINEAR);
+                  v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, sent_out), 0);
               a0 += e0.v1;
               a1 += e0.v2;
             }
             const float128 pair = {a0, a1};
-            const bfloat128 bf = convert_float128_to_bfloat128(pair, SW_LINEAR | SW_RHNE);
+            const bfloat128 bf = convert_float128_to_bfloat128(pair, SW_RHNE);
             if (rem == 128) {
               v_bf16_st_tnsr((int5){col, tok, 0, 0, 0}, out_buf, bf);
             } else {

@@ -55,46 +55,80 @@ void main(tensor topk_ids, tensor mme_tok,
         }
       }
 
-      // Single 256B vector store per expert (+ 1 count store at [mme_cap, le])!
-      if (elen > 0) {
-        v_i32_st_tnsr((int5){0, eb + 0, 0, 0, 0}, mme_tok, v0);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 0, 0, 0, 0}, mme_tok), cnt[0]);
-      }
-      if (elen > 1) {
-        v_i32_st_tnsr((int5){0, eb + 1, 0, 0, 0}, mme_tok, v1);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 1, 0, 0, 0}, mme_tok), cnt[1]);
-      }
-      if (elen > 2) {
-        v_i32_st_tnsr((int5){0, eb + 2, 0, 0, 0}, mme_tok, v2);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 2, 0, 0, 0}, mme_tok), cnt[2]);
-      }
-      if (elen > 3) {
-        v_i32_st_tnsr((int5){0, eb + 3, 0, 0, 0}, mme_tok, v3);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 3, 0, 0, 0}, mme_tok), cnt[3]);
-      }
-      if (elen > 4) {
-        v_i32_st_tnsr((int5){0, eb + 4, 0, 0, 0}, mme_tok, v4);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 4, 0, 0, 0}, mme_tok), cnt[4]);
-      }
-      if (elen > 5) {
-        v_i32_st_tnsr((int5){0, eb + 5, 0, 0, 0}, mme_tok, v5);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 5, 0, 0, 0}, mme_tok), cnt[5]);
-      }
-      if (elen > 6) {
-        v_i32_st_tnsr((int5){0, eb + 6, 0, 0, 0}, mme_tok, v6);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 6, 0, 0, 0}, mme_tok), cnt[6]);
-      }
-      if (elen > 7) {
-        v_i32_st_tnsr((int5){0, eb + 7, 0, 0, 0}, mme_tok, v7);
-        s_i32_st_g(gen_addr((int5){mme_cap, eb + 7, 0, 0, 0}, mme_tok), cnt[7]);
-      }
-    } else {
-      // General path for mme_cap > 64: initialize own rows to -1 via vector stores, then scatter.
-      for (int el = 0; el < elen; ++el) {
-        for (int s0 = 0; s0 < mme_cap; s0 += 64) {
-          v_i32_st_tnsr((int5){s0, eb + el, 0, 0, 0}, mme_tok, neg1);
+      // Pure Tensor Store path (zero s_i32_st_g mixing on the same address / Pitfall #23):
+      // when mme_cap < 64, fold cnt[el] into lane mme_cap of v_el and emit one 256B store;
+      // when mme_cap == 64, lane 64 lies in the next 256B cacheline and uses partial Tensor Store.
+      const int64 cap_v = (int64)mme_cap;
+      if (mme_cap < 64) {
+        if (elen > 0) {
+          v0 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[0], v0);
+          v_i32_st_tnsr((int5){0, eb + 0, 0, 0, 0}, mme_tok, v0);
+        }
+        if (elen > 1) {
+          v1 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[1], v1);
+          v_i32_st_tnsr((int5){0, eb + 1, 0, 0, 0}, mme_tok, v1);
+        }
+        if (elen > 2) {
+          v2 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[2], v2);
+          v_i32_st_tnsr((int5){0, eb + 2, 0, 0, 0}, mme_tok, v2);
+        }
+        if (elen > 3) {
+          v3 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[3], v3);
+          v_i32_st_tnsr((int5){0, eb + 3, 0, 0, 0}, mme_tok, v3);
+        }
+        if (elen > 4) {
+          v4 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[4], v4);
+          v_i32_st_tnsr((int5){0, eb + 4, 0, 0, 0}, mme_tok, v4);
+        }
+        if (elen > 5) {
+          v5 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[5], v5);
+          v_i32_st_tnsr((int5){0, eb + 5, 0, 0, 0}, mme_tok, v5);
+        }
+        if (elen > 6) {
+          v6 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[6], v6);
+          v_i32_st_tnsr((int5){0, eb + 6, 0, 0, 0}, mme_tok, v6);
+        }
+        if (elen > 7) {
+          v7 = v_i32_sel_eq_i32_b(lane_ids, cap_v, (int64)cnt[7], v7);
+          v_i32_st_tnsr((int5){0, eb + 7, 0, 0, 0}, mme_tok, v7);
+        }
+      } else {
+        if (elen > 0) {
+          v_i32_st_tnsr((int5){0, eb + 0, 0, 0, 0}, mme_tok, v0);
+          v_i32_st_tnsr_partial((int5){64, eb + 0, 0, 0, 0}, mme_tok, (int64)cnt[0], 0, 0);
+        }
+        if (elen > 1) {
+          v_i32_st_tnsr((int5){0, eb + 1, 0, 0, 0}, mme_tok, v1);
+          v_i32_st_tnsr_partial((int5){64, eb + 1, 0, 0, 0}, mme_tok, (int64)cnt[1], 0, 0);
+        }
+        if (elen > 2) {
+          v_i32_st_tnsr((int5){0, eb + 2, 0, 0, 0}, mme_tok, v2);
+          v_i32_st_tnsr_partial((int5){64, eb + 2, 0, 0, 0}, mme_tok, (int64)cnt[2], 0, 0);
+        }
+        if (elen > 3) {
+          v_i32_st_tnsr((int5){0, eb + 3, 0, 0, 0}, mme_tok, v3);
+          v_i32_st_tnsr_partial((int5){64, eb + 3, 0, 0, 0}, mme_tok, (int64)cnt[3], 0, 0);
+        }
+        if (elen > 4) {
+          v_i32_st_tnsr((int5){0, eb + 4, 0, 0, 0}, mme_tok, v4);
+          v_i32_st_tnsr_partial((int5){64, eb + 4, 0, 0, 0}, mme_tok, (int64)cnt[4], 0, 0);
+        }
+        if (elen > 5) {
+          v_i32_st_tnsr((int5){0, eb + 5, 0, 0, 0}, mme_tok, v5);
+          v_i32_st_tnsr_partial((int5){64, eb + 5, 0, 0, 0}, mme_tok, (int64)cnt[5], 0, 0);
+        }
+        if (elen > 6) {
+          v_i32_st_tnsr((int5){0, eb + 6, 0, 0, 0}, mme_tok, v6);
+          v_i32_st_tnsr_partial((int5){64, eb + 6, 0, 0, 0}, mme_tok, (int64)cnt[6], 0, 0);
+        }
+        if (elen > 7) {
+          v_i32_st_tnsr((int5){0, eb + 7, 0, 0, 0}, mme_tok, v7);
+          v_i32_st_tnsr_partial((int5){64, eb + 7, 0, 0, 0}, mme_tok, (int64)cnt[7], 0, 0);
         }
       }
+    } else {
+      // General path for mme_cap > 64: pure scalar s_i32_st_g (no v_i32_st_tnsr mixing on
+      // the same address; every slot in [0..mme_cap] is written exactly once).
       for (int tok = 0; tok < num_tokens; ++tok) {
         int5 rp = {0, tok, 0, 0, 0};
         for (int k = 0; k < top_k; ++k) {
@@ -111,6 +145,10 @@ void main(tensor topk_ids, tensor mme_tok,
         }
       }
       for (int el = 0; el < elen; ++el) {
+        const int filled = s_i32_min(cnt[el], mme_cap);
+        for (int s = filled; s < mme_cap; ++s) {
+          s_i32_st_g(gen_addr((int5){s, eb + el, 0, 0, 0}, mme_tok), -1);
+        }
         s_i32_st_g(gen_addr((int5){mme_cap, eb + el, 0, 0, 0}, mme_tok), cnt[el]);
       }
     }

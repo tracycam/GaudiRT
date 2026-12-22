@@ -7,10 +7,10 @@
 //
 // Streams splits 0 .. num_splits - 1 in ascending split order through `st_vlm_prune_topk`,
 // preserving exact global ascending column order and deterministic smallest-index tie-breaking
-// for arbitrary num_splits <= 24 and k <= 1024 using only 24 KiB VLM and 0 SFU LUTs.
+// for arbitrary num_splits <= 24 and k <= 2048 using 52 KiB VLM (12 KiB spill headroom) and 0 LUTs.
 
 #define ST_MAX_K_VECS   32
-#define ST_MAX_BUF_VECS 64
+#define ST_MAX_BUF_VECS 48
 #include "topk_stream_vlm.h"
 
 void main(tensor part_vals, tensor part_idx, tensor out_vals, tensor out_idx,
