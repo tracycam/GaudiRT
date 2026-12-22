@@ -210,8 +210,12 @@ VId v_exp_f32_safe(VliwBlock& b, VId x) {
 
   VId mant = b.v_mac_f32(q1, r4, q0);
   VId res = b.v_add_i32(mant, b.v_shl_i32_imm(ni, 23u));
-  return b.v_sel_bi(VpuOp::SelLess, OpType::F32, x, float_to_u32(-87.33654475f),
-                    b.v_const_f32(0.0f), res);
+  VId out = b.v_sel_bi(VpuOp::SelLess, OpType::F32, x, float_to_u32(-87.33654475f),
+                       b.v_const_f32(0.0f), res);
+  // Preserve IEEE +Inf and NaN cleanly (never clamp NaN to finite).
+  VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
+  out = b.v_sel_bi(VpuOp::SelEq, OpType::U32, x, 0x7f800000u, x, out);
+  return b.v_sel_bi(VpuOp::SelGrt, OpType::U32, xabs, 0x7f800000u, x, out);
 }
 
 VId v_log_f32_safe(VliwBlock& b, VId x) {
@@ -467,7 +471,9 @@ VId v_softplus_f32_safe(VliwBlock& b, VId x, float beta, float threshold) {
   if (beta != 1.0f) {
     sp = b.v_mul_f32_imm(sp, 1.0f / beta);
   }
-  return b.v_sel_bi(VpuOp::SelGrt, OpType::F32, z, float_to_u32(threshold), x, sp);
+  VId out = b.v_sel_bi(VpuOp::SelGrt, OpType::F32, z, float_to_u32(threshold), x, sp);
+  VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
+  return b.v_sel_bi(VpuOp::SelGrt, OpType::U32, xabs, 0x7f800000u, x, out);
 }
 
 namespace {

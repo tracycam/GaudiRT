@@ -1992,22 +1992,40 @@ class CodegenVliwCompiler {
         bank_width.push_back(node_is_16b_bank(id) ? 1u : 2u);
       }
     }
+    // Compute last Pass-1 consumer node index for every p0_to_p1 cut vertex so a p1_to_p2
+    // bank can only reuse a p0_to_p1 bank strictly after its final Pass-1 read.
+    std::vector<uint32_t> last_p1_use(n, 0u);
+    for (uint32_t u = 0; u < n; ++u) {
+      if (!need_p1[u]) continue;
+      const auto& nu = nodes[u];
+      const uint32_t ar = ir_op_arity(nu.op);
+      if (ar >= 1u && nu.a < n) last_p1_use[nu.a] = std::max(last_p1_use[nu.a], u);
+      if (ar >= 2u && nu.b < n) last_p1_use[nu.b] = std::max(last_p1_use[nu.b], u);
+      if (ar >= 3u && nu.c < n) last_p1_use[nu.c] = std::max(last_p1_use[nu.c], u);
+    }
+    struct ReusableBank {
+      uint32_t bank = 0u;
+      uint32_t last_use = 0u;
+    };
+    std::vector<ReusableBank> reusable_bank_info;
     for (uint32_t id = 0; id < n; ++id) {
       if (p0_to_p1[id] && !p0_to_p2[id]) {
         const uint32_t b = static_cast<uint32_t>(bank_width.size());
         cut0_bank[id] = static_cast<int32_t>(b);
         bank_width.push_back(node_is_16b_bank(id) ? 1u : 2u);
-        reusable_banks.push_back(b);
+        reusable_bank_info.push_back(ReusableBank{b, last_p1_use[id]});
       }
     }
-    std::vector<uint8_t> reused(reusable_banks.size(), 0u);
+    std::vector<uint8_t> reused(reusable_bank_info.size(), 0u);
     for (uint32_t id = 0; id < n; ++id) {
       if (p1_to_p2[id]) {
         const uint32_t need_w = node_is_16b_bank(id) ? 1u : 2u;
         int32_t picked = -1;
-        for (size_t ri = 0; ri < reusable_banks.size(); ++ri) {
-          if (!reused[ri] && bank_width[reusable_banks[ri]] >= need_w) {
-            picked = static_cast<int32_t>(reusable_banks[ri]);
+        for (size_t ri = 0; ri < reusable_bank_info.size(); ++ri) {
+          if (!reused[ri] &&
+              bank_width[reusable_bank_info[ri].bank] >= need_w &&
+              id >= reusable_bank_info[ri].last_use) {
+            picked = static_cast<int32_t>(reusable_bank_info[ri].bank);
             reused[ri] = 1u;
             break;
           }
@@ -2492,6 +2510,9 @@ class CodegenVliwCompiler {
             break;
           case IrOp::Add:
           case IrOp::Sub:
+            // Only zero-preserving if BOTH operands are vectors (0 +/- non-zero scalar != 0).
+            if (!nodes[nodes[id].a].is_vec || !nodes[nodes[id].b].is_vec) zp = false;
+            break;
           case IrOp::Mul:
           case IrOp::Neg:
           case IrOp::Abs:

@@ -3090,6 +3090,69 @@ void test_vliw_fp8_all_lanes_and_pack16to8() {
         "Native mac.bf16 + 1-slot BF16 VLM + ColVec-preloaded RMSNorm compiles cleanly");
 }
 
+void test_vliw_phase4a_safety_regressions() {
+  std::printf("[Test] Phase G4a VLIW Safety Regressions (128b VPU-ext, scalar zp, NaN topk/cumsum)...\n");
+  using namespace gaudirt::hw::vliw;
+  using namespace gaudirt::ops::vliw;
+
+  // 1. try_compress_bundle_128 MUST reject VPU-ext opcodes (mov_dg, sel_eq, form_fp_num, mov_g)
+  //    even when src_c == 0 && src_d == 0 (e.g. referencing V0).
+  {
+    const LoadSlot ld{};
+    const SpuSlot spu{};
+    const StoreSlot st{};
+    std::array<uint64_t, 2> out16{};
+    const VpuSlot v_sel0 = make::vpu_sel_vvvv(
+        VpuOp::SelEq, OpType::I32, VReg{1}, VReg{2}, VReg{3}, VReg{0}, VReg{0});
+    CHECK(!try_compress_bundle_128(ld, spu, v_sel0, st, encode_bundle(ld, spu, v_sel0, st), out16),
+          "128-bit compressor rejects sel_eq with src_c == src_d == V0");
+
+    const VpuSlot v_dg0 = make::vpu_mov_dg_all(VReg{1}, VReg{2}, 0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(!try_compress_bundle_128(ld, spu, v_dg0, st, encode_bundle(ld, spu, v_dg0, st), out16),
+          "128-bit compressor rejects mov_dg with src_c == src_d == 0");
+
+    const VpuSlot v_mg0 = make::vpu_mov_g(VReg{1}, VReg{2}, 0u, 0u);
+    CHECK(!try_compress_bundle_128(ld, spu, v_mg0, st, encode_bundle(ld, spu, v_mg0, st), out16),
+          "128-bit compressor rejects mov_g with src_c == src_d == 0");
+  }
+
+  // 2. RowReduce with Add(Full2D, ConstF32(1.0)) must NOT skip tail-masking (zero_preserving_p0=false)
+  //    and compiles cleanly; also check NaN-safe exp/softplus/cumsum/row_topk compile cleanly.
+  {
+    RowReduceBuilder rb("add_const_sum");
+    Val x = rb.input(DType::BF16, Broadcast::Full2D);
+    Val y = rb.add(x, rb.constant(1.0f));
+    Val s = rb.reduce_sum(y);
+    rb.output_row_scalar(s, DType::FP32);
+    const auto bin = compile_codegen_vliw(rb.build());
+    CHECK(!bin.empty() && (bin.size() % 32u) == 0u,
+          "RowReduce Add(Full2D, ConstF32) compiles cleanly without broken zero-preserving shortcut");
+
+    const auto bin_cs = emit_cumsum_last_dim_vliw(DType::BF16, /*exclusive=*/false);
+    const auto bin_tk_max = emit_row_topk_vliw(DType::BF16, /*largest=*/true);
+    const auto bin_tk_min = emit_row_topk_vliw(DType::FP32, /*largest=*/false);
+    CHECK(!bin_cs.empty() && (bin_cs.size() % 32u) == 0u,
+          "NaN-safe BF16 cumsum VLIW compiles cleanly");
+    CHECK(!bin_tk_max.empty() && !bin_tk_min.empty(),
+          "Total-order NaN-safe row_topk VLIW (largest/smallest) compiles cleanly");
+  }
+
+  // 3. ld_tnsr -> st_tnsr same-coord / same-tid WAR separation vs disjoint dual-issue.
+  {
+    VliwProgram p_same_coord;
+    p_same_coord.ld_tnsr(VReg{0}, 0u, IReg{2});
+    p_same_coord.st_tnsr(1u, IReg{2}, VReg{7});
+    CHECK(p_same_coord.num_bundles() == 2u,
+          "ld_tnsr -> st_tnsr sharing coord IReg enforces 1-cycle WAR separation");
+
+    VliwProgram p_same_tid;
+    p_same_tid.ld_tnsr(VReg{0}, 0u, IReg{2});
+    p_same_tid.st_tnsr(0u, IReg{3}, VReg{7});
+    CHECK(p_same_tid.num_bundles() == 2u,
+          "ld_tnsr -> st_tnsr sharing tid enforces 1-cycle WAR separation");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3111,6 +3174,7 @@ int main() {
   test_graph_vliw_fusion_planner();
   test_moe_plan_supports_valid_tokens();
   test_vliw_fp8_all_lanes_and_pack16to8();
+  test_vliw_phase4a_safety_regressions();
 
   if (g_failures == 0) {
     std::printf("=== Test 00b: ALL L2 PURE-HOST UNIT TESTS PASSED ===\n");

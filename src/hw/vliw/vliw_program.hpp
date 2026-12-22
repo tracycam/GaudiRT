@@ -286,16 +286,20 @@ class VliwProgram {
   void note_loop_read_s(uint8_t idx, uint32_t c);
   void note_loop_read_i(uint8_t idx, uint32_t c);
   void note_loop_read_sp(uint8_t idx, uint32_t c);
+  void note_loop_read_ad(uint8_t idx, uint32_t c);
+  void note_loop_read_vp(uint8_t idx, uint32_t c);
   void note_loop_read_vlm(uint32_t slot, uint32_t c);
   void note_loop_read_vlm_dyn(uint32_t c);
   void note_loop_read_st_partial(uint32_t c);
-  void note_loop_write_v(uint8_t idx, uint32_t ready_c);
-  void note_loop_write_s(uint8_t idx, uint32_t ready_c);
-  void note_loop_write_i(uint8_t idx, uint32_t ready_c);
-  void note_loop_write_sp(uint8_t idx, uint32_t ready_c);
-  void note_loop_write_vlm(uint32_t slot, uint32_t ready_c);
-  void note_loop_write_vlm_dyn(uint32_t ready_c);
-  void note_loop_write_st_partial(uint32_t ready_c);
+  void note_loop_write_v(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_s(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_i(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_sp(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_ad(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_vp(uint8_t idx, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_vlm(uint32_t slot, uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_vlm_dyn(uint32_t issue_c, uint32_t ready_c);
+  void note_loop_write_st_partial(uint32_t issue_c, uint32_t ready_c);
 
   // consumer_kind: 0 = normal ALU/LD/ST, 1 = jmpr (2 cyc), 2 = loop (3 cyc)
   uint32_t pred_read_ready(Pred p, uint8_t consumer_kind = 0u) const;
@@ -328,6 +332,8 @@ class VliwProgram {
   // Strict tensor & scalar global memory ordering barriers.
   uint32_t last_tnsr_store_ = 0;
   uint32_t last_tnsr_load_ = 0;
+  std::array<uint32_t, 16> last_tnsr_load_by_tid_{};
+  std::array<uint32_t, 32> last_tnsr_load_by_coord_{};
   uint32_t last_scalar_mem_ = 0;
   uint32_t last_mmio_op_ = 0;
   bool used_st_g_ = false;
@@ -350,13 +356,26 @@ class VliwProgram {
     std::array<uint32_t, 36> s_first_read{};
     std::array<uint32_t, 32> i_first_read{};
     std::array<uint32_t, 16> sp_first_read{};
+    std::array<uint32_t, 8>  ad_first_read{};
+    std::array<uint32_t, 16> vp_first_read{};
     std::array<uint32_t, 256> vlm_first_read{};
     std::array<uint32_t, 1> vlm_dyn_first_read{};
     std::array<uint32_t, 1> st_part_first_read{};
+    std::array<uint32_t, 32> v_first_write{};
+    std::array<uint32_t, 36> s_first_write{};
+    std::array<uint32_t, 32> i_first_write{};
+    std::array<uint32_t, 16> sp_first_write{};
+    std::array<uint32_t, 8>  ad_first_write{};
+    std::array<uint32_t, 16> vp_first_write{};
+    std::array<uint32_t, 256> vlm_first_write{};
+    std::array<uint32_t, 1> vlm_dyn_first_write{};
+    std::array<uint32_t, 1> st_part_first_write{};
     std::array<uint32_t, 32> v_last_write_ready{};
     std::array<uint32_t, 36> s_last_write_ready{};
     std::array<uint32_t, 32> i_last_write_ready{};
     std::array<uint32_t, 16> sp_last_write_ready{};
+    std::array<uint32_t, 8>  ad_last_write_ready{};
+    std::array<uint32_t, 16> vp_last_write_ready{};
     std::array<uint32_t, 256> vlm_last_write_ready{};
     std::array<uint32_t, 1> vlm_dyn_last_write_ready{};
     std::array<uint32_t, 1> st_part_last_write_ready{};

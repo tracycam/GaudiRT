@@ -184,6 +184,24 @@ void VliwProgram::note_loop_read_sp(uint8_t idx, uint32_t c) {
   }
 }
 
+void VliwProgram::note_loop_read_ad(uint8_t idx, uint32_t c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (c >= f.body_start_idx) {
+      f.ad_first_read[idx] = std::min(f.ad_first_read[idx], c);
+    }
+  }
+}
+
+void VliwProgram::note_loop_read_vp(uint8_t idx, uint32_t c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (c >= f.body_start_idx) {
+      f.vp_first_read[idx] = std::min(f.vp_first_read[idx], c);
+    }
+  }
+}
+
 void VliwProgram::note_loop_read_vlm(uint32_t slot, uint32_t c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
@@ -211,51 +229,92 @@ void VliwProgram::note_loop_read_st_partial(uint32_t c) {
   }
 }
 
-void VliwProgram::note_loop_write_v(uint8_t idx, uint32_t ready_c) {
+void VliwProgram::note_loop_write_v(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.v_first_write[idx] = std::min(f.v_first_write[idx], issue_c);
+    }
     f.v_last_write_ready[idx] = std::max(f.v_last_write_ready[idx], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_s(uint8_t idx, uint32_t ready_c) {
+void VliwProgram::note_loop_write_s(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.s_first_write[idx] = std::min(f.s_first_write[idx], issue_c);
+    }
     f.s_last_write_ready[idx] = std::max(f.s_last_write_ready[idx], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_i(uint8_t idx, uint32_t ready_c) {
+void VliwProgram::note_loop_write_i(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.i_first_write[idx] = std::min(f.i_first_write[idx], issue_c);
+    }
     f.i_last_write_ready[idx] = std::max(f.i_last_write_ready[idx], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_sp(uint8_t idx, uint32_t ready_c) {
+void VliwProgram::note_loop_write_sp(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.sp_first_write[idx] = std::min(f.sp_first_write[idx], issue_c);
+    }
     f.sp_last_write_ready[idx] = std::max(f.sp_last_write_ready[idx], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_vlm(uint32_t slot, uint32_t ready_c) {
+void VliwProgram::note_loop_write_ad(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.ad_first_write[idx] = std::min(f.ad_first_write[idx], issue_c);
+    }
+    f.ad_last_write_ready[idx] = std::max(f.ad_last_write_ready[idx], ready_c);
+  }
+}
+
+void VliwProgram::note_loop_write_vp(uint8_t idx, uint32_t issue_c, uint32_t ready_c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.vp_first_write[idx] = std::min(f.vp_first_write[idx], issue_c);
+    }
+    f.vp_last_write_ready[idx] = std::max(f.vp_last_write_ready[idx], ready_c);
+  }
+}
+
+void VliwProgram::note_loop_write_vlm(uint32_t slot, uint32_t issue_c, uint32_t ready_c) {
+  for (uint32_t fi : open_loop_stack_) {
+    auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.vlm_first_write[slot] = std::min(f.vlm_first_write[slot], issue_c);
+    }
     f.vlm_last_write_ready[slot] = std::max(f.vlm_last_write_ready[slot], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_vlm_dyn(uint32_t ready_c) {
+void VliwProgram::note_loop_write_vlm_dyn(uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.vlm_dyn_first_write[0] = std::min(f.vlm_dyn_first_write[0], issue_c);
+    }
     f.vlm_dyn_last_write_ready[0] = std::max(f.vlm_dyn_last_write_ready[0], ready_c);
   }
 }
 
-void VliwProgram::note_loop_write_st_partial(uint32_t ready_c) {
+void VliwProgram::note_loop_write_st_partial(uint32_t issue_c, uint32_t ready_c) {
   for (uint32_t fi : open_loop_stack_) {
     auto& f = loop_frames_[fi];
+    if (issue_c >= f.body_start_idx) {
+      f.st_part_first_write[0] = std::min(f.st_part_first_write[0], issue_c);
+    }
     f.st_part_last_write_ready[0] = std::max(f.st_part_last_write_ready[0], ready_c);
   }
 }
@@ -274,6 +333,7 @@ void VliwProgram::record_pred_read(Pred p, uint32_t c) {
   if (p.is_always()) return;
   if (p.is_vector()) {
     record_read(vpreg_[p.id - 16u], c);
+    note_loop_read_vp(static_cast<uint8_t>(p.id - 16u), c);
   } else {
     record_read(spreg_[p.id], c);
     note_loop_read_sp(p.id, c);
@@ -446,13 +506,26 @@ LoopHandle VliwProgram::emit_loop_packet(const LoopPacket& lp, uint32_t min_c,
   frame.s_first_read.fill(kNoRead);
   frame.i_first_read.fill(kNoRead);
   frame.sp_first_read.fill(kNoRead);
+  frame.ad_first_read.fill(kNoRead);
+  frame.vp_first_read.fill(kNoRead);
   frame.vlm_first_read.fill(kNoRead);
   frame.vlm_dyn_first_read.fill(kNoRead);
   frame.st_part_first_read.fill(kNoRead);
+  frame.v_first_write.fill(kNoRead);
+  frame.s_first_write.fill(kNoRead);
+  frame.i_first_write.fill(kNoRead);
+  frame.sp_first_write.fill(kNoRead);
+  frame.ad_first_write.fill(kNoRead);
+  frame.vp_first_write.fill(kNoRead);
+  frame.vlm_first_write.fill(kNoRead);
+  frame.vlm_dyn_first_write.fill(kNoRead);
+  frame.st_part_first_write.fill(kNoRead);
   frame.v_last_write_ready.fill(0u);
   frame.s_last_write_ready.fill(0u);
   frame.i_last_write_ready.fill(0u);
   frame.sp_last_write_ready.fill(0u);
+  frame.ad_last_write_ready.fill(0u);
+  frame.vp_last_write_ready.fill(0u);
   frame.vlm_last_write_ready.fill(0u);
   frame.vlm_dyn_last_write_ready.fill(0u);
   frame.st_part_last_write_ready.fill(0u);
@@ -518,13 +591,13 @@ void VliwProgram::loop_end(const LoopHandle& h) {
     end_c = std::max(end_c, f.max_label_pos + 6u);
   }
 
-  // Backedge hazard check: for every register both written inside this loop and read inside
-  // this loop, the next iteration executes `first_read` at offset `(first_read - body_start)`
-  // after `end_c`. So we need: `end_c + (first_read - body_start) >= last_write_ready`!
-  auto check_backedge = [&](const auto& first_read, const auto& last_wr_ready) {
-    for (size_t i = 0; i < first_read.size(); ++i) {
-      if (last_wr_ready[i] == 0u || first_read[i] == kNoRead) continue;
-      const uint32_t next_iter_offset = first_read[i] - f.body_start_idx;
+  // Backedge hazard check (both RAW and cross-iteration WAW): for every register written
+  // inside this loop, the next iteration's `first_read` AND `first_write` must occur at or
+  // after `last_write_ready`: `end_c + (first_access - body_start) >= last_write_ready`.
+  auto check_backedge = [&](const auto& first_access, const auto& last_wr_ready) {
+    for (size_t i = 0; i < first_access.size(); ++i) {
+      if (last_wr_ready[i] == 0u || first_access[i] == kNoRead) continue;
+      const uint32_t next_iter_offset = first_access[i] - f.body_start_idx;
       if (last_wr_ready[i] > next_iter_offset) {
         end_c = std::max(end_c, last_wr_ready[i] - next_iter_offset);
       }
@@ -534,9 +607,20 @@ void VliwProgram::loop_end(const LoopHandle& h) {
   check_backedge(f.s_first_read, f.s_last_write_ready);
   check_backedge(f.i_first_read, f.i_last_write_ready);
   check_backedge(f.sp_first_read, f.sp_last_write_ready);
+  check_backedge(f.ad_first_read, f.ad_last_write_ready);
+  check_backedge(f.vp_first_read, f.vp_last_write_ready);
   check_backedge(f.vlm_first_read, f.vlm_last_write_ready);
   check_backedge(f.vlm_dyn_first_read, f.vlm_dyn_last_write_ready);
   check_backedge(f.st_part_first_read, f.st_part_last_write_ready);
+  check_backedge(f.v_first_write, f.v_last_write_ready);
+  check_backedge(f.s_first_write, f.s_last_write_ready);
+  check_backedge(f.i_first_write, f.i_last_write_ready);
+  check_backedge(f.sp_first_write, f.sp_last_write_ready);
+  check_backedge(f.ad_first_write, f.ad_last_write_ready);
+  check_backedge(f.vp_first_write, f.vp_last_write_ready);
+  check_backedge(f.vlm_first_write, f.vlm_last_write_ready);
+  check_backedge(f.vlm_dyn_first_write, f.vlm_dyn_last_write_ready);
+  check_backedge(f.st_part_first_write, f.st_part_last_write_ready);
 
   if (end_c > bundles_.size()) {
     ensure_bundle(end_c - 1u);
@@ -619,7 +703,7 @@ void VliwProgram::emit_spu_s(const SpuSlot& sl, SReg dst,
   if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
   record_pred_read(p, c);
   record_write(sreg_[dst.idx], c, s_lat, lat::kSpuToStMmio, s_lat, s_lat, false);
-  note_loop_write_s(dst.idx, c + std::max(s_lat, lat::kSpuToStMmio));
+  note_loop_write_s(dst.idx, c, c + std::max(s_lat, lat::kSpuToStMmio));
 }
 
 void VliwProgram::emit_spu_cmp(const SpuSlot& sl, SpReg dst, SReg a, SReg b) {
@@ -637,7 +721,7 @@ void VliwProgram::emit_spu_cmp(const SpuSlot& sl, SpReg dst, SReg a, SReg b) {
   record_write(spreg_[dst.idx], c, lat::kSpuCmpToPred, lat::kSpuCmpToJmpr,
                lat::kSpuCmpToPred, lat::kSpuCmpToLoop, false);
   spreg_[dst.idx].ready_loop = std::max(spreg_[dst.idx].ready_loop, c + lat::kSpuCmpToLoop);
-  note_loop_write_sp(dst.idx, c + lat::kSpuCmpToLoop);
+  note_loop_write_sp(dst.idx, c, c + lat::kSpuCmpToLoop);
 }
 
 void VliwProgram::emit_vpu_v(const VpuSlot& sl, VReg dst, std::initializer_list<VReg> vsrcs,
@@ -654,7 +738,7 @@ void VliwProgram::emit_vpu_v(const VpuSlot& sl, VReg dst, std::initializer_list<
   if (!p.is_always()) { record_read(vreg_[dst.idx], c); note_loop_read_v(dst.idx, c); }
   record_pred_read(p, c);
   record_write(vreg_[dst.idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, partial);
-  note_loop_write_v(dst.idx, c + v_lat);
+  note_loop_write_v(dst.idx, c, c + v_lat);
 }
 
 void VliwProgram::emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_list<VReg> vsrcs) {
@@ -672,7 +756,7 @@ void VliwProgram::emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_lis
   record_pred_read(p, c);
   record_write(vreg_[acc.idx], c, lat::kVpuFma, lat::kVpuMacAccFwd,
                lat::kToStTnsr, lat::kVpuFma, false);
-  note_loop_write_v(acc.idx, c + lat::kVpuFma);
+  note_loop_write_v(acc.idx, c, c + lat::kVpuFma);
 }
 
 void VliwProgram::emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat) {
@@ -693,8 +777,8 @@ void VliwProgram::emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_l
   record_pred_read(p, c);
   record_write(vreg_[dst.lo().idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, false);
   record_write(vreg_[dst.hi().idx], c, v_lat, v_lat, lat::kToStTnsr, v_lat, false);
-  note_loop_write_v(dst.lo().idx, c + v_lat);
-  note_loop_write_v(dst.hi().idx, c + v_lat);
+  note_loop_write_v(dst.lo().idx, c, c + v_lat);
+  note_loop_write_v(dst.hi().idx, c, c + v_lat);
 }
 
 // --- SPU Operations ---
@@ -775,7 +859,7 @@ void VliwProgram::s_add_irf(IReg dst, IReg a, IReg b, uint8_t mask, Pred p) {
   if (!p.is_always()) { record_read(ireg_[dst.idx], c); note_loop_read_i(dst.idx, c); }
   record_pred_read(p, c);
   record_write(ireg_[dst.idx], c, lat::kAddIrf, lat::kAddIrf, lat::kAddIrf, lat::kAddIrf, false);
-  note_loop_write_i(dst.idx, c + lat::kAddIrf);
+  note_loop_write_i(dst.idx, c, c + lat::kAddIrf);
 }
 
 void VliwProgram::s_mov_irf_dim(SReg dst, IReg src, uint8_t dim, Pred p) {
@@ -790,7 +874,7 @@ void VliwProgram::s_mov_irf_dim(SReg dst, IReg src, uint8_t dim, Pred p) {
   record_pred_read(p, c);
   record_write(sreg_[dst.idx], c, lat::kSpuAlu, lat::kSpuToStMmio,
                lat::kSpuAlu, lat::kSpuAlu, false);
-  note_loop_write_s(dst.idx, c + lat::kSpuAlu);
+  note_loop_write_s(dst.idx, c, c + lat::kSpuToStMmio);
 }
 
 void VliwProgram::s_convert_i32_to_f32(SReg dst, SReg src, Pred p) {
@@ -831,7 +915,7 @@ void VliwProgram::set_indx(IReg dst, uint8_t mask, SReg src, Pred p) {
   record_pred_read(p, c);
   record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
                lat::kSetIndx, lat::kSetIndx, partial);
-  note_loop_write_i(dst.idx, c + lat::kSetIndx);
+  note_loop_write_i(dst.idx, c, c + lat::kSetIndx);
 }
 
 void VliwProgram::set_indx_imm(IReg dst, uint8_t mask, uint32_t imm, Pred p) {
@@ -861,7 +945,7 @@ void VliwProgram::set_indx_imm(IReg dst, uint8_t mask, uint32_t imm, Pred p) {
   record_pred_read(p, c);
   record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
                lat::kSetIndx, lat::kSetIndx, partial);
-  note_loop_write_i(dst.idx, c + lat::kSetIndx);
+  note_loop_write_i(dst.idx, c, c + lat::kSetIndx);
 }
 
 void VliwProgram::mov_irf(IReg dst, IReg src, uint8_t mask, Pred p) {
@@ -886,7 +970,7 @@ void VliwProgram::mov_irf(IReg dst, IReg src, uint8_t mask, Pred p) {
   record_pred_read(p, c);
   record_write(ireg_[dst.idx], c, lat::kSetIndx, lat::kSetIndx,
                lat::kSetIndx, lat::kSetIndx, partial);
-  note_loop_write_i(dst.idx, c + lat::kSetIndx);
+  note_loop_write_i(dst.idx, c, c + lat::kSetIndx);
 }
 
 void VliwProgram::gen_addr(AdReg dst, uint32_t tid, IReg coord, Pred p) {
@@ -904,10 +988,11 @@ void VliwProgram::gen_addr(AdReg dst, uint32_t tid, IReg coord, Pred p) {
     place_load(c_ld, make::ld_gen_addr(dst, tid, coord, p));
   }
   record_read(ireg_[coord.idx], c); note_loop_read_i(coord.idx, c);
-  if (!p.is_always()) record_read(adreg_[dst.idx], c);
+  if (!p.is_always()) { record_read(adreg_[dst.idx], c); note_loop_read_ad(dst.idx, c); }
   record_pred_read(p, c);
   record_write(adreg_[dst.idx], c, lat::kGenAddr, lat::kGenAddr,
                lat::kGenAddr, lat::kGenAddr, false);
+  note_loop_write_ad(dst.idx, c, c + lat::kGenAddr);
 }
 
 // --- LOAD / STORE Operations ---
@@ -920,7 +1005,7 @@ void VliwProgram::ld_mmio(SReg dst, uint32_t mmio_addr) {
   last_mmio_op_ = c + 1u;
   record_write(sreg_[dst.idx], c, lat::kLdScalar, lat::kSpuToStMmio,
                lat::kLdScalar, lat::kLdScalar, false);
-  note_loop_write_s(dst.idx, c + lat::kLdScalar);
+  note_loop_write_s(dst.idx, c, c + lat::kSpuToStMmio);
 }
 
 void VliwProgram::st_mmio(uint32_t mmio_addr, SReg src) {
@@ -941,12 +1026,12 @@ void VliwProgram::ld_g(SReg dst, AdReg ad, Pred p) {
   if (!p.is_always()) min_c = std::max(min_c, sreg_[dst.idx].ready_main);
   const uint32_t c = find_slot_cycle(SlotKind::Load, min_c, false, 0u, p, true);
   place_load(c, sl);
-  record_read(adreg_[ad.idx], c);
+  record_read(adreg_[ad.idx], c); note_loop_read_ad(ad.idx, c);
   if (!p.is_always()) { record_read(sreg_[dst.idx], c); note_loop_read_s(dst.idx, c); }
   record_pred_read(p, c);
   record_write(sreg_[dst.idx], c, lat::kLdScalar, lat::kSpuToStMmio,
                lat::kLdScalar, lat::kLdScalar, false);
-  note_loop_write_s(dst.idx, c + lat::kSpuToStMmio);
+  note_loop_write_s(dst.idx, c, c + lat::kSpuToStMmio);
   last_scalar_mem_ = std::max(last_scalar_mem_, c + 1u);
 }
 
@@ -957,7 +1042,7 @@ void VliwProgram::st_g(AdReg ad, SReg src, Pred p) {
                                    pred_read_ready(p), last_scalar_mem_});
   const uint32_t c = find_slot_cycle(SlotKind::Store, min_c, false, 0u, p, true);
   place_store(c, sl);
-  record_read(adreg_[ad.idx], c);
+  record_read(adreg_[ad.idx], c); note_loop_read_ad(ad.idx, c);
   record_read(sreg_[src.idx], c); note_loop_read_s(src.idx, c);
   record_pred_read(p, c);
   last_scalar_mem_ = std::max(last_scalar_mem_, c + 1u);
@@ -977,14 +1062,18 @@ void VliwProgram::ld_tnsr(VReg dst, uint32_t tid, IReg coord, uint8_t flags, Pre
   record_pred_read(p, c);
   record_write(vreg_[dst.idx], c, lat::kLdTnsr, lat::kLdTnsr,
                lat::kToStTnsr, lat::kLdTnsr, false);
-  note_loop_write_v(dst.idx, c + lat::kLdTnsr);
+  note_loop_write_v(dst.idx, c, c + lat::kLdTnsr);
   last_tnsr_load_ = std::max(last_tnsr_load_, c);
+  last_tnsr_load_by_tid_[tid] = std::max(last_tnsr_load_by_tid_[tid], c + 1u);
+  last_tnsr_load_by_coord_[coord.idx] = std::max(last_tnsr_load_by_coord_[coord.idx], c + 1u);
 }
 
 void VliwProgram::st_tnsr(uint32_t tid, IReg coord, VReg src, uint16_t flags, Pred p) {
   const StoreSlot sl = make::st_tnsr(tid, coord, src, flags, p);
   uint32_t min_c = std::max({ireg_[coord.idx].ready_main, vreg_[src.idx].ready_st,
-                             pred_read_ready(p), last_tnsr_load_});
+                             pred_read_ready(p), last_tnsr_load_,
+                             last_tnsr_load_by_tid_[tid],
+                             last_tnsr_load_by_coord_[coord.idx]});
   if ((flags & st_sw::kPartial) != 0u) {
     min_c = std::max(min_c, st_partial_.ready_main);
   }
@@ -1014,7 +1103,7 @@ void VliwProgram::ld_l_v(VReg dst, uint32_t vlm_byte_off) {
   note_loop_read_vlm(slot, c);
   record_write(vreg_[dst.idx], c, lat::kLdVlm, lat::kLdVlm,
                lat::kToStTnsr, lat::kLdVlm, false, /*lat_vlm_st=*/lat::kToStTnsr);
-  note_loop_write_v(dst.idx, c + lat::kLdVlm);
+  note_loop_write_v(dst.idx, c, c + lat::kLdVlm);
 }
 
 void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src, Pred p) {
@@ -1030,7 +1119,7 @@ void VliwProgram::st_l_v(uint32_t vlm_byte_off, VReg src, Pred p) {
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
   record_pred_read(p, c);
   vlm_last_write_[slot] = std::max(vlm_last_write_[slot], c + lat::kStVlmToLdVlm);
-  note_loop_write_vlm(slot, c + lat::kStVlmToLdVlm);
+  note_loop_write_vlm(slot, c, c + lat::kStVlmToLdVlm);
 }
 
 void VliwProgram::ld_l_v_s(VReg dst, SReg addr_s, Pred p) {
@@ -1048,7 +1137,7 @@ void VliwProgram::ld_l_v_s(VReg dst, SReg addr_s, Pred p) {
   note_loop_read_vlm_dyn(c);
   record_write(vreg_[dst.idx], c, lat::kLdVlm, lat::kLdVlm,
                lat::kToStTnsr, lat::kLdVlm, false, /*lat_vlm_st=*/lat::kToStTnsr);
-  note_loop_write_v(dst.idx, c + lat::kLdVlm);
+  note_loop_write_v(dst.idx, c, c + lat::kLdVlm);
 }
 
 void VliwProgram::st_l_v_s(SReg addr_s, VReg src, Pred p) {
@@ -1061,7 +1150,7 @@ void VliwProgram::st_l_v_s(SReg addr_s, VReg src, Pred p) {
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
   record_pred_read(p, c);
   vlm_dyn_last_write_ = std::max(vlm_dyn_last_write_, c + lat::kStVlmToLdVlm);
-  note_loop_write_vlm_dyn(c + lat::kStVlmToLdVlm);
+  note_loop_write_vlm_dyn(c, c + lat::kStVlmToLdVlm);
 }
 
 void VliwProgram::mov_vs(VReg dst, SReg src, OpType dt, Pred p) {
@@ -1076,7 +1165,7 @@ void VliwProgram::mov_vs(VReg dst, SReg src, OpType dt, Pred p) {
   record_pred_read(p, c);
   record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
                lat::kToStTnsr, lat::kVpuAlu, false);
-  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
+  note_loop_write_v(dst.idx, c, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_vi(VReg dst, uint32_t imm, OpType dt, Pred p) {
@@ -1099,7 +1188,7 @@ void VliwProgram::mov_vi(VReg dst, uint32_t imm, OpType dt, Pred p) {
   record_pred_read(p, c);
   record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
                lat::kToStTnsr, lat::kVpuAlu, false);
-  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
+  note_loop_write_v(dst.idx, c, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_vv(VReg dst, VReg src, Pred p) {
@@ -1123,7 +1212,7 @@ void VliwProgram::mov_vv(VReg dst, VReg src, Pred p) {
   record_pred_read(p, c);
   record_write(vreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu,
                lat::kToStTnsr, lat::kVpuAlu, false);
-  note_loop_write_v(dst.idx, c + lat::kVpuAlu);
+  note_loop_write_v(dst.idx, c, c + lat::kVpuAlu);
 }
 
 void VliwProgram::mov_st_partial_reg(SReg src, Pred p) {
@@ -1138,7 +1227,7 @@ void VliwProgram::mov_st_partial_reg(SReg src, Pred p) {
   record_pred_read(p, c);
   record_write(st_partial_, c, lat::kStPartial, lat::kStPartial,
                lat::kStPartial, lat::kStPartial, false);
-  note_loop_write_st_partial(c + lat::kStPartial);
+  note_loop_write_st_partial(c, c + lat::kStPartial);
 }
 
 // --- VPU Operations ---
@@ -1229,8 +1318,8 @@ void VliwProgram::v_mac_bf16_acc32(DReg acc, VReg a, VReg b, Pred p) {
                lat::kToStTnsr, lat::kVpuFma, false);
   record_write(vreg_[acc.hi().idx], c, lat::kVpuFma, lat::kVpuMacAccFwd,
                lat::kToStTnsr, lat::kVpuFma, false);
-  note_loop_write_v(acc.lo().idx, c + lat::kVpuFma);
-  note_loop_write_v(acc.hi().idx, c + lat::kVpuFma);
+  note_loop_write_v(acc.lo().idx, c, c + lat::kVpuFma);
+  note_loop_write_v(acc.hi().idx, c, c + lat::kVpuFma);
 }
 void VliwProgram::v_add_i32(VReg dst, VReg a, VReg b, Pred p) {
   emit_vpu_v(make::vpu_bin_vv(VpuOp::Add, OpType::I32, dst, a, b, 0u, p), dst, {a, b});
@@ -1294,6 +1383,7 @@ void VliwProgram::v_mov_vp_zero(VpReg dst) {
   const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, false, 0u, Pred::always(), false);
   place_vpu(c, sl);
   record_write(vpreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, false);
+  note_loop_write_vp(dst.idx, c, c + lat::kVpuAlu);
 }
 
 void VliwProgram::v_mov_vp_group_imm(VpReg dst, uint8_t group, uint32_t imm) {
@@ -1304,6 +1394,7 @@ void VliwProgram::v_mov_vp_group_imm(VpReg dst, uint8_t group, uint32_t imm) {
   const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, Pred::always(), false);
   place_vpu(c, sl);
   record_write(vpreg_[dst.idx], c, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, lat::kVpuAlu, false);
+  note_loop_write_vp(dst.idx, c, c + lat::kVpuAlu);
 }
 
 void VliwProgram::v_sel(VpuOp sel_op, OpType dt, VReg dst, VReg a, VReg b,

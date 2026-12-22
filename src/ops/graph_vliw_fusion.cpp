@@ -31,12 +31,34 @@ TpcLaunchParams make_fused_launch_params(const FusedTpcClusterPlan& plan) {
     out_2d_descs.push_back(plan.tensors[nin + oi]);
   }
   const uint32_t row_mult = output_cacheline_row_mult(out_2d_descs);
+  bool any_1b_out = false;
+  bool all_256b_base_aligned = true;
+  for (const auto& t : out_2d_descs) {
+    if (dtype_size(t.dtype) == 1u) any_1b_out = true;
+    if (t.addr.is_patched() || (t.addr.addr & 255ull) != 0ull) {
+      all_256b_base_aligned = false;
+    }
+  }
 
   TpcLaunchParams lp{};
   if (plan.spec.kind == CodegenKind::Pointwise) {
     const uint32_t col_blocks = div_ceil(plan.cols, 128u);
-    if (row_mult == 1u) {
+    if (row_mult == 1u && all_256b_base_aligned && !any_1b_out) {
       lp = make_2d_tile_launch(col_blocks, plan.rows);
+    } else if (row_mult == 1u && all_256b_base_aligned && any_1b_out &&
+               (col_blocks % 2u) == 0u) {
+      // 1-byte outputs write 128B per col_block -> pair into 2-block (256B) units so
+      // adjacent cores never split a 256B cacheline.
+      const auto tlp = make_2d_tile_launch(col_blocks / 2u, plan.rows);
+      lp.grid = {col_blocks, plan.rows, 1u, 1u, 1u};
+      lp.box = {tlp.box[0] * 2u, tlp.box[1], 1u, 1u, 1u};
+      lp.enable_two_boxes = tlp.enable_two_boxes;
+      lp.box2 = {tlp.box2[0] * 2u, tlp.box2[1], 1u, 1u, 1u};
+      lp.box2_start_core = tlp.box2_start_core;
+    } else if (!all_256b_base_aligned && row_mult == 1u) {
+      // Unaligned base address: keep full rows intact (1 core if rows == 1, or single core if row bytes < 256).
+      lp.grid = {col_blocks, plan.rows, 1u, 1u, 1u};
+      lp.box = {col_blocks, plan.rows, 1u, 1u, 1u};
     } else {
       const uint32_t raw_box_r = std::max(1u, div_ceil(plan.rows, kNumTpcCores));
       const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
@@ -44,7 +66,10 @@ TpcLaunchParams make_fused_launch_params(const FusedTpcClusterPlan& plan) {
       lp.box = {col_blocks, box_r, 1u, 1u, 1u};
     }
   } else {
-    if (row_mult == 1u) {
+    if (!all_256b_base_aligned && row_mult != 1u) {
+      lp.grid = {plan.rows, 1u, 1u, 1u, 1u};
+      lp.box = {plan.rows, 1u, 1u, 1u, 1u};
+    } else if (row_mult == 1u) {
       lp = make_row_launch(plan.rows);
     } else {
       const uint32_t raw_box_r = std::max(1u, div_ceil(plan.rows, kNumTpcCores));

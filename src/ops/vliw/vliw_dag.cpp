@@ -903,6 +903,8 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
   PhysTrack st_part_trk{};
   std::array<uint32_t, 16> last_tid_st{};
   last_tid_st.fill(kNone);
+  std::array<uint32_t, 16> last_tid_ld{};
+  last_tid_ld.fill(kNone);
   std::array<std::vector<uint32_t>, 32> coord_lds{};
   uint32_t last_tnsr_st = kNone;
 
@@ -965,6 +967,7 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
       case OpKind::LdTnsr:
         p_read(i_trk[op.i_a.idx], u);
         if (last_tid_st[op.u32_a] != kNone) add_edge(last_tid_st[op.u32_a], u, 1u);
+        last_tid_ld[op.u32_a] = u;
         coord_lds[op.i_a.idx].push_back(u);
         break;
       case OpKind::StTnsr:
@@ -972,7 +975,8 @@ void VliwBlock::emit_to(VliwProgram& prog, VrfPool& pool) {
         if ((op.u16_a & st_sw::kPartial) != 0u) {
           p_read(st_part_trk, u, static_cast<uint8_t>(lat::kStPartial));
         }
-        for (uint32_t ld : coord_lds[op.i_a.idx]) add_edge(ld, u, 0u);
+        for (uint32_t ld : coord_lds[op.i_a.idx]) add_edge(ld, u, 1u);
+        if (last_tid_ld[op.u32_a] != kNone) add_edge(last_tid_ld[op.u32_a], u, 1u);
         if (last_tnsr_st != kNone) add_edge(last_tnsr_st, u, 1u);
         last_tid_st[op.u32_a] = u;
         last_tnsr_st = u;

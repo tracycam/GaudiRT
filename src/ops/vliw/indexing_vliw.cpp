@@ -127,21 +127,35 @@ uint32_t elems_per_vec_shift(uint32_t elems_per_vec) {
 // Deterministic smallest-index tie-breaking when values are equal.
 struct ValIdx {
   VId val;
+  VId key;  // Total-order signed int32 key (maps -Inf < finite < +Inf < canonical NaN)
   VId idx;
 };
+
+// Map any IEEE-754 FP32 value to a strictly total-ordered signed int32 key in
+// (INT32_MIN, INT32_MAX): -0.0 -> +0.0, all NaNs -> 0x7fc00000 (> +Inf = 0x7f800000).
+VId f32_to_total_order_i32(VliwBlock& b, VId val) {
+  VId xabs = b.v_and_u32_imm(val, 0x7fffffffu);
+  VId c_qnan = b.v_const_u32(0x7fc00000u, OpType::U32);
+  VId c_zero = b.v_const_u32(0u, OpType::U32);
+  VId v = b.v_sel_bi(VpuOp::SelGrt, OpType::U32, xabs, 0x7f800000u, c_qnan, val);
+  v = b.v_sel_bi(VpuOp::SelEq, OpType::U32, v, 0x80000000u, c_zero, v);
+  VId neg_key = b.v_xor_u32_imm(v, 0x7fffffffu);
+  return b.v_sel_bi(VpuOp::SelLess, OpType::I32, v, 0u, neg_key, v);
+}
 
 ValIdx merge_topk_pair(VliwBlock& b, ValIdx acc, ValIdx cand, bool largest) {
   VId v_zero = b.v_const_u32(0u, OpType::I32);
   VId v_one = b.v_const_u32(1u, OpType::I32);
   VId tie_win = b.v_sel(VpuOp::SelLess, OpType::I32, cand.idx, acc.idx, v_one, v_zero);
-  VId eq_win = b.v_sel(VpuOp::SelEq, OpType::F32, cand.val, acc.val, tie_win, v_zero);
-  VId val_win = b.v_sel(largest ? VpuOp::SelGrt : VpuOp::SelLess, OpType::F32,
-                        cand.val, acc.val, v_one, eq_win);
+  VId eq_win = b.v_sel(VpuOp::SelEq, OpType::I32, cand.key, acc.key, tie_win, v_zero);
+  VId val_win = b.v_sel(largest ? VpuOp::SelGrt : VpuOp::SelLess, OpType::I32,
+                        cand.key, acc.key, v_one, eq_win);
   VId take_if_valid = b.v_sel_bi(VpuOp::SelLess, OpType::I32, acc.idx, 0u, v_one, val_win);
   VId take = b.v_sel_bi(VpuOp::SelLess, OpType::I32, cand.idx, 0u, v_zero, take_if_valid);
   VId out_v = b.v_sel_bi(VpuOp::SelEq, OpType::I32, take, 0u, acc.val, cand.val);
+  VId out_k = b.v_sel_bi(VpuOp::SelEq, OpType::I32, take, 0u, acc.key, cand.key);
   VId out_i = b.v_sel_bi(VpuOp::SelEq, OpType::I32, take, 0u, acc.idx, cand.idx);
-  return ValIdx{out_v, out_i};
+  return ValIdx{out_v, out_k, out_i};
 }
 
 }  // namespace
@@ -569,18 +583,25 @@ std::vector<uint8_t> emit_cumsum_last_dim_vliw(DType dtype, bool exclusive) {
   p.s_min_i32(kSREnd, kSREnd, kSRows);
 
   p.set_indx_imm(kICoord, 0x1fu, 0u);
+  if (dtype == DType::BF16) {
+    p.s_mov_i32_imm(kSHi, 0x7f800000u);
+  }
 
   const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
   p.set_indx(kICoord, 0x02u, kLoopS0);
   p.s_mov_i32_imm(kSAcc, 0u);
 
   auto emit_store_bf16 = [&](AdReg ad_dst, SReg src_f32) {
-    // Round FP32 -> BF16 (RTNE) cleanly in SPU without clobbering `src_f32`.
+    // Round FP32 -> BF16 (RTNE) cleanly in SPU without clobbering `src_f32`;
+    // preserve NaN as canonical BF16 qNaN (0x7fc0) instead of overflowing to -0.0 / +Inf.
     p.s_shr_u32_imm(kSTmp1, src_f32, 16u);
     p.s_and_i32_imm(kSTmp1, kSTmp1, 1u);
     p.s_add_i32_imm(kSTmp2, src_f32, 0x7fff);
     p.s_add_i32(kSTmp2, kSTmp2, kSTmp1);
     p.s_shr_u32_imm(kSTmp2, kSTmp2, 16u);
+    p.s_and_i32_imm(kSTmp1, src_f32, 0x7fffffffu);
+    p.s_cmp_less_i32(kSpA, kSHi, kSTmp1);  // NaN iff 0x7f800000 < abs_bits
+    p.s_mov_i32_imm(kSTmp2, 0x7fc0u, Pred::sp(kSpA));
     p.st_g(ad_dst, kSTmp2);
   };
 
@@ -747,13 +768,16 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
   // 4 pinned VRFs for 64-lane IDs & 0-LUT butterfly reduction masks.
   const ReduceMasks rmasks = emit_reduce_masks_init(p, pool, /*need_reduce=*/true);
 
-  // 4 pinned VRFs for cross-loop Top-K state (leaves 24 free VRFs -> 0 VLM spills!).
+  // 5 pinned VRFs for cross-loop Top-K state (leaves 23 free VRFs -> 0 VLM spills!).
   const VReg v_acc_val = pool.alloc_pinned();
+  const VReg v_acc_key = pool.alloc_pinned();
   const VReg v_acc_idx = pool.alloc_pinned();
-  const VReg v_prev_val = pool.alloc_pinned();
+  const VReg v_prev_key = pool.alloc_pinned();
   const VReg v_prev_idx = pool.alloc_pinned();
 
-  const uint32_t init_prev_bits = largest ? 0x7f800000u : 0xff800000u;  // +inf / -inf
+  // Strictly outside all valid total-order keys (INT32_MIN < key < INT32_MAX):
+  // admits every finite, +/-Inf, and NaN without ever leaving idx == -1.
+  const uint32_t init_prev_key = largest ? 0x7fffffffu : 0x80000000u;
 
   // Outer loop: r in [r_start, r_end) (kLoopS0)
   const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
@@ -763,13 +787,13 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
   }
   p.set_indx(kIOut, 0x02u, kLoopS0);
 
-  // Initial threshold (+inf, -1) for largest or (-inf, -1) for smallest admits every finite & +/-inf.
-  p.mov_vi(v_prev_val, init_prev_bits, OpType::F32);
+  p.mov_vi(v_prev_key, init_prev_key, OpType::I32);
   p.mov_vi(v_prev_idx, 0xffffffffu, OpType::I32);
 
   // Middle loop: j in [0, k) (kLoopS1)
   const LoopHandle k_loop = p.loop_begin_iri(0, kSK, 1, LoopCmp::Lt);
   p.mov_vi(v_acc_val, 0u, OpType::F32);
+  p.mov_vi(v_acc_key, 0u, OpType::I32);
   p.mov_vi(v_acc_idx, 0xffffffffu, OpType::I32);
 
   // Inner loop: c in [0, cols) step 128 (kLoopS2)
@@ -789,7 +813,7 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
 
     VId idx_lo = blk.v_add_i32_s(blk.bind_vreg(rmasks.lane_id), kLoopS2);
     VId idx_hi = blk.v_add_i32_imm(idx_lo, 64);
-    VId pv = blk.bind_vreg(v_prev_val);
+    VId pk = blk.bind_vreg(v_prev_key);
     VId pi = blk.bind_vreg(v_prev_idx);
     VId v_neg1 = blk.v_const_u32(0xffffffffu, OpType::I32);
     VId v_zero = blk.v_const_u32(0u, OpType::I32);
@@ -798,21 +822,23 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
     auto filter_and_merge = [&](ValIdx cur, VId val, VId idx) -> ValIdx {
       // 1. Bounds check: idx < cols
       VId cand_i = blk.v_sel_s(VpuOp::SelLess, OpType::I32, idx, kSCols, idx, v_neg1);
-      // 2. Monotonic threshold eligibility vs (prev_val, prev_idx):
-      //    largest  : (val < prev_val) || (val == prev_val && cand_i > prev_idx)
-      //    smallest : (val > prev_val) || (val == prev_val && cand_i > prev_idx)
+      VId key = f32_to_total_order_i32(blk, val);
+      // 2. Monotonic total-order threshold eligibility vs (prev_key, prev_idx):
+      //    largest  : (key < prev_key) || (key == prev_key && cand_i > prev_idx)
+      //    smallest : (key > prev_key) || (key == prev_key && cand_i > prev_idx)
       VId gt_pi = blk.v_sel(VpuOp::SelGrt, OpType::I32, cand_i, pi, v_one, v_zero);
-      VId eq_ok = blk.v_sel(VpuOp::SelEq, OpType::F32, val, pv, gt_pi, v_zero);
-      VId ok = blk.v_sel(largest ? VpuOp::SelLess : VpuOp::SelGrt, OpType::F32,
-                         val, pv, v_one, eq_ok);
+      VId eq_ok = blk.v_sel(VpuOp::SelEq, OpType::I32, key, pk, gt_pi, v_zero);
+      VId ok = blk.v_sel(largest ? VpuOp::SelLess : VpuOp::SelGrt, OpType::I32,
+                         key, pk, v_one, eq_ok);
       cand_i = blk.v_sel_bi(VpuOp::SelEq, OpType::I32, ok, 0u, v_neg1, cand_i);
-      return merge_topk_pair(blk, cur, ValIdx{val, cand_i}, largest);
+      return merge_topk_pair(blk, cur, ValIdx{val, key, cand_i}, largest);
     };
 
-    ValIdx acc{blk.bind_vreg(v_acc_val), blk.bind_vreg(v_acc_idx)};
+    ValIdx acc{blk.bind_vreg(v_acc_val), blk.bind_vreg(v_acc_key), blk.bind_vreg(v_acc_idx)};
     acc = filter_and_merge(acc, vals.lo, idx_lo);
     acc = filter_and_merge(acc, vals.hi, idx_hi);
     blk.export_to_vreg(v_acc_val, acc.val);
+    blk.export_to_vreg(v_acc_key, acc.key);
     blk.export_to_vreg(v_acc_idx, acc.idx);
     blk.emit_to(p, pool);
     p.loop_end(col_loop);
@@ -822,24 +848,27 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
   // broadcasting exact (best_val, best_idx) to all 64 lanes, then storing at {j, r}.
   {
     VliwBlock b_red;
-    ValIdx cur{b_red.bind_vreg(v_acc_val), b_red.bind_vreg(v_acc_idx)};
+    ValIdx cur{b_red.bind_vreg(v_acc_val), b_red.bind_vreg(v_acc_key), b_red.bind_vreg(v_acc_idx)};
 
     // Step 1: swap dual-groups (1,0,3,2)
     cur = merge_topk_pair(
         b_red, cur,
         ValIdx{b_red.v_mov_dg_all(cur.val, 1, 0, 3, 2, 3, 3, 3, 3),
+               b_red.v_mov_dg_all(cur.key, 1, 0, 3, 2, 3, 3, 3, 3),
                b_red.v_mov_dg_all(cur.idx, 1, 0, 3, 2, 3, 3, 3, 3)},
         largest);
     // Step 2: swap dual-group halves (2,3,0,1)
     cur = merge_topk_pair(
         b_red, cur,
         ValIdx{b_red.v_mov_dg_all(cur.val, 2, 3, 0, 1, 3, 3, 3, 3),
+               b_red.v_mov_dg_all(cur.key, 2, 3, 0, 1, 3, 3, 3, 3),
                b_red.v_mov_dg_all(cur.idx, 2, 3, 0, 1, 3, 3, 3, 3)},
         largest);
     // Step 3: swap 8-lane groups inside each 16-lane dual-group
     cur = merge_topk_pair(
         b_red, cur,
         ValIdx{b_red.v_mov_g(cur.val, 0x3u, 0xfu),
+               b_red.v_mov_g(cur.key, 0x3u, 0xfu),
                b_red.v_mov_g(cur.idx, 0x3u, 0xfu)},
         largest);
     // Steps 4-6: XOR 1, 2, 4 within each 8-lane group
@@ -848,6 +877,7 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
       cur = merge_topk_pair(
           b_red, cur,
           ValIdx{b_red.v_shuffle_f32(cur.val, sv),
+                 b_red.v_shuffle_f32(cur.key, sv),
                  b_red.v_shuffle_f32(cur.idx, sv)},
           largest);
     }
@@ -863,7 +893,7 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
     b_red.st_tnsr(2u, kIOut, cur.idx, st_sw::kNone);
 
     // Update threshold for iteration j + 1 (already broadcast across all 64 lanes!).
-    b_red.export_to_vreg(v_prev_val, cur.val);
+    b_red.export_to_vreg(v_prev_key, cur.key);
     b_red.export_to_vreg(v_prev_idx, cur.idx);
     b_red.emit_to(p, pool);
   }

@@ -526,9 +526,23 @@ inline bool try_compress_bundle_128(const LoadSlot& ld, const SpuSlot& spu,
                                     const VpuSlot& vpu, const StoreSlot& st,
                                     const VliwBundle& uncomp,
                                     std::array<uint64_t, 2>& out16) {
-  // Never compress halt, jmpr, or bundles using VPU ext [224..239] (sel_*, mov_dg, form_fp_num).
+  // Never compress halt, jmpr, or ANY VPU-ext opcode (bits [224..239]: sel_*, mov_dg,
+  // form_fp_num, mov_g), even when src_c == 0 && src_d == 0 (e.g. referencing V0).
   if (spu.op == SpuOp::Halt || spu.op == SpuOp::Jmpr || vpu.op == VpuOp::Halt) {
     return false;
+  }
+  switch (vpu.op) {
+    case VpuOp::SelEq:
+    case VpuOp::SelLess:
+    case VpuOp::SelLeq:
+    case VpuOp::SelGrt:
+    case VpuOp::SelGeq:
+    case VpuOp::MovDg:
+    case VpuOp::FormFpNum:
+    case VpuOp::MovG:
+      return false;
+    default:
+      break;
   }
   if (vpu.src_c != 0u || vpu.src_d != 0u) {
     return false;
