@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/linear_attn_plan.hpp"
+#include "gaudirt/graph.hpp"
 #include "gaudirt/mme_desc.hpp"
 
 #include <algorithm>
@@ -13,8 +14,6 @@ namespace gaudirt::ops {
 namespace {
 
 constexpr size_t kSramAlign = 256u;
-constexpr size_t kMaxGraphTpcOps = 1023u;
-constexpr size_t kMaxGraphMmeOps = 8191u;
 
 size_t align_up(size_t v, size_t a = kSramAlign) {
   return (v + a - 1u) & ~(a - 1u);

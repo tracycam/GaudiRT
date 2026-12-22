@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gaudirt/ops/moe_plan.hpp"
+#include "gaudirt/graph.hpp"
+#include "gaudirt/mme_desc.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,8 +15,6 @@ namespace {
 
 constexpr size_t kAlign = 256u;
 constexpr uint32_t kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
-constexpr uint32_t kMaxGraphTpcOps = 1023u;
-constexpr uint32_t kMaxGraphMmeOps = 8191u;
 
 size_t align_up(size_t n, size_t a) {
   return (n + a - 1u) & ~(a - 1u);
@@ -135,12 +135,12 @@ MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
                                                const MoeKernelEfficiency& eff,
                                                bool weights_in_sram) noexcept {
   MoeEffectiveHardware e{};
-  e.hbm_eff_bytes_per_sec = std::max(1.0, hw.hbm_peak_bytes_per_sec * eff.hbm_stream_eff);
-  e.sram_eff_bytes_per_sec = std::max(1.0, hw.sram_peak_bytes_per_sec * eff.sram_stream_eff);
-  const double vpu_eff = (cfg.quant_mode == MoeQuantMode::MXFP4)
-                             ? eff.vpu_mxfp4_acc_eff
-                             : eff.vpu_fp32_acc_eff;
-  e.vpu_eff_flops_per_sec = std::max(1.0, hw.vpu_fp32_peak_flops_per_sec() * vpu_eff);
+  e.hbm_eff_bytes_per_sec = std::max(1.0, hw.hbm_peak_bytes_per_sec * eff.hbm_bw_eff);
+  e.sram_eff_bytes_per_sec = std::max(1.0, hw.sram_peak_bytes_per_sec * eff.sram_bw_eff);
+  // Gaudi2 TPC VPU native MAC width: 64 FMA/cycle (FP32) vs 256 FMA/cycle (FP8->FP32, 4x wider).
+  const double vpu_width_mult = (cfg.quant_mode == MoeQuantMode::MXFP4) ? 4.0 : 1.0;
+  e.vpu_eff_flops_per_sec =
+      std::max(1.0, hw.vpu_fp32_peak_flops_per_sec() * vpu_width_mult * eff.vpu_mac_eff);
   e.mme_peak_flops_per_sec = std::max(
       1.0, uses_fp8_mme ? hw.mme_fp8_peak_flops_per_sec : hw.mme_bf16_peak_flops_per_sec);
   e.mme_native_m = std::max(1.0, static_cast<double>(hw.mme_native_m));
@@ -156,8 +156,8 @@ MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
     e.mme_weight_elems_per_sec =
         weights_in_sram ? deq_rate : std::min(deq_rate, e.hbm_eff_bytes_per_sec / 2.0);
   } else {
-    e.mme_weight_elems_per_sec =
-        std::max(1.0, (hw.hbm_peak_bytes_per_sec * eff.mme_bf16_weight_hbm_eff) / 2.0);
+    // BF16 HybridMme reads strided per-expert 2B weights directly from HBM into MME.
+    e.mme_weight_elems_per_sec = std::max(1.0, (e.hbm_eff_bytes_per_sec * 0.5) / 2.0);
   }
   return e;
 }
@@ -216,12 +216,11 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
       derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, weights_in_sram);
   const double e_loc = static_cast<double>(local_e);
 
-  // 1. VPU streaming physical cost: active experts stream weights once + exact-pair VPU MACs.
+  // 1. VPU streaming physical roofline: active experts stream weights once vs exact-pair VPU MACs.
   const double vpu_w_s = (work.active_experts * work.expert_weight_bytes) / eh.hbm_eff_bytes_per_sec;
   const double vpu_cmp_s = (work.local_pairs * work.per_pair_flops) / eh.vpu_eff_flops_per_sec;
   res.est_vpu_sec = std::max(vpu_w_s, vpu_cmp_s) +
-                    eff.vpu_overlap_penalty * std::min(vpu_w_s, vpu_cmp_s) +
-                    eff.vpu_launch_overhead_sec;
+                    eff.vpu_overlap_penalty * std::min(vpu_w_s, vpu_cmp_s);
 
   // 2. HybridMme physical cost across legal M-height candidates.
   uint32_t cands[16] = {16u, 32u, 64u, 96u, 128u, 192u, 256u, 320u, 384u, 512u};
@@ -238,7 +237,7 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
                                       eh.hbm_eff_bytes_per_sec)
                                    : 0.0;
   const double chunk_overhead =
-      eff.mme_base_overhead_sec + scan_overhead +
+      eff.mme_dispatch_delta_sec + scan_overhead +
       eff.mme_per_chunk_overhead_sec * static_cast<double>(div_ceil_u32(local_e, 16u));
 
   double best_t = std::numeric_limits<double>::infinity();
@@ -644,18 +643,39 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   }
 
   // Exact GraphExec op-count estimate (router + route + chunks + dequants + optional Phase 3 ovf).
+  auto count_acts = [](uint32_t m, uint32_t n, uint32_t k, uint32_t batch, DType dt_in) -> uint32_t {
+    GemmParams gp{};
+    gp.addr_a = 0x100000ull; gp.addr_b = 0x200000ull; gp.addr_c = 0x300000ull;
+    gp.M = m; gp.N = n; gp.K = k; gp.batch = batch;
+    gp.dtype_in = dt_in; gp.dtype_out = DType::FP32;
+    gp.trans_b = true;
+    return static_cast<uint32_t>(count_gemm_activations(gp));
+  };
+  const DType moe_mme_dt = uses_fp8_mme ? DType::FP8_143 : DType::BF16;
   uint32_t deq_ops = 0u;
-  if (uses_fp8_mme) {
-    for (uint32_t v0 = 0u; v0 < num_tiles; v0 += B) {
-      const uint32_t bl = std::min(B, num_tiles - v0);
+  uint32_t mme_acts = count_acts(cfg.num_tokens, cfg.num_experts, cfg.hidden_dim, 1u, DType::BF16);
+  for (uint32_t v0 = 0u; v0 < num_tiles; v0 += B) {
+    const uint32_t bl = std::min(B, num_tiles - v0);
+    if (uses_fp8_mme) {
       deq_ops += div_ceil_u32(bl, w13_grp) + div_ceil_u32(bl, w2_grp);
+      for (uint32_t b = 0u; b < bl; b += w13_grp) {
+        mme_acts += count_acts(mme_cap, 2u * cfg.inter_dim, cfg.hidden_dim,
+                               std::min(w13_grp, bl - b), moe_mme_dt);
+      }
+      for (uint32_t b = 0u; b < bl; b += w2_grp) {
+        mme_acts += count_acts(mme_cap, cfg.hidden_dim, cfg.inter_dim,
+                               std::min(w2_grp, bl - b), moe_mme_dt);
+      }
+    } else {
+      mme_acts += count_acts(mme_cap, 2u * cfg.inter_dim, cfg.hidden_dim, bl, moe_mme_dt);
+      mme_acts += count_acts(mme_cap, cfg.hidden_dim, cfg.inter_dim, bl, moe_mme_dt);
     }
   }
   const uint32_t base_tpc_ops = uses_fp8_mme
       ? (prune_p3 ? (is_mxfp4 ? 8u : 7u) : (is_mxfp4 ? 13u : 12u))
       : 9u;
   sc.est_tpc_ops = base_tpc_ops + 3u * num_chunks + deq_ops;
-  sc.est_mme_ops = 1u + (uses_fp8_mme ? deq_ops : 2u * num_chunks);
+  sc.est_mme_ops = mme_acts;
   return sc;
 }
 
@@ -783,7 +803,7 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
     if (uses_fp8_mme) {
       const bool is_mx = (cfg.quant_mode == MoeQuantMode::MXFP4);
       const uint32_t base_ops_zero = is_mx ? 8u : 7u;
-      const uint32_t base_ops_ovf  = 12u;
+      const uint32_t base_ops_ovf  = is_mx ? 13u : 12u;
       auto calc_max_v = [&](uint32_t base_ops) -> uint32_t {
         // Max tiles representable by largest candidate (B=64, w13g=4, w2g=8 -> 27 TPC ops/chunk),
         // 16-bit full_v0/full_cnt packing in exp_plan (<= 32767), and 32-bit slot index.
@@ -972,6 +992,14 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
     p.uses_split_sram = false;
     p.sram_workspace_bytes = p.fits_in_sram ? p.workspace_bytes : 0u;
     p.layout.sram_bytes = p.sram_workspace_bytes;
+    p.est_tpc_ops = (cfg.quant_mode == MoeQuantMode::MXFP4) ? 7u : 6u;
+    if (cfg.num_tokens > 1u && (cfg.hidden_dim % 8u) == 0u) {
+      GemmParams rgp{};
+      rgp.addr_a = 0x100000ull; rgp.addr_b = 0x200000ull; rgp.addr_c = 0x300000ull;
+      rgp.M = cfg.num_tokens; rgp.N = cfg.num_experts; rgp.K = cfg.hidden_dim;
+      rgp.dtype_in = DType::BF16; rgp.dtype_out = DType::FP32; rgp.trans_b = true;
+      p.est_mme_acts = static_cast<uint32_t>(count_gemm_activations(rgp));
+    }
     return p;
   }
 
@@ -998,6 +1026,8 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       ? p.layout.sram_bytes
       : (p.fits_in_sram ? p.workspace_bytes : 0u);
   p.layout.sram_bytes = p.sram_workspace_bytes;
+  p.est_tpc_ops = hsched.est_tpc_ops;
+  p.est_mme_acts = hsched.est_mme_ops;
   return p;
 }
 

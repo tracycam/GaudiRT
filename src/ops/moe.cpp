@@ -1189,6 +1189,10 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
                         AddrRef out,
                         AddrRef hbm_workspace,
                         SrfArg valid_tokens) {
+  if (plan.local_experts == 0u || plan.max_pairs == 0u ||
+      plan.cfg.num_tokens == 0u || plan.cfg.hidden_dim == 0u || plan.cfg.inter_dim == 0u) {
+    throw std::invalid_argument("moe_routed_experts: uninitialized MoePlan");
+  }
   if (!has_addr(x_bf16) || !has_addr(topk_ids) || !has_addr(topk_weights) || !has_addr(out)) {
     throw std::invalid_argument("moe_routed_experts: null device address");
   }
@@ -1198,6 +1202,8 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
     throw std::invalid_argument(
         "moe_routed_experts: valid_tokens requires a plan with supports_valid_tokens");
   }
+  detail::check_capture_op_budget(
+      stream, plan.est_tpc_ops, plan.est_mme_acts, "moe_routed_experts");
 
   const size_t sram_mark = sram.mark();
   struct SramGuard {
@@ -1231,6 +1237,10 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
                AddrRef w2, AddrRef w2_scale,
                AddrRef residual, AddrRef out,
                AddrRef hbm_workspace) {
+  if (plan.local_experts == 0u || plan.max_pairs == 0u ||
+      plan.cfg.num_tokens == 0u || plan.cfg.hidden_dim == 0u || plan.cfg.inter_dim == 0u) {
+    throw std::invalid_argument("moe_block: uninitialized MoePlan");
+  }
   if (!has_addr(x_bf16) || !has_addr(w_router_bf16) || !has_addr(out)) {
     throw std::invalid_argument("moe_block: null device address");
   }
@@ -1239,6 +1249,8 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
         "moe_block: hidden_dim must be a multiple of 8 for Router BF16 MME GEMM");
   }
   validate_moe_weights(plan, w13, w13_scale, w2, w2_scale, "moe_block");
+  detail::check_capture_op_budget(
+      stream, plan.est_tpc_ops, plan.est_mme_acts, "moe_block");
   const size_t out_bytes = static_cast<size_t>(plan.cfg.num_tokens) * plan.cfg.hidden_dim *
                            dtype_size(plan.cfg.out_dtype);
   const uint32_t res_mode = resolve_moe_residual_mode(residual, out, out_bytes);

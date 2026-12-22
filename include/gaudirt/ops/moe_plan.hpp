@@ -131,27 +131,18 @@ struct MoeWorkspaceLayout {
   size_t total_bytes = 0;  // Cold HBM bytes when uses_split_sram (else unified single-domain total bytes)
 };
 
-// Measured kernel efficiency ratios (fraction of HardwareSpec theoretical ceilings)
-// and fixed dispatch overheads, cleanly decoupled from HardwareSpec ASIC ceilings
+// Minimal physically grounded hardware-efficiency parameters (each with clear physical
+// units and monotonic semantics), cleanly decoupled from HardwareSpec ASIC ceilings
 // and algorithm necessary work so new silicon variants scale automatically.
 struct MoeKernelEfficiency {
-  double hbm_stream_eff = 0.65;                 // Achieved VPU streaming HBM BW / hbm_peak
-  double sram_stream_eff = 0.60;                // Achieved TPC SRAM gather/scatter BW / sram_peak
-  double vpu_fp32_acc_eff = 0.19;               // Achieved BF16/FP8->FP32 VPU FLOP/s / vpu_fp32_peak
-  // Measured HL-225 silicon: VPU MXFP4 uses FP8->FP32 MACs (4.51 TF/s = 0.74x vpu_fp32_peak
-  // at T=256). HybridMme MXFP4 SRAM ping-pong (H=5120, I=2304, E_loc=48) measured 1.485 ms
-  // end-to-end at T=256; subtracting tpc_act_s (0.155 ms) and chunk_overhead (0.120 ms) modeled
-  // separately in evaluate_moe_roofline yields pure dequant+MME stage 1.210 ms = 1.40e12 elems/s
-  // = 29.2 elems/core-cycle (zero double-counting).
-  double vpu_mxfp4_acc_eff = 0.75;              // Achieved MXFP4 VPU FLOP/s / vpu_fp32_peak
-  double mme_bf16_weight_hbm_eff = 0.33;        // Achieved BF16 MME weight staging BW / hbm_peak
-  double mme_fp8_deq_elems_per_core_cycle = 3.75;   // FP8 weight dequant throughput / TPC core-cycle
-  double mme_mxfp4_deq_elems_per_core_cycle = 29.2; // MXFP4 pure weight dequant+MME stage / TPC core-cycle
-  double vpu_overlap_penalty = 0.35;            // Non-overlapped fraction of min(mem, compute)
-  double vpu_launch_overhead_sec = 25.0e-6;
-  // Empty-route HybridMme dispatch overhead excluding MXFP4 scale pre-scan (129 us - 52 us = 77 us).
-  double mme_base_overhead_sec = 75.0e-6;
-  double mme_per_chunk_overhead_sec = 4.0e-6;
+  double hbm_bw_eff = 0.65;                        // Achieved HBM streaming BW / hw.hbm_peak_bytes_per_sec
+  double sram_bw_eff = 0.60;                       // Achieved SRAM streaming BW / hw.sram_peak_bytes_per_sec
+  double vpu_mac_eff = 0.19;                       // Achieved VPU MAC rate / native VPU peak (FP32=64/cyc, FP8->FP32=256/cyc)
+  double vpu_overlap_penalty = 0.35;               // Non-overlapped fraction of min(mem, compute) in VPU streaming
+  double mme_fp8_deq_elems_per_core_cycle = 3.75;  // BlockFP8 FP32-rescale dequant rate (elems / core-cycle)
+  double mme_mxfp4_deq_elems_per_core_cycle = 29.2;// MXFP4 integer bit-shift dequant rate (elems / core-cycle)
+  double mme_dispatch_delta_sec = 50.0e-6;         // Excess HybridMme routing+QMAN overhead over VpuStreaming (s)
+  double mme_per_chunk_overhead_sec = 4.0e-6;      // Per-chunk QMAN/TPC dispatch overhead (s)
 };
 
 // Pure-host MoE execution plan (zero Device / SCAL dependencies).
@@ -186,6 +177,8 @@ struct MoePlan {
   bool fits_in_sram = false;        // True when complete workspace fits in SRAM (0 HBM workspace needed)
   bool uses_split_sram = false;     // True when !fits_in_sram and Phase 2 hot buffers reside in SRAM while cold T-scaling buffers use hbm_workspace
   bool supports_valid_tokens = false;  // Single source of truth: true iff dynamic valid_tokens SRF patching is supported
+  uint32_t est_tpc_ops = 0;         // Single source of truth: GraphExec TPC op budget for this plan
+  uint32_t est_mme_acts = 0;        // Single source of truth: GraphExec hardware MME activation count for this plan
 
   static MoePlan plan(const MoeConfig& cfg,
                       size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);

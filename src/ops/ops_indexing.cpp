@@ -351,13 +351,6 @@ void scatter_dim1_ex(Stream& stream, KernelCache& cache,
                      uint32_t rows, uint32_t idx_cols, uint32_t src_cols, uint32_t dst_cols,
                      DType dtype, bool data_is_i64, bool indices_are_i64,
                      bool fill_scalar, uint64_t scalar_bits64, AddrRef oob_flag) {
-  check_tpc_dim_i32(rows, "scatter_dim1", "rows");
-  check_tpc_dim_i32(idx_cols, "scatter_dim1", "idx_cols");
-  check_tpc_dim_i32(src_cols, "scatter_dim1", "src_cols");
-  check_tpc_dim_i32(dst_cols, "scatter_dim1", "dst_cols");
-  if (!fill_scalar && src_cols < idx_cols) {
-    throw std::invalid_argument("scatter_dim1: src_cols must be >= idx_cols");
-  }
   if (data_is_i64) {
     if (dtype != DType::INT32) {
       throw std::invalid_argument("scatter_dim1: data_is_i64 requires dtype == DType::INT32");
@@ -365,10 +358,17 @@ void scatter_dim1_ex(Stream& stream, KernelCache& cache,
   } else {
     (void)check_indexing_dtype_elems_per_vec(dtype, "scatter_dim1");
   }
+  if (!fill_scalar && src_cols < idx_cols) {
+    throw std::invalid_argument("scatter_dim1: src_cols must be >= idx_cols");
+  }
+  if (rows == 0u || idx_cols == 0u) return;
+  check_tpc_dim_i32(rows, "scatter_dim1", "rows");
+  check_tpc_dim_i32(idx_cols, "scatter_dim1", "idx_cols");
+  check_tpc_dim_i32(src_cols, "scatter_dim1", "src_cols");
+  check_tpc_dim_i32(dst_cols, "scatter_dim1", "dst_cols");
   if (!has_addr(indices) || !has_addr(dst) || (!fill_scalar && !has_addr(src))) {
     throw std::invalid_argument("scatter_dim1: null device address");
   }
-  if (rows == 0u || idx_cols == 0u) return;
 
   const uint64_t esz = data_is_i64 ? 8ull : static_cast<uint64_t>(dtype_size(dtype));
   const uint64_t dst_bytes = static_cast<uint64_t>(rows) * dst_cols * esz;
@@ -546,15 +546,16 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
               AddrRef in, AddrRef out_values, AddrRef out_indices,
               uint32_t rows, uint32_t cols, uint32_t k,
               DType dtype, bool largest, bool sorted) {
-  check_tpc_dim_i32(rows, "row_topk", "rows");
-  check_tpc_dim_i32(cols, "row_topk", "cols");
-  check_tpc_dim_i32(k, "row_topk", "k");
-  if (k > cols) {
-    throw std::invalid_argument("row_topk: k must be <= cols");
-  }
   if (dtype != DType::FP32 && dtype != DType::BF16) {
     throw std::invalid_argument("row_topk: dtype must be FP32 or BF16");
   }
+  if (k > cols) {
+    throw std::invalid_argument("row_topk: k must be <= cols");
+  }
+  if (!k || !rows) return 0u;
+  check_tpc_dim_i32(rows, "row_topk", "rows");
+  check_tpc_dim_i32(cols, "row_topk", "cols");
+  check_tpc_dim_i32(k, "row_topk", "k");
   if (!has_addr(in) || !has_addr(out_values) || !has_addr(out_indices)) {
     throw std::invalid_argument("row_topk: null device address");
   }
@@ -568,8 +569,6 @@ size_t row_topk(Stream& stream, KernelCache& cache, SramArena& sram,
                           in, static_cast<size_t>(in_bytes));
   stream.require_disjoint(out_values, static_cast<size_t>(val_bytes),
                           out_indices, static_cast<size_t>(idx_bytes));
-
-  if (!k || !rows) return 0u;
 
   // 1-launch 0-SRAM Pure-VPU radix-select fastpath when caller does not require sorted output.
   // Requires rows >= 8 so single/tiny-batch calls keep full 24-core horizontal parallelism via bitonic.
@@ -1270,6 +1269,7 @@ size_t gather_sort_pairs_i32(Stream& stream, KernelCache& cache, SramArena* sram
   if (k > 2048u) {
     throw std::invalid_argument("gather_sort_pairs_i32: k must be in [1, 2048]");
   }
+  detail::check_capture_op_budget(stream, 1u, 0u, where);
   check_tpc_dim_i32(batch, where, "batch");
   check_tpc_dim_i32(in_width, where, "in_width");
   check_tpc_dim_i32(k, where, "k");
@@ -1703,7 +1703,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                         pid, comp_id, grp_id, grp_comp);
   };
 
-  if (!has_lens) {
+  {
     GemmParams probe_gp{};
     probe_gp.addr_a = AddrRef(0x1000ull);
     probe_gp.addr_b = AddrRef(0x2000ull);
@@ -1717,13 +1717,35 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     probe_gp.trans_b = true;
     probe_gp.relu = true;
     const size_t n_chunks = div_ceil(batch, plan.batch_chunk);
-    const size_t mme_per_tile = count_gemm_activations(probe_gp);
-    const size_t tpc_per_chunk =
-        static_cast<size_t>(plan.num_tiles) * (plan.num_splits > 1u ? 3u : 2u) +
-        ((plan.num_tiles == 1u && plan.num_splits > 1u) ? 0u : 1u);
+    size_t mme_per_chunk = 0u;
+    size_t tpc_per_chunk = 0u;
+    if (!has_lens) {
+      const size_t mme_per_tile = count_gemm_activations(probe_gp);
+      mme_per_chunk = static_cast<size_t>(plan.num_tiles) * mme_per_tile;
+      tpc_per_chunk =
+          static_cast<size_t>(plan.num_tiles) * (plan.num_splits > 1u ? 3u : 2u) +
+          ((plan.num_tiles == 1u && plan.num_splits > 1u) ? 0u : 1u);
+    } else {
+      const bool chunk_compact = plan.use_compact && (plan.batch_chunk > 1u);
+      uint32_t probe_buckets[10]{};
+      const uint32_t n_bkt =
+          chunk_compact ? detail::fill_paged_score_buckets(plan.batch_chunk, probe_buckets) : 0u;
+      size_t mme_per_tile = 0u;
+      if (chunk_compact) {
+        for (uint32_t bi = 0u; bi < n_bkt; ++bi) {
+          probe_gp.batch = probe_buckets[bi];
+          mme_per_tile += count_gemm_activations(probe_gp);
+        }
+      } else {
+        mme_per_tile = count_gemm_activations(probe_gp);
+      }
+      mme_per_chunk = static_cast<size_t>(plan.num_tiles) * mme_per_tile;
+      const size_t tpc_per_tile =
+          (chunk_compact ? 1u : 0u) + (plan.num_splits > 1u ? 3u : 2u);
+      tpc_per_chunk = 3u + static_cast<size_t>(plan.num_tiles) * tpc_per_tile;
+    }
     detail::check_capture_op_budget(
-        stream, n_chunks * tpc_per_chunk,
-        n_chunks * static_cast<size_t>(plan.num_tiles) * mme_per_tile, where);
+        stream, n_chunks * tpc_per_chunk, n_chunks * mme_per_chunk, where);
   }
 
   const uint32_t gather_chunks = plan.tile_k / 64u;

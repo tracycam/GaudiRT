@@ -5,6 +5,7 @@
 #include "graph_vliw_fusion.hpp"
 #include "indexing_plan.hpp"
 #include "quantized_gather_plan.hpp"
+#include "vliw/indexing_vliw.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -406,6 +407,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   const AddrRef run_acc_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_acc_off);
   const AddrRef run_max_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_max_off);
   const AddrRef run_sum_sram  = AddrRef(sram_base) + static_cast<int64_t>(lay.run_sum_off);
+  const AddrRef pred_sram     = (lay.num_pred_lines > 0u)
+      ? (AddrRef(sram_base) + static_cast<int64_t>(lay.pred_lines_off))
+      : AddrRef{};
 
   const bool q_is_nhd = (cfg.q_layout == KvLayout::NHD);
   const bool kv_is_nhd = (cfg.kv_layout == KvLayout::NHD);
@@ -469,8 +473,36 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
 
   const uint32_t win_srf = (cfg.window_size > 0) ? static_cast<uint32_t>(cfg.window_size) : 0u;
   const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
+  const bool use_dyn_pred = dyn.enabled && (lay.num_pred_lines > 0u) && (plan.kv_tiles.size() > 1u);
+  const TpcKernel* k_pred_prep = use_dyn_pred
+      ? &cache.compile_or_get_vliw("attn_dynamic_kv_pred_lines_v1",
+                                   []() { return vliw::emit_dynamic_kv_pred_lines_vliw(); })
+      : nullptr;
 
   stream.run_batched([&] {
+  if (use_dyn_pred) {
+    // 1-core QMAN hardware predicate-line prep: active(kt) = (kt * tile_k < eff_seq_len)
+    // for all KV tiles kt = 1 .. n_kv - 1, gating gather + MME QK + softmax + MME PV + merge.
+    const uint32_t n_pred_tiles = static_cast<uint32_t>(plan.kv_tiles.size()) - 1u;
+    const uint32_t pred_max_kv =
+        (cfg.causal && !dyn.derive_q_start)
+            ? std::min(dyn_max_kv_len, cfg.q_start_offset + cfg.q_len)
+            : dyn_max_kv_len;
+    TpcLaunchParams lp{};
+    lp.grid = {1u, 1u, 1u, 1u, 1u};
+    lp.box = {1u, 1u, 1u, 1u, 1u};
+    lp.core_range = CoreRange(0u, 1u);
+    lp.srfs = {
+        SrfArg(tk),
+        SrfArg(pred_max_kv),
+        SrfArg(n_pred_tiles),
+        SrfArg(lay.num_pred_lines),
+    };
+    stream.tpc(*k_pred_prep,
+               {TensorDesc::read(dyn.seq_len, DType::INT32, {1u}),
+                TensorDesc::write(pred_sram, DType::INT32, {64u, lay.num_pred_lines})},
+               lp);
+  }
   for (uint32_t u = unit_begin; u < u_end; ++u) {
     const uint32_t hk_base = (u / num_q) * max_kv_g;
     const uint32_t qt = u % num_q;
@@ -504,6 +536,14 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
       for (uint32_t kt = kv_win.first; kt < kv_win.end; ++kt) {
         const auto& kr = plan.kv_tiles[kt];
         const bool is_first_tile = (kt == kv_win.first);
+        PredicateRef pred_kt{};
+        if (use_dyn_pred && kt > 0u) {
+          const uint32_t pi = kt - 1u;
+          const uint32_t li = pi / 14u;
+          const uint8_t pred_id = static_cast<uint8_t>(3u + 2u * (pi % 14u));
+          pred_kt = PredicateRef(pred_sram + static_cast<int64_t>(li) * 256ll,
+                                 pred_id, static_cast<uint8_t>(pred_id + 1u));
+        }
         const uint64_t kv_tile_bytes =
             static_cast<uint64_t>(kr.len) * cur_kv_heads * d * 2ull;
 
@@ -514,6 +554,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
                   .with_dynamic_unknown_bytes();
           const TensorDesc sl_desc = TensorDesc::read(dyn.seq_len, DType::INT32, {1u});
           TpcLaunchParams lp = make_2d_tile_launch(tk / 64u, cur_kv_heads);
+          lp.predicate = pred_kt;
           lp.srfs = {
               SrfArg(kr.start),
               SrfArg(dyn.page_size),
@@ -599,6 +640,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           gp.stride_a = static_cast<int64_t>(folded_m) * d;
           gp.stride_b = static_cast<int64_t>(tk) * d;
           gp.stride_c = static_cast<int64_t>(folded_m) * tk;
+          gp.predicate = pred_kt;
           stream.gemm(gp);
         }
 
@@ -606,6 +648,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         {
           const uint32_t total_rows = cur_q * cur_q_heads;
           TpcLaunchParams lp = make_row_launch(div_ceil(total_rows, 64u));
+          lp.predicate = pred_kt;
           if (dyn.enabled) {
             lp.srfs = {
                 SrfArg::f32(plan.effective_scale),
@@ -665,6 +708,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           gp.stride_a = static_cast<int64_t>(folded_m) * tk;
           gp.stride_b = static_cast<int64_t>(tk) * d;
           gp.stride_c = static_cast<int64_t>(folded_m) * d;
+          gp.predicate = pred_kt;
           stream.gemm(gp);
         }
 
@@ -674,6 +718,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
           const uint32_t total_rows = cur_q * cur_q_heads;
           const Access run_acc_mode = is_first_tile ? Access::Write : Access::ReadWrite;
           TpcLaunchParams lp = make_row_launch(div_ceil(total_rows, 64u));
+          lp.predicate = pred_kt;
           lp.srfs = {SrfArg(is_first_tile ? 1u : 0u)};
           stream.tpc(k_merge,
                      {TensorDesc::contiguous(run_max_sram, DType::FP32, run_acc_mode, {total_rows}),
@@ -1643,7 +1688,9 @@ size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
           q, TensorDesc::write(xs, DType::FP32, {plan.scale_stride, m})}, lp);
 
       const int64_t offset = int64_t(row) * N * 2;
-      const auto dst = TensorDesc::write(out_bf16 + offset, DType::BF16, {N, m});
+      const bool multi_strip = (plan.columns < N);
+      const bool inplace_res = has_res && same_addr(residual, out_bf16);
+      const Access dst_access = (multi_strip || inplace_res) ? Access::ReadWrite : Access::Write;
       const auto res = has_res ? TensorDesc::read(residual + offset, DType::BF16, {N, m})
                                : TensorDesc::read(w_scale, DType::BF16, {1u});
       for (uint32_t col = 0; col < N; col += plan.columns) {
@@ -1656,10 +1703,15 @@ size_t block_fp8_linear(Stream& stream, KernelCache& cache, SramArena& sram,
           lp.enable_two_boxes = false;
         }
         lp.srfs = {SrfArg(block_n), SrfArg(flags), SrfArg(col)};
+        const uint64_t strip_bytes = static_cast<uint64_t>(m) * n * 2ull;
+        const auto dst_strip = TensorDesc::contiguous(
+            out_bf16 + offset, DType::BF16, dst_access, {N, m})
+            .with_accessed_bytes(strip_bytes);
+        const auto res_strip = has_res ? res.with_accessed_bytes(strip_bytes) : res;
         stream.tpc(reduce, {
             TensorDesc::read(partial, DType::FP32, {n, m, plan.blocks}),
             TensorDesc::read(xs, DType::FP32, {plan.scale_stride, m}),
-            ws, b, res, dst}, lp);
+            ws, b, res_strip, dst_strip}, lp);
       }
     }
   });
@@ -1770,15 +1822,15 @@ void stream_mix_combine(Stream& stream, KernelCache& cache,
                         AddrRef x, AddrRef weights, AddrRef out,
                         uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim) {
   const char* where = "stream_mix_combine";
-  check_tpc_dim_i32(num_tokens, where, "num_tokens");
-  check_tpc_dim_i32(hidden_dim, where, "hidden_dim");
   if (num_streams == 0u || num_streams > 16u) {
     throw std::invalid_argument("stream_mix_combine: num_streams must be in [1, 16]");
   }
+  if (num_tokens == 0u || hidden_dim == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(hidden_dim, where, "hidden_dim");
   if (!has_addr(x) || !has_addr(weights) || !has_addr(out)) {
     throw std::invalid_argument("stream_mix_combine: null device address");
   }
-  if (num_tokens == 0u || hidden_dim == 0u) return;
 
   const size_t x_bytes   = static_cast<size_t>(num_tokens) * num_streams * hidden_dim * 2u;
   const size_t w_bytes   = static_cast<size_t>(num_tokens) * num_streams * 4u;
@@ -1811,16 +1863,16 @@ void stream_mix_post(Stream& stream, KernelCache& cache,
                      AddrRef out,
                      uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim) {
   const char* where = "stream_mix_post";
-  check_tpc_dim_i32(num_tokens, where, "num_tokens");
-  check_tpc_dim_i32(hidden_dim, where, "hidden_dim");
   if (num_streams == 0u || num_streams > 16u) {
     throw std::invalid_argument("stream_mix_post: num_streams must be in [1, 16]");
   }
+  if (num_tokens == 0u || hidden_dim == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(hidden_dim, where, "hidden_dim");
   if (!has_addr(y) || !has_addr(residual) || !has_addr(post_weights) ||
       !has_addr(comb_matrix) || !has_addr(out)) {
     throw std::invalid_argument("stream_mix_post: null device address");
   }
-  if (num_tokens == 0u || hidden_dim == 0u) return;
 
   const size_t y_bytes   = static_cast<size_t>(num_tokens) * hidden_dim * 2u;
   const size_t res_bytes = static_cast<size_t>(num_tokens) * num_streams * hidden_dim * 2u;
@@ -1864,7 +1916,6 @@ void stream_mix_sinkhorn(Stream& stream, KernelCache& cache,
                          uint32_t num_tokens, uint32_t num_streams,
                          uint32_t sinkhorn_iters, float eps) {
   const char* where = "stream_mix_sinkhorn";
-  check_tpc_dim_i32(num_tokens, where, "num_tokens");
   if (num_streams == 0u || num_streams > 10u) {
     throw std::invalid_argument("stream_mix_sinkhorn: num_streams must be in [1, 10]");
   }
@@ -1874,11 +1925,12 @@ void stream_mix_sinkhorn(Stream& stream, KernelCache& cache,
   if (!std::isfinite(eps) || eps < 0.0f) {
     throw std::invalid_argument("stream_mix_sinkhorn: eps must be finite and >= 0");
   }
+  if (num_tokens == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
   if (!has_addr(mixes) || !has_addr(scale) || !has_addr(base) ||
       !has_addr(out_pre) || !has_addr(out_post) || !has_addr(out_comb)) {
     throw std::invalid_argument("stream_mix_sinkhorn: null device address");
   }
-  if (num_tokens == 0u) return;
 
   const uint32_t C = (2u + num_streams) * num_streams;
   const size_t mix_bytes  = static_cast<size_t>(num_tokens) * C * 4u;
@@ -1928,14 +1980,9 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
                       uint32_t num_tokens, uint32_t num_streams, uint32_t hidden_dim,
                       uint32_t sinkhorn_iters, float rms_eps, float eps) {
   const char* where = "stream_mix_stats";
-  check_tpc_dim_i32(num_tokens, where, "num_tokens");
   if (num_streams == 0u || num_streams > 10u) {
     throw std::invalid_argument("stream_mix_stats: num_streams must be in [1, 10]");
   }
-  const uint64_t D64 = static_cast<uint64_t>(num_streams) * hidden_dim;
-  check_tpc_dim_i32(D64, where, "num_streams * hidden_dim");
-  check_tpc_dim_i32(static_cast<uint64_t>(num_tokens) * num_streams * num_streams,
-                    where, "num_tokens * num_streams^2");
   if (hidden_dim == 0u) {
     throw std::invalid_argument("stream_mix_stats: hidden_dim must be > 0");
   }
@@ -1945,11 +1992,16 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   if (!std::isfinite(rms_eps) || rms_eps < 0.0f || !std::isfinite(eps) || eps < 0.0f) {
     throw std::invalid_argument("stream_mix_stats: rms_eps and eps must be finite and >= 0");
   }
+  if (num_tokens == 0u) return 0;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  const uint64_t D64 = static_cast<uint64_t>(num_streams) * hidden_dim;
+  check_tpc_dim_i32(D64, where, "num_streams * hidden_dim");
+  check_tpc_dim_i32(static_cast<uint64_t>(num_tokens) * num_streams * num_streams,
+                    where, "num_tokens * num_streams^2");
   if (!has_addr(x_bf16) || !has_addr(proj_weight_f32) || !has_addr(scale_f32) ||
       !has_addr(base_f32) || !has_addr(out_pre) || !has_addr(out_post) || !has_addr(out_comb)) {
     throw std::invalid_argument("stream_mix_stats: null device address");
   }
-  if (num_tokens == 0u) return 0;
 
   const uint32_t D = static_cast<uint32_t>(D64);
   const uint32_t C = (2u + num_streams) * num_streams;
@@ -1997,13 +2049,21 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   constexpr uint32_t kSplitDMaxTokens = 16u;
   const size_t w_half_bytes = align256(static_cast<size_t>(C) * D * 2u);
   const size_t mme_per_tok = static_cast<size_t>(sram_stride) * 2u * 4u;
-  if (num_tokens > kSplitDMaxTokens && 2u * w_half_bytes + mme_per_tok <= avail_sram) {
+  if (num_tokens > kSplitDMaxTokens && (D % 8u) == 0u) {
+    if (2u * w_half_bytes + mme_per_tok > avail_sram) {
+      throw std::runtime_error(
+          "stream_mix_stats: insufficient 48 MiB SRAM for MME weight staging");
+    }
     const size_t p_budget = avail_sram - 2u * w_half_bytes;
     uint32_t tile_t = static_cast<uint32_t>(std::min<size_t>(num_tokens, p_budget / mme_per_tok));
     if (tile_t < num_tokens && tile_t > row_mult) {
       tile_t = (tile_t / row_mult) * row_mult;
     }
-    if (tile_t > 0u) {
+    if (tile_t == 0u) {
+      throw std::runtime_error(
+          "stream_mix_stats: insufficient 48 MiB SRAM for MME partial staging");
+    }
+    {
       const size_t p_total = align256(static_cast<size_t>(tile_t) * mme_per_tok);
       const SramSlice sram_buf = sram.alloc(2u * w_half_bytes + p_total, 256u);
       const AddrRef w_hi_addr = AddrRef(sram_buf);
@@ -2028,6 +2088,23 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       const bool pack_dual_w =
           (C <= 32u) && (2u * C <= sram_stride) &&
           ((static_cast<size_t>(C) * D * 2u) == w_half_bytes);
+
+      if (stream.is_capturing()) {
+        size_t need_tpc = 1u;
+        size_t need_mme = 0u;
+        for (uint32_t t0 = 0u; t0 < num_tokens; t0 += tile_t) {
+          const uint32_t ct = std::min(tile_t, num_tokens - t0);
+          need_tpc += 2u;
+          GemmParams pg{};
+          pg.addr_a = AddrRef(0x100000ull); pg.addr_b = AddrRef(0x200000ull); pg.addr_c = AddrRef(0x300000ull);
+          pg.M = ct; pg.N = pack_dual_w ? (2u * C) : C; pg.K = D;
+          pg.lda = D; pg.ldb = D; pg.ldc = sram_stride;
+          pg.dtype_in = DType::BF16; pg.dtype_out = DType::FP32; pg.trans_b = true;
+          const size_t acts = count_gemm_activations(pg);
+          need_mme += pack_dual_w ? acts : (2u * acts);
+        }
+        detail::check_capture_op_budget(stream, need_tpc, need_mme, where);
+      }
 
       stream.run_batched([&] {
         stream.tpc(k_split, {w_desc, wh_desc, wl_desc}, split_lp);
@@ -2079,7 +2156,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
           // RMS scale + Sinkhorn projection from (plane 0 = mixes, plane 1 = sum_sq).
           {
             TpcLaunchParams lp = make_cacheline_row_launch(
-                ct,
+                stream, ct,
                 {TensorDesc::write(out_pre + pre_off, DType::FP32, {num_streams, ct}),
                  TensorDesc::write(out_post + pre_off, DType::FP32, {num_streams, ct}),
                  TensorDesc::write(out_comb + comb_off, DType::FP32, {num_streams * num_streams, ct})});
@@ -2114,6 +2191,10 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
   if (tile_t == 0u) {
     throw std::runtime_error("stream_mix_stats: SRAM partials exceed remaining 48 MiB SRAM");
   }
+  if (stream.is_capturing()) {
+    detail::check_capture_op_budget(
+        stream, static_cast<size_t>(div_ceil(num_tokens, tile_t)) * 2u, 0u, where);
+  }
 
   const size_t sram_bytes = align256(static_cast<size_t>(tile_t) * per_tok_bytes);
   const SramSlice sram_buf = sram.alloc(sram_bytes, 256u);
@@ -2146,7 +2227,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       // Step 2: SRAM reduction + RMS scale + Sinkhorn projection -> 256B-safe outputs.
       {
         TpcLaunchParams lp = make_cacheline_row_launch(
-            ct,
+            stream, ct,
             {TensorDesc::write(out_pre + pre_off, DType::FP32, {num_streams, ct}),
              TensorDesc::write(out_post + pre_off, DType::FP32, {num_streams, ct}),
              TensorDesc::write(out_comb + comb_off, DType::FP32, {num_streams * num_streams, ct})});
@@ -2173,20 +2254,20 @@ void gated_norm_residual(Stream& stream, KernelCache& cache,
                          float eps, float clamp_value,
                          int64_t skip_id, bool mask_ids_are_i64) {
   const char* where = "gated_norm_residual";
-  check_tpc_dim_i32(num_tokens, where, "num_tokens");
-  check_tpc_dim_i32(dim, where, "dim");
   if (num_streams == 0u || num_streams > 16u) {
     throw std::invalid_argument("gated_norm_residual: num_streams must be in [1, 16]");
   }
-  const uint64_t total_rows64 = static_cast<uint64_t>(num_tokens) * num_streams;
-  check_tpc_dim_i32(total_rows64, where, "num_tokens * num_streams");
   if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(clamp_value) || clamp_value < 0.0f) {
     throw std::invalid_argument("gated_norm_residual: eps and clamp_value must be finite and >= 0");
   }
+  if (num_tokens == 0u || dim == 0u) return;
+  check_tpc_dim_i32(num_tokens, where, "num_tokens");
+  check_tpc_dim_i32(dim, where, "dim");
+  const uint64_t total_rows64 = static_cast<uint64_t>(num_tokens) * num_streams;
+  check_tpc_dim_i32(total_rows64, where, "num_tokens * num_streams");
   if (!has_addr(x) || !has_addr(kv) || !has_addr(q_weight) || !has_addr(k_weight) || !has_addr(out)) {
     throw std::invalid_argument("gated_norm_residual: null device address");
   }
-  if (num_tokens == 0u || dim == 0u) return;
 
   const bool has_mask = has_addr(mask_ids);
   const size_t x_bytes  = static_cast<size_t>(total_rows64) * dim * 2u;
@@ -3279,6 +3360,21 @@ size_t sliding_window_attention_sram(Stream& stream, KernelCache& cache, SramAre
       chunk_sz = kMaxSwaChunk;
     }
   } else {
+    if (stream.is_capturing()) {
+      size_t need_mme = 0u;
+      for (const auto& blk : blocks) {
+        GemmParams qk{};
+        qk.addr_a = AddrRef(0x100000ull); qk.addr_b = AddrRef(0x200000ull); qk.addr_c = AddrRef(0x300000ull);
+        qk.M = blk.qb * num_q_heads; qk.N = blk.k_pad; qk.K = head_dim;
+        qk.dtype_in = DType::BF16; qk.dtype_out = DType::FP32; qk.trans_b = true;
+        GemmParams pv{};
+        pv.addr_a = AddrRef(0x100000ull); pv.addr_b = AddrRef(0x200000ull); pv.addr_c = AddrRef(0x300000ull);
+        pv.M = blk.qb * num_q_heads; pv.N = head_dim; pv.K = blk.k_pad;
+        pv.dtype_in = DType::BF16; pv.dtype_out = DType::BF16; pv.trans_b = false;
+        need_mme += count_gemm_activations(qk) + count_gemm_activations(pv);
+      }
+      detail::check_capture_op_budget(stream, nblk * 2u, need_mme, where);
+    }
     stream.run_batched([&] { emit_block_range(0u, nblk, false); });
   }
   return reservation.bytes();
@@ -3761,9 +3857,9 @@ void sample_vocab(Stream& stream, KernelCache& cache,
     throw std::invalid_argument(
         "sample_vocab: out_chosen_logit and out_logsumexp must either both be provided or both be empty");
   }
+  if (rows == 0u) return;
   check_tpc_dim_i32(rows, "sample_vocab", "rows");
   check_tpc_dim_i32(vocab_size, "sample_vocab", "vocab_size");
-  if (rows == 0u) return;
   const uint32_t stats_mode = has_chosen ? (logprob_unscaled ? 2u : 1u) : 0u;
   const TpcKernel& kern = cache.load_aot(
       dtype == DType::BF16 ? "sampling/sample_vocab_bf16" : "sampling/sample_vocab_f32");
@@ -3797,12 +3893,12 @@ void run_renorm_probs_impl(Stream& stream, KernelCache& cache,
   if (dtype != DType::FP32 && dtype != DType::BF16) {
     throw std::invalid_argument(std::string(fn_name) + ": supports DType::FP32 or DType::BF16");
   }
+  if (rows == 0u || vocab_size == 0u) return;
   check_tpc_dim_i32(rows, fn_name, "rows");
   check_tpc_dim_i32(vocab_size, fn_name, "vocab_size");
   if (!has_addr(probs_in) || !has_addr(params) || !has_addr(probs_out)) {
     throw std::invalid_argument(std::string(fn_name) + ": null device address");
   }
-  if (rows == 0u || vocab_size == 0u) return;
   const TpcKernel& kern = cache.load_aot(
       dtype == DType::BF16 ? "sampling/renorm_probs_bf16" : "sampling/renorm_probs_f32");
   const Access out_acc = same_addr(probs_in, probs_out) ? Access::ReadWrite : Access::Write;
@@ -3839,13 +3935,14 @@ void build_verify_tree(Stream& stream, KernelCache& cache,
                        AddrRef out_tree_mask,
                        uint32_t batch_size, uint32_t topk, uint32_t spec_steps,
                        uint32_t num_verify_tokens, uint32_t parent_len) {
-  check_tpc_dim_i32(batch_size, "build_verify_tree", "batch_size");
   if (num_verify_tokens == 0u || num_verify_tokens > 256u) {
     throw std::invalid_argument("build_verify_tree: num_verify_tokens must be in [1, 256]");
   }
   if (topk == 0u) {
     throw std::invalid_argument("build_verify_tree: topk must be >= 1");
   }
+  if (batch_size == 0u) return;
+  check_tpc_dim_i32(batch_size, "build_verify_tree", "batch_size");
   if (!has_addr(seq_lens) || !has_addr(out_positions) || !has_addr(out_retrieve_index) ||
       !has_addr(out_retrieve_next) || !has_addr(out_retrieve_sib)) {
     throw std::invalid_argument("build_verify_tree: null required device address");
@@ -3853,7 +3950,6 @@ void build_verify_tree(Stream& stream, KernelCache& cache,
   if (num_verify_tokens > 1u && !has_addr(top_scores_index)) {
     throw std::invalid_argument("build_verify_tree: top_scores_index required when k > 1");
   }
-  if (batch_size == 0u) return;
 
   const bool has_par = has_addr(parent_list) && parent_len > 0u;
   const bool write_mask = has_addr(out_tree_mask);
@@ -3897,16 +3993,16 @@ void verify_tree_greedy(Stream& stream, KernelCache& cache,
                         AddrRef out_accept_num,
                         uint32_t batch_size, uint32_t num_verify_tokens,
                         uint32_t max_accept) {
-  check_tpc_dim_i32(batch_size, "verify_tree_greedy", "batch_size");
   if (num_verify_tokens == 0u || max_accept == 0u) {
     throw std::invalid_argument("verify_tree_greedy: num_verify_tokens and max_accept must be >= 1");
   }
+  if (batch_size == 0u) return;
+  check_tpc_dim_i32(batch_size, "verify_tree_greedy", "batch_size");
   if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
       !has_addr(retrieve_next_sib) || !has_addr(target_predict) ||
       !has_addr(out_predicts) || !has_addr(out_accept_index) || !has_addr(out_accept_num)) {
     throw std::invalid_argument("verify_tree_greedy: null device address");
   }
-  if (batch_size == 0u) return;
 
   const uint64_t total_pred = static_cast<uint64_t>(batch_size) * num_verify_tokens;
   if (total_pred > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -3939,8 +4035,6 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
                         uint32_t uniform_cols, uint32_t draft_cols,
                         float threshold_single, float threshold_acc,
                         bool use_rejection) {
-  check_tpc_dim_i32(batch_size, "verify_tree_sample", "batch_size");
-  check_tpc_dim_i32(vocab_size, "verify_tree_sample", "vocab_size");
   if (num_verify_tokens == 0u || max_accept == 0u || vocab_size == 0u) {
     throw std::invalid_argument(
         "verify_tree_sample: num_verify_tokens, max_accept, and vocab_size must be >= 1");
@@ -3956,6 +4050,9 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
     throw std::invalid_argument(
         "verify_tree_sample: threshold_single and threshold_acc must be finite (threshold_acc >= 0)");
   }
+  if (batch_size == 0u) return;
+  check_tpc_dim_i32(batch_size, "verify_tree_sample", "batch_size");
+  check_tpc_dim_i32(vocab_size, "verify_tree_sample", "vocab_size");
   if (!has_addr(candidates) || !has_addr(retrieve_index) || !has_addr(retrieve_next_token) ||
       !has_addr(retrieve_next_sib) || (uniform_cols > 0u && !has_addr(uniform_samples)) ||
       !has_addr(final_uniform) || !has_addr(target_probs) || !has_addr(out_predicts) ||
@@ -3967,7 +4064,6 @@ void verify_tree_sample(Stream& stream, KernelCache& cache,
     throw std::invalid_argument(
         "verify_tree_sample: draft_probs with draft_cols >= 1 required when use_rejection=true");
   }
-  if (batch_size == 0u) return;
 
   const uint64_t total_pred = static_cast<uint64_t>(batch_size) * num_verify_tokens;
   if (total_pred > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
@@ -4871,13 +4967,13 @@ void transpose_batched(Stream& stream, KernelCache& cache,
       elem_bytes != 8u && elem_bytes != 16u) {
     throw std::invalid_argument("transpose_batched: elem_bytes must be 1, 2, 4, 8, or 16");
   }
+  if (batch == 0u || rows == 0u || cols == 0u) return;
   check_tpc_dim_i32(batch, where, "batch");
   check_tpc_dim_i32(rows, where, "rows");
   check_tpc_dim_i32(cols, where, "cols");
   if (!has_addr(src) || !has_addr(dst)) {
     throw std::invalid_argument("transpose_batched: null device address");
   }
-  if (batch == 0u || rows == 0u || cols == 0u) return;
 
   const uint32_t word_mult = (elem_bytes > 4u) ? (elem_bytes / 4u) : 1u;
   const uint64_t rows_w = static_cast<uint64_t>(rows) * word_mult;
@@ -5027,13 +5123,11 @@ void pack_ue8m0_linear_fp8(Stream& stream, KernelCache& cache,
                            uint32_t N, uint32_t K,
                            uint32_t block_n, uint32_t block_k) {
   const char* where = "pack_ue8m0_linear_fp8";
-  check_tpc_dim_i32(N, where, "N");
-  check_tpc_dim_i32(K, where, "K");
-  check_tpc_dim_i32(block_n, where, "block_n");
-  check_tpc_dim_i32(block_k, where, "block_k");
   if (block_n == 0u || block_k == 0u) {
     throw std::invalid_argument("pack_ue8m0_linear_fp8: block_n and block_k must be > 0");
   }
+  check_tpc_dim_i32(block_n, where, "block_n");
+  check_tpc_dim_i32(block_k, where, "block_k");
   const bool valid_bk = (block_k == 16u || block_k == 32u || block_k == 64u ||
                          (block_k >= 128u && (block_k % 128u) == 0u));
   if (!valid_bk) {
@@ -5041,6 +5135,8 @@ void pack_ue8m0_linear_fp8(Stream& stream, KernelCache& cache,
         "pack_ue8m0_linear_fp8: block_k must be 16, 32, 64, or a positive multiple of 128");
   }
   if (N == 0u || K == 0u) return;
+  check_tpc_dim_i32(N, where, "N");
+  check_tpc_dim_i32(K, where, "K");
   if (!has_addr(src_fp8) || !has_addr(scale_u8) || !has_addr(dst_fp8) || !has_addr(channel_f32)) {
     throw std::invalid_argument("pack_ue8m0_linear_fp8: null device address");
   }
@@ -5085,11 +5181,12 @@ void i32_binary(Stream& stream, KernelCache& cache,
                 bool b_is_scalar, int32_t b_scalar,
                 bool scalar_on_lhs) {
   const char* where = "i32_binary";
-  check_tpc_dim_i32(num_elems, where, "num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(Int32BinaryOp::Ashr)) {
     throw std::invalid_argument("i32_binary: unsupported Int32BinaryOp");
   }
+  if (num_elems == 0u) return;
+  check_tpc_dim_i32(num_elems, where, "num_elems");
   const bool is_fill = (op == Int32BinaryOp::Fill);
   const bool is_abs  = (op == Int32BinaryOp::Abs);
   const bool uses_a  = !is_fill;
@@ -5097,7 +5194,6 @@ void i32_binary(Stream& stream, KernelCache& cache,
   if (!has_addr(out) || (uses_a && !has_addr(a)) || (uses_b && !has_addr(b))) {
     throw std::invalid_argument("i32_binary: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t bytes = static_cast<size_t>(num_elems) * 4u;
   const bool inplace_a = uses_a && same_addr(a, out);
@@ -5144,12 +5240,12 @@ void i32_where(Stream& stream, KernelCache& cache,
                bool a_is_scalar, int32_t a_scalar,
                bool b_is_scalar, int32_t b_scalar) {
   const char* where = "i32_where";
+  if (num_elems == 0u) return;
   check_tpc_dim_i32(num_elems, where, "num_elems");
   if (!has_addr(cond) || !has_addr(out) ||
       (!a_is_scalar && !has_addr(a)) || (!b_is_scalar && !has_addr(b))) {
     throw std::invalid_argument("i32_where: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t cond_bytes = static_cast<size_t>(num_elems);
   const size_t data_bytes = static_cast<size_t>(num_elems) * 4u;
@@ -5198,15 +5294,15 @@ void i32_cmp(Stream& stream, KernelCache& cache,
              uint32_t num_elems, IntCmpOp op,
              bool b_is_scalar, int32_t b_scalar) {
   const char* where = "i32_cmp";
-  check_tpc_dim_i32(num_elems, where, "num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(IntCmpOp::Ge)) {
     throw std::invalid_argument("i32_cmp: unsupported IntCmpOp");
   }
+  if (num_elems == 0u) return;
+  check_tpc_dim_i32(num_elems, where, "num_elems");
   if (!has_addr(a) || !has_addr(out) || (!b_is_scalar && !has_addr(b))) {
     throw std::invalid_argument("i32_cmp: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t in_bytes  = static_cast<size_t>(num_elems) * 4u;
   const size_t out_bytes = static_cast<size_t>(num_elems);
@@ -5245,11 +5341,12 @@ void i64_binary(Stream& stream, KernelCache& cache,
                 bool b_is_scalar, int64_t b_scalar,
                 bool scalar_on_lhs) {
   const char* where = "i64_binary";
-  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(Int64BinaryOp::WrapNeg)) {
     throw std::invalid_argument("i64_binary: unsupported Int64BinaryOp");
   }
+  if (num_elems == 0u) return;
+  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const bool is_fill = (op == Int64BinaryOp::Fill);
   const bool is_abs  = (op == Int64BinaryOp::Abs);
   const bool uses_a  = !is_fill;
@@ -5257,7 +5354,6 @@ void i64_binary(Stream& stream, KernelCache& cache,
   if (!has_addr(out) || (uses_a && !has_addr(a)) || (uses_b && !has_addr(b))) {
     throw std::invalid_argument("i64_binary: null device address");
   }
-  if (num_elems == 0u) return;
 
   const uint64_t bytes = static_cast<uint64_t>(num_elems) * 8ull;
   const bool inplace_a = uses_a && same_addr(a, out);
@@ -5308,15 +5404,15 @@ void i64_cmp(Stream& stream, KernelCache& cache,
              uint32_t num_elems, IntCmpOp op,
              bool b_is_scalar, int64_t b_scalar) {
   const char* where = "i64_cmp";
-  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   const uint32_t op_u = static_cast<uint32_t>(op);
   if (op_u > static_cast<uint32_t>(IntCmpOp::Ge)) {
     throw std::invalid_argument("i64_cmp: unsupported IntCmpOp");
   }
+  if (num_elems == 0u) return;
+  check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   if (!has_addr(a) || !has_addr(out) || (!b_is_scalar && !has_addr(b))) {
     throw std::invalid_argument("i64_cmp: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t in_bytes  = static_cast<size_t>(num_elems) * 8u;
   const size_t out_bytes = static_cast<size_t>(num_elems);
@@ -5357,11 +5453,11 @@ void i64_cmp(Stream& stream, KernelCache& cache,
 void i64_to_f32(Stream& stream, KernelCache& cache,
                 AddrRef src, AddrRef dst, uint32_t num_elems) {
   const char* where = "i64_to_f32";
+  if (num_elems == 0u) return;
   check_tpc_dim_i32(static_cast<uint64_t>(num_elems) * 2ull, where, "2 * num_elems");
   if (!has_addr(src) || !has_addr(dst)) {
     throw std::invalid_argument("i64_to_f32: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t in_bytes  = static_cast<size_t>(num_elems) * 8u;
   const size_t out_bytes = static_cast<size_t>(num_elems) * 4u;
@@ -5388,11 +5484,11 @@ void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
                      AddrRef src, AddrRef dst,
                      uint32_t num_elems, bool to_fp8) {
   const char* where = "fp8_e4m3fn_cast";
+  if (num_elems == 0u) return;
   check_tpc_dim_i32(num_elems, where, "num_elems");
   if (!has_addr(src) || !has_addr(dst)) {
     throw std::invalid_argument("fp8_e4m3fn_cast: null device address");
   }
-  if (num_elems == 0u) return;
 
   const size_t src_bytes = static_cast<size_t>(num_elems) * (to_fp8 ? 4u : 1u);
   const size_t dst_bytes = static_cast<size_t>(num_elems) * (to_fp8 ? 1u : 4u);
@@ -5423,13 +5519,13 @@ void searchsorted(Stream& stream, KernelCache& cache,
                   bool seq_batched, DType data_dtype, bool data_is_i64,
                   bool right, bool out_i64) {
   const char* where = "searchsorted";
+  if (batch == 0u || num_queries == 0u) return;
   if (!has_addr(sorted_seq) || !has_addr(queries) || !has_addr(out)) {
     throw std::invalid_argument("searchsorted: null device address");
   }
   check_tpc_dim_i32(batch, where, "batch");
   check_tpc_dim_i32(seq_len, where, "seq_len");
   check_tpc_dim_i32(num_queries, where, "num_queries");
-  if (batch == 0u || num_queries == 0u) return;
 
   const char* kname = nullptr;
   DType desc_dt = DType::FP32;
@@ -5517,6 +5613,7 @@ void scatter_axis(Stream& stream, KernelCache& cache,
                   uint32_t outer, uint32_t idx_len, uint32_t dim_size,
                   uint32_t inner_bytes, bool idx_is_i64, AddrRef oob_flag) {
   const char* where = "scatter_axis";
+  if (outer == 0u || idx_len == 0u || inner_bytes == 0u) return;
   if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
     throw std::invalid_argument("scatter_axis: null device address");
   }
@@ -5524,7 +5621,6 @@ void scatter_axis(Stream& stream, KernelCache& cache,
   check_tpc_dim_i32(idx_len, where, "idx_len");
   check_tpc_dim_i32(dim_size, where, "dim_size");
   check_tpc_dim_i32(inner_bytes, where, "inner_bytes");
-  if (outer == 0u || idx_len == 0u || inner_bytes == 0u) return;
 
   const uint64_t src_slice_bytes = static_cast<uint64_t>(idx_len) * inner_bytes;
   const uint64_t dst_slice_bytes = static_cast<uint64_t>(dim_size) * inner_bytes;
@@ -5583,6 +5679,7 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
                       DType data_dtype, bool data_is_i64, bool idx_is_i64,
                       AddrRef oob_flag) {
   const char* where = "scatter_add_axis";
+  if (outer == 0u || dst_dim == 0u || src_dim == 0u || inner == 0u) return;
   if (!has_addr(dst) || !has_addr(indices) || !has_addr(src)) {
     throw std::invalid_argument("scatter_add_axis: null device address");
   }
@@ -5590,7 +5687,6 @@ void scatter_add_axis(Stream& stream, KernelCache& cache,
   check_tpc_dim_i32(dst_dim, where, "dst_dim");
   check_tpc_dim_i32(src_dim, where, "src_dim");
   check_tpc_dim_i32(inner, where, "inner");
-  if (outer == 0u || dst_dim == 0u || src_dim == 0u || inner == 0u) return;
 
   const char* kname = nullptr;
   uint32_t elem_bytes = 0u;
@@ -5708,6 +5804,7 @@ void gather_axis_block(Stream& stream, KernelCache& cache,
                        uint32_t outer, uint32_t src_dim, uint32_t out_dim,
                        uint32_t inner_bytes, bool idx_is_i64, AddrRef oob_flag) {
   const char* where = "gather_axis_block";
+  if (outer == 0u || out_dim == 0u || inner_bytes == 0u) return;
   if (!has_addr(src) || !has_addr(indices) || !has_addr(dst)) {
     throw std::invalid_argument("gather_axis_block: null device address");
   }
@@ -5715,7 +5812,6 @@ void gather_axis_block(Stream& stream, KernelCache& cache,
   check_tpc_dim_i32(src_dim, where, "src_dim");
   check_tpc_dim_i32(out_dim, where, "out_dim");
   check_tpc_dim_i32(inner_bytes, where, "inner_bytes");
-  if (outer == 0u || out_dim == 0u || inner_bytes == 0u) return;
 
   const uint64_t src_slice_bytes = static_cast<uint64_t>(src_dim) * inner_bytes;
   const uint64_t dst_slice_bytes = static_cast<uint64_t>(out_dim) * inner_bytes;
@@ -5772,12 +5868,12 @@ void bcast_row_u64(Stream& stream, KernelCache& cache,
                    AddrRef src, AddrRef dst,
                    uint32_t rows, uint32_t cols) {
   const char* where = "bcast_row_u64";
+  if (rows == 0u || cols == 0u) return;
   if (!has_addr(src) || !has_addr(dst)) {
     throw std::invalid_argument("bcast_row_u64: null device address");
   }
   check_tpc_dim_i32(static_cast<uint64_t>(rows) * 2ull, where, "2 * rows");
   check_tpc_dim_i32(static_cast<uint64_t>(cols) * 2ull, where, "2 * cols");
-  if (rows == 0u || cols == 0u) return;
 
   const uint64_t total_u64 = static_cast<uint64_t>(rows) * cols;
   const size_t src_bytes = static_cast<size_t>(rows) * 8u;

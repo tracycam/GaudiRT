@@ -26,7 +26,8 @@ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
 
 AttentionSramLayout build_sram_layout(uint32_t kv_groups, uint32_t gqa_group_size,
                                       uint32_t head_dim, uint32_t tile_q, uint32_t tile_k,
-                                      bool need_running_state) {
+                                      bool need_running_state,
+                                      uint32_t num_pred_lines = 0u) {
   const size_t q_heads = static_cast<size_t>(kv_groups) * gqa_group_size;
   const size_t tq = tile_q;
   const size_t tk = tile_k;
@@ -34,6 +35,7 @@ AttentionSramLayout build_sram_layout(uint32_t kv_groups, uint32_t gqa_group_siz
 
   AttentionSramLayout lay{};
   lay.has_running_state = need_running_state;
+  lay.num_pred_lines = num_pred_lines;
   size_t cur = 0;
   auto place = [&](size_t bytes) -> size_t {
     cur = align_up(cur, kSramAlign);
@@ -54,6 +56,9 @@ AttentionSramLayout build_sram_layout(uint32_t kv_groups, uint32_t gqa_group_siz
     lay.run_acc_off = place(q_heads * tq * d * 4u);
     lay.run_max_off = place(q_heads * tq * 4u);
     lay.run_sum_off = place(q_heads * tq * 4u);
+  }
+  if (num_pred_lines > 0u) {
+    lay.pred_lines_off = place(static_cast<size_t>(num_pred_lines) * 256u);
   }
   lay.total_bytes = align_up(cur, kSramAlign);
   return lay;
@@ -121,12 +126,20 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
     max_active_kv = std::max(max_active_kv, p.active_kv_tile_range(qt).count());
   }
   const bool need_running_state = (max_active_kv > 1u);
+  // Dynamic-length attention predicates every KV tile kt >= 1 via QMAN hardware predicate lines
+  // (14 (pred, comp) pairs per 256B line, skipping slots 0..2) so inactive bucket tail tiles
+  // skip all gather/MME-QK/softmax/MME-PV/merge work in hardware.
+  const uint32_t num_pred_lines =
+      (cfg.dynamic_kv_len && p.kv_tiles.size() > 1u)
+          ? div_ceil_u32(static_cast<uint32_t>(p.kv_tiles.size()) - 1u, 14u)
+          : 0u;
 
   uint32_t chosen_groups = 0;
   AttentionSramLayout chosen_layout{};
   for (uint32_t g = cfg.num_kv_heads; g >= 1u; --g) {
     const auto lay = build_sram_layout(
-        g, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k, need_running_state);
+        g, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k,
+        need_running_state, num_pred_lines);
     if (lay.total_bytes <= sram_capacity_bytes) {
       chosen_groups = g;
       chosen_layout = lay;
@@ -135,7 +148,8 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   }
   if (chosen_groups == 0) {
     const auto min_lay = build_sram_layout(
-        1u, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k, need_running_state);
+        1u, p.gqa_group_size, cfg.head_dim, p.tile_q, p.tile_k,
+        need_running_state, num_pred_lines);
     std::ostringstream oss;
     oss << "AttentionPlan: even 1 KV head group (G=" << p.gqa_group_size
         << ", tile_q=" << p.tile_q << ", tile_k=" << p.tile_k
@@ -153,7 +167,7 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
   // GQA folds (G, cur_q) into M = G * cur_q with batch = cur_kv_heads so each Q@K^T
   // and P@V is a single 3D BMM regardless of G.
   uint32_t total_mme = 0u;
-  uint32_t total_tpc = 0u;
+  uint32_t total_tpc = (num_pred_lines > 0u) ? 1u : 0u;
   for (uint32_t hk = 0u; hk < cfg.num_kv_heads; hk += chosen_groups) {
     for (uint32_t qt = 0u; qt < p.q_tiles.size(); ++qt) {
       const uint32_t n_kt = p.active_kv_tile_range(qt).count();
@@ -238,8 +252,9 @@ AttentionKvTileWindow AttentionPlan::active_kv_tile_range(uint32_t qt) const {
   }
   const uint32_t n_kv = static_cast<uint32_t>(kv_tiles.size());
   if (cfg.dynamic_kv_len) {
-    // Device-dynamic seq_len can take any value in [0, cfg.kv_len] at runtime: keep every KV
-    // tile in the compiled bucket and let runtime gather/softmax skip empty/masked tiles.
+    // Device-dynamic seq_len can take any value in [0, cfg.kv_len] at runtime: emit the
+    // full bucket graph and gate KV tiles kt >= 1 with QMAN hardware predicates derived from
+    // seq_len so inactive tail tiles skip gather, MME Q@K^T, softmax, MME P@V, and merge.
     return AttentionKvTileWindow{0u, n_kv};
   }
   uint32_t first = 0u;
@@ -302,7 +317,8 @@ AttentionUnitBudget AttentionPlan::work_unit_budget(uint32_t unit_idx) const {
   const bool multi_kv_tile = (n_kt > 1u);
 
   AttentionUnitBudget b{};
-  b.tpc_ops = 2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
+  b.tpc_ops = (sram_layout.num_pred_lines > 0u ? 1u : 0u) +
+              2u + static_cast<size_t>(n_kt) * (3u + (multi_kv_tile ? 1u : 0u));
 
   // 256B-aligned dummy addresses matching SRAM tile alignment for exact MME activation counts.
   GemmParams qk{};

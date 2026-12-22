@@ -75,6 +75,8 @@ struct AttentionSramLayout {
   size_t run_acc_off = 0;
   size_t run_max_off = 0;
   size_t run_sum_off = 0;
+  size_t pred_lines_off = 0;
+  uint32_t num_pred_lines = 0;
   bool has_running_state = false;
   size_t total_bytes = 0;
 };

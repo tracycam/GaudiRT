@@ -65,4 +65,10 @@ std::vector<uint8_t> emit_cummax_last_dim_vliw(DType dtype);
 // Tensors: T0=in {cols, rows}, T1=out_values {k, rows}, T2=out_indices {k, rows} INT32.
 std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest);
 
+// 1-core 0-LUT QMAN hardware predicate-line builder for dynamic-length KV tile skipping.
+// Tensors: T0=seq_len {1} INT32, T1=pred_lines {64, num_pred_lines} INT32.
+// SRFs: S0=tile_k, S1=max_kv_len, S2=n_pred_tiles (n_kv - 1), S3=num_pred_lines.
+// Packs 14 (pred_id, comp_id) pairs per 256B line in lanes [3..30] (lanes 0..2 strictly 0).
+std::vector<uint8_t> emit_dynamic_kv_pred_lines_vliw();
+
 }  // namespace gaudirt::ops::vliw

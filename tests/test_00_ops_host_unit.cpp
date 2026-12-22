@@ -603,9 +603,10 @@ void test_attention_and_argmax_plan() {
     CHECK(p_dyn_win.active_kv_tile_range(0u).first == 0u &&
               p_dyn_win.active_kv_tile_range(0u).end == 8u &&
               p_dyn_win.sram_layout.has_running_state &&
-              p_dyn_win.estimated_tpc_ops == 2u + 8u * 4u &&
+              p_dyn_win.sram_layout.num_pred_lines == 1u &&
+              p_dyn_win.estimated_tpc_ops == 1u + 2u + 8u * 4u &&
               p_dyn_win.estimated_mme_ops == 8u * 2u,
-          "Dynamic bucket plan retains all 8 KV tiles + running state + exact SOB counts");
+          "Dynamic bucket plan retains all 8 KV tiles + QMAN pred line + running state + exact SOB counts");
 
     // L2 AttentionPlan::plan_auto selects 1x1024 single-tile decode for kv_bucket=1024
     AttentionConfig auto_cfg = dyn_cfg;
@@ -3188,6 +3189,42 @@ void test_vliw_phase4a_safety_regressions() {
               cacheline_row_mult_for_stride(128ull) == 2u &&
               cacheline_row_mult_for_stride(256ull) == 1u,
           "cacheline_row_mult_for_stride exact for 16B/128B/256B strides");
+  }
+
+  // 5. Phase G4c: Dynamic KV QMAN predicate VLIW emitter, AttentionPlan pred_lines, MoePlan budgets.
+  {
+    const auto bin_pred = emit_dynamic_kv_pred_lines_vliw();
+    CHECK(!bin_pred.empty() && (bin_pred.size() % 32u) == 0u,
+          "emit_dynamic_kv_pred_lines_vliw compiles cleanly to valid 32B-aligned VLIW binary");
+
+    AttentionConfig dcfg{};
+    dcfg.num_q_heads = 32u;
+    dcfg.num_kv_heads = 8u;
+    dcfg.head_dim = 128u;
+    dcfg.q_len = 1u;
+    dcfg.kv_len = 8192u;
+    dcfg.tile_q = 1u;
+    dcfg.tile_k = 512u;
+    dcfg.dynamic_kv_len = true;
+    const auto dplan = AttentionPlan::plan(dcfg);
+    CHECK(dplan.kv_tiles.size() == 16u && dplan.sram_layout.num_pred_lines == 2u,
+          "Dynamic AttentionPlan reserves exact QMAN predicate lines (ceil(15/14) == 2)");
+    CHECK(dplan.work_unit_budget(0u).tpc_ops >= 1u + 2u + 16u * 4u,
+          "Dynamic AttentionPlan work_unit_budget includes pred_prep TPC op");
+
+    MoeConfig mcfg{};
+    mcfg.num_tokens = 256u;
+    mcfg.hidden_dim = 2048u;
+    mcfg.inter_dim = 1024u;
+    mcfg.num_experts = 64u;
+    mcfg.local_experts = 16u;
+    mcfg.top_k = 4u;
+    mcfg.quant_mode = MoeQuantMode::MXFP4;
+    mcfg.exec_mode = MoeExecMode::HybridMme;
+    const auto mplan = MoePlan::plan(mcfg);
+    CHECK(mplan.est_tpc_ops > 0u && mplan.est_mme_acts > 0u &&
+              mplan.est_tpc_ops <= kMaxGraphTpcOps && mplan.est_mme_acts <= kMaxGraphMmeOps,
+          "MoePlan populates exact hardware est_tpc_ops & est_mme_acts within GraphExec SOB limits");
   }
 }
 

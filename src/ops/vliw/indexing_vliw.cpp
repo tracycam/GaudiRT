@@ -906,4 +906,59 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest) {
   return p.finalize(/*enable_compress=*/true);
 }
 
+std::vector<uint8_t> emit_dynamic_kv_pred_lines_vliw() {
+  VliwProgram p;
+  // T0 = seq_len {1} INT32, T1 = pred_lines {64, num_pred_lines} INT32.
+  // SRFs: S0 = tile_k, S1 = max_kv_len, S2 = n_pred_tiles (= n_kv - 1), S3 = num_pred_lines.
+  constexpr SReg kSTileK{0}, kSMaxKv{1}, kSNPred{2}, kSNLines{3};
+  constexpr SReg kSEffLen{4}, kSActive{5}, kSStart{6}, kSNKv{7}, kSBaseKt{8};
+  constexpr SpReg kSpLt{1};
+  constexpr IReg kICoord{2};
+
+  p.set_indx_imm(kICoord, 0x1fu, 0u);
+  p.gen_addr(AdReg{0}, 0u, kICoord);
+  p.ld_g(kSEffLen, AdReg{0});
+  p.s_max_i32_imm(kSEffLen, kSEffLen, 0);
+  p.s_min_i32(kSEffLen, kSEffLen, kSMaxKv);
+
+  p.s_mov_i32_imm(kSActive, 0u);
+  p.s_mov_i32_imm(kSStart, 0u);
+  p.s_add_i32_imm(kSNKv, kSNPred, 1);
+  {
+    const LoopHandle cnt_loop = p.loop_begin_iri(0, kSNKv, 1, LoopCmp::Lt);
+    p.s_cmp_less_i32(kSpLt, kSStart, kSEffLen);
+    p.s_add_i32_imm(kSActive, kSActive, 1, Pred::sp(kSpLt));
+    p.s_add_i32(kSStart, kSStart, kSTileK);
+    p.loop_end(cnt_loop);
+  }
+
+  constexpr VReg kVZero{0}, kVOne{1}, kVLid{2}, kVOff{3}, kVPair{4}, kVComp{5}, kVInRng{6};
+  constexpr VReg kVKt{7}, kVAct{8}, kVNotAct{9}, kVSlot{10}, kVValid{11}, kVLine{12};
+  p.mov_vi(kVZero, 0u, OpType::U32);
+  p.mov_vi(kVOne, 1u, OpType::U32);
+  p.v_read_lane_id_32(kVLid);
+  p.v_sub_i32_imm(kVOff, kVLid, 3);
+  p.v_shr_u32_imm(kVPair, kVOff, 1u);
+  p.v_and_u32_imm(kVComp, kVOff, 1u);
+  // Lanes [3..30] <=> unsigned(lane - 3) < 28 (keeps slots 0..2 and 31..63 strictly 0).
+  p.v_sel_bi(VpuOp::SelLess, OpType::U32, kVInRng, kVOff, 28u, kVOne, kVZero);
+
+  p.s_mov_i32_imm(kSBaseKt, 1u);
+  {
+    const LoopHandle line_loop = p.loop_begin_iri(0, kSNLines, 1, LoopCmp::Lt);
+    p.set_indx(kICoord, 0x02u, kLoopS0);
+    p.v_add_i32_s(kVKt, kVPair, kSBaseKt);
+    p.v_sel_s(VpuOp::SelLess, OpType::I32, kVAct, kVKt, kSActive, kVOne, kVZero);
+    p.v_sub_i32(kVNotAct, kVOne, kVAct);
+    p.v_sel(VpuOp::SelEq, OpType::U32, kVSlot, kVComp, kVZero, kVAct, kVNotAct);
+    p.v_sel_s(VpuOp::SelLeq, OpType::I32, kVValid, kVKt, kSNPred, kVSlot, kVZero);
+    p.v_sel(VpuOp::SelEq, OpType::U32, kVLine, kVInRng, kVOne, kVValid, kVZero);
+    p.st_tnsr(1u, kICoord, kVLine);
+    p.s_add_i32_imm(kSBaseKt, kSBaseKt, 14);
+    p.loop_end(line_loop);
+  }
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
 }  // namespace gaudirt::ops::vliw
