@@ -143,6 +143,11 @@ struct MoeKernelEfficiency {
   double mme_mxfp4_deq_elems_per_core_cycle = 29.2;// MXFP4 integer bit-shift dequant rate (elems / core-cycle)
   double mme_dispatch_delta_sec = 50.0e-6;         // Excess HybridMme routing+QMAN overhead over VpuStreaming (s)
   double mme_per_chunk_overhead_sec = 4.0e-6;      // Per-chunk QMAN/TPC dispatch overhead (s)
+  double mme_pred_skip_tile_sec = 2.2e-6;          // Static-CQ QMAN skip cost per inactive virtual tile (s)
+  // Gamma-Poisson (Negative Binomial) expert-routing dispersion phi = Var(lambda) / E[lambda]^2 = CV^2:
+  //   0.0 = exact uniform i.i.d. Poisson routing; 0.25 (CV = 0.5) models natural non-uniform LLM
+  //   routing (capturing EP straggler load variance, active-expert clustering, and multi-tile tail).
+  double routing_dispersion = 0.25;
 };
 
 // Pure-host MoE execution plan (zero Device / SCAL dependencies).

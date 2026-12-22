@@ -1879,8 +1879,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       }
     }
 
-    // 3b-fp8-ops: Also verify BlockFP8_128 zero-overflow pruning drops 5 TPC ops
-    // (7 base incl. moe_chunk_pred_prep + 3*4 chunks + 87 deq = 106 TPC ops) and uses split-SRAM.
+    // 3b-fp8-ops: Also verify BlockFP8_128 zero-overflow pruning drops the 5 Phase-3 TPC ops
+    // (exact match to single-source-of-truth p4k_fp8.est_tpc_ops <= 106) and uses split-SRAM.
     {
       MoeConfig cfg4k_fp8 = cfg4k;
       cfg4k_fp8.quant_mode = MoeQuantMode::BlockFP8_128;
@@ -1893,7 +1893,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                 d_x4k.addr(), d_o4k.addr(), d_ws4k_fp8.addr());
       auto ex4k_fp8 = stream.end_capture();
       if (p4k_fp8.mme_zero_overflow && p4k_fp8.uses_split_sram &&
-          ex4k_fp8.num_tpc_ops() == 106u &&
+          ex4k_fp8.num_tpc_ops() == p4k_fp8.est_tpc_ops &&
+          ex4k_fp8.num_tpc_ops() <= 106u &&
           p4k_fp8.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
           p4k_fp8.layout.group_meta_off == 0u && p4k_fp8.layout.pair_map_off == 0u &&
           p4k_fp8.layout.inter_act_off == 0u && p4k_fp8.layout.pair_out_off == 0u &&

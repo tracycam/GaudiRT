@@ -671,21 +671,21 @@ void test_attention_and_argmax_plan() {
     cfg.num_tokens = 256;
     const auto h256_fp8 = MoePlan::plan(cfg);
     CHECK(h256_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h256_fp8.mme_cap == 32u && h256_fp8.mme_chunk_experts == 64u &&
-              h256_fp8.mme_num_tiles == 188u && h256_fp8.mme_zero_overflow &&
+              h256_fp8.mme_cap == 64u && h256_fp8.mme_chunk_experts == 32u &&
+              h256_fp8.mme_num_tiles == 158u && h256_fp8.mme_zero_overflow &&
               h256_fp8.mme_deq_w13_grp == 4u && h256_fp8.mme_deq_w2_grp == 8u &&
               h256_fp8.fits_in_sram && h256_fp8.workspace_bytes <= kDefaultDataSramCapacityBytes,
-          "Auto selects HybridMme FP8-128 at T=256 (64-tile chunk, V_max=188, 4/8 FP8 PP, <=48 MiB SRAM)");
+          "Auto selects HybridMme FP8-128 at T=256 (M_cap=64, V_max=158, 4/8 FP8 PP, <=46 MiB SRAM)");
     cfg.num_tokens = 512;
     const auto h512_fp8 = MoePlan::plan(cfg);
     CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h512_fp8.mme_cap == 64u && h512_fp8.mme_chunk_experts == 16u &&
-              h512_fp8.mme_zero_overflow &&
+              h512_fp8.mme_cap == 96u && h512_fp8.mme_chunk_experts == 16u &&
+              h512_fp8.mme_num_tiles == 169u && h512_fp8.mme_zero_overflow &&
               h512_fp8.mme_deq_w13_grp == 4u && h512_fp8.mme_deq_w2_grp == 8u &&
               h512_fp8.mme_pred_step == 4u && h512_fp8.mme_num_pred_lines == 4u &&
               (h512_fp8.layout.mme_pred_lines_off % 256u) == 0u &&
               h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= kDefaultDataSramCapacityBytes,
-          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, B=16, zero-ovf pruned, <=46 MiB SRAM)");
+          "Auto selects HybridMme FP8-128 at T=512 (M_cap=96, B=16, V_max=169, zero-ovf pruned, <=46 MiB SRAM)");
 
     // Verify zero-overflow Phase 3 pruning on h512_fp8 (0 bytes for group_meta/pair_map/inter_act/
     // pair_out/x_buf) AND keep Phase 3 disjointness verified on an unpruned overflow BlockFP8 plan!
@@ -722,10 +722,10 @@ void test_attention_and_argmax_plan() {
       ep.num_tokens = 16;     // T*K = 128 -> global avg = 1.0 (< 2.0) -> must stay VPU!
       CHECK(MoePlan::plan(ep).resolved_mode == MoeExecMode::VpuStreaming,
             "EP=4 T=16 uses global avg (1.0/exp) and stays VpuStreaming");
-      ep.num_tokens = 256;    // T*K = 2048 -> global avg = 16 -> mme_cap = 32 (not 96!)
+      ep.num_tokens = 256;    // T*K = 2048 -> global avg = 16 -> mme_cap = 64 (not 128!)
       const auto ep256 = MoePlan::plan(ep);
-      CHECK(ep256.resolved_mode == MoeExecMode::HybridMme && ep256.mme_cap == 32u,
-            "EP=4 T=256 picks HybridMme with global-calibrated mme_cap=32 (no 4x inflation)");
+      CHECK(ep256.resolved_mode == MoeExecMode::HybridMme && ep256.mme_cap == 64u,
+            "EP=4 T=256 picks HybridMme with global-calibrated mme_cap=64 (no 4x inflation)");
     }
 
     // Exact counterexample regression: T=2048, H=2048, I=768, E=32, K=2, BF16.
@@ -767,9 +767,10 @@ void test_attention_and_argmax_plan() {
               !p4096_fp8.fits_in_sram && p4096_fp8.uses_split_sram &&
               p4096_fp8.sram_workspace_bytes > 0u &&
               p4096_fp8.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
-              p4096_fp8.workspace_bytes < 220ull * 1024 * 1024 &&
+              p4096_fp8.mme_cap == 512u && p4096_fp8.mme_num_tiles == 191u &&
+              p4096_fp8.workspace_bytes < 360ull * 1024 * 1024 &&
               p4096_fp8.layout.pair_out_off == 0u && p4096_fp8.layout.group_meta_off == 0u,
-          "E=128/K=8 BlockFP8 T=4096 activates Hot-SRAM/Cold-HBM split (26.6M SRAM + 215M HBM)");
+          "E=128/K=8 BlockFP8 T=4096 activates Hot-SRAM/Cold-HBM split (M_cap=512, V=191, Phase 3 pruned)");
 
     // Fail-fast guards: BlockFP8_128 inter_dim%64!=0 & FP8 MME K%16!=0, BF16 MME K%8!=0, EP range
     MoeConfig bad = cfg;
@@ -827,11 +828,11 @@ void test_attention_and_argmax_plan() {
             "MXFP4 T=64 (mu=4) Auto uses HybridMme (silicon: MME 0.748ms < VPU 1.337ms)");
 
       // Large-expert EP8 MXFP4 (H=5120, I=2304, E=384, E_loc=48, K=6):
-      //   T=1/16/32 stay VpuStreaming; T=64 switches to Split-SRAM HybridMme under EP8
-      //   synchronizing order-statistic load (eliminating Gate 1/2 89.1ms > 85.1ms inversion),
-      //   while single-rank EP=1 (E=48, E_loc=48, T=8, mu=1) stays VpuStreaming (0.838ms < 0.995ms);
-      //   T=128 activates Split-SRAM HybridMme (48M) but stays VpuStreaming under pure-HBM (0M);
-      //   T=256 switches to HybridMme even under pure-HBM.
+      //   T=1/16/32 stay VpuStreaming; T=48/64 switch to Split-SRAM HybridMme under Gamma-Poisson
+      //   EP8 synchronizing straggler load + QMAN skip-tile physics (eliminating T=48/64 EP8 skew
+      //   inversions and cutting T=96..512 predicated-skip bloat);
+      //   under uniform i.i.d. routing (routing_dispersion=0.0), single-rank EP=1 (E=48, T=8, mu=1)
+      //   stays VpuStreaming (0.838ms < 0.995ms) and T=128 pure-HBM stays VpuStreaming.
       MoeConfig mxl{};
       mxl.hidden_dim = 5120u; mxl.inter_dim = 2304u; mxl.num_experts = 384u;
       mxl.local_experts = 48u; mxl.top_k = 6u; mxl.quant_mode = MoeQuantMode::MXFP4;
@@ -839,6 +840,12 @@ void test_attention_and_argmax_plan() {
       mxl.num_tokens = 32u;
       CHECK(MoePlan::plan(mxl).resolved_mode == MoeExecMode::VpuStreaming,
             "MXFP4 large-expert EP8 T=32 stays VpuStreaming");
+      mxl.num_tokens = 48u;
+      const auto mxl48 = MoePlan::plan(mxl);
+      CHECK(mxl48.resolved_mode == MoeExecMode::HybridMme && mxl48.uses_split_sram &&
+                mxl48.mme_cap == 32u && mxl48.mme_num_tiles == 55u &&
+                mxl48.sram_workspace_bytes <= kDefaultDataSramCapacityBytes,
+            "MXFP4 large-expert EP8 T=48 switches to Split-SRAM HybridMme(cap=32, V=55)");
       mxl.num_tokens = 64u;
       const auto mxl64 = MoePlan::plan(mxl);
       CHECK(mxl64.resolved_mode == MoeExecMode::HybridMme && mxl64.uses_split_sram &&
@@ -851,6 +858,14 @@ void test_attention_and_argmax_plan() {
         mxl_ep1.num_experts = 48u; mxl_ep1.local_experts = 48u; mxl_ep1.num_tokens = 8u;
         CHECK(MoePlan::plan(mxl_ep1).resolved_mode == MoeExecMode::VpuStreaming,
               "MXFP4 large-expert single-rank EP1 (mu=1) stays VpuStreaming (silicon: 0.838ms < 0.995ms)");
+        MoeKernelEfficiency bad_eff{};
+        bad_eff.routing_dispersion = -0.1;
+        CHECK(expect_throws([&] { (void)MoePlan::plan(mxl_ep1, HardwareSpec::gaudi2(), bad_eff); }),
+              "Reject negative routing_dispersion fail-fast");
+        bad_eff.routing_dispersion = 0.0;
+        bad_eff.mme_pred_skip_tile_sec = -1.0e-6;
+        CHECK(expect_throws([&] { (void)MoePlan::plan(mxl_ep1, HardwareSpec::gaudi2(), bad_eff); }),
+              "Reject negative mme_pred_skip_tile_sec fail-fast");
       }
       mxl.num_tokens = 128u;
       const auto mxl128 = MoePlan::plan(mxl);
@@ -859,8 +874,19 @@ void test_attention_and_argmax_plan() {
                 mxl128.layout.mme_mx4_ce13_off > mxl128.layout.mme_mx4_flags2_off &&
                 mxl128.layout.mme_mx4_ce2_off > mxl128.layout.mme_mx4_ce13_off,
             "MXFP4 large-expert T=128 (mu=2) selects Split-SRAM HybridMme with pre-scanned col_exp");
-      CHECK(MoePlan::plan(mxl, 0u).resolved_mode == MoeExecMode::VpuStreaming,
-            "MXFP4 large-expert T=128 (0M SRAM) stays VpuStreaming under pure-HBM roofline");
+      {
+        HardwareSpec hw0 = HardwareSpec::gaudi2();
+        hw0.sram_capacity_bytes = 0u;
+        MoeKernelEfficiency uniform_eff{};
+        uniform_eff.routing_dispersion = 0.0;
+        CHECK(MoePlan::plan(mxl, hw0, uniform_eff).resolved_mode == MoeExecMode::VpuStreaming,
+              "MXFP4 large-expert T=128 (0M SRAM, uniform) stays VpuStreaming under pure-HBM roofline");
+      }
+      mxl.num_tokens = 512u;
+      const auto mxl512 = MoePlan::plan(mxl);
+      CHECK(mxl512.resolved_mode == MoeExecMode::HybridMme && mxl512.mme_cap >= 64u &&
+                mxl512.mme_num_tiles <= 95u && mxl512.mme_zero_overflow,
+            "MXFP4 large-expert EP8 T=512 scales mme_cap>=64 to eliminate 237-tile QMAN skip bloat");
       mxl.num_tokens = 256u;
       const auto mxl256 = MoePlan::plan(mxl);
       CHECK(mxl256.resolved_mode == MoeExecMode::HybridMme && mxl256.uses_split_sram &&
@@ -916,7 +942,7 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.inter_act_off == 0u && mx512.layout.inter_scale_off == 0u &&
                 mx512.layout.pair_out_off == 0u &&
                 mx512.mme_chunk_experts == 16u &&
-                mx512.mme_cap == 64u && mx512.mme_num_tiles == 190u && mx512.mme_zero_overflow,
+                mx512.mme_cap == 96u && mx512.mme_num_tiles == 169u && mx512.mme_zero_overflow,
             "MXFP4 HybridMme T=512 prunes Phase 3, fits B=16 in 46 MiB SRAM & keeps Region A disjoint");
 
       // Decoupled tile_m / V_max & Hot-SRAM / Cold-HBM split workspace at T=4096 (P=32768, E=128):

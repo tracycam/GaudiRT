@@ -66,7 +66,8 @@ struct MoeAlgorithmWork {
 MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
                                             uint32_t local_e,
                                             uint32_t max_pairs,
-                                            bool uses_fp8_mme) noexcept {
+                                            bool uses_fp8_mme,
+                                            double routing_dispersion) noexcept {
   MoeAlgorithmWork w{};
   const double h = static_cast<double>(cfg.hidden_dim);
   const double inter = static_cast<double>(cfg.inter_dim);
@@ -74,33 +75,48 @@ MoeAlgorithmWork compute_moe_algorithm_work(const MoeConfig& cfg,
   const double e_loc = static_cast<double>(local_e);
   const double k = static_cast<double>(cfg.top_k);
   const double t = static_cast<double>(cfg.num_tokens);
+  const double phi = std::max(0.0, routing_dispersion);
 
   const double global_mu = static_cast<double>(max_pairs) / e_tot;
   const double mean_rank_pairs = e_loc * global_mu;
   const double ep_ranks = e_tot / std::max(1.0, e_loc);
+  auto active_prob = [&](double mu_eff, bool exact_ep1_uniform) noexcept -> double {
+    if (k >= e_tot) return 1.0;
+    if (mu_eff <= 0.0) return 0.0;
+    if (phi > 1e-9) {
+      // Exact Gamma-Poisson (Negative Binomial) zero-count complement: 1 - (1 + phi * mu)^(-1/phi).
+      return 1.0 - std::pow(1.0 + phi * mu_eff, -1.0 / phi);
+    }
+    return exact_ep1_uniform ? (1.0 - std::pow(1.0 - k / e_tot, t))
+                             : (1.0 - std::exp(-mu_eff));
+  };
+
   if (cfg.max_local_pairs > 0u) {
     // Caller supplied an exact deterministic local pair bound (e.g., after EP AllToAllV
     // dispatch where all received valid pairs belong to [local_begin, local_begin + local_e)).
     w.local_pairs = static_cast<double>(max_pairs);
     w.mu = w.local_pairs / e_loc;
-    w.p_active = 1.0 - std::exp(-w.mu);
+    w.p_active = active_prob(w.mu, /*exact_ep1_uniform=*/false);
   } else if (ep_ranks > 1.0 + 1e-9 && e_tot > 1.0) {
     // Under EP = P > 1 without token dispatch, the collective barrier waits for the busiest
-    // of P ranks. Exact hypergeometric-sum variance: Var(L_r) = T * k * p * (1 - p) * (E - k)/(E - 1).
+    // of P ranks. Exact hypergeometric-sum variance plus rank-level Dirichlet-Multinomial
+    // overdispersion (concentration A_rank = P / phi; reduces to exact hypergeometric at phi = 0).
     const double p_rank = e_loc / e_tot;
-    const double var_rank =
+    const double var_hg =
         t * k * p_rank * (1.0 - p_rank) * ((e_tot - k) / (e_tot - 1.0));
+    const double p_tot = static_cast<double>(max_pairs);
+    const double var_dm =
+        (phi > 1e-9) ? ((p_tot * p_tot * p_rank * (1.0 - p_rank)) / (ep_ranks / phi + 1.0)) : 0.0;
     const double z_p = standard_normal_ppf(1.0 - 1.0 / (ep_ranks + 1.0));
-    const double pigeonhole_min = std::ceil(static_cast<double>(max_pairs) / ep_ranks);
-    const double est_max_load = mean_rank_pairs + z_p * std::sqrt(std::max(0.0, var_rank));
-    w.local_pairs = std::min(static_cast<double>(max_pairs),
-                             std::max(pigeonhole_min, est_max_load));
+    const double pigeonhole_min = std::ceil(p_tot / ep_ranks);
+    const double est_max_load = mean_rank_pairs + z_p * std::sqrt(std::max(0.0, var_hg + var_dm));
+    w.local_pairs = std::min(p_tot, std::max(pigeonhole_min, est_max_load));
     w.mu = w.local_pairs / e_loc;
-    w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::exp(-w.mu));
+    w.p_active = active_prob(w.mu, /*exact_ep1_uniform=*/false);
   } else {
     w.local_pairs = mean_rank_pairs;
     w.mu = global_mu;
-    w.p_active = (k >= e_tot) ? 1.0 : (1.0 - std::pow(1.0 - k / e_tot, t));
+    w.p_active = active_prob(w.mu, /*exact_ep1_uniform=*/true);
   }
   w.active_experts = e_loc * w.p_active;
   w.expert_weight_elems = 3.0 * h * inter;
@@ -162,36 +178,65 @@ MoeEffectiveHardware derive_effective_hardware(const MoeConfig& cfg,
   return e;
 }
 
-struct PoissonTileStats {
-  double expected_vtiles = 0.0;   // E[ceil(X / m)] for X ~ Poisson(mu), X >= 1
-  double expected_overflow = 0.0; // E[max(0, X - m)] for X ~ Poisson(mu)
+struct RoutingTileStats {
+  double expected_vtiles = 0.0;   // E[ceil(X / m)] for X ~ Gamma-Poisson(mu, phi), X >= 1
+  double expected_overflow = 0.0; // E[max(0, X - m)] for X ~ Gamma-Poisson(mu, phi)
 };
 
-PoissonTileStats poisson_tile_stats(double mu, uint32_t tile_m) noexcept {
-  PoissonTileStats out{};
+RoutingTileStats routing_tile_stats(double mu, uint32_t tile_m, double routing_dispersion) noexcept {
+  RoutingTileStats out{};
   if (mu <= 0.0 || tile_m == 0u) return out;
   const double m = static_cast<double>(tile_m);
-  if (mu < 500.0) {
-    double p = std::exp(-mu);
-    const uint32_t lim =
-        static_cast<uint32_t>(mu + 7.0 * std::sqrt(mu) + 20.0);
-    for (uint32_t c = 1u; c <= lim; ++c) {
-      p *= mu / static_cast<double>(c);
-      if (p < 1e-15 && static_cast<double>(c) > mu) break;
-      out.expected_vtiles += p * static_cast<double>((c + tile_m - 1u) / tile_m);
-      if (c > tile_m) {
-        out.expected_overflow += p * static_cast<double>(c - tile_m);
+  const double phi = std::max(0.0, routing_dispersion);
+  if (phi <= 1e-9) {
+    if (mu < 500.0) {
+      double p = std::exp(-mu);
+      const uint32_t lim =
+          static_cast<uint32_t>(mu + 7.0 * std::sqrt(mu) + 20.0);
+      for (uint32_t c = 1u; c <= lim; ++c) {
+        p *= mu / static_cast<double>(c);
+        if (p < 1e-15 && static_cast<double>(c) > mu) break;
+        out.expected_vtiles += p * static_cast<double>((c + tile_m - 1u) / tile_m);
+        if (c > tile_m) {
+          out.expected_overflow += p * static_cast<double>(c - tile_m);
+        }
       }
+      return out;
     }
+    // Normal approximation for very large mu >= 500.
+    const double sig = std::sqrt(mu);
+    const double z = (m - mu) / sig;
+    const double phi_n = std::exp(-0.5 * z * z) / std::sqrt(2.0 * 3.14159265358979323846);
+    const double cdf = 0.5 * (1.0 + std::erf(z / std::sqrt(2.0)));
+    out.expected_vtiles = std::max(1.0, (mu + 0.5 * m) / m);
+    out.expected_overflow = std::max(0.0, (mu - m) * (1.0 - cdf) + sig * phi_n);
     return out;
   }
-  // Normal approximation for very large mu >= 500.
-  const double sig = std::sqrt(mu);
-  const double z = (m - mu) / sig;
-  const double phi = std::exp(-0.5 * z * z) / std::sqrt(2.0 * 3.14159265358979323846);
-  const double cdf = 0.5 * (1.0 + std::erf(z / std::sqrt(2.0)));
-  out.expected_vtiles = std::max(1.0, (mu + 0.5 * m) / m);
-  out.expected_overflow = std::max(0.0, (mu - m) * (1.0 - cdf) + sig * phi);
+
+  // Exact Gamma-Poisson (Negative Binomial) PMF recurrence:
+  //   r = 1 / phi, q = (phi * mu) / (1 + phi * mu), p(0) = (1 + phi * mu)^(-r),
+  //   p(c) = p(c - 1) * ((c - 1 + r) / c) * q.
+  const double r = 1.0 / phi;
+  const double q = (phi * mu) / (1.0 + phi * mu);
+  const double p0 = std::pow(1.0 + phi * mu, -r);
+  if (mu >= 300.0) {
+    const double p_act = 1.0 - p0;
+    out.expected_vtiles = std::max(p_act, (mu + 0.5 * m * p_act) / m);
+    out.expected_overflow = std::max(0.0, mu - m * p_act);
+    return out;
+  }
+  double p = p0;
+  const double sig = std::sqrt(mu + phi * mu * mu);
+  const uint32_t lim =
+      static_cast<uint32_t>(std::min(20000.0, mu + 12.0 * sig + 30.0));
+  for (uint32_t c = 1u; c <= lim; ++c) {
+    p *= ((static_cast<double>(c) - 1.0 + r) / static_cast<double>(c)) * q;
+    if (p < 1e-14 && static_cast<double>(c) > mu) break;
+    out.expected_vtiles += p * static_cast<double>((c + tile_m - 1u) / tile_m);
+    if (c > tile_m) {
+      out.expected_overflow += p * static_cast<double>(c - tile_m);
+    }
+  }
   return out;
 }
 
@@ -211,7 +256,8 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
                                         const MoeKernelEfficiency& eff,
                                         bool weights_in_sram = true) noexcept {
   MoeRooflineChoice res{};
-  const MoeAlgorithmWork work = compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
+  const MoeAlgorithmWork work = compute_moe_algorithm_work(
+      cfg, local_e, max_pairs, uses_fp8_mme, eff.routing_dispersion);
   const MoeEffectiveHardware eh =
       derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, weights_in_sram);
   const double e_loc = static_cast<double>(local_e);
@@ -239,6 +285,7 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
   const double chunk_overhead =
       eff.mme_dispatch_delta_sec + scan_overhead +
       eff.mme_per_chunk_overhead_sec * static_cast<double>(div_ceil_u32(local_e, 16u));
+  const uint32_t k_act = std::min(local_e, max_pairs);
 
   double best_t = std::numeric_limits<double>::infinity();
   uint32_t best_m = std::min(16u, max_pairs);
@@ -246,11 +293,16 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
     const uint32_t raw_m = cands[ci];
     if (raw_m > max_pairs && ci > 0u) continue;
     const uint32_t m_eff = std::min(raw_m, max_pairs);
-    const PoissonTileStats ps = poisson_tile_stats(work.mu, m_eff);
+    const RoutingTileStats ps = routing_tile_stats(work.mu, m_eff, eff.routing_dispersion);
     double vtiles = 0.0;
     double ovf_s = 0.0;
+    double pred_skip_s = 0.0;
     if (uses_fp8_mme) {
       vtiles = e_loc * ps.expected_vtiles;
+      const uint32_t v_emitted =
+          (local_e <= 512u) ? (k_act + (max_pairs - k_act) / m_eff) : k_act;
+      const double skipped_tiles = std::max(0.0, static_cast<double>(v_emitted) - vtiles);
+      pred_skip_s = skipped_tiles * std::max(0.0, eff.mme_pred_skip_tile_sec);
     } else {
       // BF16 executes chunked expert batches; a chunk skips only if all experts in the chunk are empty.
       const uint32_t b_chk = std::min(16u, local_e);
@@ -265,7 +317,8 @@ MoeRooflineChoice evaluate_moe_roofline(const MoeConfig& cfg,
         (eh.mme_peak_flops_per_sec * geom_eff);
     const double tpc_act_s =
         (vtiles * static_cast<double>(m_eff) * work.sram_row_bytes) / eh.sram_eff_bytes_per_sec;
-    const double t_mme = std::max(w_stage_s, mme_cmp_s) + tpc_act_s + ovf_s + chunk_overhead;
+    const double t_mme =
+        std::max(w_stage_s, mme_cmp_s) + tpc_act_s + ovf_s + chunk_overhead + pred_skip_s;
     if (t_mme < best_t) {
       best_t = t_mme;
       best_m = m_eff;
@@ -697,6 +750,11 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       !(hw.mme_fp8_peak_flops_per_sec > 0.0)) {
     throw std::invalid_argument("MoePlan: HardwareSpec fields must be positive");
   }
+  if (!std::isfinite(eff.mme_pred_skip_tile_sec) || eff.mme_pred_skip_tile_sec < 0.0 ||
+      !std::isfinite(eff.routing_dispersion) || eff.routing_dispersion < 0.0) {
+    throw std::invalid_argument(
+        "MoePlan: MoeKernelEfficiency skip-tile latency and routing dispersion must be finite and >= 0");
+  }
   if (cfg.num_tokens == 0u || cfg.num_tokens > kMaxI32) {
     throw std::invalid_argument("MoePlan: num_tokens must be in [1, INT32_MAX]");
   }
@@ -914,11 +972,11 @@ MoePlan MoePlan::plan(const MoeConfig& cfg,
       // both keep the 2-slot FP8 weight ping-pong in Hot SRAM, so weight staging & MME
       // FLOPs are identical; they differ strictly in chunk/dispatch overhead vs moving
       // active-tile activations from SRAM to Cold HBM.
-      const MoeAlgorithmWork work =
-          compute_moe_algorithm_work(cfg, local_e, max_pairs, uses_fp8_mme);
+      const MoeAlgorithmWork work = compute_moe_algorithm_work(
+          cfg, local_e, max_pairs, uses_fp8_mme, eff.routing_dispersion);
       const MoeEffectiveHardware eh =
           derive_effective_hardware(cfg, uses_fp8_mme, hw, eff, /*weights_in_sram=*/true);
-      const PoissonTileStats ps = poisson_tile_stats(work.mu, mme_cap);
+      const RoutingTileStats ps = routing_tile_stats(work.mu, mme_cap, eff.routing_dispersion);
       const double vtiles = uses_fp8_mme
           ? (static_cast<double>(local_e) * ps.expected_vtiles)
           : (static_cast<double>(local_e) *
