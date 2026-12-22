@@ -1703,6 +1703,8 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
                         pid, comp_id, grp_id, grp_comp);
   };
 
+  size_t mme_per_chunk = 0u;
+  size_t tpc_per_chunk = 0u;
   {
     GemmParams probe_gp{};
     probe_gp.addr_a = AddrRef(0x1000ull);
@@ -1716,9 +1718,6 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     probe_gp.dtype_out = DType::FP32;
     probe_gp.trans_b = true;
     probe_gp.relu = true;
-    const size_t n_chunks = div_ceil(batch, plan.batch_chunk);
-    size_t mme_per_chunk = 0u;
-    size_t tpc_per_chunk = 0u;
     if (!has_lens) {
       const size_t mme_per_tile = count_gemm_activations(probe_gp);
       mme_per_chunk = static_cast<size_t>(plan.num_tiles) * mme_per_tile;
@@ -1744,8 +1743,8 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
           (chunk_compact ? 1u : 0u) + (plan.num_splits > 1u ? 3u : 2u);
       tpc_per_chunk = 3u + static_cast<size_t>(plan.num_tiles) * tpc_per_tile;
     }
-    detail::check_capture_op_budget(
-        stream, n_chunks * tpc_per_chunk, n_chunks * mme_per_chunk, where);
+    // Fail-fast before recording if even a single independent batch chunk exceeds one segment.
+    detail::check_capture_op_budget(stream, tpc_per_chunk, mme_per_chunk, where);
   }
 
   const uint32_t gather_chunks = plan.tile_k / 64u;
@@ -1755,6 +1754,11 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
 
   stream.run_batched([&] {
     for (uint32_t b0 = 0u; b0 < batch; b0 += plan.batch_chunk) {
+      if (b0 > 0u) {
+        // Each batch chunk is self-contained (fresh SRAM scratch, disjoint output rows),
+        // so auto-seal the capture segment between chunks when remaining headroom is tight.
+        detail::check_capture_op_budget(stream, tpc_per_chunk, mme_per_chunk, where);
+      }
       const uint32_t cur_b = std::min(plan.batch_chunk, batch - b0);
       const bool cur_compact = plan.use_compact && (cur_b > 1u);
       uint32_t cur_buckets[10]{};
