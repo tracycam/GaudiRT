@@ -29,6 +29,7 @@
 #include "numeric_check.hpp"
 #include "profiler_math.hpp"
 #include "runtime_guards.hpp"
+#include "sram_code_pool.hpp"
 #include "sram_promote.hpp"
 #include "static_pred_plan.hpp"
 #include "tpc_elf_parse.hpp"
@@ -5797,6 +5798,66 @@ int main() {
     std::printf("  PASS [33]: Runtime SRF-Bounded Outer-Dim Alias Span Validation & Profiler Honesty Guard\n");
   }
 
-  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias) ===\n");
+  // [34] On-chip SRAM TPC Kernel Code Pool plan + coalescing free-list allocator
+  {
+    constexpr uint64_t kSramBase = 0x1000fffffd000000ull;
+    constexpr uint32_t kSram48M = 48u * 1024u * 1024u;
+    // Standard 48 MiB Gaudi2 SRAM -> 46 MiB data SRAM + 2 MiB code pool at top.
+    const SramCodePoolPlan p48 = compute_sram_code_pool_plan(kSramBase, kSram48M);
+    CHECK(p48.code_size == kDefaultSramCodePoolBytes);
+    CHECK(p48.data_sram_size == kSram48M - kDefaultSramCodePoolBytes);
+    CHECK(p48.code_base == kSramBase + p48.data_sram_size);
+    CHECK((p48.code_base & 255ull) == 0ull);
+    CHECK(same_4g_window(p48.code_base, p48.code_size));
+
+    // Unaligned raw_sram_size (e.g. SCAL reserved top bytes) stays 256B-aligned and strictly in-bounds.
+    const SramCodePoolPlan p_scal = compute_sram_code_pool_plan(kSramBase, kSram48M - 2048u);
+    CHECK(p_scal.code_size == kDefaultSramCodePoolBytes);
+    CHECK(p_scal.data_sram_size + p_scal.code_size <= kSram48M - 2048u);
+    CHECK(p_scal.code_base == kSramBase + p_scal.data_sram_size);
+
+    // Small SRAM (< 8 MiB) caps code reservation at <= 25% of SRAM.
+    const SramCodePoolPlan p_small = compute_sram_code_pool_plan(kSramBase, 4u * 1024u * 1024u);
+    CHECK(p_small.code_size == 1u * 1024u * 1024u);
+    CHECK(p_small.data_sram_size == 3u * 1024u * 1024u);
+
+    // Zero/invalid inputs disable pool safely without underflow.
+    CHECK(compute_sram_code_pool_plan(0ull, kSram48M).code_size == 0u);
+    CHECK(compute_sram_code_pool_plan(kSramBase, 512u).code_size == 0u);
+    CHECK(compute_sram_code_pool_plan(kSramBase, kSram48M, 0u).code_size == 0u);
+
+    // Free-list allocation, alignment, left/right/both coalescing, overflow, and double-free guard.
+    SramCodePool pool(p48.code_base, 1024u);
+    CHECK(pool.capacity() == 1024u && pool.used() == 0u && pool.free_block_count() == 1u);
+    const uint64_t a = pool.try_alloc(100u);  // rounds up to 256
+    const uint64_t b = pool.try_alloc(256u);
+    const uint64_t c = pool.try_alloc(512u);
+    CHECK(a == p48.code_base && b == p48.code_base + 256u && c == p48.code_base + 512u);
+    CHECK(pool.used() == 1024u && pool.peak_used() == 1024u &&
+          pool.free_bytes() == 0u && pool.free_block_count() == 0u);
+    CHECK(pool.try_alloc(256u) == 0ull);  // full -> returns 0 for HBM fallback
+    pool.record_spill(256u);
+    CHECK(pool.spill_count() == 1u && pool.spill_bytes() == 256u);
+
+    // Free outer blocks [0..256) and [512..1024), then free middle [256..512) -> single coalesced 1024B block!
+    pool.free(a, 256u);
+    pool.free(c, 512u);
+    CHECK(pool.used() == 256u && pool.free_block_count() == 2u);
+    // Double-free / out-of-range free are safe no-ops.
+    pool.free(a, 256u);
+    pool.free(p48.code_base - 256u, 256u);
+    pool.free(p48.code_base + 1024u, 256u);
+    CHECK(pool.used() == 256u && pool.free_block_count() == 2u);
+    // Free middle block -> merges both neighbors back into 1 full 1024B block.
+    pool.free(b, 256u);
+    CHECK(pool.used() == 0u && pool.free_bytes() == 1024u && pool.free_block_count() == 1u);
+    const uint64_t full = pool.try_alloc(1024u);
+    CHECK(full == p48.code_base && pool.used() == 1024u);
+    pool.free(full, 1024u);
+    CHECK(pool.used() == 0u && pool.free_block_count() == 1u);
+    std::printf("  PASS [34]: On-Chip SRAM TPC Kernel Code Pool Plan & Coalescing Free-List\n");
+  }
+
+  std::printf("=== HOST UNIT TESTS PASSED (NumericCheck + HazardEngine + RuntimeGuards + Stage2/2.5a/L1-Strided + Stage3-SyncComm + ForkJoin + B2.1-DynamicGraphVarRDMA + D1.1-StaticPredCoreRange + D1.2b-DeterministicReduce + Pitfall35-4GWindow + E4-PredMmeProf + P2-SramPromote + SrfBoundedAlias + SramCodePool) ===\n");
   return 0;
 }

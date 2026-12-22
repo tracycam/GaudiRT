@@ -21,6 +21,7 @@
 #include "mme_internal.hpp"
 #include "profiler_math.hpp"
 #include "runtime_guards.hpp"
+#include "sram_code_pool.hpp"
 #include "hw/gaudi2_arc_eng_packets.h"
 #include "hw/gaudi2_arc_sched_packets.h"
 #include "hw/scal.h"
@@ -592,6 +593,7 @@ struct Device::Impl {
   scal_pool_handle_t pool_hbm_shared = nullptr;
   scal_pool_handle_t pool_host_shared = nullptr;
   DeviceProps props{};
+  std::shared_ptr<detail::SramCodePool> sram_code_pool;
 
   // Exclusive physical SCAL queue ownership + fault quarantine table:
   //   0: compute0, 1: compute1, 2: pdma_tx0, 3: pdma_tx1 (internal),
@@ -824,6 +826,7 @@ struct Device::Impl {
                                    size_t alignment, bool track_external = false) const;
   Buffer alloc_hbm_within_4g(size_t bytes, size_t alignment = 256,
                              bool track_external = false) const;
+  std::shared_ptr<Buffer> alloc_tpc_code_buffer(size_t bytes) const;
   Buffer alloc_hbm_shared(size_t bytes, size_t alignment = 256,
                           bool track_external = false) const;
   Buffer alloc_host_shared(size_t bytes, size_t alignment = 256,

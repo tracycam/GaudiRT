@@ -699,13 +699,13 @@ void test_attention_and_argmax_plan() {
     cfg.num_tokens = 512;
     const auto h512_fp8 = MoePlan::plan(cfg);
     CHECK(h512_fp8.resolved_mode == MoeExecMode::HybridMme &&
-              h512_fp8.mme_cap == 64u && h512_fp8.mme_chunk_experts == 32u &&
+              h512_fp8.mme_cap == 64u && h512_fp8.mme_chunk_experts == 16u &&
               h512_fp8.mme_zero_overflow &&
               h512_fp8.mme_deq_w13_grp == 4u && h512_fp8.mme_deq_w2_grp == 8u &&
               h512_fp8.mme_pred_step == 4u && h512_fp8.mme_num_pred_lines == 4u &&
               (h512_fp8.layout.mme_pred_lines_off % 256u) == 0u &&
-              h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= 48ull * 1024 * 1024,
-          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, B=32, zero-ovf pruned, <=48 MiB SRAM)");
+              h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= kDefaultDataSramCapacityBytes,
+          "Auto selects HybridMme FP8-128 at T=512 (M_cap=64, B=16, zero-ovf pruned, <=46 MiB SRAM)");
 
     // Verify zero-overflow Phase 3 pruning on h512_fp8 (0 bytes for group_meta/pair_map/inter_act/
     // pair_out/x_buf) AND keep Phase 3 disjointness verified on an unpruned overflow BlockFP8 plan!
@@ -862,10 +862,10 @@ void test_attention_and_argmax_plan() {
       mxl.num_tokens = 64u;
       const auto mxl64 = MoePlan::plan(mxl);
       CHECK(mxl64.resolved_mode == MoeExecMode::HybridMme && mxl64.uses_split_sram &&
-                !mxl64.fits_in_sram && mxl64.sram_workspace_bytes <= 48ull * 1024 * 1024 &&
-                mxl64.mme_chunk_experts == 16u && mxl64.mme_deq_w13_grp == 1u &&
+                !mxl64.fits_in_sram && mxl64.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
+                mxl64.mme_chunk_experts == 8u && mxl64.mme_deq_w13_grp == 1u &&
                 mxl64.mme_deq_w2_grp == 2u,
-            "MXFP4 large-expert EP8 T=64 selects Split-SRAM B=16/w2g=2 over tiny Full-SRAM B=2");
+            "MXFP4 large-expert EP8 T=64 selects Split-SRAM B=8/w2g=2 inside 46 MiB data SRAM");
       {
         MoeConfig mxl_ep1 = mxl;
         mxl_ep1.num_experts = 48u; mxl_ep1.local_experts = 48u; mxl_ep1.num_tokens = 8u;
@@ -894,16 +894,17 @@ void test_attention_and_argmax_plan() {
         mxl.max_local_pairs = 0u;
         const auto p_pf = MoePlan::plan(mxl);
         CHECK(p_pf.resolved_mode == MoeExecMode::HybridMme &&
-                  (t_pf >= 32768u || (p_pf.uses_split_sram &&
-                                      p_pf.sram_workspace_bytes <= 48ull * 1024 * 1024)),
-              "MXFP4 large-expert EP8 unbounded prefill selects HybridMme (T=4K/8K Split-SRAM)");
-        // With exact EP AllToAllV local pair count (~T*K/8), even T=32K stays zero-overflow in 48M Split-SRAM!
+                  (t_pf >= 8192u || (p_pf.uses_split_sram &&
+                                     p_pf.sram_workspace_bytes <= kDefaultDataSramCapacityBytes)),
+              "MXFP4 large-expert EP8 unbounded prefill selects HybridMme (T=4K Split-SRAM)");
+        // With exact EP AllToAllV local pair count (~T*K/8), T=4K/8K stay zero-overflow in 46M Split-SRAM!
         mxl.max_local_pairs = (t_pf * mxl.top_k) / 8u;
         const auto p_ep = MoePlan::plan(mxl);
-        CHECK(p_ep.resolved_mode == MoeExecMode::HybridMme && p_ep.uses_split_sram &&
+        CHECK(p_ep.resolved_mode == MoeExecMode::HybridMme &&
                   p_ep.mme_zero_overflow &&
-                  p_ep.sram_workspace_bytes <= 48ull * 1024 * 1024,
-              "MXFP4 large-expert EP8 prefill with exact max_local_pairs stays zero-overflow in 48M Split-SRAM");
+                  (t_pf >= 32768u || (p_ep.uses_split_sram &&
+                                      p_ep.sram_workspace_bytes <= kDefaultDataSramCapacityBytes)),
+              "MXFP4 large-expert EP8 prefill with exact max_local_pairs stays zero-overflow (T=4K/8K 46M Split-SRAM)");
       }
       mxl.max_local_pairs = 0u;
 
@@ -934,9 +935,9 @@ void test_attention_and_argmax_plan() {
                 mx512.layout.group_meta_off == 0u && mx512.layout.pair_map_off == 0u &&
                 mx512.layout.inter_act_off == 0u && mx512.layout.inter_scale_off == 0u &&
                 mx512.layout.pair_out_off == 0u &&
-                mx512.mme_chunk_experts == 32u &&
+                mx512.mme_chunk_experts == 16u &&
                 mx512.mme_cap == 64u && mx512.mme_num_tiles == 190u && mx512.mme_zero_overflow,
-            "MXFP4 HybridMme T=512 prunes Phase 3, upgrades to B=32 in SRAM & keeps Region A disjoint");
+            "MXFP4 HybridMme T=512 prunes Phase 3, fits B=16 in 46 MiB SRAM & keeps Region A disjoint");
 
       // Decoupled tile_m / V_max & Hot-SRAM / Cold-HBM split workspace at T=4096 (P=32768, E=128):
       //   - Auto (48M): tile_m=320, V_max=230, zero-ovf pruned, split-SRAM (26.64M SRAM + 215.0M HBM)!

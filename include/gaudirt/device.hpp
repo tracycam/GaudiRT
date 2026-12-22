@@ -164,6 +164,14 @@ class SramArena {
   uint64_t device_uid_ = 0;
 };
 
+struct SramCodePoolStats {
+  uint32_t capacity_bytes = 0;
+  uint32_t used_bytes = 0;
+  uint32_t peak_bytes = 0;
+  uint64_t hbm_spill_count = 0;
+  uint64_t hbm_spill_bytes = 0;
+};
+
 struct DeviceProps {
   uint32_t module_id = 0;
   int32_t numa_node = -1;  // Host PCIe NUMA node from sysfs (-1 if unavailable)
@@ -171,6 +179,7 @@ struct DeviceProps {
   uint64_t dram_size = 0;
   uint64_t sram_base = 0;
   uint32_t sram_size = 0;
+  uint32_t sram_code_pool_size = 0;  // Top-of-SRAM resident TPC kernel code pool (disjoint from sram_size)
   uint64_t tpc_mask = 0;
   uint32_t num_tpc = 0;
   uint32_t num_mme = 0;
@@ -220,6 +229,8 @@ class Device {
 
   // Query live global HBM pool free and total byte capacity (excludes SCAL/FW reserved HBM).
   void mem_get_info(uint64_t& free_bytes, uint64_t& total_bytes) const;
+  // Query live on-chip SRAM TPC kernel code pool residency and HBM spill telemetry.
+  SramCodePoolStats sram_code_pool_stats() const;
 
   // Explicit memory domain allocations (RAII).
   Buffer alloc_hbm(size_t bytes, size_t alignment = 256) const;

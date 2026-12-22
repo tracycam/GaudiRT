@@ -37,7 +37,7 @@ class TpcKernel {
   size_t code_size() const { return code_size_; }
   bool small_vlm() const { return small_vlm_; }
   explicit operator bool() const {
-    return code_buf_ && static_cast<bool>(*code_buf_);
+    return code_buf_ && code_buf_->dev_addr != 0ull;
   }
 
  private:

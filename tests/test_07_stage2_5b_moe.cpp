@@ -639,7 +639,11 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
 
   auto check_moe_case = [&](const char* label, const MoeConfig& cfg, bool use_bias,
                             bool add_res, const std::vector<uint32_t>& check_toks) {
-    const auto plan = MoePlan::plan(cfg);
+    const auto plan = MoePlan::plan(cfg, sram.available_aligned(256u));
+    Buffer hbm_ws;
+    if (!plan.fits_in_sram && plan.workspace_bytes > 0u) {
+      hbm_ws = dev.alloc_hbm(plan.workspace_bytes, 256u);
+    }
     const bool is_fp8   = (cfg.quant_mode == MoeQuantMode::BlockFP8_128);
     const bool is_mxfp4 = (cfg.quant_mode == MoeQuantMode::MXFP4);
     const bool has_sc   = is_fp8 || is_mxfp4;
@@ -674,7 +678,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
               px, d_wr.addr(), use_bias ? AddrRef(d_bias.addr()) : AddrRef{},
               w13_a + ep_w13_off, has_sc ? (w13_s + ep_w13_sc_off) : AddrRef{},
               w2_a + ep_w2_off, has_sc ? (w2_s + ep_w2_sc_off) : AddrRef{},
-              add_res ? px : AddrRef{}, po);
+              add_res ? px : AddrRef{}, po,
+              hbm_ws ? AddrRef(hbm_ws.addr()) : AddrRef{});
     auto exec = stream.end_capture();
     stream.launch(exec);
     stream.sync();
@@ -744,12 +749,12 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
                    {0, 1, 127, 255, 256, 383, 510, 511});
 
     // 2f-vpu512: Explicit VpuStreaming at T=512 -> P=4096 > 2048 exercises non-SLM
-    // global-scratch fallback in moe_group_pairs_i32.c while fitting in 45.1 MiB SRAM!
+    // global-scratch fallback in moe_group_pairs_i32.c while fitting in 46 MiB data SRAM!
     {
       MoeConfig cfg_vpu512 = cfg;
       cfg_vpu512.num_tokens = 512;
       cfg_vpu512.exec_mode = MoeExecMode::VpuStreaming;
-      const auto plan512 = MoePlan::plan(cfg_vpu512);
+      const auto plan512 = MoePlan::plan(cfg_vpu512, sram.available_aligned(256u));
       if (plan512.resolved_mode != MoeExecMode::VpuStreaming ||
           plan512.uses_slm_grouping || !plan512.fits_in_sram) {
         fail_msg("2f-vpu512. Plan invariant (VPU non-SLM + SRAM)", "unexpected plan flags");

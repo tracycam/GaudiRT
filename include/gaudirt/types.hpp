@@ -229,6 +229,15 @@ struct CoreRange {
   }
 };
 
+// Default Gaudi2 48 MiB on-chip SRAM split (single source of truth across L0 & L1):
+//   - Top 2 MiB reserved for the resident TPC kernel code pool (same 0x1000ffff HI
+//     window as SCAL's SRAM tpc_nop_kernel; ~39% faster cold I-cache refills).
+//   - Remaining 46 MiB default data SRAM budget preserves full 2-slot FP8 W13 Ping-Pong
+//     (45.00 MiB for large-expert H=5120, N13=4608) in MXFP4 Split-SRAM HybridMme.
+//     Callers with a live Device should still pass `SramArena::available_aligned(256u)`.
+inline constexpr uint32_t kDefaultSramCodePoolBytes = 2u * 1024u * 1024u;
+inline constexpr size_t kDefaultDataSramCapacityBytes = 46ull * 1024ull * 1024ull;
+
 // Published physical ASIC hardware ceilings (single source of truth for both
 // roofline metrology and execution planners; strictly separated from measured
 // kernel efficiency factors and algorithm necessary work).
@@ -244,7 +253,7 @@ struct HardwareSpec {
   double sram_peak_bytes_per_sec = 3072.0e9;   // 24 TPC aggregate on-chip SRAM BW ceiling
   double mme_bf16_peak_flops_per_sec = 432.0e12;
   double mme_fp8_peak_flops_per_sec  = 865.0e12;
-  size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull;
+  size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes;
 
   constexpr double vpu_fp32_peak_flops_per_sec() const noexcept {
     return static_cast<double>(tpc_cores) * tpc_vpu_fp32_fma_per_cycle * 2.0 * tpc_clock_hz;

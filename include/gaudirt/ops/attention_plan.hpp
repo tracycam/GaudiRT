@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "gaudirt/types.hpp"
+
 namespace gaudirt::ops {
 
 // Tensor layout for Attention Q / K / V / Out:
@@ -97,12 +99,12 @@ struct AttentionPlan {
 
   // Compute an SRAM-safe execution plan; fails fast if even 1 KV head group exceeds SRAM.
   static AttentionPlan plan(const AttentionConfig& cfg,
-                            size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+                            size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);
 
   // Auto-select optimal (tile_q, tile_k) fitting `sram_capacity_bytes` and per-GraphExec
   // unit SOB limits (respecting non-zero cfg.tile_q / cfg.tile_k as explicit overrides).
   static AttentionPlan plan_auto(const AttentionConfig& cfg,
-                                 size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+                                 size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);
 
   // Active KV tile range [first, end) for Q-tile `qt` after causal + sliding-window early skip.
   AttentionKvTileWindow active_kv_tile_range(uint32_t qt) const;
@@ -161,7 +163,7 @@ struct BatchAttentionPlan {
       const std::vector<BatchAttentionRequest>& reqs,
       uint32_t page_size,
       uint32_t max_slots,
-      size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+      size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);
 };
 
 // Exact device workspace size in bytes required by ops::argmax(rows, cols).

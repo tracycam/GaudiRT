@@ -483,6 +483,45 @@ Buffer Device::Impl::alloc_hbm_within_4g(size_t bytes, size_t alignment,
   return alloc_from_pool_within_4g(pool_hbm, bytes, alignment, track_external);
 }
 
+std::shared_ptr<Buffer> Device::Impl::alloc_tpc_code_buffer(size_t bytes) const {
+  if (sram_code_pool) {
+    const uint64_t sram_addr = sram_code_pool->try_alloc(bytes);
+    if (sram_addr != 0ull) {
+      struct SramSliceGuard {
+        detail::SramCodePool* pool;
+        uint64_t addr;
+        size_t size;
+        ~SramSliceGuard() noexcept {
+          if (pool && addr != 0ull) pool->free(addr, size);
+        }
+      } guard{sram_code_pool.get(), sram_addr, bytes};
+
+      auto raw = std::make_unique<Buffer>();
+      raw->dev_addr = sram_addr;
+      raw->size = bytes;
+      raw->device_uid_ = device_uid;
+      auto pool = sram_code_pool;
+      auto life = lifetime;
+      Buffer* ptr = raw.release();
+      // Quarantine SRAM slice if Device entered fail-stop so in-flight PDMA/TPC never aliases.
+      std::shared_ptr<Buffer> sp(
+          ptr, [pool = std::move(pool), life = std::move(life)](Buffer* b) noexcept {
+            if (b) {
+              if (b->dev_addr != 0ull && (!life || !life->is_faulted())) {
+                pool->free(b->dev_addr, b->size);
+              }
+              delete b;
+            }
+          });
+      guard.pool = nullptr;
+      return sp;
+    }
+    sram_code_pool->record_spill(bytes);
+  }
+  return std::make_shared<Buffer>(
+      alloc_hbm_within_4g(bytes, detail::kSramCodePoolAlign, /*track_external=*/false));
+}
+
 Buffer Device::Impl::alloc_hbm_shared(size_t bytes, size_t alignment,
                                       bool track_external) const {
   return alloc_from_pool_within_4g(pool_hbm_shared, bytes, alignment, track_external);
@@ -667,7 +706,13 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   impl->props.dram_base = hw_ip.dram_base_address;
   impl->props.dram_size = hw_ip.dram_size;
   impl->props.sram_base = hw_ip.sram_base_address;
-  impl->props.sram_size = scal_get_sram_size(impl->scal);
+  const uint32_t raw_sram_size = scal_get_sram_size(impl->scal);
+  const detail::SramCodePoolPlan sram_plan =
+      detail::compute_sram_code_pool_plan(impl->props.sram_base, raw_sram_size);
+  impl->props.sram_size = sram_plan.data_sram_size;
+  impl->props.sram_code_pool_size = sram_plan.code_size;
+  impl->sram_code_pool =
+      std::make_shared<detail::SramCodePool>(sram_plan.code_base, sram_plan.code_size);
   impl->props.tpc_mask = hw_ip.tpc_enabled_mask_ext;
 
   if (scal_get_pool_handle_by_name(impl->scal, "global_hbm",
@@ -896,6 +941,20 @@ uint64_t Device::uid() const noexcept {
 }
 
 const DeviceProps& Device::props() const { return impl_->props; }
+
+SramCodePoolStats Device::sram_code_pool_stats() const {
+  detail::DeviceLease op_guard(
+      impl_->lifetime, detail::DeviceResourceKind::ActiveOp, "Device::sram_code_pool_stats");
+  SramCodePoolStats st{};
+  if (impl_->sram_code_pool) {
+    st.capacity_bytes = static_cast<uint32_t>(impl_->sram_code_pool->capacity());
+    st.used_bytes = static_cast<uint32_t>(impl_->sram_code_pool->used());
+    st.peak_bytes = static_cast<uint32_t>(impl_->sram_code_pool->peak_used());
+    st.hbm_spill_count = impl_->sram_code_pool->spill_count();
+    st.hbm_spill_bytes = impl_->sram_code_pool->spill_bytes();
+  }
+  return st;
+}
 
 void Device::mem_get_info(uint64_t& free_bytes, uint64_t& total_bytes) const {
   detail::DeviceLease op_guard(

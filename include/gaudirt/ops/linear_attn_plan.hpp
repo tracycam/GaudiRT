@@ -106,7 +106,7 @@ struct DeltaRulePlan {
   static DeltaRulePlan plan(const DeltaRuleConfig& cfg,
                             uint32_t num_tokens,
                             uint32_t batch_size,
-                            size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+                            size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);
 };
 
 }  // namespace gaudirt::ops

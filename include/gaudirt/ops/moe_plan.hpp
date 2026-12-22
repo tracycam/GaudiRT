@@ -188,7 +188,7 @@ struct MoePlan {
   bool supports_valid_tokens = false;  // Single source of truth: true iff dynamic valid_tokens SRF patching is supported
 
   static MoePlan plan(const MoeConfig& cfg,
-                      size_t sram_capacity_bytes = 48ull * 1024ull * 1024ull);
+                      size_t sram_capacity_bytes = kDefaultDataSramCapacityBytes);
 
   static MoePlan plan(const MoeConfig& cfg,
                       const HardwareSpec& hw,
