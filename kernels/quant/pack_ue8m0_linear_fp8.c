@@ -3,10 +3,10 @@
 // packer (zero D2H, zero CPU loop, zero H2D).
 //
 // Inputs:
-//   src     : {K, N} UINT8   (PyTorch [N, K] float8_e4m3fn raw bits, including e=15 finite 256..448)
-//   scale   : {kb, nb} UINT8 (PyTorch [ceil(N/bn), ceil(K/bk)] float8_e8m0fnu raw exponent bytes)
+//   src     : {K, N} UINT8   (row-major [N, K] float8_e4m3fn raw bits, including e=15 finite 256..448)
+//   scale   : {kb, nb} UINT8 (row-major [ceil(N/bn), ceil(K/bk)] float8_e8m0fnu raw exponent bytes)
 // Outputs:
-//   dst     : {K, N} UINT8   (PyTorch [N, K] Gaudi2 IEEE-143 FP8, max magnitude <= 240.0)
+//   dst     : {K, N} UINT8   (row-major [N, K] Gaudi2 IEEE-143 FP8, max magnitude <= 240.0)
 //   channel : {N} FP32       (exact power-of-2 channel scales 2^e_ch, or 1.0f for all-zero rows)
 //
 // Supported bk: 16, 32, 64, or any positive multiple of 128. Any positive bn >= 1 is supported.

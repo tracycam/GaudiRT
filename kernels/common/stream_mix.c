@@ -274,7 +274,7 @@ void main(tensor y, tensor residual, tensor post_w, tensor comb, tensor out) {
     for (int i = 0; i < M; ++i) {
       p_slm[i] = s_f32_ld_g(gen_addr((int5){i, t, 0, 0, 0}, post_w));
       for (int j = 0; j < M; ++j) {
-        // comb PyTorch [T, M_in, M_out] -> TPC FCD-first {M_out, M_in, T}: coord (i_out, j_in, t).
+        // comb row-major [T, M_in, M_out] -> TPC FCD-first {M_out, M_in, T}: coord (i_out, j_in, t).
         c_slm[j][i] = s_f32_ld_g(gen_addr((int5){i, j, t, 0, 0}, comb));
       }
     }

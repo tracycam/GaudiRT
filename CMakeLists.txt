@@ -12,10 +12,10 @@ option(GAUDIRT_BUILD_DEVICE "Build Gaudi2 device runtime and silicon tests (requ
 enable_testing()
 find_package(Threads REQUIRED)
 
-# Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops + L3a C11 ABI) must NEVER leak vendor/HW/Synapse/Torch/Python headers.
+# Guard 1 (host-only): Public include/gaudirt/ headers (L0/L1 + L2 ops + L3a C11 ABI) must NEVER leak vendor/HW/framework headers.
 add_test(
   NAME test_00_clean_public_headers
-  COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch|Python\\.h|pybind11' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
+  COMMAND sh -c "! grep -rniE 'scal\\.h|hlthunk|gaudi2_|tpc_regs|synapse|hccl|torch|Python\\.h|pybind11' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/"
 )
 
 # Guard 1a (host-only): L3a C11 ABI headers must parse cleanly under a strict C11 compiler.
@@ -24,10 +24,10 @@ add_test(
   COMMAND sh -c "! grep -rnE 'namespace ' ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_ops.h && cc -std=c11 -Wall -Wextra -Werror -I${CMAKE_CURRENT_SOURCE_DIR}/include -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_api.h && cc -std=c11 -Wall -Wextra -Werror -I${CMAKE_CURRENT_SOURCE_DIR}/include -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/include/gaudirt/c_ops.h"
 )
 
-# Guard 1c (host-only): Zero upper-layer framework or model-family names in GaudiRT headers, sources, or kernels.
+# Guard 1c (host-only): Zero upper-layer framework or model-family names in GaudiRT headers, sources, kernels, tests, or docs.
 add_test(
   NAME test_00_no_upper_layer_pollution
-  COMMAND sh -c "! grep -rniE 'sglang|vllm|flashinfer|deepseek|qwen|mixtral|llama|dspark|engram|mamba|kimi|gemma|eagle|ngram' ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+  COMMAND sh -c "! grep -rniE '\\b(pytorch|torch-gaudirt|flashinfer|aten|triton|v4\\.1|1cat|deepinfer|sglang|vllm|deepseek|qwen|mixtral|llama|dspark|engram|mamba|kimi|gemma|eagle|ngram)\\b' ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests ${CMAKE_CURRENT_SOURCE_DIR}/docs ${CMAKE_CURRENT_SOURCE_DIR}/README.md ${CMAKE_CURRENT_SOURCE_DIR}/TODO.md"
 )
 
 # Guard 1b (host-only): Negative/positive self-test of ELF dependency guard script.
@@ -54,7 +54,7 @@ target_compile_definitions(test_00_host_unit PRIVATE GAUDIRT_HOST_ONLY=1)
 target_compile_options(test_00_host_unit PRIVATE -Wall -Wextra)
 add_test(NAME test_00_host_unit COMMAND test_00_host_unit)
 
-# Guard 2b (host-only): L2 pure-host SHA-256 + TPC-C Codegen IR/emitter + FlashInfer AttentionPlan + KernelCache pipe tests.
+# Guard 2b (host-only): L2 pure-host SHA-256 + VLIW Codegen IR/emitter + AttentionPlan + KernelCache pipe tests.
 add_executable(test_00_ops_host_unit
   tests/test_00_ops_host_unit.cpp
   src/sram_arena.cpp

@@ -2,7 +2,7 @@
 // Stage 2.5b Linear-Attention / SSM Silicon Verification Suite (Mod 2):
 //   [1] True In-Place causal_conv1d_prefill & causal_conv1d_update (FP64 parity,
 //       pad_slot_id sentinel, width=4 & generic width, non-128 tail, prefill->update
-//       bit-exact continuity, PatchSlot hot-patch, Qwen3-Next dim=8192 perf).
+//       bit-exact continuity, PatchSlot hot-patch, dim=8192 perf).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -653,7 +653,7 @@ void run_conv1d_tests(const Device& dev, Stream& stream, KernelCache& cache) {
   }
 
   // ---------------------------------------------------------------------------
-  // 1d. Steady-State Perf (Qwen3-Next dim=8192, width=4, state_len=3)
+  // 1d. Steady-State Perf (dim=8192, width=4, state_len=3)
   // ---------------------------------------------------------------------------
   {
     CausalConv1dConfig cfg{};
@@ -882,7 +882,7 @@ bool check_f32_vs_f64(const char* tag,
 }
 
 void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& cache) {
-  std::printf("\n[2] Unified DeltaRule Recurrence (Scalar GDN & PerKey KDA)...\n");
+  std::printf("\n[2] Unified DeltaRule Recurrence (Scalar & PerKey decay)...\n");
 
   struct DeltaCase {
     const char* name;
@@ -893,12 +893,12 @@ void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& c
     std::optional<float> q_scale;
   };
   const DeltaCase cases[] = {
-      {"2a-1 Scalar GDN FP32  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
-      {"2a-2 Scalar GDN BF16  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::BF16, 2, 4, 128, 128, true,  std::nullopt},
-      {"2a-3 PerKey KDA FP32  GQA(2->4) 128x128",  DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
-      {"2a-4 PerKey KDA BF16  tail      64x70",    DeltaDecayMode::PerKey, DType::BF16, 2, 4,  64,  70, true,  std::nullopt},
-      {"2b-1 Scalar GDN no-L2 q_scale=0.5 96x64",  DeltaDecayMode::Scalar, DType::FP32, 2, 2,  96,  64, false, 0.5f},
-      {"2b-2 PerKey KDA explicit q_scale=0.0",     DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  0.0f},
+      {"2a-1 Scalar   FP32  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-2 Scalar   BF16  GQA(2->4) 128x128",  DeltaDecayMode::Scalar, DType::BF16, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-3 PerKey   FP32  GQA(2->4) 128x128",  DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  std::nullopt},
+      {"2a-4 PerKey   BF16  tail      64x70",    DeltaDecayMode::PerKey, DType::BF16, 2, 4,  64,  70, true,  std::nullopt},
+      {"2b-1 Scalar   no-L2 q_scale=0.5 96x64",  DeltaDecayMode::Scalar, DType::FP32, 2, 2,  96,  64, false, 0.5f},
+      {"2b-2 PerKey   explicit q_scale=0.0",     DeltaDecayMode::PerKey, DType::FP32, 2, 4, 128, 128, true,  0.0f},
   };
 
   for (const auto& tc : cases) {
@@ -1279,7 +1279,7 @@ void run_delta_recurrent_tests(const Device& dev, Stream& stream, KernelCache& c
   }
 
   // ---------------------------------------------------------------------------
-  // 2d. Steady-State Decode Perf (Qwen3-Next / Kimi: Hk=16, Hv=32, K=128, V=128)
+  // 2d. Steady-State Decode Perf (Hk=16, Hv=32, K=128, V=128)
   // ---------------------------------------------------------------------------
   for (DeltaDecayMode mode : {DeltaDecayMode::Scalar, DeltaDecayMode::PerKey}) {
     for (DType st_dt : {DType::FP32, DType::BF16}) {
@@ -2085,7 +2085,7 @@ void run_delta_wy_prefill_tests(Device& dev, Stream& stream, KernelCache& cache)
   }
 
   // ---------------------------------------------------------------------------
-  // 3d. Steady-State Prefill Perf & SRAM Watermark (Qwen3-Next: Hk=16, Hv=32, K=128, V=128)
+  // 3d. Steady-State Prefill Perf & SRAM Watermark (Hk=16, Hv=32, K=128, V=128)
   // ---------------------------------------------------------------------------
   for (DType st_dt : {DType::FP32, DType::BF16}) {
     DeltaRuleConfig cfg{};

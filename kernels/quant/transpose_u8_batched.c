@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-core 0-LUT vectorized batched 1-byte transpose:
-//   src : {N, M, B} UINT8  (PyTorch [B, M, N])
-//   dst : {M, N, B} UINT8  (PyTorch [B, N, M])
+//   src : {N, M, B} UINT8  (row-major [B, M, N])
+//   dst : {M, N, B} UINT8  (row-major [B, N, M])
 // Index space: {ceil(M / 256), ceil(N / 128), B}.
 // Uses 32 KiB VLM (two 64x64 u32 tiles) to issue 128B input loads and full 256B aligned output stores.
 #include "tpc_transpose_u8_common.h"

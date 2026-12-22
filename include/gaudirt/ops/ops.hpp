@@ -156,7 +156,7 @@ void rms_norm_fp8_quant(Stream& stream, KernelCache& cache,
                         float fp8_max = 240.0f);
 
 // =============================================================================
-// Curated Gaudi2 AOT Operators (zero Synapse; VLM / SIMD-handcrafted)
+// Curated Gaudi2 AOT Operators (bare-metal; VLM / SIMD-handcrafted)
 // =============================================================================
 
 // BF16 Embedding table lookup supporting both INT32 (`indices_are_i64=false`) and
@@ -284,7 +284,7 @@ void cumsum_last_dim(Stream& stream, KernelCache& cache,
 
 // Running maximum along the last dimension of [rows, cols] (INT32, FP32, BF16):
 //   out_values  : [rows, cols] (same dtype as in; supports out_values == in)
-//   out_indices : [rows, cols] INT32 (PyTorch semantics: ties keep the later index)
+//   out_indices : [rows, cols] INT32 (ties keep the later index)
 void cummax_last_dim(Stream& stream, KernelCache& cache,
                      AddrRef in, AddrRef out_values, AddrRef out_indices,
                      uint32_t rows, uint32_t cols,
@@ -301,9 +301,9 @@ enum class Int32BinaryOp : uint32_t {
   BitwiseAnd = 6,   // a & b
   BitwiseOr  = 7,   // a | b
   BitwiseXor = 8,   // a ^ b
-  FloorDiv   = 9,   // exact Python/PyTorch floor(a / b)
+  FloorDiv   = 9,   // exact floor(a / b)
   TruncDiv   = 10,  // exact trunc(a / b)
-  Remainder  = 11,  // exact Python/PyTorch floor remainder
+  Remainder  = 11,  // exact floor remainder (sign matches divisor b)
   Fill       = 12,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
   Abs        = 13,  // (a < 0) ? -a : a (`b` may be AddrRef{})
   Shl        = 14,  // a << b (shift >= 32 -> 0)
@@ -435,10 +435,10 @@ enum class Int64BinaryOp : uint32_t {
   BitwiseXor = 3,   // a ^ b
   BitwiseAnd = 4,   // a & b
   BitwiseOr  = 5,   // a | b
-  Remainder  = 6,   // exact Python/PyTorch floor remainder: a - floor(a / b) * b
+  Remainder  = 6,   // exact floor remainder: a - floor(a / b) * b
   Min        = 7,   // min(a, b)
   Max        = 8,   // max(a, b)
-  FloorDiv   = 9,   // exact Python/PyTorch floor(a / b)
+  FloorDiv   = 9,   // exact floor(a / b)
   TruncDiv   = 10,  // exact trunc(a / b)
   Fill       = 11,  // out[i] = b_scalar (`a`, `b` may be AddrRef{})
   Abs        = 12,  // (a < 0) ? -a : a (`b` may be AddrRef{})
@@ -454,7 +454,7 @@ void fp8_e4m3fn_cast(Stream& stream, KernelCache& cache,
                      AddrRef src, AddrRef dst,
                      uint32_t num_elems, bool to_fp8);
 
-// Single-launch 24-core 0-LUT binary search (PyTorch searchsorted with exact IEEE NaN -> seq_len).
+// Single-launch 24-core 0-LUT binary search (searchsorted with exact IEEE NaN -> seq_len).
 // `sorted_seq`: [seq_batched ? batch : 1, seq_len]; `queries`: [batch, num_queries];
 // `out`: [batch, num_queries] INT32 (out_i64=false) or INT64 (out_i64=true).
 // `data_dtype`: DType::FP32, DType::BF16, DType::INT32; set `data_is_i64=true` for 64-bit int64.
@@ -626,7 +626,7 @@ void pack_ue8m0_linear_fp8(Stream& stream, KernelCache& cache,
 
 // Exact Block-FP8 W8A8 Linear GEMM (block_k == 128, arbitrary block_n >= 1):
 //   out = X @ (W_fp8 * W_scale)^T + [bias] + [residual]
-// Canonical row-major PyTorch <-> FCD-first GaudiRT layouts:
+// Canonical row-major <-> FCD-first GaudiRT layouts:
 //   x_bf16   : [M, K] BF16
 //   w_fp8    : [N, K] FP8_143 (Gaudi2 IEEE-143 bias 7, max 240.0)
 //   w_scale  : [ceil(N/block_n), ceil(K/128)] FP32
@@ -948,7 +948,7 @@ void kv_gather_rows(Stream& stream, KernelCache& cache,
                     uint32_t num_tokens, uint32_t head_dim, uint32_t max_slots,
                     KvFormat kv_format = KvFormat::BF16);
 
-// True in-place KV-cache scatter store (zero Synapse old_pool dummy tensor).
+// True in-place KV-cache scatter store (no dummy pool tensor).
 //   key, value : [num_tokens, num_kv_heads, head_dim] BF16
 //   slots      : [num_tokens] INT32 (negative slots skipped cleanly):
 //                  - NHD: slot = page * page_size + off (< max_slots)
@@ -1403,12 +1403,12 @@ void causal_conv1d_verify(Stream& stream, KernelCache& cache,
                           uint32_t x_row_stride = 0u);
 
 // =============================================================================
-// Stage 2.5b: Unified DeltaRule Linear Attention (Scalar GDN & PerKey KDA)
+// Stage 2.5b: Unified DeltaRule Linear Attention (Scalar & PerKey decay)
 // =============================================================================
 // DeltaDecayMode, DeltaRuleConfig, DeltaWySramLayout, and DeltaRulePlan live in
 // "gaudirt/ops/linear_attn_plan.hpp".
 
-// Fused 0-LUT GDN gate preparation (Codegen-powered; Eager, Capture & PatchSlot):
+// Fused 0-LUT scalar-decay gate preparation (Codegen-powered; Eager, Capture & PatchSlot):
 //   out_log_decay[t, h] = -exp(a_log[h]) * softplus(a_raw[t, h] + dt_bias[h])  (FP32)
 //   out_beta[t, h]      = sigmoid(b_raw[t, h])                                 (FP32)
 //   a_raw, b_raw : [num_tokens, num_v_heads] (raw_dtype: FP32 or BF16)
@@ -1423,7 +1423,7 @@ void delta_rule_prepare_gates(Stream& stream, KernelCache& cache,
                               uint32_t a_row_stride = 0u,
                               uint32_t b_row_stride = 0u);
 
-// Unified variable-length DeltaRule token-by-token recurrence (Scalar GDN & PerKey KDA):
+// Unified variable-length DeltaRule token-by-token recurrence (Scalar & PerKey decay):
 //   q, k              : [num_tokens, num_k_heads, head_k_dim] BF16
 //   v, out            : [num_tokens, num_v_heads, head_v_dim] BF16 (out must not alias q/k/v)
 //   log_decay         : Scalar -> [num_tokens, num_v_heads] FP32

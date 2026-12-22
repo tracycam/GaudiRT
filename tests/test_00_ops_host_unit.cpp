@@ -2,7 +2,7 @@
 // Pure-host unit tests for GaudiRT L2 (zero Gaudi SDK / SCAL / hl-thunk required):
 //   1. FIPS 180-4 SHA-256 + hermetic KernelCache header/compiler/flag hashing
 //   2. PointwiseBuilder & RowReduceBuilder: owner-tagged Val, cast(DType), single-source math/FP8
-//   3. FlashInfer-aligned AttentionPlan (single-source SRAM layout, sliding window, BatchAttentionPlan)
+//   3. Two-phase AttentionPlan (single-source SRAM layout, sliding window, BatchAttentionPlan)
 //   4. Overflow-free ArgmaxPlan boundary & sentinel guards
 
 #include <atomic>
@@ -636,7 +636,7 @@ void test_attention_and_argmax_plan() {
           "Reject rows > INT32_MAX");
   }
 
-  // Stage 2.5b pure-host MoePlan validation (Qwen3-30B-A3B SRAM fit, lifetime reuse, EP, guards)
+  // Stage 2.5b pure-host MoePlan validation (E=128/K=8 SRAM fit, lifetime reuse, EP, guards)
   {
     MoeConfig cfg{};
     cfg.num_tokens = 256; cfg.hidden_dim = 2048; cfg.inter_dim = 768;
@@ -648,7 +648,7 @@ void test_attention_and_argmax_plan() {
     CHECK(p256.resolved_mode == MoeExecMode::VpuStreaming &&
               p256.local_experts == 128u && p256.max_pairs == 2048u && p256.uses_slm_grouping &&
               p256.fits_in_sram && p256.workspace_bytes < 25ull * 1024 * 1024,
-          "Qwen3-30B-A3B VPU T=256 fits in <25 MiB SRAM with SLM grouping");
+          "E=128/K=8 VPU T=256 fits in <25 MiB SRAM with SLM grouping");
     CHECK(p256.layout.pair_out_off == p256.layout.x_buf_off &&
               p256.layout.logits_off >= p256.layout.x_buf_off + 256ull * 2048u * 4u,
           "Region C shares pair_out with dead pre-down {x_buf, logits, scratch}");
@@ -658,9 +658,9 @@ void test_attention_and_argmax_plan() {
     const auto p512 = MoePlan::plan(cfg);
     CHECK(!p512.uses_slm_grouping && p512.scratch_elems == 128u + 3u * 4096u &&
               p512.fits_in_sram && p512.workspace_bytes <= kDefaultDataSramCapacityBytes,
-          "Qwen3-30B-A3B VPU T=512 fits in <= 48 MiB SRAM with fallback scratch");
+          "E=128/K=8 VPU T=512 fits in <= 48 MiB SRAM with fallback scratch");
 
-    // Auto crossover & HybridMme SRAM layout checks (Qwen3-30B-A3B)
+    // Auto crossover & HybridMme SRAM layout checks (E=128/K=8)
     cfg.exec_mode = MoeExecMode::Auto;
     cfg.num_tokens = 1;
     CHECK(MoePlan::plan(cfg).resolved_mode == MoeExecMode::VpuStreaming,
@@ -760,7 +760,7 @@ void test_attention_and_argmax_plan() {
               p1024.fits_in_sram && !p1024.uses_split_sram &&
               p1024.sram_workspace_bytes == p1024.workspace_bytes &&
               p1024.workspace_bytes <= kDefaultDataSramCapacityBytes,
-          "Qwen3-30B-A3B BlockFP8 T=1024 fits <=48 MiB SRAM once dead Phase 3 is pruned");
+          "E=128/K=8 BlockFP8 T=1024 fits <=48 MiB SRAM once dead Phase 3 is pruned");
     cfg.num_tokens = 4096;
     const auto p4096_fp8 = MoePlan::plan(cfg);
     CHECK(p4096_fp8.resolved_mode == MoeExecMode::HybridMme && p4096_fp8.mme_zero_overflow &&
@@ -769,7 +769,7 @@ void test_attention_and_argmax_plan() {
               p4096_fp8.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
               p4096_fp8.workspace_bytes < 220ull * 1024 * 1024 &&
               p4096_fp8.layout.pair_out_off == 0u && p4096_fp8.layout.group_meta_off == 0u,
-          "Qwen3-30B-A3B BlockFP8 T=4096 activates Hot-SRAM/Cold-HBM split (26.6M SRAM + 215M HBM)");
+          "E=128/K=8 BlockFP8 T=4096 activates Hot-SRAM/Cold-HBM split (26.6M SRAM + 215M HBM)");
 
     // Fail-fast guards: BlockFP8_128 inter_dim%64!=0 & FP8 MME K%16!=0, BF16 MME K%8!=0, EP range
     MoeConfig bad = cfg;
@@ -815,7 +815,7 @@ void test_attention_and_argmax_plan() {
       const auto mx1 = MoePlan::plan(mx);
       CHECK(mx1.resolved_mode == MoeExecMode::VpuStreaming && mx1.fits_in_sram &&
                 mx1.workspace_bytes < 512u * 1024u,
-            "MXFP4 Qwen3-30B-A3B T=1 Auto picks VpuStreaming with tiny SRAM workspace");
+            "MXFP4 E=128/K=8 T=1 Auto picks VpuStreaming with tiny SRAM workspace");
       mx.num_tokens = 16;
       CHECK(MoePlan::plan(mx).resolved_mode == MoeExecMode::VpuStreaming,
             "MXFP4 T=16 Auto stays VpuStreaming under physical roofline model");
@@ -1334,7 +1334,7 @@ void test_delta_rule_plan() {
   cfg.decay_mode = DeltaDecayMode::Scalar;
   cfg.state_dtype = DType::FP32;
 
-  // 1. Single-wave Qwen3-Next T=512, B=1: uses MME-Scan with persistent SRAM state
+  // 1. Single-wave Hk=16/Hv=32 T=512, B=1: uses MME-Scan with persistent SRAM state
   //    in a SINGLE stripe (<= 48 MiB SRAM, 0 HBM state roundtrips).
   const auto p512 = DeltaRulePlan::plan(cfg, 512u, 1u);
   CHECK(p512.use_mme_scan && p512.num_chunks == 8u && p512.gqa_ratio == 2u &&
@@ -1344,7 +1344,7 @@ void test_delta_rule_plan() {
             p512.total_tpc_ops == 20u && p512.total_mme_ops > 0u &&
             p512.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p512.fits_graph_budget,
-        "Qwen3-Next T=512 B=1 selects MME-Scan in 1 SRAM wave (<=48 MiB, 0 HBM state I/O)");
+        "Hk=16/Hv=32 T=512 B=1 selects MME-Scan in 1 SRAM wave (<=48 MiB, 0 HBM state I/O)");
 
   // Verify 256B alignment and strict non-overlap between State & Regions P, Q, R, S.
   {
@@ -1380,20 +1380,20 @@ void test_delta_rule_plan() {
             p2048.num_chunk_stripes >= 2u &&
             p2048.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p2048.fits_graph_budget,
-        "Qwen3-Next T=2048 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
+        "Hk=16/Hv=32 T=2048 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
 
   const auto p4096 = DeltaRulePlan::plan(cfg, 4096u, 1u);
   CHECK(p4096.use_mme_scan && p4096.num_chunks == 64u && p4096.num_head_stripes == 1u &&
             p4096.num_chunk_stripes >= 2u &&
             p4096.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p4096.fits_graph_budget,
-        "Qwen3-Next T=4096 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
+        "Hk=16/Hv=32 T=4096 B=1 uses MME-Scan chunk striping (all 32 heads, <=48 MiB SRAM)");
 
   const auto p16k = DeltaRulePlan::plan(cfg, 16384u, 1u);
   CHECK(p16k.use_mme_scan && p16k.num_chunks == 256u && p16k.num_head_stripes == 1u &&
             p16k.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p16k.fits_graph_budget,
-        "Qwen3-Next T=16384 B=1 fits MME-Scan inside 48 MiB SRAM & 1023 TPC / 8191 MME budget");
+        "Hk=16/Hv=32 T=16384 B=1 fits MME-Scan inside 48 MiB SRAM & 1023 TPC / 8191 MME budget");
 
   // 3. Multi-sequence packed varlen (batch_size > 1) selects VRF-resident TPC scan:
   //    head-first at T=2048, 2D (head, chunk) at T=16384.
@@ -1402,14 +1402,14 @@ void test_delta_rule_plan() {
             p2048_vl.num_head_stripes > 1u &&
             p2048_vl.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p2048_vl.fits_graph_budget,
-        "Qwen3-Next T=2048 varlen B=4 uses VRF-scan head-first striping (num_chunk_stripes==1)");
+        "Hk=16/Hv=32 T=2048 varlen B=4 uses VRF-scan head-first striping (num_chunk_stripes==1)");
 
   const auto p16k_vl = DeltaRulePlan::plan(cfg, 16384u, 8u);
   CHECK(!p16k_vl.use_mme_scan && p16k_vl.stripe_k_heads == 1u &&
             p16k_vl.num_head_stripes == 16u && p16k_vl.num_chunk_stripes >= 2u &&
             p16k_vl.sram_workspace_bytes <= kDefaultDataSramCapacityBytes &&
             p16k_vl.fits_graph_budget,
-        "Qwen3-Next T=16384 varlen B=8 falls back cleanly to 2D (head, chunk) striping");
+        "Hk=16/Hv=32 T=16384 varlen B=8 falls back cleanly to 2D (head, chunk) striping");
 
   // 4. Non-multiple-of-64 T & partial dims K=64, V=70 plan cleanly for both B=1 and B>1.
   DeltaRuleConfig partial = cfg;

@@ -47,7 +47,7 @@ uint32_t grt_c_api_version(void);
 size_t grt_dtype_size(uint32_t dtype);
 
 // Optional release callback for pinning unmanaged/foreign host tensor owners across
-// async Compute submissions and captured graphs without leaking Python/Torch into C11 ABI.
+// async Compute submissions and captured graphs without leaking upper-layer runtimes into C11 ABI.
 typedef void (*grt_release_fn_t)(void* opaque);
 
 // Device address reference mirroring gaudirt::AddrRef:

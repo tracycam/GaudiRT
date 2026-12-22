@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-core 0-LUT 256B-coalesced packed small-M batched transpose for 4-byte elements:
-//   src : 3D {N, M, B} INT32  (PyTorch [B, M, N])
-//   dst : 2D {N * M, B} INT32 (PyTorch [B, N, M] flattened along inner N*M)
+//   src : 3D {N, M, B} INT32  (row-major [B, M, N])
+//   dst : 2D {N * M, B} INT32 (row-major [B, N, M] flattened along inner N*M)
 // Supports every power-of-2 M in {2, 4, 8, 16, 32} (s = log2(M) in {1..5}).
 // Packs (64 / M) output rows per 256B vector so every 64-col strip executes
 // ONLY M full 256B loads + 6 bit-swap stages on M vectors + M full 256B stores

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unified pure-VPU 0-LUT DeltaRule variable-length recurrence kernel:
-//   - DELTA_IS_PERKEY == 0 : Scalar decay (GDN, log_decay [T, HV] FP32)
-//   - DELTA_IS_PERKEY == 1 : Per-Key decay (KDA, log_decay [T, HV, K] FP32)
+//   - DELTA_IS_PERKEY == 0 : Scalar decay (log_decay [T, HV] FP32)
+//   - DELTA_IS_PERKEY == 1 : Per-Key decay (log_decay [T, HV, K] FP32)
 //   - DELTA_STATE_BF16     : BF16 ssm_state (default FP32)
 // True in-place ReadWrite ssm_state [num_slots, HV, V, K] (FCD = K).
 // Flattened 1D work-unit dispatch across (batch_size * HV * v_blocks) via enable_two_boxes.

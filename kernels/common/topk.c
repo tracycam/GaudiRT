@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lexicographically ascending (ordered IEEE key, source column). Each tile
-// owns whole vectors. Only the final store converts back to the ATen layout.
+// owns whole vectors. Only the final store converts back to row-major layout.
 typedef struct { uint64 key, id; } Run;
 
 static inline Run first(Run a, Run b) {

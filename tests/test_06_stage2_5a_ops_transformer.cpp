@@ -2,7 +2,7 @@
 // Stage 2.5a Silicon Gate on Gaudi2:
 //   Section 1: L2 TPC-C Fusion Codegen (Pointwise + 1/2-stage RowReduce) + KernelCache
 //   Section 2: Curated Tier-1 AOT Kernels (Norm, FP8 Quant, RoPE, KV-Store, Sampling)
-//   Section 3: 48 MiB SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+//   Section 3: 48 MiB SRAM FlashAttention & Paged-KV Attention
 //   Section 4: Full Single-Card Transformer Layer (BF16 + FP8 MLP) in ONE GraphExec
 //              with 3x unsynced PatchSlot hot-patched launches & latency benchmark.
 
@@ -2372,7 +2372,7 @@ void run_section2_curated_aot(const Device& dev, Stream& stream, KernelCache& ca
 }
 
 // =============================================================================
-// Section 3: 48 MiB SRAM FlashAttention & FlashInfer-Aligned Paged Attention
+// Section 3: 48 MiB SRAM FlashAttention & Paged-KV Attention
 // =============================================================================
 void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache& cache) {
   std::printf("\n--- Section 3: 48 MiB SRAM FlashAttention & Paged Attention ---\n");
@@ -2454,7 +2454,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     run_dense_attn_case("3c. SRAM FlashAttn Decode NHD 16x1024", cfg);
   }
 
-  // 3d: FlashInfer-Aligned Paged Attention with Shuffled Physical Pages
+  // 3d: Paged-KV Attention with Shuffled Physical Pages
   {
     AttentionConfig cfg{};
     cfg.num_q_heads = 16; cfg.num_kv_heads = 4; cfg.head_dim = 128;
@@ -2519,7 +2519,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     std::vector<uint16_t> ho(hq.size());
     dev.copy_d2h(ho.data(), dout.addr(), ho.size() * 2u);
     const auto ref = attention_ref_f64(cfg, qq, qk, qv);
-    verify_vec_close("3d. FlashInfer PagedAttn (shuffled pages)", from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
+    verify_vec_close("3d. PagedAttn (shuffled pages)", from_bf16_vec(ho), ref, 2.5e-2, 2.5e-2);
 
     // 3d-compiled: verify CompiledAttention::compile_paged + launch_paged bit-exact parity
     {
@@ -2624,7 +2624,7 @@ void run_section3_sram_attention(const Device& dev, Stream& stream, KernelCache&
     run_dense_attn_case("3f-nc. SRAM FlashAttn NonCausal w=128", cfg);
   }
 
-  // 3g: FlashInfer-Aligned Heterogeneous Ragged-Batch Paged Attention
+  // 3g: Heterogeneous Ragged-Batch Paged-KV Attention
   //     4 mixed requests (2 decode + 1 chunked prefill + 1 prefill) sharing ONE shuffled KV pool!
   {
     AttentionConfig shared{};

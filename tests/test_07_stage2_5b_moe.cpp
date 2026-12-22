@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Test 07: Stage 2.5b End-to-End Real MoE Block on Gaudi2 Silicon (Mod 2)
-//   - Target real model shape: Qwen3-30B-A3B (H=2048, I=768, E=128, top_k=8)
-//     + DeepSeek-V3 E=256 Sigmoid+bias fast path & EP sharding
+//   - Target MoE shape: H=2048, I=768, E=128, top_k=8
+//     + E=256 Sigmoid+bias fast path & EP sharding
 //   - Verifies 0-LUT moe_router_topk, moe_routed_experts, and full moe_block
 //     (BF16 & Block-FP8 128x128 weights, skewed/uniform/single-expert-hotspot
 //      routing, EP shard, GeGLU/SiLU-OAI, explicit HBM fallback, PatchSlot hot-patch)
@@ -323,11 +323,11 @@ void run_section1_router(const Device& dev, Stream& stream, KernelCache& cache) 
     verify_close(label, got_w, ref_w, 1e-4, 1e-4);
   };
 
-  run_router_case("1a. Router Softmax Qwen3 (E=128,K=8,FP32)",
+  run_router_case("1a. Router Softmax (E=128,K=8,FP32)",
                   64, 128, 8, MoeScoringMode::Softmax, false, true, 1.0f, DType::FP32, true);
   run_router_case("1a-bf16. Router Softmax (E=128,K=8,BF16)",
                   64, 128, 8, MoeScoringMode::Softmax, false, true, 1.0f, DType::BF16);
-  run_router_case("1b. Router Sigmoid DeepSeek fast (E=256,bias)",
+  run_router_case("1b. Router Sigmoid fast (E=256,bias)",
                   64, 256, 8, MoeScoringMode::Sigmoid, true, true, 2.5f, DType::FP32);
   run_router_case("1b-bf16. Router Sigmoid (E=256,BF16,nobias)",
                   32, 256, 8, MoeScoringMode::Sigmoid, false, true, 1.0f, DType::BF16);
@@ -336,10 +336,10 @@ void run_section1_router(const Device& dev, Stream& stream, KernelCache& cache) 
 }
 
 // =============================================================================
-// Section 2 & 3: Real Qwen3-30B-A3B MoE Block (H=2048, I=768, E=128, K=8)
+// Section 2 & 3: MoE Block (H=2048, I=768, E=128, K=8)
 // =============================================================================
 void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache& cache) {
-  std::printf("\n--- Section 2: Real Qwen3-30B-A3B MoE Block (H=2048, I=768, E=128, K=8) ---\n");
+  std::printf("\n--- Section 2: MoE Block (H=2048, I=768, E=128, K=8) ---\n");
   auto sram = dev.sram_arena();
 
   constexpr uint32_t H = 2048u;
@@ -712,7 +712,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     }
   };
 
-  // 2a. BF16 Qwen3-30B-A3B decode (T=1), small batch (T=32, ALL tokens), medium batch (T=256)
+  // 2a. BF16 MoE (H=2048, I=768, E=128) decode (T=1), small batch (T=32, ALL tokens), medium batch (T=256)
   {
     MoeConfig cfg{};
     cfg.hidden_dim = H; cfg.inter_dim = I; cfg.num_experts = E; cfg.top_k = K;
@@ -733,7 +733,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     check_moe_case("2c. MoE Block BF16 T=256 HybridMme SRAM", cfg, true, false,
                    {0, 1, 17, 63, 127, 128, 200, 255});
 
-    // 2d. Block-FP8 128x128 Qwen3-30B-A3B across T=1 (VPU), T=32 (VPU), T=128/256/512 (HybridMme)!
+    // 2d. Block-FP8 128x128 MoE across T=1 (VPU), T=32 (VPU), T=128/256/512 (HybridMme)!
     cfg.quant_mode = MoeQuantMode::BlockFP8_128;
     cfg.num_tokens = 1;
     check_moe_case("2d. MoE Block FP8-128 T=1 Decode VPU (100%)", cfg, true, true, {0});
@@ -1342,7 +1342,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
       }
     }
 
-    // 2o–2t. Real Qwen3-30B-A3B OCP MXFP4 MoE Block (306.0 MiB weights+scales, 0-LUT, 48 MiB SRAM)
+    // 2o–2t. OCP MXFP4 MoE Block (306.0 MiB weights+scales, 0-LUT, 48 MiB SRAM)
     {
       MoeConfig mxc{};
       mxc.hidden_dim = H; mxc.inter_dim = I; mxc.num_experts = E; mxc.top_k = K;
@@ -1512,7 +1512,7 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
   // ===========================================================================
   // Section 3: End-to-End Mod 2 3-Way Comparison (BF16 vs Block-FP8 vs OCP MXFP4)
   // ===========================================================================
-  std::printf("\n--- Section 3: Qwen3-30B-A3B MoE Block Mod 2 3-Way Perf & Memory Watermark ---\n");
+  std::printf("\n--- Section 3: MoE Block (E=128,K=8) Mod 2 3-Way Perf & Memory Watermark ---\n");
   std::printf("  Weights HBM: BF16 = %.1f MiB | Block-FP8-128 = %.1f MiB (+ %.2f MiB sc) | OCP MXFP4 = %.1f MiB (%.1f + %.1f sc)\n",
               (w13_elems + w2_elems) * 2.0 / (1024.0 * 1024.0),
               (w13_elems + w2_elems) * 1.0 / (1024.0 * 1024.0),
@@ -1592,14 +1592,14 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
               "Quant", "Engine", "Route", "T", "ActExp", "SRAM MiB", "HBM Scr", "Latency", "Eff BW", "TFLOPS");
   for (MoeQuantMode qm : {MoeQuantMode::BF16, MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
     for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
-      bench_row(qm, MoeExecMode::Auto, T, /*use_bias=*/false, "Qwen3");
+      bench_row(qm, MoeExecMode::Auto, T, /*use_bias=*/false, "E128K8");
     }
   }
   std::printf("\n  --- Auto Crossover Calibration (VPU vs HybridMme at T=16, 32, 64) ---\n");
   for (MoeQuantMode qm : {MoeQuantMode::BlockFP8_128, MoeQuantMode::MXFP4}) {
     for (uint32_t T : {16u, 32u, 64u}) {
-      bench_row(qm, MoeExecMode::VpuStreaming, T, false, "Qwen3");
-      bench_row(qm, MoeExecMode::HybridMme,    T, false, "Qwen3");
+      bench_row(qm, MoeExecMode::VpuStreaming, T, false, "E128K8");
+      bench_row(qm, MoeExecMode::HybridMme,    T, false, "E128K8");
     }
   }
   std::printf("\n  --- Same-Distribution Head-to-Head (Natural & Heavy Zipfian Skew) ---\n");
@@ -1607,8 +1607,8 @@ void run_section2_and_3_real_moe(const Device& dev, Stream& stream, KernelCache&
     const char* qname = (qm == MoeQuantMode::MXFP4) ? "MXFP4"
                       : ((qm == MoeQuantMode::BlockFP8_128) ? "BlockFP8" : "BF16");
     for (uint32_t T : {256u, 512u}) {
-      const double u_vpu_nat = bench_row(qm, MoeExecMode::VpuStreaming, T, false, "Qwen3");
-      const double u_hyb_nat = bench_row(qm, MoeExecMode::HybridMme,    T, false, "Qwen3");
+      const double u_vpu_nat = bench_row(qm, MoeExecMode::VpuStreaming, T, false, "E128K8");
+      const double u_hyb_nat = bench_row(qm, MoeExecMode::HybridMme,    T, false, "E128K8");
       const double u_vpu_skw = bench_row(qm, MoeExecMode::VpuStreaming, T, true,  "Skew");
       const double u_hyb_skw = bench_row(qm, MoeExecMode::HybridMme,    T, true,  "Skew");
       std::printf("    => %s T=%u same-route speedup: natural=%.2fx (%.1f vs %.1f us) | skew=%.2fx (%.1f vs %.1f us)\n",
@@ -2891,7 +2891,7 @@ void run_section4a_mxfp4_spec_audit(Device& dev, Stream& stream, KernelCache& ca
 
 int main(int argc, char** argv) {
   const uint32_t mod_id = (argc > 1) ? static_cast<uint32_t>(std::atoi(argv[1])) : 2u;
-  std::printf("=== Test 07: Stage 2.5b Real MoE Block (Qwen3-30B-A3B, mod=%u) ===\n", mod_id);
+  std::printf("=== Test 07: Stage 2.5b MoE Block (E=128,K=8, mod=%u) ===\n", mod_id);
 
   auto dev = Device::open(mod_id);
   auto stream = dev->create_stream(StreamKind::Compute);

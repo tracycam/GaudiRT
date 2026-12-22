@@ -106,7 +106,7 @@ void main(tensor a, tensor b, tensor out,
         const int64 qf = v_i32_sel_eq_u32_b(adj, 1u, (int64)((uint64)0u - (q + 1u)), qt);
         vo = v_i32_sel_eq_u32_b(ub, 0u, (int64)0, qf);
       } else {
-        // Python/PyTorch Floor Remainder: sign matches divisor b
+        // Floor Remainder: sign matches divisor b
         const uint64 rem_mag = v_u32_sel_eq_u32_b(diff_sign, 1u, ub_nz - r, r);
         const uint64 b_neg = ((uint64)vb) >> 31u;
         const int64 rem_s = v_i32_sel_eq_u32_b(b_neg, 1u, (int64)((uint64)0u - rem_mag), (int64)rem_mag);

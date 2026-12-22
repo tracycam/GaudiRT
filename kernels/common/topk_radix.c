@@ -19,7 +19,7 @@ static inline uint64 encode_key_u32(uint64 raw, unsigned flip, int bf16) {
   const uint64 mag = raw & 0x7fffffffu;
   const uint64 bits = v_u32_sel_eq_u32_b(mag, 0u, (uint64)0u, raw);
   uint64 key = bits ^ ((0u - (bits >> 31u)) | 0x80000000u);
-  // Matches topk.c & PyTorch: NaN -> 0xffffffff ^ flip (first when largest=1, last when largest=0).
+  // Matches topk.c: NaN -> 0xffffffff ^ flip (first when largest=1, last when largest=0).
   key = v_u32_sel_less_u32_b(mag, 0x7f800001u, key, 0xffffffffu) ^ flip;
   return bf16 ? (key >> 16u) : key;
 }

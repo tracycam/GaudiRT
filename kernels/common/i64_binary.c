@@ -261,7 +261,7 @@ void main(tensor a, tensor b, tensor out,
         const uint64 r_nz = v_u32_sel_eq_u32_b(rlo | rhi, 0u, (uint64)0u, (uint64)1u);
 
         if (op == 6) {
-          // Python/PyTorch Floor Remainder
+          // Floor Remainder
           const uint64 brw = v_u32_sel_less_u32_b(ub_lo, rlo, (uint64)1u, (uint64)0u);
           const uint64 adj_lo = ub_lo - rlo;
           const uint64 adj_hi = ub_hi - rhi - brw;

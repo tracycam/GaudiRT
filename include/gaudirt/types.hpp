@@ -233,7 +233,7 @@ struct CoreRange {
 //   - Top 2 MiB reserved for the resident TPC kernel code pool (same 0x1000ffff HI
 //     window as SCAL's SRAM tpc_nop_kernel; ~39% faster cold I-cache refills).
 //   - Remaining 46 MiB default data SRAM budget preserves full 2-slot FP8 W13 Ping-Pong
-//     (45.00 MiB for large-expert H=5120, N13=4608) in MXFP4 Split-SRAM HybridMme.
+//     (45+ MiB headroom for large-expert MXFP4 Split-SRAM HybridMme).
 //     Callers with a live Device should still pass `SramArena::available_aligned(256u)`.
 inline constexpr uint32_t kDefaultSramCodePoolBytes = 2u * 1024u * 1024u;
 inline constexpr size_t kDefaultDataSramCapacityBytes = 46ull * 1024ull * 1024ull;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure-VPU 0-LUT 24-core speculative-verify DeltaRule kernel:
-//   - DELTA_IS_PERKEY == 0 : Scalar decay (GDN, log_decay [T, HV] FP32)
-//   - DELTA_IS_PERKEY == 1 : Per-Key decay (KDA, log_decay [T, HV, K] FP32)
+//   - DELTA_IS_PERKEY == 0 : Scalar decay (log_decay [T, HV] FP32)
+//   - DELTA_IS_PERKEY == 1 : Per-Key decay (log_decay [T, HV, K] FP32)
 //   - DELTA_STATE_BF16     : BF16 ssm_state / inter_ssm (default FP32)
 // Reads persistent `ssm_state [num_slots, HV, V, K]` READ-ONLY (never mutates it!),
 // keeps 4 state rows resident in VRF across all `draft_tokens` steps for linear chains

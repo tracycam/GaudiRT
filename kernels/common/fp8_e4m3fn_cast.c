@@ -4,7 +4,7 @@
 //   TO_FP8 == 0 : common/fp8_e4m3fn_to_f32.o  (src: {num_elems} UINT8 -> dst: {num_elems} FP32)
 // Index space: {ceil(num_elems / 256), 1, 1, 1, 1} (256 u8 = 256B = 1 cacheline per chunk).
 // 100% 64-lane/256-lane SIMD vector loads/stores, zero scalar element loops, zero SFU LUTs.
-// Matches PyTorch c10::Float8_e4m3fn (1-4-3, bias 7, max 448, RTNE, >464->0x7f NaN) bit-for-bit.
+// Matches OCP Float8_e4m3fn (1-4-3, bias 7, max 448, RTNE, >464->0x7f NaN) bit-for-bit.
 
 #ifndef TO_FP8
 #define TO_FP8 1

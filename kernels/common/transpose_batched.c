@@ -4,7 +4,7 @@
 //   ELEM_BYTES == 4  : common/transpose_batched_u32.o  ( 64x64  u32, 16 KiB VLM)
 //   ELEM_BYTES == 8  : common/transpose_batched_u64.o  ( 32x32  u64,  8 KiB VLM)
 //   ELEM_BYTES == 16 : common/transpose_batched_u128.o ( 16x16 u128,  4 KiB VLM)
-// Logical PyTorch tensors:
+// Logical row-major tensors:
 //   src : [B, M, N] -> dst : [B, N, M] (100% 256B vector loads and stores, zero scalar ops).
 #include "../quant/tpc_transpose_u8_common.h"
 

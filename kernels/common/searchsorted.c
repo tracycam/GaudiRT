@@ -52,7 +52,7 @@ void main(tensor sorted_seq, tensor queries, tensor out,
         while (lo < hi) {
           const int mid = lo + ((hi - lo) >> 1);
           const float v = s_f32_ld_g(gen_addr((int5){mid, sb, 0, 0, 0}, sorted_seq));
-          // Exact IEEE NaN semantics matching PyTorch using explicit ordered intrinsics
+          // Exact IEEE NaN semantics using explicit ordered intrinsics
           // (avoids tpc-clang lowering `!(v > q)` to ordered `cmp_leq.f32`):
           //   left  : stop (hi=mid) iff v >= q; otherwise (including any NaN) lo=mid+1.
           //   right : stop (hi=mid) iff v >  q; otherwise (including any NaN) lo=mid+1.

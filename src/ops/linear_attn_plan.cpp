@@ -171,7 +171,7 @@ DeltaRulePlan DeltaRulePlan::plan(const DeltaRuleConfig& cfg,
   if (cfg.decay_mode != DeltaDecayMode::Scalar) {
     throw std::invalid_argument(
         "DeltaRulePlan: WY chunked prefill supports DeltaDecayMode::Scalar only "
-        "(use delta_rule_recurrent for PerKey KDA)");
+        "(use delta_rule_recurrent for PerKey decay)");
   }
   if (cfg.num_k_heads == 0u || cfg.num_v_heads == 0u ||
       (cfg.num_v_heads % cfg.num_k_heads) != 0u) {

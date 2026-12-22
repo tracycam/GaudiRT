@@ -12,8 +12,8 @@ namespace gaudirt::ops {
 inline constexpr uint32_t kDeltaWyChunkSize = 64u;
 
 enum class DeltaDecayMode : uint8_t {
-  Scalar = 0,  // GDN: log_decay [num_tokens, num_v_heads] FP32 (uniform decay across K)
-  PerKey = 1,  // KDA: log_decay [num_tokens, num_v_heads, head_k_dim] FP32 (per-K decay)
+  Scalar = 0,  // Scalar decay: log_decay [num_tokens, num_v_heads] FP32 (uniform decay across K)
+  PerKey = 1,  // Per-key decay: log_decay [num_tokens, num_v_heads, head_k_dim] FP32 (per-K decay)
 };
 
 struct DeltaRuleConfig {

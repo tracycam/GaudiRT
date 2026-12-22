@@ -18,4 +18,4 @@
 
 Gaudi2 HL-225 单卡无插桩回放，128K 取 512 项，FP32 从 21698 µs 降至约 169 µs，BF16 从 21631 µs 降至 163 µs。相同 16387 列数据的升序和降序在 270336 B 及零 SRAM 两个计划下值与下标完全一致。128K int64 arange 从 5080 µs 降至 8.17 µs。汇编未发现 lookup 或额外溢出标记，归并显式使用 VLM。
 
-[主机回归](../tests/test_00_ops_host_unit.cpp) 覆盖工作区、地址布局和发射数。Debug UBSan 5 项通过。配套 torch-gaudirt 的索引测试 37 项通过，覆盖第 1018 次发射之后的归并、非对齐重绑定与 BF16 尾行。仓外设备回归收据 SHA256 为 `05acfab7050758edd755c0be87618071da16a5e9f33096ab0e976f8c03b6211f`，零工作区对拍 SHA256 为 `8b8660cba21ea6f3e9027a30b7e01091243a7e3e44f44a32b6fa8b78d307a055`。
+[主机回归](../tests/test_00_ops_host_unit.cpp) 覆盖工作区、地址布局和发射数。Debug UBSan 5 项通过。配套 L3 C-ABI 绑定层的索引测试 37 项通过，覆盖第 1018 次发射之后的归并、非对齐重绑定与 BF16 尾行。仓外设备回归收据 SHA256 为 `05acfab7050758edd755c0be87618071da16a5e9f33096ab0e976f8c03b6211f`，零工作区对拍 SHA256 为 `8b8660cba21ea6f3e9027a30b7e01091243a7e3e44f44a32b6fa8b78d307a055`。

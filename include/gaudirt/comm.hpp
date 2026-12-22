@@ -76,7 +76,7 @@ struct CommStats {
 };
 
 // Direct bare-metal multi-card Gaudi2 collective communicator integrated with
-// Stream, Event, and GraphExec (zero Synapse, zero HCL, zero compile-time RDMA deps).
+// Stream, Event, and GraphExec (bare-metal, zero legacy collective stack, zero compile-time RDMA deps).
 //
 // Stage 3 Round 2 scope:
 //   - Same-node direct full-mesh HLS2 scale-up for any world_size in [2, 8]

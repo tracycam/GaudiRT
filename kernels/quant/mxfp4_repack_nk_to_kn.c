@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 24-core 0-LUT pure on-device OCP MXFP4 weight repacking (NK -> canonical KN):
-//   src : {K/2, N, B} UINT8  (PyTorch [B, N, K/2], lo=even k, hi=odd k)
-//   dst : {N/2, K, B} UINT8  (PyTorch [B, K, N/2], lo=even n, hi=odd n)
+//   src : {K/2, N, B} UINT8  (row-major [B, N, K/2], lo=even k, hi=odd k)
+//   dst : {N/2, K, B} UINT8  (row-major [B, K, N/2], lo=even n, hi=odd n)
 // Index space: {ceil((N/2) / 256), ceil((K/2) / 64), B}.
 // Uses 32 KiB VLM (tile_even[64] + tile_odd[64]) to perform fused 2x2 nibble transpose
 // and 256B-aligned output cacheline stores with zero D2H/H2D round-trips.

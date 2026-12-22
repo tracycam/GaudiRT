@@ -5,7 +5,7 @@
 //     writes logits_out, and optionally computes per-part (max_val, bitcast_f32(global_idx))
 //     with exact Philox4x32-10 Gumbel-max when temperature[row] != 0 (skipping Philox
 //     completely when temperature[row] == 0 or sample_enabled == 0).
-//     Matches PyTorch/Triton lowest-NaN and lowest-index tie-breaking bit-for-bit.
+//     Preserves deterministic lowest-NaN and lowest-index tie-breaking bit-for-bit.
 //     Index space: {parts, rows, 1, 1, 1}.
 //   PG_MODE == 1 : finish kernel (sampling/philox_gumbel_finish.o)
 //     Reduces [world * rows, parts * 2] FP32 partials -> [rows] INT64 (2 x INT32).

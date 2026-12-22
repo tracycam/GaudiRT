@@ -20,7 +20,7 @@
 
 GaudiRT talks directly to Gaudi2's **2×MME, 24×TPC, 5×EDMA, and 48 MiB on-chip SRAM** through `libhl-thunk.so` and `libscal.so` alone — with **zero `libSynapse.so`**, **zero `libhcl.so`**, **zero `libtorch`**, and **zero vendor headers** in the public API.
 
-Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the companion repos **[FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi)** and **[torch-gaudirt](https://github.com/tracycam/torch-gaudirt)** (Apache 2.0).
+Looking for external Python or framework bindings over the pure C11 ABI (`libgaudirt_c.so`)? See the companion L3 binding packages (Apache 2.0).
 
 ---
 
@@ -29,7 +29,7 @@ Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the 
 - **CUDA-like Eager, Batched Eager & Graph Capture**: Write normal sequential C++ on a `Stream` for immediate eager execution (`~4.3 µs`), wrap multi-op eager operators in `Stream::run_batched()` to coalesce dispatches via automatic Virtual SOBs, or capture the exact same code with `begin_capture()` / `end_capture()` for **`< 0.5 µs`** static replay and **`~1 µs`** hot-patched replay (`PatchSlot`) without recompiling.
 - **Bare-Metal Scale-Up RDMA & Fork-Join Overlap (`Comm`)**: Multi-card BF16/FP32 collectives (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`, `Broadcast`) directly over Gaudi2 NICs (`libibverbs` / `hbl_ib`, zero `libhcl.so`) with `Device`-owned ports, per-`Comm` ordering, and single-graph compute/communication Fork-Join overlap.
 - **Explicit 48 MiB On-Chip SRAM & Auto-Sync**: Allocate on-chip SRAM explicitly with `SramArena` (fail-fast OOM, no silent HBM spills). `Graph::compile()` tracks read/write intervals and emits minimal hardware Virtual SOBs automatically across **5×EDMA ↔ 2×MME ↔ 24×TPC**.
-- **Full LLM Serving Operator Suite (`libgaudirt_ops.so`)**: Multi-geometry BF16/FP16/FP8 GEMM & strided 3D BMM, SRAM FlashAttention & Paged Attention (up to 16K), BF16 / Block-FP8 / **OCP MXFP4** MoE blocks, true in-place Causal Conv1d, and **Gated DeltaNet / KDA** Linear Attention.
+- **Full Operator Suite (`libgaudirt_ops.so`)**: Multi-geometry BF16/FP16/FP8 GEMM & strided 3D BMM, SRAM FlashAttention & Paged Attention (up to 16K), BF16 / Block-FP8 / **OCP MXFP4** MoE blocks, true in-place Causal Conv1d, and **Scalar / Per-Key DeltaRule** Linear Attention.
 - **In-House Zero-Clang VLIW JIT (`Gaudi2VliwAsm`)**: Compiles fused pointwise and row-reduction DAGs directly to compressed 128-bit Gaudi2 VLIW machine code in-process — **`~0.1 ms` emit (`1–2 ms` cold load, 70–140× faster than `tpc-clang`)** and **1.36–2.90× faster on silicon** than `tpc-clang -O2`.
 
 ---
@@ -38,10 +38,10 @@ Looking for Python bindings, Paged Attention, or PyTorch `PrivateUse1`? See the 
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│ L3  Python / Frameworks (separate repos)                             │
-│     • FlashInferGaudi (C11 ABI + zero-dep Python ctypes, Apache-2.0) │
-│     • torch-gaudirt (PrivateUse1 'gaudi' peer sharing libgaudirt_c)  │
-│     • sglang-gaudirt (out-of-tree SGLang 1.0+ platform plugin)       │
+│ L3  External Python / Framework Bindings (separate repos)            │
+│     • Pure C11 ABI (`libgaudirt_c.so`, zero framework deps)          │
+│     • Shared native execution context & stream ownership             │
+│     • Out-of-tree serving engine platform plugins                    │
 ├──────────────────────────────────────────────────────────────────────┤
 │ L2  libgaudirt_ops.so — Programmable LLM Ops & Direct VLIW Codegen   │
 │     • Gaudi2VliwAsm: 4-layer zero-clang VLIW assembler + DAG JIT     │
@@ -90,7 +90,7 @@ All numbers below are measured on single-card Gaudi2 (HL-225) silicon in Release
 | **SRAM FlashAttention** | 16K causal (`512×512`, `35.1 MiB` SRAM, 3 graphs) | **39.95 ms** (`27.5 TFLOPS`) |
 | **OCP MXFP4 MoE Block** | `H=2048, I=768, E=128, top_k=8` (`306 MiB` weights, -73.4% vs BF16) | `T=512`: **1.18 ms** (`0` HBM scratch) · `T=4096`: **4.59 ms** (`67.9 TFLOPS`) natural / **5.29 ms** skewed · `T=8192`: **8.70 ms** (`71.6 TFLOPS`) |
 | **Gated DeltaNet WY Prefill** | `H=16/32, D=128`, `41.25 MiB` SRAM (`C=64`) | `T=512`: **652 µs** · `T=4096`: **4.92 ms** (`0.83 Mtok/s`) |
-| **DeltaRule Decode (GDN/KDA)** | `H=16/32, D=128`, FP32 / BF16 state | `B=1`: **23.0 µs** · `B=64`: **414–428 µs** (`628 GB/s`) |
+| **DeltaRule Decode (Scalar/PerKey)** | `H=16/32, D=128`, FP32 / BF16 state | `B=1`: **23.0 µs** · `B=64`: **414–428 µs** (`628 GB/s`) |
 | **Real Layer 0 (`GatedDeltaNet`)** | `H=2560, H_k=16, H_v=48, D=128` via [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) | Prefill `T=512`: **1.58 ms** (1 graph) · Decode `T=1`: **84.2 µs** steady-state (`6.0×` vs eager) |
 | **>4 GiB Quantized Row Gather** | `48 GiB` FP8+UE8M0 THP Host PMMU (`201M × 256`, 1 graph) | `N=8`: **`5.37 µs`** · `N=64`: **`7.22 µs`** · `N=4096`: **`99.0 µs`** (`10.92 GB/s` random PCIe, `0` errors) |
 
@@ -205,15 +205,13 @@ ctest --test-dir build --output-on-failure
 | [kernels/](kernels/) | 89 curated 0-SFU-LUT Gaudi2 TPC-C AOT kernels (Attention, MoE BF16/FP8/MXFP4, Conv1d, DeltaRule, >4 GiB Gather, Norm, Sampling) |
 | [docs/DESIGN.md](docs/DESIGN.md) | Full 4-layer architecture, contracts, staged roadmap, and complete silicon verification ledger |
 | [docs/gaudi2-pitfalls.md](docs/gaudi2-pitfalls.md) | **37 hardware-verified Gaudi2 silicon & firmware pitfalls** (MME EU banks, Virtual SOBs, FP8/MXFP4, VLIW ISA hazards, Scale-Up RDMA & per-QP DB FIFOs, Static-CQ predicates, 4 GiB CQ_PTR_LO, MME DISPATCH_BARRIER & Host PMMU hugepages) |
-| [FlashInferGaudi](https://github.com/tracycam/FlashInferGaudi) | Companion L3 C11 ABI + zero-dep Python package (Paged Attention, `GaudiGraph`, real-weight Layer 0) |
-| [torch-gaudirt](https://github.com/tracycam/torch-gaudirt) | Companion PyTorch `PrivateUse1` (`torch.gaudi`) backend & `ProcessGroupGaudi` over `libgaudirt_c.so` |
-| [sglang-gaudirt](https://github.com/tracycam/sglang-gaudirt) | Out-of-tree upstream SGLang 1.0+ hardware platform plugin (TP=1/2/4, FP8/BF16, ViT, Speculative, Radix Cache) |
+| [include/gaudirt/c_api.h](include/gaudirt/c_api.h) | Pure C11 ABI (`libgaudirt_c.so`) shared by external L3 bindings |
 
 ---
 
 ## Roadmap
 
-- **Done**: L0 Bare-Metal Runtime & Auto-SOB Graph Engine (`Stream::run_batched`, Fork-Join overlap) · L1 Multi-Geometry MME, 5×EDMA & Bare-Metal Scale-Up RDMA (`Comm`, zero `libhcl.so`) · L2 FlashAttention / PagedAttention, BF16/FP8/MXFP4 MoE, Causal Conv1d & DeltaRule/WY · 4-Layer Zero-Clang `Gaudi2VliwAsm` · L3 [`FlashInferGaudi`](https://github.com/tracycam/FlashInferGaudi), [`torch-gaudirt`](https://github.com/tracycam/torch-gaudirt) (`PrivateUse1`), and [`sglang-gaudirt`](https://github.com/tracycam/sglang-gaudirt).
+- **Done**: L0 Bare-Metal Runtime & Auto-SOB Graph Engine (`Stream::run_batched`, Fork-Join overlap) · L1 Multi-Geometry MME, 5×EDMA & Bare-Metal Scale-Up RDMA (`Comm`, zero `libhcl.so`) · L2 FlashAttention / PagedAttention, BF16/FP8/MXFP4 MoE, Causal Conv1d & DeltaRule/WY · 4-Layer Zero-Clang `Gaudi2VliwAsm` · L3 pure C11 ABI (`libgaudirt_c.so`).
 - **Next**: Scale-Out multi-node RDMA & EP AllToAll overlap · expanded `Gaudi2VliwAsm` coverage (multi-pass reductions & fused quantization epilogues) · cross-repo ABI versioning and release packaging.
 - **Archive**: Legacy Synapse / HCL / FX v1.2 is preserved at git tag `archive/v1.2-synapse`.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// One vocabulary pass, retaining PyTorch's first-NaN and first-tie behavior.
+// One vocabulary pass, retaining first-NaN and first-tie behavior.
 void main(tensor input, tensor maxima, tensor indices, tensor nan_indices,
           int width, int blocks_per_part) {
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
