@@ -961,4 +961,486 @@ std::vector<uint8_t> emit_dynamic_kv_pred_lines_vliw() {
   return p.finalize(/*enable_compress=*/true);
 }
 
+std::vector<uint8_t> emit_arange_vliw(bool is_i64) {
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = out {words} INT32. SRFs: S0=start_lo, S1=step_lo, S2=start_hi, S3=step_hi.
+  constexpr SReg kSStartLo{0}, kSStepLo{1}, kSStartHi{2}, kSStepHi{3};
+  constexpr IReg kIEnd{2}, kIOut{3};
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.set_indx_imm(kIOut, 0x1fu, 0u);
+
+  constexpr VReg kVLanes{0};
+  p.v_read_lane_id_32(kVLanes);
+
+  if (!is_i64) {
+    constexpr VReg kVI{1}, kVOut{4};
+    constexpr DReg kDProd{2};
+    const LoopHandle blk_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+    p.s_shl_i32_imm(kSTmp0, kLoopS0, 6u);
+    p.set_indx(kIOut, 0x01u, kSTmp0);
+    p.v_add_i32_s(kVI, kVLanes, kSTmp0);
+    p.v_mul_u32_d_s(kDProd, kVI, kSStepLo);
+    p.v_add_i32_s(kVOut, kDProd.lo(), kSStartLo);
+    p.st_tnsr(0u, kIOut, kVOut);
+    p.loop_end(blk_loop);
+  } else {
+    // Adjacent lanes (2k, 2k+1) emit little-endian (lo32, hi32) of element i = (lanes + word) >> 1.
+    constexpr VReg kVOdd{1}, kVZero{6}, kVOne{7}, kVI{8}, kVLo{9}, kVCarry{10}, kVHi{11}, kVOut{12};
+    constexpr DReg kDProd0{2}, kDProd1{4};
+    p.v_and_u32_imm(kVOdd, kVLanes, 1u);
+    p.mov_vi(kVZero, 0u, OpType::U32);
+    p.mov_vi(kVOne, 1u, OpType::U32);
+
+    const LoopHandle blk_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+    p.s_shl_i32_imm(kSTmp0, kLoopS0, 6u);
+    p.set_indx(kIOut, 0x01u, kSTmp0);
+    p.v_add_i32_s(kVI, kVLanes, kSTmp0);
+    p.v_shr_u32_imm(kVI, kVI, 1u);
+    // Exact 64-bit unsigned product (mod 2^64 == signed product for all 64-bit strides).
+    p.v_mul_u32_d_s(kDProd0, kVI, kSStepLo);
+    p.v_mul_u32_d_s(kDProd1, kVI, kSStepHi);
+    p.v_add_i32_s(kVLo, kDProd0.lo(), kSStartLo);
+    p.v_sel_s(VpuOp::SelLess, OpType::U32, kVCarry, kVLo, kSStartLo, kVOne, kVZero);
+    p.v_add_i32(kVHi, kDProd0.hi(), kDProd1.lo());
+    p.v_add_i32_s(kVHi, kVHi, kSStartHi);
+    p.v_add_i32(kVHi, kVHi, kVCarry);
+    p.v_sel_bi(VpuOp::SelEq, OpType::U32, kVOut, kVOdd, 0u, kVLo, kVHi);
+    p.st_tnsr(0u, kIOut, kVOut);
+    p.loop_end(blk_loop);
+  }
+
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
+std::vector<uint8_t> emit_index_cast_vliw(bool widen) {
+  VliwProgram p;
+  VrfPool pool;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = src {in_words} INT32, T1 = dst {out_words} INT32.
+  constexpr IReg kIEnd{2}, kIP{3}, kIQ{4}, kIR{5};
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.set_indx_imm(kIP, 0x1fu, 0u);
+  p.set_indx_imm(kIQ, 0x1fu, 0u);
+  p.set_indx_imm(kIR, 0x1fu, 0u);
+
+  const VReg v_lanes = pool.alloc_pinned();
+  const VReg v_shuf = pool.alloc_pinned();
+  const VReg v_sel_a = pool.alloc_pinned();
+  const VReg v_sel_b = widen ? pool.alloc_pinned() : VReg{0};
+  p.v_read_lane_id_32(v_lanes);
+
+  {
+    const DReg d_tmp = pool.alloc_temp_pair();
+    const VReg v_t = pool.alloc_temp();
+    if (widen) {
+      // dup = (128 + ((lanes & 15) >> 1)) * 0x01010101
+      p.v_and_u32_imm(v_t, v_lanes, 15u);
+      p.v_shr_u32_imm(v_t, v_t, 1u);
+      p.v_add_u32_imm(v_t, v_t, 128u);
+      p.v_mul_i32_d_imm(d_tmp, v_t, 0x01010101u);
+      p.mov_vv(v_shuf, d_tmp.lo());
+      p.v_and_u32_imm(v_sel_a, v_lanes, 16u);
+      p.v_and_u32_imm(v_sel_b, v_lanes, 1u);
+    } else {
+      // even = (128 + ((lanes & 3) << 1)) * 0x01010101
+      p.v_and_u32_imm(v_t, v_lanes, 3u);
+      p.v_shl_i32_imm(v_t, v_t, 1u);
+      p.v_add_u32_imm(v_t, v_t, 128u);
+      p.v_mul_i32_d_imm(d_tmp, v_t, 0x01010101u);
+      p.mov_vv(v_shuf, d_tmp.lo());
+      p.v_and_u32_imm(v_sel_a, v_lanes, 4u);
+    }
+    pool.free(v_t);
+    pool.free_pair(d_tmp);
+  }
+
+  const LoopHandle t_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+  p.s_shl_i32_imm(kSTmp0, kLoopS0, 6u);   // 64 * t
+  p.s_shl_i32_imm(kSTmp1, kLoopS0, 7u);   // 128 * t
+  p.s_add_i32_imm(kSTmp2, kSTmp1, 64);    // 128 * t + 64
+  p.set_indx(kIP, 0x01u, kSTmp0);
+  p.set_indx(kIQ, 0x01u, kSTmp1);
+  p.set_indx(kIR, 0x01u, kSTmp2);
+
+  VliwBlock blk;
+  const VId shuf = blk.bind_vreg(v_shuf);
+  const VId sel_a = blk.bind_vreg(v_sel_a);
+  if (widen) {
+    const VId sel_b = blk.bind_vreg(v_sel_b);
+    const VId v = blk.ld_tnsr(0u, kIP);
+    const VId a = blk.v_mov_dg_all(v, 0, 0, 1, 1, 3, 3, 3, 3);
+    const VId b = blk.v_mov_dg_all(v, 2, 2, 3, 3, 3, 3, 3, 3);
+    auto emit_extend = [&](VId pairs) -> VId {
+      const VId sw = blk.v_mov_g(pairs, 0x3u, 0xfu);
+      const VId src = blk.v_sel_bi(VpuOp::SelEq, OpType::U32, sel_a, 0u, pairs, sw);
+      const VId lo = blk.v_shuffle_f32(src, shuf);
+      const VId sign_bit = blk.v_shr_u32_imm(lo, 31u);
+      const VId hi = blk.v_sub_i32(blk.v_const_u32(0u, OpType::I32), sign_bit);
+      return blk.v_sel_bi(VpuOp::SelEq, OpType::U32, sel_b, 0u, lo, hi);
+    };
+    blk.st_tnsr(1u, kIQ, emit_extend(a));
+    blk.st_tnsr(1u, kIR, emit_extend(b));
+  } else {
+    auto emit_low_words = [&](IReg coord) -> VId {
+      const VId x = blk.ld_tnsr(0u, coord);
+      const VId sw = blk.v_mov_g(x, 0x3u, 0xfu);
+      const VId lo = blk.v_shuffle_f32(x, shuf);
+      const VId hi = blk.v_shuffle_f32(sw, shuf);
+      return blk.v_sel_bi(VpuOp::SelEq, OpType::U32, sel_a, 0u, lo, hi);
+    };
+    const VId a = emit_low_words(kIQ);
+    const VId b = emit_low_words(kIR);
+    VId v = blk.v_mov_dg_all(a, 0, 2, 0, 0, 1, 1, 0, 0);
+    v = blk.v_mov_dg_all(a, 1, 3, 0, 0, 2, 2, 0, 0, 0xffffffffu, vpu_sw::kMovDgAll, v);
+    v = blk.v_mov_dg_all(b, 0, 0, 0, 2, 0, 0, 1, 1, 0xffffffffu, vpu_sw::kMovDgAll, v);
+    v = blk.v_mov_dg_all(b, 0, 0, 1, 3, 0, 0, 2, 2, 0xffffffffu, vpu_sw::kMovDgAll, v);
+    blk.st_tnsr(1u, kIP, v);
+  }
+  blk.emit_to(p, pool);
+  p.loop_end(t_loop);
+
+  pool.check_no_temp_leaks();
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
+std::vector<uint8_t> emit_bcast_row_u64_vliw(bool packed, uint32_t shift_2c) {
+  if (packed && (shift_2c < 2u || shift_2c > 5u)) {
+    throw std::invalid_argument("Gaudi2VliwAsm: bcast_row_u64 packed shift_2c must be in [2, 5]");
+  }
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = src {2 * R} INT32, T1 = dst INT32. SRFs: S0 = R, S1 = C.
+  constexpr SReg kSR{0}, kSC{1};
+  constexpr IReg kIEnd{2}, kISrc{3}, kIDst{4};
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.set_indx_imm(kISrc, 0x1fu, 0u);
+  p.set_indx_imm(kIDst, 0x1fu, 0u);
+
+  constexpr VReg kVLanes{0}, kVOdd{1}, kVLo{2}, kVHi{3}, kVPair{4}, kVGrp{5}, kVOut{6};
+  p.v_read_lane_id_32(kVLanes);
+  p.v_and_u32_imm(kVOdd, kVLanes, 1u);
+
+  if (packed) {
+    const uint32_t p_shift = 6u - shift_2c;
+    const int32_t P = static_cast<int32_t>(1u << p_shift);
+    p.v_shr_u32_imm(kVGrp, kVLanes, shift_2c);
+    // num_chunks = (R + P - 1) >> p_shift
+    p.s_add_i32_imm(kSTmp0, kSR, P - 1);
+    p.s_shr_i32_imm(kSTmp0, kSTmp0, p_shift);
+    p.s_min_i32(kSREnd, kSREnd, kSTmp0);
+
+    const LoopHandle ch_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+    p.s_shl_i32_imm(kSCBegin, kLoopS0, p_shift);  // r0 = ch * P
+    p.s_sub_i32(kSCEnd, kSR, kSCBegin);           // R - r0
+    p.s_min_i32_imm(kSCEnd, kSCEnd, P);           // lim = min(P, R - r0)
+    p.mov_vi(kVOut, 0u, OpType::U32);
+    {
+      const LoopHandle p_loop = p.loop_begin_iri(0, kSCEnd, 1, LoopCmp::Lt);
+      // Capture kLoopS1 at loop entry: reading HW loop counter %S33 in the loop tail
+      // sees the pre-incremented next-iteration value on Gaudi2.
+      p.s_mov_i32(kSTmp2, kLoopS1);
+      p.s_add_i32(kSTmp0, kSCBegin, kLoopS1);
+      p.s_shl_i32_imm(kSTmp0, kSTmp0, 1u);
+      p.s_add_i32_imm(kSTmp1, kSTmp0, 1);
+      p.set_indx(kISrc, 0x01u, kSTmp0);
+      p.gen_addr(AdReg{0}, 0u, kISrc);
+      p.set_indx(kISrc, 0x01u, kSTmp1);
+      p.gen_addr(AdReg{1}, 0u, kISrc);
+      p.ld_g(kSTmp0, AdReg{0});
+      p.ld_g(kSTmp1, AdReg{1});
+      p.mov_vs(kVLo, kSTmp0, OpType::U32);
+      p.mov_vs(kVHi, kSTmp1, OpType::U32);
+      p.v_sel_bi(VpuOp::SelEq, OpType::U32, kVPair, kVOdd, 0u, kVLo, kVHi);
+      p.v_sel_s(VpuOp::SelEq, OpType::U32, kVOut, kVGrp, kSTmp2, kVPair, kVOut);
+      p.loop_end(p_loop);
+    }
+    p.s_shl_i32_imm(kSTmp0, kLoopS0, 6u);
+    p.set_indx(kIDst, 0x01u, kSTmp0);
+    p.st_tnsr(1u, kIDst, kVOut);
+    p.loop_end(ch_loop);
+  } else {
+    p.s_min_i32(kSREnd, kSREnd, kSR);
+    p.s_shl_i32_imm(kSCols, kSC, 1u);  // row_words = C << 1
+
+    const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+    p.s_shl_i32_imm(kSTmp0, kLoopS0, 1u);
+    p.s_add_i32_imm(kSTmp1, kSTmp0, 1);
+    p.set_indx(kISrc, 0x01u, kSTmp0);
+    p.gen_addr(AdReg{0}, 0u, kISrc);
+    p.set_indx(kISrc, 0x01u, kSTmp1);
+    p.gen_addr(AdReg{1}, 0u, kISrc);
+    p.ld_g(kSTmp0, AdReg{0});
+    p.ld_g(kSTmp1, AdReg{1});
+    p.mov_vs(kVLo, kSTmp0, OpType::U32);
+    p.mov_vs(kVHi, kSTmp1, OpType::U32);
+    p.v_sel_bi(VpuOp::SelEq, OpType::U32, kVPair, kVOdd, 0u, kVLo, kVHi);
+    p.set_indx(kIDst, 0x02u, kLoopS0);
+    {
+      const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 64, LoopCmp::Lt);
+      p.set_indx(kIDst, 0x01u, kLoopS1);
+      p.st_tnsr(1u, kIDst, kVPair);
+      p.loop_end(col_loop);
+    }
+    p.loop_end(row_loop);
+  }
+
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
+std::vector<uint8_t> emit_moe_cast_bf16_to_f32_ovf_vliw() {
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = x_bf16 {H, T} BF16, T1 = ovf_group_meta {64, G} INT32, T2 = x_dst {H, T} FP32.
+  constexpr IReg kIEnd{2}, kISrc{3}, kIDst0{4}, kIDst1{5};
+  p.set_indx_imm(kISrc, 0x1fu, 0u);
+  p.set_indx_imm(kISrc, 0x01u, 63u);
+  p.gen_addr(AdReg{0}, 1u, kISrc);
+  p.ld_g(kSTmp0, AdReg{0});
+  p.s_mov_i32_imm(kSZero, 0u);
+  const Label lbl_done = p.create_label();
+  p.s_cmp_less_i32(kSpA, kSZero, kSTmp0);
+  p.jmpr(lbl_done, Pred::sp(kSpA, /*invert=*/true));  // exit when ovf_groups <= 0
+
+  p.ld_mmio(kSCols, tensor_dim_mmio_addr(0u, 0u));
+  p.ld_mmio(kSRows, tensor_dim_mmio_addr(0u, 1u));
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.s_min_i32(kSREnd, kSREnd, kSRows);
+
+  p.set_indx_imm(kISrc, 0x1fu, 0u);
+  p.set_indx_imm(kIDst0, 0x1fu, 0u);
+  p.set_indx_imm(kIDst1, 0x1fu, 0u);
+
+  constexpr VReg kVIn{0};
+  constexpr DReg kDOut{2};
+  const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+  p.set_indx(kISrc, 0x02u, kLoopS0);
+  p.set_indx(kIDst0, 0x02u, kLoopS0);
+  p.set_indx(kIDst1, 0x02u, kLoopS0);
+  {
+    const LoopHandle col_loop = p.loop_begin_iri(0, kSCols, 128, LoopCmp::Lt);
+    p.set_indx(kISrc, 0x01u, kLoopS1);
+    p.set_indx(kIDst0, 0x01u, kLoopS1);
+    p.s_add_i32_imm(kSTmp1, kLoopS1, 64);
+    p.set_indx(kIDst1, 0x01u, kSTmp1);
+    p.s_cmp_less_i32(kSpA, kSTmp1, kSCols);
+    p.ld_tnsr(kVIn, 0u, kISrc, ld_sw::kUnpack);
+    p.v_convert_bf16_to_f32_all(kDOut, kVIn);
+    p.st_tnsr(2u, kIDst0, kDOut.lo(), st_sw::kNone);
+    p.st_tnsr(2u, kIDst1, kDOut.hi(), st_sw::kNone, Pred::sp(kSpA));
+    p.loop_end(col_loop);
+  }
+  p.loop_end(row_loop);
+
+  p.bind(lbl_done);
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
+std::vector<uint8_t> emit_sram_pack_tile_bf16_vliw(uint32_t d_mode, bool src_is_nhd) {
+  if (d_mode > 2u) {
+    throw std::invalid_argument("Gaudi2VliwAsm: sram_pack_tile_bf16 d_mode must be 0, 1, or 2");
+  }
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0 = src (HND {D,S,H} or NHD {D,H,S}) BF16, T1 = dst {D, pad_len, cur_H} BF16.
+  // SRFs: S0 = seq_start, S1 = valid_len, S2 = head_offset.
+  constexpr SReg kSSeqStart{0}, kSValidLen{1}, kSHeadOff{2};
+  constexpr SReg kSTCopyEnd{14}, kSTZeroBeg{13}, kSHs{12}, kSSeq{11};
+  constexpr IReg kIEnd{2}, kISrc0{3}, kIDst0{4}, kISrc1{5}, kIDst1{6};
+
+  if (d_mode == 2u) {
+    p.ld_mmio(kSCols, tensor_dim_mmio_addr(1u, 0u));  // d
+  }
+  p.ld_mmio(kSBound, tensor_dim_mmio_addr(1u, 1u));   // pad_len
+  p.ld_mmio(kSRows, tensor_dim_mmio_addr(1u, 2u));    // heads
+
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSCBegin, kIrfOffset, 0u);  // t_beg
+  p.s_mov_irf_dim(kSCEnd, kIEnd, 0u);         // t_end
+  p.s_min_i32(kSCEnd, kSCEnd, kSBound);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 1u);  // h_beg
+  p.s_mov_irf_dim(kSREnd, kIEnd, 1u);         // h_end
+  p.s_min_i32(kSREnd, kSREnd, kSRows);
+
+  // Split [t_beg, t_end) into branchless copy [t_beg, min(t_end, valid_len))
+  // and zero-pad [max(t_beg, valid_len), t_end).
+  p.s_min_i32(kSTCopyEnd, kSCEnd, kSValidLen);
+  p.s_max_i32(kSTZeroBeg, kSCBegin, kSValidLen);
+
+  p.set_indx_imm(kISrc0, 0x1fu, 0u);
+  p.set_indx_imm(kIDst0, 0x1fu, 0u);
+  if (d_mode == 1u) {
+    p.set_indx_imm(kISrc1, 0x1fu, 0u);
+    p.set_indx_imm(kIDst1, 0x1fu, 0u);
+    p.set_indx_imm(kISrc1, 0x01u, 128u);
+    p.set_indx_imm(kIDst1, 0x01u, 128u);
+  }
+
+  constexpr VReg kVZero{0}, kV0{1}, kV1{2};
+  p.mov_vi(kVZero, 0u, OpType::I32);
+
+  const uint8_t head_mask = src_is_nhd ? 0x02u : 0x04u;
+  const uint8_t seq_mask = src_is_nhd ? 0x04u : 0x02u;
+
+  const LoopHandle h_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+  p.s_add_i32(kSHs, kSHeadOff, kLoopS0);
+  p.set_indx(kIDst0, 0x04u, kLoopS0);
+  p.set_indx(kISrc0, head_mask, kSHs);
+  if (d_mode == 1u) {
+    p.set_indx(kIDst1, 0x04u, kLoopS0);
+    p.set_indx(kISrc1, head_mask, kSHs);
+  }
+
+  if (d_mode == 0u) {
+    {
+      const LoopHandle t_copy = p.loop_begin_rri(kSCBegin, kSTCopyEnd, 1, LoopCmp::Lt);
+      p.s_add_i32(kSSeq, kSSeqStart, kLoopS1);
+      p.set_indx(kISrc0, seq_mask, kSSeq);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      p.ld_tnsr(kV0, 0u, kISrc0);
+      p.st_tnsr(1u, kIDst0, kV0);
+      p.loop_end(t_copy);
+    }
+    {
+      const LoopHandle t_zero = p.loop_begin_rri(kSTZeroBeg, kSCEnd, 1, LoopCmp::Lt);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      p.st_tnsr(1u, kIDst0, kVZero);
+      p.loop_end(t_zero);
+    }
+  } else if (d_mode == 1u) {
+    {
+      const LoopHandle t_copy = p.loop_begin_rri(kSCBegin, kSTCopyEnd, 1, LoopCmp::Lt);
+      p.s_add_i32(kSSeq, kSSeqStart, kLoopS1);
+      p.set_indx(kISrc0, seq_mask, kSSeq);
+      p.set_indx(kISrc1, seq_mask, kSSeq);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      p.set_indx(kIDst1, 0x02u, kLoopS1);
+      p.ld_tnsr(kV0, 0u, kISrc0);
+      p.ld_tnsr(kV1, 0u, kISrc1);
+      p.st_tnsr(1u, kIDst0, kV0);
+      p.st_tnsr(1u, kIDst1, kV1);
+      p.loop_end(t_copy);
+    }
+    {
+      const LoopHandle t_zero = p.loop_begin_rri(kSTZeroBeg, kSCEnd, 1, LoopCmp::Lt);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      p.set_indx(kIDst1, 0x02u, kLoopS1);
+      p.st_tnsr(1u, kIDst0, kVZero);
+      p.st_tnsr(1u, kIDst1, kVZero);
+      p.loop_end(t_zero);
+    }
+  } else {
+    {
+      const LoopHandle t_copy = p.loop_begin_rri(kSCBegin, kSTCopyEnd, 1, LoopCmp::Lt);
+      p.s_add_i32(kSSeq, kSSeqStart, kLoopS1);
+      p.set_indx(kISrc0, seq_mask, kSSeq);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      {
+        const LoopHandle c_loop = p.loop_begin_iri(0, kSCols, 128, LoopCmp::Lt);
+        p.set_indx(kISrc0, 0x01u, kLoopS2);
+        p.set_indx(kIDst0, 0x01u, kLoopS2);
+        p.ld_tnsr(kV0, 0u, kISrc0);
+        p.st_tnsr(1u, kIDst0, kV0);
+        p.loop_end(c_loop);
+      }
+      p.loop_end(t_copy);
+    }
+    {
+      const LoopHandle t_zero = p.loop_begin_rri(kSTZeroBeg, kSCEnd, 1, LoopCmp::Lt);
+      p.set_indx(kIDst0, 0x02u, kLoopS1);
+      {
+        const LoopHandle c_loop = p.loop_begin_iri(0, kSCols, 128, LoopCmp::Lt);
+        p.set_indx(kIDst0, 0x01u, kLoopS2);
+        p.st_tnsr(1u, kIDst0, kVZero);
+        p.loop_end(c_loop);
+      }
+      p.loop_end(t_zero);
+    }
+  }
+
+  p.loop_end(h_loop);
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
+std::vector<uint8_t> emit_argmax_finish_i32_vliw(bool wide) {
+  VliwProgram p;
+  p.emit_prologue(kSTmp0);
+
+  // T0=maxima {1, parts, rows} FP32, T1=indices {1, parts, rows} INT32,
+  // T2=nan_indices {1, parts, rows} INT32, T3=result {wide?2:1, rows} INT32.
+  // S0 = parts.
+  constexpr SReg kSParts{0};
+  constexpr SReg kSMax{17}, kSNan{16}, kSIntMax{15}, kSVal{14}, kSCand{13}, kSNanCur{12};
+  constexpr IReg kIEnd{2}, kIAt{3}, kIOut{4};
+
+  p.ld_mmio(kSRows, tensor_dim_mmio_addr(3u, 1u));
+  p.s_add_irf(kIEnd, kIrfOffset, kIrfSize, 0x1fu);
+  p.s_mov_irf_dim(kSRStart, kIrfOffset, 0u);
+  p.s_mov_irf_dim(kSREnd, kIEnd, 0u);
+  p.s_min_i32(kSREnd, kSREnd, kSRows);
+
+  p.s_mov_i32_imm(kSZero, 0u);
+  p.s_mov_i32_imm(kSIntMax, 0x7fffffffu);
+  p.set_indx_imm(kIAt, 0x1fu, 0u);
+  p.set_indx_imm(kIOut, 0x1fu, 0u);
+
+  const LoopHandle row_loop = p.loop_begin_rri(kSRStart, kSREnd, 1, LoopCmp::Lt);
+  p.s_mov_i32_imm(kSMax, 0xff800000u);  // -inf
+  p.s_mov_i32(kSIdx, kSIntMax);
+  p.s_mov_i32(kSNan, kSIntMax);
+  p.set_indx(kIAt, 0x04u, kLoopS0);
+  {
+    const LoopHandle part_loop = p.loop_begin_iri(0, kSParts, 1, LoopCmp::Lt);
+    p.set_indx(kIAt, 0x02u, kLoopS1);
+    p.gen_addr(AdReg{0}, 0u, kIAt);
+    p.gen_addr(AdReg{1}, 1u, kIAt);
+    p.gen_addr(AdReg{2}, 2u, kIAt);
+    p.ld_g(kSVal, AdReg{0});
+    p.ld_g(kSCand, AdReg{1});
+    p.ld_g(kSNanCur, AdReg{2});
+    // Branchless exact update: (val > max) || (val == max && cand < idx)
+    p.s_cmp_grt_f32(kSpA, kSVal, kSMax);
+    p.s_cmp_eq_f32(kSpB, kSVal, kSMax);
+    p.s_cmp_less_i32(kSpB, kSCand, kSIdx, Pred::sp(kSpB));
+    p.s_mov_i32(kSMax, kSVal, Pred::sp(kSpA));
+    p.s_mov_i32(kSIdx, kSCand, Pred::sp(kSpA));
+    p.s_mov_i32(kSIdx, kSCand, Pred::sp(kSpB));
+    p.s_min_i32(kSNan, kSNan, kSNanCur);
+    p.loop_end(part_loop);
+  }
+  p.s_cmp_eq_i32(kSpA, kSNan, kSIntMax);
+  p.s_mov_i32(kSIdx, kSNan, Pred::sp(kSpA, /*invert=*/true));
+  p.set_indx_imm(kIOut, 0x01u, 0u);
+  p.set_indx(kIOut, 0x02u, kLoopS0);
+  p.gen_addr(AdReg{0}, 3u, kIOut);
+  p.st_g(AdReg{0}, kSIdx);
+  if (wide) {
+    p.set_indx_imm(kIOut, 0x01u, 1u);
+    p.gen_addr(AdReg{1}, 3u, kIOut);
+    p.st_g(AdReg{1}, kSZero);
+  }
+  p.loop_end(row_loop);
+
+  p.emit_epilogue();
+  return p.finalize(/*enable_compress=*/true);
+}
+
 }  // namespace gaudirt::ops::vliw

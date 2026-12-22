@@ -103,6 +103,8 @@ class VliwProgram {
   void s_cmp_less_i32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_cmp_geq_i32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_cmp_eq_i32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
+  void s_cmp_grt_f32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
+  void s_cmp_eq_f32(SpReg dst, SReg a, SReg b, Pred p = Pred::always());
   void s_add_irf(IReg dst, IReg a, IReg b, uint8_t mask = 0x1fu, Pred p = Pred::always());
   void s_mov_irf_dim(SReg dst, IReg src, uint8_t dim, Pred p = Pred::always());
   void s_convert_i32_to_f32(SReg dst, SReg src, Pred p = Pred::always());
@@ -164,6 +166,7 @@ class VliwProgram {
   void v_sub_i32(VReg dst, VReg a, VReg b, Pred p = Pred::always());
   void v_sub_i32_imm(VReg dst, VReg a, int32_t imm, Pred p = Pred::always());
   void v_mul_i32_d_imm(DReg dst, VReg a, uint32_t imm, Pred p = Pred::always());
+  void v_mul_u32_d_s(DReg dst, VReg a, SReg b, Pred p = Pred::always());
   void v_and_u32(VReg dst, VReg a, VReg b, Pred p = Pred::always());
   void v_and_u32_imm(VReg dst, VReg a, uint32_t imm, Pred p = Pred::always());
   void v_or_u32(VReg dst, VReg a, VReg b, Pred p = Pred::always());
@@ -275,7 +278,8 @@ class VliwProgram {
                   uint32_t v_lat = lat::kVpuAlu, bool partial = false,
                   const SReg* s_src = nullptr);
   void emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_list<VReg> vsrcs);
-  void emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat = lat::kVpuAlu);
+  void emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat = lat::kVpuAlu,
+                  const SReg* s_src = nullptr);
 
   uint32_t min_write_cycle(const RegState& r, uint32_t new_wb_lat, bool partial) const;
   void record_read(RegState& r, uint32_t c);

@@ -2,6 +2,7 @@
 #include "gaudirt/ops/ops.hpp"
 #include "moe_residual.hpp"
 #include "ops_internal.hpp"
+#include "vliw/indexing_vliw.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -994,7 +995,9 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
       // Emit hardware-predicated x backup BEFORE scatter_final writes `out` when Phase 3 VPU
       // uses FP32 x_buf (BF16 / unpruned BlockFP8). Skipped in QMAN hardware when any_ovf == 0!
       if (!is_mxfp4 && !prune_phase3) {
-        const TpcKernel& k_cast_ovf = cache.load_aot("moe/moe_cast_bf16_to_f32_ovf");
+        const TpcKernel& k_cast_ovf = cache.compile_or_get_vliw(
+            "moe_cast_bf16_to_f32_ovf_v1",
+            []() { return vliw::emit_moe_cast_bf16_to_f32_ovf_vliw(); });
         TpcLaunchParams lp_c = make_row_launch(T);
         lp_c.predicate = pred_ovf;
         stream.tpc(k_cast_ovf,

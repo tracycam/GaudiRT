@@ -759,17 +759,20 @@ void VliwProgram::emit_vpu_mac(const VpuSlot& sl, VReg acc, std::initializer_lis
   note_loop_write_v(acc.idx, c, c + lat::kVpuFma);
 }
 
-void VliwProgram::emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat) {
+void VliwProgram::emit_vpu_d(const VpuSlot& sl, DReg dst, VReg src, uint32_t v_lat,
+                             const SReg* s_src) {
   const Pred p = sl.pred;
   uint32_t min_c = std::max({vreg_[src.idx].ready_main, pred_read_ready(p),
                              min_write_cycle(vreg_[dst.lo().idx], v_lat, false),
                              min_write_cycle(vreg_[dst.hi().idx], v_lat, false)});
+  if (s_src) min_c = std::max(min_c, sreg_[s_src->idx].ready_main);
   if (!p.is_always()) {
     min_c = std::max({min_c, vreg_[dst.lo().idx].ready_main, vreg_[dst.hi().idx].ready_main});
   }
   const uint32_t c = find_slot_cycle(SlotKind::Vpu, min_c, sl.has_imm, sl.imm, p, false);
   place_vpu(c, sl);
   record_read(vreg_[src.idx], c); note_loop_read_v(src.idx, c);
+  if (s_src) { record_read(sreg_[s_src->idx], c); note_loop_read_s(s_src->idx, c); }
   if (!p.is_always()) {
     record_read(vreg_[dst.lo().idx], c); note_loop_read_v(dst.lo().idx, c);
     record_read(vreg_[dst.hi().idx], c); note_loop_read_v(dst.hi().idx, c);
@@ -844,6 +847,12 @@ void VliwProgram::s_cmp_geq_i32(SpReg dst, SReg a, SReg b, Pred p) {
 }
 void VliwProgram::s_cmp_eq_i32(SpReg dst, SReg a, SReg b, Pred p) {
   emit_spu_cmp(make::spu_cmp(SpuOp::CmpEq, OpType::I32, dst, a, b, p), dst, a, b);
+}
+void VliwProgram::s_cmp_grt_f32(SpReg dst, SReg a, SReg b, Pred p) {
+  emit_spu_cmp(make::spu_cmp(SpuOp::CmpGrt, OpType::F32, dst, a, b, p), dst, a, b);
+}
+void VliwProgram::s_cmp_eq_f32(SpReg dst, SReg a, SReg b, Pred p) {
+  emit_spu_cmp(make::spu_cmp(SpuOp::CmpEq, OpType::F32, dst, a, b, p), dst, a, b);
 }
 
 void VliwProgram::s_add_irf(IReg dst, IReg a, IReg b, uint8_t mask, Pred p) {
@@ -1344,6 +1353,9 @@ void VliwProgram::v_sub_i32_imm(VReg dst, VReg a, int32_t imm, Pred p) {
 }
 void VliwProgram::v_mul_i32_d_imm(DReg dst, VReg a, uint32_t imm, Pred p) {
   emit_vpu_d(make::vpu_mul_i32_d_imm(dst, a, imm, p), dst, a);
+}
+void VliwProgram::v_mul_u32_d_s(DReg dst, VReg a, SReg b, Pred p) {
+  emit_vpu_d(make::vpu_mul_u32_d_s(dst, a, b, p), dst, a, lat::kVpuFma, &b);
 }
 void VliwProgram::v_and_u32(VReg dst, VReg a, VReg b, Pred p) {
   emit_vpu_v(make::vpu_bin_vv(VpuOp::And, OpType::U32, dst, a, b, 0u, p), dst, {a, b});

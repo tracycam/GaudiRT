@@ -883,6 +883,17 @@ inline VpuSlot vpu_mul_i32_d_imm(DReg dst, VReg a, uint32_t imm,
   return v;
 }
 
+// Full 64-bit unsigned product: D.lo = lo32(a * b), D.hi = hi32(a * b) (verified vs tpc-clang).
+inline VpuSlot vpu_mul_u32_d_s(DReg dst, VReg a, SReg b,
+                               Pred pred = Pred::always()) {
+  check_d(dst); check_v(a); check_s(b);
+  VpuSlot v{};
+  v.op = VpuOp::Mul; v.dtype = OpType::U32; v.dst = dst.idx; v.src_a = a.idx;
+  v.src_b = static_cast<uint8_t>(enc::kVecSrfBase + b.idx);
+  v.pred = pred;
+  return v;
+}
+
 inline VpuSlot vpu_abs_f32(VReg dst, VReg a, Pred pred = Pred::always()) {
   check_v(dst); check_v(a);
   VpuSlot v{};

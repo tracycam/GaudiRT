@@ -11,7 +11,7 @@ constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2Hi = 6.9314575195e-01f;
 constexpr float kLn2Lo = 1.4286067653e-06f;
 
-// Exact mirror of tpc_exp7_neg_hi_lo_f32 (tpc_math_safe.h lines 406-423).
+// Pure-VPU degree-7 Cody-Waite exp(hi + lo) for hi + lo <= 0 (Veltkamp-split tail).
 VId v_exp7_neg_hi_lo(VliwBlock& b, VId hi, VId lo) {
   VId x = b.v_add_f32(hi, lo);
   VId xc = b.v_max_f32_imm(x, -87.33654475f);
@@ -388,7 +388,7 @@ VId v_tanh_f32_safe(VliwBlock& b, VId x) {
 }
 
 VId v_gelu_tanh_f32_safe(VliwBlock& b, VId x) {
-  // Exact mirror of tpc_gelu_tanh_f32_safe (tpc_math_safe.h lines 396-402).
+  // Pure-VPU tanh-approximate GELU (0 LUTs): x * sigmoid(2 * inner).
   VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
   VId x2 = b.v_mul_f32(x, x);
   VId inner2 = b.v_mul_f32_imm(b.v_mac_f32(x, b.v_mul_f32_imm(x, 0.044715f), x2), 1.595769167f);
@@ -398,7 +398,7 @@ VId v_gelu_tanh_f32_safe(VliwBlock& b, VId x) {
 }
 
 VId v_gelu_erf_f32_safe(VliwBlock& b, VId x) {
-  // Exact mirror of tpc_gelu_erf_f32_safe (tpc_math_safe.h lines 428-484).
+  // Pure-VPU exact GELU (0.5 * x * (1 + erf(x / sqrt(2))), 0 LUTs, <= ~2 ULP).
   VId xabs = b.v_and_u32_imm(x, 0x7fffffffu);
 
   // [0, 1.25): g_pos_small = x * mac(0.5, 0.5 * z, P_erf(z^2))
@@ -454,7 +454,7 @@ VId v_gelu_erf_f32_safe(VliwBlock& b, VId x) {
 }
 
 VId v_softplus_f32_safe(VliwBlock& b, VId x, float beta, float threshold) {
-  // Exact mirror of tpc_softplus_f32_safe (tpc_math_safe.h lines 515-536).
+  // Pure-VPU numerically stable softplus(x, beta, threshold) (0 LUTs).
   VId z = (beta == 1.0f) ? x : b.v_mul_f32_imm(x, beta);
   VId neg_az = b.v_xor_u32_imm(b.v_and_u32_imm(z, 0x7fffffffu), 0x80000000u);
   VId e = v_exp_f32_safe(b, neg_az);

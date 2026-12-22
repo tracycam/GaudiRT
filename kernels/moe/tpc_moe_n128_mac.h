@@ -76,11 +76,6 @@ typedef struct {
   float128 t0, t1, t2, t3;
 } tpc_moe_128x4_t;
 
-static inline void tpc_moe_store_f32_128(tensor dst, int n0, int row, int valid_n, float128 d) {
-  v_f32_st_tnsr((int5){n0, row, 0, 0, 0}, dst, d.v1);
-  if (valid_n > 64) v_f32_st_tnsr((int5){n0 + 64, row, 0, 0, 0}, dst, d.v2);
-}
-
 static inline void tpc_moe_store_f32_256(tensor dst, int n0, int row, int valid_n,
                                          float128 d0, float128 d1) {
   v_f32_st_tnsr((int5){n0, row, 0, 0, 0}, dst, d0.v1);

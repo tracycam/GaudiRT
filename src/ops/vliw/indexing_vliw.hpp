@@ -71,4 +71,37 @@ std::vector<uint8_t> emit_row_topk_vliw(DType dtype, bool largest);
 // Packs 14 (pred_id, comp_id) pairs per 256B line in lanes [3..30] (lanes 0..2 strictly 0).
 std::vector<uint8_t> emit_dynamic_kv_pred_lines_vliw();
 
+// Exact integer arange: out[i] = start + i * step for i32 (`is_i64=false`) or
+// little-endian i64 pairs (`is_i64=true`, using native 64-bit `mul.u32 %D, %V, %S`).
+// Tensors: T0=out {words} INT32. SRFs: S0=start_lo, S1=step_lo, S2=start_hi, S3=step_hi.
+std::vector<uint8_t> emit_arange_vliw(bool is_i64);
+
+// Exact in-register 64-element index cast: i32 -> i64 (`widen=true`) or i64 -> i32 (`widen=false`).
+// Tensors: T0=src {in_words} INT32, T1=dst {out_words} INT32. Zero SRFs, zero temp buffers.
+std::vector<uint8_t> emit_index_cast_vliw(bool widen);
+
+// 64-bit row-vector broadcast: repeats each little-endian u64/i64 element src[r] C times.
+// When `packed=true` (`shift_2c` in {2,3,4,5} for C in {2,4,8,16}), packs P = 64 >> shift_2c
+// rows into each 256B vector store (`dst` is 1D {2*R*C} INT32).
+// When `packed=false`, writes 2D `dst` {2*C, R} INT32 in 64-word (256B) stores.
+// Tensors: T0=src {2*R} INT32, T1=dst INT32. SRFs: S0=R, S1=C.
+std::vector<uint8_t> emit_bcast_row_u64_vliw(bool packed, uint32_t shift_2c = 0u);
+
+// Conditional BF16 -> FP32 cast for overflow fallback; early-exits when ovf_group_meta[63,0] <= 0.
+// Tensors: T0=x_bf16 {H, T} BF16, T1=ovf_group_meta {64, G} INT32, T2=x_dst {H, T} FP32.
+std::vector<uint8_t> emit_moe_cast_bf16_to_f32_ovf_vliw();
+
+// Stage contiguous sequence slice from HBM (HND [D, S, H] or NHD [D, H, S]) into SRAM
+// head-major tile [D, pad_len, cur_H] BF16, branchlessly zero-padding [valid_len, pad_len).
+// `d_mode`: 0 = d==128, 1 = d==256, 2 = general d.
+// Tensors: T0=src BF16, T1=dst {D, pad_len, cur_H} BF16.
+// SRFs: S0=seq_start, S1=valid_len, S2=head_offset.
+std::vector<uint8_t> emit_sram_pack_tile_bf16_vliw(uint32_t d_mode, bool src_is_nhd);
+
+// Final reduction across partial argmax partitions with deterministic tie-breaking and NaN priority.
+// Tensors: T0=maxima {1, parts, rows} FP32, T1=indices {1, parts, rows} INT32,
+//          T2=nan_indices {1, parts, rows} INT32, T3=result {wide?2:1, rows} INT32.
+// SRFs: S0=parts.
+std::vector<uint8_t> emit_argmax_finish_i32_vliw(bool wide);
+
 }  // namespace gaudirt::ops::vliw

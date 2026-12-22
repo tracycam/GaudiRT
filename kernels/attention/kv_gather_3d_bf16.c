@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Direct 3D head-major KV gather: pool[d, capacity] + indices[kv, batch] -> out[d, kv, batch].
-// Eliminates the logical reshape node between 2D gather_fwd_bf16 and 3D batch_gemm so
-// Synapse can SRAM-bundle gather -> batch_gemm directly along the batch/kv dimensions.
+// Avoids a separate reshape step between 2D gather and 3D batch_gemm so the gather writes
+// directly into the 48 MiB SRAM head-major attention tile.
 void main(tensor pool, tensor indices, tensor out) {
   int5 begin = get_index_space_offset(), end = begin + get_index_space_size();
   const int d = get_dim_size(out, 0);

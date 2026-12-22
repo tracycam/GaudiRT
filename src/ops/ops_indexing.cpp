@@ -517,7 +517,9 @@ void index_cast(Stream& stream, KernelCache& cache, AddrRef src, AddrRef dst,
     lp.box = lp.grid;
     lp.enable_two_boxes = false;
   }
-  const auto& kernel = cache.load_aot(widen ? "common/i32_to_i64" : "common/i64_to_i32");
+  const auto& kernel = cache.compile_or_get_vliw(
+      widen ? "idx_i32_to_i64_v1" : "idx_i64_to_i32_v1",
+      [widen]() { return vliw::emit_index_cast_vliw(widen); });
   stream.tpc(kernel, {TensorDesc::read(src, DType::INT32, {in_words}),
                       TensorDesc::write(dst, DType::INT32, {out_words})}, lp);
 }
@@ -530,7 +532,9 @@ void integer_arange(Stream& stream, KernelCache& cache, AddrRef out,
   if (!count) return;
   if (!has_addr(out)) throw std::invalid_argument("integer_arange: null output");
   const uint32_t words = wide ? count * 2u : count;
-  const auto& kern = cache.load_aot(wide ? "common/arange_i64" : "common/arange_i32");
+  const auto& kern = cache.compile_or_get_vliw(
+      wide ? "idx_arange_i64_v1" : "idx_arange_i32_v1",
+      [wide]() { return vliw::emit_arange_vliw(wide); });
   auto lp = detail::make_row_launch(div_ceil(words, 64u));
   if (!stream.try_require_aligned(out, 256u)) {
     lp.box = lp.grid;

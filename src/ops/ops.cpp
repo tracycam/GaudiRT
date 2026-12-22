@@ -368,7 +368,16 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
     }
   }
 
-  const TpcKernel& k_pack = cache.load_aot("attention/sram_pack_tile_bf16");
+  const uint32_t d_pack_mode = (cfg.head_dim == 128u) ? 0u : ((cfg.head_dim == 256u) ? 1u : 2u);
+  auto get_pack_kernel = [&](bool is_nhd) -> const TpcKernel& {
+    const std::string key = "attn_sram_pack_tile_bf16_d" + std::to_string(d_pack_mode) +
+                            (is_nhd ? "_nhd_v1" : "_hnd_v1");
+    return cache.compile_or_get_vliw(key, [d_pack_mode, is_nhd]() {
+      return vliw::emit_sram_pack_tile_bf16_vliw(d_pack_mode, is_nhd);
+    });
+  };
+  const TpcKernel& k_pack_q = get_pack_kernel(cfg.q_layout == KvLayout::NHD);
+  const TpcKernel& k_pack_kv = (!is_paged) ? get_pack_kernel(cfg.kv_layout == KvLayout::NHD) : k_pack_q;
   const TpcKernel& k_softmax = cache.load_aot(
       dyn.enabled
           ? (cfg.softcap > 0.0f ? "attention/sram_online_softmax_dyn_softcap_bf16"
@@ -523,11 +532,10 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
             SrfArg(qr.start),
             SrfArg(cur_q),
             SrfArg(hq_base),
-            SrfArg(q_is_nhd ? 1u : 0u),
         };
         const uint64_t q_tile_bytes =
             static_cast<uint64_t>(cur_q) * cur_q_heads * d * 2ull;
-        stream.tpc(k_pack,
+        stream.tpc(k_pack_q,
                    {q_src_desc.with_accessed_bytes(q_tile_bytes),
                     TensorDesc::write(q_sram, DType::BF16, {d, cur_q, cur_q_heads})},
                    lp);
@@ -609,13 +617,12 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
               SrfArg(kr.start),
               SrfArg(kr.len),
               SrfArg(hk_base),
-              SrfArg(kv_is_nhd ? 1u : 0u),
           };
-          stream.tpc(k_pack,
+          stream.tpc(k_pack_kv,
                      {k_src_desc.with_accessed_bytes(kv_tile_bytes),
                       TensorDesc::write(k_sram, DType::BF16, {d, tk, cur_kv_heads})},
                      lp);
-          stream.tpc(k_pack,
+          stream.tpc(k_pack_kv,
                      {v_src_desc.with_accessed_bytes(kv_tile_bytes),
                       TensorDesc::write(v_sram, DType::BF16, {d, tk, cur_kv_heads})},
                      lp);
@@ -2070,20 +2077,17 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       const AddrRef w_lo_addr = AddrRef(sram_buf) + static_cast<int64_t>(w_half_bytes);
       const AddrRef partials_addr = AddrRef(sram_buf) + static_cast<int64_t>(2u * w_half_bytes);
 
-      const TpcKernel& k_split = cache.load_aot("common/stream_mix_split_w_bf16");
+      const CodegenKernelSpec& split_spec = get_cached_spec("stream_mix_split_w_bf16", []() {
+        PointwiseBuilder b("stream_mix_split_w_bf16");
+        Val w = b.input(DType::FP32);
+        Val wh = b.cast(w, DType::BF16);
+        Val wl = b.sub(w, wh);
+        b.output(wh, DType::BF16);
+        b.output(wl, DType::BF16);
+        return b.build();
+      });
       const TensorDesc wh_desc = TensorDesc::write(w_hi_addr, DType::BF16, {D, C});
       const TensorDesc wl_desc = TensorDesc::write(w_lo_addr, DType::BF16, {D, C});
-      const uint32_t w_col_blocks = div_ceil(D, 128u);
-      const uint32_t w_row_mult = output_cacheline_row_mult({wh_desc, wl_desc});
-      TpcLaunchParams split_lp{};
-      if (w_row_mult == 1u && (D % 128u) == 0u) {
-        split_lp = make_2d_tile_launch(w_col_blocks, C);
-      } else {
-        const uint32_t raw_box_r = std::max(1u, div_ceil(C, kNumTpcCores));
-        const uint32_t box_r = div_ceil(raw_box_r, w_row_mult) * w_row_mult;
-        split_lp.grid = {w_col_blocks, C, 1u, 1u, 1u};
-        split_lp.box  = {w_col_blocks, box_r, 1u, 1u, 1u};
-      }
 
       const bool pack_dual_w =
           (C <= 32u) && (2u * C <= sram_stride) &&
@@ -2107,7 +2111,7 @@ size_t stream_mix_stats(Stream& stream, KernelCache& cache, SramArena& sram,
       }
 
       stream.run_batched([&] {
-        stream.tpc(k_split, {w_desc, wh_desc, wl_desc}, split_lp);
+        launch_pointwise(stream, cache, split_spec, {w_desc}, {wh_desc, wl_desc}, C, D);
 
         for (uint32_t t0 = 0u; t0 < num_tokens; t0 += tile_t) {
           const uint32_t ct = std::min(tile_t, num_tokens - t0);
@@ -3401,26 +3405,30 @@ void merge_attention_outputs(Stream& stream, KernelCache& cache,
   stream.require_disjoint(out, o_bytes, lse_a, l_bytes);
   stream.require_disjoint(out, o_bytes, lse_b, l_bytes);
 
-  const TpcKernel& kern = cache.load_aot("attention/merge_attn_out_bf16");
+  const CodegenKernelSpec& merge_spec = get_cached_spec("merge_attn_out_bf16", []() {
+    PointwiseBuilder b("merge_attn_out_bf16");
+    Val a  = b.input(DType::BF16, Broadcast::Full2D);
+    Val la = b.input(DType::FP32, Broadcast::RowVec);
+    Val bv = b.input(DType::BF16, Broadcast::Full2D);
+    Val lb = b.input(DType::FP32, Broadcast::RowVec);
+    Val neg_huge = b.constant(-1.0e30f);
+    Val one = b.constant(1.0f);
+    Val zero = b.constant(0.0f);
+    Val wa = b.where(b.cmp_le(lb, neg_huge), one,
+                     b.where(b.cmp_le(la, neg_huge), zero,
+                             b.sigmoid(b.sub(la, lb))));
+    Val wb = b.sub(one, wa);
+    b.output(b.add(b.mul(a, wa), b.mul(bv, wb)), DType::BF16);
+    return b.build();
+  });
   const TensorDesc oa_desc = TensorDesc::read(out_a, DType::BF16, {head_dim, rows});
-  const TensorDesc la_desc = TensorDesc::read(lse_a, DType::FP32, {rows});
+  const TensorDesc la_desc = TensorDesc::read(lse_a, DType::FP32, {1u, rows});
   const TensorDesc ob_desc = TensorDesc::read(out_b, DType::BF16, {head_dim, rows});
-  const TensorDesc lb_desc = TensorDesc::read(lse_b, DType::FP32, {rows});
+  const TensorDesc lb_desc = TensorDesc::read(lse_b, DType::FP32, {1u, rows});
   const TensorDesc o_desc  = TensorDesc::contiguous(
       out, DType::BF16, (in_a || in_b) ? Access::ReadWrite : Access::Write, {head_dim, rows});
-
-  const uint32_t col_blocks = div_ceil(head_dim, 128u);
-  const uint32_t row_mult = output_cacheline_row_mult({o_desc});
-  TpcLaunchParams lp{};
-  if (row_mult == 1u) {
-    lp = make_2d_tile_launch(col_blocks, rows);
-  } else {
-    const uint32_t raw_box_r = std::max(1u, div_ceil(rows, kNumTpcCores));
-    const uint32_t box_r = div_ceil(raw_box_r, row_mult) * row_mult;
-    lp.grid = {col_blocks, rows, 1u, 1u, 1u};
-    lp.box  = {col_blocks, box_r, 1u, 1u, 1u};
-  }
-  stream.tpc(kern, {oa_desc, la_desc, ob_desc, lb_desc, o_desc}, lp);
+  launch_pointwise(stream, cache, merge_spec,
+                   {oa_desc, la_desc, ob_desc, lb_desc}, {o_desc}, rows, head_dim);
 }
 
 void weighted_relu_reduce(Stream& stream, KernelCache& cache,
@@ -3730,7 +3738,9 @@ static void emit_argmax(Stream& stream, KernelCache& cache,
   detail::check_capture_op_budget(stream, 2, 0, "argmax");
   const TpcKernel& k_parts = cache.load_aot(
       dtype == DType::BF16 ? "sampling/argmax_parts_bf16" : "sampling/argmax_parts_f32");
-  const TpcKernel& k_finish = cache.load_aot("sampling/argmax_finish_i32");
+  const TpcKernel& k_finish = cache.compile_or_get_vliw(
+      wide ? "sampling_argmax_finish_i64_v1" : "sampling_argmax_finish_i32_v1",
+      [wide]() { return vliw::emit_argmax_finish_i32_vliw(wide); });
 
   const AddrRef maxima_addr = workspace + static_cast<int64_t>(plan.maxima_offset);
   const AddrRef indices_addr = workspace + static_cast<int64_t>(plan.indices_offset);
@@ -4253,7 +4263,6 @@ void paged_attention_dynamic_sram(Stream& stream, KernelCache& cache, SramArena&
 
   // Preload AOT kernels and validate full-batch address offsets + disjointness BEFORE emitting
   // any device ops so invalid calls never leave a half-recorded capture or partial execution.
-  (void)cache.load_aot("attention/sram_pack_tile_bf16");
   (void)cache.load_aot(cfg.softcap > 0.0f ? "attention/sram_online_softmax_dyn_softcap_bf16"
                                           : "attention/sram_online_softmax_dyn_bf16");
   (void)cache.load_aot("attention/sram_online_merge_f32");
@@ -4371,7 +4380,6 @@ CompiledAttention CompiledAttention::compile_flash(Stream& stream, KernelCache& 
   const auto ranges = partition_attention_work_units(plan);
   // Preload AOT kernels before begin_capture() so missing ELFs fail without leaving
   // Stream in capture mode.
-  (void)cache.load_aot("attention/sram_pack_tile_bf16");
   (void)cache.load_aot(plan.cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
                                                : "attention/sram_online_softmax_bf16");
   (void)cache.load_aot("attention/sram_online_merge_f32");
@@ -4423,7 +4431,6 @@ CompiledAttention CompiledAttention::compile_paged(Stream& stream, KernelCache& 
         "CompiledAttention::compile_paged: insufficient remaining SRAM for AttentionPlan");
   }
   const auto ranges = partition_attention_work_units(plan);
-  (void)cache.load_aot("attention/sram_pack_tile_bf16");
   (void)cache.load_aot(plan.cfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
                                                : "attention/sram_online_softmax_bf16");
   (void)cache.load_aot("attention/sram_online_merge_f32");
@@ -4530,7 +4537,6 @@ CompiledAttention CompiledAttention::compile_batch_paged(Stream& stream, KernelC
 
   // Preload AOT kernels before begin_capture() so missing ELFs fail without leaving
   // Stream in capture mode.
-  (void)cache.load_aot("attention/sram_pack_tile_bf16");
   (void)cache.load_aot(scfg.softcap > 0.0f ? "attention/sram_online_softmax_softcap_bf16"
                                            : "attention/sram_online_softmax_bf16");
   (void)cache.load_aot("attention/sram_online_merge_f32");
@@ -5880,7 +5886,6 @@ void bcast_row_u64(Stream& stream, KernelCache& cache,
   const size_t dst_bytes = static_cast<size_t>(total_u64) * 8u;
   stream.require_disjoint(dst, dst_bytes, src, src_bytes);
 
-  const TpcKernel& kern = cache.load_aot("common/bcast_row_u64");
   const TensorDesc src_desc = TensorDesc::read(src, DType::INT32, {rows * 2u});
 
   // Packed 256B-coalesced path for small power-of-2 cols in {2, 4, 8, 16} when 2*R*C fits i32.
@@ -5891,6 +5896,13 @@ void bcast_row_u64(Stream& stream, KernelCache& cache,
     use_packed = true;
     for (uint32_t t = cols * 2u; t > 1u; t >>= 1u) ++shift_2c;
   }
+
+  const std::string key = use_packed
+      ? ("common_bcast_row_u64_packed_s" + std::to_string(shift_2c) + "_v1")
+      : std::string("common_bcast_row_u64_2d_v1");
+  const TpcKernel& kern = cache.compile_or_get_vliw(key, [use_packed, shift_2c]() {
+    return vliw::emit_bcast_row_u64_vliw(use_packed, shift_2c);
+  });
 
   TpcLaunchParams lp{};
   if (use_packed) {
@@ -5903,7 +5915,7 @@ void bcast_row_u64(Stream& stream, KernelCache& cache,
       lp.grid = {num_chunks, 1u, 1u, 1u, 1u};
       lp.box  = {num_chunks, 1u, 1u, 1u, 1u};
     }
-    lp.srfs = {SrfArg(rows), SrfArg(cols), SrfArg(1u), SrfArg(shift_2c)};
+    lp.srfs = {SrfArg(rows), SrfArg(cols)};
     const TensorDesc dst_desc = TensorDesc::write(
         dst, DType::INT32, {static_cast<uint32_t>(total_u64 * 2ull)});
     stream.tpc(kern, {src_desc, dst_desc}, lp);
@@ -5923,7 +5935,7 @@ void bcast_row_u64(Stream& stream, KernelCache& cache,
   } else {
     lp.box = {rows, 1u, 1u, 1u, 1u};
   }
-  lp.srfs = {SrfArg(rows), SrfArg(cols), SrfArg(0u), SrfArg(0u)};
+  lp.srfs = {SrfArg(rows), SrfArg(cols)};
   const TensorDesc dst_desc = TensorDesc::write(dst, DType::INT32, {cols * 2u, rows});
   stream.tpc(kern, {src_desc, dst_desc}, lp);
 }

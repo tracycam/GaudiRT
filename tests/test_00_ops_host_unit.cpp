@@ -3279,6 +3279,42 @@ void test_vliw_phase4a_safety_regressions() {
     CHECK(mplan.est_tpc_ops > 0u && mplan.est_mme_acts > 0u &&
               mplan.est_tpc_ops <= kMaxGraphTpcOps && mplan.est_mme_acts <= kMaxGraphMmeOps,
           "MoePlan populates exact hardware est_tpc_ops & est_mme_acts within GraphExec SOB limits");
+
+    // Verify ISA vpu_mul_u32_d_s encoding and all migrated pure-VLIW emitters.
+    {
+      using namespace gaudirt::hw::vliw;
+      const VpuSlot ms = make::vpu_mul_u32_d_s(DReg{2}, VReg{5}, SReg{1});
+      CHECK(ms.op == VpuOp::Mul && ms.dtype == OpType::U32 &&
+                ms.dst == 2u && ms.src_a == 5u &&
+                ms.src_b == static_cast<uint8_t>(enc::kVecSrfBase + 1u) && !ms.has_imm,
+            "vpu_mul_u32_d_s encodes 64-bit unsigned VRF*SRF multiply cleanly");
+    }
+    auto check_vliw_bin = [](const std::vector<uint8_t>& bin, const char* msg) {
+      CHECK(!bin.empty() && (bin.size() % 32u) == 0u && bin.size() <= 8192u, msg);
+    };
+    check_vliw_bin(emit_arange_vliw(false), "emit_arange_vliw(i32) valid & compact");
+    check_vliw_bin(emit_arange_vliw(true), "emit_arange_vliw(i64) valid & compact");
+    check_vliw_bin(emit_index_cast_vliw(true), "emit_index_cast_vliw(widen) valid & compact");
+    check_vliw_bin(emit_index_cast_vliw(false), "emit_index_cast_vliw(narrow) valid & compact");
+    check_vliw_bin(emit_bcast_row_u64_vliw(false, 0u), "emit_bcast_row_u64_vliw(2d) valid & compact");
+    for (uint32_t s = 2u; s <= 5u; ++s) {
+      check_vliw_bin(emit_bcast_row_u64_vliw(true, s),
+                     "emit_bcast_row_u64_vliw(packed) valid & compact");
+    }
+    CHECK(expect_throws([] { (void)emit_bcast_row_u64_vliw(true, 1u); }),
+          "emit_bcast_row_u64_vliw rejects invalid packed shift_2c");
+    check_vliw_bin(emit_moe_cast_bf16_to_f32_ovf_vliw(),
+                   "emit_moe_cast_bf16_to_f32_ovf_vliw valid & compact");
+    for (uint32_t dm = 0u; dm <= 2u; ++dm) {
+      check_vliw_bin(emit_sram_pack_tile_bf16_vliw(dm, false),
+                     "emit_sram_pack_tile_bf16_vliw(HND) valid & compact");
+      check_vliw_bin(emit_sram_pack_tile_bf16_vliw(dm, true),
+                     "emit_sram_pack_tile_bf16_vliw(NHD) valid & compact");
+    }
+    check_vliw_bin(emit_argmax_finish_i32_vliw(false),
+                   "emit_argmax_finish_i32_vliw(i32) valid & compact");
+    check_vliw_bin(emit_argmax_finish_i32_vliw(true),
+                   "emit_argmax_finish_i32_vliw(i64) valid & compact");
   }
 }
 
