@@ -200,57 +200,81 @@ void main(tensor dots_sram, tensor weights, tensor mask_sram,
       if (buf_vecs > 0) needs_final_prune = 1;
     }
 
-    for (int u = u_beg; u < u_end; ++u) {
-      const int u_col0 = tile_col0 + ((u * unit_tiles) << 6);
-      if (u_col0 >= eff_len) break;
+    // Unified loop with trailing `u == u_end` final-prune iteration so `st_vlm_prune_topk`
+    // is inlined once instead of twice (keeps `.text` under 64 KiB I-cache, 0 change to FMA loop).
+    #pragma clang loop unroll(disable)
+    for (int u = u_beg; u <= u_end; ++u) {
+      const int is_final_pass = (u == u_end);
+      if (!is_final_pass) {
+        const int u_col0 = tile_col0 + ((u * unit_tiles) << 6);
+        if (u_col0 >= eff_len) {
+          u = u_end - 1;
+          continue;
+        }
+      }
 
       uint64 bmax_acc = neg_inf_v;
       uint64 bmax_pos = 0u;
+      const int ut_lim = is_final_pass ? 1 : unit_tiles;
 
-      for (int ut = 0; ut < unit_tiles; ++ut) {
-        const int tc0 = (u * unit_tiles + ut) << 6;
-        const int c0 = tile_col0 + tc0;
+      #pragma clang loop unroll(disable)
+      for (int ut = 0; ut < ut_lim; ++ut) {
+        int need_prune = 0;
         float64 score64 = (float64)neg_inf_f;
 
-        if (c0 < eff_len) {
-          const int64 idx64 = (int64)v_u32_ld_tnsr_b((int5){tc0, compact_r, 0, 0, 0}, mask_sram);
-          float64 acc0 = (float64)0.0f, acc1 = (float64)0.0f;
-          float64 acc2 = (float64)0.0f, acc3 = (float64)0.0f;
-          int h = 0;
-          #pragma clang loop unroll(disable)
-          for (; h + 4 <= H; h += 4) {
-            const float64 d0 = v_f32_ld_tnsr_b((int5){tc0, h + 0, compact_r, 0, 0}, dots_sram);
-            const float64 d1 = v_f32_ld_tnsr_b((int5){tc0, h + 1, compact_r, 0, 0}, dots_sram);
-            const float64 d2 = v_f32_ld_tnsr_b((int5){tc0, h + 2, compact_r, 0, 0}, dots_sram);
-            const float64 d3 = v_f32_ld_tnsr_b((int5){tc0, h + 3, compact_r, 0, 0}, dots_sram);
-            acc0 = v_f32_mac_b(d0, w_slm[h + 0], acc0, 0);
-            acc1 = v_f32_mac_b(d1, w_slm[h + 1], acc1, 0);
-            acc2 = v_f32_mac_b(d2, w_slm[h + 2], acc2, 0);
-            acc3 = v_f32_mac_b(d3, w_slm[h + 3], acc3, 0);
-          }
-          float64 acc = ((acc0 + acc1) + acc2) + acc3;
-          for (; h < H; ++h) {
-            const float64 d0 = v_f32_ld_tnsr_b((int5){tc0, h, compact_r, 0, 0}, dots_sram);
-            acc = v_f32_mac_b(d0, w_slm[h], acc, 0);
-          }
-          score64 = v_f32_sel_geq_i32_b(idx64, 0, acc, neg_inf_f);
+        if (!is_final_pass) {
+          const int tc0 = (u * unit_tiles + ut) << 6;
+          const int c0 = tile_col0 + tc0;
 
-          const uint64 raw_u = (uint64)score64;
-          const uint64 key = st_encode_f32_desc_u32(raw_u, idx64);
-          const uint64 keep = v_u32_sel_less_u32_b(key, thresh_k, 1u, 0u);
-          buf_val[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, raw_u, neg_inf_v);
-          buf_idx[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, (uint64)idx64, neg_one_v);
-          ++buf_vecs;
-          needs_final_prune = 1;
-          if (buf_vecs == ST_MAX_BUF_VECS) {
-            thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
-                                         tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-            buf_vecs = n_keep;
-            needs_final_prune = 0;
+          if (c0 < eff_len) {
+            const int64 idx64 = (int64)v_u32_ld_tnsr_b((int5){tc0, compact_r, 0, 0, 0}, mask_sram);
+            float64 acc0 = (float64)0.0f, acc1 = (float64)0.0f;
+            float64 acc2 = (float64)0.0f, acc3 = (float64)0.0f;
+            int h = 0;
+            #pragma clang loop unroll(disable)
+            for (; h + 4 <= H; h += 4) {
+              const float64 d0 = v_f32_ld_tnsr_b((int5){tc0, h + 0, compact_r, 0, 0}, dots_sram);
+              const float64 d1 = v_f32_ld_tnsr_b((int5){tc0, h + 1, compact_r, 0, 0}, dots_sram);
+              const float64 d2 = v_f32_ld_tnsr_b((int5){tc0, h + 2, compact_r, 0, 0}, dots_sram);
+              const float64 d3 = v_f32_ld_tnsr_b((int5){tc0, h + 3, compact_r, 0, 0}, dots_sram);
+              acc0 = v_f32_mac_b(d0, w_slm[h + 0], acc0, 0);
+              acc1 = v_f32_mac_b(d1, w_slm[h + 1], acc1, 0);
+              acc2 = v_f32_mac_b(d2, w_slm[h + 2], acc2, 0);
+              acc3 = v_f32_mac_b(d3, w_slm[h + 3], acc3, 0);
+            }
+            float64 acc = ((acc0 + acc1) + acc2) + acc3;
+            #pragma clang loop unroll(disable)
+            for (; h < H; ++h) {
+              const float64 d0 = v_f32_ld_tnsr_b((int5){tc0, h, compact_r, 0, 0}, dots_sram);
+              acc = v_f32_mac_b(d0, w_slm[h], acc, 0);
+            }
+            score64 = v_f32_sel_geq_i32_b(idx64, 0, acc, neg_inf_f);
+
+            const uint64 raw_u = (uint64)score64;
+            const uint64 key = st_encode_f32_desc_u32(raw_u, idx64);
+            const uint64 keep = v_u32_sel_less_u32_b(key, thresh_k, 1u, 0u);
+            buf_val[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, raw_u, neg_inf_v);
+            buf_idx[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, (uint64)idx64, neg_one_v);
+            ++buf_vecs;
+            needs_final_prune = 1;
+            if (buf_vecs == ST_MAX_BUF_VECS) {
+              need_prune = 1;
+            }
+          }
+        } else {
+          if (buf_vecs > 0 && needs_final_prune != 0) {
+            need_prune = 1;
           }
         }
 
-        if (block_size > 0) {
+        if (need_prune != 0) {
+          thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
+                                       tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
+          buf_vecs = n_keep;
+          needs_final_prune = 0;
+        }
+
+        if (!is_final_pass && block_size > 0) {
           const float64 bm = pmr_reduce_tile_block_max(score64, block_size, mx1, mx2, mx4);
           const uint64 is_head = v_u32_sel_eq_u32_b(lid & (unsigned)(block_size - 1), 0u, 1u, 0u);
           const StPacked64 pk_bm = st_left_pack_64((uint64)bm, lid, is_head, lid,
@@ -264,7 +288,7 @@ void main(tensor dots_sram, tensor weights, tensor mask_sram,
         }
       }
 
-      if (block_size > 0) {
+      if (!is_final_pass && block_size > 0) {
         const int blk0 = (tile_col0 / block_size) + (u << 6);
         if (blk0 < valid_blocks) {
           const int rem = valid_blocks - blk0;
@@ -278,12 +302,8 @@ void main(tensor dots_sram, tensor weights, tensor mask_sram,
       }
     }
 
-    if (buf_vecs > 0) {
-      if (needs_final_prune != 0) {
-        thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
-                                     tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-      }
-    } else {
+    if (buf_vecs == 0) {
+      #pragma clang loop unroll(disable)
       for (int bi = 0; bi < n_keep; ++bi) {
         buf_val[bi] = neg_inf_v;
         buf_idx[bi] = neg_one_v;

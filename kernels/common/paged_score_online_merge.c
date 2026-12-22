@@ -50,124 +50,85 @@ void main(tensor row_lens, tensor req_rows,
   uint64 tmp_val[ST_MAX_K_VECS];
   uint64 tmp_idx[ST_MAX_K_VECS];
 
-  if (mode == 0 && use_compact != 0) {
+  // Unified iteration:
+  //   mode == 0 && use_compact != 0: persistent work over active_b compact rows across 24 cores
+  //   otherwise                    : standard [beg[0], b_end) batch rows (mode == 0 merge or mode == 1 finalize)
+  int total_work = 0;
+  int w_start = 0;
+  int w_step = 1;
+  int eff_splits = num_splits;
+  const int compact_merge = (mode == 0 && use_compact != 0) ? 1 : 0;
+  if (compact_merge != 0) {
     const int cid = beg[0];
     if (cid < 0 || cid >= 24) return;
     const int active_b = s_i32_ld_g(gen_addr((int5){0, tile_idx, 0, 0, 0}, tile_meta));
-    const int dyn_splits = s_i32_ld_g(gen_addr((int5){1, tile_idx, 0, 0, 0}, tile_meta));
-    if (active_b <= 0 || dyn_splits <= 1) return;
-
-    for (int r = cid; r < active_b; r += 24) {
-      const int orig_b = s_i32_ld_g(gen_addr((int5){2 + r, tile_idx, 0, 0, 0}, tile_meta));
-      int buf_vecs = 0;
-      int needs_final_prune = 0;
-      uint64 thresh_k = (uint64)0xffffffffu;
-
-      if (tile_idx > 0) {
-        for (int bi = 0; bi < n_keep; ++bi) {
-          const int c = bi << 6;
-          if (s_i32_ld_g(gen_addr((int5){c, 0, orig_b, 0, 0}, run_idx)) < 0) break;
-          const int5 rpos = {c, 0, orig_b, 0, 0};
-          buf_val[buf_vecs] = v_u32_ld_tnsr_b(rpos, run_vals);
-          buf_idx[buf_vecs] = v_u32_ld_tnsr_b(rpos, run_idx);
-          ++buf_vecs;
-        }
-        if (buf_vecs > 0) needs_final_prune = 1;
-      }
-
-      const int wi_base = r * dyn_splits;
-      for (int s = 0; s < dyn_splits; ++s) {
-        const int wi = wi_base + s;
-        if (s_i32_ld_g(gen_addr((int5){0, wi, 0, 0, 0}, part_idx)) < 0) continue;
-        for (int bi = 0; bi < n_keep; ++bi) {
-          const int c = bi << 6;
-          if (bi > 0 && s_i32_ld_g(gen_addr((int5){c, wi, 0, 0, 0}, part_idx)) < 0) break;
-          const int5 pos = {c, wi, 0, 0, 0};
-          const uint64 pv = v_u32_ld_tnsr_b(pos, part_vals);
-          const uint64 pi = v_u32_ld_tnsr_b(pos, part_idx);
-          const uint64 pk = st_encode_f32_desc_u32(pv, (int64)pi);
-          const uint64 keep = v_u32_sel_less_u32_b(pk, thresh_k, 1u, 0u);
-          buf_val[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, pv, neg_inf_v);
-          buf_idx[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, pi, neg_one_v);
-          ++buf_vecs;
-          needs_final_prune = 1;
-          if (buf_vecs == ST_MAX_BUF_VECS) {
-            thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
-                                         tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-            buf_vecs = n_keep;
-            needs_final_prune = 0;
-          }
-        }
-      }
-
-      if (buf_vecs > 0) {
-        if (needs_final_prune != 0) {
-          thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
-                                       tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-        }
-      } else {
-        for (int bi = 0; bi < n_keep; ++bi) {
-          buf_val[bi] = neg_inf_v;
-          buf_idx[bi] = neg_one_v;
-        }
-      }
-
-      for (int bi = 0; bi < n_keep; ++bi) {
-        const int5 rpos = {bi << 6, 0, orig_b, 0, 0};
-        v_u32_st_tnsr(rpos, run_vals, buf_val[bi]);
-        v_u32_st_tnsr(rpos, run_idx, buf_idx[bi]);
-      }
-    }
-    return;
+    eff_splits = s_i32_ld_g(gen_addr((int5){1, tile_idx, 0, 0, 0}, tile_meta));
+    if (active_b <= 0 || eff_splits <= 1) return;
+    total_work = active_b;
+    w_start = cid;
+    w_step = 24;
+  } else {
+    total_work = b_end;
+    w_start = beg[0];
+    w_step = 1;
   }
 
-  for (int b = beg[0]; b < b_end; ++b) {
-    int eff_len = max_cols;
-    if (has_row_lens != 0) {
-      eff_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
-      eff_len = s_i32_min(max_cols, s_i32_max(0, eff_len));
-    }
-    if (indirect != 0) {
-      const int req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
-      if (req_r < 0 || req_r >= num_table_rows) eff_len = 0;
-    }
-    const int is_fast = (eff_len == 0) || (allow_short && (eff_len <= k));
-    if (is_fast) continue;
-
-    if (mode != 0) {
-      // Finalize: copy SRAM `run` -> HBM `out_vals/out_idx`.
-      for (int bi = 0; bi < n_keep; ++bi) {
-        const int c = bi << 6;
-        if (c >= k) break;
-        const int rem = s_i32_min(64, k - c);
-        const int5 spos = {c, 0, b, 0, 0};
-        const int5 dpos = {c, b, 0, 0, 0};
-        const uint64 pi = v_u32_ld_tnsr_b(spos, run_idx);
-        if (rem == 64) {
-          if (emit_vals != 0) {
-            const uint64 pv = v_u32_ld_tnsr_b(spos, run_vals);
-            v_u32_st_tnsr(dpos, out_vals, pv);
-          }
-          v_u32_st_tnsr(dpos, out_idx, pi);
-        } else {
-          if (emit_vals != 0) {
-            const uint64 pv = v_u32_ld_tnsr_b(spos, run_vals);
-            v_u32_st_tnsr_partial(dpos, out_vals, pv, (char)(rem - 1), 0);
-          }
-          v_u32_st_tnsr_partial(dpos, out_idx, pi, (char)(rem - 1), 0);
-        }
+  #pragma clang loop unroll(disable)
+  for (int r = w_start; r < total_work; r += w_step) {
+    int b = r;
+    if (compact_merge != 0) {
+      b = s_i32_ld_g(gen_addr((int5){2 + r, tile_idx, 0, 0, 0}, tile_meta));
+    } else {
+      int eff_len = max_cols;
+      if (has_row_lens != 0) {
+        eff_len = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, row_lens));
+        eff_len = s_i32_min(max_cols, s_i32_max(0, eff_len));
       }
-      continue;
+      if (indirect != 0) {
+        const int req_r = s_i32_ld_g(gen_addr((int5){b, 0, 0, 0, 0}, req_rows));
+        if (req_r < 0 || req_r >= num_table_rows) eff_len = 0;
+      }
+      const int is_fast = (eff_len == 0) || (allow_short && (eff_len <= k));
+      if (is_fast) continue;
+
+      if (mode != 0) {
+        // Finalize: copy SRAM `run` -> HBM `out_vals/out_idx`.
+        #pragma clang loop unroll(disable)
+        for (int bi = 0; bi < n_keep; ++bi) {
+          const int c = bi << 6;
+          if (c >= k) break;
+          const int rem = s_i32_min(64, k - c);
+          const int5 spos = {c, 0, b, 0, 0};
+          const int5 dpos = {c, b, 0, 0, 0};
+          const uint64 pi = v_u32_ld_tnsr_b(spos, run_idx);
+          if (rem == 64) {
+            if (emit_vals != 0) {
+              const uint64 pv = v_u32_ld_tnsr_b(spos, run_vals);
+              v_u32_st_tnsr(dpos, out_vals, pv);
+            }
+            v_u32_st_tnsr(dpos, out_idx, pi);
+          } else {
+            if (emit_vals != 0) {
+              const uint64 pv = v_u32_ld_tnsr_b(spos, run_vals);
+              v_u32_st_tnsr_partial(dpos, out_vals, pv, (char)(rem - 1), 0);
+            }
+            v_u32_st_tnsr_partial(dpos, out_idx, pi, (char)(rem - 1), 0);
+          }
+        }
+        continue;
+      }
+
+      if (tile_col0 >= eff_len) continue;
     }
 
-    // mode == 0: tile merge across splits 0..num_splits-1 (plus prior `run` if tile_idx > 0).
-    if (tile_col0 >= eff_len) continue;
-
+    // mode == 0: tile merge across splits 0..eff_splits-1 (plus prior `run` if tile_idx > 0).
+    // Single `st_vlm_prune_topk` callsite keeps `.text` well under Gaudi2's 64 KiB I-cache.
     int buf_vecs = 0;
     int needs_final_prune = 0;
     uint64 thresh_k = (uint64)0xffffffffu;
 
     if (tile_idx > 0) {
+      #pragma clang loop unroll(disable)
       for (int bi = 0; bi < n_keep; ++bi) {
         const int c = bi << 6;
         if (s_i32_ld_g(gen_addr((int5){c, 0, b, 0, 0}, run_idx)) < 0) break;
@@ -179,12 +140,26 @@ void main(tensor row_lens, tensor req_rows,
       if (buf_vecs > 0) needs_final_prune = 1;
     }
 
-    for (int s = 0; s < num_splits; ++s) {
-      if (s_i32_ld_g(gen_addr((int5){0, s, b, 0, 0}, part_idx)) < 0) continue;
-      for (int bi = 0; bi < n_keep; ++bi) {
+    const int part_s_base = (compact_merge != 0) ? (r * eff_splits) : 0;
+    const int part_b_dim = (compact_merge != 0) ? 0 : b;
+    int s = 0;
+    int bi = 0;
+    #pragma clang loop unroll(disable)
+    while (s <= eff_splits) {
+      int need_prune = 0;
+      if (s < eff_splits) {
+        const int p_s = part_s_base + s;
+        if (bi == 0 && s_i32_ld_g(gen_addr((int5){0, p_s, part_b_dim, 0, 0}, part_idx)) < 0) {
+          ++s;
+          continue;
+        }
         const int c = bi << 6;
-        if (bi > 0 && s_i32_ld_g(gen_addr((int5){c, s, b, 0, 0}, part_idx)) < 0) break;
-        const int5 pos = {c, s, b, 0, 0};
+        if (bi > 0 && s_i32_ld_g(gen_addr((int5){c, p_s, part_b_dim, 0, 0}, part_idx)) < 0) {
+          ++s;
+          bi = 0;
+          continue;
+        }
+        const int5 pos = {c, p_s, part_b_dim, 0, 0};
         const uint64 pv = v_u32_ld_tnsr_b(pos, part_vals);
         const uint64 pi = v_u32_ld_tnsr_b(pos, part_idx);
         const uint64 pk = st_encode_f32_desc_u32(pv, (int64)pi);
@@ -193,46 +168,56 @@ void main(tensor row_lens, tensor req_rows,
         buf_idx[buf_vecs] = v_u32_sel_eq_u32_b(keep, 1u, pi, neg_one_v);
         ++buf_vecs;
         needs_final_prune = 1;
+        if (++bi == n_keep) {
+          ++s;
+          bi = 0;
+        }
         if (buf_vecs == ST_MAX_BUF_VECS) {
-          thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
-                                       tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-          buf_vecs = n_keep;
-          needs_final_prune = 0;
+          need_prune = 1;
+        }
+      } else {
+        ++s;
+        if (buf_vecs > 0 && needs_final_prune != 0) {
+          need_prune = 1;
         }
       }
-    }
-
-    if (buf_vecs > 0) {
-      if (needs_final_prune != 0) {
+      if (need_prune != 0) {
         thresh_k = st_vlm_prune_topk(buf_val, buf_idx, buf_vecs, k, n_keep,
                                      tmp_val, tmp_idx, lid, mr1, mr2, mr4, ml1, ml2, ml4);
-      }
-    } else {
-      for (int bi = 0; bi < n_keep; ++bi) {
-        buf_val[bi] = neg_inf_v;
-        buf_idx[bi] = neg_one_v;
+        buf_vecs = n_keep;
+        needs_final_prune = 0;
       }
     }
 
-    if (direct_out != 0) {
-      for (int bi = 0; bi < n_keep; ++bi) {
-        const int c = bi << 6;
+    if (buf_vecs == 0) {
+      #pragma clang loop unroll(disable)
+      for (int bi2 = 0; bi2 < n_keep; ++bi2) {
+        buf_val[bi2] = neg_inf_v;
+        buf_idx[bi2] = neg_one_v;
+      }
+    }
+
+    if (compact_merge == 0 && direct_out != 0) {
+      #pragma clang loop unroll(disable)
+      for (int bi2 = 0; bi2 < n_keep; ++bi2) {
+        const int c = bi2 << 6;
         if (c >= k) break;
         const int rem = s_i32_min(64, k - c);
         const int5 dpos = {c, b, 0, 0, 0};
         if (rem == 64) {
-          if (emit_vals != 0) v_u32_st_tnsr(dpos, out_vals, buf_val[bi]);
-          v_u32_st_tnsr(dpos, out_idx, buf_idx[bi]);
+          if (emit_vals != 0) v_u32_st_tnsr(dpos, out_vals, buf_val[bi2]);
+          v_u32_st_tnsr(dpos, out_idx, buf_idx[bi2]);
         } else {
-          if (emit_vals != 0) v_u32_st_tnsr_partial(dpos, out_vals, buf_val[bi], (char)(rem - 1), 0);
-          v_u32_st_tnsr_partial(dpos, out_idx, buf_idx[bi], (char)(rem - 1), 0);
+          if (emit_vals != 0) v_u32_st_tnsr_partial(dpos, out_vals, buf_val[bi2], (char)(rem - 1), 0);
+          v_u32_st_tnsr_partial(dpos, out_idx, buf_idx[bi2], (char)(rem - 1), 0);
         }
       }
     } else {
-      for (int bi = 0; bi < n_keep; ++bi) {
-        const int5 rpos = {bi << 6, 0, b, 0, 0};
-        v_u32_st_tnsr(rpos, run_vals, buf_val[bi]);
-        v_u32_st_tnsr(rpos, run_idx, buf_idx[bi]);
+      #pragma clang loop unroll(disable)
+      for (int bi2 = 0; bi2 < n_keep; ++bi2) {
+        const int5 rpos = {bi2 << 6, 0, b, 0, 0};
+        v_u32_st_tnsr(rpos, run_vals, buf_val[bi2]);
+        v_u32_st_tnsr(rpos, run_idx, buf_idx[bi2]);
       }
     }
   }

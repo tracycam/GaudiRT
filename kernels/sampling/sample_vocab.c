@@ -70,6 +70,7 @@ static inline int64 reduce_add_u16(ushort128 acc) {
 
 static inline float philox_uniform_f32(unsigned int c0, unsigned int k0, unsigned int k1) {
   unsigned int c1 = 0u, c2 = 0u, c3 = 0u;
+  #pragma clang loop unroll(disable)
   for (int r = 0; r < 10; ++r) {
     unsigned int lo0, hi0, lo1, hi1;
     MULHILO32(0xD2511F53u, c0, lo0, hi0);
@@ -372,12 +373,13 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         } \
       } while (0)
 
-    if (temp <= 0.0f || eff_top_k == 1) {
-      v_i32_st_tnsr_partial(out_pos, output_ids, argmax_vec, 0, 0);
-      EMIT_SCALAR_STATS(argmax_vec, (nan_to_neg_inf != 0), max_vec, 0, (float64)0.0f);
-      continue;
-    }
+    int64 final_out_id = argmax_vec;
+    int final_have_chosen_raw = (nan_to_neg_inf != 0);
+    float64 final_chosen_raw = max_vec;
+    int final_have_full_sum = 0;
+    float64 final_full_sum = (float64)0.0f;
 
+    if (temp > 0.0f && eff_top_k > 1) {
 #ifdef SAMPLE_BF16
     uint128 mn16_u32 = convert_ushort128_to_uint128(min_ord16, SW_LINEAR);
     uint128 mx16_u32 = convert_ushort128_to_uint128(max_ord16, SW_LINEAR);
@@ -411,6 +413,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       // Pure 128-lane uint16 3-pivot (4-way, 2 bits/pass = 8 passes max).
       // Maintains: count(ord >= lo) >= eff_top_k, count(ord > hi) == gt_hi_cnt < eff_top_k.
       const int full_end2 = vocab_size & ~255;
+      #pragma clang loop unroll(disable)
       for (int step = 0; step < 8; ++step) {
         uint64 span = hi_u - lo_u;
         uint64 q = (span + 3u) >> 2;
@@ -484,8 +487,10 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       int64 blk_found = 0;
       int64 win_blk_base = 0;
       int64 win_blk_prev = 0;
+      #pragma clang loop unroll(disable)
       for (int c = 0; c < 16; ++c) win_eq_blk[c] = (unsigned short)0;
 
+      #pragma clang loop unroll(disable)
       for (int blk = 0; blk < vocab_size; blk += 2048) {
         ushort128 eq_acc = (unsigned short)0;
         const int blk_end = s_i32_min(vocab_size, blk + 2048);
@@ -512,6 +517,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         win_blk_base = v_i32_sel_eq_i32_b(hit, 1, blk, win_blk_base);
         win_blk_prev = v_i32_sel_eq_i32_b(hit, 1, running_ties, win_blk_prev);
         blk_found = v_i32_sel_eq_i32_b(hit, 1, 1, blk_found);
+        #pragma clang loop unroll(disable)
         for (int j = 0; j < 16; ++j) {
           win_eq_blk[j] = v_u16_sel_eq_u16_b(hit16, (unsigned short)1,
                                              cur_eq_blk[j], win_eq_blk[j]);
@@ -525,6 +531,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       int64 tie_base = 0;
       int64 tie_prev = 0;
       int64 tie_vec = 0;
+      #pragma clang loop unroll(disable)
       for (int c = 0; c < 16; ++c) {
         uint128 eu = convert_ushort128_to_uint128(win_eq_blk[c], SW_LINEAR);
         int64 m0 = (int64)eu.v1;
@@ -548,6 +555,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         sub_run = next1;
       }
       int64 l0 = 0, l1 = 63;
+      #pragma clang loop unroll(disable)
       for (int b = 0; b < 6; ++b) {
         int64 mid = (l0 + l1) >> 1;
         int64 pref = v_i32_reduce_nolut_add(v_i32_sel_leq_i32_b((int64)lanes, mid, tie_vec, 0));
@@ -558,6 +566,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       cutoff_tie_idx = v_i32_sel_eq_i32_b(tie_found, 1, tie_base + l0, vocab_size);
 #else
       // FP32: 11-pass 7-pivot (8-way, 3 bits/pass) overflow-safe search over uint32 ord.
+      #pragma clang loop unroll(disable)
       for (int step = 0; step < 11; ++step) {
         uint64 span = hi_u - lo_u;
         uint64 q = (span >> 3) + v_u32_sel_eq_u32_b(span & 7u, 0u, 0u, 1u);
@@ -671,8 +680,10 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       int64 blk_found = 0;
       int64 win_blk_base = 0;
       int64 win_blk_prev = 0;
+      #pragma clang loop unroll(disable)
       for (int j = 0; j < 16; ++j) win_eq_blk[j] = 0;
 
+      #pragma clang loop unroll(disable)
       for (int blk = 0; blk < vocab_size; blk += 1024) {
         int64 eq_acc = 0;
         const int blk_end = s_i32_min(vocab_size, blk + 1024);
@@ -707,6 +718,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         win_blk_base = v_i32_sel_eq_i32_b(hit, 1, blk, win_blk_base);
         win_blk_prev = v_i32_sel_eq_i32_b(hit, 1, running_ties, win_blk_prev);
         blk_found = v_i32_sel_eq_i32_b(hit, 1, 1, blk_found);
+        #pragma clang loop unroll(disable)
         for (int k = 0; k < 16; ++k) {
           win_eq_blk[k] = v_i32_sel_eq_i32_b(hit, 1, cur_eq_blk[k], win_eq_blk[k]);
         }
@@ -718,6 +730,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       int64 tie_base = 0;
       int64 tie_prev = 0;
       int64 tie_vec = 0;
+      #pragma clang loop unroll(disable)
       for (int k = 0; k < 16; ++k) {
         int64 mk = win_eq_blk[k];
         int64 nextk = sub_run + v_i32_reduce_nolut_add(mk);
@@ -730,6 +743,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
         sub_run = nextk;
       }
       int64 l0 = 0, l1 = 63;
+      #pragma clang loop unroll(disable)
       for (int b = 0; b < 6; ++b) {
         int64 mid = (l0 + l1) >> 1;
         int64 pref = v_i32_reduce_nolut_add(v_i32_sel_leq_i32_b((int64)lanes, mid, tie_vec, 0));
@@ -898,6 +912,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       uint64 hi_p = max_ord_u;
       float64 target_mass = 0.0f;
 
+      #pragma clang loop unroll(disable)
       for (int step = 0; step < 6; ++step) {
         uint64 span = hi_p - lo_p;
         uint64 q = (span + 7u) >> 3;
@@ -1002,6 +1017,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       float64 lo_p = 0.0f, hi_p = 1.0f;
       float64 target_mass = 0.0f;
 
+      #pragma clang loop unroll(disable)
       for (int step = 0; step < 8; ++step) {
         float64 d = (hi_p - lo_p) * 0.125f;
         float64 p1 = lo_p + d;
@@ -1107,11 +1123,13 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     float64 win_blk_prev = 0.0f;
     int64 last_nz_vec = -1;
     float64 last_nz_v = ni;
+    #pragma clang loop unroll(disable)
     for (int k = 0; k < 16; ++k) {
       win_w_blk[k] = 0.0f;
       win_v_blk[k] = ni;
     }
 
+    #pragma clang loop unroll(disable)
     for (int blk = 0; blk < vocab_size; blk += 1024) {
       float64 blk_sum = 0.0f;
       const int blk_end = s_i32_min(vocab_size, blk + 1024);
@@ -1158,6 +1176,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
       win_blk_base = v_i32_sel_eq_i32_b(hit, 1, blk, win_blk_base);
       win_blk_prev = v_f32_sel_eq_i32_b(hit, 1, running_sum, win_blk_prev);
       blk_found = v_i32_sel_eq_i32_b(hit, 1, 1, blk_found);
+      #pragma clang loop unroll(disable)
       for (int k = 0; k < 16; ++k) {
         win_w_blk[k] = v_f32_sel_eq_i32_b(hit, 1, cur_w_blk[k], win_w_blk[k]);
         if (stats_mode != 0) {
@@ -1174,6 +1193,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     float64 win_prev = 0.0f;
     float64 win_w = 0.0f;
     float64 win_v = ni;
+    #pragma clang loop unroll(disable)
     for (int k = 0; k < 16; ++k) {
       float64 wk = win_w_blk[k];
       float64 nextk = sub_sum + v_f32_reduce_nolut_add(wk);
@@ -1190,6 +1210,7 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
     }
 
     int64 l0 = 0, l1 = 63;
+    #pragma clang loop unroll(disable)
     for (int b = 0; b < 6; ++b) {
       int64 mid = (l0 + l1) >> 1;
       float64 pref = v_f32_reduce_nolut_add(v_f32_sel_leq_i32_b((int64)lanes, mid, win_w, 0.0f));
@@ -1200,18 +1221,23 @@ void main(tensor logits, tensor temperatures, tensor top_ps, tensor top_ks,
 
     int64 last_nz = v_i32_reduce_nolut_max(last_nz_vec);
     int64 fallback_id = v_i32_sel_geq_i32_b(last_nz, 0, last_nz, argmax_vec);
-    int64 sampled_id = v_i32_sel_eq_i32_b(found, 1, win_base + l0, fallback_id);
-    v_i32_st_tnsr_partial(out_pos, output_ids, sampled_id, 0, 0);
+    final_out_id = v_i32_sel_eq_i32_b(found, 1, win_base + l0, fallback_id);
     if (stats_mode != 0) {
       float64 found_v = v_f32_reduce_nolut_max(v_f32_sel_eq_i32_b((int64)lanes, l0, win_v, ni));
       float64 fb_nz_v = v_f32_reduce_nolut_max(
           v_f32_sel_eq_i32_b(last_nz_vec, last_nz, last_nz_v, ni));
       float64 fb_v = v_f32_sel_geq_i32_b(last_nz, 0, fb_nz_v, max_vec);
-      float64 chosen_raw = v_f32_sel_eq_i32_b(found, 1, found_v, fb_v);
-      const int _reuse_sum =
+      final_chosen_raw = v_f32_sel_eq_i32_b(found, 1, found_v, fb_v);
+      final_have_chosen_raw = 1;
+      final_have_full_sum =
           (stats_mode == 1) && (!do_topk) && (!do_minp) && pass3_has_total_w;
-      EMIT_SCALAR_STATS(sampled_id, 1, chosen_raw, _reuse_sum, pass3_total_w);
+      final_full_sum = pass3_total_w;
     }
+    }  // end (temp > 0.0f && eff_top_k > 1)
+
+    v_i32_st_tnsr_partial(out_pos, output_ids, final_out_id, 0, 0);
+    EMIT_SCALAR_STATS(final_out_id, final_have_chosen_raw, final_chosen_raw,
+                      final_have_full_sum, final_full_sum);
 
     #undef EMIT_SCALAR_STATS
     #undef APPLY_TOPK_MASK

@@ -86,51 +86,25 @@ static inline float64 rsk_block64_k8(tensor in, int r0, int op, int is_bf16, uin
                                      uchar256 mx1, uchar256 mx2, uchar256 mx4) {
   float64 out64 = 0.0f;
   const int b0 = r0 * 8;
-  float64 p0, p1;
-  if (!is_bf16) {
-    p0 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 +   0, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 +  64, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), out64);
-
-    p0 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 128, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 192, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), out64);
-
-    p0 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 256, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 320, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), out64);
-
-    p0 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 384, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(v_f32_ld_tnsr_b((int5){b0 + 448, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), out64);
-  } else {
-    const float128 f01 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 +   0, 0, 0, 0, 0}, in), SW_LINEAR);
-    p0 = rsk_reduce8_vec(f01.v1, op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(f01.v2, op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(1, 0, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(2, 0, 0, 0), out64);
-
-    const float128 f23 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 + 128, 0, 0, 0, 0}, in), SW_LINEAR);
-    p0 = rsk_reduce8_vec(f23.v1, op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(f23.v2, op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 1, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 2, 0, 0), out64);
-
-    const float128 f45 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 + 256, 0, 0, 0, 0}, in), SW_LINEAR);
-    p0 = rsk_reduce8_vec(f45.v1, op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(f45.v2, op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 1, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 2, 0), out64);
-
-    const float128 f67 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 + 384, 0, 0, 0, 0}, in), SW_LINEAR);
-    p0 = rsk_reduce8_vec(f67.v1, op, l8, mx1, mx2, mx4);
-    p1 = rsk_reduce8_vec(f67.v2, op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(p0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 1), out64);
-    out64 = v_f32_mov_dual_group_all_b(rsk_swap_g01(p1), 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 2), out64);
+  #pragma clang loop unroll(disable)
+  for (int dg = 0; dg < 4; ++dg) {
+    float64 v0, v1;
+    if (!is_bf16) {
+      v0 = v_f32_ld_tnsr_b((int5){b0 + dg * 128 +  0, 0, 0, 0, 0}, in);
+      v1 = v_f32_ld_tnsr_b((int5){b0 + dg * 128 + 64, 0, 0, 0, 0}, in);
+    } else {
+      const float128 f01 = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_b((int5){b0 + dg * 128, 0, 0, 0, 0}, in), SW_LINEAR);
+      v0 = f01.v1;
+      v1 = f01.v2;
+    }
+    const float64 p0 = rsk_reduce8_vec(v0, op, l8, mx1, mx2, mx4);
+    const float64 p1 = rsk_swap_g01(rsk_reduce8_vec(v1, op, l8, mx1, mx2, mx4));
+    const float64 pair = v_f32_mov_group_b(p1, 0xffffffff, SW_GROUP1_EN | SW_DUAL_GROUP0_EN, p0);
+    if (dg == 0)      out64 = v_f32_mov_dual_group_all_b(pair, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 0, 0, 0), out64);
+    else if (dg == 1) out64 = v_f32_mov_dual_group_all_b(pair, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), out64);
+    else if (dg == 2) out64 = v_f32_mov_dual_group_all_b(pair, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out64);
+    else              out64 = v_f32_mov_dual_group_all_b(pair, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out64);
   }
   return out64;
 }
@@ -139,26 +113,27 @@ static inline float64 rsk_block64_k4(tensor in, int r0, int op, int is_bf16, uin
                                      uchar256 mx1, uchar256 mx2, uchar256 mx4) {
   float64 out64 = 0.0f;
   const int b0 = r0 * 4;
-  if (!is_bf16) {
-    const float64 d0 = rsk_reduce4_vec(v_f32_ld_tnsr_b((int5){b0 +   0, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    const float64 d1 = rsk_reduce4_vec(v_f32_ld_tnsr_b((int5){b0 +  64, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    const float64 d2 = rsk_reduce4_vec(v_f32_ld_tnsr_b((int5){b0 + 128, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    const float64 d3 = rsk_reduce4_vec(v_f32_ld_tnsr_b((int5){b0 + 192, 0, 0, 0, 0}, in), op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(d0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 0, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d1, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d2, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d3, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out64);
-  } else {
-    const float128 f01 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 +   0, 0, 0, 0, 0}, in), SW_LINEAR);
-    const float128 f23 = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){b0 + 128, 0, 0, 0, 0}, in), SW_LINEAR);
-    const float64 d0 = rsk_reduce4_vec(f01.v1, op, l8, mx1, mx2, mx4);
-    const float64 d1 = rsk_reduce4_vec(f01.v2, op, l8, mx1, mx2, mx4);
-    const float64 d2 = rsk_reduce4_vec(f23.v1, op, l8, mx1, mx2, mx4);
-    const float64 d3 = rsk_reduce4_vec(f23.v2, op, l8, mx1, mx2, mx4);
-    out64 = v_f32_mov_dual_group_all_b(d0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 0, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d1, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d2, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out64);
-    out64 = v_f32_mov_dual_group_all_b(d3, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out64);
+  #pragma clang loop unroll(disable)
+  for (int h = 0; h < 2; ++h) {
+    float64 v0, v1;
+    if (!is_bf16) {
+      v0 = v_f32_ld_tnsr_b((int5){b0 + h * 128 +  0, 0, 0, 0, 0}, in);
+      v1 = v_f32_ld_tnsr_b((int5){b0 + h * 128 + 64, 0, 0, 0, 0}, in);
+    } else {
+      const float128 f01 = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_b((int5){b0 + h * 128, 0, 0, 0, 0}, in), SW_LINEAR);
+      v0 = f01.v1;
+      v1 = f01.v2;
+    }
+    const float64 d0 = rsk_reduce4_vec(v0, op, l8, mx1, mx2, mx4);
+    const float64 d1 = rsk_reduce4_vec(v1, op, l8, mx1, mx2, mx4);
+    if (h == 0) {
+      out64 = v_f32_mov_dual_group_all_b(d0, 0xffffffff, 0, 0, 0, 0, MkWrA(3, 0, 0, 0), out64);
+      out64 = v_f32_mov_dual_group_all_b(d1, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), out64);
+    } else {
+      out64 = v_f32_mov_dual_group_all_b(d0, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), out64);
+      out64 = v_f32_mov_dual_group_all_b(d1, 0xffffffff, 0, 0, 0, 0, MkWrA(0, 0, 0, 3), out64);
+    }
   }
   return out64;
 }
@@ -169,6 +144,7 @@ static inline float64 rsk_reduce16_block(tensor in, int r0, int op, int is_bf16,
   float64 out64 = 0.0f;
   // Pack 4 DGs of `v` into lanes [0..3] of DG0.G0, then combine pairs into 8-lane groups.
   const int b0 = r0 * 16;
+  #pragma clang loop unroll(disable)
   for (int pair = 0; pair < 8; ++pair) {
     float64 va = rsk_load_f32(in, b0 + pair * 128 +  0, is_bf16);
     float64 vb = rsk_load_f32(in, b0 + pair * 128 + 64, is_bf16);
@@ -236,58 +212,37 @@ void main(tensor in, tensor out, int rows, int K, int op, int is_bf16) {
   const uchar256 mx4 = (uchar256)((128u + (l8 ^ 4u)) * 0x01010101u);
 
   int r = beg[0];
-  if (!is_bf16) {
-    if (K == 8) {
+  const int row_step = is_bf16 ? 128 : 64;
+  const int n_halves = is_bf16 ? 2 : 1;
+  if (K == 4 || K == 8 || K == 16) {
+    #pragma clang loop unroll(disable)
+    for (; r + row_step <= r_end; r += row_step) {
+      float64 o0 = 0.0f;
+      float64 o1 = 0.0f;
       #pragma clang loop unroll(disable)
-      for (; r + 64 <= r_end; r += 64) {
-        const float64 o = rsk_block64_k8(in, r, op, 0, l8, mx1, mx2, mx4);
-        v_f32_st_tnsr((int5){r, 0, 0, 0, 0}, out, o);
+      for (int hi = 0; hi < n_halves; ++hi) {
+        const int rh = r + hi * 64;
+        float64 o = 0.0f;
+        if (K == 8)      o = rsk_block64_k8(in, rh, op, is_bf16, l8, mx1, mx2, mx4);
+        else if (K == 4) o = rsk_block64_k4(in, rh, op, is_bf16, l8, mx1, mx2, mx4);
+        else             o = rsk_reduce16_block(in, rh, op, is_bf16, l8, mx1, mx2, mx4);
+        if (hi == 0) o0 = o;
+        else         o1 = o;
       }
-    } else if (K == 4) {
-      #pragma clang loop unroll(disable)
-      for (; r + 64 <= r_end; r += 64) {
-        const float64 o = rsk_block64_k4(in, r, op, 0, l8, mx1, mx2, mx4);
-        v_f32_st_tnsr((int5){r, 0, 0, 0, 0}, out, o);
-      }
-    } else if (K == 16) {
-      #pragma clang loop unroll(disable)
-      for (; r + 64 <= r_end; r += 64) {
-        const float64 o = rsk_reduce16_block(in, r, op, 0, l8, mx1, mx2, mx4);
-        v_f32_st_tnsr((int5){r, 0, 0, 0, 0}, out, o);
+      if (!is_bf16) {
+        v_f32_st_tnsr((int5){r, 0, 0, 0, 0}, out, o0);
+      } else {
+        v_bf16_st_tnsr((int5){r, 0, 0, 0, 0}, out,
+                       convert_float128_to_bfloat128((float128){o0, o1}, SW_LINEAR | SW_RHNE));
       }
     }
-    for (; r < r_end; ++r) {
-      const float64 val = rsk_tail_row(in, r, K, op, 0);
+  }
+  #pragma clang loop unroll(disable)
+  for (; r < r_end; ++r) {
+    const float64 val = rsk_tail_row(in, r, K, op, is_bf16);
+    if (!is_bf16) {
       v_f32_st_tnsr_partial((int5){r, 0, 0, 0, 0}, out, val, 0, 0);
-    }
-  } else {
-    if (K == 8) {
-      #pragma clang loop unroll(disable)
-      for (; r + 128 <= r_end; r += 128) {
-        const float64 o0 = rsk_block64_k8(in, r,      op, 1, l8, mx1, mx2, mx4);
-        const float64 o1 = rsk_block64_k8(in, r + 64, op, 1, l8, mx1, mx2, mx4);
-        v_bf16_st_tnsr((int5){r, 0, 0, 0, 0}, out,
-                       convert_float128_to_bfloat128((float128){o0, o1}, SW_LINEAR | SW_RHNE));
-      }
-    } else if (K == 4) {
-      #pragma clang loop unroll(disable)
-      for (; r + 128 <= r_end; r += 128) {
-        const float64 o0 = rsk_block64_k4(in, r,      op, 1, l8, mx1, mx2, mx4);
-        const float64 o1 = rsk_block64_k4(in, r + 64, op, 1, l8, mx1, mx2, mx4);
-        v_bf16_st_tnsr((int5){r, 0, 0, 0, 0}, out,
-                       convert_float128_to_bfloat128((float128){o0, o1}, SW_LINEAR | SW_RHNE));
-      }
-    } else if (K == 16) {
-      #pragma clang loop unroll(disable)
-      for (; r + 128 <= r_end; r += 128) {
-        const float64 o0 = rsk_reduce16_block(in, r,      op, 1, l8, mx1, mx2, mx4);
-        const float64 o1 = rsk_reduce16_block(in, r + 64, op, 1, l8, mx1, mx2, mx4);
-        v_bf16_st_tnsr((int5){r, 0, 0, 0, 0}, out,
-                       convert_float128_to_bfloat128((float128){o0, o1}, SW_LINEAR | SW_RHNE));
-      }
-    }
-    for (; r < r_end; ++r) {
-      const float64 val = rsk_tail_row(in, r, K, op, 1);
+    } else {
       const bfloat128 ob = convert_float128_to_bfloat128((float128){val, (float64)0.0f}, SW_LINEAR | SW_RHNE);
       v_bf16_st_tnsr_partial((int5){r, 0, 0, 0, 0}, out, ob, 0, 0);
     }
