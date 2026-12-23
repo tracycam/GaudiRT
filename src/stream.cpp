@@ -1477,8 +1477,7 @@ struct Stream::Impl {
         bool& published;
         ~ArbiterPublishGuard() noexcept {
           if (!published && !s.stream_faulted && s.submit_epoch != saved_epoch) {
-            res.arbiter.publish_epoch(s.owned_slot, s.current_long_so(),
-                                      /*configured_pipe_mons=*/false);
+            res.arbiter.publish_epoch(s.owned_slot, s.current_long_so());
             published = true;
           }
         }
@@ -1575,7 +1574,7 @@ struct Stream::Impl {
       }
       tx.commit();
       tguard.commit(target, pi);
-      scq.arbiter.publish_epoch(owned_slot, current_long_so(), /*configured_pipe_mons=*/false);
+      scq.arbiter.publish_epoch(owned_slot, current_long_so());
       arbiter_published = true;
     }
     if (submit_via_cb) {
@@ -1704,29 +1703,6 @@ struct Stream::Impl {
   void dispatch_eager(const PackedGraph& packed,
                       std::shared_ptr<TpcCodeAlloc> kernel_ref) {
     dispatch_eager_packed(packed, std::move(kernel_ref), {});
-  }
-
-  void emit_static_pipe_mons_config(const Device::Impl::StaticPipeSync& ps) {
-    // 26 monitors x 4 LBW writes x 12B = 1,248 bytes in CCB (paid ONCE per Device lifetime).
-    // Caller must have already ensured >= 2048 B of free CCB space.
-    auto cfg_one = [&](const detail::MonRef& mon, uint64_t fence3_addr) {
-      const uint64_t sm = mon.sm_base;
-      const uint32_t m = mon.mon_idx;
-      push_lbw_write(detail::sm_mon_cfg(sm, m),
-                     detail::encode_mon_config(ps.pipe_sobs.so_idx, /*wr_num_m1=*/0u,
-                                               /*is_long=*/false));
-      push_lbw_write(detail::sm_mon_addrh(sm, m),
-                     static_cast<uint32_t>(fence3_addr >> 32));
-      push_lbw_write(detail::sm_mon_addrl(sm, m),
-                     static_cast<uint32_t>(fence3_addr & 0xFFFFFFFFull));
-      push_lbw_write(detail::sm_mon_data(sm, m), 1u);
-    };
-    for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
-      cfg_one(ps.tpc_mons[c], detail::tpc_static_fence3_addr(c));
-    }
-    for (uint32_t m = 0u; m < detail::kStaticNumMmeCores; ++m) {
-      cfg_one(ps.mme_mons[m], detail::mme_static_fence3_addr(m));
-    }
   }
 
   void dispatch_static_pred_seg(const StaticPredSegment& seg,
@@ -1906,32 +1882,25 @@ struct Stream::Impl {
         detail::LongSoRef prev_lso{};
         const bool switched = scq.arbiter.begin_epoch(owned_slot, prev_lso);
         bool arbiter_published = false;
-        bool configured_mons = false;
         const uint64_t pre_arb_epoch = submit_epoch;
         struct ArbiterPublishGuard {
           Impl& s;
           const decltype(scq)& res;
           uint64_t saved_epoch;
           bool& published;
-          bool& cfg_mons;
           ~ArbiterPublishGuard() noexcept {
             if (!published && !s.stream_faulted && s.submit_epoch != saved_epoch) {
-              res.arbiter.publish_epoch(s.owned_slot, s.current_long_so(), cfg_mons);
+              res.arbiter.publish_epoch(s.owned_slot, s.current_long_so());
               published = true;
             }
           }
-        } arb_guard{*this, scq, pre_arb_epoch, arbiter_published, configured_mons};
+        } arb_guard{*this, scq, pre_arb_epoch, arbiter_published};
         CcbTxGuard tx(*this);
 
         // 0. If the previous Static-CQ epoch ran on a different Compute stream, order
         //    this epoch strictly after it on-device (zero host blocking).
         if (switched) {
           emit_wait_long_so(prev_lso, hw_wait_fence_id, /*do_submit=*/false);
-        }
-
-        if (sub.num_pipe_sobs_used > 0u && !scq.arbiter.pipe_mons_configured()) {
-          emit_static_pipe_mons_config(*pipe_sync);
-          configured_mons = true;
         }
 
         // 1. Reset any inline pipe SOBs used by this epoch, plus seg_done_sob, and arm done_mon.
@@ -2010,7 +1979,7 @@ struct Stream::Impl {
         }
         tx.commit();
         tguard.commit(target, pi);
-        scq.arbiter.publish_epoch(owned_slot, current_long_so(), configured_mons);
+        scq.arbiter.publish_epoch(owned_slot, current_long_so());
         arbiter_published = true;
         if (profiler != nullptr) {
           sub_pre_ns = pre_ns;

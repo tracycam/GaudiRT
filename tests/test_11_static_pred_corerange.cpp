@@ -57,13 +57,14 @@ int main(int argc, char** argv) {
   TpcKernel k_add = TpcKernel::load(*dev, add_elf);
   TpcKernel k_scale = TpcKernel::load(*dev, scale_elf);
 
-  // Allocate two 256B-aligned predicate lines in HBM.
-  Buffer pred_line_a = dev->alloc_hbm(256u, 256u);
-  Buffer pred_line_b = dev->alloc_hbm(256u, 256u);
-  auto write_pred_line = [&](const Buffer& buf, const std::vector<std::pair<uint32_t, int32_t>>& kvs) {
+  // Allocate 256B-aligned predicate lines in 48 MiB SRAM (mandatory ARC V2 baseline).
+  const uint64_t sram_base = dev->props().sram_base;
+  const uint64_t pred_line_a_addr = sram_base + 0x0000ull;
+  const uint64_t pred_line_b_addr = sram_base + 0x0100ull;
+  auto write_pred_line = [&](uint64_t addr, const std::vector<std::pair<uint32_t, int32_t>>& kvs) {
     std::array<int32_t, 64> line{};
     for (const auto& kv : kvs) line[kv.first] = kv.second;
-    dev->copy_h2d(buf.dev_addr, line.data(), 256u);
+    dev->copy_h2d(addr, line.data(), 256u);
   };
 
   // =========================================================================
@@ -88,7 +89,7 @@ int main(int argc, char** argv) {
 
     // 0a. COLD-DEVICE FIRST MME: 2-bucket ({1, 2}) parameterized PatchSlot GraphExec
     //     with capture-time addr=0 unbound PatchSlots, all predicates OFF!
-    write_pred_line(pred_line_a, {{8u, 1}});
+    write_pred_line(pred_line_a_addr, {});
     const uint32_t bs[4] = {1u, 2u, 4u, 8u};
     {
       s.begin_capture();
@@ -103,7 +104,7 @@ int main(int argc, char** argv) {
         gp.dtype_out = DType::FP32;
         gp.trans_b = true;
         gp.relu = true;
-        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        gp.predicate = PredicateRef(pred_line_a_addr, static_cast<uint8_t>(9u + i), 7u);
         s.gemm(gp);
       }
       GraphExec gx2 = s.end_capture();
@@ -117,7 +118,7 @@ int main(int argc, char** argv) {
       for (float v : hc) REQUIRE(v == -333.0f);
 
       // Activate bucket 1 (batch=2) -> first 2*M*N == 32.0f, tail untouched.
-      write_pred_line(pred_line_a, {{7u, 1}, {10u, 1}});
+      write_pred_line(pred_line_a_addr, {{7u, 1}, {10u, 1}});
       s.launch(gx2);
       s.sync();
       dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
@@ -127,7 +128,7 @@ int main(int argc, char** argv) {
 
     // 0b. 4-bucket ({1, 2, 4, 8}) parameterized PatchSlot GraphExec (all-skipped -> bucket 2 -> all-skipped).
     dev->copy_h2d(bc.dev_addr, h_sent.data(), h_sent.size() * 4u);
-    write_pred_line(pred_line_a, {{8u, 1}});
+    write_pred_line(pred_line_a_addr, {});
     {
       s.begin_capture();
       AddrRef pa = s.param_addr(0ull);
@@ -141,7 +142,7 @@ int main(int argc, char** argv) {
         gp.dtype_out = DType::FP32;
         gp.trans_b = true;
         gp.relu = true;
-        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        gp.predicate = PredicateRef(pred_line_a_addr, static_cast<uint8_t>(9u + i), 7u);
         s.gemm(gp);
       }
       GraphExec gx4 = s.end_capture();
@@ -154,7 +155,7 @@ int main(int argc, char** argv) {
       dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
       for (float v : hc) REQUIRE(v == -333.0f);
 
-      write_pred_line(pred_line_a, {{7u, 1}, {11u, 1}});
+      write_pred_line(pred_line_a_addr, {{7u, 1}, {11u, 1}});
       s.launch(gx4);
       s.sync();
       dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
@@ -163,7 +164,7 @@ int main(int argc, char** argv) {
 
       // Return to all-skipped after active bucket -> buffer stays unchanged.
       dev->copy_h2d(bc.dev_addr, h_sent.data(), h_sent.size() * 4u);
-      write_pred_line(pred_line_a, {{8u, 1}});
+      write_pred_line(pred_line_a_addr, {});
       s.launch(gx4);
       s.sync();
       dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
@@ -182,7 +183,7 @@ int main(int argc, char** argv) {
         gp.dtype_out = DType::FP32;
         gp.trans_b = true;
         gp.relu = true;
-        gp.predicate = PredicateRef(pred_line_a.dev_addr, static_cast<uint8_t>(9u + i), 0u, 7u, 8u);
+        gp.predicate = PredicateRef(pred_line_a_addr, static_cast<uint8_t>(9u + i), 7u);
         s.gemm(gp);
       }
     });
@@ -216,10 +217,10 @@ int main(int argc, char** argv) {
     gp.M = M; gp.N = N; gp.K = K;
     gp.dtype_in = DType::BF16;
     gp.dtype_out = DType::FP32;
-    gp.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
+    gp.predicate = PredicateRef(pred_line_a_addr, 3u);
 
     // 1a. Eager pred=0 -> output MUST stay untouched (-777.0f)
-    write_pred_line(pred_line_a, {{3u, 0}});
+    write_pred_line(pred_line_a_addr, {{3u, 0}});
     s.gemm(gp);
     s.sync();
     std::vector<float> hc(M * N, 0.0f);
@@ -227,7 +228,7 @@ int main(int argc, char** argv) {
     for (float v : hc) REQUIRE(v == -777.0f);
 
     // 1b. Eager pred=1 -> output MUST equal K * 1.0 * 0.5 = 64.0f
-    write_pred_line(pred_line_a, {{3u, 1}});
+    write_pred_line(pred_line_a_addr, {{3u, 1}});
     s.gemm(gp);
     s.sync();
     dev->copy_d2h(hc.data(), bc.dev_addr, hc.size() * 4u);
@@ -271,13 +272,13 @@ int main(int argc, char** argv) {
       bg.M = BM; bg.N = BN; bg.K = BK;
       bg.dtype_in = DType::BF16;
       bg.dtype_out = DType::FP32;
-      bg.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
+      bg.predicate = PredicateRef(pred_line_a_addr, 3u);
       g_skip.add_gemm(bg);
     }
     GraphExec ex_skip = g_skip.compile(*dev);
 
     const int iters = 50;
-    write_pred_line(pred_line_a, {{3u, 1}});
+    write_pred_line(pred_line_a_addr, {{3u, 1}});
     ex_skip.launch(s);
     s.sync();
     auto t0_on = std::chrono::steady_clock::now();
@@ -286,7 +287,7 @@ int main(int argc, char** argv) {
     auto t1_on = std::chrono::steady_clock::now();
     const double us_on = std::chrono::duration<double, std::micro>(t1_on - t0_on).count() / iters;
 
-    write_pred_line(pred_line_a, {{3u, 0}});
+    write_pred_line(pred_line_a_addr, {{3u, 0}});
     ex_skip.launch(s);
     s.sync();
     auto t0_off = std::chrono::steady_clock::now();
@@ -326,22 +327,31 @@ int main(int argc, char** argv) {
     dev->copy_h2d(ma.dev_addr, hma.data(), hma.size() * 2u);
     dev->copy_h2d(mb.dev_addr, hmb.data(), hmb.size() * 2u);
 
+    // Verify fail-fast rejection of non-SRAM (HBM) PredicateRef::line under ARC V2 baseline.
+    {
+      Graph g_hbm;
+      GemmParams gp{};
+      gp.addr_a = ma.dev_addr; gp.addr_b = mb.dev_addr; gp.addr_c = mc.dev_addr;
+      gp.M = 128; gp.N = 128; gp.K = 128;
+      gp.dtype_in = DType::BF16; gp.dtype_out = DType::FP32;
+      gp.predicate = PredicateRef(x1.dev_addr, 1u);
+      g_hbm.add_gemm(gp);
+      bool rejected = false;
+      try { (void)g_hbm.compile(*dev); } catch (const std::invalid_argument&) { rejected = true; }
+      REQUIRE(rejected);
+    }
+
     s.begin_capture();
-    AddrRef p_pred = s.param_addr(pred_line_a.dev_addr);
     AddrRef p_out1 = s.param_addr(y1.dev_addr);
     SrfArg p_alpha = s.param_srf_f32(3.0f);
 
-    // Concurrent in ONE Static-CQ sub-segment:
-    //   - CoreRange{0,12} pred=3: p_out1 = p_alpha * x1
-    //   - CoreRange{12,24} pred=4: y2 = x1 + x2
-    //   - MME pred=5: mc = ma @ mb (= 32.0f)
     {
       TpcLaunchParams lp1{};
       lp1.grid = {1u, R, 1u, 1u, 1u};
       lp1.box = {1u, 1u, 1u, 1u, 1u};
       lp1.srfs = {p_alpha};
       lp1.core_range = CoreRange(0u, 12u);
-      lp1.predicate = PredicateRef(p_pred, 3u);
+      lp1.predicate = PredicateRef(pred_line_a_addr, 1u);
       s.tpc(k_scale, {TensorDesc::read(x1.dev_addr, DType::FP32, {C, R}),
                       TensorDesc::write(p_out1, DType::FP32, {C, R})},
             lp1);
@@ -351,7 +361,7 @@ int main(int argc, char** argv) {
       lp2.grid = {1u, R, 1u, 1u, 1u};
       lp2.box = {1u, 1u, 1u, 1u, 1u};
       lp2.core_range = CoreRange(12u, 24u);
-      lp2.predicate = PredicateRef(p_pred, 4u);
+      lp2.predicate = PredicateRef(pred_line_a_addr, 2u);
       s.tpc(k_add, {TensorDesc::read(x1.dev_addr, DType::FP32, {C, R}),
                     TensorDesc::read(x2.dev_addr, DType::FP32, {C, R}),
                     TensorDesc::write(y2.dev_addr, DType::FP32, {C, R})},
@@ -365,13 +375,12 @@ int main(int argc, char** argv) {
       gp.M = 128; gp.N = 128; gp.K = 128;
       gp.dtype_in = DType::BF16;
       gp.dtype_out = DType::FP32;
-      gp.predicate = PredicateRef(p_pred, 5u);
+      gp.predicate = PredicateRef(pred_line_a_addr, 3u);
       s.gemm(gp);
     }
     GraphExec ex = s.end_capture();
 
-    // Replay A: pred_line_a = {3:1, 4:0, 5:1}, p_out1 = y1, alpha = 3.0
-    write_pred_line(pred_line_a, {{3u, 1}, {4u, 0}, {5u, 1}});
+    write_pred_line(pred_line_a_addr, {{1u, 1}, {2u, 0}, {3u, 1}});
     dev->copy_h2d(y1.dev_addr, hzero.data(), n * 4u);
     dev->copy_h2d(y2.dev_addr, hzero.data(), n * 4u);
     dev->copy_h2d(mc.dev_addr, hmc_init.data(), hmc_init.size() * 4u);
@@ -382,16 +391,14 @@ int main(int argc, char** argv) {
     dev->copy_d2h(got.data(), y1.dev_addr, n * 4u);
     for (float v : got) REQUIRE(std::fabs(v - 6.0f) < 1e-5f);
     dev->copy_d2h(got.data(), y2.dev_addr, n * 4u);
-    for (float v : got) REQUIRE(v == -99.0f);  // pred=4 skipped!
+    for (float v : got) REQUIRE(v == -99.0f);
     dev->copy_d2h(got_m.data(), mc.dev_addr, got_m.size() * 4u);
     for (float v : got_m) REQUIRE(std::fabs(v - 32.0f) < 1e-3f);
 
-    // Replay B: hot-rebind predicate line -> pred_line_b = {3:1, 4:1, 5:0}, p_out1 -> z1, alpha -> 4.5
-    write_pred_line(pred_line_b, {{3u, 1}, {4u, 1}, {5u, 0}});
+    write_pred_line(pred_line_a_addr, {{1u, 1}, {2u, 1}, {3u, 0}});
     dev->copy_h2d(z1.dev_addr, hzero.data(), n * 4u);
     dev->copy_h2d(y2.dev_addr, hzero.data(), n * 4u);
     dev->copy_h2d(mc.dev_addr, hmc_init.data(), hmc_init.size() * 4u);
-    ex.set_addr(p_pred, pred_line_b.dev_addr);
     ex.set_addr(p_out1, z1.dev_addr);
     ex.set_srf_f32(p_alpha, 4.5f);
     ex.launch(s);
@@ -424,8 +431,8 @@ int main(int argc, char** argv) {
 
     // Note: vec_scale_f32 treats data as FP32; bit pattern of 1.0f has bit0=0, while
     // 0.0f has bit0=0 and we want exact int32 bit0=1 vs 0 -> use edma_copy into SRAM pred line!
-    write_pred_line(src_pred_hi, {{3u, 1}});
-    write_pred_line(src_pred_lo, {{3u, 0}});
+    write_pred_line(src_pred_hi.dev_addr, {{3u, 1}});
+    write_pred_line(src_pred_lo.dev_addr, {{3u, 0}});
     std::vector<uint16_t> hma(128u * 128u, f32_to_bf16(2.0f));
     std::vector<uint16_t> hmb(128u * 128u, f32_to_bf16(0.5f));
     dev->copy_h2d(ma.dev_addr, hma.data(), hma.size() * 2u);
@@ -487,8 +494,8 @@ int main(int argc, char** argv) {
     constexpr uint32_t M = 128u, N = 128u, K = 128u;
     constexpr size_t ab_bytes = M * K * 2u;   // 32 KiB BF16
     constexpr size_t c_bytes = M * N * 4u;    // 64 KiB FP32
-    // 3 predicate lines (14 pairs per 256B line => up to 42 stages).
-    Buffer pred_lines = dev->alloc_hbm(3u * 256u, 256u);
+    // 1 SRAM predicate line (63 slots/line => all 32 stages in 1 single 256B line!).
+    const uint64_t pred_lines_addr = sram_base + 0x0200ull;
     Buffer a_buf = dev->alloc_hbm(ab_bytes, 256u);
     Buffer b_buf = dev->alloc_hbm(ab_bytes, 256u);
     Buffer out_buf = dev->alloc_hbm(static_cast<size_t>(kStages) * c_bytes, 256u);
@@ -496,7 +503,6 @@ int main(int argc, char** argv) {
     // Double-buffered SRAM slots for A_scaled[2] (BF16? use FP32 scale -> MME reads a_buf,
     // writes c_sram[sl] -> TPC vec_scale scales c_sram[sl] -> out_buf[t], plus TPC pre-op
     // writes sram_tmp[sl] -> TPC post-op adds sram_tmp[sl] + c_sram[sl] -> out_buf[t]!).
-    const uint64_t sram_base = dev->props().sram_base;
     const AddrRef sram_c0(sram_base + 0x100000ull);
     const AddrRef sram_c1(sram_base + 0x120000ull);
     const AddrRef sram_t0(sram_base + 0x140000ull);
@@ -510,22 +516,16 @@ int main(int argc, char** argv) {
     dev->copy_h2d(dummy_in.dev_addr, hd.data(), c_bytes);
 
     auto set_stage_mask = [&](const std::vector<bool>& active) {
-      std::array<int32_t, 3u * 64u> lines{};
+      std::array<int32_t, 64u> line{};
       for (uint32_t t = 0u; t < kStages; ++t) {
-        const uint32_t li = t / 14u;
-        const uint32_t pid = 3u + 2u * (t % 14u);
-        lines[li * 64u + pid] = active[t] ? 1 : 0;
-        lines[li * 64u + pid + 1u] = active[t] ? 0 : 1;  // exact complement!
+        line[1u + t] = active[t] ? 1 : 0;
       }
-      dev->copy_h2d(pred_lines.dev_addr, lines.data(), lines.size() * sizeof(int32_t));
+      dev->copy_h2d(pred_lines_addr, line.data(), line.size() * sizeof(int32_t));
     };
 
     Graph g_pipe;
     for (uint32_t t = 0u; t < kStages; ++t) {
-      const uint32_t li = t / 14u;
-      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (t % 14u));
-      const PredicateRef pr(pred_lines.dev_addr + static_cast<uint64_t>(li) * 256ull,
-                            pid, static_cast<uint8_t>(pid + 1u));
+      const PredicateRef pr(pred_lines_addr, static_cast<uint8_t>(1u + t));
       const AddrRef s_c = (t % 2u == 0u) ? sram_c0 : sram_c1;
       const AddrRef s_t = (t % 2u == 0u) ? sram_t0 : sram_t1;
       const AddrRef dst_t(out_buf.dev_addr + static_cast<uint64_t>(t) * c_bytes);
@@ -625,7 +625,7 @@ int main(int argc, char** argv) {
 
     std::printf("[Test 4] 32-stage (96-op) TPC->MME->TPC inline-fenced pipeline: ON=%.2f us, OFF=%.2f us (%.2f us/stage, %.1fx skip speedup)\n",
                 us_on, us_off, us_off / static_cast<double>(kStages), us_on / std::max(us_off, 1e-6));
-    REQUIRE(us_off < 80.0);
+    REQUIRE(us_off < 30.0);
     REQUIRE(us_on > us_off * 2.0);
 
     // 4f. Dynamic-WD recovery check right after multi-chunk inline-fenced Static-CQ!
@@ -681,14 +681,14 @@ int main(int argc, char** argv) {
     }
 
     // (a) Multi-chunk Static-CQ GraphExec straddling target_4g if unguarded
-    write_pred_line(pred_line_a, {{3u, 1}});
+    write_pred_line(pred_line_a_addr, {{3u, 1}});
     s.begin_capture();
     for (uint32_t rep = 0u; rep < 36u; ++rep) {
       TpcLaunchParams lp{};
       lp.grid = {1u, 24u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
       lp.srfs = {SrfArg::f32(static_cast<float>(rep + 1u))};
-      lp.predicate = PredicateRef(pred_line_a.dev_addr, 3u);
+      lp.predicate = PredicateRef(pred_line_a_addr, 3u);
       s.tpc(k_scale, {TensorDesc::read(in_b.dev_addr, DType::FP32, {64u, 24u}),
                       TensorDesc::write(out_b.dev_addr, DType::FP32, {64u, 24u})}, lp);
     }
@@ -735,8 +735,8 @@ int main(int argc, char** argv) {
     Buffer out0 = dev->alloc_hbm(bytes, 256u);
     Buffer in1 = dev->alloc_hbm(bytes, 256u);
     Buffer out1 = dev->alloc_hbm(bytes, 256u);
-    Buffer pred0 = dev->alloc_hbm(256u, 256u);
-    Buffer pred1 = dev->alloc_hbm(256u, 256u);
+    const uint64_t pred0_addr = pred_line_a_addr;
+    const uint64_t pred1_addr = pred_line_b_addr;
     std::vector<float> hin0(elems, 1.5f), hin1(elems, 2.0f);
     dev->copy_h2d(in0.dev_addr, hin0.data(), bytes);
     dev->copy_h2d(in1.dev_addr, hin1.data(), bytes);
@@ -757,8 +757,8 @@ int main(int argc, char** argv) {
     };
 
     // 6a. Interleaved sequential launches across compute0 and compute1 (ON/OFF toggling).
-    GraphExec g0 = build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 3.0f);
-    GraphExec g1 = build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 11.0f);
+    GraphExec g0 = build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0_addr, 3.0f);
+    GraphExec g1 = build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1_addr, 11.0f);
     for (uint32_t round = 0u; round < 12u; ++round) {
       const bool on0 = (round % 2u) == 0u;
       const bool on1 = (round % 3u) != 0u;
@@ -767,8 +767,8 @@ int main(int argc, char** argv) {
       std::vector<float> init0(elems, sentinel0), init1(elems, sentinel1);
       dev->copy_h2d(out0.dev_addr, init0.data(), bytes);
       dev->copy_h2d(out1.dev_addr, init1.data(), bytes);
-      write_pred_line(pred0, {{3u, on0 ? 1 : 0}});
-      write_pred_line(pred1, {{3u, on1 ? 1 : 0}});
+      write_pred_line(pred0_addr, {{3u, on0 ? 1 : 0}});
+      write_pred_line(pred1_addr, {{3u, on1 ? 1 : 0}});
       g0.launch(s);
       g1.launch(s1);
       s.sync();
@@ -784,21 +784,21 @@ int main(int argc, char** argv) {
 
     // 6b. Concurrent 2-thread contention with distinct graphs and varying values.
     std::array<GraphExec, 4> gs0{
-        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 2.0f),
-        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 5.0f),
-        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 8.0f),
-        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0.dev_addr, 12.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0_addr, 2.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0_addr, 5.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0_addr, 8.0f),
+        build_pred_graph(s, in0.dev_addr, out0.dev_addr, pred0_addr, 12.0f),
     };
     std::array<GraphExec, 4> gs1{
-        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 17.0f),
-        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 21.0f),
-        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 25.0f),
-        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1.dev_addr, 29.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1_addr, 17.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1_addr, 21.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1_addr, 25.0f),
+        build_pred_graph(s1, in1.dev_addr, out1.dev_addr, pred1_addr, 29.0f),
     };
     const float scales0[4] = {5.0f, 8.0f, 11.0f, 15.0f};
     const float scales1[4] = {20.0f, 24.0f, 28.0f, 32.0f};
-    write_pred_line(pred0, {{3u, 1}});
-    write_pred_line(pred1, {{3u, 1}});
+    write_pred_line(pred0_addr, {{3u, 1}});
+    write_pred_line(pred1_addr, {{3u, 1}});
     bool ok0 = false, ok1 = false;
     std::string err0, err1;
     std::thread t0([&]() {
@@ -874,8 +874,8 @@ int main(int argc, char** argv) {
     };
     GraphExec gd0 = build_dyn_graph(s, in0.dev_addr, out0.dev_addr, 4.0f);
     GraphExec gd1 = build_dyn_graph(s1, in1.dev_addr, out1.dev_addr, 9.0f);
-    write_pred_line(pred0, {{3u, 1}});
-    write_pred_line(pred1, {{3u, 1}});
+    write_pred_line(pred0_addr, {{3u, 1}});
+    write_pred_line(pred1_addr, {{3u, 1}});
     for (uint32_t r = 0u; r < 12u; ++r) {
       std::vector<float> ho0(elems, 0.0f), ho1(elems, 0.0f);
       // Dyn || Dyn
@@ -919,10 +919,10 @@ int main(int argc, char** argv) {
     Buffer mid = dev->alloc_hbm(kBytes, 256u);
     Buffer tmp = dev->alloc_hbm(kBytes, 256u);
     Buffer out = dev->alloc_hbm(kBytes, 256u);
-    Buffer pred = dev->alloc_hbm(256u, 256u);
+    const uint64_t pred_addr = pred_line_a_addr;
     std::vector<float> hin(kElems, 3.0f);
     dev->copy_h2d(in.dev_addr, hin.data(), kBytes);
-    write_pred_line(pred, {{3u, 0}, {4u, 1}});
+    write_pred_line(pred_addr, {{3u, 0}});
 
     // Use a non-full CoreRange(0, 12) so all three ops share one StaticPredCompute segment
     // (full-grid unconditional ops go to Dynamic-WD and would seal separate segments).
@@ -945,7 +945,7 @@ int main(int argc, char** argv) {
       lp.box = {1u, 1u, 1u, 1u, 1u};
       lp.core_range = kSub;
       lp.srfs = {SrfArg::f32(5.0f)};
-      lp.predicate = PredicateRef(pred.dev_addr, 3u, 4u);
+      lp.predicate = PredicateRef(pred_addr, 3u);
       g.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 12u}),
                           TensorDesc::write(tmp.dev_addr, DType::FP32, {64u, 12u})}, lp);
     }
@@ -974,12 +974,11 @@ int main(int argc, char** argv) {
     // StaticPredCompute segment must be rejected at launch().
     Graph ga;
     AddrRef p_w = ga.param_addr(out.dev_addr);
-    AddrRef p_pl = ga.param_addr(pred.dev_addr);
     {
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
-      lp.core_range = CoreRange(0u, 1u);  // keep in the same StaticPredCompute segment
+      lp.core_range = CoreRange(0u, 1u);
       lp.srfs = {SrfArg::f32(1.0f)};
       ga.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 1u}),
                            TensorDesc::write(p_w, DType::FP32, {64u, 1u})}, lp);
@@ -989,12 +988,12 @@ int main(int argc, char** argv) {
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
       lp.srfs = {SrfArg::f32(1.0f)};
-      lp.predicate = PredicateRef(p_pl, 3u, 4u);
+      lp.predicate = PredicateRef(pred_addr, 3u);
       ga.add_tpc(k_scale, {TensorDesc::read(in.dev_addr, DType::FP32, {64u, 1u}),
                            TensorDesc::write(tmp.dev_addr, DType::FP32, {64u, 1u})}, lp);
     }
     GraphExec exa = ga.compile(*dev);
-    exa.set_addr(p_w, pred.dev_addr);  // overlap with p_pl!
+    exa.set_addr(p_w, pred_addr);
     bool threw = false;
     try { exa.launch(s); } catch (const std::invalid_argument&) { threw = true; }
     REQUIRE(threw);
@@ -1033,22 +1032,16 @@ int main(int argc, char** argv) {
     dev->copy_h2d(dummy_in.dev_addr, hd.data(), c_bytes);
 
     auto set_sram_mask = [&](const std::vector<bool>& active) {
-      std::array<int32_t, 3u * 64u> lines{};
+      std::array<int32_t, 64u> line{};
       for (uint32_t t = 0u; t < kStages; ++t) {
-        const uint32_t li = t / 14u;
-        const uint32_t pid = 3u + 2u * (t % 14u);
-        lines[li * 64u + pid] = active[t] ? 1 : 0;
-        lines[li * 64u + pid + 1u] = active[t] ? 0 : 1;
+        line[1u + t] = active[t] ? 1 : 0;
       }
-      dev->copy_h2d(sram_preds.addr, lines.data(), lines.size() * sizeof(int32_t));
+      dev->copy_h2d(sram_preds.addr, line.data(), line.size() * sizeof(int32_t));
     };
 
     Graph g_sram;
     for (uint32_t t = 0u; t < kStages; ++t) {
-      const uint32_t li = t / 14u;
-      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (t % 14u));
-      const PredicateRef pr(AddrRef(sram_preds.addr + static_cast<uint64_t>(li) * 256ull),
-                            pid, static_cast<uint8_t>(pid + 1u));
+      const PredicateRef pr(AddrRef(sram_preds.addr), static_cast<uint8_t>(1u + t));
       const AddrRef s_c = (t % 2u == 0u) ? AddrRef(sram_c0) : AddrRef(sram_c1);
       const AddrRef s_t = (t % 2u == 0u) ? AddrRef(sram_t0) : AddrRef(sram_t1);
       const AddrRef dst_t(out_buf.dev_addr + static_cast<uint64_t>(t) * c_bytes);
@@ -1135,12 +1128,10 @@ int main(int argc, char** argv) {
     auto t1_off = std::chrono::steady_clock::now();
     const double us_off = std::chrono::duration<double, std::micro>(t1_off - t0_off).count() / reps;
 
-    std::printf("[Test 8] SRAM-pred 32-stage (96-op, arc_cond=%d): ON=%.2f us, OFF=%.2f us (%.2f us/stage, %.1fx skip speedup)\n",
-                dev->props().arc_cond_dispatch ? 1 : 0, us_on, us_off,
+    std::printf("[Test 8] SRAM-pred 32-stage (96-op, ARC V2): ON=%.2f us, OFF=%.2f us (%.2f us/stage, %.1fx skip speedup)\n",
+                us_on, us_off,
                 us_off / static_cast<double>(kStages), us_on / std::max(us_off, 1e-6));
-    if (dev->props().arc_cond_dispatch) {
-      REQUIRE(us_off < 30.0);
-    }
+    REQUIRE(us_off < 30.0);
   }
 
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");

@@ -1700,11 +1700,10 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
     off += static_cast<int64_t>(plan.mask_slot_bytes);
   }
 
-  auto make_line_slot_pred = [&](uint32_t li, uint8_t pid, uint8_t comp_id,
-                                 uint8_t grp_id = 0u, uint8_t grp_comp = 0u) -> PredicateRef {
+  auto make_line_slot_pred = [&](uint32_t li, uint8_t pid,
+                                 uint8_t grp_id = 0u) -> PredicateRef {
     if (!has_lens) return PredicateRef{};
-    return PredicateRef(pred_sram + static_cast<int64_t>(li) * 256,
-                        pid, comp_id, grp_id, grp_comp);
+    return PredicateRef(pred_sram + static_cast<int64_t>(li) * 256, pid, grp_id);
   };
 
   size_t mme_per_chunk = 0u;
@@ -1768,7 +1767,7 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
       uint32_t cur_buckets[10]{};
       const uint32_t cur_num_buckets =
           cur_compact ? detail::fill_paged_score_buckets(cur_b, cur_buckets) : 0u;
-      const uint32_t cur_slots_per_tile = cur_compact ? (2u + cur_num_buckets) : 2u;
+      const uint32_t cur_slots_per_tile = cur_compact ? (1u + cur_num_buckets) : 1u;
       const uint32_t cur_num_pred_lines =
           has_lens ? detail::paged_score_pred_line_count(plan.num_tiles, cur_slots_per_tile) : 0u;
       const AddrRef q_c =
@@ -1821,23 +1820,22 @@ size_t paged_weighted_score_topk(Stream& stream, KernelCache& cache, SramArena& 
         return make_cacheline_row_launch(cur_b, out_descs);
       };
 
-      const PredicateRef pred_fast = make_line_slot_pred(0u, 3u, 4u);
-      const PredicateRef pred_any_scored = make_line_slot_pred(0u, 5u, 6u);
+      const PredicateRef pred_fast = make_line_slot_pred(0u, 1u);
+      const PredicateRef pred_any_scored = make_line_slot_pred(0u, 2u);
       auto pred_tile_any = [&](uint32_t t) -> PredicateRef {
         if (!has_lens) return PredicateRef{};
         uint32_t li = 0u;
         uint8_t s0 = 0u;
         detail::paged_score_tile_pred_slot(t, cur_slots_per_tile, li, s0);
-        return make_line_slot_pred(li, s0, static_cast<uint8_t>(s0 + 1u));
+        return make_line_slot_pred(li, s0);
       };
       auto pred_tile_mme = [&](uint32_t t, uint32_t bi) -> PredicateRef {
         if (!has_lens) return PredicateRef{};
         uint32_t li = 0u;
         uint8_t s0 = 0u;
         detail::paged_score_tile_pred_slot(t, cur_slots_per_tile, li, s0);
-        if (!cur_compact) return make_line_slot_pred(li, s0, static_cast<uint8_t>(s0 + 1u));
-        return make_line_slot_pred(li, static_cast<uint8_t>(s0 + 2u + bi), 0u,
-                                   s0, static_cast<uint8_t>(s0 + 1u));
+        if (!cur_compact) return make_line_slot_pred(li, s0);
+        return make_line_slot_pred(li, static_cast<uint8_t>(s0 + 1u + bi), s0);
       };
 
       // Stage 0 (1-core Static-CQ inside the SAME epoch via CoreRange{0,1}): compute

@@ -425,6 +425,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                               const MoePlan& plan,
                               AddrRef cold_base,
                               AddrRef hot_base,
+                              AddrRef pred_lines_sram,
                               AddrRef x_bf16,
                               AddrRef topk_ids, AddrRef topk_weights,
                               AddrRef w13, AddrRef w13_scale,
@@ -466,7 +467,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   const AddrRef ws_mx4_flags2      = hot_base + static_cast<int64_t>(lay.mme_mx4_flags2_off);
   const AddrRef ws_mx4_ce13        = hot_base + static_cast<int64_t>(lay.mme_mx4_ce13_off);
   const AddrRef ws_mx4_ce2         = hot_base + static_cast<int64_t>(lay.mme_mx4_ce2_off);
-  const AddrRef ws_pred_lines      = hot_base + static_cast<int64_t>(lay.mme_pred_lines_off);
+  const AddrRef ws_pred_lines      = pred_lines_sram;
   const AddrRef ws_x_scale         = hot_base + static_cast<int64_t>(lay.x_scale_off);
   const AddrRef ws_scratch         = hot_base + static_cast<int64_t>(lay.group_scratch_off);
   const AddrRef ws_w_slot0         = hot_base + static_cast<int64_t>(lay.mme_w_slot0_off);
@@ -595,13 +596,12 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
     // Build hardware QMAN predicates in SRAM right after Phase 1 routing completes so ALL
     // Phase 2 chunks/sub-groups and optional Phase 3 overflow ops execute in a unified
     // Static-CQ inline-fenced pipeline with zero HBM traffic on inactive tiles/chunks.
-    auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
-      const uint32_t li = pair_idx / 14u;
-      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
-      return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll,
-                          pid, static_cast<uint8_t>(pid + 1u));
+    auto make_slot_pred = [&](uint32_t slot_idx) -> PredicateRef {
+      const uint32_t li = slot_idx / 63u;
+      const uint8_t pid = static_cast<uint8_t>(1u + (slot_idx % 63u));
+      return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll, pid);
     };
-    const PredicateRef pred_ovf = make_pair_pred(2u);
+    const PredicateRef pred_ovf = make_slot_pred(2u);
     {
       const uint32_t num_pred_slots = div_ceil(V_max, plan.mme_pred_step);
       TpcLaunchParams lp{};
@@ -682,7 +682,7 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
                  lp);
     }
     {
-      const PredicateRef pred_ovf(ws_pred_lines, 7u, 8u);
+      const PredicateRef pred_ovf(ws_pred_lines, 3u);
       TpcLaunchParams lp{};
       lp.grid = {1u, 1u, 1u, 1u, 1u};
       lp.box = {1u, 1u, 1u, 1u, 1u};
@@ -701,18 +701,17 @@ void run_moe_hybrid_mme_in_ws(Stream& stream, KernelCache& cache,
   }
 
   // Phase 2: Hardware-predicated chunked 2xMME batched GEMM (+ 2-slot SRAM dequant ping-pong)
-  auto make_pair_pred = [&](uint32_t pair_idx) -> PredicateRef {
-    const uint32_t li = pair_idx / 14u;
-    const uint8_t pid = static_cast<uint8_t>(3u + 2u * (pair_idx % 14u));
-    return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll,
-                        pid, static_cast<uint8_t>(pid + 1u));
+  auto make_slot_pred = [&](uint32_t slot_idx) -> PredicateRef {
+    const uint32_t li = slot_idx / 63u;
+    const uint8_t pid = static_cast<uint8_t>(1u + (slot_idx % 63u));
+    return PredicateRef(ws_pred_lines + static_cast<int64_t>(li) * 256ll, pid);
   };
-  const PredicateRef pred_always     = make_pair_pred(0u);
-  const PredicateRef pred_any_active = make_pair_pred(1u);
-  const PredicateRef pred_ovf        = make_pair_pred(2u);
+  const PredicateRef pred_always     = make_slot_pred(0u);
+  const PredicateRef pred_any_active = make_slot_pred(1u);
+  const PredicateRef pred_ovf        = make_slot_pred(2u);
   const PredicateRef pred_finalize   = (res_mode == 1u) ? pred_any_active : pred_always;
   auto pred_slot = [&](uint32_t tile_start) -> PredicateRef {
-    return make_pair_pred(3u + tile_start / plan.mme_pred_step);
+    return make_slot_pred(3u + tile_start / plan.mme_pred_step);
   };
 
   const int64_t w13_e_bytes    = static_cast<int64_t>(N13) * H * mme_elem_sz;
@@ -1151,13 +1150,14 @@ bool sram_can_fit_aligned(const SramArena& arena, size_t bytes, size_t align = 2
 struct MoeWorkspaceBases {
   AddrRef cold{};
   AddrRef hot{};
+  AddrRef pred_lines{};  // Always 256B-aligned SRAM (required by Engine ARC V2 DMA Ch1)
 };
 
 MoeWorkspaceBases resolve_moe_workspace_bases(SramArena& sram, const MoePlan& plan,
                                               AddrRef hbm_workspace, const char* where) {
   if (plan.fits_in_sram && sram_can_fit_aligned(sram, plan.workspace_bytes, 256u)) {
     const AddrRef s = AddrRef(sram.alloc(plan.workspace_bytes, 256u));
-    return {s, s};
+    return {s, s, s + static_cast<int64_t>(plan.layout.mme_pred_lines_off)};
   }
   if (plan.uses_split_sram) {
     if (!has_addr(hbm_workspace)) {
@@ -1171,10 +1171,22 @@ MoeWorkspaceBases resolve_moe_workspace_bases(SramArena& sram, const MoePlan& pl
           ": split-workspace plan requires plan.sram_workspace_bytes in SramArena; "
           "re-plan with MoePlan::plan(cfg, sram.available_aligned(256u))");
     }
-    return {hbm_workspace, AddrRef(sram.alloc(plan.sram_workspace_bytes, 256u))};
+    const AddrRef h = AddrRef(sram.alloc(plan.sram_workspace_bytes, 256u));
+    return {hbm_workspace, h, h + static_cast<int64_t>(plan.layout.mme_pred_lines_off)};
   }
   if (has_addr(hbm_workspace)) {
-    return {hbm_workspace, hbm_workspace};
+    AddrRef pred_sram{};
+    if (plan.resolved_mode == MoeExecMode::HybridMme && plan.mme_num_pred_lines > 0u) {
+      const size_t pred_bytes = static_cast<size_t>(plan.mme_num_pred_lines) * 256u;
+      if (!sram_can_fit_aligned(sram, pred_bytes, 256u)) {
+        throw std::invalid_argument(
+            std::string(where) +
+            ": HybridMme requires " + std::to_string(pred_bytes) +
+            " bytes of SRAM for ARC V2 predicate lines");
+      }
+      pred_sram = AddrRef(sram.alloc(pred_bytes, 256u));
+    }
+    return {hbm_workspace, hbm_workspace, pred_sram};
   }
   throw std::invalid_argument(
       std::string(where) +
@@ -1220,7 +1232,7 @@ void moe_routed_experts(Stream& stream, KernelCache& cache, SramArena& sram,
 
   stream.run_batched([&] {
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
-    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
+    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, ws.pred_lines, x_bf16,
                              topk_ids, topk_weights, w13, w13_scale, w2, w2_scale,
                              AddrRef{}, 0u, out,
                              /*emit_x_quant=*/true, /*emit_mx4_scan=*/true, valid_tokens);
@@ -1387,7 +1399,7 @@ void moe_block(Stream& stream, KernelCache& cache, SramArena& sram,
 
   // 4. Routed experts + fused residual writeback -> out [T, H] (no extra residual_add kernel!)
   if (plan.resolved_mode == MoeExecMode::HybridMme) {
-    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, x_bf16,
+    run_moe_hybrid_mme_in_ws(stream, cache, plan, ws.cold, ws.hot, ws.pred_lines, x_bf16,
                              ws_topk_ids, ws_topk_w, w13, w13_scale, w2, w2_scale,
                              residual, res_mode, out,
                              /*emit_x_quant=*/false, /*emit_mx4_scan=*/false);

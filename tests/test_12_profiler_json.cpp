@@ -226,16 +226,17 @@ int main(int argc, char** argv) {
 
   // 7. Pass-2 predicated MME snapshot overhead isolation (N3-09).
   {
-    Buffer pred = dev->alloc_hbm(256u, 256u);
+    SramArena sram = dev->sram_arena();
+    SramSlice pred = sram.alloc(256u, 256u);
     std::vector<int32_t> hp(64u, 0);
-    hp[3] = 1; hp[4] = 0;
-    dev->copy_h2d(pred.dev_addr, hp.data(), 256u);
+    hp[3] = 1;
+    dev->copy_h2d(pred.addr, hp.data(), 256u);
     Graph g;
     GemmParams gp{};
     gp.M = M; gp.N = N; gp.K = K;
     gp.dtype_in = DType::BF16; gp.dtype_out = DType::BF16;
     gp.addr_a = a_hbm.dev_addr; gp.addr_b = b_hbm.dev_addr; gp.addr_c = c_hbm.dev_addr;
-    gp.predicate = PredicateRef(pred.dev_addr, 3u, 4u);
+    gp.predicate = PredicateRef(pred.addr, 3u);
     g.add_gemm(gp);
     GraphExec ex = g.compile(*dev);
 
@@ -247,8 +248,8 @@ int main(int argc, char** argv) {
     REQUIRE(find_u64(j1, "profiler_overhead_dispatches") >= 1u);
     REQUIRE(find_u64(j1, "total_dispatches") == 1u);
 
-    hp[3] = 0; hp[4] = 1;
-    dev->copy_h2d(pred.dev_addr, hp.data(), 256u);
+    hp[3] = 0;
+    dev->copy_h2d(pred.addr, hp.data(), 256u);
     p.reset();
     ex.launch(st);
     const std::string j0 = p.export_json();

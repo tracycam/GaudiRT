@@ -329,30 +329,30 @@ inline uint32_t fill_paged_score_buckets(uint32_t bc, uint32_t out_buckets[10]) 
   return nb;
 }
 
-// Whole-tile slot-level predicate line packing (slots 3..31 = 29 slots per 256B line;
-// slots 3..6 on line 0 hold `pred_fast` + `pred_any_scored` + complements, leaving 25 slots):
-// guarantees every tile's `pred_tile_any` (+ complement = 2 slots) and ALL `num_buckets`
-// single-slot mutually-exclusive MME predicates (`comp_pred_id = 0`) reside on the SAME 256B line!
+// Whole-tile slot-level predicate line packing (slots 1..63 = 63 slots per 256B line;
+// slots 1..2 on line 0 hold `pred_fast` + `pred_any_scored`, leaving 61 slots):
+// guarantees every tile's `pred_tile_any` and ALL `num_buckets` mutually-exclusive MME
+// predicates reside on the SAME 256B line!
 inline uint32_t paged_score_pred_line_count(uint32_t num_tiles,
                                             uint32_t slots_per_tile) noexcept {
-  const uint32_t t0 = 25u / slots_per_tile;
+  const uint32_t t0 = 61u / slots_per_tile;
   if (num_tiles <= t0) return 1u;
-  const uint32_t tp = 29u / slots_per_tile;
+  const uint32_t tp = 63u / slots_per_tile;
   return 1u + streaming_div_ceil(num_tiles - t0, tp);
 }
 
 inline void paged_score_tile_pred_slot(uint32_t t, uint32_t slots_per_tile,
                                        uint32_t& out_line,
                                        uint8_t& out_slot_in_line) noexcept {
-  const uint32_t t0 = 25u / slots_per_tile;
+  const uint32_t t0 = 61u / slots_per_tile;
   if (t < t0) {
     out_line = 0u;
-    out_slot_in_line = static_cast<uint8_t>(7u + t * slots_per_tile);
+    out_slot_in_line = static_cast<uint8_t>(3u + t * slots_per_tile);
   } else {
-    const uint32_t tp = 29u / slots_per_tile;
+    const uint32_t tp = 63u / slots_per_tile;
     const uint32_t rel = t - t0;
     out_line = 1u + rel / tp;
-    out_slot_in_line = static_cast<uint8_t>(3u + (rel % tp) * slots_per_tile);
+    out_slot_in_line = static_cast<uint8_t>(1u + (rel % tp) * slots_per_tile);
   }
 }
 
@@ -422,7 +422,7 @@ inline PagedScorePlan plan_paged_score_topk(uint32_t batch,
     const bool use_compact = has_row_lens && (bc > 1u) && (bc <= 256u);
     uint32_t buckets[10]{};
     const uint32_t num_buckets = use_compact ? fill_paged_score_buckets(bc, buckets) : 0u;
-    const uint32_t slots_per_tile = use_compact ? (2u + num_buckets) : 2u;
+    const uint32_t slots_per_tile = use_compact ? (1u + num_buckets) : 1u;
     const uint32_t num_pred_lines =
         has_row_lens ? paged_score_pred_line_count(num_tiles, slots_per_tile) : 0u;
     const size_t pred_b = static_cast<size_t>(num_pred_lines) * 256u;

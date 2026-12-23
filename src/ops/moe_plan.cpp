@@ -510,8 +510,8 @@ HybridSchedule build_hybrid_schedule(const MoeConfig& cfg, uint32_t local_e,
   const uint32_t pred_step =
       uses_fp8_mme ? std::max(1u, std::gcd(B, std::gcd(w13_grp, w2_grp))) : B;
   const uint32_t num_pred_slots = div_ceil_u32(num_tiles, pred_step);
-  // 3 control pairs (always, any_active, ovf) + per-slot pairs, 14 pairs per 256B predicate line.
-  const uint32_t num_pred_lines = div_ceil_u32(3u + num_pred_slots, 14u);
+  // 3 control slots (always, any_active, ovf) + per-slot predicates, 63 slots per 256B line.
+  const uint32_t num_pred_lines = div_ceil_u32(3u + num_pred_slots, 63u);
   sc.pred_step = pred_step;
   sc.num_pred_lines = num_pred_lines;
   sc.mme_tok_stride = mme_tok_stride;

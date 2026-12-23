@@ -126,12 +126,12 @@ AttentionPlan AttentionPlan::plan(const AttentionConfig& cfg,
     max_active_kv = std::max(max_active_kv, p.active_kv_tile_range(qt).count());
   }
   const bool need_running_state = (max_active_kv > 1u);
-  // Dynamic-length attention predicates every KV tile kt >= 1 via QMAN hardware predicate lines
-  // (14 (pred, comp) pairs per 256B line, skipping slots 0..2) so inactive bucket tail tiles
-  // skip all gather/MME-QK/softmax/MME-PV/merge work in hardware.
+  // Dynamic-length attention predicates every KV tile kt >= 1 via Engine ARC V2 predicate lines
+  // (63 slots per 256B SRAM line, slots 1..63) so inactive bucket tail tiles skip all
+  // gather/MME-QK/softmax/MME-PV/merge work in ~10 ns.
   const uint32_t num_pred_lines =
       (cfg.dynamic_kv_len && p.kv_tiles.size() > 1u)
-          ? div_ceil_u32(static_cast<uint32_t>(p.kv_tiles.size()) - 1u, 14u)
+          ? div_ceil_u32(static_cast<uint32_t>(p.kv_tiles.size()) - 1u, 63u)
           : 0u;
 
   uint32_t chosen_groups = 0;

@@ -1256,7 +1256,7 @@ int main() {
       bad.M = 0; bad.N = 16; bad.K = 16;
       bad.dtype_in = DType::BF16; bad.dtype_out = DType::BF16;
       bad.addr_a = buf_a.addr(); bad.addr_b = buf_a.addr(); bad.addr_c = buf_b.addr();
-      bad.predicate = PredicateRef(p_pred, 3u, 4u);
+      bad.predicate = PredicateRef(p_pred, 3u);
       CHECK(throws_any([&] { g.add_gemm(bad); }));
       // Record a valid EDMA copy and compile; leaving p_pred unbound MUST succeed (not required!).
       g.add_edma_copy(buf_b.addr(), buf_a.addr(), 256u);

@@ -3,21 +3,20 @@
 // Paged Weighted Score + Top-K:
 //   row_lens   : {batch} INT32              (used when has_row_lens != 0)
 //   req_rows   : {batch} INT32              (used when indirect != 0)
-//   pred_lines : {64, num_pred_lines} INT32 (256B SRAM QMAN predicate lines, 14 pairs/line)
+//   pred_lines : {64, num_pred_lines} INT32 (256B SRAM ARC V2 predicate lines, 63 slots/line)
 //   tile_meta  : {meta_stride, num_tiles} INT32 (used when use_compact != 0):
 //                [0] = active_b(t), [1] = dyn_splits(t), [2 + r] = orig_b for r in [0, active_b)
 //
-// Predicate slot layout (slots 3..31 = 29 usable slots per 256B line;
-// slots 0..2 always remain 0 for Gaudi2 SCAL Engine ARC Pitfall #24 hygiene):
-//   Line 0 slots 3/4 : pred_fast / !pred_fast
-//   Line 0 slots 5/6 : pred_any_scored / !pred_any_scored
-//   Whole-tile slot packing (no mid-tile line straddling; slots_per_tile = 2 + num_buckets when
-//   use_compact != 0 else 2; line 0 holds t0 = 25 / S tiles, lines 1.. hold tp = 29 / S tiles):
+// Predicate slot layout (slots 1..63 = 63 usable slots per 256B line; slot 0 always 0):
+//   Line 0 slot 1 : pred_fast
+//   Line 0 slot 2 : pred_any_scored
+//   Whole-tile slot packing (no mid-tile line straddling; slots_per_tile = 1 + num_buckets when
+//   use_compact != 0 else 1; line 0 holds t0 = 61 / S tiles, lines 1.. hold tp = 63 / S tiles):
 //     When use_compact == 0:
-//       +0/+1 : pred_tile[t] / !pred_tile[t]
+//       +0 : pred_tile[t]
 //     When use_compact != 0:
-//       +0/+1  : pred_tile_any[t] / !pred_tile_any[t] (group_pred_id / group_comp_pred_id)
-//       +2+bi  : pred_tile_mme[t][bi] (single-slot mutex bucket predicate, no complement needed)
+//       +0     : pred_tile_any[t] (group_pred_id)
+//       +1+bi  : pred_tile_mme[t][bi] (mutex bucket predicate)
 
 void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
           int batch, int max_cols, int k, int has_row_lens, int indirect,
@@ -107,9 +106,9 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
     }
   }
 
-  const int slots_per_tile = (use_compact != 0) ? (2 + num_buckets) : 2;
-  const int tiles_line0 = 25 / slots_per_tile;
-  const int tiles_per_line = 29 / slots_per_tile;
+  const int slots_per_tile = (use_compact != 0) ? (1 + num_buckets) : 1;
+  const int tiles_line0 = 61 / slots_per_tile;
+  const int tiles_per_line = 63 / slots_per_tile;
   const int num_lines = (num_tiles <= tiles_line0)
       ? 1
       : (1 + (num_tiles - tiles_line0 + tiles_per_line - 1) / tiles_per_line);
@@ -119,28 +118,25 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
     uint64 line_v = (uint64)0u;
     int t_beg = 0;
     int t_end = 0;
-    int base_slot = 3;
+    int base_slot = 1;
     if (li == 0) {
-      // Slots 3/4 = pred_fast, slots 5/6 = pred_any_scored.
-      line_v = v_u32_sel_eq_u32_b(lid, 3u, (unsigned)any_fast, line_v);
-      line_v = v_u32_sel_eq_u32_b(lid, 4u, (unsigned)(1 - any_fast), line_v);
+      // Slot 1 = pred_fast, slot 2 = pred_any_scored.
+      line_v = v_u32_sel_eq_u32_b(lid, 1u, (unsigned)any_fast, line_v);
       const int any_sc = (max_scored_len > 0) ? 1 : 0;
-      line_v = v_u32_sel_eq_u32_b(lid, 5u, (unsigned)any_sc, line_v);
-      line_v = v_u32_sel_eq_u32_b(lid, 6u, (unsigned)(1 - any_sc), line_v);
+      line_v = v_u32_sel_eq_u32_b(lid, 2u, (unsigned)any_sc, line_v);
       t_beg = 0;
       t_end = s_i32_min(num_tiles, tiles_line0);
-      base_slot = 7;
+      base_slot = 3;
     } else {
       t_beg = tiles_line0 + (li - 1) * tiles_per_line;
       t_end = s_i32_min(num_tiles, t_beg + tiles_per_line);
-      base_slot = 3;
+      base_slot = 1;
     }
     for (int t = t_beg; t < t_end; ++t) {
       const unsigned s0 = (unsigned)(base_slot + (t - t_beg) * slots_per_tile);
       if (use_compact == 0) {
         const int act_t = (max_scored_len > t * tile_k) ? 1 : 0;
         line_v = v_u32_sel_eq_u32_b(lid, s0, (unsigned)act_t, line_v);
-        line_v = v_u32_sel_eq_u32_b(lid, s0 + 1u, (unsigned)(1 - act_t), line_v);
       } else {
         const int act = (t < 64) ? tile_active_b[t]
                                  : s_i32_ld_g(gen_addr((int5){0, t, 0, 0, 0}, tile_meta));
@@ -157,10 +153,9 @@ void main(tensor row_lens, tensor req_rows, tensor pred_lines, tensor tile_meta,
           }
         }
         line_v = v_u32_sel_eq_u32_b(lid, s0, (unsigned)any_t, line_v);
-        line_v = v_u32_sel_eq_u32_b(lid, s0 + 1u, (unsigned)(1 - any_t), line_v);
         for (int bi = 0; bi < num_buckets; ++bi) {
           const int hit = (act > 0 && bi == mbi) ? 1 : 0;
-          line_v = v_u32_sel_eq_u32_b(lid, s0 + 2u + (unsigned)bi, (unsigned)hit, line_v);
+          line_v = v_u32_sel_eq_u32_b(lid, s0 + 1u + (unsigned)bi, (unsigned)hit, line_v);
         }
       }
     }

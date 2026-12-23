@@ -484,7 +484,7 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
   const uint32_t num_q = static_cast<uint32_t>(plan.q_tiles.size());
   const bool use_dyn_pred = dyn.enabled && (lay.num_pred_lines > 0u) && (plan.kv_tiles.size() > 1u);
   const TpcKernel* k_pred_prep = use_dyn_pred
-      ? &cache.compile_or_get_vliw("attn_dynamic_kv_pred_lines_v1",
+      ? &cache.compile_or_get_vliw("attn_dynamic_kv_pred_lines_v2",
                                    []() { return vliw::emit_dynamic_kv_pred_lines_vliw(); })
       : nullptr;
 
@@ -547,10 +547,9 @@ void run_sram_attention_core(Stream& stream, KernelCache& cache, SramArena& sram
         PredicateRef pred_kt{};
         if (use_dyn_pred && kt > 0u) {
           const uint32_t pi = kt - 1u;
-          const uint32_t li = pi / 14u;
-          const uint8_t pred_id = static_cast<uint8_t>(3u + 2u * (pi % 14u));
-          pred_kt = PredicateRef(pred_sram + static_cast<int64_t>(li) * 256ll,
-                                 pred_id, static_cast<uint8_t>(pred_id + 1u));
+          const uint32_t li = pi / 63u;
+          const uint8_t pred_id = static_cast<uint8_t>(1u + (pi % 63u));
+          pred_kt = PredicateRef(pred_sram + static_cast<int64_t>(li) * 256ll, pred_id);
         }
         const uint64_t kv_tile_bytes =
             static_cast<uint64_t>(kr.len) * cur_kv_heads * d * 2ull;

@@ -246,27 +246,6 @@ void emit_wregs_pred(std::vector<uint8_t>& out, uint16_t reg_offset,
   }
 }
 
-// Returns byte offset of the 64-bit `src_addr` field inside `out` (lo = ret, hi = ret + 4).
-size_t emit_load_pred(std::vector<uint8_t>& out, uint64_t pred_line_va) {
-  const size_t addr_off = out.size() + offsetof(gaudi2::packet_load_and_exe, src_addr);
-  gaudi2::packet_load_and_exe pkt{};
-  std::memset(&pkt, 0, sizeof(pkt));
-  pkt.dst = 0u;   // 0 = QMAN 32-bit predicate register file
-  pkt.pmap = 0u;
-  pkt.load = 1u;
-  pkt.exe = 0u;   // load predicates only
-  pkt.etype = 0u;
-  pkt.pred = 0u;  // unconditional load
-  pkt.opcode = gaudi2::PACKET_LOAD_AND_EXE;
-  pkt.eng_barrier = 0u;
-  pkt.swtc = 0u;
-  pkt.msg_barrier = 1u;
-  pkt.src_addr = pred_line_va;
-  const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
-  out.insert(out.end(), p, p + sizeof(pkt));
-  return addr_off;
-}
-
 void emit_msg_long(std::vector<uint8_t>& out, uint64_t addr64, uint32_t value,
                    uint8_t pred = 0u, bool eb = true, bool mb = true) {
   gaudi2::packet_msg_long pkt{};
@@ -281,33 +260,6 @@ void emit_msg_long(std::vector<uint8_t>& out, uint64_t addr64, uint32_t value,
   pkt.addr = addr64;
   const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
   out.insert(out.end(), p, p + sizeof(pkt));
-}
-
-void emit_fence3(std::vector<uint8_t>& out, uint8_t pred = 0u, bool eb = false, bool mb = true) {
-  gaudi2::packet_fence pkt{};
-  std::memset(&pkt, 0, sizeof(pkt));
-  pkt.dec_val = 1u;
-  pkt.target_val = 1u;
-  pkt.id = Device::Impl::StaticCqResource::kQmanFenceId;
-  pkt.pred = pred & 0x1Fu;
-  pkt.opcode = gaudi2::PACKET_FENCE;
-  pkt.eng_barrier = eb ? 1u : 0u;
-  pkt.swtc = 0u;
-  pkt.msg_barrier = mb ? 1u : 0u;
-  const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
-  out.insert(out.end(), p, p + sizeof(pkt));
-}
-
-void emit_inline_mon_wait(std::vector<uint8_t>& out,
-                          const detail::MonRef& engine_mon,
-                          const detail::SobRef& pipe_sobs,
-                          const detail::InlineSobWait& w,
-                          uint8_t pred) {
-  const uint32_t so_idx = pipe_sobs.so_idx + w.sob_slot;
-  const uint64_t arm_addr = detail::sm_mon_arm(engine_mon.sm_base, engine_mon.mon_idx);
-  const uint32_t arm_val = detail::encode_mon_arm_ge(so_idx, w.target);
-  emit_msg_long(out, arm_addr, arm_val, pred, /*eb=*/false, /*mb=*/true);
-  emit_fence3(out, pred, /*eb=*/false, /*mb=*/true);
 }
 
 void emit_nop(std::vector<uint8_t>& out, bool swtc = false, bool mb = false,
@@ -1253,59 +1205,17 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            const PrebuiltStaticTpcDescs& pre,
                            const detail::TpcCoreBox& cb,
                            uint64_t wa_sob_addr,
-                           bool need_pred_load,
                            bool has_prior_on_core,
                            bool need_invalidate_caches,
                            bool prev_drained_on_core,
-                           const detail::MonRef* engine_mon,
                            const detail::SobRef* pipe_sobs,
-                           const std::vector<detail::InlineSobWait>& inline_waits,
-                           const std::array<uint16_t, detail::kStaticNumPipeSobs>& core_uncond_waited,
                            int16_t signal_sob_slot,
-                           bool emit_comp_signal,
-                           uint8_t comp_pred_id,
-                           bool wreg_uncond,
-                           TpcRegShadow* shadow,
-                           bool force_qman_pred0 = false) {
-  const uint8_t pred = force_qman_pred0 ? 0u : op.predicate.pred_id;
-  const uint8_t wreg_pred = (wreg_uncond || force_qman_pred0) ? 0u : pred;
+                           TpcRegShadow* shadow) {
+  constexpr uint8_t pred = 0u;
+  constexpr uint8_t wreg_pred = 0u;
 
-  // 0a. Unconditional inline waits on predicate-line producers MUST complete BEFORE LOAD_AND_EXE.
-  for (const auto& w : inline_waits) {
-    if (w.sob_slot >= detail::kStaticNumPipeSobs) {
-      throw std::logic_error("build_static_tpc_qman: inline wait sob_slot out of bounds");
-    }
-    if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
-    }
-  }
-
-  if (need_pred_load && pred != 0u) {
-    const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
-    if (op.predicate.line.is_patched()) {
-      addr_patches.push_back(AddrPatchTarget{
-          op.predicate.line.patch_id,
-          op.predicate.line.patch_offset,
-          addr_off,
-          addr_off + 4u,
-          detail::PatchBlobKind::Tpc,
-          detail::kPredicateLineBytes,
-      });
-    }
-  }
-
-  // 0b. Data-dependency inline waits (unconditional on cross-predicate bridge ops so Hasse
-  //     pruning upholds happens-before even when skipped; predicated on leaf ops).
-  for (const auto& w : inline_waits) {
-    if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-      emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, w.unconditional ? 0u : pred);
-    }
-  }
-
-  // 1. Write TPC tensor descriptors (qm_tensor_0 .. qm_tensor_{N-1}) using shadow-tracked
-  //    delta-WREG: unconditional when the same kernel repeats on this core (amortizing full
-  //    descriptors down to 8-16B), or predicated when alternating kernels (QMAN drops the
-  //    entire WREG_BULK in 1-2 cycles on skipped ops while still omitting shadow matches).
+  // 1. Write TPC tensor descriptors (qm_tensor_0 .. qm_tensor_{N-1}) using seed-shadow
+  //    delta-WREG (all packets unconditional; Engine ARC V2 handles predication & waits).
   for (uint32_t t = 0u; t < op.tpc_tensors.size(); ++t) {
     const auto& td = op.tpc_tensors[t];
     const auto& hw = pre.tensors[t];
@@ -1425,14 +1335,10 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
   emit_wreg32(prog, kTpcExecuteOff, 1u, /*swtc=*/false, /*mb=*/true,
               /*eb=*/(need_eb && !need_invalidate_caches), pred);
 
-  // 5. Optional inline SOB completion signal (Pitfall #2 safe: never touches 0xBADC).
+  // 5. Optional chain SOB completion signal (Pitfall #2 safe: never touches 0xBADC).
   if (signal_sob_slot >= 0) {
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
-    emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, pred, /*eb=*/true, /*mb=*/true);
-    if (emit_comp_signal && comp_pred_id != 0u) {
-      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, comp_pred_id,
-                    /*eb=*/false, /*mb=*/true);
-    }
+    emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, /*pred=*/0u, /*eb=*/true, /*mb=*/true);
   }
 }
 
@@ -1529,173 +1435,23 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
                                const StaticPredOpRec& op,
                                const Gaudi2MmeDesc& raw_desc,
                                uint64_t wa_sob_addr,
-                               bool need_pred_load,
-                               const detail::MonRef* engine_mon,
                                const detail::SobRef* pipe_sobs,
-                               const std::vector<detail::InlineSobWait>* inline_waits,
-                               const std::array<uint16_t, detail::kStaticNumPipeSobs>& core_uncond_waited,
                                int16_t signal_sob_slot,
                                bool is_last_act,
-                               bool emit_comp_signal,
-                               uint8_t comp_pred_id,
-                               bool wreg_uncond,
-                               MmeRegShadow* shadow,
-                               bool force_qman_pred0 = false) {
-  const uint8_t pred = force_qman_pred0 ? 0u : op.predicate.pred_id;
-  const uint8_t wreg_pred = (wreg_uncond || force_qman_pred0) ? 0u : pred;
-  if (inline_waits != nullptr) {
-    for (const auto& w : *inline_waits) {
-      if (w.sob_slot >= detail::kStaticNumPipeSobs) {
-        throw std::logic_error("build_static_mme_act_qman: inline wait sob_slot out of bounds");
-      }
-      if (w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, /*pred=*/0u);
-      }
-    }
-  }
-  if (need_pred_load && pred != 0u) {
-    const size_t addr_off = emit_load_pred(prog, op.predicate.line.addr);
-    if (op.predicate.line.is_patched()) {
-      addr_patches.push_back(AddrPatchTarget{
-          op.predicate.line.patch_id,
-          op.predicate.line.patch_offset,
-          addr_off,
-          addr_off + 4u,
-          detail::PatchBlobKind::Mme,
-          detail::kPredicateLineBytes,
-      });
-    }
-  }
-
-  if (inline_waits != nullptr) {
-    for (const auto& w : *inline_waits) {
-      if (!w.before_pred_load && core_uncond_waited[w.sob_slot] < w.target) {
-        emit_inline_mon_wait(prog, *engine_mon, *pipe_sobs, w, w.unconditional ? 0u : pred);
-      }
-    }
-  }
-
+                               MmeRegShadow* shadow) {
   const Gaudi2MmeDesc desc = prepare_static_mme_desc(
       raw_desc, wa_sob_addr, pipe_sobs, signal_sob_slot, op.predicate.is_grouped());
-  emit_static_mme_desc(prog, &addr_patches, op, raw_desc, desc, wreg_pred,
+  emit_static_mme_desc(prog, &addr_patches, op, raw_desc, desc, /*wreg_pred=*/0u,
                        /*emit_patches=*/true, shadow);
 
   // MME_COMMIT copy_and_inc (0x3FF) atomically latches 0xB008..0xB2DC into MME's internal
-  // activation FIFO so multi-activation batched GEMMs pipeline with eb=false (data hazards
-  // are fenced via inline so0 -> FENCE3, and epoch end drains via done_sob eb=true).
+  // activation FIFO so multi-activation batched GEMMs pipeline with eb=false.
   emit_wreg32(prog, kMmeCommitOff, kMmeCommitRegNormal,
-              /*swtc=*/false, /*mb=*/true, /*eb=*/false, pred);
+              /*swtc=*/false, /*mb=*/true, /*eb=*/false, /*pred=*/0u);
 
-  if (is_last_act && signal_sob_slot >= 0) {
+  if (is_last_act && signal_sob_slot >= 0 && op.predicate.is_grouped()) {
     const uint64_t sob_mmio = pipe_sobs->mmio_addr(static_cast<uint32_t>(signal_sob_slot));
-    if (op.predicate.is_grouped()) {
-      // Grouped mutually-exclusive MME op: eb=true drains all committed master+slave activations
-      // of the ONE active member and increments the shared group SOB by +1/master (+2 total);
-      // skipped members drop this predicated MSG_LONG in 1 QMAN cycle.
-      emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, pred, /*eb=*/true, /*mb=*/true);
-      if (emit_comp_signal && comp_pred_id != 0u) {
-        emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, comp_pred_id,
-                      /*eb=*/false, /*mb=*/true);
-      }
-    } else if (emit_comp_signal && comp_pred_id != 0u) {
-      const uint32_t add_n =
-          detail::encode_sob_add(static_cast<int16_t>(op.mme_acts.size()), /*is_long=*/false);
-      emit_msg_long(prog, sob_mmio, add_n, comp_pred_id,
-                    /*eb=*/false, /*mb=*/true);
-    }
-  }
-}
-
-void append_static_group_chunk_into_blob(
-    std::vector<std::vector<uint8_t>>& progs,
-    std::vector<std::vector<AddrPatchTarget>>& core_addr_patches,
-    std::vector<std::vector<SrfPatchTarget>>& core_srf_patches,
-    uint64_t seg_done_sob_mmio,
-    uint64_t zero_pred_line_va,
-    bool restore_predicates,
-    bool emit_done_signal,
-    std::vector<uint8_t>& out_code,
-    std::vector<uint8_t>& out_meta,
-    std::vector<AddrPatchTarget>& out_addr_patches,
-    std::vector<SrfPatchTarget>& out_srf_patches) {
-  const uint32_t num_engines = static_cast<uint32_t>(progs.size());
-  std::vector<uint32_t> offsets(num_engines, 0u);
-  std::vector<uint32_t> sizes(num_engines, 0u);
-
-  for (uint32_t i = 0u; i < num_engines; ++i) {
-    if (restore_predicates) {
-      // Gaudi2 Pitfall #24: every engine that ran PACKET_LOAD_AND_EXE MUST restore
-      // pred[0..31] = 0 before returning to ARC CQ so subsequent Dynamic-WD ops
-      // never observe corrupted pred[1..2] == 1.
-      emit_load_pred(progs[i], zero_pred_line_va);
-    }
-    if (emit_done_signal) {
-      emit_msg_long(progs[i], seg_done_sob_mmio, kGaudi2SobAdd1,
-                    /*pred=*/0u, /*eb=*/true, /*mb=*/true);
-    }
-    emit_nop(progs[i], /*swtc=*/true, /*mb=*/true, /*eb=*/true);
-
-    if (progs[i].size() > detail::kStaticProgMaxBytes) {
-      throw std::runtime_error(
-          "Static-CQ QMAN program size (" + std::to_string(progs[i].size()) +
-          " B) exceeds 8191B Gaudi2 hardware limit");
-    }
-    const size_t off = align_up(out_code.size(), 64u);
-    out_code.resize(off, 0u);
-    offsets[i] = detail::checked_narrow_u32(off, "append_static_group_chunk_into_blob");
-    sizes[i] = static_cast<uint32_t>(progs[i].size());
-    out_code.insert(out_code.end(), progs[i].begin(), progs[i].end());
-
-    for (auto p : core_addr_patches[i]) {
-      p.lo_word_off += off;
-      p.hi_word_off += off;
-      out_addr_patches.push_back(p);
-    }
-    for (auto s : core_srf_patches[i]) {
-      s.val_word_off += off;
-      out_srf_patches.push_back(s);
-    }
-  }
-
-  out_meta.assign(512u, 0u);
-  for (size_t part = 0u; part < 2u; ++part) {
-    eng_arc_cmd_list_size_t hdr{};
-    std::memset(&hdr, 0, sizeof(hdr));
-    hdr.cmd_type = ECB_CMD_LIST_SIZE;
-    hdr.topology_start = 1u;
-    hdr.list_size = STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
-    std::memcpy(out_meta.data() + part * 256u, &hdr, sizeof(hdr));
-  }
-  {
-    eng_arc_cmd_nop_t dyn_nop{};
-    std::memset(&dyn_nop, 0, sizeof(dyn_nop));
-    dyn_nop.cmd_type = ECB_CMD_NOP;
-    dyn_nop.switch_cq = 1u;
-    dyn_nop.yield = 1u;
-    dyn_nop.padding = (256u - 8u) / 4u;
-    std::memcpy(out_meta.data() + 4u, &dyn_nop, sizeof(dyn_nop));
-  }
-  size_t stat_off = 256u + sizeof(eng_arc_cmd_list_size_t);
-  for (uint32_t i = 0u; i < num_engines; ++i) {
-    eng_arc_cmd_static_desc_v2_t sd{};
-    std::memset(&sd, 0, sizeof(sd));
-    sd.cmd_type = ECB_CMD_STATIC_DESC_V2;
-    sd.yield = (i + 1u == num_engines) ? 1u : 0u;
-    sd.cpu_index = i;
-    sd.size = sizes[i];
-    sd.addr_index = 0u;  // base[0]
-    sd.addr_offset = offsets[i];
-    std::memcpy(out_meta.data() + stat_off, &sd, sizeof(sd));
-    stat_off += sizeof(sd);
-  }
-  const size_t rem = 512u - stat_off;
-  if (rem > 0u) {
-    eng_arc_cmd_nop_t pad{};
-    std::memset(&pad, 0, sizeof(pad));
-    pad.cmd_type = ECB_CMD_NOP;
-    pad.switch_cq = 0u;
-    pad.padding = static_cast<uint32_t>((rem / 4u) - 1u);
-    std::memcpy(out_meta.data() + stat_off, &pad, sizeof(pad));
+    emit_msg_long(prog, sob_mmio, kGaudi2SobAdd1, /*pred=*/0u, /*eb=*/true, /*mb=*/true);
   }
 }
 
@@ -1713,8 +1469,8 @@ void append_static_group_chunk_into_blob(
 inline constexpr uint8_t kEcbCmdCondDesc = 9u;
 inline constexpr uint8_t kEcbCmdWaitSob = 10u;
 inline constexpr uint8_t kEcbCmdLoadPred = 11u;
-inline constexpr uint16_t kArcPredAlways = 0xFFFu;
-inline constexpr uint32_t kArcMaxPredLines = 64u;
+using detail::kArcPredAlways;
+using detail::kArcMaxPredLines;
 inline constexpr uint64_t kGaudi2CfgBase = 0x1000007FF8000000ull;
 
 struct alignas(4) EngArcCmdCondDesc {
@@ -1959,7 +1715,7 @@ bool static_pred_ops_have_hazard(const StaticPredOpRec& a,
 struct StaticPredHostPlan {
   std::vector<std::vector<detail::TpcCoreBox>> op_boxes;
   std::vector<detail::StaticPredOpSummary> summaries;
-  detail::StaticPredDagPlan dag;
+  detail::ArcV2DagPlan dag;
 };
 
 StaticPredHostPlan build_static_pred_host_plan(const std::vector<StaticPredOpRec>& ops) {
@@ -1967,6 +1723,18 @@ StaticPredHostPlan build_static_pred_host_plan(const std::vector<StaticPredOpRec
   const size_t n_ops = ops.size();
   plan.op_boxes.resize(n_ops);
   plan.summaries.resize(n_ops);
+
+  // Collect all distinct active predicate-line addresses referenced in this segment.
+  std::vector<uint64_t> active_pred_lines;
+  for (size_t i = 0u; i < n_ops; ++i) {
+    if (ops[i].predicate.active()) {
+      active_pred_lines.push_back(ops[i].predicate.line.addr);
+    }
+  }
+  std::sort(active_pred_lines.begin(), active_pred_lines.end());
+  active_pred_lines.erase(std::unique(active_pred_lines.begin(), active_pred_lines.end()),
+                          active_pred_lines.end());
+
   for (size_t i = 0u; i < n_ops; ++i) {
     auto& sum = plan.summaries[i];
     sum.is_tpc = !ops[i].is_mme;
@@ -1986,21 +1754,20 @@ StaticPredHostPlan build_static_pred_host_plan(const std::vector<StaticPredOpRec
           ? static_cast<uint16_t>(detail::kStaticNumMmeCores)
           : static_cast<uint16_t>(ops[i].mme_acts.size() * detail::kStaticNumMmeCores);
     }
-    // Precompute the last op index <= i that writes ops[i].predicate.line so the pairwise
-    // mutex-group check below runs in O(1) instead of an O(N^3) inner scan.
+    for (uint64_t la : active_pred_lines) {
+      const detail::Interval pl_iv = detail::Interval::make(AddrRef(la), detail::kPredicateLineBytes);
+      for (const auto& wiv : ops[i].writes) {
+        if (wiv.overlaps_same_domain(pl_iv)) {
+          sum.written_pred_lines.push_back(la);
+          break;
+        }
+      }
+    }
     size_t last_pred_line_writer = std::numeric_limits<size_t>::max();
     if (ops[i].predicate.active()) {
-      const detail::Interval pl_iv = detail::Interval::make(
-          ops[i].predicate.line, detail::kPredicateLineBytes);
+      const uint64_t la = ops[i].predicate.line.addr;
       for (size_t k = i + 1u; k-- > 0u;) {
-        bool hit = false;
-        for (const auto& wiv : ops[k].writes) {
-          if (wiv.overlaps_same_domain(pl_iv)) {
-            hit = true;
-            break;
-          }
-        }
-        if (hit) {
+        if (detail::arc_v2_op_writes_line(plan.summaries[k], la)) {
           last_pred_line_writer = k;
           break;
         }
@@ -2008,9 +1775,6 @@ StaticPredHostPlan build_static_pred_host_plan(const std::vector<StaticPredOpRec
     }
     for (size_t j = 0u; j < i; ++j) {
       if (detail::same_mutex_group_distinct(ops[j].predicate, ops[i].predicate)) {
-        // Two members of the same runtime mutex group cannot both execute unless an op in
-        // [j, i] rewrote their predicate line (including self-write by ops[j] or ops[i],
-        // since PACKET_LOAD_AND_EXE runs unconditionally with pred=0).
         if (last_pred_line_writer == std::numeric_limits<size_t>::max() ||
             last_pred_line_writer < j) {
           continue;
@@ -2018,20 +1782,10 @@ StaticPredHostPlan build_static_pred_host_plan(const std::vector<StaticPredOpRec
       }
       if (static_pred_ops_have_hazard(ops[j], ops[i])) {
         sum.hazard_preds.push_back(j);
-        if (ops[i].predicate.active()) {
-          const detail::Interval pl_iv = detail::Interval::make(
-              ops[i].predicate.line, detail::kPredicateLineBytes);
-          for (const auto& wiv : ops[j].writes) {
-            if (wiv.overlaps_same_domain(pl_iv)) {
-              sum.pred_line_preds.push_back(j);
-              break;
-            }
-          }
-        }
       }
     }
   }
-  plan.dag = detail::plan_static_pred_inline_dag(plan.summaries);
+  plan.dag = detail::plan_arc_v2_dag(plan.summaries);
   return plan;
 }
 
@@ -2049,350 +1803,41 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   const uint64_t sram_base = dev.props().sram_base;
   const uint64_t sram_size = dev.props().sram_size;
 
-  bool any_pred_active = false;
+  // Fail-fast: Engine ARC V2 DMA Ch1 burst-loads predicate lines from 48 MiB SRAM.
   for (const auto& op : ops) {
-    if (op.predicate.active()) {
-      any_pred_active = true;
-      break;
+    if (!op.predicate.active()) continue;
+    const AddrRef& pl = op.predicate.line;
+    if (pl.is_patched() || !detail::is_sram_addr(pl.addr, sram_base, sram_size) ||
+        ((pl.addr - sram_base) & 255ull) != 0ull ||
+        (pl.addr - sram_base) + detail::kPredicateLineBytes > static_cast<uint64_t>(sram_size)) {
+      throw std::invalid_argument(
+          "StaticPredCompute: PredicateRef::line must be a 256B-aligned address inside 48 MiB SRAM");
     }
   }
 
-  // Pass 1: Pure-host TPC core boxes, exact pairwise hazard edges, and inline SOB/Fence DAG.
+  // Pass 1: Pure-host TPC core boxes, exact pairwise hazard edges, and ARC V2 chain-SOB DAG.
   StaticPredHostPlan owned_plan;
   const StaticPredHostPlan& plan =
       preplanned ? *preplanned : (owned_plan = build_static_pred_host_plan(ops));
   const auto& op_boxes = plan.op_boxes;
-  const auto& summaries = plan.summaries;
   const auto& dag = plan.dag;
 
-  struct ArcV2Unit {
-    size_t op_begin = 0;  // relative to ep.op_begin
-    size_t op_end = 0;    // exclusive (op_end - op_begin > 1 iff contiguous mutex group)
-    bool is_cond = false;
-    bool is_grouped = false;
-    uint16_t eff_pred_word = kArcPredAlways;  // DCCM pred_cache word index (0..4095) or Always
-    uint16_t delta = 0;
-    int16_t chain = -1;
-    uint32_t prod_idx = 0;  // index in chain_prods[chain]
-    std::vector<size_t> preds;
-  };
-  struct ArcV2Plan {
-    bool valid = false;
-    std::vector<uint32_t> unique_lines;         // sorted 256B-aligned SRAM byte offsets
-    std::vector<uint32_t> line_last_writer_u;   // unit index writing line, or UINT32_MAX
-    std::vector<ArcV2Unit> units;
-    std::vector<size_t> op_to_unit;             // indexed by rel = i - ep.op_begin
-    std::vector<int16_t> op_sob_slot;           // indexed by rel
-    std::vector<uint16_t> op_pred_word;         // indexed by rel (op's own pred_id word)
-    size_t reach_words = 0;
-    std::vector<uint64_t> unit_reach;           // flattened [U * reach_words]
-    uint32_t num_chains = 0;
-    std::vector<std::vector<std::pair<uint16_t, uint16_t>>> chain_prods;  // (pred_word, delta)
-    std::vector<std::vector<uint32_t>> chain_prod_units;                  // unit index per prod
-  };
-
-  const bool hw_arc_cond_ok = dev.props().arc_cond_dispatch;
-  auto try_build_arc_v2_plan = [&](size_t ep_begin, size_t ep_end) -> ArcV2Plan {
-    ArcV2Plan arc_plan{};
-    if (!hw_arc_cond_ok || ep_begin >= ep_end) return arc_plan;
-    const size_t ep_len = ep_end - ep_begin;
-    // Conservative bound so per-engine Static ECB stays well below 128 KiB.
-    if (ep_len > 4096u) return arc_plan;
-    bool ep_has_pred = false;
-    bool ok = true;
-    std::vector<uint32_t> line_offs;
-    for (size_t i = ep_begin; i < ep_end; ++i) {
-      if (!ops[i].predicate.active()) continue;
-      ep_has_pred = true;
-      const AddrRef& pl = ops[i].predicate.line;
-      if (pl.is_patched() || !detail::is_sram_addr(pl.addr, sram_base, sram_size) ||
-          ((pl.addr - sram_base) & 255ull) != 0ull ||
-          (pl.addr - sram_base) + detail::kPredicateLineBytes > static_cast<uint64_t>(sram_size)) {
-        ok = false;
-        break;
-      }
-      line_offs.push_back(static_cast<uint32_t>(pl.addr - sram_base));
-      const detail::Interval pl_iv = detail::Interval::make(pl, detail::kPredicateLineBytes);
-      for (size_t j = ep_begin; j < ep_end; ++j) {
-        bool writes_pl = false;
-        for (const auto& wiv : ops[j].writes) {
-          if (wiv.overlaps_same_domain(pl_iv)) {
-            writes_pl = true;
-            break;
-          }
-        }
-        if (!writes_pl) continue;
-        if (j >= i || ops[j].predicate.active()) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) break;
-    }
-    if (!ep_has_pred || !ok) return arc_plan;
-
-    std::sort(line_offs.begin(), line_offs.end());
-    line_offs.erase(std::unique(line_offs.begin(), line_offs.end()), line_offs.end());
-    if (line_offs.size() > kArcMaxPredLines) return arc_plan;
-    arc_plan.unique_lines = std::move(line_offs);
-    auto find_line_slot = [&](uint64_t sram_addr) -> uint32_t {
-      const uint32_t off = static_cast<uint32_t>(sram_addr - sram_base);
-      auto it = std::lower_bound(arc_plan.unique_lines.begin(),
-                                 arc_plan.unique_lines.end(), off);
-      return static_cast<uint32_t>(it - arc_plan.unique_lines.begin());
-    };
-
-    arc_plan.op_to_unit.assign(ep_len, 0u);
-    arc_plan.op_pred_word.assign(ep_len, kArcPredAlways);
-    for (size_t rel = 0u; rel < ep_len; ) {
-      const size_t gi = ep_begin + rel;
-      const auto& op0 = ops[gi];
-      size_t run_end = rel + 1u;
-      bool grouped_run = false;
-      if (op0.predicate.active() && op0.predicate.is_grouped()) {
-        while (run_end < ep_len) {
-          const size_t gj = ep_begin + run_end;
-          const auto& opj = ops[gj];
-          if (!opj.predicate.active() || !opj.predicate.is_grouped() ||
-              opj.is_mme != op0.is_mme ||
-              opj.predicate.line.addr != op0.predicate.line.addr ||
-              opj.predicate.group_pred_id != op0.predicate.group_pred_id ||
-              summaries[gj].signal_delta != summaries[gi].signal_delta) {
-            break;
-          }
-          ++run_end;
-        }
-        grouped_run = (run_end > rel + 1u) || op0.predicate.is_grouped();
-      }
-      const size_t uid = arc_plan.units.size();
-      ArcV2Unit u{};
-      u.op_begin = rel;
-      u.op_end = run_end;
-      u.is_cond = op0.predicate.active();
-      u.is_grouped = grouped_run;
-      u.delta = summaries[gi].signal_delta;
-      if (u.is_cond) {
-        const uint32_t lslot = find_line_slot(op0.predicate.line.addr);
-        const uint8_t eff_pid =
-            grouped_run ? op0.predicate.group_pred_id : op0.predicate.pred_id;
-        u.eff_pred_word = static_cast<uint16_t>(lslot * 64u + eff_pid);
-        for (size_t k = rel; k < run_end; ++k) {
-          arc_plan.op_pred_word[k] =
-              static_cast<uint16_t>(lslot * 64u + ops[ep_begin + k].predicate.pred_id);
-        }
-      }
-      for (size_t k = rel; k < run_end; ++k) {
-        arc_plan.op_to_unit[k] = uid;
-      }
-      arc_plan.units.push_back(std::move(u));
-      rel = run_end;
-    }
-
-    for (size_t u1 = 0u; u1 < arc_plan.units.size(); ++u1) {
-      if (!arc_plan.units[u1].is_grouped) continue;
-      const auto& op1 = ops[ep_begin + arc_plan.units[u1].op_begin];
-      for (size_t u2 = u1 + 1u; u2 < arc_plan.units.size(); ++u2) {
-        if (!arc_plan.units[u2].is_grouped) continue;
-        const auto& op2 = ops[ep_begin + arc_plan.units[u2].op_begin];
-        if (op1.predicate.line.addr == op2.predicate.line.addr &&
-            op1.predicate.group_pred_id == op2.predicate.group_pred_id &&
-            op1.is_mme == op2.is_mme) {
-          return arc_plan;
-        }
-      }
-    }
-
-    const size_t U = arc_plan.units.size();
-    arc_plan.line_last_writer_u.assign(arc_plan.unique_lines.size(), UINT32_MAX);
-    for (size_t l = 0u; l < arc_plan.unique_lines.size(); ++l) {
-      const detail::Interval pl_iv = detail::Interval::make(
-          AddrRef(sram_base + arc_plan.unique_lines[l]), detail::kPredicateLineBytes);
-      for (size_t rel = 0u; rel < ep_len; ++rel) {
-        for (const auto& wiv : ops[ep_begin + rel].writes) {
-          if (wiv.overlaps_same_domain(pl_iv)) {
-            arc_plan.line_last_writer_u[l] = static_cast<uint32_t>(arc_plan.op_to_unit[rel]);
-            break;
-          }
-        }
-      }
-    }
-
-    std::vector<uint8_t> unit_needs_sig(U, 0u);
-    for (size_t u_idx = 0u; u_idx < U; ++u_idx) {
-      auto& u = arc_plan.units[u_idx];
-      for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
-        for (size_t hj : summaries[ep_begin + rel].hazard_preds) {
-          if (hj < ep_begin || hj >= ep_end) continue;
-          const size_t pu = arc_plan.op_to_unit[hj - ep_begin];
-          if (pu == u_idx) continue;
-          if (std::find(u.preds.begin(), u.preds.end(), pu) == u.preds.end()) {
-            u.preds.push_back(pu);
-            unit_needs_sig[pu] = 1u;
-          }
-        }
-      }
-    }
-    for (uint32_t wu : arc_plan.line_last_writer_u) {
-      if (wu != UINT32_MAX) unit_needs_sig[wu] = 1u;
-    }
-
-    const size_t rw = (U + 63u) / 64u;
-    arc_plan.reach_words = rw;
-    arc_plan.unit_reach.assign(U * rw, 0ull);
-    auto test_reach = [&](size_t u_idx, size_t anc) -> bool {
-      return ((arc_plan.unit_reach[u_idx * rw + (anc >> 6)] >> (anc & 63u)) & 1ull) != 0ull;
-    };
-    std::vector<size_t> chain_tail;
-    std::vector<uint32_t> chain_sum;
-    for (size_t u_idx = 0u; u_idx < U; ++u_idx) {
-      auto& u = arc_plan.units[u_idx];
-      uint64_t* dst_r = arc_plan.unit_reach.data() + u_idx * rw;
-      for (size_t p : u.preds) {
-        const uint64_t* src_r = arc_plan.unit_reach.data() + p * rw;
-        for (size_t w = 0u; w < rw; ++w) dst_r[w] |= src_r[w];
-        dst_r[p >> 6] |= (1ull << (p & 63u));
-      }
-      if (!unit_needs_sig[u_idx]) continue;
-      if (u.delta == 0u || u.delta > 8191u) return arc_plan;
-      int32_t best_c = -1;
-      bool best_direct = false;
-      for (size_t c = 0u; c < chain_tail.size(); ++c) {
-        const size_t t = chain_tail[c];
-        if (!test_reach(u_idx, t)) continue;
-        if (chain_sum[c] + static_cast<uint32_t>(u.delta) > 32000u) continue;
-        const bool is_direct =
-            (std::find(u.preds.begin(), u.preds.end(), t) != u.preds.end());
-        if (best_c < 0 || (is_direct && !best_direct)) {
-          best_c = static_cast<int32_t>(c);
-          best_direct = is_direct;
-          if (best_direct) break;
-        }
-      }
-      if (best_c < 0) {
-        if (chain_tail.size() >= detail::kStaticNumPipeSobs) return arc_plan;
-        best_c = static_cast<int32_t>(chain_tail.size());
-        chain_tail.push_back(u_idx);
-        chain_sum.push_back(u.delta);
-        arc_plan.chain_prods.emplace_back();
-        arc_plan.chain_prod_units.emplace_back();
-      } else {
-        chain_tail[static_cast<size_t>(best_c)] = u_idx;
-        chain_sum[static_cast<size_t>(best_c)] += u.delta;
-      }
-      u.chain = static_cast<int16_t>(best_c);
-      u.prod_idx = static_cast<uint32_t>(arc_plan.chain_prods[static_cast<size_t>(best_c)].size());
-      arc_plan.chain_prods[static_cast<size_t>(best_c)].push_back({u.eff_pred_word, u.delta});
-      arc_plan.chain_prod_units[static_cast<size_t>(best_c)].push_back(static_cast<uint32_t>(u_idx));
-    }
-
-    arc_plan.num_chains = static_cast<uint32_t>(chain_tail.size());
-    arc_plan.op_sob_slot.assign(ep_len, -1);
-    for (const auto& u : arc_plan.units) {
-      for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
-        arc_plan.op_sob_slot[rel] = u.chain;
-      }
-    }
-    arc_plan.valid = true;
-    return arc_plan;
-  };
-
-  // Try whole-segment ARC V2 epoch fusion when stock QMAN split into multiple epochs solely
-  // due to its 128-SOB limit; chain-SOB coloring compresses 9+ epochs (e.g. Indexer/MoE) to 1!
-  ArcV2Plan fused_arc_plan{};
-  std::vector<detail::StaticPredEpochSummary> effective_epochs;
-  if (hw_arc_cond_ok && dag.epochs.size() > 1u) {
-    fused_arc_plan = try_build_arc_v2_plan(0u, ops.size());
-  }
-  const bool use_fused_single_epoch = fused_arc_plan.valid;
-  if (use_fused_single_epoch) {
-    effective_epochs.push_back(
-        detail::StaticPredEpochSummary{0u, ops.size(), fused_arc_plan.num_chains});
-  } else {
-    effective_epochs = dag.epochs;
-  }
-
-  if (effective_epochs.size() > max_epochs) {
+  if (dag.epochs.size() > max_epochs) {
     throw std::invalid_argument(
         "Graph::compile(): Fork-Join window exceeds " +
         std::to_string(kMaxConcurrentForkComputeSegs) +
         " concurrent Compute epochs before joining Comm (StaticPredCompute split into " +
-        std::to_string(effective_epochs.size()) + " epochs, remaining headroom " +
+        std::to_string(dag.epochs.size()) + " epochs, remaining headroom " +
         std::to_string(max_epochs) + ")");
   }
   if (num_patch_slots > 0u) {
-    if (use_fused_single_epoch) {
-      // Exact cross-domain alias pairs for the single fused V2 epoch using unit_reach.
-      auto push_pair = [&](const detail::Interval& a, const detail::Interval& b) {
-        if (a.empty() || b.empty() || a.domain == b.domain) return;
-        if (b.key() < a.key()) {
-          out.alias_pairs.push_back(detail::UnorderedAliasPair{b, a});
-        } else {
-          out.alias_pairs.push_back(detail::UnorderedAliasPair{a, b});
-        }
-      };
-      auto push_cross = [&](const std::vector<detail::Interval>& xs,
-                            const std::vector<detail::Interval>& ys) {
-        for (const auto& x : xs) {
-          if (x.empty()) continue;
-          for (const auto& y : ys) {
-            if (y.empty() || x.domain == y.domain) continue;
-            push_pair(x, y);
-          }
-        }
-      };
-      const size_t n = ops.size();
-      const size_t rw = fused_arc_plan.reach_words;
-      auto must_before_fused = [&](size_t j, size_t i) -> bool {
-        const size_t uj = fused_arc_plan.op_to_unit[j];
-        const size_t ui = fused_arc_plan.op_to_unit[i];
-        if (uj == ui) return false;
-        return ((fused_arc_plan.unit_reach[ui * rw + (uj >> 6)] >> (uj & 63u)) & 1ull) != 0ull;
-      };
-      std::vector<detail::Interval> unique_pred_lines;
-      std::vector<detail::Interval> unique_writes;
-      for (size_t i = 0u; i < n; ++i) {
-        push_cross(ops[i].writes, ops[i].reads);
-        for (size_t wi = 0u; wi < ops[i].writes.size(); ++wi) {
-          if (!ops[i].writes[wi].empty()) unique_writes.push_back(ops[i].writes[wi]);
-          for (size_t wj = wi + 1u; wj < ops[i].writes.size(); ++wj) {
-            push_pair(ops[i].writes[wi], ops[i].writes[wj]);
-          }
-        }
-        for (size_t j = 0u; j < i; ++j) {
-          if (must_before_fused(j, i)) continue;
-          push_cross(ops[j].writes, ops[i].reads);
-          push_cross(ops[j].writes, ops[i].writes);
-          push_cross(ops[j].reads, ops[i].writes);
-        }
-        if (ops[i].predicate.active()) {
-          unique_pred_lines.push_back(
-              detail::Interval::make(ops[i].predicate.line, detail::kPredicateLineBytes));
-        }
-      }
-      if (!unique_pred_lines.empty() && !unique_writes.empty()) {
-        auto dedup_ivs = [](std::vector<detail::Interval>& v) {
-          std::sort(v.begin(), v.end(),
-                    [](const detail::Interval& a, const detail::Interval& b) { return a.key() < b.key(); });
-          v.erase(std::unique(v.begin(), v.end(),
-                              [](const detail::Interval& a, const detail::Interval& b) { return a.key() == b.key(); }),
-                  v.end());
-        };
-        dedup_ivs(unique_pred_lines);
-        dedup_ivs(unique_writes);
-        push_cross(unique_writes, unique_pred_lines);
-      }
-      detail::dedup_alias_pairs(out.alias_pairs);
-    } else {
-      out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, summaries, dag);
-    }
+    out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, dag);
   }
   const uint64_t wa_sob_addr = dev.impl().sync_pool().wa_sob_addr();
   const uint64_t seg_done_sob_mmio = dev.impl().static_seg_done_sob().mmio_addr();
-  const uint64_t zero_pred_va =
-      any_pred_active ? dev.impl().zero_pred_line_addr(dev) : 0ull;
   bool any_pipe_sobs = false;
-  for (const auto& ep : effective_epochs) {
-    if (ep.num_pipe_sobs_used > 0u) {
+  for (const auto& ep : dag.epochs) {
+    if (ep.num_chains > 0u) {
       any_pipe_sobs = true;
       break;
     }
@@ -2400,35 +1845,16 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   const Device::Impl::StaticPipeSync* pipe_sync =
       any_pipe_sobs ? &dev.impl().static_pipe_sync() : nullptr;
 
-  struct TpcChunkDraft {
-    bool has_ops = false;
-    std::vector<std::vector<uint8_t>> progs{detail::kStaticNumTpcCores};
-    std::vector<std::vector<AddrPatchTarget>> addr_patches{detail::kStaticNumTpcCores};
-    std::vector<std::vector<SrfPatchTarget>> srf_patches{detail::kStaticNumTpcCores};
-  };
-  struct MmeChunkDraft {
-    bool has_ops = false;
-    std::vector<std::vector<uint8_t>> progs{detail::kStaticNumMmeCores};
-    std::vector<std::vector<AddrPatchTarget>> addr_patches{detail::kStaticNumMmeCores};
-    std::vector<std::vector<SrfPatchTarget>> srf_patches{detail::kStaticNumMmeCores};
-  };
-
-  // Pass 2: Emit each hard-barrier epoch as pipelined <=8191B chunks sharing ONE code blob per group.
-  for (size_t ep_idx = 0u; ep_idx < effective_epochs.size(); ++ep_idx) {
-    const auto& ep = effective_epochs[ep_idx];
+  // Pass 2: Emit each ARC V2 epoch as per-engine Static ECB + shared code blob per group.
+  for (size_t ep_idx = 0u; ep_idx < dag.epochs.size(); ++ep_idx) {
+    const auto& arc_plan = dag.epochs[ep_idx];
+    const auto& ep = arc_plan;
     if (ep.op_begin >= ep.op_end) continue;
 
-    ArcV2Plan arc_plan = use_fused_single_epoch
-                             ? std::move(fused_arc_plan)
-                             : try_build_arc_v2_plan(ep.op_begin, ep.op_end);
-    const bool epoch_use_arc_cond = arc_plan.valid;
-
     StaticPredSubSeg sub{};
-    sub.num_pipe_sobs_used = epoch_use_arc_cond ? arc_plan.num_chains : ep.num_pipe_sobs_used;
+    sub.num_pipe_sobs_used = arc_plan.num_chains;
     const Device::Impl::StaticPipeSync* ep_pipe_sync =
-        (sub.num_pipe_sobs_used > 0u)
-            ? (pipe_sync ? pipe_sync : &dev.impl().static_pipe_sync())
-            : nullptr;
+        (sub.num_pipe_sobs_used > 0u) ? pipe_sync : nullptr;
 
     auto record_mme_work_for_op = [&](size_t i) {
       const auto& op = ops[i];
@@ -2512,21 +1938,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
     };
 
-    std::vector<TpcChunkDraft> tpc_drafts;
-    std::vector<MmeChunkDraft> mme_drafts;
-    bool epoch_tpc_used_pred = false;
-    bool epoch_mme_used_pred = false;
-
-    if (epoch_use_arc_cond) {
-      // =======================================================================
-      // ARC-Native Conditional Static-CQ Path (GRT_ARC1 v2)
-      //   - One burst ARC DMA (ECB_CMD_LOAD_PRED) loads contiguous SRAM predicate
-      //     lines into local 1-cycle Engine ARC DCCM (0x80003000..0x80006FFF).
-      //   - Zero comp_pred_id / zero credit_sob: skipped ops perform ZERO AXI,
-      //     ZERO LBU, ZERO QMAN work (~10 ns/op even in 128-deep chains!).
-      //   - Deterministic replicated logical clock sob_exp[0..127] in DCCM
-      //     (0x80007E00) tracks active cumulative SOB counts per chain.
-      // =======================================================================
+    {
+      // Engine ARC V2 Conditional Static-CQ Emission (GRT_ARC1 v2)
       const size_t ep_len = ep.op_end - ep.op_begin;
       std::vector<PrebuiltStaticTpcDescs> ep_pre_tpc(ep_len);
       for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
@@ -2556,8 +1969,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       };
       std::vector<ArcEngState> tpc_st(detail::kStaticNumTpcCores);
       std::vector<ArcEngState> mme_st(detail::kStaticNumMmeCores);
-      const std::vector<detail::InlineSobWait> kEmptyWaits;
-      const std::array<uint16_t, detail::kStaticNumPipeSobs> kZeroWaited{};
+      // (All waits are emitted via Engine ARC ECB_CMD_WAIT_SOB.)
 
       auto append_code_blob = [](std::vector<uint8_t>& blob,
                                  const std::vector<uint8_t>& prog,
@@ -2856,7 +2268,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           lp.reset_sobs = !st.sobs_reset;
           lp.num_lines = static_cast<uint8_t>(n_lines);
           lp.dst_line_slot = static_cast<uint8_t>(l0);
-          lp.addr_offset = arc_plan.unique_lines[l0];
+          lp.addr_offset = static_cast<uint32_t>(arc_plan.unique_lines[l0] - sram_base);
           ecb.push_back(lp);
           if (!st.sobs_reset) {
             st.sobs_reset = true;
@@ -2941,14 +2353,10 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
               TpcRegShadow local_sh = tpc_seed_shadow[cid];
               build_static_tpc_qman(
                   op_prog, op_ap, op_sp, op, pre_tpc, cb, wa_sob_addr,
-                  /*need_pred_load=*/false, tpc_has_op[cid],
-                  /*need_invalidate_caches=*/op.tpc_params.invalidate_caches,
+                  tpc_has_op[cid], op.tpc_params.invalidate_caches,
                   tpc_prev_drained[cid],
-                  ep_pipe_sync ? &ep_pipe_sync->tpc_mons[cid] : nullptr,
                   ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
-                  kEmptyWaits, kZeroWaited, u.chain,
-                  /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
-                  /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+                  u.chain, &local_sh);
               if (!tpc_uncond_prog[cid].empty() &&
                   tpc_uncond_prog[cid].size() + op_prog.size() > detail::kStaticChunkFlushBytes) {
                 flush_tpc_uncond(cid);
@@ -2994,14 +2402,10 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                 TpcRegShadow local_sh = tpc_seed_shadow[cid];
                 build_static_tpc_qman(
                     cond_prog, cond_ap, cond_sp, op, pre_tpc, cb, wa_sob_addr,
-                    /*need_pred_load=*/false, /*has_prior_on_core=*/true,
-                    /*need_invalidate_caches=*/op.tpc_params.invalidate_caches,
+                    /*has_prior_on_core=*/true, op.tpc_params.invalidate_caches,
                     /*prev_drained_on_core=*/false,
-                    ep_pipe_sync ? &ep_pipe_sync->tpc_mons[cid] : nullptr,
                     ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
-                    kEmptyWaits, kZeroWaited, u.chain,
-                    /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
-                    /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+                    u.chain, &local_sh);
                 auto [off, sz] = append_code_blob(
                     sub.tpc_code_cpu, cond_prog, cond_ap, cond_sp,
                     sub.addr_patches, sub.srf_patches);
@@ -3042,13 +2446,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                 MmeRegShadow local_sh = mme_seed_shadow[core];
                 build_static_mme_act_qman(
                     op_prog, op_ap, op, op.mme_acts[a].mme[core], wa_sob_addr,
-                    /*need_pred_load=*/false,
-                    ep_pipe_sync ? &ep_pipe_sync->mme_mons[core] : nullptr,
                     ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
-                    nullptr, kZeroWaited,
-                    u.chain, is_last_act,
-                    /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
-                    /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+                    u.chain, is_last_act, &local_sh);
                 if (!mme_uncond_prog[core].empty() &&
                     mme_uncond_prog[core].size() + op_prog.size() > detail::kStaticChunkFlushBytes) {
                   flush_mme_uncond(core);
@@ -3088,13 +2487,8 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
                   MmeRegShadow try_sh = local_sh;
                   build_static_mme_act_qman(
                       act_prog, act_ap, op, op.mme_acts[a].mme[core], wa_sob_addr,
-                      /*need_pred_load=*/false,
-                      ep_pipe_sync ? &ep_pipe_sync->mme_mons[core] : nullptr,
                       ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
-                      nullptr, kZeroWaited,
-                      u.chain, is_last_act,
-                      /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
-                      /*wreg_uncond=*/true, &try_sh, /*force_qman_pred0=*/true);
+                      u.chain, is_last_act, &try_sh);
                   if (!cond_prog.empty() &&
                       cond_prog.size() + act_prog.size() > detail::kStaticProgMaxBytes) {
                     auto [off, sz] = append_code_blob(
@@ -3196,498 +2590,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         }
         sub.chunks.push_back(std::move(ch));
       }
-    } else {
-    tpc_drafts.emplace_back();
-    mme_drafts.emplace_back();
-    std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
-    std::array<AddrRef, detail::kStaticNumTpcCores> tpc_loaded_pred{};
-    std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
-    std::array<bool, detail::kStaticNumTpcCores> tpc_caches_invalidated{};
-    std::array<bool, detail::kStaticNumTpcCores> tpc_prev_drained{};
-    std::array<bool, detail::kStaticNumMmeCores> mme_pred_loaded{};
-    std::array<AddrRef, detail::kStaticNumMmeCores> mme_loaded_pred{};
-    std::array<std::array<uint16_t, detail::kStaticNumPipeSobs>, detail::kStaticNumTpcCores>
-        tpc_uncond_waited{};
-    std::array<std::array<uint16_t, detail::kStaticNumPipeSobs>, detail::kStaticNumMmeCores>
-        mme_uncond_waited{};
-    std::vector<TpcRegShadow> tpc_shadows(detail::kStaticNumTpcCores);
-    std::vector<MmeRegShadow> mme_shadows(detail::kStaticNumMmeCores);
-    // Reusable rollback scratch allocated ONCE per epoch (zero per-op zero-init / heap traffic).
-    struct TpcCoreRollback {
-      uint32_t core_id = 0;
-      size_t prog_sz = 0;
-      size_t ap_sz = 0;
-      size_t sp_sz = 0;
-      TpcRegShadow shadow{};
-    };
-    struct MmeCoreRollback {
-      size_t prog_sz = 0;
-      size_t ap_sz = 0;
-      MmeRegShadow shadow{};
-    };
-    std::vector<TpcCoreRollback> tpc_rb(detail::kStaticNumTpcCores);
-    std::array<MmeCoreRollback, detail::kStaticNumMmeCores> mme_rb{};
-
-    // Hardware QMAN registers, predicates, and engine execution persist seamlessly across
-    // back-to-back Static-CQ chunks of the SAME epoch (Pitfall #24 zero-pred restore runs
-    // ONCE on the final chunk of each active group).
-    auto start_next_tpc_chunk = [&]() {
-      if (!tpc_drafts.back().has_ops) return;
-      tpc_drafts.emplace_back();
-    };
-    auto start_next_mme_chunk = [&]() {
-      if (!mme_drafts.back().has_ops) return;
-      mme_drafts.emplace_back();
-    };
-
-    // Precompute TPC descriptors once per epoch and hoist epoch-invariant TPC register runs
-    // (contiguous invariant boundary runs >= 2 dwords or interior runs >= 4 dwords) ONCE per core
-    // with pred=0 so alternating predicated kernels omit all constant padding/unused dims/TIDs.
-    const size_t ep_len = ep.op_end - ep.op_begin;
-    std::vector<PrebuiltStaticTpcDescs> ep_pre_tpc(ep_len);
-    std::vector<uint32_t> tpc_next_same_mask(ep_len, 0u);
-    std::vector<bool> mme_has_next(ep_len, false);
-    {
-      std::array<uint64_t, detail::kStaticNumTpcCores> next_kaddr{};
-      std::array<bool, detail::kStaticNumTpcCores> has_next_tpc{};
-      bool seen_mme = false;
-      for (size_t idx = ep.op_end; idx-- > ep.op_begin;) {
-        const size_t rel = idx - ep.op_begin;
-        if (!ops[idx].is_mme) {
-          ep_pre_tpc[rel] = prebuild_static_tpc_descs(ops[idx]);
-          uint32_t same_m = 0u;
-          const uint32_t cm = summaries[idx].core_mask;
-          for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
-            if (((cm >> c) & 1u) == 0u) continue;
-            if (has_next_tpc[c] && next_kaddr[c] == ops[idx].tpc_kernel_addr) {
-              same_m |= (1u << c);
-            }
-            next_kaddr[c] = ops[idx].tpc_kernel_addr;
-            has_next_tpc[c] = true;
-          }
-          tpc_next_same_mask[rel] = same_m;
-        } else {
-          mme_has_next[rel] = seen_mme;
-          seen_mme = true;
-        }
-      }
-
-      constexpr size_t kTW = TpcRegShadow::kTensorWords;
-      constexpr size_t kSrfWord0 =
-          offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf[0]) / 4u;
-      std::array<uint32_t, detail::kStaticNumTpcCores> core_op_cnt{};
-      std::array<std::array<std::array<uint8_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_st{};
-      std::array<std::array<std::array<uint32_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_val{};
-      std::array<std::array<uint8_t, kSrfWord0>, detail::kStaticNumTpcCores> d_st{};
-      std::array<std::array<uint32_t, kSrfWord0>, detail::kStaticNumTpcCores> d_val{};
-      auto merge_word = [](uint8_t& st, uint32_t& sv, uint32_t v) noexcept {
-        if (st == 0u) {
-          st = 1u;
-          sv = v;
-        } else if (st == 1u && sv != v) {
-          st = 2u;
-        }
-      };
-      for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
-        if (ops[idx].is_mme) continue;
-        const size_t rel = idx - ep.op_begin;
-        const auto& pre = ep_pre_tpc[rel];
-        for (const auto& cb : op_boxes[idx]) {
-          const uint32_t cid = cb.core_id;
-          core_op_cnt[cid] += 1u;
-          for (uint32_t t = 0u; t < ops[idx].tpc_tensors.size(); ++t) {
-            const auto* words = reinterpret_cast<const uint32_t*>(&pre.tensors[t]);
-            const bool patched = ops[idx].tpc_tensors[t].addr.is_patched();
-            for (size_t w = 0u; w < kTW; ++w) {
-              if (patched && w < 2u) {
-                t_st[cid][t][w] = 2u;
-              } else {
-                merge_word(t_st[cid][t][w], t_val[cid][t][w], words[w]);
-              }
-            }
-          }
-          gaudi2::block_tpc_non_tensor_descriptor desc = pre.desc;
-          desc.tid_base_dim_0.v = cb.tid_base[0];
-          desc.tid_size_dim_0.v = cb.tid_size[0];
-          desc.tid_base_dim_1.v = cb.tid_base[1];
-          desc.tid_size_dim_1.v = cb.tid_size[1];
-          desc.tid_base_dim_2.v = cb.tid_base[2];
-          desc.tid_size_dim_2.v = cb.tid_size[2];
-          desc.tid_base_dim_3.v = cb.tid_base[3];
-          desc.tid_size_dim_3.v = cb.tid_size[3];
-          desc.tid_base_dim_4.v = cb.tid_base[4];
-          desc.tid_size_dim_4.v = cb.tid_size[4];
-          const auto* dwords = reinterpret_cast<const uint32_t*>(&desc);
-          for (size_t w = 0u; w < kSrfWord0; ++w) {
-            merge_word(d_st[cid][w], d_val[cid][w], dwords[w]);
-          }
-        }
-      }
-      auto hoist_runs = [](std::vector<uint8_t>& prog, uint16_t base_off,
-                           const uint8_t* st, const uint32_t* val, size_t count,
-                           uint32_t* sh_val, bool* sh_valid) {
-        size_t i = 0u;
-        while (i < count) {
-          if (st[i] != 1u) {
-            ++i;
-            continue;
-          }
-          const size_t r0 = i;
-          while (i < count && st[i] == 1u) ++i;
-          const size_t rlen = i - r0;
-          if (rlen >= 4u || ((r0 == 0u || i == count) && rlen >= 2u)) {
-            emit_wregs_pred(prog, static_cast<uint16_t>(base_off + r0 * 4u),
-                            val + r0, rlen, /*pred=*/0u, /*first_eb=*/false);
-            for (size_t k = r0; k < i; ++k) {
-              sh_val[k] = val[k];
-              sh_valid[k] = true;
-            }
-          }
-        }
-      };
-      auto& tpc_cur = tpc_drafts.back();
-      for (uint32_t cid = 0u; cid < detail::kStaticNumTpcCores; ++cid) {
-        if (core_op_cnt[cid] < 4u) continue;
-        tpc_cur.progs[cid].reserve(4096u);
-        for (uint32_t t = 0u; t < 16u; ++t) {
-          const uint16_t base_off = static_cast<uint16_t>(
-              kTpcQmTensor0Off + t * sizeof(gaudi2::block_tpc_tensor));
-          hoist_runs(tpc_cur.progs[cid], base_off, t_st[cid][t].data(), t_val[cid][t].data(),
-                     kTW, tpc_shadows[cid].tensor_val[t].data(),
-                     tpc_shadows[cid].tensor_valid[t].data());
-        }
-        hoist_runs(tpc_cur.progs[cid], kTpcQmDescOff, d_st[cid].data(), d_val[cid].data(),
-                   kSrfWord0, tpc_shadows[cid].desc_val.data(),
-                   tpc_shadows[cid].desc_valid.data());
-        if (!tpc_cur.progs[cid].empty()) {
-          tpc_cur.has_ops = true;
-        }
-      }
-
-      // State-machine MME descriptor initialization (Gaudi2 Pitfall #36):
-      // Every MME core enters an epoch with hw_initialized == false.
-      //   - If the first MME activation writes unconditionally (wreg_pred == 0), it writes all
-      //     182 DWORDs directly into the unknown shadow, transitioning UNKNOWN -> INITIALIZED.
-      //   - If only 1 predicated-WREG activation exists, it writes all 182 DWORDs under pred
-      //     (0 writes when skipped, complete descriptor when taken; never partial registers).
-      //   - If the first activation is predicated-WREG and >= 2 predicated-WREG activations
-      //     exist in the epoch, seeding ONE complete 182-DWORD descriptor unconditionally via
-      //     the unified emit_static_mme_desc() path both beats N full descriptors (1 + N*delta
-      //     < N) and enforces Pitfall #36 hardware consistency for every predicate mask.
-      uint32_t pred_wreg_mme_acts = 0u;
-      size_t first_mme_op = ep.op_end;
-      bool first_mme_is_pred_wreg = false;
-      for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
-        if (!ops[idx].is_mme || ops[idx].mme_acts.empty()) continue;
-        const size_t rel_i = idx - ep.op_begin;
-        const auto& mop_i = ops[idx];
-        const size_t n_a = mop_i.mme_acts.size();
-        for (size_t a = 0u; a < n_a; ++a) {
-          const bool is_last = (a + 1u == n_a);
-          const bool wreg_uncond =
-              !mop_i.predicate.active() ||
-              (!mop_i.predicate.is_grouped() && (!is_last || mme_has_next[rel_i]));
-          if (first_mme_op == ep.op_end) {
-            first_mme_op = idx;
-            first_mme_is_pred_wreg = !wreg_uncond;
-          }
-          if (!wreg_uncond) ++pred_wreg_mme_acts;
-        }
-      }
-      if (first_mme_op < ep.op_end && first_mme_is_pred_wreg && pred_wreg_mme_acts >= 2u) {
-        const auto& mop = ops[first_mme_op];
-        auto& mme_cur = mme_drafts.back();
-        for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-          if (mme_shadows[core].hw_initialized) continue;
-          const Gaudi2MmeDesc& raw = mop.mme_acts[0].mme[core];
-          const Gaudi2MmeDesc seed = prepare_static_mme_desc(
-              raw, wa_sob_addr, /*pipe_sobs=*/nullptr, /*signal_sob_slot=*/-1, /*is_grouped=*/true);
-          mme_cur.progs[core].reserve(4096u);
-          emit_static_mme_desc(mme_cur.progs[core], /*addr_patches=*/nullptr, mop, raw, seed,
-                               /*wreg_pred=*/0u, /*emit_patches=*/false, &mme_shadows[core]);
-          if (!mme_cur.progs[core].empty()) {
-            mme_cur.has_ops = true;
-          }
-        }
-      }
     }
-
-    // End of stock QMAN-predicated epoch path (opened in `else {` above).
-
-    for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
-      const auto& op = ops[i];
-      const auto& sp = dag.ops[i];
-      const size_t rel = i - ep.op_begin;
-      // Invalidate cached loaded predicate lines if this op has a before_pred_load wait
-      // (meaning a producer may have overwritten the predicate line).
-      bool has_before_pred_wait = false;
-      for (const auto& w : sp.waits) {
-        if (w.before_pred_load) {
-          has_before_pred_wait = true;
-          break;
-        }
-      }
-      if (has_before_pred_wait && op.predicate.active()) {
-        for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
-          if (tpc_pred_loaded[c] && detail::same_addr_ref(tpc_loaded_pred[c], op.predicate.line)) {
-            tpc_pred_loaded[c] = false;
-          }
-        }
-        for (uint32_t c = 0u; c < detail::kStaticNumMmeCores; ++c) {
-          if (mme_pred_loaded[c] && detail::same_addr_ref(mme_loaded_pred[c], op.predicate.line)) {
-            mme_pred_loaded[c] = false;
-          }
-        }
-      }
-
-      if (!op.is_mme) {
-        const auto& boxes = op_boxes[i];
-        const PrebuiltStaticTpcDescs& pre_tpc = ep_pre_tpc[rel];
-        // Single-pass direct emit into drafts.back(); only snapshot TpcRegShadow when a core
-        // is close enough to kStaticChunkFlushBytes that an overflow is actually possible.
-        const size_t max_op_bytes_ub =
-            384u + op.tpc_tensors.size() * 184u + op.tpc_params.srfs.size() * 12u +
-            sp.waits.size() * 64u;
-        bool may_overflow = false;
-        {
-          const auto& cur = tpc_drafts.back();
-          for (const auto& cb : boxes) {
-            if (cur.progs[cb.core_id].size() + max_op_bytes_ub +
-                    detail::kStaticProgEpilogueReserve >
-                detail::kStaticChunkFlushBytes) {
-              may_overflow = true;
-              break;
-            }
-          }
-        }
-        size_t n_emitted = 0u;
-        bool overflows = false;
-        {
-          auto& cur = tpc_drafts.back();
-          for (const auto& cb : boxes) {
-            const uint32_t cid = cb.core_id;
-            const size_t prev_sz = cur.progs[cid].size();
-            if (may_overflow) {
-              tpc_rb[n_emitted].core_id = cid;
-              tpc_rb[n_emitted].prog_sz = prev_sz;
-              tpc_rb[n_emitted].ap_sz = cur.addr_patches[cid].size();
-              tpc_rb[n_emitted].sp_sz = cur.srf_patches[cid].size();
-              tpc_rb[n_emitted].shadow = tpc_shadows[cid];
-              ++n_emitted;
-            }
-            if (prev_sz == 0u) cur.progs[cid].reserve(4096u);
-            const bool need_load =
-                op.predicate.active() &&
-                (!tpc_pred_loaded[cid] ||
-                 !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
-            const bool wreg_uncond =
-                !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
-            const bool need_inv = !tpc_caches_invalidated[cid] && op.tpc_params.invalidate_caches;
-            build_static_tpc_qman(
-                cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
-                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], need_inv,
-                tpc_prev_drained[cid],
-                pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
-                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
-                sp.comp_pred_id, wreg_uncond, &tpc_shadows[cid]);
-            const size_t after = cur.progs[cid].size();
-            if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
-                (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
-              if (!may_overflow) {
-                throw std::logic_error("Static-CQ TPC op exceeded conservative size bound");
-              }
-              overflows = true;
-              break;
-            }
-          }
-          if (overflows) {
-            for (size_t k = 0u; k < n_emitted; ++k) {
-              const uint32_t cid = tpc_rb[k].core_id;
-              cur.progs[cid].resize(tpc_rb[k].prog_sz);
-              cur.addr_patches[cid].resize(tpc_rb[k].ap_sz);
-              cur.srf_patches[cid].resize(tpc_rb[k].sp_sz);
-              tpc_shadows[cid] = tpc_rb[k].shadow;
-            }
-            start_next_tpc_chunk();
-          }
-        }
-        auto& cur = tpc_drafts.back();
-        if (overflows) {
-          for (const auto& cb : boxes) {
-            const uint32_t cid = cb.core_id;
-            if (cur.progs[cid].empty()) cur.progs[cid].reserve(4096u);
-            const bool need_load =
-                op.predicate.active() &&
-                (!tpc_pred_loaded[cid] ||
-                 !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
-            const bool wreg_uncond =
-                !op.predicate.active() || (((tpc_next_same_mask[rel] >> cid) & 1u) != 0u);
-            const bool need_inv = !tpc_caches_invalidated[cid] && op.tpc_params.invalidate_caches;
-            build_static_tpc_qman(
-                cur.progs[cid], cur.addr_patches[cid], cur.srf_patches[cid],
-                op, pre_tpc, cb, wa_sob_addr, need_load, tpc_has_op[cid], need_inv,
-                tpc_prev_drained[cid],
-                pipe_sync ? &pipe_sync->tpc_mons[cid] : nullptr,
-                pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                sp.waits, tpc_uncond_waited[cid], sp.signal_sob_slot, sp.emit_comp_signal,
-                sp.comp_pred_id, wreg_uncond, &tpc_shadows[cid]);
-          }
-        }
-        for (const auto& cb : boxes) {
-          const uint32_t cid = cb.core_id;
-          const bool need_load =
-              op.predicate.active() &&
-              (!tpc_pred_loaded[cid] ||
-               !detail::same_addr_ref(tpc_loaded_pred[cid], op.predicate.line));
-          for (const auto& w : sp.waits) {
-            if (w.sob_slot < detail::kStaticNumPipeSobs &&
-                (w.before_pred_load || w.unconditional || !op.predicate.active())) {
-              tpc_uncond_waited[cid][w.sob_slot] =
-                  std::max(tpc_uncond_waited[cid][w.sob_slot], w.target);
-            }
-          }
-          if (need_load) {
-            tpc_pred_loaded[cid] = true;
-            tpc_loaded_pred[cid] = op.predicate.line;
-            epoch_tpc_used_pred = true;
-          }
-          if (op.tpc_params.invalidate_caches) {
-            tpc_caches_invalidated[cid] = true;
-          }
-          tpc_has_op[cid] = true;
-          tpc_prev_drained[cid] = (!op.predicate.active() && sp.signal_sob_slot >= 0);
-        }
-        cur.has_ops = true;
-        sub.has_tpc = true;
-        sub.num_tpc_ops += 1u;
-        if (op.predicate.active()) {
-          sub.work.unknown_hbm_ops += 1u;
-        } else {
-          detail::record_tpc_hbm_work(
-              op.tpc_tensors, sram_base, sram_size, sub.work, &sub.patched_work);
-        }
-      } else {
-        for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
-          const bool is_first_act = (a == 0u);
-          const bool is_last_act = (a + 1u == op.mme_acts.size());
-          const bool wreg_uncond =
-              !op.predicate.active() ||
-              (!op.predicate.is_grouped() && (!is_last_act || mme_has_next[rel]));
-          uint32_t n_emitted = 0u;
-          bool overflows = false;
-          {
-            auto& cur = mme_drafts.back();
-            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-              const size_t prev_sz = cur.progs[core].size();
-              mme_rb[core].prog_sz = prev_sz;
-              mme_rb[core].ap_sz = cur.addr_patches[core].size();
-              mme_rb[core].shadow = mme_shadows[core];
-              ++n_emitted;
-              if (prev_sz == 0u) cur.progs[core].reserve(4096u);
-              const bool need_load =
-                  op.predicate.active() &&
-                  (!mme_pred_loaded[core] ||
-                   !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-              build_static_mme_act_qman(
-                  cur.progs[core], cur.addr_patches[core],
-                  op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
-                  pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
-                  pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                  is_first_act ? &sp.waits : nullptr,
-                  mme_uncond_waited[core],
-                  sp.signal_sob_slot, is_last_act, sp.emit_comp_signal, sp.comp_pred_id,
-                  wreg_uncond, &mme_shadows[core]);
-              const size_t after = cur.progs[core].size();
-              if (after + detail::kStaticProgEpilogueReserve > detail::kStaticProgMaxBytes ||
-                  (prev_sz > 0u && after > detail::kStaticChunkFlushBytes)) {
-                overflows = true;
-                break;
-              }
-            }
-            if (overflows) {
-              for (uint32_t core = 0u; core < n_emitted; ++core) {
-                cur.progs[core].resize(mme_rb[core].prog_sz);
-                cur.addr_patches[core].resize(mme_rb[core].ap_sz);
-                mme_shadows[core] = mme_rb[core].shadow;
-              }
-              start_next_mme_chunk();
-            }
-          }
-          auto& cur = mme_drafts.back();
-          if (overflows) {
-            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-              if (cur.progs[core].empty()) cur.progs[core].reserve(4096u);
-              const bool need_load =
-                  op.predicate.active() &&
-                  (!mme_pred_loaded[core] ||
-                   !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-              build_static_mme_act_qman(
-                  cur.progs[core], cur.addr_patches[core],
-                  op, op.mme_acts[a].mme[core], wa_sob_addr, need_load,
-                  pipe_sync ? &pipe_sync->mme_mons[core] : nullptr,
-                  pipe_sync ? &pipe_sync->pipe_sobs : nullptr,
-                  is_first_act ? &sp.waits : nullptr,
-                  mme_uncond_waited[core],
-                  sp.signal_sob_slot, is_last_act, sp.emit_comp_signal, sp.comp_pred_id,
-                  wreg_uncond, &mme_shadows[core]);
-            }
-          }
-          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
-            const bool need_load =
-                op.predicate.active() &&
-                (!mme_pred_loaded[core] ||
-                 !detail::same_addr_ref(mme_loaded_pred[core], op.predicate.line));
-            if (is_first_act) {
-              for (const auto& w : sp.waits) {
-                if (w.sob_slot < detail::kStaticNumPipeSobs &&
-                    (w.before_pred_load || w.unconditional || !op.predicate.active())) {
-                  mme_uncond_waited[core][w.sob_slot] =
-                      std::max(mme_uncond_waited[core][w.sob_slot], w.target);
-                }
-              }
-            }
-            if (need_load) {
-              mme_pred_loaded[core] = true;
-              mme_loaded_pred[core] = op.predicate.line;
-              epoch_mme_used_pred = true;
-            }
-          }
-          cur.has_ops = true;
-          sub.has_mme = true;
-          sub.num_mme_ops += 1u;
-          if (is_first_act) {
-            record_mme_work_for_op(i);
-          }
-        }
-      }
-      // Invalidate any cached loaded predicate line overlapped by this op's writes.
-      if (!op.writes.empty()) {
-        for (uint32_t c = 0u; c < detail::kStaticNumTpcCores; ++c) {
-          if (!tpc_pred_loaded[c]) continue;
-          const detail::Interval pl_iv =
-              detail::Interval::make(tpc_loaded_pred[c], detail::kPredicateLineBytes);
-          for (const auto& wiv : op.writes) {
-            if (wiv.overlaps_same_domain(pl_iv)) {
-              tpc_pred_loaded[c] = false;
-              break;
-            }
-          }
-        }
-        for (uint32_t c = 0u; c < detail::kStaticNumMmeCores; ++c) {
-          if (!mme_pred_loaded[c]) continue;
-          const detail::Interval pl_iv =
-              detail::Interval::make(mme_loaded_pred[c], detail::kPredicateLineBytes);
-          for (const auto& wiv : op.writes) {
-            if (wiv.overlaps_same_domain(pl_iv)) {
-              mme_pred_loaded[c] = false;
-              break;
-            }
-          }
-        }
-      }
-    }
-    }  // end if (epoch_use_arc_cond) else
 
     if (!sub.has_tpc && !sub.has_mme) continue;
 
@@ -3755,40 +2658,6 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     if (sub.has_mme) {
       sub.expected_signals =
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumMmeCores);
-    }
-
-    if (!epoch_use_arc_cond) {
-      const size_t n_tpc_c = sub.has_tpc ? tpc_drafts.size() : 0u;
-      const size_t n_mme_c = sub.has_mme ? mme_drafts.size() : 0u;
-      const size_t n_zip = std::max(n_tpc_c, n_mme_c);
-      sub.chunks.reserve(n_zip);
-      for (size_t c = 0u; c < n_zip; ++c) {
-        const bool ch_tpc = (c < n_tpc_c && tpc_drafts[c].has_ops);
-        const bool ch_mme = (c < n_mme_c && mme_drafts[c].has_ops);
-        if (!ch_tpc && !ch_mme) continue;
-        StaticPredChunk ch{};
-        ch.has_tpc = ch_tpc;
-        ch.has_mme = ch_mme;
-        if (ch_tpc) {
-          const bool is_last_tpc = (c + 1u == n_tpc_c);
-          append_static_group_chunk_into_blob(
-              tpc_drafts[c].progs, tpc_drafts[c].addr_patches, tpc_drafts[c].srf_patches,
-              seg_done_sob_mmio, zero_pred_va,
-              /*restore_predicates=*/(is_last_tpc && epoch_tpc_used_pred),
-              /*emit_done_signal=*/is_last_tpc,
-              sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
-        }
-        if (ch_mme) {
-          const bool is_last_mme = (c + 1u == n_mme_c);
-          append_static_group_chunk_into_blob(
-              mme_drafts[c].progs, mme_drafts[c].addr_patches, mme_drafts[c].srf_patches,
-              seg_done_sob_mmio, zero_pred_va,
-              /*restore_predicates=*/(is_last_mme && epoch_mme_used_pred),
-              /*emit_done_signal=*/is_last_mme,
-              sub.mme_code_cpu, ch.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
-        }
-        sub.chunks.push_back(std::move(ch));
-      }
     }
 
     if (sub.has_tpc) {

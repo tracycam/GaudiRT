@@ -1238,13 +1238,9 @@ class StaticCqArbiter {
     return false;
   }
 
-  void publish_epoch(int owner_slot, const LongSoRefT& done_lso,
-                     bool configured_pipe_mons) noexcept {
+  void publish_epoch(int owner_slot, const LongSoRefT& done_lso) noexcept {
     last_owner_slot_ = owner_slot;
     last_completion_lso_ = done_lso;
-    if (configured_pipe_mons) {
-      pipe_mons_configured_ = true;
-    }
   }
 
   void note_stream_completed(int owner_slot, uint64_t completed_target) noexcept {
@@ -1264,20 +1260,17 @@ class StaticCqArbiter {
   }
 
   // Fail-stop: if the owning stream is not already faulted, faults it.
-  bool pipe_mons_configured() const noexcept { return pipe_mons_configured_; }
   bool is_faulted() const noexcept { return faulted_; }
   int last_owner_slot() const noexcept { return last_owner_slot_; }
   void reset() noexcept {
     last_owner_slot_ = -1;
     last_completion_lso_ = LongSoRefT{};
-    pipe_mons_configured_ = false;
     faulted_ = false;
   }
 
  private:
   int last_owner_slot_ = -1;
   LongSoRefT last_completion_lso_{};
-  bool pipe_mons_configured_ = false;
   bool faulted_ = false;
 };
 

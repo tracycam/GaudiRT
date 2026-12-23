@@ -742,15 +742,12 @@ struct Device::Impl {
   struct StaticPipeSync {
     static constexpr uint32_t kNumPipeSobs = 128u;
     bool valid = false;
-    detail::SobRef pipe_sobs{};  // 128 contiguous ComputeDcore0 GP SOBs (1 per producer)
-    std::array<detail::MonRef, 24u> tpc_mons{};
-    std::array<detail::MonRef, 2u> mme_mons{};
+    detail::SobRef pipe_sobs{};  // 128 contiguous ComputeDcore0 GP SOBs (1 per ARC V2 chain)
   };
   struct StaticCqResource {
     static constexpr uint32_t kCmptStreamIndex = 3u;
     static constexpr uint32_t kQmanFenceId = 3u;
     mutable std::mutex mu;  // Guards lazy init & arbiter during CCB encode (never across HW wait)
-    mutable Buffer zero_pred_line_buf;
     mutable detail::SobRef done_sob{};
     mutable StaticPipeSync pipe_sync{};
     mutable detail::StaticCqArbiter<detail::LongSoRef> arbiter{};
@@ -834,7 +831,6 @@ struct Device::Impl {
 
   detail::SyncPool& sync_pool() const;
   detail::HblTransport& hbl_transport() const;
-  uint64_t zero_pred_line_addr(const Device& dev) const;
   detail::SobRef static_seg_done_sob() const;
   const StaticPipeSync& static_pipe_sync() const;
   const StaticPipeSync& static_pipe_sync_locked() const;

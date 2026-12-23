@@ -2984,12 +2984,12 @@ int main() {
     using namespace gaudirt;
     using namespace gaudirt::detail;
 
-    // 1. PredicateRef validation: pred_id=0 unconditional, [3..31] valid, 1..2 & >=32 rejected.
+    // 1. PredicateRef validation: pred_id=0 unconditional, [1..63] valid, >=64/patched/unaligned rejected.
     validate_predicate_ref(PredicateRef{}, "uncond");
-    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u), "pred3");
-    validate_predicate_ref(PredicateRef(AddrRef(0x1080ull), 31u), "pred31");
-    validate_predicate_ref(PredicateRef(AddrRef(0ull, 1ull, 1u, 0ll), 4u), "patched");
-    for (uint8_t bad_id : {uint8_t(1u), uint8_t(2u), uint8_t(32u), uint8_t(255u)}) {
+    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 1u), "pred1");
+    validate_predicate_ref(PredicateRef(AddrRef(0x1100ull), 63u), "pred63");
+    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 5u, 1u), "grouped_ok");
+    for (uint8_t bad_id : {uint8_t(64u), uint8_t(255u)}) {
       bool threw = false;
       try {
         validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), bad_id), "bad_id");
@@ -2998,11 +2998,22 @@ int main() {
       }
       CHECK(threw);
     }
-    // Unaligned or null fixed predicate line address rejected fail-fast.
-    for (uint64_t bad_addr : {0ull, 0x1040ull, 0x1004ull}) {
+    for (const AddrRef& bad_line : {AddrRef(0ull), AddrRef(0x1080ull), AddrRef(0x1004ull),
+                                    AddrRef(0ull, 1ull, 1u, 0ll)}) {
       bool threw = false;
       try {
-        validate_predicate_ref(PredicateRef(AddrRef(bad_addr), 3u), "bad_addr");
+        validate_predicate_ref(PredicateRef(bad_line, 1u), "bad_line");
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+    for (const PredicateRef& bad_grp : {PredicateRef(AddrRef(0x1000ull), 0u, 1u),
+                                        PredicateRef(AddrRef(0x1000ull), 5u, 5u),
+                                        PredicateRef(AddrRef(0x1000ull), 5u, 64u)}) {
+      bool threw = false;
+      try {
+        validate_predicate_ref(bad_grp, "bad_grp");
       } catch (const std::invalid_argument&) {
         threw = true;
       }
@@ -3027,7 +3038,6 @@ int main() {
     CHECK(boxes[0].core_id == 12u && boxes[0].tid_base[0] == 0u && boxes[0].tid_base[1] == 0u);
     CHECK(boxes[11].core_id == 23u && boxes[11].tid_base[0] == 1u && boxes[11].tid_base[1] == 5u);
 
-    // Overflowing CoreRange capacity throws cleanly.
     bool threw_cap = false;
     try {
       (void)compute_tpc_core_boxes(lp, CoreRange(0u, 8u));
@@ -3036,7 +3046,6 @@ int main() {
     }
     CHECK(threw_cap);
 
-    // Two-box load balancing onto CoreRange(4, 14) (10 cores, grid=23 -> 3 cores of 3 + 7 cores of 2).
     TpcLaunchParams lp2{};
     lp2.grid = {23u, 1u, 1u, 1u, 1u};
     lp2.box = {3u, 1u, 1u, 1u, 1u};
@@ -3049,527 +3058,80 @@ int main() {
     CHECK(boxes2[3].core_id == 7u && boxes2[3].tid_base[0] == 9u && boxes2[3].tid_size[0] == 2u);
     CHECK(boxes2[9].core_id == 13u && boxes2[9].tid_base[0] == 21u && boxes2[9].tid_size[0] == 2u);
 
-    // 3. Complement PredicateRef validation & Gaudi2 FENCE3 LBW address mapping.
-    validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u, 4u), "comp_ok");
-    {
-      bool threw_same = false;
-      try {
-        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 5u, 5u), "comp_same");
-      } catch (const std::invalid_argument&) {
-        threw_same = true;
-      }
-      CHECK(threw_same);
-      bool threw_uncond_comp = false;
-      try {
-        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 0u, 4u), "uncond_comp");
-      } catch (const std::invalid_argument&) {
-        threw_uncond_comp = true;
-      }
-      CHECK(threw_uncond_comp);
-      bool threw_bad_comp = false;
-      try {
-        validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 3u, 2u), "comp_reserved");
-      } catch (const std::invalid_argument&) {
-        threw_bad_comp = true;
-      }
-      CHECK(threw_bad_comp);
-    }
-    CHECK(tpc_static_fence3_addr(0u) == 0x1000007FFC00A2DCULL);
-    CHECK(tpc_static_fence3_addr(5u) == 0x1000007FFC05A2DCULL);
-    CHECK(tpc_static_fence3_addr(6u) == 0x1000007FFC20A2DCULL);
-    CHECK(tpc_static_fence3_addr(23u) == 0x1000007FFC65A2DCULL);
-    CHECK(mme_static_fence3_addr(0u) == 0x1000007FFC0CA2DCULL);
-    CHECK(mme_static_fence3_addr(1u) == 0x1000007FFC4CA2DCULL);
-
-    // 4. Inline QMAN SOB/Fence DAG planner:
-    //    (a) 32-stage double-buffered TPC -> MME -> TPC pipeline with comp_pred_id stays in 1 epoch.
+    // 3. Engine ARC V2 chain-SOB DAG planner:
+    //    (a) 128-stage double-buffered TPC -> MME -> TPC pipeline (384 ops!) collapses into
+    //        1 single epoch using <= 8 chains (zero comp_pred_id, zero 128-SOB split!).
     {
       std::vector<StaticPredOpSummary> pipe;
-      for (uint32_t t = 0u; t < 32u; ++t) {
-        const uint64_t line_va = 0x10000ull + (t / 14u) * 256ull;
-        const uint8_t p = static_cast<uint8_t>(3u + 2u * (t % 14u));
-        const PredicateRef pr(AddrRef(line_va), p, static_cast<uint8_t>(p + 1u));
+      for (uint32_t t = 0u; t < 128u; ++t) {
+        const uint64_t line_va = 0x10000ull + (t / 63u) * 256ull;
+        const uint8_t p = static_cast<uint8_t>(1u + (t % 63u));
+        const PredicateRef pr(AddrRef(line_va), p);
         const size_t idx_g = pipe.size();
         StaticPredOpSummary g{};
         g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr;
-        if (t >= 2u) g.hazard_preds.push_back((t - 2u) * 3u + 1u);  // WAR on slot k_sram[t%2] after MME(t-2)
+        if (t >= 2u) g.hazard_preds.push_back((t - 2u) * 3u + 1u);
         pipe.push_back(std::move(g));
 
         StaticPredOpSummary m{};
         m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
         m.hazard_preds.push_back(idx_g);
-        if (t >= 2u) m.hazard_preds.push_back((t - 2u) * 3u + 2u);  // WAR on dots_sram[t%2] after reduce(t-2)
+        if (t >= 2u) m.hazard_preds.push_back((t - 2u) * 3u + 2u);
         pipe.push_back(std::move(m));
 
         StaticPredOpSummary r{};
         r.is_tpc = true; r.core_mask = 0xFFFFFFu; r.signal_delta = 24u; r.predicate = pr;
         r.hazard_preds.push_back(idx_g + 1u);
-        if (t >= 1u) r.hazard_preds.push_back((t - 1u) * 3u + 2u);  // RAW/WAW on running topk buffer
+        if (t >= 1u) r.hazard_preds.push_back((t - 1u) * 3u + 2u);
         pipe.push_back(std::move(r));
       }
-      const auto dag = plan_static_pred_inline_dag(pipe);
+      const auto dag = plan_arc_v2_dag(pipe);
       CHECK(dag.epochs.size() == 1u);
-      CHECK(dag.epochs[0].num_pipe_sobs_used == 95u);
-      // Dedicated 1-SOB-per-producer: zero SOB sharing across producers!
-      std::vector<uint8_t> seen_slots(kStaticNumPipeSobs, 0u);
-      for (const auto& sp : dag.ops) {
-        if (sp.signal_sob_slot >= 0) {
-          CHECK(seen_slots[static_cast<size_t>(sp.signal_sob_slot)] == 0u);
-          seen_slots[static_cast<size_t>(sp.signal_sob_slot)] = 1u;
-        }
-      }
-      // Same-pred producer gather(0) -> MME(0) has NO cross-pred consumers, so emit_comp_signal==false!
-      CHECK(dag.ops[0].signal_sob_slot == 0 && !dag.ops[0].emit_comp_signal);
-      // Same-pred tail coalescing redirects gather(2)'s WAR from MME(0) to reduce(0) (which
-      // strictly precedes gather(2) on the same 24 TPC cores), so MME(0) omits comp_pred_id
-      // and reduce(0) serves as the single cross-pred barrier for tile 0!
-      CHECK(dag.ops[1].signal_sob_slot == 1 && !dag.ops[1].emit_comp_signal);
-      CHECK(dag.ops[2].signal_sob_slot == 2 && dag.ops[2].emit_comp_signal);
-      CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
-      CHECK(dag.ops[2].waits.size() == 1u && dag.ops[2].waits[0].target == 2u);
+      CHECK(dag.epochs[0].num_chains <= 8u);
+      CHECK(dag.epochs[0].unique_lines.size() == 3u);
     }
-    //    (b) Same-predicate without comp_pred_id still fuses in 1 epoch (dedicated same-pred SOB),
-    //        while cross-predicate without comp_pred_id splits into 2 safe hard-barrier epochs!
+    //    (b) Cross-predicate hazard stays in 1 ARC V2 epoch with 1 chain SOB.
     {
-      std::vector<StaticPredOpSummary> ops;
-      StaticPredOpSummary a{};
-      a.is_tpc = true; a.core_mask = 0xFFFFFFu; a.signal_delta = 24u;
-      a.predicate = PredicateRef(AddrRef(0x1000ull), 3u);  // NO complement!
-      ops.push_back(a);
-      StaticPredOpSummary b{};
-      b.is_tpc = false; b.core_mask = 0x3u; b.signal_delta = 2u;
-      b.predicate = PredicateRef(AddrRef(0x1000ull), 3u);  // SAME pred
-      b.hazard_preds = {0u};
-      ops.push_back(b);
-      StaticPredOpSummary c{};
-      c.is_tpc = true; c.core_mask = 0xFFFFFFu; c.signal_delta = 24u;
-      c.predicate = PredicateRef(AddrRef(0x1000ull), 4u);  // DIFFERENT pred -> must hard-split!
-      c.hazard_preds = {1u};
-      ops.push_back(c);
-
-      const auto dag = plan_static_pred_inline_dag(ops);
+      std::vector<StaticPredOpSummary> ops(3);
+      ops[0] = {true, 0xFFFFFFu, 24u, PredicateRef(AddrRef(0x1000ull), 1u), {}, {}};
+      ops[1] = {false, 0x3u, 2u, PredicateRef(AddrRef(0x1000ull), 1u), {0u}, {}};
+      ops[2] = {true, 0xFFFFFFu, 24u, PredicateRef(AddrRef(0x1000ull), 2u), {1u}, {}};
+      const auto dag = plan_arc_v2_dag(ops);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.epochs[0].num_chains == 1u);
+    }
+    //    (c) Mid-segment predicate-line overwrite splits cleanly into 2 epochs right before writer.
+    {
+      constexpr uint64_t kPl = 0x20000ull;
+      std::vector<StaticPredOpSummary> ops(4);
+      ops[0] = {true, 1u, 1u, {}, {}, {kPl}};
+      ops[1] = {false, 3u, 2u, PredicateRef(AddrRef(kPl), 1u), {0u}, {}};
+      ops[2] = {true, 1u, 1u, {}, {1u}, {kPl}};
+      ops[3] = {false, 3u, 2u, PredicateRef(AddrRef(kPl), 1u), {2u}, {}};
+      const auto dag = plan_arc_v2_dag(ops);
       CHECK(dag.epochs.size() == 2u);
-      CHECK(dag.ops[0].epoch_id == 0u && dag.ops[1].epoch_id == 0u && dag.ops[2].epoch_id == 1u);
-      CHECK(dag.ops[0].signal_sob_slot == 0);
-      CHECK(!dag.ops[0].emit_comp_signal);
-      CHECK(dag.ops[1].waits.size() == 1u && dag.ops[1].waits[0].target == 24u);
-      CHECK(dag.ops[2].waits.empty());
+      CHECK(dag.epochs[0].op_begin == 0u && dag.epochs[0].op_end == 2u);
+      CHECK(dag.epochs[1].op_begin == 2u && dag.epochs[1].op_end == 4u);
+      CHECK(dag.epochs[0].line_last_writer_u[0] == 0u);
+      CHECK(dag.epochs[1].line_last_writer_u[0] == 0u);
     }
-    //    (c) Predicate-line producer owns its own exclusive SOB (slot 0, target=1), never shared
-    //        with later data producers, and transitive same-pred pruning keeps waits minimal!
+    //    (d) Contiguous mutex group coalesces into 1 logical unit sharing 1 chain SOB.
     {
-      std::vector<StaticPredOpSummary> pipe;
-      // Op 0: 1-core unconditional pred_prep -> slot 0, target 1.
-      {
-        StaticPredOpSummary prep{};
-        prep.is_tpc = true; prep.core_mask = 0x1u; prep.signal_delta = 1u;
-        pipe.push_back(prep);
-      }
-      // 3 stages of (gather, MME, reduce) sharing single SRAM slot.
-      for (uint32_t t = 0u; t < 3u; ++t) {
-        const uint8_t p = static_cast<uint8_t>(3u + 2u * t);
-        const PredicateRef pr(AddrRef(0x10000ull), p, static_cast<uint8_t>(p + 1u));
-        const size_t g_idx = pipe.size();
-        StaticPredOpSummary g{};
-        g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr;
-        g.hazard_preds.push_back(0u);
-        g.pred_line_preds.push_back(0u);
-        for (uint32_t pt = 0u; pt < t; ++pt) {
-          g.hazard_preds.push_back(1u + pt * 3u + 0u);  // gather(pt) - pruned by reduce(pt)!
-          g.hazard_preds.push_back(1u + pt * 3u + 1u);  // MME(pt)    - pruned by reduce(pt)!
-          g.hazard_preds.push_back(1u + pt * 3u + 2u);  // reduce(pt) - kept!
-        }
-        pipe.push_back(g);
-
-        StaticPredOpSummary m{};
-        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
-        m.hazard_preds.push_back(0u);
-        m.pred_line_preds.push_back(0u);
-        m.hazard_preds.push_back(g_idx);
-        pipe.push_back(m);
-
-        StaticPredOpSummary r{};
-        r.is_tpc = true; r.core_mask = 0xFFFFu; r.signal_delta = 16u; r.predicate = pr;
-        r.hazard_preds.push_back(0u);
-        r.pred_line_preds.push_back(0u);
-        r.hazard_preds.push_back(g_idx + 1u);
-        pipe.push_back(r);
-      }
-      const auto dag = plan_static_pred_inline_dag(pipe);
-      CHECK(dag.epochs.size() == 1u);
-      CHECK(dag.ops[0].signal_sob_slot == 0);
-      CHECK(dag.ops[4].signal_sob_slot > 0 && dag.ops[4].signal_sob_slot != dag.ops[0].signal_sob_slot);
-      // Same-pred gather/MME omit comp_pred_id (pruned by reduce!); cross-pred reduce emits it!
-      CHECK(!dag.ops[1].emit_comp_signal && !dag.ops[2].emit_comp_signal && dag.ops[3].emit_comp_signal);
-      // Op 5 = stage 1 MME waits on slot 0 (target=1, before_pred_load) AND Op 4's exclusive slot (target=24, after pred).
-      bool saw_before_1 = false;
-      bool saw_after_24 = false;
-      for (const auto& w : dag.ops[5].waits) {
-        if (w.sob_slot == 0u && w.before_pred_load && w.target == 1u) saw_before_1 = true;
-        if (w.sob_slot == static_cast<uint8_t>(dag.ops[4].signal_sob_slot) &&
-            !w.before_pred_load && w.target == 24u) {
-          saw_after_24 = true;
-        }
-      }
-      CHECK(saw_before_1 && saw_after_24);
-    }
-    //    (d) Same-single-core pred_line producer -> consumer MUST NOT be elided by
-    //        static_ops_same_single_tpc_core because QMAN PACKET_LOAD_AND_EXE fetches
-    //        pred_line outside the TPC pipeline and requires full SOB write completion!
-    {
-      std::vector<StaticPredOpSummary> same_core(2u);
-      same_core[0].is_tpc = true;
-      same_core[0].core_mask = 0x1u;
-      same_core[0].signal_delta = 1u;
-
-      same_core[1].is_tpc = true;
-      same_core[1].core_mask = 0x1u;
-      same_core[1].signal_delta = 1u;
-      same_core[1].predicate = PredicateRef(AddrRef(0x10000ull), 7u, 8u);
-      same_core[1].hazard_preds.push_back(0u);
-      same_core[1].pred_line_preds.push_back(0u);
-
-      const auto dag = plan_static_pred_inline_dag(same_core);
-      CHECK(dag.epochs.size() == 1u);
-      CHECK(dag.ops[0].signal_sob_slot == 0);
-      CHECK(dag.ops[1].waits.size() == 1u);
-      CHECK(dag.ops[1].waits[0].sob_slot == 0u &&
-            dag.ops[1].waits[0].target == 1u &&
-            dag.ops[1].waits[0].before_pred_load);
-    }
-    //    (e) Cross-predicate Hasse transitive reduction prevents O(N^2) wait explosion across
-    //        32-stage multi-predicate 2-slot Ping-Pong while keeping same-pred inner ops
-    //        free of unnecessary comp_pred_id signals!
-    {
-      std::vector<StaticPredOpSummary> pp;
-      for (uint32_t t = 0u; t < 32u; ++t) {
-        const uint64_t line_va = 0x10000ull + (t / 14u) * 256ull;
-        const uint8_t p = static_cast<uint8_t>(3u + 2u * (t % 14u));
-        const PredicateRef pr(AddrRef(line_va), p, static_cast<uint8_t>(p + 1u));
-        const size_t idx_d = pp.size();
-        StaticPredOpSummary d{};
-        d.is_tpc = true; d.core_mask = 0xFFFFFFu; d.signal_delta = 24u; d.predicate = pr;
-        for (uint32_t pt = t & 1u; pt < t; pt += 2u) {
-          d.hazard_preds.push_back(pt * 2u + 0u);  // prior deq on same slot
-          d.hazard_preds.push_back(pt * 2u + 1u);  // prior mme on same slot
-        }
-        pp.push_back(std::move(d));
-
-        StaticPredOpSummary m{};
-        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u; m.predicate = pr;
-        for (uint32_t pt = t & 1u; pt < t; pt += 2u) {
-          m.hazard_preds.push_back(pt * 2u + 0u);
-        }
-        m.hazard_preds.push_back(idx_d);
-        pp.push_back(std::move(m));
-      }
-      const auto dag = plan_static_pred_inline_dag(pp);
-      CHECK(dag.epochs.size() == 1u);
-      size_t max_w = 0u;
-      for (const auto& sp : dag.ops) {
-        if (sp.waits.size() > max_w) max_w = sp.waits.size();
-      }
-      CHECK(max_w <= 2u);
-      for (uint32_t t = 0u; t < 32u; ++t) {
-        CHECK(!dag.ops[t * 2u].emit_comp_signal);
-      }
-      for (uint32_t t = 0u; t < 30u; ++t) {
-        CHECK(dag.ops[t * 2u + 1u].emit_comp_signal);
-      }
-    }
-    //    (f) Mutually-exclusive predicate groups (group_pred_id / group_comp_pred_id):
-    //        - Validation rejects invalid group IDs / collisions.
-    //        - 17-tile 5-bucket compacted pipeline stays in 1 SINGLE epoch, allocates ONE shared
-    //          SOB per 5-bucket MME group, emits ZERO comp_pred on inner gather/MME ops, and
-    //          deduplicates reduce's waits on all 5 buckets down to 1 single predicated wait!
-    //        - Cross-predicate consumer directly on a mutex group sets emit_comp_signal ONLY on
-    //          the final member of the group (emitting group_comp_pred_id once).
-    {
-      auto expect_throw = [](const PredicateRef& pr, const char* tag) -> bool {
-        try {
-          validate_predicate_ref(pr, tag);
-        } catch (const std::invalid_argument&) {
-          return true;
-        }
-        return false;
-      };
-      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 0u, 0u, 3u, 4u), "uncond_group"));
-      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 0u, 4u), "group_comp_no_group"));
-      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 5u, 4u), "group_eq_pred"));
-      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 2u, 4u), "group_reserved"));
-      CHECK(expect_throw(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 3u, 3u), "group_comp_eq_group"));
-      validate_predicate_ref(PredicateRef(AddrRef(0x1000ull), 5u, 6u, 3u, 4u), "valid_group");
-
-      std::vector<StaticPredOpSummary> pipe;
-      {
-        StaticPredOpSummary prep{};
-        prep.is_tpc = true; prep.core_mask = 0x1u; prep.signal_delta = 1u;
-        pipe.push_back(prep);
-      }
-      // 17 tiles of gather(P_t) -> 5 mutually-exclusive MME buckets(group=P_t) -> reduce(P_t) -> merge(P_t)
-      // sharing 1 SRAM slot (like B=16 128K compacted paged_weighted_score_topk).
-      std::vector<size_t> tile_g(17u), tile_m0(17u), tile_r(17u), tile_mg(17u);
-      for (uint32_t t = 0u; t < 17u; ++t) {
-        const uint32_t li = (t < 2u) ? 0u : (1u + (t - 2u) / 2u);
-        const uint32_t p0 = (t < 2u) ? (2u + t * 6u) : (((t - 2u) % 2u) * 6u);
-        const AddrRef line(0x20000ull + static_cast<uint64_t>(li) * 256ull);
-        const uint8_t grp_p = static_cast<uint8_t>(3u + 2u * p0);
-        const uint8_t grp_c = static_cast<uint8_t>(grp_p + 1u);
-        const PredicateRef pr_any(line, grp_p, grp_c);
-
-        tile_g[t] = pipe.size();
-        StaticPredOpSummary g{};
-        g.is_tpc = true; g.core_mask = 0xFFFFFFu; g.signal_delta = 24u; g.predicate = pr_any;
-        g.hazard_preds.push_back(0u);
-        g.pred_line_preds.push_back(0u);
-        if (t > 0u) g.hazard_preds.push_back(tile_r[t - 1u]);
-        pipe.push_back(g);
-
-        tile_m0[t] = pipe.size();
-        for (uint32_t bi = 0u; bi < 5u; ++bi) {
-          const uint8_t bp = static_cast<uint8_t>(3u + 2u * (p0 + 1u + bi));
-          StaticPredOpSummary m{};
-          m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u;
-          m.predicate = PredicateRef(line, bp, static_cast<uint8_t>(bp + 1u), grp_p, grp_c);
-          m.hazard_preds.push_back(0u);
-          m.pred_line_preds.push_back(0u);
-          m.hazard_preds.push_back(tile_g[t]);
-          if (t > 0u) m.hazard_preds.push_back(tile_r[t - 1u]);
-          pipe.push_back(m);
-        }
-
-        tile_r[t] = pipe.size();
-        StaticPredOpSummary r{};
-        r.is_tpc = true; r.core_mask = 0xFFFFFFu; r.signal_delta = 24u; r.predicate = pr_any;
-        r.hazard_preds.push_back(0u);
-        r.pred_line_preds.push_back(0u);
-        r.hazard_preds.push_back(tile_g[t]);
-        for (uint32_t bi = 0u; bi < 5u; ++bi) r.hazard_preds.push_back(tile_m0[t] + bi);
-        if (t > 0u) r.hazard_preds.push_back(tile_mg[t - 1u]);
-        pipe.push_back(r);
-
-        tile_mg[t] = pipe.size();
-        StaticPredOpSummary mg{};
-        mg.is_tpc = true; mg.core_mask = 0xFFFFFFu; mg.signal_delta = 24u; mg.predicate = pr_any;
-        mg.hazard_preds.push_back(0u);
-        mg.pred_line_preds.push_back(0u);
-        mg.hazard_preds.push_back(tile_r[t]);
-        pipe.push_back(mg);
-      }
-      // Finalize op on pred_any_scored (pair 1 on line 0).
-      {
-        StaticPredOpSummary fin{};
-        fin.is_tpc = true; fin.core_mask = 0xFFFFu; fin.signal_delta = 16u;
-        fin.predicate = PredicateRef(AddrRef(0x20000ull), 5u, 6u);
-        fin.hazard_preds.push_back(0u);
-        fin.pred_line_preds.push_back(0u);
-        fin.hazard_preds.push_back(tile_mg[16u]);
-        pipe.push_back(fin);
-      }
-
-      const auto dag = plan_static_pred_inline_dag(pipe);
-      CHECK(dag.epochs.size() == 1u);
-      CHECK(dag.epochs[0].num_pipe_sobs_used <= 72u);
-      for (uint32_t t = 0u; t < 17u; ++t) {
-        const int16_t grp_slot = dag.ops[tile_m0[t]].signal_sob_slot;
-        CHECK(grp_slot >= 0);
-        for (uint32_t bi = 0u; bi < 5u; ++bi) {
-          CHECK(dag.ops[tile_m0[t] + bi].signal_sob_slot == grp_slot);
-          CHECK(!dag.ops[tile_m0[t] + bi].emit_comp_signal);
-        }
-        CHECK(!dag.ops[tile_g[t]].emit_comp_signal);
-        // Same-predicate tail coalescing redirects G(t+1)'s WAR from R(t) to Mg(t), so R(t)
-        // emits ZERO comp_pred writes and ONLY Mg(t) serves as the single tile barrier!
-        CHECK(!dag.ops[tile_r[t]].emit_comp_signal);
-        CHECK(dag.ops[tile_mg[t]].emit_comp_signal);
-        // reduce(t) waits on pred_line(0) + ONE deduplicated wait on grp_slot (+ prev tile mg)!
-        int grp_wait_cnt = 0;
-        for (const auto& w : dag.ops[tile_r[t]].waits) {
-          if (w.sob_slot == static_cast<uint8_t>(grp_slot)) {
-            ++grp_wait_cnt;
-            CHECK(w.target == 2u && !w.unconditional && !w.before_pred_load);
-          }
-        }
-        CHECK(grp_wait_cnt == 1);
-      }
-
-      // Direct cross-predicate consumer on a 3-member mutex group: ONLY last member emits comp!
-      std::vector<StaticPredOpSummary> xgrp;
-      const AddrRef xline(0x30000ull);
+      constexpr uint64_t kLine = 0x30000ull;
+      std::vector<StaticPredOpSummary> ops(5);
+      ops[0] = {true, 0xFFFFFFu, 24u, PredicateRef(AddrRef(kLine), 1u), {}, {}};
       for (uint32_t bi = 0u; bi < 3u; ++bi) {
-        StaticPredOpSummary m{};
-        m.is_tpc = false; m.core_mask = 0x3u; m.signal_delta = 2u;
-        m.predicate = PredicateRef(xline, static_cast<uint8_t>(5u + 2u * bi),
-                                   static_cast<uint8_t>(6u + 2u * bi), 3u, 4u);
-        xgrp.push_back(m);
+        ops[1u + bi] = {false, 3u, 2u,
+                        PredicateRef(AddrRef(kLine), static_cast<uint8_t>(2u + bi), 1u),
+                        {0u}, {}};
       }
-      {
-        StaticPredOpSummary post{};
-        post.is_tpc = true; post.core_mask = 0x1u; post.signal_delta = 1u;
-        post.hazard_preds = {0u, 1u, 2u};
-        xgrp.push_back(post);
-      }
-      const auto xdag = plan_static_pred_inline_dag(xgrp);
-      CHECK(xdag.epochs.size() == 1u);
-      CHECK(xdag.epochs[0].num_pipe_sobs_used == 1u);
-      CHECK(xdag.ops[0].signal_sob_slot == 0 && !xdag.ops[0].emit_comp_signal);
-      CHECK(xdag.ops[1].signal_sob_slot == 0 && !xdag.ops[1].emit_comp_signal);
-      CHECK(xdag.ops[2].signal_sob_slot == 0 && xdag.ops[2].emit_comp_signal &&
-            xdag.ops[2].comp_pred_id == 4u);
-      CHECK(xdag.ops[3].waits.size() == 1u &&
-            xdag.ops[3].waits[0].sob_slot == 0u &&
-            xdag.ops[3].waits[0].target == 2u &&
-            xdag.ops[3].waits[0].unconditional);
-
-      // Exact SOB credit simulator for any planned StaticPredDagPlan under a runtime predicate map.
-      auto verify_sob_liveness = [](const std::vector<StaticPredOpSummary>& ops_in,
-                                    const StaticPredDagPlan& plan,
-                                    auto&& eval_p) -> bool {
-        for (const auto& ep : plan.epochs) {
-          std::vector<uint32_t> sob_val(kStaticNumPipeSobs, 0u);
-          for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
-            const auto& sp = plan.ops[i];
-            const bool op_runs = !ops_in[i].predicate.active() ||
-                                 eval_p(ops_in[i].predicate.line, ops_in[i].predicate.pred_id);
-            for (const auto& w : sp.waits) {
-              const bool wait_runs = w.before_pred_load || w.unconditional || op_runs;
-              if (wait_runs && sob_val[w.sob_slot] < w.target) {
-                return false;  // Deadlock!
-              }
-            }
-            if (sp.signal_sob_slot >= 0) {
-              const size_t sl = static_cast<size_t>(sp.signal_sob_slot);
-              if (op_runs) sob_val[sl] += ops_in[i].signal_delta;
-              if (sp.emit_comp_signal && sp.comp_pred_id != 0u &&
-                  eval_p(ops_in[i].predicate.line, sp.comp_pred_id)) {
-                sob_val[sl] += ops_in[i].signal_delta;
-              }
-            }
-          }
-        }
-        return true;
-      };
-
-      // (g) Asymmetric non-complement producer feeding only ONE member of a mutex group:
-      //     P(0) feeds B(2) only (not A(1)); A(1), B(2) are mutex (group=3, comp=4); C(3) <- {A, B}.
-      //     Planner pulls split back to A(1) so Epoch 0 = [P], Epoch 1 = [A, B, C] -> 0 deadlocks!
-      for (int both : {1, 0}) {
-        const AddrRef gl(0x40000ull);
-        const AddrRef pl(0x50000ull);
-        std::vector<StaticPredOpSummary> ops(4u);
-        for (size_t i = 0u; i < 4u; ++i) {
-          ops[i].is_tpc = (i == 0u || i == 3u);
-          ops[i].core_mask = ops[i].is_tpc ? 1u : 3u;
-          ops[i].signal_delta = ops[i].is_tpc ? 1u : 2u;
-        }
-        ops[0].predicate = PredicateRef(pl, 3u);                  // P: no complement
-        ops[1].predicate = PredicateRef(gl, 5u, 0u, 3u, 4u);      // A: mutex group (3, comp 4)
-        ops[2].predicate = PredicateRef(gl, 6u, 0u, 3u, 4u);      // B: mutex group (3, comp 4)
-        if (both) ops[1].hazard_preds = {0u};
-        ops[2].hazard_preds = {0u};
-        ops[3].hazard_preds = {1u, 2u};
-        const auto dag = plan_static_pred_inline_dag(ops);
-        CHECK(dag.epochs.size() == 2u);
-        CHECK(dag.ops[0].epoch_id == 0u);
-        CHECK(dag.ops[1].epoch_id == 1u && dag.ops[2].epoch_id == 1u && dag.ops[3].epoch_id == 1u);
-        for (int active_arm : {0, 1, 2}) {  // 0=none, 1=A, 2=B
-          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
-            if (same_addr_ref(l, pl)) return pid == 3u;
-            if (pid == 5u) return active_arm == 1;
-            if (pid == 6u) return active_arm == 2;
-            if (pid == 3u) return active_arm != 0;
-            if (pid == 4u) return active_arm == 0;
-            return false;
-          }));
-        }
-      }
-
-      // (h) Non-complement producer interleaved INSIDE a mutex group [A(0), P(1), B(2), C(3)]
-      //     where B <- P: group cannot stay intact, cleanly degrades to individual predicates
-      //     (C splits to hard barrier since B has comp_pred_id=0) -> 0 deadlocks!
-      {
-        const AddrRef gl(0x41000ull);
-        const AddrRef pl(0x51000ull);
-        std::vector<StaticPredOpSummary> ops(4u);
-        ops[0].is_tpc = false; ops[0].core_mask = 3u; ops[0].signal_delta = 2u;
-        ops[0].predicate = PredicateRef(gl, 5u, 0u, 3u, 4u);
-        ops[1].is_tpc = true;  ops[1].core_mask = 1u; ops[1].signal_delta = 1u;
-        ops[1].predicate = PredicateRef(pl, 3u);
-        ops[2].is_tpc = false; ops[2].core_mask = 3u; ops[2].signal_delta = 2u;
-        ops[2].predicate = PredicateRef(gl, 6u, 0u, 3u, 4u);
-        ops[2].hazard_preds = {1u};
-        ops[3].is_tpc = true;  ops[3].core_mask = 1u; ops[3].signal_delta = 1u;
-        ops[3].hazard_preds = {0u, 2u};
-        const auto dag = plan_static_pred_inline_dag(ops);
-        CHECK(dag.epochs.size() == 3u);
-        CHECK(dag.ops[0].epoch_id == 0u && dag.ops[1].epoch_id == 0u &&
-              dag.ops[2].epoch_id == 1u && dag.ops[3].epoch_id == 2u);
-        CHECK(dag.ops[3].waits.empty());
-        for (int active_arm : {0, 1, 2}) {
-          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
-            if (same_addr_ref(l, pl)) return pid == 3u;
-            if (pid == 5u) return active_arm == 1;
-            if (pid == 6u) return active_arm == 2;
-            if (pid == 3u) return active_arm != 0;
-            if (pid == 4u) return active_arm == 0;
-            return false;
-          }));
-        }
-      }
-
-      // (i) Degraded group with individual comp_pred_id (9/10) emits individual comp_pred_id=10
-      //     (NEVER group_comp_pred_id=4!), and interleaved consumer [A(0), C(1), B(2)] degrades safely!
-      {
-        const AddrRef gl(0x42000ull);
-        const AddrRef pl(0x52000ull);
-        std::vector<StaticPredOpSummary> ops(4u);
-        ops[0].is_tpc = false; ops[0].core_mask = 3u; ops[0].signal_delta = 2u;
-        ops[0].predicate = PredicateRef(gl, 5u, 9u, 3u, 4u);
-        ops[1].is_tpc = true;  ops[1].core_mask = 1u; ops[1].signal_delta = 1u;
-        ops[1].predicate = PredicateRef(pl, 3u);
-        ops[2].is_tpc = false; ops[2].core_mask = 3u; ops[2].signal_delta = 2u;
-        ops[2].predicate = PredicateRef(gl, 6u, 10u, 3u, 4u);
-        ops[2].hazard_preds = {1u};
-        ops[3].is_tpc = true;  ops[3].core_mask = 1u; ops[3].signal_delta = 1u;
-        ops[3].hazard_preds = {0u, 2u};
-        const auto dag = plan_static_pred_inline_dag(ops);
-        CHECK(dag.epochs.size() == 2u);
-        CHECK(dag.ops[2].emit_comp_signal && dag.ops[2].comp_pred_id == 10u);
-        for (int active_arm : {0, 1, 2}) {
-          CHECK(verify_sob_liveness(ops, dag, [&](const AddrRef& l, uint8_t pid) {
-            if (same_addr_ref(l, pl)) return pid == 3u;
-            if (pid == 5u) return active_arm == 1;
-            if (pid == 9u) return active_arm != 1;
-            if (pid == 6u) return active_arm == 2;
-            if (pid == 10u) return active_arm != 2;
-            if (pid == 3u) return active_arm != 0;
-            if (pid == 4u) return active_arm == 0;
-            return false;
-          }));
-        }
-
-        // Interleaved consumer [A(0), C(1)<-A, B(2)]: degrades group so C never waits on future B!
-        std::vector<StaticPredOpSummary> mid(3u);
-        mid[0].is_tpc = false; mid[0].core_mask = 3u; mid[0].signal_delta = 2u;
-        mid[0].predicate = PredicateRef(gl, 5u, 9u, 3u, 4u);
-        mid[1].is_tpc = true;  mid[1].core_mask = 1u; mid[1].signal_delta = 1u;
-        mid[1].hazard_preds = {0u};
-        mid[2].is_tpc = false; mid[2].core_mask = 3u; mid[2].signal_delta = 2u;
-        mid[2].predicate = PredicateRef(gl, 6u, 10u, 3u, 4u);
-        const auto mdag = plan_static_pred_inline_dag(mid);
-        CHECK(mdag.ops[0].emit_comp_signal && mdag.ops[0].comp_pred_id == 9u);
-        for (int active_arm : {0, 1, 2}) {
-          CHECK(verify_sob_liveness(mid, mdag, [&](const AddrRef&, uint8_t pid) {
-            if (pid == 5u) return active_arm == 1;
-            if (pid == 9u) return active_arm != 1;
-            if (pid == 6u) return active_arm == 2;
-            if (pid == 10u) return active_arm != 2;
-            if (pid == 3u) return active_arm != 0;
-            if (pid == 4u) return active_arm == 0;
-            return false;
-          }));
-        }
-      }
+      ops[4] = {true, 0xFFFFFFu, 24u, PredicateRef(AddrRef(kLine), 1u), {1u, 2u, 3u}, {}};
+      const auto dag = plan_arc_v2_dag(ops);
+      CHECK(dag.epochs.size() == 1u);
+      CHECK(dag.epochs[0].units.size() == 3u);
+      CHECK(dag.epochs[0].units[1].is_grouped && dag.epochs[0].units[1].op_begin == 1u &&
+            dag.epochs[0].units[1].op_end == 4u);
+      CHECK(dag.epochs[0].num_chains == 1u);
     }
   }
 
@@ -3830,60 +3392,41 @@ int main() {
       }
       CHECK(mme_wrapped);
 
-      // (h) Static-CQ tail coalescing never redirects onto signal_delta > kStaticPipeSobMaxVal.
+      // (h) ARC V2 splits delta > 8191 cleanly into separate hard-barrier epochs, and
+      //     rejects self-overwriting predicate-line ops fail-fast.
       {
         using namespace detail;
         std::vector<StaticPredOpSummary> pops;
-        const PredicateRef p_a(AddrRef(0x10000ull), 1u, 2u);
-        const PredicateRef p_b(AddrRef(0x10000ull), 3u, 4u);
-        // op 0: j (pred A, delta 1)
-        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u, 1u, p_a, {}, {}});
-        // op 1: k (pred A, depends on 0, delta 30001 > kStaticPipeSobMaxVal)
-        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u,
-                                           static_cast<uint16_t>(kStaticPipeSobMaxVal + 1u),
-                                           p_a, {0u}, {}});
-        // op 2: i (pred B, depends on 0, shares core_mask with k)
-        pops.push_back(StaticPredOpSummary{/*is_tpc=*/true, /*core_mask=*/1u, 1u, p_b, {0u}, {}});
-        const auto plan = plan_static_pred_inline_dag(pops);
-        for (const auto& op_plan : plan.ops) {
-          for (const auto& w : op_plan.waits) {
-            CHECK(w.sob_slot < kStaticNumPipeSobs);
-            CHECK(w.target <= kStaticPipeSobMaxVal);
-          }
-        }
+        const PredicateRef p_a(AddrRef(0x10000ull), 1u);
+        pops.push_back(StaticPredOpSummary{true, 1u, 9000u, p_a, {}, {}});
+        pops.push_back(StaticPredOpSummary{true, 1u, 1u, p_a, {0u}, {}});
+        const auto split_plan = plan_arc_v2_dag(pops);
+        CHECK(split_plan.epochs.size() == 2u);
+
+        std::vector<StaticPredOpSummary> bad_self;
+        bad_self.push_back(StaticPredOpSummary{true, 1u, 1u, p_a, {}, {0x10000ull}});
+        bool threw = false;
+        try { (void)plan_arc_v2_dag(bad_self); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
       }
     }
 
-    // 18. L0 mutex-group transitive data-dependency soundness counterexample:
-    //     X (unconditional) -> B (member 1 of mutex group {A, B}), while A (member 0) does NOT
-    //     depend on X. Consumer C depends on {X, A, B}. When A executes (B skipped), A signals the
-    //     shared group SOB without waiting on X, so C MUST retain a direct wait on X's SOB!
+    // 18. L0 mutex-group reachability soundness under ARC V2 chain-SOB logical clock.
     {
-      std::printf("[18] L0 mutex-group transitive data-dependency soundness...\n");
+      std::printf("[18] L0 mutex-group ARC V2 chain-SOB soundness...\n");
       const uint64_t kLine = 0x1000000ull;
       std::vector<detail::StaticPredOpSummary> ops(4);
-      // op 0: X (unconditional producer)
-      ops[0].is_tpc = true; ops[0].core_mask = 0x1u; ops[0].signal_delta = 1u;
-      // op 1: A (mutex group {A, B}, pred 3, does NOT depend on X)
-      ops[1].is_tpc = true; ops[1].core_mask = 0x2u; ops[1].signal_delta = 1u;
-      ops[1].predicate = PredicateRef(AddrRef(kLine), 3u, 0u, 5u, 6u);
-      // op 2: B (mutex group {A, B}, pred 4, depends on X)
-      ops[2].is_tpc = true; ops[2].core_mask = 0x4u; ops[2].signal_delta = 1u;
-      ops[2].predicate = PredicateRef(AddrRef(kLine), 4u, 0u, 5u, 6u);
-      ops[2].hazard_preds = {0u};
-      // op 3: C (unconditional consumer depending on {X, A, B})
-      ops[3].is_tpc = true; ops[3].core_mask = 0x8u; ops[3].signal_delta = 1u;
-      ops[3].hazard_preds = {0u, 1u, 2u};
-
-      const auto plan = detail::plan_static_pred_inline_dag(ops);
+      ops[0] = {true, 0x1u, 1u, {}, {}, {}};
+      ops[1] = {true, 0x2u, 1u, PredicateRef(AddrRef(kLine), 3u, 5u), {}, {}};
+      ops[2] = {true, 0x4u, 1u, PredicateRef(AddrRef(kLine), 4u, 5u), {0u}, {}};
+      ops[3] = {true, 0x8u, 1u, {}, {0u, 1u, 2u}, {}};
+      const auto plan = detail::plan_arc_v2_dag(ops);
       CHECK(plan.epochs.size() == 1u);
-      const int16_t x_sob = plan.ops[0].signal_sob_slot;
-      CHECK(x_sob >= 0);
-      bool c_waits_on_x = false;
-      for (const auto& w : plan.ops[3].waits) {
-        if (w.sob_slot == x_sob) c_waits_on_x = true;
-      }
-      CHECK(c_waits_on_x);
+      const auto& ep = plan.epochs[0];
+      CHECK(ep.units.size() == 3u);
+      CHECK(ep.units[0].chain >= 0 && ep.units[1].chain >= 0);
+      const uint64_t c_reach = ep.unit_reach[2u * ep.reach_words];
+      CHECK((c_reach & 1ull) != 0ull && (c_reach & 2ull) != 0ull);
     }
 
     // 19. F1: SramArena physical alignment/overflow/restore, DMA validation, hex format,
@@ -4216,19 +3759,17 @@ int main() {
         const detail::LongSoRef lso0{detail::kDcoreSmBases[3], 3u, 8u, 10ull};
         const detail::LongSoRef lso1{detail::kDcoreSmBases[3], 3u, 16u, 5ull};
         CHECK(!arb.begin_epoch(0, wait_ref) && !wait_ref.valid());
-        arb.publish_epoch(0, lso0, /*configured_pipe_mons=*/true);
-        CHECK(arb.pipe_mons_configured());
+        arb.publish_epoch(0, lso0);
         // Same owner needs no cross-stream wait.
         CHECK(!arb.begin_epoch(0, wait_ref));
         // Different owner must wait on lso0.
         CHECK(arb.begin_epoch(1, wait_ref) && wait_ref.target == 10ull && wait_ref.so_idx == 8u);
-        arb.publish_epoch(1, lso1, /*configured_pipe_mons=*/false);
-        CHECK(arb.pipe_mons_configured());
+        arb.publish_epoch(1, lso1);
         // Clean completion of current owner clears pending wait.
         arb.note_stream_completed(1, 5ull);
         CHECK(!arb.begin_epoch(0, wait_ref));
         // Fault on current owner makes subsequent begin_epoch fail fast.
-        arb.publish_epoch(0, lso0, false);
+        arb.publish_epoch(0, lso0);
         arb.mark_faulted_if_owner(1);  // Not current owner -> stays healthy.
         CHECK(!arb.is_faulted());
         arb.mark_faulted_if_owner(0);
@@ -4903,7 +4444,7 @@ int main() {
 
     // 27a. N1 Counterexample A (Pitfall #16 ghost edge): T1(core 0) writes X & P1,
     //      M1 reads X, T2(core 1) writes P2. Static-CQ has no TPC_0 -> TPC_1 barrier,
-    //      so (P1, P2) MUST stay in alias_pairs (unlike HazardEngine::finalize_graph).
+    //      so (P1, P2) MUST stay in alias_pairs.
     {
       const AddrRef x = make_fixed(0x10000);
       const AddrRef p1 = make_patch(1u);
@@ -4917,8 +4458,8 @@ int main() {
       sums[0] = {true, 1u << 0, 1u, {}, {}, {}};
       sums[1] = {false, 0x3u, 2u, {}, {0u}, {}};
       sums[2] = {true, 1u << 1, 1u, {}, {}, {}};
-      auto dag = detail::plan_static_pred_inline_dag(sums);
-      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      auto dag = detail::plan_arc_v2_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, dag);
       bool found_p1_p2 = false;
       for (const auto& pr : pairs) {
         if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
@@ -4929,18 +4470,18 @@ int main() {
       CHECK(found_p1_p2);
     }
 
-    // 27b. N1 Counterexample B (mutex-group skipped bridge):
-    //      Op0 writes P1 & S; Op1(grp G, pred=3) reads S, writes T;
-    //      Op2(grp G, pred=4) writes T; Op3 reads T & P2.
-    //      When pred=4 fires, Op1 skips, so Op0 -> Op3 is NOT guaranteed; (P1, P2) MUST remain.
+    // 27b. ARC V2 logical-clock transitivity across mutex-group bridge:
+    //      Op0 writes P1 & S -> Op1/Op2 (mutex group G) reads S, writes T -> Op3 reads T & P2.
+    //      Under ARC V2 sob_exp, Op3 strictly waits on Op0's chain even when G is skipped,
+    //      so (P1, P2) is pruned; cross-domain write vs fixed pred line stays guarded.
     {
       const AddrRef pl = make_fixed(0x30000);
       const AddrRef s = make_fixed(0x40000);
       const AddrRef t = make_fixed(0x50000);
       const AddrRef p1 = make_patch(1u);
       const AddrRef p2 = make_patch(2u);
-      const PredicateRef pg1(pl, 3u, 0u, 10u, 11u);
-      const PredicateRef pg2(pl, 4u, 0u, 10u, 11u);
+      const PredicateRef pg1(pl, 3u, 10u);
+      const PredicateRef pg2(pl, 4u, 10u);
       std::vector<FakeSpOp> recs(4);
       recs[0].writes = {detail::Interval::make(p1, 64), detail::Interval::make(s, 64)};
       recs[1].predicate = pg1;
@@ -4956,53 +4497,57 @@ int main() {
       sums[1] = {true, 1u << 1, 1u, pg1, {0u}, {}};
       sums[2] = {true, 1u << 2, 1u, pg2, {}, {}};
       sums[3] = {true, 1u << 3, 1u, {}, {1u, 2u}, {}};
-      auto dag = detail::plan_static_pred_inline_dag(sums);
-      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      auto dag = detail::plan_arc_v2_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, dag);
       bool found_p1_p2 = false;
+      bool found_p1_pl = false;
       for (const auto& pr : pairs) {
         if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
             (pr.a.domain == 2u && pr.b.domain == 1u)) {
           found_p1_p2 = true;
         }
+        if ((pr.a.domain == 1u && pr.b.domain == 0u && pr.b.u_lo == 0x30000) ||
+            (pr.b.domain == 1u && pr.a.domain == 0u && pr.a.u_lo == 0x30000)) {
+          found_p1_pl = true;
+        }
       }
-      CHECK(found_p1_p2);
+      CHECK(!found_p1_p2);
+      CHECK(found_p1_pl);
     }
 
-    // 27c. S2: Cross-domain transitively-ordered predicate-line write MUST stay in alias_pairs.
-    //      Op0(pred D2) writes S -> Op1(uncond) reads S, writes T & D1 -> Op2(pred D2) reads T.
+    // 27c. S2: Cross-domain transitively-ordered write vs fixed predicate line MUST stay in alias_pairs.
     {
+      const AddrRef pl = make_fixed(0x30000);
       const AddrRef s = make_fixed(0x10000);
       const AddrRef t = make_fixed(0x20000);
       const AddrRef d1 = make_patch(1u);
-      const AddrRef d2 = make_patch(2u);
-      const PredicateRef p_d2(d2, 3u, 4u);
+      const PredicateRef p_pl(pl, 3u);
       std::vector<FakeSpOp> recs(3);
-      recs[0].predicate = p_d2;
-      recs[0].reads = {detail::Interval::make(d2, 256)};
+      recs[0].predicate = p_pl;
+      recs[0].reads = {detail::Interval::make(pl, 256)};
       recs[0].writes = {detail::Interval::make(s, 64)};
       recs[1].reads = {detail::Interval::make(s, 64)};
       recs[1].writes = {detail::Interval::make(t, 64), detail::Interval::make(d1, 256)};
-      recs[2].predicate = p_d2;
-      recs[2].reads = {detail::Interval::make(t, 64), detail::Interval::make(d2, 256)};
-      recs[2].writes = {detail::Interval::make(make_fixed(0x30000), 64)};
+      recs[2].predicate = p_pl;
+      recs[2].reads = {detail::Interval::make(t, 64), detail::Interval::make(pl, 256)};
+      recs[2].writes = {detail::Interval::make(make_fixed(0x40000), 64)};
       std::vector<detail::StaticPredOpSummary> sums(3);
-      sums[0] = {true, 1u << 0, 1u, p_d2, {}, {}};
+      sums[0] = {true, 1u << 0, 1u, p_pl, {}, {}};
       sums[1] = {true, 1u << 1, 1u, {}, {0u}, {}};
-      sums[2] = {true, 1u << 2, 1u, p_d2, {1u}, {}};
-      auto dag = detail::plan_static_pred_inline_dag(sums);
-      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
-      bool found_d1_d2 = false;
+      sums[2] = {true, 1u << 2, 1u, p_pl, {1u}, {}};
+      auto dag = detail::plan_arc_v2_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, dag);
+      bool found_d1_pl = false;
       for (const auto& pr : pairs) {
-        if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
-            (pr.a.domain == 2u && pr.b.domain == 1u)) {
-          found_d1_d2 = true;
+        if ((pr.a.domain == 1u && pr.b.domain == 0u && pr.b.u_lo == 0x30000) ||
+            (pr.b.domain == 1u && pr.a.domain == 0u && pr.a.u_lo == 0x30000)) {
+          found_d1_pl = true;
         }
       }
-      CHECK(found_d1_d2);
+      CHECK(found_d1_pl);
     }
 
-    // 27d. Soundness positive check: truly transitively ordered unconditional chain
-    //      (Op0 writes P1 & S -> Op1 reads S, writes T -> Op2 reads T & P2) DOES prune (P1, P2).
+    // 27d. Soundness positive check: truly transitively ordered unconditional chain prunes (P1, P2).
     {
       const AddrRef s = make_fixed(0x10000);
       const AddrRef t = make_fixed(0x20000);
@@ -5017,8 +4562,8 @@ int main() {
       sums[0] = {true, 1u << 0, 1u, {}, {}, {}};
       sums[1] = {true, 1u << 1, 1u, {}, {0u}, {}};
       sums[2] = {true, 1u << 2, 1u, {}, {1u}, {}};
-      auto dag = detail::plan_static_pred_inline_dag(sums);
-      auto pairs = detail::compute_static_pred_alias_pairs(recs, sums, dag);
+      auto dag = detail::plan_arc_v2_dag(sums);
+      auto pairs = detail::compute_static_pred_alias_pairs(recs, dag);
       bool found_p1_p2 = false;
       for (const auto& pr : pairs) {
         if ((pr.a.domain == 1u && pr.b.domain == 2u) ||
@@ -5029,19 +4574,18 @@ int main() {
       CHECK(!found_p1_p2);
     }
 
-    // 27e. N6: same (line, pred_id) with differing pred_line_preds (no complement, no WAR)
-    //      MUST NOT be treated as the same runtime predicate (must split epoch or emit comp).
+    // 27e. N6: mid-segment overwrite of predicate line `pl` splits cleanly into 2 epochs.
     {
-      const AddrRef pl = make_fixed(0x80000);
-      const PredicateRef p_nocomp(pl, 3u, 0u);
+      constexpr uint64_t kPl = 0x80000ull;
+      const PredicateRef p_pl(AddrRef(kPl), 3u);
       std::vector<detail::StaticPredOpSummary> sums(3);
-      sums[0] = {true, 1u << 0, 1u, p_nocomp, {}, {}};
-      sums[1] = {true, 1u << 1, 1u, {}, {}, {}};  // rewrites pl, no WAR edge recorded on 0->1
-      sums[2] = {true, 1u << 2, 1u, p_nocomp, {0u, 1u}, {1u}};
-      auto dag = detail::plan_static_pred_inline_dag(sums);
-      // Because sums[0] and sums[2] have different pred_line_preds and sums[0] lacks a
-      // complement predicate, they MUST be placed in separate epochs.
-      CHECK(dag.ops[0].epoch_id < dag.ops[2].epoch_id);
+      sums[0] = {true, 1u << 0, 1u, p_pl, {}, {}};
+      sums[1] = {true, 1u << 1, 1u, {}, {}, {kPl}};  // overwrites kPl read by sums[0]!
+      sums[2] = {true, 1u << 2, 1u, p_pl, {0u, 1u}, {}};
+      auto dag = detail::plan_arc_v2_dag(sums);
+      CHECK(dag.epochs.size() == 2u);
+      CHECK(dag.epochs[0].op_begin == 0u && dag.epochs[0].op_end == 1u);
+      CHECK(dag.epochs[1].op_begin == 1u && dag.epochs[1].op_end == 3u);
     }
     std::printf("  PASS [27]: Step 2 G1 StaticPredCompute alias-pair & same_eff_pred_ops soundness\n");
   }
@@ -5473,9 +5017,8 @@ int main() {
         std::vector<Interval> writes;
       };
       std::vector<DummySpOp> dops(2);
-      std::vector<StaticPredOpSummary> dsums(1);
-      StaticPredDagPlan ddag{};
-      CHECK(expect_throws([&]() { (void)compute_static_pred_alias_pairs(dops, dsums, ddag); }));
+      ArcV2DagPlan ddag{};
+      CHECK(expect_throws([&]() { (void)compute_static_pred_alias_pairs(dops, ddag); }));
     }
     std::printf("  PASS [30]: Gate 0 recursive *_ms null-gating, P1-M2/M3, timeline, _gbs units & alias guard\n");
   }

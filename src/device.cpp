@@ -322,33 +322,6 @@ detail::HblTransport& Device::Impl::hbl_transport() const {
   return *hbl_transport_ptr;
 }
 
-uint64_t Device::Impl::zero_pred_line_addr(const Device& dev) const {
-  {
-    std::lock_guard<std::mutex> lk(static_cq.mu);
-    if (static_cq.zero_pred_line_buf) {
-      return static_cq.zero_pred_line_buf.dev_addr;
-    }
-  }
-  // Allocate and upload strictly outside `static_cq.mu` so blocking PDMA sync never
-  // stalls concurrent compute dispatch (internal.hpp contract).
-  Buffer buf = alloc_from_pool(pool_hbm, 256u, 256u, /*track_external=*/false);
-  std::array<uint8_t, 256u> zeros{};
-  copy_h2d_with_dst_quarantine(dev, buf, zeros.data(), zeros.size());
-  Buffer discard;
-  uint64_t addr = 0;
-  {
-    std::lock_guard<std::mutex> lk(static_cq.mu);
-    if (!static_cq.zero_pred_line_buf) {
-      static_cq.zero_pred_line_buf = std::move(buf);
-    } else {
-      discard = std::move(buf);
-    }
-    addr = static_cq.zero_pred_line_buf.dev_addr;
-  }
-  // `discard` frees outside `static_cq.mu` if another thread raced and published first.
-  return addr;
-}
-
 detail::SobRef Device::Impl::static_seg_done_sob() const {
   std::lock_guard<std::mutex> lk(static_cq.mu);
   if (!static_cq.done_sob.valid()) {
@@ -361,42 +334,9 @@ const Device::Impl::StaticPipeSync& Device::Impl::static_pipe_sync_locked() cons
   if (!static_cq.pipe_sync.valid) {
     auto& sp = sync_pool();
     StaticPipeSync res{};
-    constexpr uint32_t kNumPipeSobs = StaticPipeSync::kNumPipeSobs;
-    struct Rollback {
-      detail::SyncPool* pool = nullptr;
-      StaticPipeSync* res = nullptr;
-      bool armed = true;
-      ~Rollback() noexcept {
-        if (!armed || !pool || !res) return;
-        try {
-          if (res->pipe_sobs.valid()) {
-            pool->free_sob(res->pipe_sobs, kNumPipeSobs);
-          }
-          for (const auto& m : res->tpc_mons) {
-            if (m.valid()) pool->free_mon(m);
-          }
-          for (const auto& m : res->mme_mons) {
-            if (m.valid()) pool->free_mon(m);
-          }
-        } catch (...) {
-        }
-      }
-    } guard{&sp, &res, /*armed=*/true};
-
-    res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore0, kNumPipeSobs);
-    if ((res.pipe_sobs.so_idx >> 11) != ((res.pipe_sobs.so_idx + kNumPipeSobs - 1u) >> 11)) {
-      throw std::runtime_error(
-          "StaticPipeSync: allocated ComputeDcore0 SOB pool straddles a 2048-SOB monitor group");
-    }
-    for (uint32_t c = 0u; c < 24u; ++c) {
-      res.tpc_mons[c] = sp.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
-    }
-    for (uint32_t m = 0u; m < 2u; ++m) {
-      res.mme_mons[m] = sp.alloc_mon(detail::SyncDomain::ComputeDcore0, 1u);
-    }
+    res.pipe_sobs = sp.alloc_sob(detail::SyncDomain::ComputeDcore0, StaticPipeSync::kNumPipeSobs);
     res.valid = true;
     static_cq.pipe_sync = res;
-    guard.armed = false;
   }
   return static_cq.pipe_sync;
 }
@@ -710,13 +650,7 @@ bool verify_arc_cond_fw_file(const std::string& path) {
          (cap.flags & 0x7u) == 0x7u;
 }
 
-bool detect_arc_cond_dispatch_fw() {
-  const char* override_env = std::getenv("GAUDIRT_ARC_COND");
-  const bool explicit_disable =
-      (override_env != nullptr && std::strcmp(override_env, "0") == 0);
-  const char* req_env = std::getenv("GAUDIRT_REQUIRE_ARC_COND");
-  const bool required = (req_env != nullptr && std::strcmp(req_env, "1") == 0);
-
+void require_arc_cond_dispatch_fw() {
   const char* bin_dir = std::getenv("HABANA_SCAL_BIN_PATH");
   const std::string dir = (bin_dir != nullptr && bin_dir[0] != '\0')
                               ? std::string(bin_dir)
@@ -724,18 +658,19 @@ bool detect_arc_cond_dispatch_fw() {
   const bool supported =
       verify_arc_cond_fw_file(dir + "/eng_tpc_cmpt.bin") &&
       verify_arc_cond_fw_file(dir + "/eng_mme_cmpt.bin");
-
-  if (required && (!supported || explicit_disable)) {
+  if (!supported) {
     throw std::runtime_error(
-        "GAUDIRT_REQUIRE_ARC_COND=1 set, but Engine ARC firmware in '" + dir +
-        "' does not provide GRT_ARC1 v2 conditional dispatch (or GAUDIRT_ARC_COND=0)");
+        "GaudiRT requires Engine ARC V2 conditional dispatch firmware (GRT_ARC1 v2, flags=0x7), "
+        "not found in '" + dir +
+        "'. Generate patched firmware with tools/arc_fw_patch/patch_arc_fw.py and set "
+        "HABANA_SCAL_BIN_PATH to the output directory.");
   }
-  return supported && !explicit_disable;
 }
 
 }  // namespace
 
 std::unique_ptr<Device> Device::open(uint32_t module_id) {
+  require_arc_cond_dispatch_fw();
   static std::atomic<uint64_t> g_next_device_uid{1};
   auto impl = std::make_unique<Impl>();
   impl->device_uid = g_next_device_uid.fetch_add(1, std::memory_order_relaxed);
@@ -817,7 +752,6 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   impl->code_dedup =
       std::make_shared<detail::TpcCodeDedupTable<TpcCodeAlloc>>();
   impl->props.tpc_mask = hw_ip.tpc_enabled_mask_ext;
-  impl->props.arc_cond_dispatch = detect_arc_cond_dispatch_fw();
 
   if (scal_get_pool_handle_by_name(impl->scal, "global_hbm",
                                    &impl->pool_hbm) != SCAL_SUCCESS ||
@@ -869,7 +803,7 @@ bool Device::Impl::teardown_locked() noexcept {
   const bool faulted = is_faulted();
   // Release sync objects and non-faulted persistent queue CCBs before scal_destroy()
   // only while the Device is still Healthy. Under fail-stop Faulted, defer freeing
-  // all CCBs and zero_pred_line_buf until strictly after scal_destroy() + hlthunk_close().
+  // all CCBs until strictly after scal_destroy() + hlthunk_close().
   for (size_t qi = 0; qi < physical_queues.size(); ++qi) {
     auto& pq = physical_queues[qi];
     const bool slot_faulted =
@@ -898,7 +832,6 @@ bool Device::Impl::teardown_locked() noexcept {
     pq.initialized = false;
   }
   if (!faulted) {
-    static_cq.zero_pred_line_buf.reset();
     try {
       if (sync_pool_ptr && static_cq.done_sob.valid()) {
         sync_pool_ptr->free_sob(static_cq.done_sob, 1u);
@@ -907,14 +840,6 @@ bool Device::Impl::teardown_locked() noexcept {
       if (sync_pool_ptr && static_cq.pipe_sync.valid) {
         sync_pool_ptr->free_sob(static_cq.pipe_sync.pipe_sobs,
                                 Device::Impl::StaticPipeSync::kNumPipeSobs);
-        for (auto& m : static_cq.pipe_sync.tpc_mons) {
-          if (m.valid()) sync_pool_ptr->free_mon(m);
-          m = {};
-        }
-        for (auto& m : static_cq.pipe_sync.mme_mons) {
-          if (m.valid()) sync_pool_ptr->free_mon(m);
-          m = {};
-        }
         static_cq.pipe_sync.pipe_sobs = {};
         static_cq.pipe_sync.valid = false;
       }
@@ -967,7 +892,6 @@ bool Device::Impl::teardown_locked() noexcept {
   for (auto& pq : physical_queues) {
     pq.ccb_buf.reset();
   }
-  static_cq.zero_pred_line_buf.reset();
   profiler_hw.pred_snap_buf.reset();
   if (lifetime) {
     (void)lifetime->retire_list.drain(hw_stopped);

@@ -682,7 +682,7 @@ void test_attention_and_argmax_plan() {
               h512_fp8.mme_cap == 96u && h512_fp8.mme_chunk_experts == 16u &&
               h512_fp8.mme_num_tiles == 169u && h512_fp8.mme_zero_overflow &&
               h512_fp8.mme_deq_w13_grp == 4u && h512_fp8.mme_deq_w2_grp == 8u &&
-              h512_fp8.mme_pred_step == 4u && h512_fp8.mme_num_pred_lines == 4u &&
+              h512_fp8.mme_pred_step == 4u && h512_fp8.mme_num_pred_lines == 1u &&
               (h512_fp8.layout.mme_pred_lines_off % 256u) == 0u &&
               h512_fp8.fits_in_sram && h512_fp8.workspace_bytes <= kDefaultDataSramCapacityBytes,
           "Auto selects HybridMme FP8-128 at T=512 (M_cap=96, B=16, V_max=169, zero-ovf pruned, <=46 MiB SRAM)");
@@ -3287,8 +3287,8 @@ void test_vliw_phase4a_safety_regressions() {
     dcfg.tile_k = 512u;
     dcfg.dynamic_kv_len = true;
     const auto dplan = AttentionPlan::plan(dcfg);
-    CHECK(dplan.kv_tiles.size() == 16u && dplan.sram_layout.num_pred_lines == 2u,
-          "Dynamic AttentionPlan reserves exact QMAN predicate lines (ceil(15/14) == 2)");
+    CHECK(dplan.kv_tiles.size() == 16u && dplan.sram_layout.num_pred_lines == 1u,
+          "Dynamic AttentionPlan reserves exact ARC V2 predicate lines (ceil(15/63) == 1)");
     CHECK(dplan.work_unit_budget(0u).tpc_ops >= 1u + 2u + 16u * 4u,
           "Dynamic AttentionPlan work_unit_budget includes pred_prep TPC op");
 
