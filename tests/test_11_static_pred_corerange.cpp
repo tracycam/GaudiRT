@@ -1004,6 +1004,145 @@ int main(int argc, char** argv) {
     std::printf("[Test 7] Step 2 S1/N1 same-core predicated drain & cross-domain predicate alias PASS\n");
   }
 
+  // =========================================================================
+  // Test 8: SRAM-predicated 32-stage (96-op) multi-chunk pipeline (K_eng >= 2)
+  //         Exercises ARC-native ECB_CMD_COND_DESC + ECB_CMD_WAIT_SOB when
+  //         arc_cond_dispatch==true (and stock QMAN predication otherwise),
+  //         validating N=0, N=1, sparse, all-ON, and measuring skip latency.
+  // =========================================================================
+  {
+    constexpr uint32_t kStages = 32u;
+    constexpr uint32_t M = 128u, N = 128u, K = 128u;
+    constexpr size_t ab_bytes = M * K * 2u;
+    constexpr size_t c_bytes = M * N * 4u;
+    SramArena sram = dev->sram_arena();
+    SramSlice sram_preds = sram.alloc(3u * 256u, 256u);
+    SramSlice sram_c0 = sram.alloc(c_bytes, 256u);
+    SramSlice sram_c1 = sram.alloc(c_bytes, 256u);
+    SramSlice sram_t0 = sram.alloc(c_bytes, 256u);
+    SramSlice sram_t1 = sram.alloc(c_bytes, 256u);
+    Buffer a_buf = dev->alloc_hbm(ab_bytes, 256u);
+    Buffer b_buf = dev->alloc_hbm(ab_bytes, 256u);
+    Buffer dummy_in = dev->alloc_hbm(c_bytes, 256u);
+    Buffer out_buf = dev->alloc_hbm(static_cast<size_t>(kStages) * c_bytes, 256u);
+    std::vector<uint16_t> ha(M * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hb(K * N, f32_to_bf16(0.5f));
+    std::vector<float> hd(M * N, 1.0f);
+    dev->copy_h2d(a_buf.dev_addr, ha.data(), ab_bytes);
+    dev->copy_h2d(b_buf.dev_addr, hb.data(), ab_bytes);
+    dev->copy_h2d(dummy_in.dev_addr, hd.data(), c_bytes);
+
+    auto set_sram_mask = [&](const std::vector<bool>& active) {
+      std::array<int32_t, 3u * 64u> lines{};
+      for (uint32_t t = 0u; t < kStages; ++t) {
+        const uint32_t li = t / 14u;
+        const uint32_t pid = 3u + 2u * (t % 14u);
+        lines[li * 64u + pid] = active[t] ? 1 : 0;
+        lines[li * 64u + pid + 1u] = active[t] ? 0 : 1;
+      }
+      dev->copy_h2d(sram_preds.addr, lines.data(), lines.size() * sizeof(int32_t));
+    };
+
+    Graph g_sram;
+    for (uint32_t t = 0u; t < kStages; ++t) {
+      const uint32_t li = t / 14u;
+      const uint8_t pid = static_cast<uint8_t>(3u + 2u * (t % 14u));
+      const PredicateRef pr(AddrRef(sram_preds.addr + static_cast<uint64_t>(li) * 256ull),
+                            pid, static_cast<uint8_t>(pid + 1u));
+      const AddrRef s_c = (t % 2u == 0u) ? AddrRef(sram_c0) : AddrRef(sram_c1);
+      const AddrRef s_t = (t % 2u == 0u) ? AddrRef(sram_t0) : AddrRef(sram_t1);
+      const AddrRef dst_t(out_buf.dev_addr + static_cast<uint64_t>(t) * c_bytes);
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {2u, 128u, 1u, 1u, 1u};
+        lp.box = {2u, 6u, 1u, 1u, 1u};
+        lp.srfs = {SrfArg::f32(static_cast<float>(t + 1u))};
+        lp.predicate = pr;
+        g_sram.add_tpc(k_scale, {TensorDesc::read(dummy_in.dev_addr, DType::FP32, {128u, 128u}),
+                                 TensorDesc::write(s_t, DType::FP32, {128u, 128u})}, lp);
+      }
+      {
+        GemmParams gp{};
+        gp.addr_a = a_buf.dev_addr;
+        gp.addr_b = b_buf.dev_addr;
+        gp.addr_c = s_c;
+        gp.M = M; gp.N = N; gp.K = K;
+        gp.dtype_in = DType::BF16;
+        gp.dtype_out = DType::FP32;
+        gp.predicate = pr;
+        g_sram.add_gemm(gp);
+      }
+      {
+        TpcLaunchParams lp{};
+        lp.grid = {2u, 128u, 1u, 1u, 1u};
+        lp.box = {2u, 6u, 1u, 1u, 1u};
+        lp.predicate = pr;
+        g_sram.add_tpc(k_add, {TensorDesc::read(s_c, DType::FP32, {128u, 128u}),
+                               TensorDesc::read(s_t, DType::FP32, {128u, 128u}),
+                               TensorDesc::write(dst_t, DType::FP32, {128u, 128u})}, lp);
+      }
+    }
+    GraphExec ex_sram = g_sram.compile(*dev);
+
+    auto verify_sram = [&](const std::vector<bool>& active, const char* tag) {
+      std::vector<float> sentinel(static_cast<size_t>(kStages) * M * N, -777.0f);
+      dev->copy_h2d(out_buf.dev_addr, sentinel.data(), sentinel.size() * 4u);
+      set_sram_mask(active);
+      ex_sram.launch(s);
+      s.sync();
+      std::vector<float> got(static_cast<size_t>(kStages) * M * N, 0.0f);
+      dev->copy_d2h(got.data(), out_buf.dev_addr, got.size() * 4u);
+      for (uint32_t t = 0u; t < kStages; ++t) {
+        const float exp = active[t] ? (64.0f + static_cast<float>(t + 1u)) : -777.0f;
+        const size_t base = static_cast<size_t>(t) * M * N;
+        for (size_t idx : {size_t(0), size_t(127), size_t(M * N / 2), size_t(M * N - 1)}) {
+          if (std::fabs(got[base + idx] - exp) > 1e-2f) {
+            std::fprintf(stderr, "Test 8 [%s] stage=%u idx=%zu got=%.3f exp=%.3f\n",
+                         tag, t, idx, got[base + idx], exp);
+            std::exit(1);
+          }
+        }
+      }
+    };
+
+    verify_sram(std::vector<bool>(kStages, false), "N=0");
+    {
+      std::vector<bool> m(kStages, false);
+      m[17] = true;
+      verify_sram(m, "N=1");
+    }
+    {
+      std::vector<bool> m(kStages, false);
+      m[0] = m[5] = m[19] = m[31] = true;
+      verify_sram(m, "sparse-4");
+    }
+    verify_sram(std::vector<bool>(kStages, true), "all-ON");
+
+    const int reps = 40;
+    set_sram_mask(std::vector<bool>(kStages, true));
+    ex_sram.launch(s); s.sync();
+    auto t0_on = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) ex_sram.launch(s);
+    s.sync();
+    auto t1_on = std::chrono::steady_clock::now();
+    const double us_on = std::chrono::duration<double, std::micro>(t1_on - t0_on).count() / reps;
+
+    set_sram_mask(std::vector<bool>(kStages, false));
+    ex_sram.launch(s); s.sync();
+    auto t0_off = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) ex_sram.launch(s);
+    s.sync();
+    auto t1_off = std::chrono::steady_clock::now();
+    const double us_off = std::chrono::duration<double, std::micro>(t1_off - t0_off).count() / reps;
+
+    std::printf("[Test 8] SRAM-pred 32-stage (96-op, arc_cond=%d): ON=%.2f us, OFF=%.2f us (%.2f us/stage, %.1fx skip speedup)\n",
+                dev->props().arc_cond_dispatch ? 1 : 0, us_on, us_off,
+                us_off / static_cast<double>(kStages), us_on / std::max(us_off, 1e-6));
+    if (dev->props().arc_cond_dispatch) {
+      REQUIRE(us_off < 30.0);
+    }
+  }
+
   std::printf("=== test_11_static_pred_corerange ALL PASSED ===\n");
   return 0;
 }

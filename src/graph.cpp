@@ -1265,9 +1265,10 @@ void build_static_tpc_qman(std::vector<uint8_t>& prog,
                            bool emit_comp_signal,
                            uint8_t comp_pred_id,
                            bool wreg_uncond,
-                           TpcRegShadow* shadow) {
-  const uint8_t pred = op.predicate.pred_id;
-  const uint8_t wreg_pred = wreg_uncond ? 0u : pred;
+                           TpcRegShadow* shadow,
+                           bool force_qman_pred0 = false) {
+  const uint8_t pred = force_qman_pred0 ? 0u : op.predicate.pred_id;
+  const uint8_t wreg_pred = (wreg_uncond || force_qman_pred0) ? 0u : pred;
 
   // 0a. Unconditional inline waits on predicate-line producers MUST complete BEFORE LOAD_AND_EXE.
   for (const auto& w : inline_waits) {
@@ -1538,9 +1539,10 @@ void build_static_mme_act_qman(std::vector<uint8_t>& prog,
                                bool emit_comp_signal,
                                uint8_t comp_pred_id,
                                bool wreg_uncond,
-                               MmeRegShadow* shadow) {
-  const uint8_t pred = op.predicate.pred_id;
-  const uint8_t wreg_pred = wreg_uncond ? 0u : pred;
+                               MmeRegShadow* shadow,
+                               bool force_qman_pred0 = false) {
+  const uint8_t pred = force_qman_pred0 ? 0u : op.predicate.pred_id;
+  const uint8_t wreg_pred = (wreg_uncond || force_qman_pred0) ? 0u : pred;
   if (inline_waits != nullptr) {
     for (const auto& w : *inline_waits) {
       if (w.sob_slot >= detail::kStaticNumPipeSobs) {
@@ -1613,7 +1615,7 @@ void append_static_group_chunk_into_blob(
     bool restore_predicates,
     bool emit_done_signal,
     std::vector<uint8_t>& out_code,
-    std::array<uint8_t, 512u>& out_meta,
+    std::vector<uint8_t>& out_meta,
     std::vector<AddrPatchTarget>& out_addr_patches,
     std::vector<SrfPatchTarget>& out_srf_patches) {
   const uint32_t num_engines = static_cast<uint32_t>(progs.size());
@@ -1655,7 +1657,7 @@ void append_static_group_chunk_into_blob(
     }
   }
 
-  out_meta.fill(0u);
+  out_meta.assign(512u, 0u);
   for (size_t part = 0u; part < 2u; ++part) {
     eng_arc_cmd_list_size_t hdr{};
     std::memset(&hdr, 0, sizeof(hdr));
@@ -1694,6 +1696,247 @@ void append_static_group_chunk_into_blob(
     pad.switch_cq = 0u;
     pad.padding = static_cast<uint32_t>((rem / 4u) - 1u);
     std::memcpy(out_meta.data() + stat_off, &pad, sizeof(pad));
+  }
+}
+
+// =============================================================================
+// Custom Engine ARC Conditional Dispatch (GRT_ARC1 v2: opcodes 9, 10, 11)
+//   - Opcode 11 (ECB_CMD_LOAD_PRED, 8 B): hardware DMA burst from 48 MiB SRAM
+//     to local Engine ARC DCCM pred_cache (0x80003000..0x80006FFF, 64 lines),
+//     optional reset of DCCM logical-clock sob_exp[0..127] (0x80007E00).
+//   - Opcode  9 (ECB_CMD_COND_DESC, 12 B): 1-cycle DCCM predicate test; on RUN
+//     pushes Static-CQ descriptor (if size>0) and optionally increments
+//     sob_exp[sob_slot] += sob_inc. On SKIP: ~10 ns, zero AXI/LBU/QMAN traffic.
+//   - Opcode 10 (ECB_CMD_WAIT_SOB, 8 B): static target wait (use_exp=0) or
+//     predicate-gated dynamic sob_exp[sob_slot] wait (use_exp=1).
+// =============================================================================
+inline constexpr uint8_t kEcbCmdCondDesc = 9u;
+inline constexpr uint8_t kEcbCmdWaitSob = 10u;
+inline constexpr uint8_t kEcbCmdLoadPred = 11u;
+inline constexpr uint16_t kArcPredAlways = 0xFFFu;
+inline constexpr uint32_t kArcMaxPredLines = 64u;
+inline constexpr uint64_t kGaudi2CfgBase = 0x1000007FF8000000ull;
+
+struct alignas(4) EngArcCmdCondDesc {
+  uint32_t cmd_type : 4;       // = 9
+  uint32_t yield : 1;
+  uint32_t invert : 1;         // 0 = run if (dccm_pred & 1) != 0; 1 = run if == 0
+  uint32_t has_sob_inc : 1;    // 1 = on RUN, sob_exp[sob_slot] += sob_inc in DCCM
+  uint32_t reserved : 1;
+  uint32_t cpu_index : 8;      // 0..N-1 or 0xFE
+  uint32_t size : 13;          // QMAN descriptor size in bytes (0 = sob_exp-only update)
+  uint32_t addr_index : 3;     // recipe_base[addr_index]
+  uint32_t addr_offset;        // QMAN descriptor byte offset from recipe_base[addr_index]
+  uint32_t pred_and_sob;       // pred_word_idx:12 | (sob_slot:7 << 12) | (sob_inc:13 << 19)
+} __attribute__((packed));
+static_assert(sizeof(EngArcCmdCondDesc) == 12u, "Unexpected EngArcCmdCondDesc size");
+
+struct alignas(4) EngArcCmdWaitSob {
+  uint32_t word0;         // use_exp=0: static target; use_exp=1: dynamic sob_exp[sob_slot]
+  uint32_t sob_lbu_addr;  // 0xF0000000u + (sob_mmio - kGaudi2CfgBase)
+} __attribute__((packed));
+static_assert(sizeof(EngArcCmdWaitSob) == 8u, "Unexpected EngArcCmdWaitSob size");
+
+struct alignas(4) EngArcCmdLoadPred {
+  uint32_t word0;          // cmd_type=11 | yield<<4 | reset_sobs<<5 | cpu_index<<8 | (n-1)<<16 | slot<<22
+  uint32_t sram_byte_off;  // 256B-aligned offset into 48 MiB SRAM
+} __attribute__((packed));
+static_assert(sizeof(EngArcCmdLoadPred) == 8u, "Unexpected EngArcCmdLoadPred size");
+
+inline uint32_t sob_mmio_to_arc_lbu(uint64_t sob_mmio) {
+  if (sob_mmio < kGaudi2CfgBase || (sob_mmio - kGaudi2CfgBase) >= 0x10000000ull) {
+    throw std::logic_error("ARC LBU SOB address out of Gaudi2 CFG range");
+  }
+  return 0xF0000000u + static_cast<uint32_t>(sob_mmio - kGaudi2CfgBase);
+}
+
+struct ArcEcbEntry {
+  enum class Kind : uint8_t { StaticDesc, WaitSob, CondDesc, LoadPred };
+  Kind kind = Kind::StaticDesc;
+  uint32_t addr_offset = 0;      // StaticDesc/CondDesc addr_offset OR LoadPred sram_byte_off
+  uint16_t size = 0;             // StaticDesc/CondDesc QMAN size
+  uint16_t wait_target = 0;      // WaitSob static target (use_exp==0)
+  uint16_t pred_word_idx = kArcPredAlways;  // DCCM pred_cache word index (0..4095)
+  uint16_t sob_inc = 0;          // CondDesc sob_exp increment (0..8191)
+  uint8_t sob_slot = 0;          // 0..127
+  uint8_t num_lines = 0;         // LoadPred: 1..64
+  uint8_t dst_line_slot = 0;     // LoadPred: 0..63
+  bool use_exp = false;          // WaitSob: dynamic sob_exp mode
+  bool cond_gate = false;        // WaitSob(use_exp=1): gate wait on pred_word_idx
+  bool has_sob_inc = false;      // CondDesc: update sob_exp[sob_slot] += sob_inc on RUN
+  bool reset_sobs = false;       // LoadPred: zero sob_exp[0..127]
+  bool invert = false;
+  uint32_t sob_lbu_addr = 0;
+};
+
+void pack_per_engine_static_ecb(
+    const std::vector<std::vector<ArcEcbEntry>>& per_engine,
+    std::vector<uint8_t>& out_meta,
+    bool& out_single_static_chunk,
+    uint16_t& out_stat_eng_offset_chunks) {
+  const uint32_t num_engines = static_cast<uint32_t>(per_engine.size());
+  std::vector<std::vector<uint8_t>> eng_bufs(num_engines);
+  size_t max_chunks = 1u;
+
+  auto emit_nop_pad = [](std::vector<uint8_t>& buf, size_t rem_bytes) {
+    if (rem_bytes == 0u) return;
+    if ((rem_bytes & 3u) != 0u || rem_bytes < sizeof(eng_arc_cmd_nop_t)) {
+      throw std::logic_error("pack_per_engine_static_ecb: unaligned ECB remainder");
+    }
+    eng_arc_cmd_nop_t pad{};
+    std::memset(&pad, 0, sizeof(pad));
+    pad.cmd_type = ECB_CMD_NOP;
+    pad.switch_cq = 0u;
+    pad.padding = static_cast<uint32_t>((rem_bytes / 4u) - 1u);
+    const auto* pad_bytes = reinterpret_cast<const uint8_t*>(&pad);
+    buf.insert(buf.end(), pad_bytes, pad_bytes + sizeof(pad));
+    if (rem_bytes > sizeof(pad)) {
+      buf.insert(buf.end(), rem_bytes - sizeof(pad), 0u);
+    }
+  };
+
+  auto append_pod = [](std::vector<uint8_t>& buf, const auto& obj) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&obj);
+    buf.insert(buf.end(), p, p + sizeof(obj));
+  };
+
+  for (uint32_t e = 0u; e < num_engines; ++e) {
+    auto& buf = eng_bufs[e];
+    buf.reserve(512u);
+    // Chunk 0 header: ECB_CMD_LIST_SIZE (patched once final size is known).
+    eng_arc_cmd_list_size_t hdr{};
+    std::memset(&hdr, 0, sizeof(hdr));
+    hdr.cmd_type = ECB_CMD_LIST_SIZE;
+    hdr.topology_start = 1u;
+    append_pod(buf, hdr);
+
+    const auto& cmds = per_engine[e];
+    for (size_t ci = 0u; ci < cmds.size(); ++ci) {
+      const auto& cmd = cmds[ci];
+      const bool is_last = (ci + 1u == cmds.size());
+      const size_t cmd_sz = (cmd.kind == ArcEcbEntry::Kind::CondDesc) ? 12u : 8u;
+      const size_t in_chunk = buf.size() & 255u;
+      if (in_chunk + cmd_sz > 256u) {
+        emit_nop_pad(buf, 256u - in_chunk);
+      }
+      if (cmd.kind == ArcEcbEntry::Kind::StaticDesc) {
+        eng_arc_cmd_static_desc_v2_t sd{};
+        std::memset(&sd, 0, sizeof(sd));
+        sd.cmd_type = ECB_CMD_STATIC_DESC_V2;
+        sd.yield = is_last ? 1u : 0u;
+        sd.cpu_index = e;
+        sd.size = cmd.size;
+        sd.addr_index = 0u;
+        sd.addr_offset = cmd.addr_offset;
+        append_pod(buf, sd);
+      } else if (cmd.kind == ArcEcbEntry::Kind::WaitSob) {
+        EngArcCmdWaitSob ws{};
+        if (!cmd.use_exp) {
+          ws.word0 = static_cast<uint32_t>(kEcbCmdWaitSob) |
+                     (is_last ? (1u << 4) : 0u) |
+                     ((e & 0xFFu) << 8) |
+                     ((static_cast<uint32_t>(cmd.wait_target) & 0x7FFFu) << 16);
+        } else {
+          ws.word0 = static_cast<uint32_t>(kEcbCmdWaitSob) |
+                     (is_last ? (1u << 4) : 0u) |
+                     (1u << 5) |
+                     (cmd.cond_gate ? (1u << 6) : 0u) |
+                     (cmd.invert ? (1u << 7) : 0u) |
+                     ((static_cast<uint32_t>(cmd.sob_slot) & 0x7Fu) << 8) |
+                     ((static_cast<uint32_t>(cmd.pred_word_idx) & 0xFFFu) << 16);
+        }
+        ws.sob_lbu_addr = cmd.sob_lbu_addr;
+        append_pod(buf, ws);
+      } else if (cmd.kind == ArcEcbEntry::Kind::LoadPred) {
+        if (cmd.num_lines == 0u || cmd.num_lines > kArcMaxPredLines ||
+            cmd.dst_line_slot + cmd.num_lines > kArcMaxPredLines ||
+            (cmd.addr_offset & 255u) != 0u) {
+          throw std::logic_error("pack_per_engine_static_ecb: invalid LoadPred parameters");
+        }
+        EngArcCmdLoadPred lp{};
+        lp.word0 = static_cast<uint32_t>(kEcbCmdLoadPred) |
+                   (is_last ? (1u << 4) : 0u) |
+                   (cmd.reset_sobs ? (1u << 5) : 0u) |
+                   ((e & 0xFFu) << 8) |
+                   ((static_cast<uint32_t>(cmd.num_lines - 1u) & 0x3Fu) << 16) |
+                   ((static_cast<uint32_t>(cmd.dst_line_slot) & 0x3Fu) << 22);
+        lp.sram_byte_off = cmd.addr_offset;
+        append_pod(buf, lp);
+      } else {
+        if (cmd.sob_inc > 8191u || cmd.sob_slot >= detail::kStaticNumPipeSobs) {
+          throw std::logic_error("pack_per_engine_static_ecb: CondDesc sob field out of range");
+        }
+        EngArcCmdCondDesc cd{};
+        std::memset(&cd, 0, sizeof(cd));
+        cd.cmd_type = kEcbCmdCondDesc;
+        cd.yield = is_last ? 1u : 0u;
+        cd.invert = cmd.invert ? 1u : 0u;
+        cd.has_sob_inc = cmd.has_sob_inc ? 1u : 0u;
+        cd.cpu_index = e;
+        cd.size = cmd.size;
+        cd.addr_index = 0u;
+        cd.addr_offset = cmd.addr_offset;
+        cd.pred_and_sob =
+            (static_cast<uint32_t>(cmd.pred_word_idx) & 0xFFFu) |
+            ((static_cast<uint32_t>(cmd.sob_slot) & 0x7Fu) << 12) |
+            ((static_cast<uint32_t>(cmd.sob_inc) & 0x1FFFu) << 19);
+        append_pod(buf, cd);
+      }
+    }
+    const size_t tail = buf.size() & 255u;
+    if (tail != 0u) {
+      emit_nop_pad(buf, 256u - tail);
+    }
+    if (buf.size() > 0x20000u) {
+      throw std::runtime_error("pack_per_engine_static_ecb: per-engine Static ECB exceeds 128 KiB");
+    }
+    hdr.list_size = static_cast<uint32_t>(buf.size());
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    max_chunks = std::max(max_chunks, buf.size() / 256u);
+  }
+
+  if (max_chunks > 0xFFFFu) {
+    throw std::runtime_error("pack_per_engine_static_ecb: chunk stride exceeds uint16");
+  }
+  // When single_static_chunk == 0 (max_chunks >= 2), Engine ARC speculatively prefetches
+  // Chunk 1 before parsing Chunk 0's ECB_CMD_LIST_SIZE; ensure every engine has list_size
+  // >= 512 so its DMA completion ring always drains the prefetched Chunk 1 handle cleanly.
+  if (max_chunks >= 2u) {
+    for (uint32_t e = 0u; e < num_engines; ++e) {
+      if (eng_bufs[e].size() < 512u) {
+        emit_nop_pad(eng_bufs[e], 256u);
+        eng_arc_cmd_list_size_t hdr{};
+        std::memcpy(&hdr, eng_bufs[e].data(), sizeof(hdr));
+        hdr.list_size = static_cast<uint32_t>(eng_bufs[e].size());
+        std::memcpy(eng_bufs[e].data(), &hdr, sizeof(hdr));
+      }
+    }
+  }
+  out_single_static_chunk = (max_chunks == 1u);
+  out_stat_eng_offset_chunks = static_cast<uint16_t>(max_chunks);
+  out_meta.assign((1u + static_cast<size_t>(num_engines) * max_chunks) * 256u, 0u);
+
+  // Chunk 0: 256B Dynamic ECB (switch_cq=1, yield=1).
+  {
+    eng_arc_cmd_list_size_t dhdr{};
+    std::memset(&dhdr, 0, sizeof(dhdr));
+    dhdr.cmd_type = ECB_CMD_LIST_SIZE;
+    dhdr.topology_start = 1u;
+    dhdr.list_size = STATIC_COMPUTE_ECB_LIST_BUFF_SIZE;
+    std::memcpy(out_meta.data(), &dhdr, sizeof(dhdr));
+
+    eng_arc_cmd_nop_t dyn_nop{};
+    std::memset(&dyn_nop, 0, sizeof(dyn_nop));
+    dyn_nop.cmd_type = ECB_CMD_NOP;
+    dyn_nop.switch_cq = 1u;
+    dyn_nop.yield = 1u;
+    dyn_nop.padding = (256u - 8u) / 4u;
+    std::memcpy(out_meta.data() + 4u, &dyn_nop, sizeof(dyn_nop));
+  }
+
+  for (uint32_t e = 0u; e < num_engines; ++e) {
+    const size_t dst_off = (1u + static_cast<size_t>(e) * max_chunks) * 256u;
+    std::memcpy(out_meta.data() + dst_off, eng_bufs[e].data(), eng_bufs[e].size());
   }
 }
 
@@ -1821,23 +2064,334 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   const auto& op_boxes = plan.op_boxes;
   const auto& summaries = plan.summaries;
   const auto& dag = plan.dag;
-  if (dag.epochs.size() > max_epochs) {
+
+  struct ArcV2Unit {
+    size_t op_begin = 0;  // relative to ep.op_begin
+    size_t op_end = 0;    // exclusive (op_end - op_begin > 1 iff contiguous mutex group)
+    bool is_cond = false;
+    bool is_grouped = false;
+    uint16_t eff_pred_word = kArcPredAlways;  // DCCM pred_cache word index (0..4095) or Always
+    uint16_t delta = 0;
+    int16_t chain = -1;
+    uint32_t prod_idx = 0;  // index in chain_prods[chain]
+    std::vector<size_t> preds;
+  };
+  struct ArcV2Plan {
+    bool valid = false;
+    std::vector<uint32_t> unique_lines;         // sorted 256B-aligned SRAM byte offsets
+    std::vector<uint32_t> line_last_writer_u;   // unit index writing line, or UINT32_MAX
+    std::vector<ArcV2Unit> units;
+    std::vector<size_t> op_to_unit;             // indexed by rel = i - ep.op_begin
+    std::vector<int16_t> op_sob_slot;           // indexed by rel
+    std::vector<uint16_t> op_pred_word;         // indexed by rel (op's own pred_id word)
+    size_t reach_words = 0;
+    std::vector<uint64_t> unit_reach;           // flattened [U * reach_words]
+    uint32_t num_chains = 0;
+    std::vector<std::vector<std::pair<uint16_t, uint16_t>>> chain_prods;  // (pred_word, delta)
+    std::vector<std::vector<uint32_t>> chain_prod_units;                  // unit index per prod
+  };
+
+  const bool hw_arc_cond_ok = dev.props().arc_cond_dispatch;
+  auto try_build_arc_v2_plan = [&](size_t ep_begin, size_t ep_end) -> ArcV2Plan {
+    ArcV2Plan arc_plan{};
+    if (!hw_arc_cond_ok || ep_begin >= ep_end) return arc_plan;
+    const size_t ep_len = ep_end - ep_begin;
+    // Conservative bound so per-engine Static ECB stays well below 128 KiB.
+    if (ep_len > 4096u) return arc_plan;
+    bool ep_has_pred = false;
+    bool ok = true;
+    std::vector<uint32_t> line_offs;
+    for (size_t i = ep_begin; i < ep_end; ++i) {
+      if (!ops[i].predicate.active()) continue;
+      ep_has_pred = true;
+      const AddrRef& pl = ops[i].predicate.line;
+      if (pl.is_patched() || !detail::is_sram_addr(pl.addr, sram_base, sram_size) ||
+          ((pl.addr - sram_base) & 255ull) != 0ull ||
+          (pl.addr - sram_base) + detail::kPredicateLineBytes > static_cast<uint64_t>(sram_size)) {
+        ok = false;
+        break;
+      }
+      line_offs.push_back(static_cast<uint32_t>(pl.addr - sram_base));
+      const detail::Interval pl_iv = detail::Interval::make(pl, detail::kPredicateLineBytes);
+      for (size_t j = ep_begin; j < ep_end; ++j) {
+        bool writes_pl = false;
+        for (const auto& wiv : ops[j].writes) {
+          if (wiv.overlaps_same_domain(pl_iv)) {
+            writes_pl = true;
+            break;
+          }
+        }
+        if (!writes_pl) continue;
+        if (j >= i || ops[j].predicate.active()) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+    }
+    if (!ep_has_pred || !ok) return arc_plan;
+
+    std::sort(line_offs.begin(), line_offs.end());
+    line_offs.erase(std::unique(line_offs.begin(), line_offs.end()), line_offs.end());
+    if (line_offs.size() > kArcMaxPredLines) return arc_plan;
+    arc_plan.unique_lines = std::move(line_offs);
+    auto find_line_slot = [&](uint64_t sram_addr) -> uint32_t {
+      const uint32_t off = static_cast<uint32_t>(sram_addr - sram_base);
+      auto it = std::lower_bound(arc_plan.unique_lines.begin(),
+                                 arc_plan.unique_lines.end(), off);
+      return static_cast<uint32_t>(it - arc_plan.unique_lines.begin());
+    };
+
+    arc_plan.op_to_unit.assign(ep_len, 0u);
+    arc_plan.op_pred_word.assign(ep_len, kArcPredAlways);
+    for (size_t rel = 0u; rel < ep_len; ) {
+      const size_t gi = ep_begin + rel;
+      const auto& op0 = ops[gi];
+      size_t run_end = rel + 1u;
+      bool grouped_run = false;
+      if (op0.predicate.active() && op0.predicate.is_grouped()) {
+        while (run_end < ep_len) {
+          const size_t gj = ep_begin + run_end;
+          const auto& opj = ops[gj];
+          if (!opj.predicate.active() || !opj.predicate.is_grouped() ||
+              opj.is_mme != op0.is_mme ||
+              opj.predicate.line.addr != op0.predicate.line.addr ||
+              opj.predicate.group_pred_id != op0.predicate.group_pred_id ||
+              summaries[gj].signal_delta != summaries[gi].signal_delta) {
+            break;
+          }
+          ++run_end;
+        }
+        grouped_run = (run_end > rel + 1u) || op0.predicate.is_grouped();
+      }
+      const size_t uid = arc_plan.units.size();
+      ArcV2Unit u{};
+      u.op_begin = rel;
+      u.op_end = run_end;
+      u.is_cond = op0.predicate.active();
+      u.is_grouped = grouped_run;
+      u.delta = summaries[gi].signal_delta;
+      if (u.is_cond) {
+        const uint32_t lslot = find_line_slot(op0.predicate.line.addr);
+        const uint8_t eff_pid =
+            grouped_run ? op0.predicate.group_pred_id : op0.predicate.pred_id;
+        u.eff_pred_word = static_cast<uint16_t>(lslot * 64u + eff_pid);
+        for (size_t k = rel; k < run_end; ++k) {
+          arc_plan.op_pred_word[k] =
+              static_cast<uint16_t>(lslot * 64u + ops[ep_begin + k].predicate.pred_id);
+        }
+      }
+      for (size_t k = rel; k < run_end; ++k) {
+        arc_plan.op_to_unit[k] = uid;
+      }
+      arc_plan.units.push_back(std::move(u));
+      rel = run_end;
+    }
+
+    for (size_t u1 = 0u; u1 < arc_plan.units.size(); ++u1) {
+      if (!arc_plan.units[u1].is_grouped) continue;
+      const auto& op1 = ops[ep_begin + arc_plan.units[u1].op_begin];
+      for (size_t u2 = u1 + 1u; u2 < arc_plan.units.size(); ++u2) {
+        if (!arc_plan.units[u2].is_grouped) continue;
+        const auto& op2 = ops[ep_begin + arc_plan.units[u2].op_begin];
+        if (op1.predicate.line.addr == op2.predicate.line.addr &&
+            op1.predicate.group_pred_id == op2.predicate.group_pred_id &&
+            op1.is_mme == op2.is_mme) {
+          return arc_plan;
+        }
+      }
+    }
+
+    const size_t U = arc_plan.units.size();
+    arc_plan.line_last_writer_u.assign(arc_plan.unique_lines.size(), UINT32_MAX);
+    for (size_t l = 0u; l < arc_plan.unique_lines.size(); ++l) {
+      const detail::Interval pl_iv = detail::Interval::make(
+          AddrRef(sram_base + arc_plan.unique_lines[l]), detail::kPredicateLineBytes);
+      for (size_t rel = 0u; rel < ep_len; ++rel) {
+        for (const auto& wiv : ops[ep_begin + rel].writes) {
+          if (wiv.overlaps_same_domain(pl_iv)) {
+            arc_plan.line_last_writer_u[l] = static_cast<uint32_t>(arc_plan.op_to_unit[rel]);
+            break;
+          }
+        }
+      }
+    }
+
+    std::vector<uint8_t> unit_needs_sig(U, 0u);
+    for (size_t u_idx = 0u; u_idx < U; ++u_idx) {
+      auto& u = arc_plan.units[u_idx];
+      for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
+        for (size_t hj : summaries[ep_begin + rel].hazard_preds) {
+          if (hj < ep_begin || hj >= ep_end) continue;
+          const size_t pu = arc_plan.op_to_unit[hj - ep_begin];
+          if (pu == u_idx) continue;
+          if (std::find(u.preds.begin(), u.preds.end(), pu) == u.preds.end()) {
+            u.preds.push_back(pu);
+            unit_needs_sig[pu] = 1u;
+          }
+        }
+      }
+    }
+    for (uint32_t wu : arc_plan.line_last_writer_u) {
+      if (wu != UINT32_MAX) unit_needs_sig[wu] = 1u;
+    }
+
+    const size_t rw = (U + 63u) / 64u;
+    arc_plan.reach_words = rw;
+    arc_plan.unit_reach.assign(U * rw, 0ull);
+    auto test_reach = [&](size_t u_idx, size_t anc) -> bool {
+      return ((arc_plan.unit_reach[u_idx * rw + (anc >> 6)] >> (anc & 63u)) & 1ull) != 0ull;
+    };
+    std::vector<size_t> chain_tail;
+    std::vector<uint32_t> chain_sum;
+    for (size_t u_idx = 0u; u_idx < U; ++u_idx) {
+      auto& u = arc_plan.units[u_idx];
+      uint64_t* dst_r = arc_plan.unit_reach.data() + u_idx * rw;
+      for (size_t p : u.preds) {
+        const uint64_t* src_r = arc_plan.unit_reach.data() + p * rw;
+        for (size_t w = 0u; w < rw; ++w) dst_r[w] |= src_r[w];
+        dst_r[p >> 6] |= (1ull << (p & 63u));
+      }
+      if (!unit_needs_sig[u_idx]) continue;
+      if (u.delta == 0u || u.delta > 8191u) return arc_plan;
+      int32_t best_c = -1;
+      bool best_direct = false;
+      for (size_t c = 0u; c < chain_tail.size(); ++c) {
+        const size_t t = chain_tail[c];
+        if (!test_reach(u_idx, t)) continue;
+        if (chain_sum[c] + static_cast<uint32_t>(u.delta) > 32000u) continue;
+        const bool is_direct =
+            (std::find(u.preds.begin(), u.preds.end(), t) != u.preds.end());
+        if (best_c < 0 || (is_direct && !best_direct)) {
+          best_c = static_cast<int32_t>(c);
+          best_direct = is_direct;
+          if (best_direct) break;
+        }
+      }
+      if (best_c < 0) {
+        if (chain_tail.size() >= detail::kStaticNumPipeSobs) return arc_plan;
+        best_c = static_cast<int32_t>(chain_tail.size());
+        chain_tail.push_back(u_idx);
+        chain_sum.push_back(u.delta);
+        arc_plan.chain_prods.emplace_back();
+        arc_plan.chain_prod_units.emplace_back();
+      } else {
+        chain_tail[static_cast<size_t>(best_c)] = u_idx;
+        chain_sum[static_cast<size_t>(best_c)] += u.delta;
+      }
+      u.chain = static_cast<int16_t>(best_c);
+      u.prod_idx = static_cast<uint32_t>(arc_plan.chain_prods[static_cast<size_t>(best_c)].size());
+      arc_plan.chain_prods[static_cast<size_t>(best_c)].push_back({u.eff_pred_word, u.delta});
+      arc_plan.chain_prod_units[static_cast<size_t>(best_c)].push_back(static_cast<uint32_t>(u_idx));
+    }
+
+    arc_plan.num_chains = static_cast<uint32_t>(chain_tail.size());
+    arc_plan.op_sob_slot.assign(ep_len, -1);
+    for (const auto& u : arc_plan.units) {
+      for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
+        arc_plan.op_sob_slot[rel] = u.chain;
+      }
+    }
+    arc_plan.valid = true;
+    return arc_plan;
+  };
+
+  // Try whole-segment ARC V2 epoch fusion when stock QMAN split into multiple epochs solely
+  // due to its 128-SOB limit; chain-SOB coloring compresses 9+ epochs (e.g. Indexer/MoE) to 1!
+  ArcV2Plan fused_arc_plan{};
+  std::vector<detail::StaticPredEpochSummary> effective_epochs;
+  if (hw_arc_cond_ok && dag.epochs.size() > 1u) {
+    fused_arc_plan = try_build_arc_v2_plan(0u, ops.size());
+  }
+  const bool use_fused_single_epoch = fused_arc_plan.valid;
+  if (use_fused_single_epoch) {
+    effective_epochs.push_back(
+        detail::StaticPredEpochSummary{0u, ops.size(), fused_arc_plan.num_chains});
+  } else {
+    effective_epochs = dag.epochs;
+  }
+
+  if (effective_epochs.size() > max_epochs) {
     throw std::invalid_argument(
         "Graph::compile(): Fork-Join window exceeds " +
         std::to_string(kMaxConcurrentForkComputeSegs) +
         " concurrent Compute epochs before joining Comm (StaticPredCompute split into " +
-        std::to_string(dag.epochs.size()) + " epochs, remaining headroom " +
+        std::to_string(effective_epochs.size()) + " epochs, remaining headroom " +
         std::to_string(max_epochs) + ")");
   }
   if (num_patch_slots > 0u) {
-    out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, summaries, dag);
+    if (use_fused_single_epoch) {
+      // Exact cross-domain alias pairs for the single fused V2 epoch using unit_reach.
+      auto push_pair = [&](const detail::Interval& a, const detail::Interval& b) {
+        if (a.empty() || b.empty() || a.domain == b.domain) return;
+        if (b.key() < a.key()) {
+          out.alias_pairs.push_back(detail::UnorderedAliasPair{b, a});
+        } else {
+          out.alias_pairs.push_back(detail::UnorderedAliasPair{a, b});
+        }
+      };
+      auto push_cross = [&](const std::vector<detail::Interval>& xs,
+                            const std::vector<detail::Interval>& ys) {
+        for (const auto& x : xs) {
+          if (x.empty()) continue;
+          for (const auto& y : ys) {
+            if (y.empty() || x.domain == y.domain) continue;
+            push_pair(x, y);
+          }
+        }
+      };
+      const size_t n = ops.size();
+      const size_t rw = fused_arc_plan.reach_words;
+      auto must_before_fused = [&](size_t j, size_t i) -> bool {
+        const size_t uj = fused_arc_plan.op_to_unit[j];
+        const size_t ui = fused_arc_plan.op_to_unit[i];
+        if (uj == ui) return false;
+        return ((fused_arc_plan.unit_reach[ui * rw + (uj >> 6)] >> (uj & 63u)) & 1ull) != 0ull;
+      };
+      std::vector<detail::Interval> unique_pred_lines;
+      std::vector<detail::Interval> unique_writes;
+      for (size_t i = 0u; i < n; ++i) {
+        push_cross(ops[i].writes, ops[i].reads);
+        for (size_t wi = 0u; wi < ops[i].writes.size(); ++wi) {
+          if (!ops[i].writes[wi].empty()) unique_writes.push_back(ops[i].writes[wi]);
+          for (size_t wj = wi + 1u; wj < ops[i].writes.size(); ++wj) {
+            push_pair(ops[i].writes[wi], ops[i].writes[wj]);
+          }
+        }
+        for (size_t j = 0u; j < i; ++j) {
+          if (must_before_fused(j, i)) continue;
+          push_cross(ops[j].writes, ops[i].reads);
+          push_cross(ops[j].writes, ops[i].writes);
+          push_cross(ops[j].reads, ops[i].writes);
+        }
+        if (ops[i].predicate.active()) {
+          unique_pred_lines.push_back(
+              detail::Interval::make(ops[i].predicate.line, detail::kPredicateLineBytes));
+        }
+      }
+      if (!unique_pred_lines.empty() && !unique_writes.empty()) {
+        auto dedup_ivs = [](std::vector<detail::Interval>& v) {
+          std::sort(v.begin(), v.end(),
+                    [](const detail::Interval& a, const detail::Interval& b) { return a.key() < b.key(); });
+          v.erase(std::unique(v.begin(), v.end(),
+                              [](const detail::Interval& a, const detail::Interval& b) { return a.key() == b.key(); }),
+                  v.end());
+        };
+        dedup_ivs(unique_pred_lines);
+        dedup_ivs(unique_writes);
+        push_cross(unique_writes, unique_pred_lines);
+      }
+      detail::dedup_alias_pairs(out.alias_pairs);
+    } else {
+      out.alias_pairs = detail::compute_static_pred_alias_pairs(ops, summaries, dag);
+    }
   }
   const uint64_t wa_sob_addr = dev.impl().sync_pool().wa_sob_addr();
   const uint64_t seg_done_sob_mmio = dev.impl().static_seg_done_sob().mmio_addr();
   const uint64_t zero_pred_va =
       any_pred_active ? dev.impl().zero_pred_line_addr(dev) : 0ull;
   bool any_pipe_sobs = false;
-  for (const auto& ep : dag.epochs) {
+  for (const auto& ep : effective_epochs) {
     if (ep.num_pipe_sobs_used > 0u) {
       any_pipe_sobs = true;
       break;
@@ -1860,11 +2414,789 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
   };
 
   // Pass 2: Emit each hard-barrier epoch as pipelined <=8191B chunks sharing ONE code blob per group.
-  for (const auto& ep : dag.epochs) {
+  for (size_t ep_idx = 0u; ep_idx < effective_epochs.size(); ++ep_idx) {
+    const auto& ep = effective_epochs[ep_idx];
     if (ep.op_begin >= ep.op_end) continue;
+
+    ArcV2Plan arc_plan = use_fused_single_epoch
+                             ? std::move(fused_arc_plan)
+                             : try_build_arc_v2_plan(ep.op_begin, ep.op_end);
+    const bool epoch_use_arc_cond = arc_plan.valid;
+
+    StaticPredSubSeg sub{};
+    sub.num_pipe_sobs_used = epoch_use_arc_cond ? arc_plan.num_chains : ep.num_pipe_sobs_used;
+    const Device::Impl::StaticPipeSync* ep_pipe_sync =
+        (sub.num_pipe_sobs_used > 0u)
+            ? (pipe_sync ? pipe_sync : &dev.impl().static_pipe_sync())
+            : nullptr;
+
+    auto record_mme_work_for_op = [&](size_t i) {
+      const auto& op = ops[i];
+      MmeOpRec tmp_rec{};
+      populate_mme_work_fields(tmp_rec, op.gemm_params);
+      if (op.predicate.active()) {
+        if (tmp_rec.flops_valid) {
+          sub.work.predicated_unknown_mme_ops += 1u;
+          sub.work.predicated_max_bf16_flops += tmp_rec.bf16_flops;
+          sub.work.predicated_max_fp16_flops += tmp_rec.fp16_flops;
+          sub.work.predicated_max_fp8_flops += tmp_rec.fp8_flops;
+        } else {
+          sub.work.unknown_dtype_mme_ops += 1u;
+        }
+        sub.work.unknown_hbm_ops += 1u;
+        const detail::Interval pl_iv = detail::Interval::make(
+            op.predicate.line, detail::kPredicateLineBytes);
+        bool overwritten = false;
+        for (size_t j = i; j < ep.op_end && !overwritten; ++j) {
+          for (const auto& wiv : ops[j].writes) {
+            if (wiv.overlaps_same_domain(pl_iv)) {
+              overwritten = true;
+              break;
+            }
+          }
+        }
+        if (!overwritten && tmp_rec.flops_valid) {
+          sub.pred_mme_ops.push_back(PredMmeWorkRec{
+              op.predicate.line,
+              op.predicate.pred_id,
+              UINT32_MAX,
+              0u,
+              tmp_rec.bf16_flops,
+              tmp_rec.fp16_flops,
+              tmp_rec.fp8_flops,
+              op.gemm_params.addr_a,
+              op.gemm_params.addr_b,
+              op.gemm_params.addr_c,
+              tmp_rec.a_bytes,
+              tmp_rec.b_bytes,
+              tmp_rec.c_bytes,
+              tmp_rec.hbm_valid});
+        }
+      } else {
+        if (tmp_rec.flops_valid) {
+          sub.work.known_mme_ops += 1u;
+          sub.work.bf16_flops += tmp_rec.bf16_flops;
+          sub.work.fp16_flops += tmp_rec.fp16_flops;
+          sub.work.fp8_flops += tmp_rec.fp8_flops;
+        } else {
+          sub.work.unknown_dtype_mme_ops += 1u;
+        }
+        if (tmp_rec.hbm_valid) {
+          auto add_sp_mme = [&](const AddrRef& ref, uint64_t nbytes) -> bool {
+            uint64_t sum = 0ull;
+            if (ref.is_patched()) {
+              if (!detail::checked_add_u64_val(sub.work.mme_hbm_bytes, nbytes, sum)) {
+                sub.work.unknown_hbm_ops += 1u;
+                return false;
+              }
+              sub.work.mme_hbm_bytes = sum;
+              sub.patched_work.flat_terms.push_back(detail::PatchedHbmTerm{
+                  ref.patch_id, ref.patch_offset, nbytes, detail::HbmEngine::Mme, false});
+            } else if (!detail::is_sram_ref(ref, sram_base, sram_size)) {
+              if (!detail::checked_add_u64_val(sub.work.mme_hbm_bytes, nbytes, sum)) {
+                sub.work.unknown_hbm_ops += 1u;
+                return false;
+              }
+              sub.work.mme_hbm_bytes = sum;
+            }
+            return true;
+          };
+          if (add_sp_mme(op.gemm_params.addr_a, tmp_rec.a_bytes) &&
+              add_sp_mme(op.gemm_params.addr_b, tmp_rec.b_bytes) &&
+              add_sp_mme(op.gemm_params.addr_c, tmp_rec.c_bytes)) {
+            sub.work.known_hbm_ops += 1u;
+          }
+        } else {
+          sub.work.unknown_hbm_ops += 1u;
+        }
+      }
+    };
 
     std::vector<TpcChunkDraft> tpc_drafts;
     std::vector<MmeChunkDraft> mme_drafts;
+    bool epoch_tpc_used_pred = false;
+    bool epoch_mme_used_pred = false;
+
+    if (epoch_use_arc_cond) {
+      // =======================================================================
+      // ARC-Native Conditional Static-CQ Path (GRT_ARC1 v2)
+      //   - One burst ARC DMA (ECB_CMD_LOAD_PRED) loads contiguous SRAM predicate
+      //     lines into local 1-cycle Engine ARC DCCM (0x80003000..0x80006FFF).
+      //   - Zero comp_pred_id / zero credit_sob: skipped ops perform ZERO AXI,
+      //     ZERO LBU, ZERO QMAN work (~10 ns/op even in 128-deep chains!).
+      //   - Deterministic replicated logical clock sob_exp[0..127] in DCCM
+      //     (0x80007E00) tracks active cumulative SOB counts per chain.
+      // =======================================================================
+      const size_t ep_len = ep.op_end - ep.op_begin;
+      std::vector<PrebuiltStaticTpcDescs> ep_pre_tpc(ep_len);
+      for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
+        if (!ops[idx].is_mme) {
+          ep_pre_tpc[idx - ep.op_begin] = prebuild_static_tpc_descs(ops[idx]);
+        }
+      }
+
+      std::vector<std::vector<ArcEcbEntry>> tpc_ecb(detail::kStaticNumTpcCores);
+      std::vector<std::vector<ArcEcbEntry>> mme_ecb(detail::kStaticNumMmeCores);
+      std::vector<std::vector<uint8_t>> tpc_uncond_prog(detail::kStaticNumTpcCores);
+      std::vector<std::vector<AddrPatchTarget>> tpc_uncond_ap(detail::kStaticNumTpcCores);
+      std::vector<std::vector<SrfPatchTarget>> tpc_uncond_sp(detail::kStaticNumTpcCores);
+      std::vector<std::vector<uint8_t>> mme_uncond_prog(detail::kStaticNumMmeCores);
+      std::vector<std::vector<AddrPatchTarget>> mme_uncond_ap(detail::kStaticNumMmeCores);
+
+      std::vector<TpcRegShadow> tpc_seed_shadow(detail::kStaticNumTpcCores);
+      std::vector<MmeRegShadow> mme_seed_shadow(detail::kStaticNumMmeCores);
+      std::array<bool, detail::kStaticNumTpcCores> tpc_has_op{};
+      std::array<bool, detail::kStaticNumTpcCores> tpc_prev_drained{};
+
+      struct ArcEngState {
+        bool sobs_reset = false;
+        std::array<bool, kArcMaxPredLines> line_loaded{};
+        std::array<uint32_t, detail::kStaticNumPipeSobs> chain_synced{};
+        std::array<uint32_t, detail::kStaticNumPipeSobs> chain_uncond_waited{};
+      };
+      std::vector<ArcEngState> tpc_st(detail::kStaticNumTpcCores);
+      std::vector<ArcEngState> mme_st(detail::kStaticNumMmeCores);
+      const std::vector<detail::InlineSobWait> kEmptyWaits;
+      const std::array<uint16_t, detail::kStaticNumPipeSobs> kZeroWaited{};
+
+      auto append_code_blob = [](std::vector<uint8_t>& blob,
+                                 const std::vector<uint8_t>& prog,
+                                 const std::vector<AddrPatchTarget>& ap,
+                                 const std::vector<SrfPatchTarget>& sp,
+                                 std::vector<AddrPatchTarget>& out_ap,
+                                 std::vector<SrfPatchTarget>& out_sp) -> std::pair<uint32_t, uint16_t> {
+        if (prog.size() > detail::kStaticProgMaxBytes) {
+          throw std::runtime_error(
+              "ARC-Cond Static-CQ descriptor (" + std::to_string(prog.size()) +
+              " B) exceeds 8191B Gaudi2 hardware limit");
+        }
+        const size_t off = align_up(blob.size(), 64u);
+        blob.resize(off, 0u);
+        blob.insert(blob.end(), prog.begin(), prog.end());
+        for (auto p : ap) {
+          p.lo_word_off += off;
+          p.hi_word_off += off;
+          out_ap.push_back(p);
+        }
+        for (auto s : sp) {
+          s.val_word_off += off;
+          out_sp.push_back(s);
+        }
+        return {detail::checked_narrow_u32(off, "arc_cond_append_code_blob"),
+                static_cast<uint16_t>(prog.size())};
+      };
+
+      auto flush_tpc_uncond = [&](uint32_t cid) {
+        if (tpc_uncond_prog[cid].empty()) return;
+        auto [off, sz] = append_code_blob(
+            sub.tpc_code_cpu, tpc_uncond_prog[cid], tpc_uncond_ap[cid], tpc_uncond_sp[cid],
+            sub.addr_patches, sub.srf_patches);
+        ArcEcbEntry e{};
+        e.kind = ArcEcbEntry::Kind::StaticDesc;
+        e.addr_offset = off;
+        e.size = sz;
+        tpc_ecb[cid].push_back(e);
+        tpc_uncond_prog[cid].clear();
+        tpc_uncond_ap[cid].clear();
+        tpc_uncond_sp[cid].clear();
+      };
+
+      auto flush_mme_uncond = [&](uint32_t core) {
+        if (mme_uncond_prog[core].empty()) return;
+        std::vector<SrfPatchTarget> empty_sp;
+        auto [off, sz] = append_code_blob(
+            sub.mme_code_cpu, mme_uncond_prog[core], mme_uncond_ap[core], empty_sp,
+            sub.addr_patches, sub.srf_patches);
+        ArcEcbEntry e{};
+        e.kind = ArcEcbEntry::Kind::StaticDesc;
+        e.addr_offset = off;
+        e.size = sz;
+        mme_ecb[core].push_back(e);
+        mme_uncond_prog[core].clear();
+        mme_uncond_ap[core].clear();
+      };
+
+      // Epoch-invariant register hoisting into immutable seed shadows (TPC + MME).
+      // Only words identical across EVERY op on a core in this epoch are marked valid in
+      // `*_seed_shadow`; every varying word is emitted explicitly by each op so conditional
+      // skips can NEVER corrupt register state for any subsequent op!
+      {
+        constexpr size_t kTW = TpcRegShadow::kTensorWords;
+        constexpr size_t kSrfWord0 =
+            offsetof(gaudi2::block_tpc_non_tensor_descriptor, srf[0]) / 4u;
+        std::array<uint32_t, detail::kStaticNumTpcCores> core_op_cnt{};
+        std::array<std::array<std::array<uint8_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_st{};
+        std::array<std::array<std::array<uint32_t, kTW>, 16u>, detail::kStaticNumTpcCores> t_val{};
+        std::array<std::array<uint8_t, kSrfWord0>, detail::kStaticNumTpcCores> d_st{};
+        std::array<std::array<uint32_t, kSrfWord0>, detail::kStaticNumTpcCores> d_val{};
+        auto merge_word = [](uint8_t& st, uint32_t& sv, uint32_t v) noexcept {
+          if (st == 0u) {
+            st = 1u;
+            sv = v;
+          } else if (st == 1u && sv != v) {
+            st = 2u;
+          }
+        };
+        for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
+          if (ops[idx].is_mme) continue;
+          const auto& pre = ep_pre_tpc[idx - ep.op_begin];
+          for (const auto& cb : op_boxes[idx]) {
+            const uint32_t cid = cb.core_id;
+            core_op_cnt[cid] += 1u;
+            for (uint32_t t = 0u; t < ops[idx].tpc_tensors.size(); ++t) {
+              const auto* words = reinterpret_cast<const uint32_t*>(&pre.tensors[t]);
+              const bool patched = ops[idx].tpc_tensors[t].addr.is_patched();
+              for (size_t w = 0u; w < kTW; ++w) {
+                if (patched && w < 2u) {
+                  t_st[cid][t][w] = 2u;
+                } else {
+                  merge_word(t_st[cid][t][w], t_val[cid][t][w], words[w]);
+                }
+              }
+            }
+            gaudi2::block_tpc_non_tensor_descriptor desc = pre.desc;
+            desc.tid_base_dim_0.v = cb.tid_base[0];
+            desc.tid_size_dim_0.v = cb.tid_size[0];
+            desc.tid_base_dim_1.v = cb.tid_base[1];
+            desc.tid_size_dim_1.v = cb.tid_size[1];
+            desc.tid_base_dim_2.v = cb.tid_base[2];
+            desc.tid_size_dim_2.v = cb.tid_size[2];
+            desc.tid_base_dim_3.v = cb.tid_base[3];
+            desc.tid_size_dim_3.v = cb.tid_size[3];
+            desc.tid_base_dim_4.v = cb.tid_base[4];
+            desc.tid_size_dim_4.v = cb.tid_size[4];
+            const auto* dwords = reinterpret_cast<const uint32_t*>(&desc);
+            for (size_t w = 0u; w < kSrfWord0; ++w) {
+              merge_word(d_st[cid][w], d_val[cid][w], dwords[w]);
+            }
+          }
+        }
+        auto hoist_runs = [](std::vector<uint8_t>& prog, uint16_t base_off,
+                             const uint8_t* st, const uint32_t* val, size_t count,
+                             uint32_t* sh_val, bool* sh_valid) {
+          size_t i = 0u;
+          while (i < count) {
+            if (st[i] != 1u) {
+              ++i;
+              continue;
+            }
+            const size_t r0 = i;
+            while (i < count && st[i] == 1u) ++i;
+            const size_t rlen = i - r0;
+            if (rlen >= 4u || ((r0 == 0u || i == count) && rlen >= 2u)) {
+              emit_wregs_pred(prog, static_cast<uint16_t>(base_off + r0 * 4u),
+                              val + r0, rlen, /*pred=*/0u, /*first_eb=*/false);
+              for (size_t k = r0; k < i; ++k) {
+                sh_val[k] = val[k];
+                sh_valid[k] = true;
+              }
+            }
+          }
+        };
+        for (uint32_t cid = 0u; cid < detail::kStaticNumTpcCores; ++cid) {
+          if (core_op_cnt[cid] < 2u) continue;
+          tpc_uncond_prog[cid].reserve(2048u);
+          for (uint32_t t = 0u; t < 16u; ++t) {
+            const uint16_t base_off = static_cast<uint16_t>(
+                kTpcQmTensor0Off + t * sizeof(gaudi2::block_tpc_tensor));
+            hoist_runs(tpc_uncond_prog[cid], base_off, t_st[cid][t].data(), t_val[cid][t].data(),
+                       kTW, tpc_seed_shadow[cid].tensor_val[t].data(),
+                       tpc_seed_shadow[cid].tensor_valid[t].data());
+          }
+          hoist_runs(tpc_uncond_prog[cid], kTpcQmDescOff, d_st[cid].data(), d_val[cid].data(),
+                     kSrfWord0, tpc_seed_shadow[cid].desc_val.data(),
+                     tpc_seed_shadow[cid].desc_valid.data());
+        }
+
+        // MME epoch-invariant seed: write complete 182-DWORD seed from first MME op
+        // unconditionally (Pitfall #36), then keep ONLY words invariant across ALL MME
+        // activations in this epoch marked valid in `mme_seed_shadow`.
+        size_t first_mme_idx = ep.op_end;
+        std::array<std::array<uint8_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_st{};
+        std::array<std::array<uint32_t, Gaudi2MmeDesc::kNumDwords>, detail::kStaticNumMmeCores> m_val{};
+        for (size_t idx = ep.op_begin; idx < ep.op_end; ++idx) {
+          if (!ops[idx].is_mme || ops[idx].mme_acts.empty()) continue;
+          if (first_mme_idx == ep.op_end) first_mme_idx = idx;
+          const auto& mop = ops[idx];
+          const int16_t sob_slot_i = arc_plan.op_sob_slot[idx - ep.op_begin];
+          for (size_t a = 0u; a < mop.mme_acts.size(); ++a) {
+            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+              const Gaudi2MmeDesc prep = prepare_static_mme_desc(
+                  mop.mme_acts[a].mme[core], wa_sob_addr,
+                  ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
+                  sob_slot_i, mop.predicate.is_grouped());
+              for (size_t w = 0u; w < Gaudi2MmeDesc::kNumDwords; ++w) {
+                const bool patched_w =
+                    (w < 8u &&
+                     ((w >= 2u && w < 4u && mop.gemm_params.addr_c.is_patched()) ||
+                      (w >= 4u && w < 6u && mop.gemm_params.addr_a.is_patched()) ||
+                      (w >= 6u && w < 8u && mop.gemm_params.addr_b.is_patched())));
+                if (patched_w) {
+                  m_st[core][w] = 2u;
+                } else {
+                  merge_word(m_st[core][w], m_val[core][w], prep.words[w]);
+                }
+              }
+            }
+          }
+        }
+        if (first_mme_idx < ep.op_end) {
+          const auto& mop = ops[first_mme_idx];
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            const Gaudi2MmeDesc& raw = mop.mme_acts[0].mme[core];
+            const Gaudi2MmeDesc seed = prepare_static_mme_desc(
+                raw, wa_sob_addr, /*pipe_sobs=*/nullptr, /*signal_sob_slot=*/-1, /*is_grouped=*/true);
+            mme_uncond_prog[core].reserve(1024u);
+            emit_static_mme_desc(mme_uncond_prog[core], /*addr_patches=*/nullptr, mop, raw, seed,
+                                 /*wreg_pred=*/0u, /*emit_patches=*/false, &mme_seed_shadow[core]);
+            for (size_t w = 0u; w < Gaudi2MmeDesc::kNumDwords; ++w) {
+              if (m_st[core][w] == 1u && m_val[core][w] == seed.words[w]) {
+                mme_seed_shadow[core].val[w] = seed.words[w];
+                mme_seed_shadow[core].valid[w] = true;
+              } else {
+                mme_seed_shadow[core].valid[w] = false;
+              }
+            }
+          }
+        }
+      }
+
+      // Per-engine lazy DCCM pred_cache burst loader + logical-clock sob_exp sync.
+      auto sob_lbu_of = [&](uint32_t c) -> uint32_t {
+        return sob_mmio_to_arc_lbu(ep_pipe_sync->pipe_sobs.mmio_addr(c));
+      };
+
+      auto sync_chain_exp = [&](std::vector<ArcEcbEntry>& ecb, ArcEngState& st,
+                                uint32_t c, uint32_t upto_count) {
+        if (st.chain_synced[c] >= upto_count) return;
+        for (uint32_t idx = st.chain_synced[c]; idx < upto_count; ++idx) {
+          const auto& [pword, delta] = arc_plan.chain_prods[c][idx];
+          ArcEcbEntry cd{};
+          cd.kind = ArcEcbEntry::Kind::CondDesc;
+          cd.size = 0u;
+          cd.pred_word_idx = pword;
+          cd.has_sob_inc = true;
+          cd.sob_slot = static_cast<uint8_t>(c);
+          cd.sob_inc = delta;
+          ecb.push_back(cd);
+        }
+        st.chain_synced[c] = upto_count;
+      };
+
+      auto ensure_lines_loaded = [&](std::vector<ArcEcbEntry>& ecb, ArcEngState& st,
+                                     auto&& flush_fn, size_t cur_unit) {
+        // Collect all unloaded predicate lines whose writer (if any) has already been emitted.
+        std::vector<uint32_t> ready;
+        std::vector<std::pair<uint32_t, uint32_t>> writer_waits;  // (chain, prod_count)
+        for (size_t l = 0u; l < arc_plan.unique_lines.size(); ++l) {
+          if (st.line_loaded[l]) continue;
+          const uint32_t wu = arc_plan.line_last_writer_u[l];
+          if (wu != UINT32_MAX && wu >= cur_unit) continue;
+          ready.push_back(static_cast<uint32_t>(l));
+          if (wu != UINT32_MAX) {
+            const int16_t wc = arc_plan.units[wu].chain;
+            if (wc >= 0) {
+              const uint32_t cnt = arc_plan.units[wu].prod_idx + 1u;
+              bool found = false;
+              for (auto& [c, mcnt] : writer_waits) {
+                if (c == static_cast<uint32_t>(wc)) {
+                  mcnt = std::max(mcnt, cnt);
+                  found = true;
+                  break;
+                }
+              }
+              if (!found) writer_waits.push_back({static_cast<uint32_t>(wc), cnt});
+            }
+          }
+        }
+        if (ready.empty()) return;
+
+        flush_fn();
+        // Wait for any in-epoch predicate-line writers before DMAing lines into DCCM.
+        for (const auto& [c, cnt] : writer_waits) {
+          if (st.chain_uncond_waited[c] >= cnt) continue;
+          if (!st.sobs_reset) {
+            // Pre-reset: all writers before first LOAD_PRED are guaranteed unconditional.
+            uint32_t static_sum = 0u;
+            for (uint32_t p = 0u; p < cnt; ++p) {
+              static_sum += arc_plan.chain_prods[c][p].second;
+            }
+            ArcEcbEntry ws{};
+            ws.kind = ArcEcbEntry::Kind::WaitSob;
+            ws.use_exp = false;
+            ws.wait_target = static_cast<uint16_t>(static_sum);
+            ws.sob_lbu_addr = sob_lbu_of(c);
+            ecb.push_back(ws);
+          } else {
+            sync_chain_exp(ecb, st, c, cnt);
+            ArcEcbEntry ws{};
+            ws.kind = ArcEcbEntry::Kind::WaitSob;
+            ws.use_exp = true;
+            ws.cond_gate = false;
+            ws.sob_slot = static_cast<uint8_t>(c);
+            ws.sob_lbu_addr = sob_lbu_of(c);
+            ecb.push_back(ws);
+          }
+          st.chain_uncond_waited[c] = std::max(st.chain_uncond_waited[c], cnt);
+        }
+
+        // Coalesce ready lines into minimal contiguous 256B SRAM bursts (1 DMA per run).
+        for (size_t ri = 0u; ri < ready.size(); ) {
+          const uint32_t l0 = ready[ri];
+          size_t rj = ri + 1u;
+          while (rj < ready.size() &&
+                 ready[rj] == ready[rj - 1u] + 1u &&
+                 arc_plan.unique_lines[ready[rj]] ==
+                     arc_plan.unique_lines[ready[rj - 1u]] + detail::kPredicateLineBytes) {
+            ++rj;
+          }
+          const uint32_t n_lines = static_cast<uint32_t>(rj - ri);
+          ArcEcbEntry lp{};
+          lp.kind = ArcEcbEntry::Kind::LoadPred;
+          lp.reset_sobs = !st.sobs_reset;
+          lp.num_lines = static_cast<uint8_t>(n_lines);
+          lp.dst_line_slot = static_cast<uint8_t>(l0);
+          lp.addr_offset = arc_plan.unique_lines[l0];
+          ecb.push_back(lp);
+          if (!st.sobs_reset) {
+            st.sobs_reset = true;
+            st.chain_synced.fill(0u);
+          }
+          for (size_t k = ri; k < rj; ++k) st.line_loaded[ready[k]] = true;
+          ri = rj;
+        }
+      };
+
+      // Emit dynamic/static waits for all chains reachable by unit `u_idx` on one engine.
+      auto emit_unit_waits = [&](std::vector<ArcEcbEntry>& ecb, ArcEngState& st,
+                                 auto&& flush_fn, size_t u_idx) {
+        const auto& u = arc_plan.units[u_idx];
+        const uint64_t* rbits = arc_plan.unit_reach.data() + u_idx * arc_plan.reach_words;
+        std::vector<std::pair<uint32_t, uint32_t>> need_waits;  // (chain, prod_count)
+        for (uint32_t c = 0u; c < arc_plan.num_chains; ++c) {
+          uint32_t max_cnt = 0u;
+          const auto& punits = arc_plan.chain_prod_units[c];
+          for (size_t pi = punits.size(); pi-- > 0u;) {
+            const uint32_t pu = punits[pi];
+            if (((rbits[pu >> 6] >> (pu & 63u)) & 1ull) != 0ull) {
+              max_cnt = static_cast<uint32_t>(pi + 1u);
+              break;
+            }
+          }
+          if (max_cnt > 0u && max_cnt > st.chain_uncond_waited[c]) {
+            need_waits.push_back({c, max_cnt});
+          }
+        }
+        if (need_waits.empty()) return;
+
+        flush_fn();
+        ensure_lines_loaded(ecb, st, flush_fn, u_idx);
+        for (const auto& [c, cnt] : need_waits) {
+          if (st.chain_uncond_waited[c] >= cnt) continue;
+          if (!st.sobs_reset) {
+            // Only possible if no predicate lines are ready yet -> all producers up to cnt are uncond.
+            uint32_t static_sum = 0u;
+            for (uint32_t p = 0u; p < cnt; ++p) {
+              static_sum += arc_plan.chain_prods[c][p].second;
+            }
+            ArcEcbEntry ws{};
+            ws.kind = ArcEcbEntry::Kind::WaitSob;
+            ws.use_exp = false;
+            ws.wait_target = static_cast<uint16_t>(static_sum);
+            ws.sob_lbu_addr = sob_lbu_of(c);
+            ecb.push_back(ws);
+          } else {
+            sync_chain_exp(ecb, st, c, cnt);
+            ArcEcbEntry ws{};
+            ws.kind = ArcEcbEntry::Kind::WaitSob;
+            ws.use_exp = true;
+            ws.cond_gate = u.is_cond;
+            ws.pred_word_idx = u.eff_pred_word;
+            ws.sob_slot = static_cast<uint8_t>(c);
+            ws.sob_lbu_addr = sob_lbu_of(c);
+            ecb.push_back(ws);
+          }
+          if (!u.is_cond) {
+            st.chain_uncond_waited[c] = std::max(st.chain_uncond_waited[c], cnt);
+          }
+        }
+      };
+
+      for (size_t u_idx = 0u; u_idx < arc_plan.units.size(); ++u_idx) {
+        const auto& u = arc_plan.units[u_idx];
+        const size_t first_gi = ep.op_begin + u.op_begin;
+        const bool is_mme_unit = ops[first_gi].is_mme;
+
+        if (!is_mme_unit) {
+          if (!u.is_cond) {
+            const auto& op = ops[first_gi];
+            const auto& boxes = op_boxes[first_gi];
+            const PrebuiltStaticTpcDescs& pre_tpc = ep_pre_tpc[u.op_begin];
+            for (const auto& cb : boxes) {
+              const uint32_t cid = cb.core_id;
+              emit_unit_waits(tpc_ecb[cid], tpc_st[cid], [&]() { flush_tpc_uncond(cid); }, u_idx);
+              std::vector<uint8_t> op_prog;
+              std::vector<AddrPatchTarget> op_ap;
+              std::vector<SrfPatchTarget> op_sp;
+              TpcRegShadow local_sh = tpc_seed_shadow[cid];
+              build_static_tpc_qman(
+                  op_prog, op_ap, op_sp, op, pre_tpc, cb, wa_sob_addr,
+                  /*need_pred_load=*/false, tpc_has_op[cid],
+                  /*need_invalidate_caches=*/op.tpc_params.invalidate_caches,
+                  tpc_prev_drained[cid],
+                  ep_pipe_sync ? &ep_pipe_sync->tpc_mons[cid] : nullptr,
+                  ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
+                  kEmptyWaits, kZeroWaited, u.chain,
+                  /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
+                  /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+              if (!tpc_uncond_prog[cid].empty() &&
+                  tpc_uncond_prog[cid].size() + op_prog.size() > detail::kStaticChunkFlushBytes) {
+                flush_tpc_uncond(cid);
+              }
+              const size_t base_off = tpc_uncond_prog[cid].size();
+              tpc_uncond_prog[cid].insert(tpc_uncond_prog[cid].end(), op_prog.begin(), op_prog.end());
+              for (auto p : op_ap) {
+                p.lo_word_off += base_off;
+                p.hi_word_off += base_off;
+                tpc_uncond_ap[cid].push_back(p);
+              }
+              for (auto s : op_sp) {
+                s.val_word_off += base_off;
+                tpc_uncond_sp[cid].push_back(s);
+              }
+              tpc_has_op[cid] = true;
+              tpc_prev_drained[cid] = (u.chain >= 0);
+            }
+            sub.has_tpc = true;
+            sub.num_tpc_ops += 1u;
+            detail::record_tpc_hbm_work(
+                op.tpc_tensors, sram_base, sram_size, sub.work, &sub.patched_work);
+          } else {
+            // Conditional TPC unit (singleton or contiguous mutex group).
+            std::array<bool, detail::kStaticNumTpcCores> unit_core_waited{};
+            for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
+              const size_t gi = ep.op_begin + rel;
+              const auto& op = ops[gi];
+              const auto& boxes = op_boxes[gi];
+              const PrebuiltStaticTpcDescs& pre_tpc = ep_pre_tpc[rel];
+              const uint16_t pred_w = arc_plan.op_pred_word[rel];
+              for (const auto& cb : boxes) {
+                const uint32_t cid = cb.core_id;
+                flush_tpc_uncond(cid);
+                ensure_lines_loaded(tpc_ecb[cid], tpc_st[cid], [&]() { flush_tpc_uncond(cid); }, u_idx);
+                if (!unit_core_waited[cid]) {
+                  emit_unit_waits(tpc_ecb[cid], tpc_st[cid], [&]() { flush_tpc_uncond(cid); }, u_idx);
+                  unit_core_waited[cid] = true;
+                }
+                std::vector<uint8_t> cond_prog;
+                std::vector<AddrPatchTarget> cond_ap;
+                std::vector<SrfPatchTarget> cond_sp;
+                TpcRegShadow local_sh = tpc_seed_shadow[cid];
+                build_static_tpc_qman(
+                    cond_prog, cond_ap, cond_sp, op, pre_tpc, cb, wa_sob_addr,
+                    /*need_pred_load=*/false, /*has_prior_on_core=*/true,
+                    /*need_invalidate_caches=*/op.tpc_params.invalidate_caches,
+                    /*prev_drained_on_core=*/false,
+                    ep_pipe_sync ? &ep_pipe_sync->tpc_mons[cid] : nullptr,
+                    ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
+                    kEmptyWaits, kZeroWaited, u.chain,
+                    /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
+                    /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+                auto [off, sz] = append_code_blob(
+                    sub.tpc_code_cpu, cond_prog, cond_ap, cond_sp,
+                    sub.addr_patches, sub.srf_patches);
+                ArcEcbEntry cd{};
+                cd.kind = ArcEcbEntry::Kind::CondDesc;
+                cd.addr_offset = off;
+                cd.size = sz;
+                cd.pred_word_idx = pred_w;
+                if (!u.is_grouped && u.chain >= 0 && tpc_st[cid].sobs_reset &&
+                    tpc_st[cid].chain_synced[static_cast<size_t>(u.chain)] == u.prod_idx) {
+                  cd.has_sob_inc = true;
+                  cd.sob_slot = static_cast<uint8_t>(u.chain);
+                  cd.sob_inc = u.delta;
+                  tpc_st[cid].chain_synced[static_cast<size_t>(u.chain)] = u.prod_idx + 1u;
+                }
+                tpc_ecb[cid].push_back(cd);
+                tpc_has_op[cid] = true;
+                tpc_prev_drained[cid] = false;
+              }
+              sub.has_tpc = true;
+              sub.num_tpc_ops += 1u;
+              sub.work.unknown_hbm_ops += 1u;
+            }
+          }
+        } else {
+          // MME unit in ARC-conditional V2 mode.
+          if (!u.is_cond) {
+            const auto& op = ops[first_gi];
+            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+              emit_unit_waits(mme_ecb[core], mme_st[core], [&]() { flush_mme_uncond(core); }, u_idx);
+            }
+            for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
+              const bool is_first_act = (a == 0u);
+              const bool is_last_act = (a + 1u == op.mme_acts.size());
+              for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+                std::vector<uint8_t> op_prog;
+                std::vector<AddrPatchTarget> op_ap;
+                MmeRegShadow local_sh = mme_seed_shadow[core];
+                build_static_mme_act_qman(
+                    op_prog, op_ap, op, op.mme_acts[a].mme[core], wa_sob_addr,
+                    /*need_pred_load=*/false,
+                    ep_pipe_sync ? &ep_pipe_sync->mme_mons[core] : nullptr,
+                    ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
+                    nullptr, kZeroWaited,
+                    u.chain, is_last_act,
+                    /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
+                    /*wreg_uncond=*/true, &local_sh, /*force_qman_pred0=*/true);
+                if (!mme_uncond_prog[core].empty() &&
+                    mme_uncond_prog[core].size() + op_prog.size() > detail::kStaticChunkFlushBytes) {
+                  flush_mme_uncond(core);
+                }
+                const size_t base_off = mme_uncond_prog[core].size();
+                mme_uncond_prog[core].insert(mme_uncond_prog[core].end(), op_prog.begin(), op_prog.end());
+                for (auto p : op_ap) {
+                  p.lo_word_off += base_off;
+                  p.hi_word_off += base_off;
+                  mme_uncond_ap[core].push_back(p);
+                }
+              }
+              sub.has_mme = true;
+              sub.num_mme_ops += 1u;
+              if (is_first_act) record_mme_work_for_op(first_gi);
+            }
+          } else {
+            // Conditional MME unit (singleton or contiguous mutex group).
+            for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+              flush_mme_uncond(core);
+              ensure_lines_loaded(mme_ecb[core], mme_st[core], [&]() { flush_mme_uncond(core); }, u_idx);
+              emit_unit_waits(mme_ecb[core], mme_st[core], [&]() { flush_mme_uncond(core); }, u_idx);
+            }
+            for (size_t rel = u.op_begin; rel < u.op_end; ++rel) {
+              const size_t gi = ep.op_begin + rel;
+              const auto& op = ops[gi];
+              const uint16_t pred_w = arc_plan.op_pred_word[rel];
+              for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+                std::vector<uint8_t> cond_prog;
+                std::vector<AddrPatchTarget> cond_ap;
+                std::vector<SrfPatchTarget> empty_sp;
+                MmeRegShadow local_sh = mme_seed_shadow[core];
+                for (size_t a = 0u; a < op.mme_acts.size(); ++a) {
+                  const bool is_last_act = (a + 1u == op.mme_acts.size());
+                  std::vector<uint8_t> act_prog;
+                  std::vector<AddrPatchTarget> act_ap;
+                  MmeRegShadow try_sh = local_sh;
+                  build_static_mme_act_qman(
+                      act_prog, act_ap, op, op.mme_acts[a].mme[core], wa_sob_addr,
+                      /*need_pred_load=*/false,
+                      ep_pipe_sync ? &ep_pipe_sync->mme_mons[core] : nullptr,
+                      ep_pipe_sync ? &ep_pipe_sync->pipe_sobs : nullptr,
+                      nullptr, kZeroWaited,
+                      u.chain, is_last_act,
+                      /*emit_comp_signal=*/false, /*comp_pred_id=*/0u,
+                      /*wreg_uncond=*/true, &try_sh, /*force_qman_pred0=*/true);
+                  if (!cond_prog.empty() &&
+                      cond_prog.size() + act_prog.size() > detail::kStaticProgMaxBytes) {
+                    auto [off, sz] = append_code_blob(
+                        sub.mme_code_cpu, cond_prog, cond_ap, empty_sp,
+                        sub.addr_patches, sub.srf_patches);
+                    ArcEcbEntry cd{};
+                    cd.kind = ArcEcbEntry::Kind::CondDesc;
+                    cd.addr_offset = off;
+                    cd.size = sz;
+                    cd.pred_word_idx = pred_w;
+                    mme_ecb[core].push_back(cd);
+                    cond_prog.clear();
+                    cond_ap.clear();
+                  }
+                  const size_t base_off = cond_prog.size();
+                  cond_prog.insert(cond_prog.end(), act_prog.begin(), act_prog.end());
+                  for (auto p : act_ap) {
+                    p.lo_word_off += base_off;
+                    p.hi_word_off += base_off;
+                    cond_ap.push_back(p);
+                  }
+                  local_sh = try_sh;
+                }
+                if (!cond_prog.empty()) {
+                  auto [off, sz] = append_code_blob(
+                      sub.mme_code_cpu, cond_prog, cond_ap, empty_sp,
+                      sub.addr_patches, sub.srf_patches);
+                  ArcEcbEntry cd{};
+                  cd.kind = ArcEcbEntry::Kind::CondDesc;
+                  cd.addr_offset = off;
+                  cd.size = sz;
+                  cd.pred_word_idx = pred_w;
+                  if (!u.is_grouped && u.chain >= 0 && mme_st[core].sobs_reset &&
+                      mme_st[core].chain_synced[static_cast<size_t>(u.chain)] == u.prod_idx) {
+                    cd.has_sob_inc = true;
+                    cd.sob_slot = static_cast<uint8_t>(u.chain);
+                    cd.sob_inc = u.delta;
+                    mme_st[core].chain_synced[static_cast<size_t>(u.chain)] = u.prod_idx + 1u;
+                  }
+                  mme_ecb[core].push_back(cd);
+                }
+              }
+              sub.has_mme = true;
+              sub.num_mme_ops += op.mme_acts.size();
+              record_mme_work_for_op(gi);
+            }
+          }
+        }
+      }
+
+      if (sub.has_tpc || sub.has_mme) {
+        StaticPredChunk ch{};
+        ch.has_tpc = sub.has_tpc;
+        ch.has_mme = sub.has_mme;
+        // Shared 24-byte unconditional epilogue (done_sob += 1 + NOP(swtc=1)): zero
+        // LOAD_AND_EXE predicate restore needed because QMAN pred regs were never touched!
+        auto build_epilogue = [&]() {
+          std::vector<uint8_t> ep_prog;
+          emit_msg_long(ep_prog, seg_done_sob_mmio, kGaudi2SobAdd1,
+                        /*pred=*/0u, /*eb=*/true, /*mb=*/true);
+          emit_nop(ep_prog, /*swtc=*/true, /*mb=*/true, /*eb=*/true);
+          return ep_prog;
+        };
+        const std::vector<uint8_t> ep_prog = build_epilogue();
+        const std::vector<AddrPatchTarget> empty_ap;
+        const std::vector<SrfPatchTarget> empty_sp;
+
+        if (sub.has_tpc) {
+          for (uint32_t cid = 0u; cid < detail::kStaticNumTpcCores; ++cid) {
+            flush_tpc_uncond(cid);
+          }
+          auto [ep_off, ep_sz] = append_code_blob(
+              sub.tpc_code_cpu, ep_prog, empty_ap, empty_sp, sub.addr_patches, sub.srf_patches);
+          for (uint32_t cid = 0u; cid < detail::kStaticNumTpcCores; ++cid) {
+            ArcEcbEntry ep_e{};
+            ep_e.kind = ArcEcbEntry::Kind::StaticDesc;
+            ep_e.addr_offset = ep_off;
+            ep_e.size = ep_sz;
+            tpc_ecb[cid].push_back(ep_e);
+          }
+          pack_per_engine_static_ecb(
+              tpc_ecb, ch.tpc_meta_cpu, ch.tpc_single_static_chunk, ch.tpc_stat_eng_offset_chunks);
+        }
+        if (sub.has_mme) {
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            flush_mme_uncond(core);
+          }
+          auto [ep_off, ep_sz] = append_code_blob(
+              sub.mme_code_cpu, ep_prog, empty_ap, empty_sp, sub.addr_patches, sub.srf_patches);
+          for (uint32_t core = 0u; core < detail::kStaticNumMmeCores; ++core) {
+            ArcEcbEntry ep_e{};
+            ep_e.kind = ArcEcbEntry::Kind::StaticDesc;
+            ep_e.addr_offset = ep_off;
+            ep_e.size = ep_sz;
+            mme_ecb[core].push_back(ep_e);
+          }
+          pack_per_engine_static_ecb(
+              mme_ecb, ch.mme_meta_cpu, ch.mme_single_static_chunk, ch.mme_stat_eng_offset_chunks);
+        }
+        sub.chunks.push_back(std::move(ch));
+      }
+    } else {
     tpc_drafts.emplace_back();
     mme_drafts.emplace_back();
     std::array<bool, detail::kStaticNumTpcCores> tpc_pred_loaded{};
@@ -1899,8 +3231,6 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
     // Hardware QMAN registers, predicates, and engine execution persist seamlessly across
     // back-to-back Static-CQ chunks of the SAME epoch (Pitfall #24 zero-pred restore runs
     // ONCE on the final chunk of each active group).
-    bool epoch_tpc_used_pred = false;
-    bool epoch_mme_used_pred = false;
     auto start_next_tpc_chunk = [&]() {
       if (!tpc_drafts.back().has_ops) return;
       tpc_drafts.emplace_back();
@@ -2082,8 +3412,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
       }
     }
 
-    StaticPredSubSeg sub{};
-    sub.num_pipe_sobs_used = ep.num_pipe_sobs_used;
+    // End of stock QMAN-predicated epoch path (opened in `else {` above).
 
     for (size_t i = ep.op_begin; i < ep.op_end; ++i) {
       const auto& op = ops[i];
@@ -2328,86 +3657,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           sub.has_mme = true;
           sub.num_mme_ops += 1u;
           if (is_first_act) {
-            MmeOpRec tmp_rec{};
-            populate_mme_work_fields(tmp_rec, op.gemm_params);
-            if (op.predicate.active()) {
-              if (tmp_rec.flops_valid) {
-                sub.work.predicated_unknown_mme_ops += 1u;
-                sub.work.predicated_max_bf16_flops += tmp_rec.bf16_flops;
-                sub.work.predicated_max_fp16_flops += tmp_rec.fp16_flops;
-                sub.work.predicated_max_fp8_flops += tmp_rec.fp8_flops;
-              } else {
-                sub.work.unknown_dtype_mme_ops += 1u;
-              }
-              sub.work.unknown_hbm_ops += 1u;
-              // Predicate line can be safely snapshotted at end of this epoch iff no op
-              // in [i, ep.op_end) (including self-write by op i) overwrites it.
-              const detail::Interval pl_iv = detail::Interval::make(
-                  op.predicate.line, detail::kPredicateLineBytes);
-              bool overwritten = false;
-              for (size_t j = i; j < ep.op_end && !overwritten; ++j) {
-                for (const auto& wiv : ops[j].writes) {
-                  if (wiv.overlaps_same_domain(pl_iv)) {
-                    overwritten = true;
-                    break;
-                  }
-                }
-              }
-              if (!overwritten && tmp_rec.flops_valid) {
-                sub.pred_mme_ops.push_back(PredMmeWorkRec{
-                    op.predicate.line,
-                    op.predicate.pred_id,
-                    UINT32_MAX,
-                    0u,
-                    tmp_rec.bf16_flops,
-                    tmp_rec.fp16_flops,
-                    tmp_rec.fp8_flops,
-                    op.gemm_params.addr_a,
-                    op.gemm_params.addr_b,
-                    op.gemm_params.addr_c,
-                    tmp_rec.a_bytes,
-                    tmp_rec.b_bytes,
-                    tmp_rec.c_bytes,
-                    tmp_rec.hbm_valid});
-              }
-            } else {
-              if (tmp_rec.flops_valid) {
-                sub.work.known_mme_ops += 1u;
-                sub.work.bf16_flops += tmp_rec.bf16_flops;
-                sub.work.fp16_flops += tmp_rec.fp16_flops;
-                sub.work.fp8_flops += tmp_rec.fp8_flops;
-              } else {
-                sub.work.unknown_dtype_mme_ops += 1u;
-              }
-              if (tmp_rec.hbm_valid) {
-                auto add_sp_mme = [&](const AddrRef& ref, uint64_t nbytes) -> bool {
-                  uint64_t sum = 0ull;
-                  if (ref.is_patched()) {
-                    if (!detail::checked_add_u64_val(sub.work.mme_hbm_bytes, nbytes, sum)) {
-                      sub.work.unknown_hbm_ops += 1u;
-                      return false;
-                    }
-                    sub.work.mme_hbm_bytes = sum;
-                    sub.patched_work.flat_terms.push_back(detail::PatchedHbmTerm{
-                        ref.patch_id, ref.patch_offset, nbytes, detail::HbmEngine::Mme, false});
-                  } else if (!detail::is_sram_ref(ref, sram_base, sram_size)) {
-                    if (!detail::checked_add_u64_val(sub.work.mme_hbm_bytes, nbytes, sum)) {
-                      sub.work.unknown_hbm_ops += 1u;
-                      return false;
-                    }
-                    sub.work.mme_hbm_bytes = sum;
-                  }
-                  return true;
-                };
-                if (add_sp_mme(op.gemm_params.addr_a, tmp_rec.a_bytes) &&
-                    add_sp_mme(op.gemm_params.addr_b, tmp_rec.b_bytes) &&
-                    add_sp_mme(op.gemm_params.addr_c, tmp_rec.c_bytes)) {
-                  sub.work.known_hbm_ops += 1u;
-                }
-              } else {
-                sub.work.unknown_hbm_ops += 1u;
-              }
-            }
+            record_mme_work_for_op(i);
           }
         }
       }
@@ -2437,6 +3687,7 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
         }
       }
     }
+    }  // end if (epoch_use_arc_cond) else
 
     if (!sub.has_tpc && !sub.has_mme) continue;
 
@@ -2497,9 +3748,6 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
 
     // Identify final active chunk for each group independently so done_sob is signaled ONCE
     // per epoch and TPC chunk boundaries never artificially fragment MME ECBs (or vice versa).
-    const size_t n_tpc_c = sub.has_tpc ? tpc_drafts.size() : 0u;
-    const size_t n_mme_c = sub.has_mme ? mme_drafts.size() : 0u;
-    const size_t n_zip = std::max(n_tpc_c, n_mme_c);
     if (sub.has_tpc) {
       sub.expected_signals =
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumTpcCores);
@@ -2509,33 +3757,38 @@ StaticPredSegment pack_static_pred_ops(const Device& dev,
           static_cast<uint16_t>(sub.expected_signals + detail::kStaticNumMmeCores);
     }
 
-    sub.chunks.reserve(n_zip);
-    for (size_t c = 0u; c < n_zip; ++c) {
-      const bool ch_tpc = (c < n_tpc_c && tpc_drafts[c].has_ops);
-      const bool ch_mme = (c < n_mme_c && mme_drafts[c].has_ops);
-      if (!ch_tpc && !ch_mme) continue;
-      StaticPredChunk ch{};
-      ch.has_tpc = ch_tpc;
-      ch.has_mme = ch_mme;
-      if (ch_tpc) {
-        const bool is_last_tpc = (c + 1u == n_tpc_c);
-        append_static_group_chunk_into_blob(
-            tpc_drafts[c].progs, tpc_drafts[c].addr_patches, tpc_drafts[c].srf_patches,
-            seg_done_sob_mmio, zero_pred_va,
-            /*restore_predicates=*/(is_last_tpc && epoch_tpc_used_pred),
-            /*emit_done_signal=*/is_last_tpc,
-            sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
+    if (!epoch_use_arc_cond) {
+      const size_t n_tpc_c = sub.has_tpc ? tpc_drafts.size() : 0u;
+      const size_t n_mme_c = sub.has_mme ? mme_drafts.size() : 0u;
+      const size_t n_zip = std::max(n_tpc_c, n_mme_c);
+      sub.chunks.reserve(n_zip);
+      for (size_t c = 0u; c < n_zip; ++c) {
+        const bool ch_tpc = (c < n_tpc_c && tpc_drafts[c].has_ops);
+        const bool ch_mme = (c < n_mme_c && mme_drafts[c].has_ops);
+        if (!ch_tpc && !ch_mme) continue;
+        StaticPredChunk ch{};
+        ch.has_tpc = ch_tpc;
+        ch.has_mme = ch_mme;
+        if (ch_tpc) {
+          const bool is_last_tpc = (c + 1u == n_tpc_c);
+          append_static_group_chunk_into_blob(
+              tpc_drafts[c].progs, tpc_drafts[c].addr_patches, tpc_drafts[c].srf_patches,
+              seg_done_sob_mmio, zero_pred_va,
+              /*restore_predicates=*/(is_last_tpc && epoch_tpc_used_pred),
+              /*emit_done_signal=*/is_last_tpc,
+              sub.tpc_code_cpu, ch.tpc_meta_cpu, sub.addr_patches, sub.srf_patches);
+        }
+        if (ch_mme) {
+          const bool is_last_mme = (c + 1u == n_mme_c);
+          append_static_group_chunk_into_blob(
+              mme_drafts[c].progs, mme_drafts[c].addr_patches, mme_drafts[c].srf_patches,
+              seg_done_sob_mmio, zero_pred_va,
+              /*restore_predicates=*/(is_last_mme && epoch_mme_used_pred),
+              /*emit_done_signal=*/is_last_mme,
+              sub.mme_code_cpu, ch.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
+        }
+        sub.chunks.push_back(std::move(ch));
       }
-      if (ch_mme) {
-        const bool is_last_mme = (c + 1u == n_mme_c);
-        append_static_group_chunk_into_blob(
-            mme_drafts[c].progs, mme_drafts[c].addr_patches, mme_drafts[c].srf_patches,
-            seg_done_sob_mmio, zero_pred_va,
-            /*restore_predicates=*/(is_last_mme && epoch_mme_used_pred),
-            /*emit_done_signal=*/is_last_mme,
-            sub.mme_code_cpu, ch.mme_meta_cpu, sub.addr_patches, sub.srf_patches);
-      }
-      sub.chunks.push_back(std::move(ch));
     }
 
     if (sub.has_tpc) {

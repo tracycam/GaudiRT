@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -686,6 +687,54 @@ HostBuffer& Device::Impl::get_dma_stage(const Device& dev) const {
 // -----------------------------------------------------------------------------
 Device::Device(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
+namespace {
+
+bool verify_arc_cond_fw_file(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  uint32_t hbm_off = 0u;
+  ifs.seekg(0x20, std::ios::beg);
+  ifs.read(reinterpret_cast<char*>(&hbm_off), sizeof(hbm_off));
+  if (!ifs || hbm_off != 0x802Cu) return false;
+  struct CapRecord {
+    char magic[8];
+    uint32_t version;
+    uint32_t flags;
+  } cap{};
+  static_assert(sizeof(CapRecord) == 16u, "Unexpected CapRecord size");
+  ifs.seekg(static_cast<std::streamoff>(hbm_off) + 0x5FF0, std::ios::beg);
+  ifs.read(reinterpret_cast<char*>(&cap), sizeof(cap));
+  if (!ifs) return false;
+  return std::memcmp(cap.magic, "GRT_ARC1", 8) == 0 &&
+         cap.version == 2u &&
+         (cap.flags & 0x7u) == 0x7u;
+}
+
+bool detect_arc_cond_dispatch_fw() {
+  const char* override_env = std::getenv("GAUDIRT_ARC_COND");
+  const bool explicit_disable =
+      (override_env != nullptr && std::strcmp(override_env, "0") == 0);
+  const char* req_env = std::getenv("GAUDIRT_REQUIRE_ARC_COND");
+  const bool required = (req_env != nullptr && std::strcmp(req_env, "1") == 0);
+
+  const char* bin_dir = std::getenv("HABANA_SCAL_BIN_PATH");
+  const std::string dir = (bin_dir != nullptr && bin_dir[0] != '\0')
+                              ? std::string(bin_dir)
+                              : std::string("/opt/habanalabs/engines_fw");
+  const bool supported =
+      verify_arc_cond_fw_file(dir + "/eng_tpc_cmpt.bin") &&
+      verify_arc_cond_fw_file(dir + "/eng_mme_cmpt.bin");
+
+  if (required && (!supported || explicit_disable)) {
+    throw std::runtime_error(
+        "GAUDIRT_REQUIRE_ARC_COND=1 set, but Engine ARC firmware in '" + dir +
+        "' does not provide GRT_ARC1 v2 conditional dispatch (or GAUDIRT_ARC_COND=0)");
+  }
+  return supported && !explicit_disable;
+}
+
+}  // namespace
+
 std::unique_ptr<Device> Device::open(uint32_t module_id) {
   static std::atomic<uint64_t> g_next_device_uid{1};
   auto impl = std::make_unique<Impl>();
@@ -768,6 +817,7 @@ std::unique_ptr<Device> Device::open(uint32_t module_id) {
   impl->code_dedup =
       std::make_shared<detail::TpcCodeDedupTable<TpcCodeAlloc>>();
   impl->props.tpc_mask = hw_ip.tpc_enabled_mask_ext;
+  impl->props.arc_cond_dispatch = detect_arc_cond_dispatch_fw();
 
   if (scal_get_pool_handle_by_name(impl->scal, "global_hbm",
                                    &impl->pool_hbm) != SCAL_SUCCESS ||

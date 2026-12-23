@@ -188,6 +188,7 @@ struct DeviceProps {
   uint32_t num_tpc = 0;
   uint32_t num_mme = 0;
   uint32_t num_mme_completions = 0;
+  bool arc_cond_dispatch = false;  // True when Engine ARC FW supports ECB_CMD_COND_DESC(9)/WAIT_SOB(10)
   uint32_t num_edma = 0;
   uint32_t num_rotator = 0;
   uint32_t barrier_target_all = 0;

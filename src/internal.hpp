@@ -231,10 +231,14 @@ struct CommStep {
 struct StaticPredChunk {
   bool has_tpc = false;
   bool has_mme = false;
-  Buffer tpc_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
-  Buffer mme_meta_buf;  // 512B hbm_shared (256B dyn + 256B stat ECB)
-  std::array<uint8_t, 512u> tpc_meta_cpu{};
-  std::array<uint8_t, 512u> mme_meta_cpu{};
+  bool tpc_single_static_chunk = true;
+  bool mme_single_static_chunk = true;
+  uint16_t tpc_stat_eng_offset_chunks = 0;  // 0 = shared 256B static chunk; >0 = per-engine chunks
+  uint16_t mme_stat_eng_offset_chunks = 0;
+  Buffer tpc_meta_buf;  // 256B dyn + static ECB chunks (hbm_shared)
+  Buffer mme_meta_buf;  // 256B dyn + static ECB chunks (hbm_shared)
+  std::vector<uint8_t> tpc_meta_cpu;
+  std::vector<uint8_t> mme_meta_cpu;
 };
 
 namespace detail {

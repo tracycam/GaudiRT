@@ -1773,17 +1773,18 @@ struct Stream::Impl {
       push_cmd(&upd, sizeof(upd));
     };
 
-    auto push_dispatch_chunk = [&](uint8_t engine_group, uint32_t meta_core_addr) {
+    auto push_dispatch_chunk = [&](uint8_t engine_group, uint32_t meta_core_addr,
+                                   bool single_static, uint16_t stat_eng_off) {
       sched_arc_cmd_dispatch_compute_ecb_list_t disp{};
       std::memset(&disp, 0, sizeof(disp));
       disp.opcode = SCHED_COMPUTE_ARC_CMD_DISPATCH_COMPUTE_ECB_LIST_V3;
       disp.cmpt_stream_index = Device::Impl::StaticCqResource::kCmptStreamIndex;
       disp.use_gc_nop = 0u;
       disp.engine_group_type = engine_group;
-      disp.single_static_chunk = 1u;
+      disp.single_static_chunk = single_static ? 1u : 0u;
       disp.single_dynamic_chunk = 1u;
       disp.static_ecb_list_offset = 1u;
-      disp.static_ecb_list_eng_offset = 0u;
+      disp.static_ecb_list_eng_offset = stat_eng_off;
       disp.dynamic_ecb_list_addr_256 = meta_core_addr >> 8;
       push_cmd(&disp, sizeof(disp));
     };
@@ -1976,14 +1977,16 @@ struct Stream::Impl {
                 !ch.tpc_meta_buf
                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + tpc_meta_offs[c])
                     : ch.tpc_meta_buf.core_addr;
-            push_dispatch_chunk(SCAL_TPC_COMPUTE_GROUP, meta_ca);
+            push_dispatch_chunk(SCAL_TPC_COMPUTE_GROUP, meta_ca,
+                                ch.tpc_single_static_chunk, ch.tpc_stat_eng_offset_chunks);
           }
           if (ch.has_mme) {
             const uint32_t meta_ca =
                 !ch.mme_meta_buf
                     ? static_cast<uint32_t>(ring_buf.core_addr + host_lo + mme_meta_offs[c])
                     : ch.mme_meta_buf.core_addr;
-            push_dispatch_chunk(SCAL_MME_COMPUTE_GROUP, meta_ca);
+            push_dispatch_chunk(SCAL_MME_COMPUTE_GROUP, meta_ca,
+                                ch.mme_single_static_chunk, ch.mme_stat_eng_offset_chunks);
           }
         }
 
